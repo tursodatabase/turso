@@ -245,11 +245,13 @@ impl Constraint {
         }
     }
 
-    /// Whether this is `x IN (value, ...)` on a column of the table, which an
-    /// index search can use as one key column: it seeks once for each value.
-    /// The values must not read a table of the query, because the search reads
-    /// them into a temporary index before its loop starts.
-    fn is_in_list_seek_key(&self, where_clause: &[WhereTerm]) -> bool {
+    /// Whether this is `x IN (value, ...)` or `x IN (SELECT ...)` on a column
+    /// of the table, which an index search can use as one key column: it
+    /// seeks once for each value. The values must not read a table of the
+    /// query, because the search reads them into a temporary index before its
+    /// loop starts. A constraint is made only for an IN subquery that is not
+    /// correlated.
+    fn is_in_seek_key(&self, where_clause: &[WhereTerm]) -> bool {
         matches!(self.operator, ConstraintOperator::In { not: false, .. })
             && !self.is_rowid
             && self.table_col_pos.is_some()
@@ -258,6 +260,10 @@ impl Constraint {
             && matches!(
                 where_clause[self.where_clause_pos.0].expr,
                 ast::Expr::InList { .. }
+                    | ast::Expr::SubqueryResult {
+                        query_type: ast::SubqueryType::In { .. },
+                        ..
+                    }
             )
     }
 
@@ -1113,7 +1119,7 @@ pub fn table_constraints_from_where_clause(
                     constraining_expr: None,
                     lhs_mask: rhs_mask,
                     selectivity,
-                    usable: false, // `is_in_list_seek_key` decides if an IN is a seek key column
+                    usable: false, // `is_in_seek_key` decides if an IN is a seek key column
                     outer_join_compatible: can_use_before_null_extension(false),
                     is_rowid,
                     comparison_affinity: cmp_aff,
@@ -1201,7 +1207,7 @@ pub fn table_constraints_from_where_clause(
                         constraining_expr: None,
                         lhs_mask: TableMask::default(), // non-correlated = no dependencies
                         selectivity,
-                        usable: false, // IN uses a separate seek path (consider_in_list_seek)
+                        usable: false, // `is_in_seek_key` decides if an IN is a seek key column
                         outer_join_compatible: can_use_before_null_extension(false),
                         is_rowid,
                         comparison_affinity: cmp_aff,
@@ -1223,7 +1229,7 @@ pub fn table_constraints_from_where_clause(
 
     // For each constraint we found, add a reference to it for each index that may be able to use it.
     for (i, constraint) in cs.constraints.iter_mut().enumerate() {
-        let is_in_key = constraint.is_in_list_seek_key(where_clause);
+        let is_in_key = constraint.is_in_seek_key(where_clause);
         // Skip constraints that don't participate in range-seek matching (IN, collation mismatches)
         if !(constraint.usable || is_in_key) || !constraint.outer_join_compatible {
             continue;
@@ -1499,22 +1505,39 @@ impl RangeConstraintRef {
         }) = self.eq
         {
             let constraint = &constraints[constraint_pos];
-            let ast::Expr::InList { lhs, rhs, not: _ } =
-                &where_clause[constraint.where_clause_pos.0].expr
-            else {
-                unreachable!("an IN seek key must come from an IN list");
-            };
             // The values get the affinity that the IN compares with, as in
             // [crate::translate::plan::Search::InSeek].
             let affinity = do_comparison_affinity(
                 constraint.comparison_affinity.unwrap_or(Affinity::Blob),
                 Affinity::None,
             );
+            let (lhs, source) = match &where_clause[constraint.where_clause_pos.0].expr {
+                ast::Expr::InList {
+                    lhs,
+                    rhs,
+                    not: _not,
+                } => (
+                    lhs,
+                    InSeekSource::LiteralList {
+                        values: rhs.iter().map(|value| *value.clone()).collect(),
+                        affinity,
+                    },
+                ),
+                ast::Expr::SubqueryResult {
+                    subquery_id: _subquery_id,
+                    lhs: Some(lhs),
+                    not_in: _not_in,
+                    query_type: ast::SubqueryType::In { cursor_id, .. },
+                } => (
+                    lhs,
+                    InSeekSource::Subquery {
+                        cursor_id: *cursor_id,
+                    },
+                ),
+                _ => unreachable!("an IN seek key must come from an IN list or an IN subquery"),
+            };
             return SeekRangeConstraint {
-                in_values: Some(InSeekSource::LiteralList {
-                    values: rhs.iter().map(|value| *value.clone()).collect(),
-                    affinity,
-                }),
+                in_values: Some(source),
                 ..SeekRangeConstraint::new_eq(
                     self.sort_order,
                     self.nulls_order,
