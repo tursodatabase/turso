@@ -301,13 +301,25 @@ expect {
     1|updated
 }
 
-@skip-if postgres "PostgreSQL fills pg_init_privs"
+test pg-init-privs-has-the-privileges-that-initdb-granted {
+    SET search_path TO '';
+    SELECT objoid, objsubid, privtype, initprivs, tableoid::pg_catalog.regclass
+    FROM pg_init_privs
+    WHERE classoid = 'pg_catalog.pg_class'::pg_catalog.regclass
+      AND objoid = 'pg_catalog.pg_class'::pg_catalog.regclass;
+    SELECT objoid, privtype, initprivs
+    FROM pg_catalog.pg_init_privs
+    WHERE classoid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND objoid < 10000
+    ORDER BY objoid;
+}
+expect {
+    1259|0|i|{postgres=arwdDxtm/postgres,=r/postgres}|pg_init_privs
+    11|i|{postgres=UC/postgres,=U/postgres}
+    2200|i|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
+}
+
 test pg-function-support-catalogs-are-empty {
     SET search_path TO '';
-    SELECT * FROM pg_init_privs;
-    SELECT * FROM pg_catalog.pg_init_privs;
-    SELECT objoid, classoid, objsubid, privtype, initprivs, tableoid FROM pg_init_privs;
-    SELECT objoid, classoid, objsubid, privtype, initprivs, tableoid FROM pg_catalog.pg_init_privs;
     SELECT * FROM pg_transform;
     SELECT * FROM pg_catalog.pg_transform;
     SELECT oid, trftype, trflang, trffromsql, trftosql, tableoid FROM pg_transform;

@@ -1706,6 +1706,7 @@ fn assert_implemented_catalog_rows(conn: &Arc<Connection>) {
         "pg_enum",
         "pg_index",
         "pg_indexes",
+        "pg_init_privs",
         "pg_language",
         "pg_namespace",
         "pg_operator",
