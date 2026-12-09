@@ -146,7 +146,15 @@ fn current_pos_is_only_row_of_seek_key(
             // for both checks, because each seek with an equality operator comes here.
             let mut target_values = InlineValues::new();
             target.get_values_inline(&mut target_values)?;
-            index_key_matches_at_most_one_row(&target_values, index_info) && {
+            index_key_matches_at_most_one_row(
+                target_values.len(),
+                || {
+                    Ok(target_values
+                        .iter()
+                        .any(|value| matches!(value, ValueRef::Null)))
+                },
+                index_info,
+            )? && {
                 let mut current_values = InlineValues::new();
                 current.key.get_values_inline(&mut current_values)?;
                 compare_immutable(
@@ -166,27 +174,35 @@ fn seek_key_names_one_row(seek_key: &SeekKey<'_>, mv_cursor_type: &MvccCursorTyp
     Ok(match (seek_key, mv_cursor_type) {
         (SeekKey::TableRowId(_), MvccCursorType::Table) => true,
         (SeekKey::IndexKey(key), MvccCursorType::Index(index_info)) => {
-            let mut values = InlineValues::new();
-            key.get_values_inline(&mut values)?;
-            index_key_matches_at_most_one_row(&values, index_info)
+            // The record header gives the number of values and the NULL values, so the
+            // values are not decoded.
+            index_key_matches_at_most_one_row(
+                key.column_count(),
+                || key.contains_null(),
+                index_info,
+            )?
         }
         _ => false,
     })
 }
 
-fn index_key_matches_at_most_one_row(key: &[ValueRef<'_>], index_info: &IndexInfo) -> bool {
+/// Whether at most one row can match an equality seek key with `column_count`
+/// values. `contains_null` tells whether a value of the key is NULL.
+fn index_key_matches_at_most_one_row(
+    column_count: usize,
+    contains_null: impl FnOnce() -> Result<bool>,
+    index_info: &IndexInfo,
+) -> Result<bool> {
     // num_cols counts the rowid when the index stores one. So a key this long
     // ends with the rowid, and two rows never share a rowid. An index without
     // a rowid (an index method's backing B-tree) stores each whole key once.
-    if key.len() == index_info.num_cols {
-        return true;
+    if column_count == index_info.num_cols {
+        return Ok(true);
     }
     // In a UNIQUE index, the indexed columns alone also name one row, unless a
     // value is NULL: a UNIQUE index can hold any number of rows with NULL there.
     let indexed_columns = index_info.num_cols - usize::from(index_info.has_rowid);
-    index_info.is_unique
-        && key.len() == indexed_columns
-        && !key.iter().any(|value| matches!(value, ValueRef::Null))
+    Ok(index_info.is_unique && column_count == indexed_columns && !contains_null()?)
 }
 
 #[cfg(any(test, injected_yields))]
