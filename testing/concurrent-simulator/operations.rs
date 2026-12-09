@@ -173,6 +173,10 @@ pub enum Operation {
     CounterIncrement { key: i64 },
     /// Read all counters of `COUNTER_SIM_TABLE` as `(key, counter)` rows.
     CounterRead,
+    /// Read a copy of the MVCC logical log with
+    /// `Connection::read_mvcc_logical_log` and check it. This is not SQL: the
+    /// simulator runs it in one step and does not prepare a statement.
+    ReadLogicalLog,
 }
 pub type OpResult = Result<Vec<Vec<Value>>, LimboError>;
 /// Context passed to Operation::start_op and Operation::finish_op.
@@ -382,6 +386,7 @@ impl Operation {
                 "SELECT k, n FROM {} ORDER BY k",
                 crate::workloads::COUNTER_SIM_TABLE
             ),
+            Operation::ReadLogicalLog => "-- read a copy of the MVCC logical log".to_string(),
         }
     }
 
