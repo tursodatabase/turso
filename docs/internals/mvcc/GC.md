@@ -16,8 +16,9 @@ GC is driven by:
 - **materialized_at**: WAL position stamped on a version only after the pager
   write for that key finished and the pager transaction committed. `ORIGIN`
   means "not stamped yet."
-- **min_reader_mark**: lowest reader mark among MVCC txs, pager-pinned WAL
-  readers not yet in `txs`, and `backfill_floor`.
+- **min_reader_mark**: lowest reader mark among MVCC txs and `backfill_floor`.
+  A reader pinned in the WAL but not yet in `txs` is never below
+  `backfill_floor`, because backfill never passes the read mark of a busy reader.
 
 All chain rules live in `gc_version_chain`, shared by checkpoint write-set GC,
 incremental GC, and Finalize sweeps.
@@ -111,6 +112,6 @@ db-file reader might still need the SkipMap copy.
 
 | File | Contents |
 |------|----------|
-| `core/mvcc/database/mod.rs` | `sample_gc_lwm`, `gc_chain_now`, `gc_version_chain`, `stamp_chain_materialized`, incremental + Finalize sweeps |
-| `core/mvcc/database/checkpoint.rs` | `written_*`, stamp sites, `gc_checkpointed_*`, `gc_floor_reader_mark` |
+| `core/mvcc/database/mod.rs` | `sample_gc_lwm`, `gc_chain_now`, `gc_version_chain`, `stamp_chain_materialized`, `gc_reader_floor`, incremental + Finalize sweeps |
+| `core/mvcc/database/checkpoint.rs` | `written_*`, stamp sites, `gc_checkpointed_*` |
 | `core/mvcc/database/tests.rs` | Rule 2/3 unit tests, Passive transfer / unique-miss regressions |
