@@ -11,6 +11,8 @@ pub enum Answer {
     NoType(String),
     /// The error of the statement.
     Error(String),
+    /// The PostgreSQL typer can't type the statement. Holds the reason.
+    Refused(String),
 }
 
 pub enum Expected {
@@ -73,6 +75,7 @@ pub struct Run {
     wrong_types: Vec<String>,
     gaps: Vec<String>,
     kinds: BTreeMap<&'static str, usize>,
+    refused: BTreeMap<String, usize>,
 }
 
 impl Run {
@@ -105,18 +108,25 @@ impl Run {
             wrong_types: Vec::new(),
             gaps: Vec::new(),
             kinds: BTreeMap::new(),
+            refused: BTreeMap::new(),
         }
     }
 
     /// Compares PostgreSQL's answer with tursopg's. Both failing counts as
-    /// agreement; the SQLSTATEs are not compared. A PostgreSQL type that
-    /// tursopg gives and PostgreSQL does not is a wrong type. Any other
-    /// difference is a gap of tursopg.
+    /// agreement; the SQLSTATEs are not compared. A refusal of the typer is
+    /// counted by its reason, also where PostgreSQL fails, because the typer
+    /// doesn't raise PostgreSQL's error. A PostgreSQL type that tursopg gives
+    /// and PostgreSQL does not is a wrong type. Any other difference is a gap
+    /// of tursopg.
     pub fn compare(&mut self, input: &str, expected: Expected, actual: Answer) {
         self.distinct.insert(input.to_string());
         let gap = match (&expected, &actual) {
             (Expected::Skip(why), _) => {
                 *self.skipped.entry(why.clone()).or_insert(0) += 1;
+                return;
+            }
+            (_, Answer::Refused(reason)) => {
+                *self.refused.entry(reason.clone()).or_insert(0) += 1;
                 return;
             }
             (Expected::Value(expected), Answer::Type(actual)) if expected == actual => {
@@ -149,16 +159,29 @@ impl Run {
 
     pub fn finish(self) {
         println!(
-            "cases: {}, same type: {}, both fail: {}, left out: {}, gaps: {}, wrong types: {}",
+            "cases: {}, same type: {}, both fail: {}, refused: {}, left out: {}, gaps: {}, \
+             wrong types: {}",
             self.cases,
             self.same_type,
             self.both_fail,
+            self.refused.values().sum::<usize>(),
             self.skipped.values().sum::<usize>(),
             self.gaps.len(),
             self.wrong_types.len()
         );
         println!("distinct inputs: {}", self.distinct.len());
         println!("gaps by kind: {:?}", self.kinds);
+        let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
+        for (reason, count) in &self.refused {
+            let kind = reason.split([' ', '(', '{']).next().unwrap_or(reason);
+            *by_kind.entry(kind).or_insert(0) += count;
+        }
+        println!("refused by kind: {by_kind:?}");
+        let mut reasons: Vec<_> = self.refused.iter().collect();
+        reasons.sort_by(|a, b| b.1.cmp(a.1).then(a.0.cmp(b.0)));
+        for (reason, count) in reasons.iter().take(20) {
+            println!("refused {count}: {reason}");
+        }
         println!("left out by reason: {:?}", self.skipped);
         let show: usize = std::env::var("SHOW_GAPS")
             .ok()
