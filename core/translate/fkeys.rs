@@ -1867,8 +1867,8 @@ fn fire_fk_action(
             description,
         );
     }
-    // The action compares the OLD key with the child key in the stored form
-    // of the child, as the child scans of the parent-side checks do, so that
+    // The action compares the OLD key with the child key as a value of the
+    // child type, as the child scans of the parent-side checks do, so that
     // it can seek an index of the child key and needs no cast that can fail.
     // When no child value is equal to the OLD key, no child row has it.
     let no_child = program.allocate_label();

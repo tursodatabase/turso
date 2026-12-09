@@ -1279,19 +1279,23 @@ pub enum ForeignKeyOrder {
 pub type ForeignKeyConversionLookup = fn(child: &str, parent: &str) -> Option<ForeignKeyConversion>;
 
 /// The scalar functions that convert a key value of a foreign key between the
-/// stored forms of the types of its child and parent key columns (see
-/// [ForeignKeyConversionLookup]). Each function takes one stored value of one
-/// type and gives a value of the other type that is equal to it, or NULL when
-/// no value of the other type is equal to it. The engine compares the result
-/// with the values of the other key column as that column compares its
-/// values, so a type whose values compare equal in several stored forms can
-/// give any one of them. A dialect gives the functions themselves, so SQL
-/// cannot call them by name.
+/// types of its child and parent key columns (see [ForeignKeyConversionLookup]).
+/// Each function takes one stored value of one type and gives a value of the
+/// other type that is equal to it, or NULL when no value of the other type is
+/// equal to it. A dialect gives the functions themselves, so SQL cannot call
+/// them by name.
 #[derive(Debug, Clone)]
 pub struct ForeignKeyConversion {
     /// From the type of the child key column to that of the parent key column.
+    /// It gives the stored value of the parent type, because the check of a
+    /// row that references itself compares it byte for byte with the parent
+    /// key of the same row.
     pub to_parent: crate::function::Func,
     /// From the type of the parent key column to that of the child key column.
+    /// The engine compares the result with the child key as the child column
+    /// compares its values. So when the child type stores equal values in
+    /// several forms, such as a PostgreSQL bpchar with spaces at the end, the
+    /// function can give any one of them.
     pub to_child: crate::function::Func,
 }
 
