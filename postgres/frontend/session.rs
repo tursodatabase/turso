@@ -638,9 +638,6 @@ fn translate_statement<'a>(
     let conn_for_functions = Arc::clone(&pg_conn.conn);
     let conn_for_types = Arc::clone(&pg_conn.conn);
     let conn_for_constraints = Arc::clone(&pg_conn.conn);
-    // The translator can ask about several constraint names. pg_constraint does
-    // not change during the translation, so the session reads it only once.
-    let constraint_rows = std::cell::OnceCell::new();
     let translator = PostgreSQLTranslator::new()
         .with_source_text(&sql)
         .with_type_resolver(move |schema, name, resolution| {
@@ -654,29 +651,17 @@ fn translate_statement<'a>(
         .with_internal_function_check(crate::procs::is_internal_name)
         .with_existing_generated_columns(existing_generated)
         .with_constraint_name_check(move |schema, table, name| {
-            constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)
+            constraint_name_use(&conn_for_constraints, schema, table, name)
         })
         .with_repeated_unique_column_check();
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
-    let type_splices = translator.type_name_splices();
-    let sql = splice_type_keys(sql, &type_splices)?;
-    let sql = match &translated.chosen_constraint_name {
-        Some((location, name)) => {
-            // Both offsets are in the text before the type keys go in. ALTER
-            // TABLE has one subcommand, so each type name is in the added
-            // constraint, after its offset, and the keys did not move it.
-            turso_core::turso_assert!(
-                type_splices.iter().all(|(splice, _)| splice > location),
-                "the type names of ADD CONSTRAINT come after the constraint"
-            );
-            Cow::Owned(turso_pg_parser::name_added_constraint(
-                &sql, *location, name,
-            ))
-        }
-        None => sql,
-    };
+    let sql = splice_type_keys(
+        sql,
+        &translator.type_name_splices(),
+        &translated.chosen_constraint_names,
+    )?;
     let sql = write_out_renamed_serial_columns(&pg_conn.conn, sql, &translated.serial_sequences)?;
     reject_catalog_dml(translated.cmd.stmt())?;
     reject_catalog_ddl(translated.cmd.stmt())?;
@@ -1955,10 +1940,8 @@ fn schema_has_relation(conn: &Arc<Connection>, schema: &str, name: &str) -> bool
 /// a constraint, or of a constraint of `table` itself. PostgreSQL refuses a
 /// constraint name that ALTER TABLE ADD CONSTRAINT gives if the name is already
 /// in use. If the statement gives no name, PostgreSQL chooses a free name.
-/// `constraint_rows` keeps the rows of pg_constraint after the first read.
 fn constraint_name_use(
     conn: &Arc<Connection>,
-    constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
     schema: Option<&str>,
     table: &str,
     name: &str,
@@ -1970,9 +1953,8 @@ fn constraint_name_use(
     let relation = class_name_is_taken(conn, &namespace, name);
     // pg_constraint lists the constraints of the main database only.
     let (constraint, constraint_of_table) = if namespace.database_id() == turso_core::MAIN_DB_ID {
-        crate::catalog::pg_constraint_name_use(
-            conn,
-            constraint_rows,
+        crate::constraints::pg_constraint_name_use(
+            &conn.current_schema(),
             namespace.target.id,
             table,
             name,
@@ -2029,14 +2011,36 @@ fn is_scalar_function(conn: &Arc<Connection>, name: &str) -> bool {
     }
 }
 
-/// `sql` with the key of each resolved type written in place of its name.
-fn splice_type_keys<'a>(sql: Cow<'a, str>, splices: &[(usize, String)]) -> Result<Cow<'a, str>> {
-    if splices.is_empty() {
+/// `sql` with the key of each resolved type of `type_keys` written in place
+/// of its name, and with `CONSTRAINT name` before each constraint of
+/// `constraint_names`. Each offset is in `sql`, so the changes are made from
+/// the last offset to the first, and a change does not move the offset of
+/// one that is still to come.
+fn splice_type_keys<'a>(
+    sql: Cow<'a, str>,
+    type_keys: &[(usize, String)],
+    constraint_names: &[(usize, String)],
+) -> Result<Cow<'a, str>> {
+    if type_keys.is_empty() && constraint_names.is_empty() {
         return Ok(sql);
     }
+    let mut splices: Vec<(usize, bool, &str)> = type_keys
+        .iter()
+        .map(|(location, key)| (*location, true, key.as_str()))
+        .chain(
+            constraint_names
+                .iter()
+                .map(|(location, name)| (*location, false, name.as_str())),
+        )
+        .collect();
+    splices.sort_by(|a, b| b.0.cmp(&a.0));
     let mut sql = sql.into_owned();
-    for (location, key) in splices {
-        sql = turso_pg_parser::name_at(&sql, *location, key).map_err(sql_parse_error)?;
+    for (location, is_type_key, text) in splices {
+        sql = if is_type_key {
+            turso_pg_parser::name_at(&sql, location, text).map_err(sql_parse_error)?
+        } else {
+            turso_pg_parser::name_added_constraint(&sql, location, text)
+        };
     }
     Ok(Cow::Owned(sql))
 }
@@ -2830,6 +2834,7 @@ fn drop_schema_commands(
         ));
     }
     reject_users_of_types_outside(conn, &name)?;
+    let objects = referencing_tables_first_in_schema(conn, &name, objects)?;
 
     let dropped_with_a_table = sequences_owned_by_tables(conn, &name, &objects);
     let mut commands: Vec<_> = views_of_other_schemas_that_read(conn, &name, &objects)
@@ -2924,7 +2929,8 @@ fn drop_relations_commands(
         }
     }
     let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
-    let dropped = in_drop_order(&schema, &relations, stmt.cascade);
+    let dropped =
+        referencing_tables_first(&schema, in_drop_order(&schema, &relations, stmt.cascade))?;
     if stmt.cascade {
         if let Some((table, referenced)) = foreign_key_from_outside(&schema, &dropped) {
             return Err(sqlstate_error(
@@ -3017,6 +3023,97 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
                 Some((table.legacy_name(), foreign_key.parent_table.key()))
             })
     })
+}
+
+/// `objects`, the objects of the schema `schema_name` that DROP SCHEMA ...
+/// CASCADE drops, with the tables in the order of
+/// [`referencing_tables_first`]. Fails with 0A000 when a foreign key of a
+/// table of another schema references one of the tables, because PostgreSQL
+/// drops that foreign key with CASCADE.
+fn referencing_tables_first_in_schema(
+    conn: &Arc<Connection>,
+    schema_name: &str,
+    objects: Vec<SchemaObject>,
+) -> Result<Vec<SchemaObject>> {
+    let Some(namespace) = conn.qualifier(schema_name) else {
+        return Ok(objects);
+    };
+    let namespace = namespace.target.id;
+    let schema = conn.current_schema();
+    let tables: Vec<Relation> = objects
+        .iter()
+        .filter_map(|object| match object {
+            SchemaObject::Table(name) => Some((namespace, name.clone())),
+            _ => None,
+        })
+        .collect();
+    let relations: Vec<Relation> = objects
+        .iter()
+        .filter_map(|object| match object {
+            SchemaObject::Table(name) | SchemaObject::View(name) => Some((namespace, name.clone())),
+            _ => None,
+        })
+        .collect();
+    if let Some((table, referenced)) = foreign_key_from_outside(&schema, &relations) {
+        return Err(not_supported(format!(
+            "DROP SCHEMA \"{schema_name}\" CASCADE when a foreign key of the table {table} \
+             of another schema references the table {referenced}"
+        )));
+    }
+    let mut tables = referencing_tables_first(&schema, tables)?.into_iter();
+    Ok(objects
+        .into_iter()
+        .map(|object| match object {
+            SchemaObject::Table(_) => SchemaObject::Table(
+                tables
+                    .next()
+                    .expect("the order has each table of the schema")
+                    .1,
+            ),
+            other => other,
+        })
+        .collect())
+}
+
+/// `order` with each table after the tables of `order` that have a foreign
+/// key that references it. DROP TABLE refuses a table that a foreign key of
+/// another table references, so the statement drops those tables first, as
+/// PostgreSQL drops all of them in one step. Fails with 0A000 when foreign
+/// keys of the tables reference each other in a cycle.
+fn referencing_tables_first(schema: &Schema, mut order: Vec<Relation>) -> Result<Vec<Relation>> {
+    let references = |child: &Relation, parent: &Relation| {
+        child != parent
+            && schema
+                .get_btree_table(child.0, &child.1)
+                .is_some_and(|table| {
+                    table
+                        .foreign_keys
+                        .iter()
+                        .any(|fk| fk.parent_namespace == parent.0 && fk.parent_table.is(&parent.1))
+                })
+    };
+    // Each move puts a table after a table that references it. Without a
+    // cycle, a table moves at most once for each other table.
+    let mut moves_left = order.len() * order.len();
+    loop {
+        let late_child = (0..order.len()).find_map(|parent| {
+            (parent + 1..order.len())
+                .rev()
+                .find(|&child| references(&order[child], &order[parent]))
+                .map(|child| (parent, child))
+        });
+        let Some((parent, child)) = late_child else {
+            return Ok(order);
+        };
+        if moves_left == 0 {
+            return Err(not_supported(
+                "DROP of tables whose foreign keys reference each other",
+            ));
+        }
+        moves_left -= 1;
+        let table = order.remove(parent);
+        order.insert(child, table);
+    }
 }
 
 /// `relations` in an order in which they can be dropped: each one after the

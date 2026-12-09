@@ -340,9 +340,9 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
     sql
 }
 
-/// Returns `sql` with `CONSTRAINT name` before the constraint that the ALTER
-/// TABLE ADD CONSTRAINT statement `sql` adds without a name. The constraint
-/// starts at the byte offset `location`.
+/// Returns `sql` with `CONSTRAINT name` before a constraint without a name
+/// of the CREATE TABLE or ALTER TABLE ADD CONSTRAINT statement `sql`. The
+/// constraint starts at the byte offset `location`.
 pub fn name_added_constraint(sql: &str, location: usize, name: &str) -> String {
     let mut sql = sql.to_string();
     sql.insert_str(location, &format!("CONSTRAINT {} ", quote_identifier(name)));

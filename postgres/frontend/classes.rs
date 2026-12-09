@@ -46,6 +46,7 @@ use crate::acl::{Acl, Privileges, PUBLIC_OID};
 use crate::auth_members::role_does_not_exist;
 use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
+use crate::constraints::{self, ConstraintSource, OidSource, ReferencedIndex};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::indexes::{NewIndex, NewIndexColumn};
@@ -954,6 +955,7 @@ impl Catalog for PostgresCatalog {
             }
             CatalogCmd::DropIndex(index) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
+                    constraints::refuse_drop_index(ctx, index.namespace, index.name)?;
                     rows.dropped_relation(program, index.namespace, index.name)?;
                 }
             }
@@ -983,6 +985,7 @@ impl Catalog for PostgresCatalog {
                 // those of its indexes.
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     let table_oid = rows.oid_of(table.namespace, table.name);
+                    constraints::emit_drop_table(program, ctx, table.namespace, table.name)?;
                     rows.dropped_relation(program, table.namespace, table.name)?;
                     for index in table.indexes {
                         rows.dropped_relation(program, table.namespace, index)?;
@@ -1069,6 +1072,7 @@ impl Catalog for PostgresCatalog {
                 let name = constraint
                     .constraint_name
                     .expect("the PostgreSQL translator names each constraint that it adds");
+                let mut index_oid_reg = None;
                 if let Some(index) = constraint.automatic_index {
                     if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                         let table_oid = rows.oid_of(constraint.namespace, constraint.name);
@@ -1079,7 +1083,7 @@ impl Catalog for PostgresCatalog {
                             .unique_sets
                             .last()
                             .expect("a table with a new UNIQUE constraint has its set");
-                        rows.new_relation(
+                        index_oid_reg = rows.new_relation(
                             program,
                             NewRelation {
                                 namespace: constraint.namespace,
@@ -1096,9 +1100,34 @@ impl Catalog for PostgresCatalog {
                 // As in PostgreSQL, this check comes after the check of the
                 // index name.
                 refuse_constraint_name_of_table(ctx, constraint.namespace, constraint.table, name)?;
+                if writes_class_rows(ctx)? {
+                    let table_oid = class_catalog(ctx.schema)
+                        .and_then(|catalog| {
+                            catalog.get_by_name(constraint.namespace, constraint.name)
+                        })
+                        .map_or(0, |class| class.oid);
+                    constraints::emit_added_constraint(
+                        program,
+                        ctx,
+                        constraint.namespace,
+                        constraint.name,
+                        constraint.table,
+                        table_oid,
+                        name,
+                        index_oid_reg,
+                    )?;
+                }
             }
             // Column metadata is derived from the schema by the virtual catalog.
             CatalogCmd::AddColumn(column) => {
+                if writes_class_rows(ctx)? {
+                    constraints::refuse_new_constraints(
+                        ctx,
+                        column.namespace,
+                        column.name,
+                        column.table,
+                    )?;
+                }
                 if ctx.database_id == MAIN_DB_ID {
                     refuse_changed_view_width(
                         ctx.schema,
@@ -1119,6 +1148,7 @@ impl Catalog for PostgresCatalog {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
                 emit_indkey_after_dropped_column(program, ctx, column)?;
+                constraints::emit_after_dropped_column(program, ctx, column)?;
             }
             CatalogCmd::DropType(ty) => {
                 let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
@@ -1213,13 +1243,8 @@ fn refuse_constraint_name_of_table(
     if ctx.database_id != MAIN_DB_ID {
         return Ok(());
     }
-    let (_, of_table) = crate::catalog::pg_constraint_name_use(
-        ctx.connection,
-        &std::cell::OnceCell::new(),
-        namespace,
-        table.name.as_str(),
-        name,
-    );
+    let (_, of_table) =
+        constraints::pg_constraint_name_use(ctx.schema, namespace, table.name.as_str(), name);
     if of_table {
         return Err(sqlstate_error(
             SQLSTATE_DUPLICATE_OBJECT,
@@ -1351,16 +1376,26 @@ fn emit_new_table_rows(
         return Ok(());
     };
     let btree = table.table;
+    // PostgreSQL creates the CHECK constraints first, then the indexes with
+    // their constraints, then the foreign keys.
+    constraints::emit_new_table_checks(program, rows.ctx, table.namespace, btree, table_oid_reg)?;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
+    let mut new_indexes: Vec<ReferencedIndex> = Vec::new();
     let mut new_index = |program: &mut ProgramBuilder,
                          key: ConstraintKey<'_>,
+                         source: ConstraintSource<'_>,
                          engine_name: Option<&str>,
                          index: NewIndex|
      -> turso_core::Result<()> {
         let name = constraint_index_name(rows.schema, table, key, &chosen_names)?;
         chosen_names.push(name.clone());
-        rows.new_relation(
+        let referenced = ReferencedIndex {
+            oid: OidSource::Value(0),
+            primary: index.primary,
+            columns: index.columns.iter().map(|column| column.position).collect(),
+        };
+        let Some(index_oid_reg) = rows.new_relation(
             program,
             NewRelation {
                 namespace: table.namespace,
@@ -1371,10 +1406,32 @@ fn emit_new_table_rows(
                 indexed_table: IndexedTable::Register(table_oid_reg),
                 index: Some(index),
             },
+        )?
+        else {
+            return Ok(());
+        };
+        constraints::emit_new_key(
+            program,
+            rows.ctx,
+            table.namespace,
+            btree,
+            OidSource::Register(table_oid_reg),
+            source,
+            &name,
+            index_oid_reg,
         )?;
+        new_indexes.push(ReferencedIndex {
+            oid: OidSource::Register(index_oid_reg),
+            ..referenced
+        });
         Ok(())
     };
-    let mut keys: Vec<(ConstraintKey<'_>, Option<&str>, NewIndex)> = Vec::new();
+    let mut keys: Vec<(
+        ConstraintKey<'_>,
+        ConstraintSource<'_>,
+        Option<&str>,
+        NewIndex,
+    )> = Vec::new();
     if let Some((position, _)) = btree.get_rowid_alias_column() {
         // The index of the primary key of a rowid table is the table
         // itself, in the order of the rowid.
@@ -1388,7 +1445,12 @@ fn emit_new_table_rows(
             }],
             partial: false,
         };
-        keys.push((ConstraintKey::PrimaryKey, None, index));
+        keys.push((
+            ConstraintKey::PrimaryKey,
+            ConstraintSource::RowidPrimaryKey,
+            None,
+            index,
+        ));
     }
     for set in &btree.unique_sets {
         if btree.get_rowid_alias_column().is_some() && set.is_primary_key {
@@ -1404,6 +1466,7 @@ fn emit_new_table_rows(
         };
         keys.push((
             key,
+            ConstraintSource::Unique(set),
             Some(index.name.as_str()),
             new_index_of_unique_set(btree, set)?,
         ));
@@ -1412,11 +1475,19 @@ fn emit_new_table_rows(
     // indexes in the order of their constraints (transformIndexConstraints).
     // So the primary key index has the lowest oid and gets its name first.
     // A foreign key uses the index with the lowest oid that matches.
-    keys.sort_by_key(|(key, _, _)| !matches!(key, ConstraintKey::PrimaryKey));
-    for (key, engine_name, index) in keys {
-        new_index(program, key, engine_name, index)?;
+    keys.sort_by_key(|(key, _, _, _)| !matches!(key, ConstraintKey::PrimaryKey));
+    for (key, source, engine_name, index) in keys {
+        new_index(program, key, source, engine_name, index)?;
     }
-    Ok(())
+    constraints::emit_new_table_foreign_keys(
+        program,
+        rows.ctx,
+        table.namespace,
+        table.name,
+        btree,
+        table_oid_reg,
+        &new_indexes,
+    )
 }
 
 /// What `pg_index` says about the index of the constraint `set` of `table`.

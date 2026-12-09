@@ -357,7 +357,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "format_type"(FunctionArity::OneOf(&[1, 2]), true) => oid_arg(args, 0)?
             .map(|type_oid| format_type_in(connection, type_oid, typmod_arg(args, 1))),
         "pg_get_constraintdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
-            .and_then(|oid| crate::catalog::pg_get_constraintdef(connection, oid)),
+            .and_then(|oid| crate::constraints::pg_get_constraintdef(connection, oid)),
         "pg_get_indexdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
             .and_then(|oid| crate::catalog::pg_get_indexdef(connection, oid)),
         "pg_get_triggerdef"(FunctionArity::OneOf(&[1, 2]), false) => None::<String>,
@@ -2855,8 +2855,13 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
             if let Some(stored) = crate::indexes::index_expression(expression.as_str()) {
                 return Ok(crate::catalog::index_expression_text(conn, stored));
             }
+            // The condition of a CHECK constraint is stored as the oid of
+            // the constraint.
+            if let Some(oid) = crate::constraints::check_expression(expression.as_str()) {
+                return Ok(crate::constraints::check_expression_text(conn, oid));
+            }
 
-            // TursoPG stores adbin and conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
+            // TursoPG stores adbin as rendered SQL, so the relation OID and pretty flag do not change the output.
             Ok(Some(expression.as_str().to_string()))
         }
         Some(Value::Null) => Ok(None),

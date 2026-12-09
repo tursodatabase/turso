@@ -1,7 +1,7 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
 //! relation catalog of [`crate::classes`] with the policies of
-//! [`crate::policies`], and the roles of [`crate::roles`] with their
+//! [`crate::policies`], the constraints of [`crate::constraints`], and the roles of [`crate::roles`] with their
 //! memberships of [`crate::auth_members`], each loaded from its own table.
 
 use std::sync::Arc;
@@ -14,6 +14,7 @@ use turso_core::{
 
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
+use crate::constraints::{self, ConstraintCatalog};
 use crate::indexes;
 use crate::policies;
 use crate::roles::{self, RoleCatalog};
@@ -21,6 +22,7 @@ use crate::roles::{self, RoleCatalog};
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemaState {
     pub(crate) classes: Arc<ClassCatalog>,
+    pub(crate) constraints: Arc<ConstraintCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
 }
 
@@ -48,6 +50,7 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
 struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
+    constraints: ConstraintCatalog,
     roles: RoleCatalog,
 }
 
@@ -65,15 +68,18 @@ enum Table {
     Indexes,
     /// `pg_policy`.
     Policies,
+    /// `pg_constraint`.
+    Constraints,
     Roles,
     Memberships,
 }
 
 impl Table {
-    const ALL: [Table; 5] = [
+    const ALL: [Table; 6] = [
         Table::Classes,
         Table::Indexes,
         Table::Policies,
+        Table::Constraints,
         Table::Roles,
         Table::Memberships,
     ];
@@ -85,6 +91,7 @@ impl Table {
             Table::Classes => classes::schema_state_query(schema)?,
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
+            Table::Constraints => constraints::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
         })
@@ -126,6 +133,7 @@ impl LoadStep for SchemaStateRows {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
             Table::Indexes => self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
+            Table::Constraints => self.constraints = ConstraintCatalog::from_rows(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
         }
@@ -138,6 +146,7 @@ impl SchemaStateRows {
         let classes = std::mem::take(&mut self.classes).complete(load.schema())?;
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
             classes: Arc::new(classes),
+            constraints: Arc::new(std::mem::take(&mut self.constraints)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
         }));
         Ok(())
