@@ -1095,3 +1095,23 @@ expect {
     a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
     hello
 }
+
+@setup auth_functions
+test auth-jwt-anonymous-claim-fails-a-text-and-a-boolean-check {
+    SELECT set_config('request.jwt.claims', '{"is_anonymous": true}', false);
+    SELECT auth.jwt() ->> 'is_anonymous' <> 'true', (auth.jwt() ->> 'is_anonymous')::boolean IS FALSE;
+}
+expect {
+    {"is_anonymous": true}
+    f|f
+}
+
+@setup auth_functions
+test auth-jwt-non-anonymous-claim-passes-a-text-and-a-boolean-check {
+    SELECT set_config('request.jwt.claims', '{"is_anonymous": false}', false);
+    SELECT auth.jwt() ->> 'is_anonymous' <> 'true', (auth.jwt() ->> 'is_anonymous')::boolean IS FALSE;
+}
+expect {
+    {"is_anonymous": false}
+    t|t
+}
