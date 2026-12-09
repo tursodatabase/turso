@@ -1155,6 +1155,11 @@ struct SpillState {
     partition_buffers: Vec<RowArena>,
     /// The index that the rows of a buffer get if they stay in memory.
     buffer_index: BufferIndex,
+    /// The sum of [Self::buffer_mem] over all buffers. It is kept up to date, so
+    /// that an insert over the budget does not add it up over all partitions.
+    buffers_mem: usize,
+    /// The bytes of the rows in all buffers.
+    buffered_row_bytes: usize,
     /// Spilled partitions metadata, tracks what's on disk
     partitions: Vec<SpilledPartition>,
     /// Maps logical partition index -> index in `partitions` for O(1) lookup.
@@ -1252,6 +1257,8 @@ impl SpillState {
                 .map(|_| RowArena::default())
                 .try_collect()?,
             buffer_index,
+            buffers_mem: 0,
+            buffered_row_bytes: 0,
             partitions: vec![],
             partition_slots: try_vec![None; partitioning.count]?,
             next_spill_offset: 0,
@@ -1309,7 +1316,10 @@ impl SpillState {
     ) -> Result<usize> {
         let mem_before = self.buffer_mem(partition_idx);
         self.partition_buffers[partition_idx].push_new(row)?;
-        Ok(self.buffer_mem(partition_idx) - mem_before)
+        let mem = self.buffer_mem(partition_idx) - mem_before;
+        self.buffers_mem += mem;
+        self.buffered_row_bytes += row.len();
+        Ok(mem)
     }
 
     /// Records where the DISTINCT key with `hash` is, and returns the memory
@@ -1339,6 +1349,7 @@ impl SpillState {
             idx: usize,
             num_entries: usize,
             data_size: usize,
+            row_bytes: usize,
             mem_freed: usize,
         }
 
@@ -1350,16 +1361,18 @@ impl SpillState {
             if rows.is_empty() {
                 continue;
             }
-            let partition_size: usize = (0..rows.len())
-                .map(|position| {
-                    let row_len = rows.row_bytes(position).len();
-                    varint_len(row_len as u64) + row_len
-                })
-                .sum();
+            let mut row_bytes = 0;
+            let mut partition_size = 0;
+            for position in 0..rows.len() {
+                let row_len = rows.row_bytes(position).len();
+                row_bytes += row_len;
+                partition_size += varint_len(row_len as u64) + row_len;
+            }
             metas.try_push(PartitionMeta {
                 idx: partition_idx,
                 num_entries: rows.len(),
                 data_size: partition_size,
+                row_bytes,
                 mem_freed: self.buffer_mem(partition_idx),
             })?;
             total_size += partition_size;
@@ -1396,6 +1409,8 @@ impl SpillState {
             // A spilled partition takes new rows slowly, and the budget no longer
             // counts the memory of its buffer, so the memory is freed.
             self.partition_buffers[meta.idx] = RowArena::default();
+            self.buffers_mem -= meta.mem_freed;
+            self.buffered_row_bytes -= meta.row_bytes;
             total_mem_freed += meta.mem_freed;
 
             let partition = match self.partition_slots[meta.idx] {
@@ -2121,13 +2136,17 @@ impl HashTable {
         let rows = std::mem::take(&mut self.rows);
         let spill_state = self.spill_state.as_mut().expect("spill state must exist");
         let partitioning = spill_state.partitioning;
+        let mut row_bytes = 0;
         rows.drain(|hash, bytes| {
             spill_state.partition_buffers[partitioning.index(hash)].push_stored(bytes)?;
+            row_bytes += bytes.len();
             Ok(())
         })?;
-        self.mem_used = (0..partitioning.count)
+        spill_state.buffered_row_bytes = row_bytes;
+        spill_state.buffers_mem = (0..partitioning.count)
             .map(|partition_idx| spill_state.buffer_mem(partition_idx))
             .sum();
+        self.mem_used = spill_state.buffers_mem;
         Ok(())
     }
 
@@ -2175,9 +2194,11 @@ impl HashTable {
     ///
     /// The maps of a spilled DISTINCT, which no spill frees, can take more than the
     /// budget by themselves. Then every insert is over the budget, so the buffers are
-    /// spilled together, and only when they take [ROW_CHUNK_BYTES] per partition:
-    /// most buffers then hold more rows than a first chunk, so the write carries many
-    /// rows. Until then, the entry is added over the budget.
+    /// spilled together, and only when their rows fill 3/4 of a [ROW_CHUNK_BYTES]
+    /// chunk per partition on average. Rows spread evenly over the partitions, so
+    /// few buffers have grown past one chunk by then, and each write moves most of
+    /// a chunk per partition: a later load of a whole partition reads a few large
+    /// chunks, not many small ones. Until then, the entry is added over the budget.
     fn spill_partitions_for_entry(
         &mut self,
         entry_size: usize,
@@ -2189,9 +2210,14 @@ impl HashTable {
 
         let spill_state = self.spill_state.as_ref().expect("spill state must exist");
         let partition_count = spill_state.partitioning.count;
-        let buffers_mem: usize = (0..partition_count)
-            .map(|partition_idx| spill_state.buffer_mem(partition_idx))
-            .sum();
+        let buffers_mem = spill_state.buffers_mem;
+        turso_debug_assert!(
+            buffers_mem
+                == (0..partition_count)
+                    .map(|partition_idx| spill_state.buffer_mem(partition_idx))
+                    .sum::<usize>(),
+            "the running total of the buffer memory is up to date"
+        );
         turso_assert!(
             self.mem_used >= buffers_mem,
             "the table memory counts the partition buffers"
@@ -2199,7 +2225,9 @@ impl HashTable {
         let partitions_to_spill: Vec<usize> = if self.mem_used - buffers_mem + entry_size
             > self.mem_budget
         {
-            if buffers_mem < partition_count * ROW_CHUNK_BYTES {
+            // The capacity of the buffers would not do: a buffer takes a whole
+            // chunk as soon as its rows pass a first chunk.
+            if spill_state.buffered_row_bytes < partition_count * ROW_CHUNK_BYTES * 3 / 4 {
                 return Ok(None);
             }
             (0..partition_count)
@@ -2251,7 +2279,11 @@ impl HashTable {
         // The rows move to the partition without being copied. We don't change
         // self.mem_used here: the budget counted the rows and the index that is
         // built here with the buffer.
-        let rows = std::mem::take(partition_buffer);
+        spill_state.buffers_mem -= spill_state.buffer_mem(partition_idx);
+        let rows = std::mem::take(&mut spill_state.partition_buffers[partition_idx]);
+        spill_state.buffered_row_bytes -= (0..rows.len())
+            .map(|position| rows.row_bytes(position).len())
+            .sum::<usize>();
         let mut partition = SpilledPartition::new(partition_idx);
         partition.index = BucketIndex::build(&rows)?;
         if self.track_matched {
@@ -7798,10 +7830,12 @@ mod hashtests {
 
     /// Once the maps of a spilled DISTINCT alone take more than the budget,
     /// every insert is over the budget. The buffers are then written together,
-    /// when they hold many rows, not on each insert.
+    /// when they hold many rows, not on each insert, so that a later load of a
+    /// whole partition reads a few large chunks. They wait for rows, not for
+    /// memory, but take only about a chunk each.
     #[test]
     fn test_distinct_whose_maps_pass_the_budget_writes_many_rows_at_a_time() {
-        const KEYS: i64 = 50_000;
+        const KEYS: i64 = 100_000;
         const BUDGET: usize = 4 * 1024;
         let mut ht = table_with_budget(BUDGET);
         let mut metrics = HashJoinMetrics::default();
@@ -7815,8 +7849,17 @@ mod hashtests {
                 }
             }
         };
+        let mut max_buffers_mem = 0;
         for key in 0..KEYS {
             assert!(insert(&mut ht, key), "key {key} is new");
+            if let Some(spill_state) = &ht.spill_state {
+                let buffers_mem: usize = spill_state
+                    .partition_buffers
+                    .iter()
+                    .map(arena_heap_mem)
+                    .sum();
+                max_buffers_mem = max_buffers_mem.max(buffers_mem);
+            }
         }
         for key in 0..KEYS {
             assert!(!insert(&mut ht, key), "key {key} is a duplicate");
@@ -7824,10 +7867,16 @@ mod hashtests {
         let spill_state = ht.spill_state.as_ref().expect("the DISTINCT spilled");
         assert!(distinct_key_places_heap_mem(spill_state) > BUDGET);
         assert!(metrics.spill_chunks > 0);
+        let average_chunk_bytes = metrics.spill_bytes_written / metrics.spill_chunks;
         assert!(
-            metrics.spill_chunks < KEYS as u64 / 100,
-            "{} chunks for {KEYS} keys",
+            average_chunk_bytes >= ROW_CHUNK_BYTES as u64 / 2,
+            "{} chunks of {average_chunk_bytes} bytes on average for {KEYS} keys",
             metrics.spill_chunks
+        );
+        let partition_count = spill_state.partitioning.count;
+        assert!(
+            max_buffers_mem <= partition_count * 2 * ROW_CHUNK_BYTES,
+            "{partition_count} buffers took {max_buffers_mem} bytes"
         );
     }
 
