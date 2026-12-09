@@ -604,28 +604,57 @@ pub fn name_create_index_and_table(
 }
 
 /// `stored`, the stored CREATE TABLE text of a table, changed as `alter`,
-/// an ALTER TABLE statement on the table, changes the table. The result is
-/// the text of PostgreSQL's parse tree of the changed statement. `alter` adds
-/// a column or a constraint, or drops a column. A dropped column takes with it
+/// an ALTER TABLE statement on the table, changes the table. `alter` adds a
+/// column or a constraint, or drops a column. A dropped column takes with it
 /// the FOREIGN KEY constraints of the table on the column, as in PostgreSQL.
+///
+/// The result is `stored` with the text of the new column or constraint
+/// added to its list of columns and constraints, or with the dropped
+/// elements removed. The text is changed and not deparsed from the parse
+/// tree, because the parse tree has the engine names cut to 63 bytes.
 pub fn alter_stored_table(stored: &str, alter: &str) -> Result<String, ParseError> {
     use pg_query::protobuf::{node::Node, AlterTableType, ConstrType};
 
-    let mut table = parse_stored_definition(stored)?;
+    let table = parse_stored_definition(stored)?;
     let Some(Node::CreateStmt(create)) = table
         .protobuf
         .stmts
-        .first_mut()
-        .and_then(|raw| raw.stmt.as_mut())
-        .and_then(|stmt| stmt.node.as_mut())
+        .first()
+        .and_then(|raw| raw.stmt.as_ref())
+        .and_then(|stmt| stmt.node.as_ref())
     else {
         return Err(ParseError::internal_error("not a CREATE TABLE statement"));
     };
-    let alter = parse_stored_definition(alter)?;
-    let Some((pg_query::NodeRef::AlterTableStmt(statement), ..)) =
-        alter.protobuf.nodes().first().cloned()
+    let relation = create
+        .relation
+        .as_ref()
+        .ok_or_else(|| ParseError::internal_error("CREATE TABLE has no table"))?;
+    let (list, elements) = table_element_ranges(stored, relation.location as usize)?;
+    if elements.len() != create.table_elts.len() {
+        return Err(ParseError::internal_error(
+            "the elements of CREATE TABLE do not match its parse tree",
+        ));
+    }
+    let mut texts: Vec<&str> = elements
+        .iter()
+        .map(|range| &stored[range.clone()])
+        .collect();
+
+    let alter_parse = parse_stored_definition(alter)?;
+    let raw = alter_parse
+        .protobuf
+        .stmts
+        .first()
+        .ok_or_else(|| ParseError::internal_error("not an ALTER TABLE statement"))?;
+    let Some(Node::AlterTableStmt(statement)) =
+        raw.stmt.as_ref().and_then(|stmt| stmt.node.as_ref())
     else {
         return Err(ParseError::internal_error("not an ALTER TABLE statement"));
+    };
+    // A statement length of 0 means that the statement runs to the end.
+    let statement_end = match raw.stmt_len {
+        0 => alter.len(),
+        len => (raw.stmt_location + len) as usize,
     };
     let [command] = statement.cmds.as_slice() else {
         return Err(ParseError::internal_error(
@@ -637,15 +666,27 @@ pub fn alter_stored_table(stored: &str, alter: &str) -> Result<String, ParseErro
     };
     match AlterTableType::try_from(command.subtype) {
         Ok(AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint) => {
-            let element = command
-                .def
-                .as_deref()
-                .ok_or_else(|| ParseError::internal_error("ALTER TABLE ADD has nothing to add"))?;
-            create.table_elts.push(element.clone());
+            let start = match command.def.as_deref().and_then(|def| def.node.as_ref()) {
+                Some(Node::ColumnDef(column)) => column.location,
+                Some(Node::Constraint(constraint)) => constraint.location,
+                _ => {
+                    return Err(ParseError::internal_error(
+                        "ALTER TABLE ADD has no column or constraint",
+                    ))
+                }
+            };
+            // The subcommand is the last one of the statement, so the new
+            // element ends where the statement ends.
+            let end = last_token_end(&alter[..statement_end])?;
+            let start = usize::try_from(start)
+                .ok()
+                .filter(|start| *start < end)
+                .ok_or_else(|| ParseError::internal_error("ALTER TABLE ADD has no location"))?;
+            texts.push(&alter[start..end]);
         }
         Ok(AlterTableType::AtDropColumn) => {
             let names_column = |node: &pg_query::protobuf::Node| matches!(&node.node, Some(Node::String(name)) if name.sval == command.name);
-            create.table_elts.retain(|element| match &element.node {
+            let kept = create.table_elts.iter().map(|element| match &element.node {
                 Some(Node::ColumnDef(column)) => column.colname != command.name,
                 Some(Node::Constraint(constraint)) => {
                     constraint.contype != ConstrType::ConstrForeign as i32
@@ -653,6 +694,11 @@ pub fn alter_stored_table(stored: &str, alter: &str) -> Result<String, ParseErro
                 }
                 _ => true,
             });
+            texts = texts
+                .into_iter()
+                .zip(kept.collect::<Vec<_>>())
+                .filter_map(|(text, kept)| kept.then_some(text))
+                .collect();
         }
         _ => {
             return Err(ParseError::internal_error(
@@ -660,10 +706,77 @@ pub fn alter_stored_table(stored: &str, alter: &str) -> Result<String, ParseErro
             ))
         }
     }
-    table
-        .protobuf
-        .deparse(pg_query::DeparseOptions::default())
-        .map_err(|e| ParseError::PgQuery(e.into()))
+    Ok(format!(
+        "{}{}{}",
+        &stored[..list.start],
+        texts.join(", "),
+        &stored[list.end..]
+    ))
+}
+
+/// The byte range of the text between the parentheses of the list of
+/// columns and constraints of a CREATE TABLE statement, and the byte range
+/// of each element of the list, without the commas between them and without
+/// comments. `table` is the offset of the name of the table.
+fn table_element_ranges(
+    sql: &str,
+    table: usize,
+) -> Result<(std::ops::Range<usize>, Vec<std::ops::Range<usize>>), ParseError> {
+    use pg_query::protobuf::Token;
+
+    let scan = pg_query::scan(sql).map_err(|e| ParseError::PgQuery(e.into()))?;
+    let mut tokens = scan.tokens.iter().filter(|token| {
+        token.start as usize > table
+            && token.token != Token::SqlComment as i32
+            && token.token != Token::CComment as i32
+    });
+    let open = tokens
+        .find(|token| token.token == Token::Ascii40 as i32)
+        .ok_or_else(|| ParseError::internal_error("CREATE TABLE has no list of columns"))?;
+    let mut depth = 0usize;
+    let mut elements = Vec::new();
+    let mut element: Option<std::ops::Range<usize>> = None;
+    for token in tokens {
+        let range = token.start as usize..token.end as usize;
+        if token.token == Token::Ascii41 as i32 && depth == 0 {
+            elements.extend(element);
+            return Ok((open.end as usize..range.start, elements));
+        }
+        if token.token == Token::Ascii44 as i32 && depth == 0 {
+            elements.extend(element.take());
+            continue;
+        }
+        if token.token == Token::Ascii40 as i32 {
+            depth += 1;
+        } else if token.token == Token::Ascii41 as i32 {
+            depth -= 1;
+        }
+        element = Some(match element {
+            Some(element) => element.start..range.end,
+            None => range,
+        });
+    }
+    Err(ParseError::internal_error(
+        "the list of columns of CREATE TABLE has no end",
+    ))
+}
+
+/// The offset of the end of the last token of `sql` that is not a comment
+/// or a semicolon.
+fn last_token_end(sql: &str) -> Result<usize, ParseError> {
+    use pg_query::protobuf::Token;
+
+    let scan = pg_query::scan(sql).map_err(|e| ParseError::PgQuery(e.into()))?;
+    scan.tokens
+        .iter()
+        .rev()
+        .find(|token| {
+            token.token != Token::SqlComment as i32
+                && token.token != Token::CComment as i32
+                && token.token != Token::Ascii59 as i32
+        })
+        .map(|token| token.end as usize)
+        .ok_or_else(|| ParseError::internal_error("the statement has no tokens"))
 }
 
 /// The schema, if the statement names one, and the name of the table that
@@ -1419,6 +1532,47 @@ mod tests {
             assert_eq!(alter_stored_table(stored, alter).unwrap(), expected, "{alter}");
         }
         assert!(alter_stored_table(stored, "ALTER TABLE t RENAME COLUMN a TO z").is_err());
+    }
+
+    #[test]
+    fn alter_stored_table_keeps_the_text_as_written() {
+        // The engine name of a type can be longer than the 63 bytes of a
+        // PostgreSQL name, and must stay whole.
+        let long_type = format!("__turso_ns2_{}", "y".repeat(60));
+        let stored = "CREATE TABLE __turso_ns1_t (a int CHECK ((a + 1) * 2 > 0), /* c */ b text)";
+        for (alter, added) in [
+            (
+                format!("ALTER TABLE t ADD COLUMN c {long_type}"),
+                format!("c {long_type}"),
+            ),
+            (
+                "/* x */ ALTER TABLE t ADD COLUMN IF NOT EXISTS c int DEFAULT 1 -- y\n;".to_string(),
+                "c int DEFAULT 1".to_string(),
+            ),
+            (
+                "ALTER TABLE t ADD CONSTRAINT k CHECK (a IN (1, 2)); ALTER TABLE t ADD COLUMN z int"
+                    .to_string(),
+                "CONSTRAINT k CHECK (a IN (1, 2))".to_string(),
+            ),
+        ] {
+            assert_eq!(
+                alter_stored_table(stored, &alter).unwrap(),
+                format!("CREATE TABLE __turso_ns1_t (a int CHECK ((a + 1) * 2 > 0), b text, {added})"),
+                "{alter}"
+            );
+        }
+        assert_eq!(
+            alter_stored_table(stored, "ALTER TABLE t DROP COLUMN a").unwrap(),
+            "CREATE TABLE __turso_ns1_t (b text)"
+        );
+        assert_eq!(
+            alter_stored_table(
+                "CREATE TABLE __turso_ns1_t ()",
+                "ALTER TABLE t ADD COLUMN a int"
+            )
+            .unwrap(),
+            "CREATE TABLE __turso_ns1_t (a int)"
+        );
     }
 
     #[test]
