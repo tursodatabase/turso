@@ -30,7 +30,7 @@ pub(crate) use operators::{register_date_operator_functions, DateOperator};
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, TextOutputFn, Type};
-use turso_core::{Connection, Numeric, Result, Value};
+use turso_core::{Connection, LimboError, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED,
     SQLSTATE_INVALID_DATETIME_FORMAT, SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -265,7 +265,17 @@ fn encode_timestamptz(value: &Value, _params: &[Value]) -> Result<Value> {
     encode_value(DateTime::TimestampTz, value)
 }
 
-fn stored_integer(value: &Value, kind: DateTime) -> Result<i64> {
+/// The integer that a stored date, time or timestamp holds.
+pub(super) fn stored_integer(value: &Value) -> Result<i64> {
+    match value {
+        Value::Numeric(Numeric::Integer(number)) => Ok(*number),
+        other => Err(LimboError::InternalError(format!(
+            "{other} is not a stored integer"
+        ))),
+    }
+}
+
+fn stored_integer_of(value: &Value, kind: DateTime) -> Result<i64> {
     match value {
         Value::Numeric(Numeric::Integer(number)) => Ok(*number),
         other => Err(sqlstate_error(
@@ -365,24 +375,24 @@ fn push_era(text: &mut String, year: i32) {
 }
 
 fn date_output(value: &Value) -> Result<String> {
-    let days = stored_integer(value, DateTime::Date)?;
+    let days = stored_integer_of(value, DateTime::Date)?;
     i32::try_from(days)
         .map(date_text)
         .map_err(|_| not_stored(value, DateTime::Date))
 }
 
 fn time_output(value: &Value) -> Result<String> {
-    time_text(stored_integer(value, DateTime::Time)?)
+    time_text(stored_integer_of(value, DateTime::Time)?)
         .ok_or_else(|| not_stored(value, DateTime::Time))
 }
 
 fn timestamp_output(value: &Value) -> Result<String> {
-    timestamp_text(stored_integer(value, DateTime::Timestamp)?)
+    timestamp_text(stored_integer_of(value, DateTime::Timestamp)?)
         .ok_or_else(|| not_stored(value, DateTime::Timestamp))
 }
 
 fn timestamptz_output(value: &Value) -> Result<String> {
-    timestamptz_text(stored_integer(value, DateTime::TimestampTz)?)
+    timestamptz_text(stored_integer_of(value, DateTime::TimestampTz)?)
         .ok_or_else(|| not_stored(value, DateTime::TimestampTz))
 }
 

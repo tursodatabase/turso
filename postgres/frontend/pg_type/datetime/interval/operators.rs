@@ -3,6 +3,7 @@
 //! `timestamp_pl_interval`, `date_mi_interval`, `timestamp_mi` and the others.
 
 use super::super::arithmetic::date_out_of_range;
+use super::super::stored_integer;
 use super::{
     date_minus_interval, date_plus_interval, date_plus_time, interval_difference, interval_divide,
     interval_justify_days, interval_justify_hours, interval_justify_interval, interval_minus,
@@ -225,15 +226,6 @@ fn int4(value: i64) -> Result<i32> {
             None,
         )
     })
-}
-
-fn stored_integer(value: &Value) -> Result<i64> {
-    match value {
-        Value::Numeric(Numeric::Integer(integer)) => Ok(*integer),
-        other => Err(LimboError::InternalError(format!(
-            "{other} is not an integer"
-        ))),
-    }
 }
 
 fn stored_float(value: &Value) -> Result<f64> {
