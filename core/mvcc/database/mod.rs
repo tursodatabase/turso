@@ -4072,9 +4072,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
             CommitState::Checkpoint { state_machine } => {
                 let step_result = {
                     let mut sm = state_machine.lock();
-                    // Step the checkpoint SM directly so a passive publish retry can return
-                    // `Continue` and yield the commit executor (the `StateMachine` wrapper would
-                    // spin on `Continue` internally and starve pinned readers on the same thread).
                     sm.inner_mut().step(&())
                 };
                 match step_result {
@@ -4800,9 +4797,6 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// (locked) publish durable_txid_max / global_header / schema roots; (unlocked) GC,
     /// CheckpointWal, truncate logical log, TruncateWal.
     blocking_checkpoint_lock: Arc<TursoRwLock>,
-    /// Passive publish drain: set for the brief in-memory publish window so new `begin_tx`
-    /// calls contend out instead of pinning a lifetime checkpoint read guard.
-    checkpoint_publish_in_progress: AtomicBool,
     /// Bumped when a passive checkpoint publishes physical btree roots into the shared schema.
     /// Open transactions compare their captured value and get [`LimboError::SchemaUpdated`].
     schema_generation: AtomicU64,
@@ -5014,7 +5008,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             global_header: Arc::new(RwLock::new(None)),
             backfill_floor: Arc::new(RwLock::new(WalPos::ORIGIN)),
             blocking_checkpoint_lock: Arc::new(TursoRwLock::new()),
-            checkpoint_publish_in_progress: AtomicBool::new(false),
             schema_generation: AtomicU64::new(0),
             checkpoint_in_progress: AtomicBool::new(false),
             checkpoint_full_scan_generation: AtomicU64::new(1),
@@ -8206,20 +8199,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.experimental_mvcc_passive_checkpoint
     }
 
-    /// Try to enter the passive publish window. Returns false if another publish is in flight.
-    pub(crate) fn try_begin_passive_publish_window(&self) -> bool {
-        debug_assert!(self.experimental_mvcc_passive_checkpoint);
-        self.checkpoint_publish_in_progress
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-    }
-
-    /// Release the passive publish drain bit after a successful or failed publish attempt.
-    pub(crate) fn end_passive_publish_window(&self) {
-        self.checkpoint_publish_in_progress
-            .store(false, Ordering::Release);
-    }
-
     pub(crate) fn schema_generation(&self) -> u64 {
         self.schema_generation.load(Ordering::Acquire)
     }
@@ -8496,9 +8475,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Passive leaves them for Finalize `unlink_empty`. Skips `finalized_tx_states`
     /// pruning (checkpoint still does that).
     pub fn gc_incremental(&self, max_chains: usize) -> usize {
-        // Truncate checkpoints hold the write side for the whole pass; pin a read
-        // guard so inline GC cannot race them. Passive checkpoints use the publish
-        // drain bit instead, so skip the lifetime-style pin here.
+        // With the passive checkpoint flag off, hold a read guard so GC cannot
+        // race a blocking checkpoint.
         let _ckpt_guard = if self.experimental_mvcc_passive_checkpoint {
             None
         } else if self.blocking_checkpoint_lock.read() {

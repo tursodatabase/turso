@@ -2100,8 +2100,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 
     /// Apply deferred root-map mutations, advance `durable_txid_max`, and publish the staged
-    /// page-1 header + schema roots. Caller must either hold `blocking_checkpoint_lock` write
-    /// (truncate / explicit passive) or run inside `MvStore::finish_passive_publish_window`.
+    /// page-1 header and schema roots under the blocking checkpoint lock or the clock lock.
     #[spec(
         requires: self.durable_txid_max_new
             >= self.mvstore.durable_txid_max.load(Ordering::SeqCst),
@@ -2158,13 +2157,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         Ok(())
     }
 
-    /// Passive auto-checkpoint publish: clock-ordered apply (no RW lock). Caller must have
-    /// already acquired the publish drain bit via `try_begin_passive_publish_window`.
+    /// Publish a passive checkpoint under the clock lock.
     fn apply_passive_publish_window_ordered(&mut self, materialized_at: WalPos) -> Result<()> {
+        turso_assert!(
+            self.owns_checkpoint_in_progress,
+            "passive publish runs only under the checkpoint owner gate"
+        );
         let mut publish_err = None;
         // SAFETY: `apply_checkpoint_publish_window` mutates only this state machine and the
-        // mvstore. The clock lock excludes concurrent `begin_tx` publication; the publish
-        // drain bit excludes new begins before they reach the clock lock.
+        // mvstore. The clock lock excludes concurrent `begin_tx` publication, and the
+        // checkpoint owner gate asserted above excludes another checkpoint's publish.
         let sm = self as *mut Self;
         self.mvstore.clock.get_timestamp(|ts| {
             // SAFETY: see above. `ts` is this publish's clock timestamp; pass it as the commit ts
@@ -2175,7 +2177,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 publish_err = Some(err);
             }
         });
-        self.mvstore.end_passive_publish_window();
         if let Some(err) = publish_err {
             return Err(err);
         }
@@ -3231,8 +3232,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             CheckpointState::CommitPagerTxn => {
                 inject_transition_yield!(self, CheckpointYieldPoint::BeforePagerCommit);
                 let passive = matches!(self.mode, CheckpointMode::Passive { .. });
-                let passive_auto_publish_retry = passive && !self.update_transaction_state;
-                // Passive: btree commit and publish run off the RW lock (drain bit only).
                 let lock_before_commit = !passive;
                 if lock_before_commit && !self.lock_states.blocking_checkpoint_lock_held {
                     if !self.checkpoint_lock.write() {
@@ -3285,31 +3284,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     }
                 }
                 inject_transition_yield!(self, CheckpointYieldPoint::BeforePublishWindow);
+                let materialized_at = WalPos::from_pair(self.pager.wal_pos());
                 if passive {
-                    if !self.mvstore.try_begin_passive_publish_window() {
-                        if passive_auto_publish_retry {
-                            tracing::debug!(
-                                "passive checkpoint publish contended; yielding for retry"
-                            );
-                            return Ok(TransitionResult::Io(
-                                IOCompletions(Completion::new_yield()),
-                            ));
-                        }
-                        return Err(crate::LimboError::Busy);
-                    }
-                    let materialized_at = WalPos::from_pair(self.pager.wal_pos());
                     self.apply_passive_publish_window_ordered(materialized_at)?;
-                } else if !self.lock_states.blocking_checkpoint_lock_held {
-                    if !self.checkpoint_lock.write() {
-                        return Err(crate::LimboError::Busy);
-                    }
-                    self.lock_states.blocking_checkpoint_lock_held = true;
-                    let materialized_at = WalPos::from_pair(self.pager.wal_pos());
-                    // Blocking holds the lock: SeqCompact applied its deletes+purge directly under
-                    // the contract, so there are no recorded passive deletes to publish (None).
-                    self.apply_checkpoint_publish_window(materialized_at, None)?;
                 } else {
-                    let materialized_at = WalPos::from_pair(self.pager.wal_pos());
+                    turso_assert!(
+                        self.lock_states.blocking_checkpoint_lock_held,
+                        "blocking publish runs only under the blocking checkpoint lock"
+                    );
                     self.apply_checkpoint_publish_window(materialized_at, None)?;
                 }
                 inject_transition_failure!(
