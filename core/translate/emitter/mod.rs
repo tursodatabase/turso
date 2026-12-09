@@ -138,6 +138,61 @@ impl From<bool> for DoubleQuotedDml {
     }
 }
 
+/// A trigger program or a foreign key action program, and what it compiles
+/// with. See [Resolver::enter_other_program].
+pub(super) enum OtherProgram {
+    /// The program of a trigger in `namespace`, named `name`.
+    Trigger {
+        namespace: NamespaceRef,
+        name: String,
+    },
+    /// The program of a foreign key action.
+    FkAction,
+}
+
+/// The state of a [Resolver] that refers to the program that calls a trigger
+/// program or a foreign key action program. See
+/// [Resolver::enter_other_program].
+struct CallerState<'a> {
+    database_scope: Option<DatabaseScopeContext>,
+    expr_to_reg_cache_enabled: bool,
+    expr_to_reg_cache: Vec<CachedExprReg<'a>>,
+    register_columns: HashMap<usize, RegisterColumn>,
+    row_value_subqueries: Rc<SubqueryMap<RowValueSubquery>>,
+    in_subquery_column_types: Rc<SubqueryMap<Vec<ExprType>>>,
+    row_security_role: RoleId,
+    role_is_not_superuser: bool,
+}
+
+/// The [Resolver] that a trigger program or a foreign key action program
+/// compiles with. See [Resolver::enter_other_program].
+pub(super) struct OtherProgramResolver<'r, 'a> {
+    resolver: &'r mut Resolver<'a>,
+    /// The state of the calling program. It is in a [Box], so that it does
+    /// not make the frame of the compilation larger.
+    caller: Box<CallerState<'a>>,
+}
+
+impl<'a> std::ops::Deref for OtherProgramResolver<'_, 'a> {
+    type Target = Resolver<'a>;
+
+    fn deref(&self) -> &Resolver<'a> {
+        self.resolver
+    }
+}
+
+impl<'a> std::ops::DerefMut for OtherProgramResolver<'_, 'a> {
+    fn deref_mut(&mut self) -> &mut Resolver<'a> {
+        self.resolver
+    }
+}
+
+impl Drop for OtherProgramResolver<'_, '_> {
+    fn drop(&mut self) {
+        self.resolver.leave_other_program(&mut self.caller);
+    }
+}
+
 pub struct Resolver<'a> {
     pub(crate) catalog: CatalogContext<'a>,
     pub expr_to_reg_cache_enabled: bool,
@@ -186,8 +241,9 @@ pub struct Resolver<'a> {
     /// The role whose access row-level security limits in the statement being
     /// compiled. Every caller of [`Resolver::new`] says which role it is, so
     /// that compiling a statement as the superuser is a visible choice: the
-    /// engine makes it for the statements it runs on its own behalf and
-    /// inside [`Resolver::as_superuser`].
+    /// engine makes it for the statements it runs on its own behalf and for
+    /// the programs of foreign key actions (see
+    /// [`Resolver::enter_other_program`]).
     pub(crate) row_security_role: RoleId,
     /// Who prepared the statement being compiled: the connection's user or
     /// the engine. Every caller of [`Resolver::new`] says which.
@@ -384,15 +440,116 @@ impl Resolver<'static> {
 }
 
 impl<'a> Resolver<'a> {
-    /// Compiles `f` as for the superuser, so neither privileges nor
-    /// row-level security limit anything, and then restores the role.
-    pub(crate) fn as_superuser<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let role = std::mem::replace(&mut self.row_security_role, RoleId::SUPERUSER);
-        let role_is_not_superuser = std::mem::replace(&mut self.role_is_not_superuser, false);
-        let result = f(self);
-        self.row_security_role = role;
-        self.role_is_not_superuser = role_is_not_superuser;
-        result
+    /// Sets aside the state that refers to the program that calls a trigger
+    /// program or a foreign key action program, before that program compiles,
+    /// and sets the state that `program` compiles with. The program compiles
+    /// with the returned resolver. When that resolver is dropped, also after
+    /// an error, the state of the calling program comes back.
+    ///
+    /// While the program compiles, the state that refers to the calling
+    /// program is empty: its registers, its subquery numbers and the database
+    /// scope of a calling trigger. Thus the program does not depend on the
+    /// place that calls it.
+    ///
+    /// The compilation of nested programs recurses one time for each level
+    /// (see [crate::translate::translate_inner]). This method and
+    /// [Self::leave_other_program] are not generic and not inlined, and the
+    /// state is in a [Box], so that the frames on that path stay small.
+    #[inline(never)]
+    pub(super) fn enter_other_program(
+        &mut self,
+        program: OtherProgram,
+    ) -> OtherProgramResolver<'_, 'a> {
+        // The pattern names each field, with no `..`. Thus a new field does
+        // not compile until its author says if the program can depend on it.
+        let Self {
+            // The database scope of a calling trigger is set aside. The rest
+            // of the catalog is the same for the whole statement.
+            catalog,
+            // These refer to the registers and the subquery numbers of the
+            // calling program, and are set aside.
+            expr_to_reg_cache_enabled,
+            expr_to_reg_cache,
+            register_columns,
+            row_value_subqueries,
+            in_subquery_column_types,
+            // Empty, see the assertion below.
+            self_table_scope,
+            // A foreign key action program compiles as the superuser.
+            row_security_role,
+            role_is_not_superuser,
+            // Only the cached expressions that are set aside use it.
+            query_level: _,
+            // The same for the whole statement.
+            dqs_dml: _,
+            automatic_index: _,
+            defer_foreign_keys: _,
+            #[cfg(feature = "simulator")]
+                subquery_unnesting_mode: _,
+            fk_action_compile_stack: _,
+            query_nesting_depth: _,
+            origin: _,
+        } = self;
+        // A self-table scope is set only while one expression compiles, and
+        // an expression does not fire a trigger or a foreign key action.
+        turso_assert!(
+            self_table_scope.get_mut().is_none(),
+            "a trigger or foreign key action program compiles outside a self-table scope"
+        );
+        let (database_scope, row_security) = match program {
+            // Table names in a trigger body resolve in the database of the
+            // trigger.
+            OtherProgram::Trigger { namespace, name } => (
+                Some(DatabaseScopeContext {
+                    namespace,
+                    kind: "trigger",
+                    object_name: name,
+                }),
+                (*row_security_role, *role_is_not_superuser),
+            ),
+            // Foreign key actions see every row and need no privileges, as in
+            // PostgreSQL, so a cascading delete also removes the rows that
+            // row-level security hides from the role whose delete started it.
+            OtherProgram::FkAction => (None, (RoleId::SUPERUSER, false)),
+        };
+        let caller = Box::new(CallerState {
+            database_scope: std::mem::replace(catalog.database_scope.get_mut(), database_scope),
+            expr_to_reg_cache_enabled: std::mem::replace(expr_to_reg_cache_enabled, false),
+            expr_to_reg_cache: std::mem::take(expr_to_reg_cache),
+            register_columns: std::mem::take(register_columns),
+            row_value_subqueries: std::mem::take(row_value_subqueries),
+            in_subquery_column_types: std::mem::take(in_subquery_column_types),
+            row_security_role: std::mem::replace(row_security_role, row_security.0),
+            role_is_not_superuser: std::mem::replace(role_is_not_superuser, row_security.1),
+        });
+        OtherProgramResolver {
+            resolver: self,
+            caller,
+        }
+    }
+
+    /// Puts back the state that [Self::enter_other_program] set aside. The
+    /// drop of an [OtherProgramResolver] calls it.
+    #[inline(never)]
+    fn leave_other_program(&mut self, caller: &mut CallerState<'a>) {
+        let CallerState {
+            database_scope,
+            expr_to_reg_cache_enabled,
+            expr_to_reg_cache,
+            register_columns,
+            row_value_subqueries,
+            in_subquery_column_types,
+            row_security_role,
+            role_is_not_superuser,
+        } = caller;
+        *self.catalog.database_scope.get_mut() = database_scope.take();
+        self.expr_to_reg_cache_enabled = *expr_to_reg_cache_enabled;
+        self.expr_to_reg_cache = std::mem::take(expr_to_reg_cache);
+        self.register_columns = std::mem::take(register_columns);
+        self.row_value_subqueries = std::mem::take(row_value_subqueries);
+        self.in_subquery_column_types = std::mem::take(in_subquery_column_types);
+        self.row_security_role = *row_security_role;
+        self.role_is_not_superuser = *role_is_not_superuser;
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -607,45 +764,9 @@ impl<'a> Resolver<'a> {
             .and_then(|scope| scope.column_type_str(column))
     }
 
-    /// Like `CatalogContext::with_database_scope`, but for callers that hold `&mut Resolver`
-    /// and need to pass it on mutably to `f` (trigger subprogram compilation
-    /// calls `translate_inner`, which takes `&mut Resolver`, once per trigger
-    /// command). `f` receives the same `&mut Resolver` back so it can keep
-    /// reborrowing it, instead of capturing it from the environment, which
-    /// would fight the mutable borrow this method itself takes.
-    pub(crate) fn with_database_scope_mut<T>(
-        &mut self,
-        namespace: NamespaceRef,
-        kind: &'static str,
-        object_name: String,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        let previous = self
-            .catalog
-            .database_scope
-            .borrow_mut()
-            .replace(DatabaseScopeContext {
-                namespace,
-                kind,
-                object_name,
-            });
-        let result = f(self);
-        *self.catalog.database_scope.borrow_mut() = previous;
-        result
-    }
-
-    /// Restrict table resolution to the trigger's own database while `f` runs.
-    pub(crate) fn with_trigger_scope<T>(
-        &mut self,
-        namespace: NamespaceRef,
-        trigger_name: String,
-        f: impl FnOnce(&mut Self) -> Result<T>,
-    ) -> Result<T> {
-        self.with_database_scope_mut(namespace, "trigger", trigger_name, f)
-    }
-
     /// Restrict table resolution to the view's own database while `f` runs,
-    /// the same way `with_trigger_scope` does for triggers: a persistent
+    /// the same way as for a trigger program (see
+    /// [`Resolver::enter_other_program`]): a persistent
     /// view's unqualified table names resolve within the database the view
     /// lives in, never through a TEMP table that happens to share a source
     /// table's name, matching SQLite's view schema fixer.

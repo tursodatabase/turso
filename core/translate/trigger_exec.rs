@@ -5,7 +5,7 @@ use crate::schema::{BTreeTable, Column, Trigger};
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
 use crate::translate::emitter::new_values::emit_converted_value;
-use crate::translate::emitter::RegisterColumn;
+use crate::translate::emitter::{OtherProgram, RegisterColumn};
 use crate::translate::expr::WalkControl;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::select::translate_select;
@@ -541,10 +541,6 @@ fn execute_trigger_commands(
     } else {
         namespace
     };
-    // `resolver` is reborrowed as `&mut Resolver` on every trigger command
-    // below (`translate_inner` needs it), so the scope closure takes
-    // `resolver` as a parameter rather than capturing the outer binding -
-    // see `Resolver::with_database_scope_mut`.
     subprogram_builder.prologue();
     // Whether any command of the trigger body may raise an ABORT. SQLite
     // codes a trigger body with the firing statement as its top-level parse,
@@ -553,7 +549,13 @@ fn execute_trigger_commands(
     // body cannot abort does not make the firing statement use a statement
     // journal.
     let mut body_may_abort = false;
-    resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
+    {
+        // The state of the caller comes back at the end of the block, also
+        // after an error.
+        let mut resolver = resolver.enter_other_program(OtherProgram::Trigger {
+            namespace: trigger_namespace,
+            name: trigger.name.clone(),
+        });
         for command in trigger.commands.iter() {
             if let Some((column, value)) =
                 trigger_assignment(command, resolver.catalog.dialect.as_ref())
@@ -565,7 +567,7 @@ fn execute_trigger_commands(
                     &column,
                     value,
                     &subprogram_ctx,
-                    resolver,
+                    &resolver,
                     &mut subprogram_builder,
                     connection,
                 )?;
@@ -580,7 +582,7 @@ fn execute_trigger_commands(
             subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
             translate_inner(
                 stmt,
-                resolver,
+                &mut resolver,
                 &mut subprogram_builder,
                 connection,
                 "trigger subprogram",
@@ -596,8 +598,7 @@ fn execute_trigger_commands(
                 subprogram_builder.emit_insn(Insn::ResetCount);
             }
         }
-        Ok(())
-    })?;
+    }
     subprogram_builder.epilogue(resolver.schema());
     if body_may_abort {
         program.mark_may_abort();

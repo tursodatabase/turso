@@ -7,7 +7,7 @@ use crate::alloc::StatementAllocationSite;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
     delete::{emit_fk_child_decrement_for_key, emit_fk_child_decrement_on_delete},
-    emit_columns_and_dependencies,
+    emit_columns_and_dependencies, OtherProgram,
 };
 use crate::translate::expr::{emit_constraint_values_output, emit_stored_column, BindScope};
 use crate::translate::plan::ColumnMask;
@@ -1589,19 +1589,19 @@ fn emit_fk_action_subprogram(
             .set_writes_stored_values(ctx.new_key_is_stored);
         let entry = compile_stack.push(foreign_key, parent_change);
         subprogram_builder.prologue();
-        // Foreign-key actions see every row and need no privileges, as in
-        // PostgreSQL, so a cascading delete also removes the rows that
-        // row-level security hides from the role whose delete started it.
-        resolver.as_superuser(|resolver| {
+        {
+            // The state of the caller comes back at the end of the block,
+            // also after an error.
+            let mut resolver = resolver.enter_other_program(OtherProgram::FkAction);
             translate_inner(
                 stmt,
-                resolver,
+                &mut resolver,
                 &mut subprogram_builder,
                 connection,
                 description,
                 &BindScope::default(),
-            )
-        })?;
+            )?;
+        }
         subprogram_builder.epilogue(resolver.schema());
         let built = build_program(subprogram_builder, connection, true, description)?;
         let prepared = built.prepared().clone();

@@ -957,7 +957,7 @@ mod tests {
     use crate::schema::Schema;
     use crate::security::policy::RowPolicy;
     use crate::security::roles::RoleId;
-    use crate::translate::emitter::{DoubleQuotedDml, Resolver};
+    use crate::translate::emitter::{DoubleQuotedDml, OtherProgram, Resolver};
     use crate::{DatabaseCatalog, Qualifiers, RwLock, SymbolTable};
 
     /// A dialect in which every table of a schema with dialect schema state
@@ -1148,13 +1148,15 @@ mod tests {
     /// Foreign-key actions see every row, as in PostgreSQL, so a cascading
     /// delete also removes the rows that row-level security hides.
     #[test]
-    fn row_security_limits_nothing_compiled_as_superuser() {
+    fn row_security_limits_nothing_in_a_foreign_key_action() {
         let (main, alice) = main_schema_with_role_alice();
         with_resolver(&main, FxHashMap::default(), alice, |resolver| {
             let root = NamespaceRef::root_of(crate::MAIN_DB_ID);
 
-            let inside = resolver
-                .as_superuser(|resolver| policy(resolver, root, "documents", Command::Delete));
+            let inside = {
+                let resolver = resolver.enter_other_program(OtherProgram::FkAction);
+                policy(&resolver, root, "documents", Command::Delete)
+            };
 
             assert_eq!(inside, Policy::Allow);
             assert_eq!(

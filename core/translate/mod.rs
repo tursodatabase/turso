@@ -337,41 +337,6 @@ pub(crate) fn build_program(
 /// `root` is the scope that the statement starts from.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
 pub fn translate_inner(
-    stmt: Box<ast::Stmt>,
-    resolver: &mut Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<Connection>,
-    input: &str,
-    root: &BindScope,
-) -> Result<()> {
-    // Subqueries are numbered per program, and a trigger body or foreign-key
-    // action is compiled into a program of its own with the resolver of the
-    // statement that fires it. So the same number can name a subquery of
-    // each, and the statement's row-value and IN subqueries are set aside while
-    // another statement is compiled. Only such a subprogram has a caller. The
-    // resolver of each other statement is new and has nothing to set aside,
-    // and a set-aside for it allocates two empty maps for each prepare.
-    let callers_subqueries = program.flags.is_subprogram().then(|| {
-        (
-            std::mem::take(&mut resolver.row_value_subqueries),
-            std::mem::take(&mut resolver.in_subquery_column_types),
-        )
-    });
-    let result = translate_statement(stmt, resolver, program, connection, input, root);
-    if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
-        resolver.row_value_subqueries = row_value_subqueries;
-        resolver.in_subquery_column_types = in_subquery_column_types;
-    }
-    result
-}
-
-/// Translates one statement for [translate_inner], its only caller. The
-/// compilation of nested triggers and foreign key actions recurses through
-/// [translate_inner] one time for each level. This function is always
-/// inlined: in some builds, LLVM did not inline it, and the two frames
-/// together were more than twice as large as the one frame.
-#[inline(always)]
-fn translate_statement(
     mut stmt: Box<ast::Stmt>,
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
@@ -578,7 +543,7 @@ fn check_tx_read_only(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Translates a DELETE for [translate_statement]. This function is not
+/// Translates a DELETE for [translate_inner]. This function is not
 /// inlined, so that its stack frame has only the values of a DELETE.
 #[inline(never)]
 fn translate_delete_statement(
@@ -634,7 +599,7 @@ fn plan_delete_statement(
     )
 }
 
-/// Translates an INSERT for [translate_statement]. This function is not
+/// Translates an INSERT for [translate_inner]. This function is not
 /// inlined, so that its stack frame has only the values of an INSERT.
 #[inline(never)]
 fn translate_insert_statement(
@@ -671,7 +636,7 @@ fn translate_insert_statement(
     )
 }
 
-/// Translates an UPDATE for [translate_statement]. This function is not
+/// Translates an UPDATE for [translate_inner]. This function is not
 /// inlined, so that its stack frame has only the values of an UPDATE.
 #[inline(never)]
 fn translate_update_statement(
@@ -708,7 +673,7 @@ fn plan_update_statement(
     plan_update(update, resolver, program, connection, root)
 }
 
-/// Translates a SELECT for [translate_statement]. This function is not
+/// Translates a SELECT for [translate_inner]. This function is not
 /// inlined, so that its stack frame has only the values of a SELECT.
 #[inline(never)]
 fn translate_select_statement(
@@ -733,9 +698,9 @@ fn translate_select_statement(
 }
 
 /// Translates the statements that are not a DELETE, an INSERT, an UPDATE or
-/// a SELECT, for [translate_statement]. This function is not inlined, so that
+/// a SELECT, for [translate_inner]. This function is not inlined, so that
 /// the values of these statements are not in the stack frame of
-/// [translate_statement].
+/// [translate_inner].
 #[inline(never)]
 fn translate_other_statement(
     stmt: Box<ast::Stmt>,
@@ -1055,7 +1020,7 @@ fn translate_other_statement(
         | ast::Stmt::Insert { .. }
         | ast::Stmt::Update(_)
         | ast::Stmt::Select(_) => {
-            unreachable!("translate_statement translates DELETE, INSERT, UPDATE and SELECT")
+            unreachable!("translate_inner translates DELETE, INSERT, UPDATE and SELECT")
         }
     };
     Ok(())
