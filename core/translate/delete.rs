@@ -230,7 +230,7 @@ pub fn emit_delete_of_dropped_table(
         // statement counted violations for the keys of this table, and only
         // its rows from a time with foreign keys off stand in the way.
         if is_referenced {
-            let cursor_id = open_read_table(program, &btree, namespace.database_id);
+            let cursor_id = open_read_table(program, &btree, namespace.database_id, None)?;
             let is_empty = program.allocate_label();
             program.emit_insn(Insn::Rewind {
                 cursor_id,
