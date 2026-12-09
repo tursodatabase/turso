@@ -61,7 +61,7 @@ impl IntegerType {
         }
     }
 
-    fn out_of_range(self) -> turso_core::LimboError {
+    pub(super) fn out_of_range(self) -> turso_core::LimboError {
         sqlstate_error(
             SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
             format!("{} out of range", self.sql_name()),

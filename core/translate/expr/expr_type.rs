@@ -1189,12 +1189,15 @@ pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> Ca
     if column.ty_str.is_empty() {
         return CastSource::Unnamed;
     }
-    CastSource::Typed(type_ref_of_name(
-        &column.ty_str,
-        column.array_dimensions(),
-        column_modifiers(column),
-        schema,
-    ))
+    CastSource::Typed(
+        type_ref_of_name(
+            &column.ty_str,
+            column.array_dimensions(),
+            column_modifiers(column),
+            schema,
+        ),
+        None,
+    )
 }
 
 /// The source of a value that is the result of `expr`, as a dialect sees it.
@@ -1205,17 +1208,26 @@ pub(crate) fn cast_source_of(expr: &ast::Expr, env: &TypeEnv, schema: &Schema) -
     if is_parameter && matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
         return CastSource::Untyped;
     }
-    dialect_cast_source(ty, schema)
+    let mut source = dialect_cast_source(ty, schema);
+    if let (CastSource::Typed(_, dialect_type), TypeEnv::Statement { tables, resolver }) =
+        (&mut source, env)
+    {
+        *dialect_type = crate::translate::expr::expr_dialect_type(expr, *tables, resolver);
+    }
+    source
 }
 
 /// The type of a cast operand as a dialect sees it.
 pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
     let typed = |identity, array_dimensions| {
-        CastSource::Typed(TypeRef {
-            identity,
-            array_dimensions,
-            modifiers: Vec::new(),
-        })
+        CastSource::Typed(
+            TypeRef {
+                identity,
+                array_dimensions,
+                modifiers: Vec::new(),
+            },
+            None,
+        )
     };
     let named = |name: &str| typed(TypeIdentity::Name(name.to_string()), 0);
     match without_domain(ty, schema) {
@@ -1233,7 +1245,7 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
             element,
             dimensions,
         } => match dialect_cast_source(*element, schema) {
-            CastSource::Typed(element) => typed(element.identity, dimensions),
+            CastSource::Typed(element, _) => typed(element.identity, dimensions),
             other => other,
         },
         _ => CastSource::Unnamed,

@@ -21,6 +21,7 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 mod checks;
+mod typing;
 
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
@@ -36,6 +37,7 @@ pub use catalog::{
     TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
+pub use typing::{DialectTyping, FunctionInfo, Volatility};
 
 use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
@@ -495,6 +497,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// The decisions of the dialect to accept or refuse a statement. A
     /// dialect that implements [DialectChecks] itself returns `self`.
     fn checks(&self) -> &dyn DialectChecks;
+
+    /// How the dialect types expressions. A dialect that implements
+    /// [DialectTyping] itself returns `self`.
+    fn typing(&self) -> &dyn DialectTyping;
 
     /// The id of the role named `name`, case-sensitively, when the dialect
     /// stores roles. A dialect without roles has none, so a connection can
@@ -1202,7 +1208,9 @@ pub enum CastContext {
 pub enum CastSource {
     /// A string literal or a parameter. Its type comes from where it is used.
     Untyped,
-    Typed(TypeRef),
+    /// A value of a known type, and the type the dialect assigns to it when
+    /// the dialect typed the expression of the value.
+    Typed(TypeRef, Option<ast::DialectType>),
     /// A value that nothing declares a type for, such as NULL.
     Unnamed,
 }

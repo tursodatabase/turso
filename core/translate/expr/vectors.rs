@@ -71,7 +71,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         }
         Expr::DoublyQualified(..) => 1,
         Expr::Exists(_) => 1, // EXISTS returns a single boolean value (0 or 1)
-        Expr::FunctionCall { args, .. } => {
+        Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
             for arg in args.iter() {
                 let evs_arg = expr_vector_size(arg)?;
                 if evs_arg != 1 {
@@ -137,7 +137,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             }
             1
         }
-        Expr::Literal(_) => 1,
+        Expr::Literal(_) | Expr::TypedConst { .. } => 1,
         Expr::Name(_) => 1,
         Expr::NotNull(expr) => {
             let evs_expr = expr_vector_size(expr)?;

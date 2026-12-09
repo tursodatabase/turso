@@ -5597,6 +5597,7 @@ impl TryClone for FromClauseSubquery {
             plan: self.plan.clone(),
             columns: self.columns.try_clone()?,
             column_types: self.column_types.clone(),
+            dialect_column_types: self.dialect_column_types.clone(),
             renamed_columns: self.renamed_columns.clone(),
             parenthesized_join_columns: self.parenthesized_join_columns.clone(),
             result_columns_start_reg: self.result_columns_start_reg,
@@ -7476,6 +7477,9 @@ pub struct FromClauseSubquery {
     /// Computing it on each reference would walk every nested subquery again,
     /// which takes exponential time in the nesting depth.
     pub(crate) column_types: Vec<ExprType>,
+    /// The type the dialect assigns to each column, computed once when the
+    /// subquery is planned, for the same reason as `column_types`.
+    pub(crate) dialect_column_types: Vec<Option<crate::ast::DialectType>>,
     /// The columns whose name is not the name that the query gave them. It
     /// is empty for a parenthesized join, whose `parenthesized_join_columns`
     /// keep the names.
@@ -10086,6 +10090,10 @@ mod tests {
         }
 
         fn checks(&self) -> &dyn crate::dialect::DialectChecks {
+            &DialectThatCannotParse
+        }
+
+        fn typing(&self) -> &dyn crate::dialect::DialectTyping {
             &DialectThatCannotParse
         }
     }

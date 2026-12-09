@@ -1,0 +1,186 @@
+use turso_pg::{Connection, DatabaseOpts, OpenFlags};
+
+fn connect() -> Connection {
+    let (_io, db) =
+        turso_pg::open_database(":memory:", None, OpenFlags::default(), DatabaseOpts::new())
+            .unwrap();
+    let conn = Connection::connect(&db).unwrap();
+    conn.execute("CREATE TABLE t (n int4)").unwrap();
+    conn
+}
+
+/// The instructions of `sql`, one per line.
+fn program(conn: &Connection, sql: &str) -> Vec<String> {
+    let statement = conn.inner().prepare(sql).unwrap();
+    statement
+        .get_program()
+        .insns
+        .iter()
+        .map(|insn| format!("{insn:?}"))
+        .collect()
+}
+
+/// Asserts that `sql` runs int4mul once and no cast. Casting an int4 to int4
+/// emits no cast, as in PostgreSQL. Untyped, `*` also runs int4mul, so the
+/// missing cast is what shows the expression was typed.
+fn assert_typed(conn: &Connection, sql: &str) {
+    let program = program(conn, sql);
+    let functions: Vec<&String> = program
+        .iter()
+        .filter(|insn| insn.starts_with("Function"))
+        .collect();
+    assert_eq!(functions.len(), 1, "{sql}: {program:#?}");
+    assert!(functions[0].contains("int4mul"), "{sql}: {program:#?}");
+    assert!(
+        !program.iter().any(|insn| insn.starts_with("TypeConversion")
+            || insn.starts_with("Cast")
+            || insn.starts_with("ConvertToType")),
+        "{sql}: {program:#?}"
+    );
+}
+
+#[test]
+fn typed_integer_expression_runs_only_the_function_of_its_operator() {
+    assert_typed(&connect(), "SELECT n::int4 * 2 FROM t");
+}
+
+#[test]
+fn column_of_a_subquery_has_the_type_of_its_expression() {
+    let conn = connect();
+    assert_typed(&conn, "SELECT x::int4 * 2 FROM (SELECT n AS x FROM t) s");
+    assert_typed(&conn, "SELECT x::int4 FROM (SELECT n * 2 AS x FROM t) s");
+    assert_typed(
+        &conn,
+        "SELECT y::int4 FROM (SELECT x * 2 AS y FROM (SELECT n AS x FROM t) s) u",
+    );
+}
+
+#[test]
+fn column_of_a_cte_has_the_type_of_its_expression() {
+    assert_typed(
+        &connect(),
+        "WITH c AS (SELECT n AS x FROM t) SELECT x::int4 * 2 FROM c",
+    );
+}
+
+/// The names of the functions that `sql` runs, in program order.
+fn function_calls(conn: &Connection, sql: &str) -> Vec<String> {
+    program(conn, sql)
+        .into_iter()
+        .filter(|insn| insn.starts_with("Function"))
+        .collect()
+}
+
+#[test]
+fn compound_of_one_type_converts_nothing() {
+    let conn = connect();
+    assert_typed(&conn, "SELECT n FROM t UNION ALL SELECT n::int4 * 2 FROM t");
+}
+
+#[test]
+fn compound_converts_each_select_to_the_common_type() {
+    let conn = connect();
+    // The common type of int4 and int8 is int8, so n runs int48.
+    let sql = "SELECT n FROM t UNION ALL SELECT 2147483648";
+    let functions = function_calls(&conn, sql);
+    assert_eq!(functions.len(), 1, "{functions:#?}");
+    assert!(functions[0].contains("int48"), "{functions:#?}");
+    // The common type of the first two SELECTs is int4. The third makes it
+    // int8, which converts both n and 1.
+    let sql = "SELECT n FROM t UNION ALL SELECT 1 UNION ALL SELECT 2147483648";
+    let functions = function_calls(&conn, sql);
+    assert_eq!(functions.len(), 2, "{functions:#?}");
+    assert!(
+        functions.iter().all(|insn| insn.contains("int48")),
+        "{functions:#?}"
+    );
+}
+
+#[test]
+fn values_converts_each_row_to_the_common_type() {
+    let conn = connect();
+    let sql = "SELECT x FROM (VALUES (1), (2147483648)) v(x)";
+    let program = program(&conn, sql);
+    assert!(
+        program.iter().any(|insn| insn.contains("int48")),
+        "{program:#?}"
+    );
+}
+
+#[test]
+fn assignment_converts_to_the_column_type_with_its_cast() {
+    let conn = connect();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    for sql in [
+        "INSERT INTO t VALUES (2147483648)",
+        "INSERT INTO t SELECT 2147483648",
+        "UPDATE t SET n = 2147483648",
+    ] {
+        let calls = function_calls(&conn, sql);
+        assert_eq!(calls.len(), 1, "{sql}: {calls:#?}");
+        assert!(calls[0].contains("int84"), "{sql}: {calls:#?}");
+        let error = conn.execute(sql).unwrap_err().to_string();
+        assert!(error.contains("integer out of range"), "{sql}: {error}");
+    }
+}
+
+#[test]
+fn column_of_a_compound_subquery_has_the_common_type() {
+    let conn = connect();
+    // n runs int48 in the subquery, and x is int8 outside it.
+    let sql = "SELECT x * 2 FROM (SELECT n AS x FROM t UNION ALL SELECT 2147483648) s";
+    let calls = function_calls(&conn, sql);
+    assert_eq!(calls.len(), 2, "{calls:#?}");
+    assert!(
+        calls[0].contains("int48") || calls[1].contains("int48"),
+        "{calls:#?}"
+    );
+    assert!(
+        calls.iter().any(|insn| insn.contains("int84mul")),
+        "{calls:#?}"
+    );
+}
+
+#[test]
+fn cast_functions_run_only_in_typed_calls() {
+    // PostgreSQL has no functions named int48 or i2toi4: the casts run them by
+    // oid, and SQL can't call them by these names.
+    let conn = connect();
+    assert!(conn.execute("SELECT int48(5)").is_err());
+    assert!(conn.execute("SELECT i2toi4(3)").is_err());
+}
+
+#[test]
+fn column_and_cast_of_a_type_name_alias_are_typed() {
+    // bigint and smallint are the names that tursopg registers for int8 and
+    // int2. The typer finds them by these names.
+    let conn = connect();
+    conn.execute("CREATE TABLE b (x bigint, s smallint)")
+        .unwrap();
+    for (sql, function) in [
+        ("SELECT x * 2 FROM b", "int84mul"),
+        ("SELECT s * s FROM b", "int2mul"),
+        ("SELECT n::bigint * x FROM t, b", "int8mul"),
+    ] {
+        let calls = function_calls(&conn, sql);
+        assert!(
+            calls.iter().any(|insn| insn.contains(function)),
+            "{sql}: {calls:#?}"
+        );
+    }
+}
+
+#[test]
+fn column_of_a_type_that_tursopg_does_not_have_is_refused() {
+    let conn = connect();
+    for ty in ["money", "point", "xml", "bit", "regproc"] {
+        let error = conn
+            .execute(format!("CREATE TABLE u (v {ty})"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("unsupported PostgreSQL type: {ty}")),
+            "{ty}: {error}"
+        );
+    }
+}

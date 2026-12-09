@@ -8042,7 +8042,7 @@ fn is_serial_type(pg_type: &str) -> bool {
 /// built-in Turso type exists, otherwise returns the base SQLite type.
 /// For array types (e.g. `INTEGER[]`, `_int4`), returns the base scalar type
 /// with `array_dimensions > 0` so native Turso arrays are used.
-// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand, and lowers types Turso does not have to another type: money to REAL; point, bit and xml to TEXT; oid and the reg types to INTEGER. A pg_type lookup replaces this.
+// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand. A pg_type lookup replaces this.
 pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
     // Check for array types first
     if pg_type.ends_with("[]") || (pg_type.starts_with('_') && !is_mangled_name(pg_type)) {
@@ -8114,16 +8114,16 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "CIDR" => "cidr".into(),
         "MACADDR" => "macaddr".into(),
         "MACADDR8" => "macaddr8".into(),
-        "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" => "TEXT".into(),
-        "XML" | "TSVECTOR" | "TSQUERY" => "TEXT".into(),
-        "MONEY" => "REAL".into(),
-        "BIT" | "VARBIT" => "TEXT".into(),
+        // tursopg has no type of its own for these, and a column stored as
+        // another type would have the wrong type.
+        "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" | "XML" | "TSVECTOR"
+        | "TSQUERY" | "MONEY" | "BIT" | "VARBIT" => return None,
         "OID" => "oid".into(),
         "NAME" => "name".into(),
         "REGCLASS" => "regclass".into(),
         "REGTYPE" => "regtype".into(),
         "REGPROC" | "REGPROCEDURE" | "REGOPER" | "REGOPERATOR" | "REGCONFIG" | "REGDICTIONARY"
-        | "REGNAMESPACE" | "REGROLE" => "INTEGER".into(),
+        | "REGNAMESPACE" | "REGROLE" => return None,
 
         // Unknown types pass through as-is (e.g. user-defined enums).
         // The custom type system will validate at CREATE TABLE time.
@@ -15279,7 +15279,6 @@ mod tests {
     fn fail_closed_column_type_modifiers() {
         assert_not_supported("CREATE TABLE t (a timestamp(3))", "a type modifier");
         assert_not_supported("CREATE TABLE t (a time(0))", "a type modifier");
-        assert_not_supported("CREATE TABLE t (a bit(8))", "a type modifier");
         assert_not_supported(
             "ALTER TABLE t ADD COLUMN a timestamptz(0)",
             "a type modifier",

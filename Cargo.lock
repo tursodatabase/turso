@@ -7448,6 +7448,7 @@ dependencies = [
  "chrono",
  "hex",
  "parking_lot",
+ "pg_query",
  "rustc-hash 2.1.1",
  "ryu",
  "serde",
@@ -7460,7 +7461,9 @@ dependencies = [
  "turso_macros",
  "turso_parser",
  "turso_pg_catalog",
+ "turso_pg_client",
  "turso_pg_parser",
+ "turso_pg_typing",
  "turso_sqlite",
 ]
 
@@ -7578,6 +7581,14 @@ dependencies = [
  "turso_pg_catalog",
  "twox-hash",
  "zerocopy",
+]
+
+[[package]]
+name = "turso_pg_typing"
+version = "0.9.0-pre.9"
+dependencies = [
+ "turso_ast",
+ "turso_pg_catalog",
 ]
 
 [[package]]

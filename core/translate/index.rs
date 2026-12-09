@@ -458,7 +458,7 @@ pub(crate) fn check_index_key_column_type(
 ) -> crate::Result<()> {
     let schema = catalog.schema();
     // A column without a declared type holds values of any type.
-    let CastSource::Typed(base_type) =
+    let CastSource::Typed(base_type, _) =
         dialect_cast_source(column_type(column, table.is_strict, schema), schema)
     else {
         return Ok(());

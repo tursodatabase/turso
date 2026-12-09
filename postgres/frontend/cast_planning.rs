@@ -120,7 +120,7 @@ fn check_enum_cast(
     if context == CastContext::Implicit {
         return Ok(());
     }
-    let CastSource::Typed(source) = source() else {
+    let CastSource::Typed(source, _) = source() else {
         return Ok(());
     };
     let (source_enum, target_enum) = (enum_type(&source), enum_type(target));
@@ -194,7 +194,7 @@ fn numeric_to_domain_base(source: &dyn Fn() -> CastSource, target: &TypeRef) -> 
     if !type_def.is_domain || target.array_dimensions > 0 {
         return None;
     }
-    let CastSource::Typed(source) = source() else {
+    let CastSource::Typed(source, _) = source() else {
         return None;
     };
     let source = match cast_rule(&source, NamePlace::Value) {
@@ -298,7 +298,7 @@ pub(crate) fn check_condition_type(
 /// that CREATE TYPE made. The engine decides the casts of these types, and
 /// PostgreSQL has no cast of them to boolean. Returns None for other types.
 fn type_without_boolean_cast(source: &CastSource) -> Option<String> {
-    let CastSource::Typed(ty) = source else {
+    let CastSource::Typed(ty, _) = source else {
         return None;
     };
     // FIXME(pg-catalog): pg_cast has no cast to boolean from an array or an enum. Its casts to boolean are only from integer and jsonb, and both casts are explicit. The engine casts arrays and enums by its own rules, so this code hand-codes that pg_cast has no such row. Array and enum types in pg_type, with their pg_cast rows, let `table_cast` decide these casts.
@@ -383,7 +383,7 @@ fn table_cast(
     let (source, context) = match source() {
         // A string literal or a parameter takes the input of the target type.
         CastSource::Untyped => (Text, CastContext::Explicit),
-        CastSource::Typed(source) => match cast_rule(&source, NamePlace::Value)? {
+        CastSource::Typed(source, _) => match cast_rule(&source, NamePlace::Value)? {
             CastRule::Table(cast_type) => {
                 source_is_a_guess = matches!(
                     &source.identity,
@@ -440,7 +440,7 @@ fn is_engine_named(target: &TypeRef, place: NamePlace) -> bool {
 
 fn is_numeric(source: CastSource) -> bool {
     match source {
-        CastSource::Typed(source) => {
+        CastSource::Typed(source, _) => {
             source.array_dimensions == 0
                 && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.stored_name() == "numeric")
         }
@@ -450,7 +450,7 @@ fn is_numeric(source: CastSource) -> bool {
 
 fn is_time_type(source: CastSource) -> bool {
     match source {
-        CastSource::Typed(source) => {
+        CastSource::Typed(source, _) => {
             source.array_dimensions == 0
                 && matches!(&source.identity, TypeIdentity::Registered(type_def)
                     if matches!(type_def.stored_name(), "date" | "timestamp" | "timestamptz" | "interval"))
@@ -461,7 +461,7 @@ fn is_time_type(source: CastSource) -> bool {
 
 fn is_jsonb(source: CastSource) -> bool {
     match source {
-        CastSource::Typed(source) => {
+        CastSource::Typed(source, _) => {
             source.array_dimensions == 0
                 && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.stored_name() == "jsonb")
         }

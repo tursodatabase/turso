@@ -666,6 +666,14 @@ impl<'a> Resolver<'a> {
         self.catalog.resolve_function(func_name, arg_count)
     }
 
+    pub fn resolve_function_id(
+        &self,
+        function: ast::FunctionId,
+        arg_count: usize,
+    ) -> Result<Func, LimboError> {
+        self.catalog.resolve_function_id(function, arg_count)
+    }
+
     pub(crate) fn enable_expr_to_reg_cache(&mut self) {
         self.expr_to_reg_cache_enabled = true;
     }
@@ -1946,7 +1954,11 @@ pub(crate) fn emit_limit_counter(
     resolver: &Resolver,
 ) -> Result<()> {
     match limit {
-        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
+        Expr::Literal(Literal::Numeric(n))
+        | Expr::TypedConst {
+            value: Literal::Numeric(n),
+            ..
+        } => match parse_numeric_literal(n)? {
             crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
                 program.add_comment(program.offset(), "LIMIT counter");
                 program.emit_insn(Insn::Integer {
@@ -1998,7 +2010,11 @@ pub(crate) fn emit_offset_counter(
     resolver: &Resolver,
 ) -> Result<usize> {
     match offset {
-        Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
+        Expr::Literal(Literal::Numeric(n))
+        | Expr::TypedConst {
+            value: Literal::Numeric(n),
+            ..
+        } => match parse_numeric_literal(n)? {
             crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
                 program.emit_insn(Insn::Integer {
                     value,

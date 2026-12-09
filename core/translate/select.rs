@@ -149,9 +149,18 @@ fn insert_value_sources(
         crate::translate::plan::OutputColumnNames::AsWritten,
         resolver,
     )?;
+    let dialect_types = crate::translate::plan::query_dialect_column_types(plan, resolver)?;
     Ok(types
         .into_iter()
-        .map(|ty| crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema()))
+        .zip(dialect_types)
+        .map(|(ty, dialect_type)| {
+            let mut source =
+                crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema());
+            if let crate::dialect::CastSource::Typed(_, source_dialect_type) = &mut source {
+                *source_dialect_type = dialect_type;
+            }
+            source
+        })
         .collect())
 }
 
@@ -1490,7 +1499,12 @@ fn finish_select_plan(
 // as 0. Turso does not fold LIMIT, so only the literal 0 counts. Constant
 // folding in the planner would replace this check.
 fn limit_is_not_positive_constant(limit: &Expr, resolver: &Resolver<'_>) -> bool {
-    if let Expr::Literal(ast::Literal::Numeric(value)) = limit {
+    if let Expr::Literal(ast::Literal::Numeric(value))
+    | Expr::TypedConst {
+        value: ast::Literal::Numeric(value),
+        ..
+    } = limit
+    {
         return value.parse::<i64>().is_ok_and(|value| value <= 0);
     }
     !limit.is_constant(resolver)

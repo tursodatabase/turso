@@ -14,6 +14,19 @@ impl OpenOptions {
         self.native_extensions.functions.push(Arc::new(function));
         self
     }
+
+    /// Registers `function` under the dialect's function id `id`, for the
+    /// typed calls of that id. A call by name does not find it.
+    pub fn extension_function_by_id(
+        mut self,
+        id: crate::ast::FunctionId,
+        function: ExternalFunc,
+    ) -> Self {
+        self.native_extensions
+            .functions_by_id
+            .push((id, Arc::new(function)));
+        self
+    }
 }
 
 impl ExternalFunc {

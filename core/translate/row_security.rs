@@ -1025,6 +1025,10 @@ mod tests {
             &DialectThatCannotParse
         }
 
+        fn typing(&self) -> &dyn crate::dialect::DialectTyping {
+            &DialectThatCannotParse
+        }
+
         fn table_rls_enabled(&self, schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {
             schema.dialect_schema.is_some()
         }

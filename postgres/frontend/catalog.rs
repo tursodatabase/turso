@@ -15,7 +15,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, Visibility, Volatility,
+        POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -25,9 +26,9 @@ use turso_core::{
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, Func, IOResult,
-    LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc, Statement,
-    Value, WalkControl, MAIN_DB_ID,
+    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, DialectTyping, Func,
+    IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc,
+    Statement, Value, WalkControl, MAIN_DB_ID,
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
@@ -744,6 +745,75 @@ impl Dialect for PostgresDialect {
     fn checks(&self) -> &dyn DialectChecks {
         self
     }
+
+    fn typing(&self) -> &dyn DialectTyping {
+        self
+    }
+}
+
+impl DialectTyping for PostgresDialect {
+    fn type_expr(
+        &self,
+        expr: &mut turso_core::ast::Expr,
+        context: &dyn turso_core::ast::TypingContext,
+    ) -> Result<()> {
+        crate::typing_hook::type_expr(expr, context);
+        Ok(())
+    }
+
+    fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
+        // The typer takes each function of a typed call from
+        // pg_operator.oprcode or pg_cast.castfunc, so pg_proc has it.
+        let row = turso_pg_catalog::PgProc::by_oid(function.0)
+            .expect("the function of a typed call is a pg_proc row");
+        FunctionInfo {
+            strict: row.proisstrict,
+            volatility: match row.provolatile {
+                'i' => Volatility::Immutable,
+                's' => Volatility::Stable,
+                'v' => Volatility::Volatile,
+                other => unreachable!("pg_proc.provolatile is i, s or v, not {other}"),
+            },
+        }
+    }
+
+    // FIXME(pg-catalog): finds the type by the name that the column stores,
+    // because columns don't store an oid and a typmod (pg_attribute.atttypid,
+    // atttypmod). Columns that store them replace this.
+    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
+        crate::typing_hook::declared_type(name)
+    }
+
+    fn common_type(
+        &self,
+        inputs: &[turso_core::ast::DialectType],
+    ) -> Option<turso_core::ast::DialectType> {
+        turso_pg_typing::common_type(inputs, &turso_pg_typing::Builtins)
+    }
+
+    fn coerce(
+        &self,
+        expr: &turso_core::ast::Expr,
+        from: turso_core::ast::DialectType,
+        to: turso_core::ast::DialectType,
+        context: turso_core::dialect::CastContext,
+        engine: &dyn turso_core::ast::TypingContext,
+    ) -> Option<turso_core::ast::Expr> {
+        let context = match context {
+            turso_core::dialect::CastContext::Implicit => turso_pg_typing::Coercion::Implicit,
+            turso_core::dialect::CastContext::Assignment => turso_pg_typing::Coercion::Assignment,
+            turso_core::dialect::CastContext::Explicit => turso_pg_typing::Coercion::Explicit,
+        };
+        turso_pg_typing::coerce(
+            expr.clone(),
+            from,
+            to,
+            context,
+            &turso_pg_typing::Builtins,
+            engine,
+        )
+        .ok()
+    }
 }
 
 impl DialectChecks for PostgresDialect {
@@ -1078,23 +1148,26 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
         None => ty_str,
     };
     let name = base.to_lowercase();
-    // FIXME(pg-catalog): The translator writes these SQLite names for types that it lowers: an oid or a serial as INTEGER, money as REAL, bytea as BLOB. A column keeps the PostgreSQL type when the translator stops lowering.
+    // FIXME(pg-catalog): The translator writes these SQLite names for types that it lowers: an oid or a serial as INTEGER, bytea as BLOB. A column keeps the PostgreSQL type when the translator stops lowering.
     let lowered = match name.as_str() {
         "integer" => Some(23),
         "real" => Some(701),
         "blob" => Some(17),
         _ => None,
     };
-    lowered.or_else(|| {
-        BUILT_IN_TYPES
-            .iter()
-            .find(|ty| {
-                ty.name == name
-                    || ty.support.name() == name
-                    || ty.support.aliases().contains(&name.as_str())
-            })
-            .map(|ty| ty.oid)
-    })
+    lowered.or_else(|| registered_type_oid(&name))
+}
+
+/// The oid of the built-in type that tursopg registers under `name`: its
+/// registered name, one of its aliases or its name in pg_type. `name` is in
+/// lower case.
+pub(crate) fn registered_type_oid(name: &str) -> Option<i64> {
+    BUILT_IN_TYPES
+        .iter()
+        .find(|ty| {
+            ty.name == name || ty.support.name() == name || ty.support.aliases().contains(&name)
+        })
+        .map(|ty| ty.oid)
 }
 
 /// The oid of relation `name` of `namespace`, from its stored class row.

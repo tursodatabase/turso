@@ -1666,6 +1666,10 @@ pub(crate) fn sequence_called_by(
     expr: &ast::Expr,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
+    // FIXME(pg-catalog): the typer doesn't type function calls yet, so this
+    // never sees a typed nextval, currval or setval. When it does, it must
+    // leave them untyped or this must match their pg_proc ids, or the
+    // dependency on the sequence is lost.
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return None;
     };

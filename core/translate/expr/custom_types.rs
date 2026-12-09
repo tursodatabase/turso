@@ -628,11 +628,14 @@ pub(crate) fn emit_output_for_assignment(
     reg: usize,
     resolver: &Resolver,
 ) -> Result<()> {
-    let CastSource::Typed(TypeRef {
-        identity: TypeIdentity::Registered(source_type),
-        array_dimensions: 0,
-        ..
-    }) = source
+    let CastSource::Typed(
+        TypeRef {
+            identity: TypeIdentity::Registered(source_type),
+            array_dimensions: 0,
+            ..
+        },
+        _,
+    ) = source
     else {
         return Ok(());
     };

@@ -46,7 +46,9 @@ pub(crate) use binding::{
     bind_column_default, bind_self_reference, bind_stored_self_reference, bound_to_table,
     QueryBindContext, SelfReference,
 };
-pub(crate) use binding::{pure_call_place, validate_function_tail};
+pub(crate) use binding::{
+    column_dialect_type, expr_dialect_type, pure_call_place, typing_context, validate_function_tail,
+};
 mod columns;
 mod condition;
 mod custom_type_operators;

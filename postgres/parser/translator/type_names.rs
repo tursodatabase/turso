@@ -215,7 +215,7 @@ pub(super) fn takes_modifier_in_cast(written: &WrittenType) -> bool {
             .any(|takes| written.base.eq_ignore_ascii_case(takes))
 }
 
-/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; money to REAL; inet to TEXT; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
+/// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
 /// The Turso type that a CAST to `written` names.
 /// A type that the frontend registers, such as boolean, keeps its name, and
 /// so do other names, so that enums and domains resolve to their custom type.
@@ -242,7 +242,7 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
         ("NUMERIC" | "DECIMAL", _) => "numeric",
-        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8" | "MONEY", _) => "REAL",
+        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -263,7 +263,7 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("VARCHAR", _) => "varchar",
         ("BPCHAR", _) => "bpchar",
         ("CHAR", false) => "char",
-        ("TEXT" | "XML" | "BIT" | "VARBIT" | "TSVECTOR" | "TSQUERY", _) => "TEXT",
+        ("TEXT", _) => "TEXT",
         ("BYTEA", false) => "bytea",
         ("BYTEA" | "BLOB", _) => "BLOB",
         _ => pg_type,

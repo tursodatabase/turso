@@ -77,6 +77,7 @@ impl OpenOptions {
 #[derive(Clone, Default)]
 pub struct NativeExtensions {
     pub functions: Vec<Arc<ExternalFunc>>,
+    pub functions_by_id: Vec<(crate::ast::FunctionId, Arc<ExternalFunc>)>,
     modules: Vec<(String, Arc<crate::ext::VTabImpl>)>,
     overlays: Vec<(String, Arc<crate::ext::VTabImpl>)>,
 }
@@ -87,6 +88,9 @@ impl NativeExtensions {
         for function in &self.functions {
             syms.functions
                 .insert(function.name.clone(), function.clone());
+        }
+        for (id, function) in &self.functions_by_id {
+            syms.functions_by_id.insert(*id, function.clone());
         }
         for (name, module) in &self.modules {
             syms.vtab_modules.insert(name.clone(), module.clone());

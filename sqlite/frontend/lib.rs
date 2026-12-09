@@ -9,7 +9,7 @@ mod typing;
 use std::{ops::Range, sync::Arc};
 use turso_core::dialect::{CastSource, TypeRef};
 use turso_core::schema::{ForeignKeyTargetProblem, TypeDef};
-use turso_core::{ast, Dialect, DialectChecks, Result};
+use turso_core::{ast, Dialect, DialectChecks, DialectTyping, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
@@ -87,6 +87,39 @@ impl Dialect for SqliteDialect {
 
     fn checks(&self) -> &dyn DialectChecks {
         self
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
+        self
+    }
+}
+/// SQLite types expressions during code generation, with no dialect types.
+impl DialectTyping for SqliteDialect {
+    fn type_expr(&self, _expr: &mut ast::Expr, _context: &dyn ast::TypingContext) -> Result<()> {
+        Ok(())
+    }
+
+    fn function(&self, _function: ast::FunctionId) -> turso_core::dialect::FunctionInfo {
+        unreachable!("SqliteDialect writes no typed calls")
+    }
+
+    fn declared_type(&self, _name: &str) -> Option<ast::DialectType> {
+        None
+    }
+
+    fn common_type(&self, _inputs: &[ast::DialectType]) -> Option<ast::DialectType> {
+        unreachable!("SqliteDialect assigns no dialect types")
+    }
+
+    fn coerce(
+        &self,
+        _expr: &ast::Expr,
+        _from: ast::DialectType,
+        _to: ast::DialectType,
+        _context: turso_core::dialect::CastContext,
+        _engine: &dyn ast::TypingContext,
+    ) -> Option<ast::Expr> {
+        unreachable!("SqliteDialect assigns no dialect types")
     }
 }
 

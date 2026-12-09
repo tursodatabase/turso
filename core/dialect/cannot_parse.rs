@@ -5,7 +5,7 @@
 //! accident fails with the SQL it was asked to parse.
 
 use crate::ast;
-use crate::dialect::{CastSource, Dialect, DialectChecks, TypeRef};
+use crate::dialect::{CastSource, Dialect, DialectChecks, DialectTyping, TypeRef};
 use crate::schema::{ForeignKeyTargetProblem, TypeDef};
 use crate::sync::Arc;
 use crate::{LimboError, Result};
@@ -68,6 +68,44 @@ impl Dialect for DialectThatCannotParse {
 
     fn checks(&self) -> &dyn DialectChecks {
         self
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
+        self
+    }
+}
+
+/// This dialect parses no statement, so it types no expression.
+impl DialectTyping for DialectThatCannotParse {
+    fn type_expr(
+        &self,
+        _expr: &mut crate::ast::Expr,
+        _context: &dyn crate::ast::TypingContext,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn function(&self, _function: crate::ast::FunctionId) -> crate::dialect::FunctionInfo {
+        unreachable!("DialectThatCannotParse writes no typed calls")
+    }
+
+    fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
+        None
+    }
+
+    fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
+        unreachable!("DialectThatCannotParse assigns no dialect types")
+    }
+
+    fn coerce(
+        &self,
+        _expr: &crate::ast::Expr,
+        _from: crate::ast::DialectType,
+        _to: crate::ast::DialectType,
+        _context: crate::dialect::CastContext,
+        _engine: &dyn crate::ast::TypingContext,
+    ) -> Option<crate::ast::Expr> {
+        unreachable!("DialectThatCannotParse assigns no dialect types")
     }
 }
 

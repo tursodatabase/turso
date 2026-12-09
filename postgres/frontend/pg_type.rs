@@ -12,6 +12,7 @@ mod datetime;
 mod float;
 mod float_operators;
 mod integer;
+mod integer_casts;
 mod integer_operators;
 mod json;
 mod length;
@@ -50,6 +51,7 @@ pub(crate) use datetime::{
 pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};
 pub use integer::IntegerType;
+pub(crate) use integer_casts::register_integer_cast_functions;
 pub(crate) use integer_operators::{register_integer_operator_functions, IntegerOperator};
 pub(crate) use length::{
     bpchar_length_coercion, length_coercion_function, varchar_length_coercion,

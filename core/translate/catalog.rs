@@ -186,6 +186,23 @@ impl<'a> CatalogContext<'a> {
         }
     }
 
+    /// The function a typed call runs.
+    pub fn resolve_function_id(
+        &self,
+        function: ast::FunctionId,
+        arg_count: usize,
+    ) -> Result<Func, LimboError> {
+        self.symbol_table
+            .resolve_function_id(function, arg_count)
+            .map(Func::External)
+            .ok_or_else(|| {
+                LimboError::InternalError(format!(
+                    "no function for id {} with {arg_count} arguments",
+                    function.0
+                ))
+            })
+    }
+
     pub fn resolve_collation(&self, name: &str) -> Result<TextCollation> {
         if let Some(collation) = self.symbol_table.resolve_collation(name) {
             return Ok(collation);

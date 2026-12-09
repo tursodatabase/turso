@@ -187,6 +187,9 @@ pub struct ColumnTypeInfo {
     /// than raw bytes. The `kind` field carries that distinction directly
     /// without forcing the caller to re-query the schema.
     pub kind: ColumnTypeKind,
+    /// The type that the dialect assigned to the column, such as a pg_type
+    /// oid and type modifier. `None` when the dialect assigned none.
+    pub dialect_type: Option<crate::ast::DialectType>,
 }
 
 /// Classification of a result column's declared type.

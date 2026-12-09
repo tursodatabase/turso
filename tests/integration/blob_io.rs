@@ -7,7 +7,7 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
-use turso_core::{Dialect, DialectChecks};
+use turso_core::{Dialect, DialectChecks, DialectTyping};
 use turso_sqlite::SqliteDialect;
 
 use turso_core::ast::Privilege;
@@ -938,6 +938,10 @@ impl Dialect for SecretTableDialect {
     }
 
     fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
     }
 

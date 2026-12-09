@@ -546,10 +546,12 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::Exists(_)
         | ast::Expr::FieldAccess { .. }
         | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::TypedCall { .. }
         | ast::Expr::Id(_)
         | ast::Expr::IsNull(_)
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
+        | ast::Expr::TypedConst { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Name(_)
         | ast::Expr::NotNull(_)
