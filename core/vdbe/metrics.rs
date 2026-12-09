@@ -28,6 +28,10 @@ pub struct CursorWork {
     /// MvStore point lookups: a search of the skiplist for one key, to find the chain of
     /// a B-tree row. A seek that walks hidden B-tree rows can do one for each row.
     pub mvcc_point_lookups: u64,
+    /// Key ranges that cursors started to record for the COMMIT check of their
+    /// transaction: one for each seek, rewind or existence probe of a cursor that records
+    /// its reads, and none for a step.
+    pub read_ranges: u64,
 }
 
 impl CursorWork {
@@ -44,6 +48,7 @@ impl CursorWork {
         self.mvcc_point_lookups = self
             .mvcc_point_lookups
             .wrapping_add(other.mvcc_point_lookups);
+        self.read_ranges = self.read_ranges.wrapping_add(other.read_ranges);
     }
 
     /// The raw entries of both sources that cursors looked at.
@@ -81,6 +86,8 @@ pub struct CursorWorkCounters {
     visibility_checks: AtomicU64,
     #[cfg(debug_assertions)]
     mvcc_point_lookups: AtomicU64,
+    #[cfg(debug_assertions)]
+    read_ranges: AtomicU64,
 }
 
 /// The handle to the [`CursorWorkCounters`] of a statement that the statement and its
@@ -203,6 +210,12 @@ impl<'a> CursorWorkRef<'a> {
         Self::bump(&self.counters.mvcc_point_lookups);
     }
 
+    #[inline(always)]
+    pub(crate) fn read_range(self) {
+        #[cfg(debug_assertions)]
+        Self::bump(&self.counters.read_ranges);
+    }
+
     /// The counts. All zero in release builds.
     pub(crate) fn get(self) -> CursorWork {
         #[cfg(debug_assertions)]
@@ -215,6 +228,7 @@ impl<'a> CursorWorkRef<'a> {
                 btree_seeks: c.btree_seeks.load(Ordering::Relaxed),
                 visibility_checks: c.visibility_checks.load(Ordering::Relaxed),
                 mvcc_point_lookups: c.mvcc_point_lookups.load(Ordering::Relaxed),
+                read_ranges: c.read_ranges.load(Ordering::Relaxed),
             }
         }
         #[cfg(not(debug_assertions))]
@@ -236,6 +250,7 @@ impl<'a> CursorWorkRef<'a> {
             &self.counters.btree_seeks,
             &self.counters.visibility_checks,
             &self.counters.mvcc_point_lookups,
+            &self.counters.read_ranges,
         ] {
             counter.store(0, Ordering::Relaxed);
         }
@@ -490,6 +505,7 @@ impl fmt::Display for StatementMetrics {
                 "    MvStore lookups:  {}",
                 self.cursor_work.mvcc_point_lookups
             )?;
+            writeln!(f, "    Read ranges:      {}", self.cursor_work.read_ranges)?;
         }
         Ok(())
     }
