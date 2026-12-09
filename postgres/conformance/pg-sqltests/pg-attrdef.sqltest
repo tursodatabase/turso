@@ -1,0 +1,210 @@
+# pg_attrdef is a stored catalog. A statement that gives a column a default,
+# or drops the column or its table, writes the row of the default. A default
+# keeps its oid until the default or its column is dropped.
+
+@database :memory:
+
+test pg-attrdef-has-a-row-for-each-default-of-a-new-table {
+    CREATE TABLE t (
+        a int DEFAULT 7,
+        b text,
+        c serial,
+        d int GENERATED ALWAYS AS (a * 2) STORED,
+        e int GENERATED ALWAYS AS IDENTITY,
+        f text DEFAULT 'x'
+    );
+    SELECT adnum FROM pg_attrdef WHERE adrelid = 't'::regclass ORDER BY adnum;
+    -- gaps/ddl-catalog.sqltest has the text of the default of a serial column.
+    SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef
+    WHERE adrelid = 't'::regclass AND adnum <> 3 ORDER BY adnum;
+}
+expect {
+    1
+    3
+    4
+    6
+    1|7
+    4|(a * 2)
+    6|'x'::text
+}
+
+test pg-attrdef-oids-follow-the-order-of-the-columns {
+    CREATE TABLE t (a int DEFAULT 1, b int, c int DEFAULT 3);
+    SELECT count(*), count(DISTINCT oid), min(oid) >= 16384,
+           (SELECT adnum FROM pg_attrdef WHERE adrelid = 't'::regclass ORDER BY oid LIMIT 1)
+    FROM pg_attrdef WHERE adrelid = 't'::regclass;
+}
+expect {
+    2|2|t|1
+}
+
+test pg-attrdef-add-column-with-a-default {
+    CREATE TABLE t (a int);
+    ALTER TABLE t ADD COLUMN b int DEFAULT 5;
+    ALTER TABLE t ADD COLUMN c int;
+    ALTER TABLE t ADD COLUMN d text DEFAULT 'y';
+    SELECT adnum, pg_get_expr(adbin, adrelid) FROM pg_attrdef
+    WHERE adrelid = 't'::regclass ORDER BY adnum;
+}
+expect {
+    2|5
+    4|'y'::text
+}
+
+test pg-attrdef-oids-stay-when-other-defaults-come {
+    CREATE TABLE t (a int DEFAULT 1, b int DEFAULT 2);
+    CREATE TABLE saved AS SELECT oid::bigint AS o, adnum FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    CREATE TABLE u (x int DEFAULT 3);
+    ALTER TABLE t ADD COLUMN c int DEFAULT 4;
+    CREATE INDEX t_a_idx ON t (a);
+    SELECT d.adnum, d.oid::bigint = s.o
+    FROM pg_attrdef d JOIN saved s ON s.adnum = d.adnum
+    WHERE d.adrelid = 't'::regclass ORDER BY d.adnum;
+    SELECT count(*) FROM pg_attrdef d, saved s WHERE d.oid::bigint = s.o;
+    SELECT min(d.oid::bigint) > (SELECT max(o) FROM saved) FROM pg_attrdef d
+    WHERE d.adrelid = 'u'::regclass OR d.adnum = 3;
+}
+expect {
+    1|t
+    2|t
+    2
+    t
+}
+
+test pg-attrdef-rows-go-with-drop-table {
+    CREATE TABLE keep (a int DEFAULT 1);
+    CREATE TABLE t (a int DEFAULT 1, b serial);
+    DROP TABLE t;
+    SELECT c.relname, d.adnum FROM pg_attrdef d JOIN pg_class c ON c.oid = d.adrelid
+    WHERE d.adrelid >= 16384;
+}
+expect {
+    keep|1
+}
+
+# PostgreSQL keeps the number of a column when an earlier column is dropped.
+# Turso gives the later columns new numbers in pg_attribute, and adnum
+# follows them.
+@compat-gap "syntax:alter-table"
+test pg-attrdef-adnum-follows-a-dropped-column {
+    CREATE TABLE t (a int DEFAULT 1, b int DEFAULT 2, c int, d int DEFAULT 4);
+    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass AND adnum = 4;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT d.adnum, a.attname, pg_get_expr(d.adbin, d.adrelid), d.oid::bigint IN (SELECT o FROM saved)
+    FROM pg_attrdef d JOIN pg_attribute a ON a.attrelid = d.adrelid AND a.attnum = d.adnum
+    WHERE d.adrelid = 't'::regclass ORDER BY d.adnum;
+}
+expect {
+    1|a|1|f
+    4|d|4|t
+}
+expect @tursopg {
+    1|a|1|f
+    3|d|4|t
+}
+
+test pg-attrdef-default-follows-a-renamed-column {
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (a + 1) STORED, c text DEFAULT 'z');
+    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    ALTER TABLE t RENAME COLUMN a TO n;
+    ALTER TABLE t RENAME COLUMN c TO title;
+    SELECT d.adnum, pg_get_expr(d.adbin, d.adrelid)
+    FROM pg_attrdef d WHERE d.adrelid = 't'::regclass ORDER BY d.adnum;
+    SELECT count(*) FROM pg_attrdef d JOIN saved s ON s.o = d.oid::bigint;
+}
+expect {
+    2|(n + 1)
+    3|'z'::text
+    2
+}
+
+test pg-attrdef-oid-stays-when-the-table-is-renamed {
+    CREATE TABLE t (a int DEFAULT 1);
+    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    ALTER TABLE t RENAME TO r;
+    SELECT d.oid::bigint = s.o, pg_get_expr(d.adbin, d.adrelid)
+    FROM pg_attrdef d, saved s WHERE d.adrelid = 'r'::regclass;
+}
+expect {
+    t|1
+}
+
+# PostgreSQL drops the row of the old default and makes a new one, with a
+# new oid.
+@compat-gap "syntax:alter-table"
+test pg-attrdef-set-default-makes-a-new-row {
+    CREATE TABLE t (a int DEFAULT 1);
+    CREATE TABLE saved AS SELECT oid::bigint AS o FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    ALTER TABLE t ALTER COLUMN a SET DEFAULT 2;
+    SELECT d.oid::bigint = s.o, pg_get_expr(d.adbin, d.adrelid)
+    FROM pg_attrdef d, saved s WHERE d.adrelid = 't'::regclass;
+}
+expect {
+    f|2
+}
+@sqlstate 0A000
+expect @tursopg error {ALTER COLUMN SET/DROP DEFAULT is not supported}
+
+@compat-gap "syntax:alter-table"
+test pg-attrdef-drop-default-deletes-the-row {
+    CREATE TABLE t (a int DEFAULT 1, b int DEFAULT 2);
+    ALTER TABLE t ALTER COLUMN a DROP DEFAULT;
+    SELECT adnum FROM pg_attrdef WHERE adrelid = 't'::regclass;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {ALTER COLUMN SET/DROP DEFAULT is not supported}
+
+test pg-attrdef-rows-are-gone-after-a-rolled-back-create-table {
+    CREATE TABLE keep (a int DEFAULT 1);
+    BEGIN;
+    CREATE TABLE t (a int DEFAULT 1);
+    ALTER TABLE keep ADD COLUMN b int DEFAULT 2;
+    ROLLBACK;
+    SELECT c.relname, d.adnum FROM pg_attrdef d JOIN pg_class c ON c.oid = d.adrelid
+    WHERE d.adrelid >= 16384;
+}
+expect {
+    keep|1
+}
+
+test pg-attrdef-rows-come-back-after-a-rolled-back-drop {
+    CREATE TABLE t (a int, b int DEFAULT 2, c int DEFAULT 3);
+    CREATE TABLE saved AS SELECT oid::bigint AS o, adnum FROM pg_attrdef WHERE adrelid = 't'::regclass;
+    BEGIN;
+    ALTER TABLE t DROP COLUMN a;
+    ROLLBACK;
+    BEGIN;
+    DROP TABLE t;
+    ROLLBACK;
+    SELECT d.adnum, d.oid::bigint = s.o FROM pg_attrdef d JOIN saved s ON s.adnum = d.adnum
+    WHERE d.adrelid = 't'::regclass ORDER BY d.adnum;
+}
+expect {
+    2|t
+    3|t
+}
+
+test pg-attrdef-depend-rows-use-the-oids-of-the-defaults {
+    CREATE TABLE t (a int DEFAULT 1, b int, c int DEFAULT 3);
+    SELECT d.refobjsubid, d.deptype
+    FROM pg_depend d JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    WHERE a.adrelid = 't'::regclass AND d.refobjsubid <> 0 ORDER BY d.refobjsubid;
+}
+expect {
+    1|a
+    3|a
+}
+
+test pg-attrdef-default-of-a-new-column-reaches-information-schema {
+    CREATE TABLE t (a int);
+    ALTER TABLE t ADD COLUMN b int DEFAULT 5;
+    SELECT column_name, column_default FROM information_schema.columns
+    WHERE table_name = 't' ORDER BY ordinal_position;
+}
+expect {
+    a|
+    b|5
+}

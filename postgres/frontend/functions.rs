@@ -2855,8 +2855,12 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
             if let Some(stored) = crate::indexes::index_expression(expression.as_str()) {
                 return Ok(crate::catalog::index_expression_text(conn, stored));
             }
+            // A default is stored as its oid.
+            if let Some(oid) = crate::attrdefs::default_reference(expression.as_str()) {
+                return Ok(crate::catalog::default_text_of_oid(conn, oid));
+            }
 
-            // TursoPG stores adbin and conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
+            // TursoPG stores conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
             Ok(Some(expression.as_str().to_string()))
         }
         Some(Value::Null) => Ok(None),

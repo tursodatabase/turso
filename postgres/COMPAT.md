@@ -125,6 +125,15 @@ and the predicate in a form that only tursopg reads, and
 `pg_get_expr(indexprs, indrelid)` and `pg_get_expr(indpred, indrelid)` print
 them. `ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
 `pg_attribute`, and `indkey` follows them.
+`pg_attrdef` is a stored table with one row for each column default and each
+generation expression of a stored generated column. An identity column has no
+row, as in PostgreSQL. A default gets its oid when its column gets the
+default, and keeps it until the column or its table is dropped.
+`adbin` holds the default in a form that only tursopg reads, and
+`pg_get_expr(adbin, adrelid)` prints the default that the column has now.
+`ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
+`pg_attribute`, and `adnum` follows them. `ALTER COLUMN ... SET DEFAULT` and
+`DROP DEFAULT` are not supported.
 `pg_policy` is a stored table with one row for each row-level security
 policy. `polqual` and `polwithcheck` hold the conditions in a form that only
 tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.
