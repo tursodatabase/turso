@@ -685,16 +685,12 @@ pub(crate) fn expr_dialect_type(
             let (_, table) = tables?.find_table_by_internal_id(*table)?;
             table_column_dialect_type(table, *column, resolver)
         }
-        Expr::IsNull(_)
-        | Expr::NotNull(_)
-        | Expr::BooleanTest { .. }
-        | Expr::Unary(ast::UnaryOperator::Not, _)
-        | Expr::Binary(
-            _,
-            ast::Operator::And | ast::Operator::Or | ast::Operator::Is | ast::Operator::IsNot,
-            _,
-        ) => resolver.catalog.dialect.typing().boolean(),
-        _ => None,
+        // The other nodes store no type, and the dialect decides it.
+        _ => resolver
+            .catalog
+            .dialect
+            .typing()
+            .expr_type(expr, &typing_context(tables, resolver)),
     }
 }
 

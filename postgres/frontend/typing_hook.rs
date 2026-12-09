@@ -49,6 +49,15 @@ pub(crate) fn type_expr(
     Ok(())
 }
 
+/// The type of the bound expression `expr` by the PostgreSQL 18 rules
+/// (exprType).
+pub(crate) fn expr_type(
+    expr: &ast::Expr,
+    context: &dyn ast::TypingContext,
+) -> Option<ast::DialectType> {
+    turso_pg_typing::expr_type(expr, &RegisteredNames, context)
+}
+
 /// The type that a column declared as `name` has: the built-in type that
 /// tursopg registers under that name.
 pub(crate) fn declared_type(name: &str) -> Option<ast::DialectType> {
