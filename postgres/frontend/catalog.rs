@@ -23,8 +23,8 @@ use turso_core::{
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        BTreeTable, CheckConstraint, ForeignKey, GeneratedType, IndexColumn, Schema, Sequence,
-        Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, CheckConstraint, ForeignKey, IndexColumn, Schema, Sequence, Table, UniqueSet,
+        AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -34,7 +34,7 @@ use turso_core::{
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace};
+use turso_pg_catalog::{CatalogTable, PgAttrdef, PgDescription, PgEnum, PgInitPrivs, PgNamespace};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
@@ -1350,6 +1350,7 @@ macro_rules! builtin_catalogs {
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_description,
             // pg_enum, pg_init_privs and pg_namespace.
+            (PgAttrdef::OID as i64, PgAttrdef::NAME, RelationKind::Table, false),
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
             (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
@@ -1367,7 +1368,6 @@ macro_rules! builtin_catalogs {
 
 builtin_catalogs! {
     (2601, "pg_am", PgAmTable, Table, false),
-    (2604, "pg_attrdef", PgAttrdefTable, Table, false),
     (1249, "pg_attribute", PgAttributeTable, Table, false),
     (1261, "pg_auth_members", PgAuthMembersTable, Table, true),
     (2605, "pg_cast", PgCastTable, Table, false),
@@ -1403,6 +1403,7 @@ pub(crate) fn builtin_catalog_columns(
     } else {
         // Stored catalogs do not exist when bootstrap statements are built.
         let sql = match name {
+            PgAttrdef::NAME => PgAttrdef::CREATE_SQL,
             PgDescription::NAME => PgDescription::CREATE_SQL,
             PgEnum::NAME => PgEnum::CREATE_SQL,
             PgInitPrivs::NAME => PgInitPrivs::CREATE_SQL,
@@ -1982,9 +1983,6 @@ impl SnapshotRows for InformationSchemaColumnsTable {
         let attnotnull = column_index::<PgAttributeTable>("attnotnull");
         let attidentity = column_index::<PgAttributeTable>("attidentity");
         let attgenerated = column_index::<PgAttributeTable>("attgenerated");
-        let adrelid = column_index::<PgAttrdefTable>("adrelid");
-        let adnum = column_index::<PgAttrdefTable>("adnum");
-        let adbin = column_index::<PgAttrdefTable>("adbin");
         let type_columns = TypeColumns::new();
         let integer = |value: &Value| value.as_int().expect("catalog numbers are integers");
         let text = |value: &Value| value.to_text().expect("catalog names are text").to_string();
@@ -1996,15 +1994,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
             .into_iter()
             .map(|row| (integer(&row[type_columns.oid]), row))
             .collect();
-        let defaults: HashMap<(i64, i64), String> = PgAttrdefTable::load_rows(conn)
-            .into_iter()
-            .map(|row| {
-                (
-                    (integer(&row[adrelid]), integer(&row[adnum])),
-                    text(&row[adbin]),
-                )
-            })
-            .collect();
+        let defaults: HashMap<(i64, i64), String> = column_default_texts(conn);
         let mut attributes: HashMap<i64, Vec<Vec<Value>>> = HashMap::default();
         for row in PgAttributeTable::load_rows(conn) {
             if integer(&row[attnum]) > 0 {
@@ -3703,57 +3693,49 @@ pub(crate) fn pg_constraint_name_use(
 // pg_attrdef
 // ──────────────────────────────────────────────────────────────────────
 
-const PG_ATTRDEF_SQL: &str = "CREATE TABLE pg_attrdef (oid INTEGER, adrelid INTEGER, adnum INTEGER, adbin TEXT, tableoid INTEGER HIDDEN)";
+/// PostgreSQL's text of each default of `pg_attrdef`, by the oid of its
+/// table and the number of its column.
+fn column_default_texts(conn: &Connection) -> HashMap<(i64, i64), String> {
+    let schema = conn.current_schema();
+    let Some(defaults) = crate::attrdefs::column_defaults(&schema) else {
+        return HashMap::default();
+    };
+    defaults
+        .iter()
+        .filter_map(|default| {
+            let text = column_default_text(conn, &schema, default)?;
+            Some(((default.table_oid, default.column_number), text))
+        })
+        .collect()
+}
 
-#[derive(Debug)]
-struct PgAttrdefTable;
+/// PostgreSQL's text of the default with the oid `oid`, as `pg_get_expr`
+/// prints `adbin`. None when there is no such default.
+pub(crate) fn default_text_of_oid(conn: &Connection, oid: i64) -> Option<String> {
+    let schema = conn.current_schema();
+    let default = crate::attrdefs::column_defaults(&schema)?.get(oid)?;
+    column_default_text(conn, &schema, default)
+}
 
-impl SnapshotRows for PgAttrdefTable {
-    const SCHEMA: &'static str = PG_ATTRDEF_SQL;
-    /// Fixed PostgreSQL OID of pg_attrdef, which describes column default expressions.
-    /// Must match PostgreSQL for tableoid and pg_depend references used by pg_dump.
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 50;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        let mut rows = Vec::new();
-
-        // OID counter for pg_attrdef rows — start after constraint OIDs
-        // Use a high base to avoid collisions
-        let mut attrdef_oid: i64 = 50000;
-
-        for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
-            let btree = match table.as_ref() {
-                Table::BTree(bt) => bt,
-                _ => continue,
-            };
-
-            for (col_idx, col) in btree.columns().iter().enumerate() {
-                if col.identity.is_some() {
-                    continue;
-                }
-                let default = match (&col.default, col.generated_type()) {
-                    (Some(default_expr), _) => default_expr.as_ref().clone(),
-                    (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
-                    (None, _) => continue,
-                };
-                // A default with a form the printer does not know is shown
-                // as the engine's SQL.
-                let adbin = crate::deparse::default_text(conn, &default, btree, &col.ty_str)
-                    .unwrap_or_else(|| render_expr(conn, &default));
-                rows.push(vec![
-                    Value::from_i64(attrdef_oid),        // oid
-                    Value::from_i64(table_oid),          // adrelid
-                    Value::from_i64(col_idx as i64 + 1), // adnum (1-based)
-                    Value::build_text(adbin),            // adbin
-                ]);
-                attrdef_oid += 1;
-            }
-        }
-        rows
-    }
+/// PostgreSQL's text of the expression of `default`: what its column has
+/// now. None when the column has none.
+fn column_default_text(
+    conn: &Connection,
+    schema: &Schema,
+    default: crate::attrdefs::ColumnDefault,
+) -> Option<String> {
+    let classes = crate::classes::class_catalog(schema)?;
+    let table = crate::attrdefs::default_table(schema, classes, default.table_oid)?;
+    let column = table
+        .columns()
+        .get(usize::try_from(default.column_number - 1).ok()?)?;
+    let expr = crate::attrdefs::stored_default(column)?;
+    // A default with a form the printer does not know is shown as the
+    // engine's SQL.
+    Some(
+        crate::deparse::default_text(conn, expr, &table, &column.ty_str)
+            .unwrap_or_else(|| render_expr(conn, expr)),
+    )
 }
 
 #[derive(Debug)]
@@ -4392,12 +4374,6 @@ struct IndexRow {
     column_numbers: Option<String>,
 }
 
-struct ColumnDefaultRow {
-    oid: i64,
-    table_oid: i64,
-    column_number: i64,
-}
-
 #[derive(Debug)]
 struct PgDependTable;
 
@@ -4510,22 +4486,22 @@ impl SnapshotRows for PgDependTable {
             }
         }
 
-        let default_rows = PgAttrdefTable::load_rows(conn);
-        let defaults = default_rows
-            .iter()
-            .map(Vec::as_slice)
-            .map(ColumnDefaultRow::from_row);
         // Default expressions automatically depend on the column that owns them.
-        for default in defaults {
+        let schema = conn.current_schema();
+        let defaults = crate::attrdefs::column_defaults(&schema);
+        for default in defaults.into_iter().flat_map(|defaults| defaults.iter()) {
             rows.push(dependency_row(
-                ObjectAddress::whole::<PgAttrdefTable>(default.oid),
+                ObjectAddress {
+                    catalog_oid: i64::from(PgAttrdef::OID),
+                    object_oid: default.oid,
+                    column_number: WHOLE_OBJECT_COLUMN_NUMBER,
+                },
                 ObjectAddress::column(default.table_oid, default.column_number),
                 DependencyKind::Auto,
             ));
         }
 
         // A sequence owned by a column depends on it: internally for identity columns, automatically otherwise.
-        let schema = conn.current_schema();
         rows.extend(
             view_rule_dependencies(&schema)
                 .into_iter()
@@ -4885,27 +4861,6 @@ impl IndexRow {
                 .as_int()
                 .expect("catalog OIDs are integers"),
             column_numbers: catalog_vector_text(&row[Self::COLUMN_NUMBERS_COLUMN]),
-        }
-    }
-}
-
-impl ColumnDefaultRow {
-    // Zero-based positions in PgAttrdefTable's SQL column order.
-    const OID_COLUMN: usize = 0;
-    const TABLE_OID_COLUMN: usize = 1;
-    const COLUMN_NUMBER_COLUMN: usize = 2;
-
-    fn from_row(row: &[Value]) -> Self {
-        Self {
-            oid: row[Self::OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            table_oid: row[Self::TABLE_OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            column_number: row[Self::COLUMN_NUMBER_COLUMN]
-                .as_int()
-                .expect("catalog column numbers are integers"),
         }
     }
 }
@@ -6620,7 +6575,6 @@ mod tests {
             "pg_index",
             "pg_constraint",
             "pg_type",
-            "pg_attrdef",
             "pg_input_error_info",
             "pg_sequence",
             "pg_sequences",

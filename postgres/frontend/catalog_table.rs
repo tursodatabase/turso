@@ -54,7 +54,7 @@ use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgAttrdef, PgDescription, PgEnum,
     PgInitPrivs, PgNamespace, RowObject, RowSink,
 };
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
@@ -81,7 +81,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 4]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 5]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -94,6 +94,9 @@ static CATALOG_TABLES: LazyLock<[Catalog; 4]> = LazyLock::new(|| {
         // No statement writes it yet. pg_dump compares the ACL of an object
         // with its row here.
         Catalog::of::<PgInitPrivs>(),
+        // The statements that give a column a default and that drop it
+        // write it, and the load of the schema state reads it.
+        Catalog::of::<PgAttrdef>(),
     ]
 });
 

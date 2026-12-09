@@ -361,7 +361,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "pg_get_indexdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
             .and_then(|oid| crate::catalog::pg_get_indexdef(connection, oid)),
         "pg_get_triggerdef"(FunctionArity::OneOf(&[1, 2]), false) => None::<String>,
-        "pg_get_expr"(FunctionArity::OneOf(&[2, 3]), true) => exec_pg_get_expr(args)?,
+        "pg_get_expr"(FunctionArity::OneOf(&[2, 3]), true) => exec_pg_get_expr(connection, args)?,
         "to_char"(FunctionArity::Exact(2), true) => {
             // to_char is strict: a NULL argument gives NULL for every argument type.
             if args.iter().any(|arg| matches!(arg.get_value(), Value::Null)) {
@@ -2822,7 +2822,7 @@ fn exec_pg_input_is_valid(
     Ok(Some(Boolean(error.is_none())))
 }
 
-fn exec_pg_get_expr(args: &[Register]) -> Result<Option<String>> {
+fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<String>> {
     match args.first().map(Register::get_value) {
         Some(Value::Text(expression)) => {
             if args[1..]
@@ -2831,8 +2831,12 @@ fn exec_pg_get_expr(args: &[Register]) -> Result<Option<String>> {
             {
                 return Ok(None);
             }
+            // A default is stored as its oid.
+            if let Some(oid) = crate::attrdefs::default_reference(expression.as_str()) {
+                return Ok(crate::catalog::default_text_of_oid(conn, oid));
+            }
 
-            // TursoPG stores adbin and conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
+            // TursoPG stores conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
             Ok(Some(expression.as_str().to_string()))
         }
         Some(Value::Null) => Ok(None),
