@@ -68,6 +68,9 @@ A release build takes several times longer than a debug build and doubles the si
   new one, such as `FIXME(pg-search-path)`. Check each PostgreSQL fact in the
   comment against PostgreSQL itself, for example with a catalog query.
 - For an impossible state, use an assertion.
+- When a type implements a trait by calling the same methods on an inner value, put
+  `#[turso_macros::delegate(to = ..)]` on the impl and write only the methods that do
+  something else. The trait needs `#[turso_macros::delegatable(module = ..)]`.
 - When a function has a precondition, a postcondition or an invariant that a comment
   states, write it as a spec with `#[turso_macros::spec(requires: .., ensures: ..)]`.
   Specs run only with `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
