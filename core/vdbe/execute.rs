@@ -8,6 +8,7 @@ use crate::error::SQLITE_CONSTRAINT_UNIQUE;
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
+use crate::mvcc::database::read_set::ReadTracking;
 use crate::mvcc::database::{
     BootstrapState, CheckpointReadLockState, CheckpointStateMachine, TxID,
 };
@@ -4511,6 +4512,7 @@ fn begin_mvcc_tx(
                 } else {
                     IsolationLevel::Serializable
                 },
+                ReadTracking::at_begin(*mode, connection.transaction_isolation()),
             ),
         TransactionMode::Write => mv_store.begin_exclusive_tx_with_checkpoint_read_guard(
             pager.clone(),
@@ -14886,6 +14888,7 @@ pub fn op_sequence_begin_inner_tx(
         conn.portable_logical_changes_enabled(),
         // A separate internal transaction, not the user's.
         IsolationLevel::Snapshot,
+        ReadTracking::Off,
     )?;
     conn.set_mv_tx_for_db(
         *db,
