@@ -38,7 +38,7 @@ use turso_pg_parser::translator::{
 use crate::catalog::namespace_oid;
 use crate::catalog_table::Catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
-use crate::classes::{class_catalog, RelationClass, FIRST_NORMAL_OBJECT_ID};
+use crate::classes::{class_catalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
 use crate::roles::schema_roles;
 use crate::session::relation_lookup_namespaces;
@@ -59,12 +59,15 @@ pub(crate) fn comment_statements(
     stmt: &PgCommentOnStmt,
 ) -> Result<Vec<String>> {
     let object = described_object(conn, &stmt.object)?;
-    if object.objoid < FIRST_NORMAL_OBJECT_ID {
+    let key = object.key();
+    // PostgreSQL stores a comment on a pinned object. The overlay of the
+    // catalog writes no row of one.
+    if !descriptions().is_writable(&key) {
         return Err(not_supported("COMMENT ON a built-in object"));
     }
-    let mut statements = vec![object.delete_statement()];
+    let mut statements = descriptions().delete_statements(&key)?;
     if let Some(comment) = &stmt.comment {
-        statements.push(descriptions().insert_statement(&[
+        statements.extend(descriptions().insert_statements(&[
             Value::from_i64(object.objoid),
             Value::from_i64(object.classoid),
             Value::from_i64(object.objsubid),
@@ -77,8 +80,8 @@ pub(crate) fn comment_statements(
 /// The engine statements that remove the comment of the schema `namespace`
 /// of `schema`, which the running statement drops.
 ///
-/// The built-in comment of a built-in schema, such as `public`, stays: a
-/// statement does not change a built-in row.
+/// The built-in comment of `public` goes too: the statements write its
+/// tombstone.
 ///
 /// A database without the stored table has no stored comments, and the
 /// statements are none. Only an open outside the frontend's own open path,
@@ -98,7 +101,7 @@ pub(crate) fn delete_schema_comment_statements(
         classoid: PG_NAMESPACE_OID,
         objsubid: 0,
     };
-    Ok(vec![comment.delete_statement()])
+    descriptions().delete_statements(&comment.key())
 }
 
 /// What `pg_description` names an object by.
@@ -109,9 +112,9 @@ struct DescribedObject {
 }
 
 impl DescribedObject {
-    /// The engine statement that deletes the stored comment of the object.
-    fn delete_statement(&self) -> String {
-        descriptions().delete_statement(&[self.objoid, self.classoid, self.objsubid])
+    /// The key of the comment of the object in `pg_description`.
+    fn key(&self) -> [i64; 3] {
+        [self.objoid, self.classoid, self.objsubid]
     }
 }
 
