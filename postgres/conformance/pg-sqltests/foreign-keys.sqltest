@@ -399,6 +399,170 @@ expect {
     0
 }
 
+# GIVEN a table that exists WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to a schema that does not exist THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-missing-fk-schema {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+# GIVEN a table that exists WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to an information_schema view THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-information-schema-fk {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES information_schema.tables (table_name));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+# GIVEN a table that exists WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to a missing pg_catalog relation THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-missing-pg-catalog-fk {
+    CREATE TABLE c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES pg_catalog.nosuch (id));
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+# GIVEN a table that exists and an empty search_path WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to an unqualified name THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-fk-with-empty-search-path {
+    CREATE TABLE c (x int);
+    SET search_path = '';
+    CREATE TABLE IF NOT EXISTS public.c (x int REFERENCES nosuch (id));
+    SELECT count(*) FROM public.c;
+}
+expect {
+    0
+}
+
+# GIVEN no table of the name WHEN CREATE TABLE IF NOT EXISTS has a foreign key to a schema that does not exist THEN the statement fails
+test create-table-if-not-exists-of-new-table-with-missing-fk-schema {
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 3F000
+expect error {schema "nosuch_schema" does not exist}
+
+# GIVEN a table of the name only in another schema WHEN CREATE TABLE IF NOT EXISTS has a foreign key to a schema that does not exist THEN the statement fails
+test create-table-if-not-exists-with-namesake-in-other-schema-and-missing-fk-schema {
+    CREATE SCHEMA s;
+    CREATE TABLE s.c (x int);
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 3F000
+expect error {schema "nosuch_schema" does not exist}
+
+# GIVEN a table WHEN CREATE TEMP TABLE IF NOT EXISTS has its name and a foreign key to a schema that does not exist THEN the statement fails, because the temporary table is in another schema
+test create-temp-table-if-not-exists-with-missing-fk-schema {
+    CREATE TABLE c (x int);
+    CREATE TEMP TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 3F000
+expect error {schema "nosuch_schema" does not exist}
+
+# GIVEN an index WHEN CREATE TABLE IF NOT EXISTS has its name and a foreign key to a schema that does not exist THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-name-of-index {
+    CREATE TABLE t (a int);
+    CREATE INDEX ci ON t (a);
+    CREATE TABLE IF NOT EXISTS ci (x int REFERENCES nosuch_schema.p (id));
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# GIVEN a sequence WHEN CREATE TABLE IF NOT EXISTS has its name, a serial column and a foreign key to a schema that does not exist THEN the statement is skipped and makes no sequence
+test create-table-if-not-exists-skips-name-of-sequence {
+    CREATE SEQUENCE cs;
+    CREATE TABLE IF NOT EXISTS cs (id serial, x int REFERENCES nosuch_schema.p (id));
+    SELECT relname FROM pg_class WHERE relname LIKE 'cs%' ORDER BY relname;
+}
+expect {
+    cs
+}
+
+# GIVEN a table and a role without CREATE on its schema WHEN the role runs CREATE TABLE IF NOT EXISTS of the table THEN the statement fails before it is skipped
+test create-table-if-not-exists-of-existing-table-without-create-privilege {
+    CREATE TABLE c (x int);
+    CREATE ROLE ine_plain_role;
+    SET ROLE ine_plain_role;
+    CREATE TABLE IF NOT EXISTS c (x int);
+}
+@sqlstate 42501
+expect error {permission denied for schema public}
+
+# GIVEN a table and a role without CREATE on its schema WHEN the role runs CREATE TABLE IF NOT EXISTS of the table with a foreign key to a schema that does not exist THEN the privilege error comes first
+test create-table-if-not-exists-with-missing-fk-schema-without-create-privilege {
+    CREATE TABLE c (x int);
+    CREATE ROLE ine_fk_role;
+    SET ROLE ine_fk_role;
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 42501
+expect error {permission denied for schema public}
+
+# GIVEN a role without CREATE on any schema WHEN the role runs CREATE TABLE IF NOT EXISTS in a schema that does not exist THEN the missing schema is reported before the privilege
+test create-table-if-not-exists-in-missing-schema-without-create-privilege {
+    CREATE ROLE ine_schema_role;
+    SET ROLE ine_schema_role;
+    CREATE TABLE IF NOT EXISTS nosuch.c (x int);
+}
+@sqlstate 3F000
+expect error {schema "nosuch" does not exist}
+
+# GIVEN a table WHEN CREATE TABLE IF NOT EXISTS of the table runs in a transaction that BEGIN READ ONLY started THEN the statement fails before it is skipped
+test create-table-if-not-exists-of-existing-table-in-begin-read-only {
+    CREATE TABLE c (x int);
+    BEGIN READ ONLY;
+    CREATE TABLE IF NOT EXISTS c (x int);
+}
+@sqlstate 25006
+expect error {
+}
+
+# GIVEN a table WHEN CREATE TABLE IF NOT EXISTS of the table runs after SET TRANSACTION READ ONLY THEN the statement fails before it is skipped
+test create-table-if-not-exists-of-existing-table-after-set-transaction-read-only {
+    CREATE TABLE c (x int);
+    BEGIN;
+    SET TRANSACTION READ ONLY;
+    CREATE TABLE IF NOT EXISTS c (x int);
+}
+@sqlstate 25006
+expect error {
+}
+
+# GIVEN a table WHEN CREATE TABLE IF NOT EXISTS of the table with a foreign key to a schema that does not exist runs in a read-only transaction THEN the read-only error comes first
+test create-table-if-not-exists-with-missing-fk-schema-in-read-only-transaction {
+    CREATE TABLE c (x int);
+    BEGIN READ ONLY;
+    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
+}
+@sqlstate 25006
+expect error {
+}
+
+# GIVEN a relation of pg_catalog WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to a schema that does not exist THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-pg-catalog-relation-with-missing-fk-schema {
+    CREATE TABLE IF NOT EXISTS pg_catalog.pg_type (x int REFERENCES nosuch_schema.p (id));
+    SELECT count(*) FROM pg_class WHERE relname = 'p';
+}
+expect {
+    0
+}
+
+# GIVEN a view of information_schema WHEN CREATE TABLE IF NOT EXISTS names it with a foreign key to a schema that does not exist THEN the statement is skipped without an error
+test create-table-if-not-exists-skips-information-schema-view-with-missing-fk-schema {
+    CREATE TABLE IF NOT EXISTS information_schema.tables (x int REFERENCES nosuch_schema.p (id));
+    SELECT count(*) FROM pg_class WHERE relname = 'p';
+}
+expect {
+    0
+}
+
 # Valid cross-type foreign keys and matching inserts. These pass today and guard
 # against false rejections once foreign key enforcement is enabled by default.
 

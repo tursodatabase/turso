@@ -3513,6 +3513,19 @@ impl Connection {
         })
     }
 
+    /// Whether CREATE TABLE IF NOT EXISTS of `tbl_name`, a table that is not
+    /// temporary, does nothing because a relation already has the name, as
+    /// the statement decides it when it is prepared. An error is the error
+    /// that the statement gives first, such as a missing privilege. Outside
+    /// a transaction, this sees what other connections committed.
+    pub fn create_table_if_not_exists_is_noop(
+        self: &Arc<Self>,
+        tbl_name: &ast::QualifiedName,
+    ) -> Result<bool> {
+        self.maybe_update_schema();
+        translate::create_table_if_not_exists_is_noop(self, tbl_name)
+    }
+
     /// Whether the current role may read the value of `sequence` of
     /// `namespace`, which needs SELECT or USAGE on it, as in PostgreSQL.
     pub fn may_read_sequence(&self, namespace: NamespaceRef, sequence: &str) -> bool {

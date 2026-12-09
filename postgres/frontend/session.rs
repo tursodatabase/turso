@@ -38,12 +38,12 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
-    check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview,
-    is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode, unnamed_index_name,
-    unqualified_create_table_name_location, unsupported_alter_enum, FrontendStmt, NameUse,
-    PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
-    PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator,
-    SerialSequence, TranslateResult,
+    check_enum_labels, create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt,
+    is_drop_matview, is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode,
+    unnamed_index_name, unqualified_create_table_name_location, unsupported_alter_enum,
+    FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
+    PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
+    PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -592,6 +592,34 @@ fn translate_statement<'a>(
         }
         None => (Cow::Borrowed(sql), parse_result),
     };
+    // PostgreSQL skips CREATE TABLE IF NOT EXISTS of a table that exists
+    // before it resolves any name of the statement, and it decides that when
+    // the statement runs.
+    if let Some(table) = create_table_if_not_exists_name(&parse_result) {
+        if pg_conn
+            .conn
+            .create_table_if_not_exists_is_noop(&table)
+            .map_err(schema_error)?
+        {
+            let operation = DeferredOperation::CreateTableIfNotExistsRecheck {
+                table,
+                sql: sql.into_owned(),
+            };
+            return Ok(Translation::Prepared(Box::new(
+                crate::Statement::with_deferred(
+                    noop_statement(&pg_conn.conn)?,
+                    DeferredExecution::new(pg_conn, operation),
+                )
+                .with_result_kind(result_kind)
+                .with_tx_tracking(
+                    Arc::clone(&pg_conn.conn),
+                    Arc::clone(&pg_conn.tx),
+                    TxRole::Other,
+                )
+                .with_query_start_marking(marks_query_start),
+            )));
+        }
+    }
     let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
@@ -888,6 +916,14 @@ enum DeferredOperation {
         sql: String,
     },
     Frontend(FrontendStmt),
+    /// CREATE TABLE IF NOT EXISTS of a table that existed when the statement
+    /// was prepared. If the table is gone when the statement runs, `sql` is
+    /// translated again then, because a name that the statement resolved
+    /// before can now resolve to another relation or to none.
+    CreateTableIfNotExistsRecheck {
+        table: ast::QualifiedName,
+        sql: String,
+    },
 }
 
 enum DeferredCommand {
@@ -1365,6 +1401,22 @@ impl DeferredOperation {
                     },
                     target_index,
                     target_exists: false,
+                })))
+            }
+            Self::CreateTableIfNotExistsRecheck { table, sql } => {
+                // Core checks the privileges first, as PostgreSQL does.
+                if conn
+                    .create_table_if_not_exists_is_noop(table)
+                    .map_err(schema_error)?
+                {
+                    return Ok(None);
+                }
+                Ok(Some(DeferredWork::Commands(CommandSequence {
+                    statements: vec![DeferredStatement {
+                        command: DeferredCommand::Postgres(sql.clone()),
+                        context: CommandContext::Default,
+                    }],
+                    index: 0,
                 })))
             }
             Self::Frontend(stmt) => {

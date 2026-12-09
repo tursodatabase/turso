@@ -1596,50 +1596,15 @@ pub fn translate_create_table(
     let opts = ProgramBuilderOpts::new(1, 30, 1);
     program.extend(&opts);
 
-    if !connection.is_mvcc_bootstrap_connection()
-        && is_reserved_object_name(
-            connection.dialect().supports_namespaces(),
-            &normalized_tbl_name,
-        )
-        && !connection.is_nested_stmt()
-    {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            tbl_name.name.as_str()
-        );
-    }
-
-    if relation_name_is_taken(resolver, namespace, &normalized_tbl_name, if_not_exists)? {
+    if table_name_is_taken(
+        &tbl_name,
+        namespace,
+        &normalized_tbl_name,
+        if_not_exists,
+        resolver,
+        connection,
+    )? {
         return Ok(());
-    }
-    // Check for name conflicts with existing schema objects
-    if let Some(object_type) = resolver.with_schema(database_id, |s| {
-        s.get_object_type(namespace.id, &normalized_tbl_name)
-    }) {
-        match object_type {
-            // IF NOT EXISTS suppresses errors for table/view conflicts
-            SchemaObjectType::Table | SchemaObjectType::View if if_not_exists => {
-                return Ok(());
-            }
-            _ => {
-                // SQLite echoes the new table's name token as written
-                // (`table "t" already exists`), except when the name clashes
-                // with an index, which gets its own message shape.
-                let token = crate::util::identifier_token_for_error(&tbl_name.name);
-                match object_type {
-                    SchemaObjectType::Table => {
-                        bail_parse_error!("table {} already exists", token)
-                    }
-                    SchemaObjectType::View => {
-                        bail_parse_error!("view {} already exists", token)
-                    }
-                    SchemaObjectType::Index => bail_parse_error!(
-                        "there is already an index named {}",
-                        tbl_name.name.as_str()
-                    ),
-                }
-            }
-        }
     }
 
     // The column types are checked after the name is known to be free, so IF NOT
@@ -1968,6 +1933,63 @@ pub fn translate_create_table(
     });
 
     Ok(())
+}
+
+/// Whether a relation of `namespace` already has `normalized_tbl_name`, the
+/// name of a new table. Ok(true) when `if_not_exists` makes the statement
+/// skip; an error when the name is reserved, or taken and IF NOT EXISTS
+/// does not cover it; Ok(false) when the name is free.
+pub(crate) fn table_name_is_taken(
+    tbl_name: &ast::QualifiedName,
+    namespace: NamespaceRef,
+    normalized_tbl_name: &str,
+    if_not_exists: bool,
+    resolver: &Resolver,
+    connection: &Connection,
+) -> Result<bool> {
+    if !connection.is_mvcc_bootstrap_connection()
+        && is_reserved_object_name(
+            connection.dialect().supports_namespaces(),
+            normalized_tbl_name,
+        )
+        && !connection.is_nested_stmt()
+    {
+        bail_parse_error!(
+            "Object name reserved for internal use: {}",
+            tbl_name.name.as_str()
+        );
+    }
+
+    if relation_name_is_taken(resolver, namespace, normalized_tbl_name, if_not_exists)? {
+        return Ok(true);
+    }
+    // Check for name conflicts with existing schema objects
+    let Some(object_type) = resolver.with_schema(namespace.database_id, |s| {
+        s.get_object_type(namespace.id, normalized_tbl_name)
+    }) else {
+        return Ok(false);
+    };
+    match object_type {
+        // IF NOT EXISTS suppresses errors for table/view conflicts
+        SchemaObjectType::Table | SchemaObjectType::View if if_not_exists => Ok(true),
+        _ => {
+            // SQLite echoes the new table's name token as written
+            // (`table "t" already exists`), except when the name clashes
+            // with an index, which gets its own message shape.
+            let token = crate::util::identifier_token_for_error(&tbl_name.name);
+            match object_type {
+                SchemaObjectType::Table => {
+                    bail_parse_error!("table {} already exists", token)
+                }
+                SchemaObjectType::View => {
+                    bail_parse_error!("view {} already exists", token)
+                }
+                SchemaObjectType::Index => {
+                    bail_parse_error!("there is already an index named {}", tbl_name.name.as_str())
+                }
+            }
+        }
+    }
 }
 
 /// Asks the dialect whether the DEFAULT of `column` can be written to it.

@@ -9823,6 +9823,31 @@ pub fn unqualified_create_table_name_location(parse_result: &ParseResult) -> Opt
     Some(relation.location as usize)
 }
 
+/// The name that the translation gives the table of a CREATE TABLE IF NOT
+/// EXISTS statement, for core to say whether the statement does nothing.
+/// None for other statements, for CREATE TEMPORARY TABLE, which the
+/// translation refuses, and for a name that the translation refuses.
+pub fn create_table_if_not_exists_name(parse_result: &ParseResult) -> Option<ast::QualifiedName> {
+    use pg_query::protobuf::node::Node;
+
+    let Some(Node::CreateStmt(create)) = parse_result
+        .protobuf
+        .stmts
+        .first()
+        .and_then(|raw| raw.stmt.as_ref())
+        .and_then(|stmt| stmt.node.as_ref())
+    else {
+        return None;
+    };
+    let relation = create.relation.as_ref()?;
+    if !create.if_not_exists || relation.relpersistence == "t" {
+        return None;
+    }
+    PostgreSQLTranslator::new()
+        .qualified_name_from_range_var(relation)
+        .ok()
+}
+
 /// For a CREATE INDEX statement without an index name, the name PostgreSQL
 /// chooses and the byte offset of the `ON` keyword, where the name goes in
 /// the statement text. The name is `<table>_<columns>_idx`, with a number

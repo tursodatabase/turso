@@ -2890,3 +2890,110 @@ fn command_result_kind_preserves_effects_errors_and_completion() {
     assert_eq!(schema.result_kind(), Command);
     assert!(schema.run_ignore_rows().is_err());
 }
+
+#[test]
+fn create_table_if_not_exists_resolves_foreign_keys_when_it_runs() {
+    // PostgreSQL resolves the foreign keys of CREATE TABLE IF NOT EXISTS
+    // only when the statement runs and the table is missing. A statement
+    // prepared while the table exists must not keep a target from then.
+    for (columns, sqlstate, foreign_keys) in [
+        (
+            "x int REFERENCES nosuch_schema.p (id)",
+            Some("3F000"),
+            &[][..],
+        ),
+        (
+            "x text REFERENCES information_schema.tables (table_name)",
+            Some("42809"),
+            &[],
+        ),
+        (
+            "x int REFERENCES pg_catalog.nosuch (id)",
+            Some("42P01"),
+            &[],
+        ),
+        (
+            "id serial, x int REFERENCES nosuch_schema.p (id)",
+            Some("3F000"),
+            &[],
+        ),
+        ("x int REFERENCES p (id)", None, &["c|p"]),
+        ("id serial, x int REFERENCES p (id)", None, &["c|p"]),
+    ] {
+        for drop_on_other_connection in [false, true] {
+            let (_io, db) = turso_pg::open_database(
+                ":memory:",
+                None,
+                OpenFlags::default(),
+                DatabaseOpts::new(),
+            )
+            .unwrap();
+            let conn = Connection::connect(&db).unwrap();
+            let other = Connection::connect(&db).unwrap();
+            conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+            conn.execute("CREATE TABLE tables (table_name text PRIMARY KEY)")
+                .unwrap();
+            conn.execute("CREATE TABLE c (x int)").unwrap();
+            let sql = format!("CREATE TABLE IF NOT EXISTS c ({columns})");
+            let mut stmt = conn.prepare(&sql).unwrap();
+            stmt.run_ignore_rows().unwrap();
+            let dropper = if drop_on_other_connection {
+                &other
+            } else {
+                &conn
+            };
+            dropper.execute("DROP TABLE c").unwrap();
+            stmt.reset().unwrap();
+            let result = stmt.run_ignore_rows();
+            let context = format!("{sql}, DROP on other connection: {drop_on_other_connection}");
+            match sqlstate {
+                Some(code) => assert_eq!(result.unwrap_err().sqlstate, code, "{context}"),
+                None => result.unwrap(),
+            }
+            let rows = conn
+                .prepare(
+                    "SELECT conrelid::regclass::text || '|' || confrelid::regclass::text \
+                     FROM pg_constraint WHERE contype = 'f'",
+                )
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            let rows: Vec<String> = rows.iter().map(|row| row[0].to_string()).collect();
+            assert_eq!(rows, foreign_keys, "{context}");
+        }
+    }
+}
+
+#[test]
+fn create_table_if_not_exists_of_existing_table_refuses_read_only() {
+    // PostgreSQL refuses CREATE TABLE in a read-only transaction before it
+    // looks for the table, also for a statement prepared before the
+    // transaction started.
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE c (x int)").unwrap();
+    let mut stmt = conn
+        .prepare("CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id))")
+        .unwrap();
+    conn.execute("BEGIN READ ONLY").unwrap();
+    assert_eq!(stmt.run_ignore_rows().unwrap_err().sqlstate, "25006");
+    conn.execute("ROLLBACK").unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read_only.db");
+    let path = path.to_str().unwrap();
+    {
+        let (_io, db) =
+            turso_pg::open_database(path, None, OpenFlags::default(), DatabaseOpts::new()).unwrap();
+        let conn = Connection::connect(&db).unwrap();
+        conn.execute("CREATE TABLE c (x int)").unwrap();
+    }
+    let (_io, db) =
+        turso_pg::open_database(path, None, OpenFlags::ReadOnly, DatabaseOpts::new()).unwrap();
+    let conn = Connection::connect(&db).unwrap();
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS c (x int)",
+        "CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id))",
+    ] {
+        assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
+    }
+}
