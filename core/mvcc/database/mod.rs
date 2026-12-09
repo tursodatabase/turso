@@ -6748,10 +6748,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     .global_header
                     .read()
                     .expect("global_header initialized above");
-                self.txs.insert(
-                    tx_id,
-                    Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
-                );
+                self.insert_new_tx(tx_id, ts, || {
+                    Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
+                });
             });
             if schema_stale {
                 unlock_checkpoint_guard();
@@ -6988,10 +6987,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 schema_change_unpublished = true;
                 return;
             }
-            self.txs.insert(
-                tx_id,
-                Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
-            );
+            self.insert_new_tx(tx_id, ts, || {
+                Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
+            });
         });
         if schema_stale || schema_change_unpublished {
             if !passive {
@@ -7013,6 +7011,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         tracing::trace!("begin_tx(tx_id={}, begin_ts={})", tx_id, begin_ts);
 
         Ok(tx_id)
+    }
+
+    /// Inserts the new transaction `tx_id` that began at `begin_ts`. The map runs `new_tx`
+    /// during the insert, so the large `Transaction` is not moved several times, as a value
+    /// given to `SkipMap::insert` is.
+    fn insert_new_tx(&self, tx_id: TxID, begin_ts: u64, new_tx: impl FnOnce() -> Transaction<A>) {
+        let entry = self.txs.get_or_insert_with(tx_id, new_tx);
+        // Unlike `insert`, `get_or_insert_with` keeps a transaction that has the same id.
+        // The ids come from a counter, so no transaction has the id of a new one.
+        turso_assert!(
+            entry.value().begin_ts == begin_ts,
+            "transaction id {tx_id} is already in use"
+        );
     }
 
     pub fn remove_tx(&self, tx_id: TxID) {
