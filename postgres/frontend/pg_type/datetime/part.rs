@@ -30,6 +30,7 @@ pub(crate) enum Source {
     Date,
     Timestamp,
     Timestamptz,
+    Interval,
 }
 
 impl Source {
@@ -39,6 +40,7 @@ impl Source {
             Self::Date => "date",
             Self::Timestamp => "timestamp without time zone",
             Self::Timestamptz => "timestamp with time zone",
+            Self::Interval => "interval",
         }
     }
 }
@@ -133,6 +135,9 @@ pub(crate) fn part_of(source: Source, units: &str, value: &Value, numeric: bool)
     match source {
         Source::Date => context.date(stored_integer(value)?),
         Source::Timestamp | Source::Timestamptz => context.timestamp(stored_integer(value)?),
+        Source::Interval => {
+            unreachable!("the rows of interval are refused until the interval is read")
+        }
     }
 }
 
@@ -194,12 +199,22 @@ impl Context<'_> {
         }
     }
 
-    /// `NonFiniteTimestampTzPart`, and the date version.
+    /// `NonFiniteTimestampTzPart`, and the date and interval versions.
     fn non_finite(&self, negative: bool) -> Result<Part> {
         if self.unit == Unit::Unknown {
             return Err(self.not_recognized());
         }
         let oscillating = match self.source {
+            Source::Interval => matches!(
+                self.unit,
+                Unit::Microsecond
+                    | Unit::Millisecond
+                    | Unit::Second
+                    | Unit::Minute
+                    | Unit::Week
+                    | Unit::Month
+                    | Unit::Quarter
+            ),
             Source::Date => matches!(
                 self.unit,
                 Unit::Day
@@ -230,16 +245,28 @@ impl Context<'_> {
         if oscillating {
             return Ok(Part::Null);
         }
-        let increasing = matches!(
-            self.unit,
-            Unit::Year
-                | Unit::Decade
-                | Unit::Century
-                | Unit::Millennium
-                | Unit::Julian
-                | Unit::IsoYear
-                | Unit::Epoch
-        );
+        let increasing = match self.source {
+            Source::Interval => matches!(
+                self.unit,
+                Unit::Hour
+                    | Unit::Day
+                    | Unit::Year
+                    | Unit::Decade
+                    | Unit::Century
+                    | Unit::Millennium
+                    | Unit::Epoch
+            ),
+            _ => matches!(
+                self.unit,
+                Unit::Year
+                    | Unit::Decade
+                    | Unit::Century
+                    | Unit::Millennium
+                    | Unit::Julian
+                    | Unit::IsoYear
+                    | Unit::Epoch
+            ),
+        };
         if increasing {
             return self.infinity(negative);
         }
