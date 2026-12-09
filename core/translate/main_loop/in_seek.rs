@@ -23,14 +23,8 @@ pub(super) fn emit_in_seek_start(
     program.emit_insn(Insn::NullRow {
         cursor_id: source_cursor_id,
     });
-    program.emit_insn(Insn::Rewind {
-        cursor_id: source_cursor_id,
-        pc_if_empty: loop_end,
-    });
-
-    let outer_loop_start = program.allocate_label();
-    program.preassign_label_to_next_insn(outer_loop_start);
-    let next_value = program.allocate_label();
+    let meta = emit_in_values_loop_start(program, source_cursor_id, false, loop_end);
+    let next_value = meta.next_val_label;
     let seek_reg = program.alloc_register();
     emit_in_seek_key(
         program,
@@ -73,35 +67,23 @@ pub(super) fn emit_in_seek_start(
         }
     }
 
-    Ok(InSeekMetadata {
-        ephemeral_cursor_id: source_cursor_id,
-        outer_loop_start,
-        next_val_label: next_value,
-        reverse: false,
-    })
+    Ok(meta)
 }
 
-/// Emit the start of the loop over the IN values of a seek key whose IN column
-/// is at `key_pos`. The loop ends at `loop_end` when there are no more values.
-/// The seek that follows reads the current value from the returned cursor.
+/// Emit the start of the loop over the IN values in `source_cursor_id`. The
+/// loop ends at `loop_end` when there are no more values. The seek that
+/// follows reads the current value from the cursor.
 ///
 /// The values are in ascending order, under the collation of the index column.
 /// With `reverse`, the loop reads them from the last to the first, so that the
 /// rows come in the order of the index scan when the scan goes backwards or
 /// the index column is DESC.
-#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_values_loop_start(
     program: &mut ProgramBuilder,
-    table_references: &TableReferences,
-    resolver: &Resolver<'_>,
-    index: Option<&Arc<Index>>,
-    source: &InSeekSource,
-    key_pos: usize,
+    source_cursor_id: CursorID,
     reverse: bool,
     loop_end: BranchOffset,
-) -> Result<InSeekMetadata> {
-    let source_cursor_id =
-        open_in_seek_source_cursor(program, table_references, resolver, index, source, key_pos)?;
+) -> InSeekMetadata {
     if reverse {
         program.emit_insn(Insn::Last {
             cursor_id: source_cursor_id,
@@ -115,12 +97,12 @@ pub(super) fn emit_in_values_loop_start(
     }
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
-    Ok(InSeekMetadata {
+    InSeekMetadata {
         ephemeral_cursor_id: source_cursor_id,
         outer_loop_start,
         next_val_label: program.allocate_label(),
         reverse,
-    })
+    }
 }
 
 /// Read the current `IN` value into `seek_reg` as the seek key column at
