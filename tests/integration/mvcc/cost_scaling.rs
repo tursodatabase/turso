@@ -2838,7 +2838,9 @@ fn test_only_serializable_concurrent_records_ranges() {
         let (_, work) = run_measured(&conn, sql, &[]);
         assert_eq!(work.read_ranges, 0, "`{sql}`: {work:?}");
     }
-    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 0);
+    for check in [RangeCheck::Versions, RangeCheck::Existence] {
+        assert_eq!(tx_read_range_count(&db, &conn, check), 0, "{check:?}");
+    }
     run(&conn, "COMMIT");
 
     run(
@@ -2930,6 +2932,130 @@ fn test_serializable_cap_widens_to_whole_table() {
     assert_eq!(work.read_ranges, 129, "{work:?}");
     assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 1);
     run(&conn, "COMMIT");
+}
+
+/// A SNAPSHOT transaction records the reads of its foreign key checks: one point
+/// for each probe of the parent key, and nothing for the write of the child row.
+#[test]
+fn test_fk_check_records_at_snapshot() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(&conn, "PRAGMA foreign_keys = ON");
+    run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT)");
+    run(
+        &conn,
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))",
+    );
+    run(&conn, "CREATE INDEX c_pid ON c(pid)");
+    run(&conn, "INSERT INTO p VALUES (1, 'a')");
+    run(&conn, "BEGIN CONCURRENT");
+    for (sql, ranges) in [
+        ("INSERT INTO c VALUES (1, 1)", 1),
+        ("INSERT INTO c VALUES (2, 1), (3, 1)", 2),
+    ] {
+        let (_, work) = run_measured(&conn, sql, &[]);
+        assert_eq!(work.read_ranges, ranges, "`{sql}`: {work:?}");
+    }
+    // The check of each row opens and closes its own parent cursor, so each probe is a
+    // range of its own.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 3);
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 0);
+    run(&conn, "COMMIT");
+
+    // Without foreign key checks, nothing records.
+    run(&conn, "PRAGMA foreign_keys = OFF");
+    run(&conn, "BEGIN CONCURRENT");
+    let (_, work) = run_measured(&conn, "INSERT INTO c VALUES (4, 1)", &[]);
+    assert_eq!(work.read_ranges, 0, "{work:?}");
+    for check in [RangeCheck::Versions, RangeCheck::Existence] {
+        assert_eq!(tx_read_range_count(&db, &conn, check), 0, "{check:?}");
+    }
+    run(&conn, "COMMIT");
+}
+
+/// The cursors of a foreign key action record their reads at SNAPSHOT: the scan
+/// of the child rows that an ON DELETE CASCADE deletes. The seeks that position them for
+/// the deletes record nothing.
+#[test]
+fn test_fk_action_records_reads_not_write_positioning() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(&conn, "PRAGMA foreign_keys = ON");
+    run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY)");
+    run(
+        &conn,
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE CASCADE)",
+    );
+    run(&conn, "CREATE INDEX c_pid ON c(pid)");
+    run(&conn, "INSERT INTO p VALUES (1), (2)");
+    run(&conn, "INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2)");
+    run(&conn, "BEGIN CONCURRENT");
+    let (_, work) = run_measured(&conn, "DELETE FROM p WHERE id = 1", &[]);
+    // The scan for children before the delete (1), the scan of the action (1), and for
+    // each of the 3 deleted children: the seek of its row (1) and the probe of its parent
+    // (1). The IdxDelete seeks are at the row where the scan of the action is, so they
+    // record nothing and the scan continues its range.
+    assert_eq!(work.read_ranges, 8, "{work:?}");
+    // The ranges of each cursor join. The probes of keys check only whether the keys
+    // exist: one range for each scan of `c_pid`, and one for each of the 3 parent cursors,
+    // which each child opens and closes. The table cursor of the action reads the rows of
+    // `c`, so it checks their versions.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 5);
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 1);
+    run(&conn, "COMMIT");
+    let rows: Vec<Vec<Value>> = run_measured(&conn, "SELECT id FROM c", &[]).0;
+    assert_eq!(rows, vec![vec![int(4)]]);
+}
+
+/// A foreign key check or action that scans a child table without an index on its
+/// foreign key columns compares the values of those columns. An UPDATE of such a value
+/// keeps each rowid, so a check of the existence of keys cannot see it, and the scan
+/// records with `RangeCheck::Versions`. A probe of an index on the foreign key columns
+/// reads keys that hold the values, so it records with `RangeCheck::Existence`. PRAGMA
+/// foreign_key_check is not a check of a write, so it records nothing at SNAPSHOT.
+#[test]
+fn test_fk_child_scan_records_versions_and_probe_records_existence() {
+    // An action scans the child table twice: the check before the delete, and the action.
+    for (on_delete, child_index, sql, versions, existence) in [
+        ("NO ACTION", false, "DELETE FROM p WHERE id = 1", 1, 0),
+        ("NO ACTION", true, "DELETE FROM p WHERE id = 1", 0, 1),
+        ("CASCADE", false, "DELETE FROM p WHERE id = 1", 2, 0),
+        ("SET NULL", false, "DELETE FROM p WHERE id = 1", 2, 0),
+        ("NO ACTION", false, "PRAGMA foreign_key_check", 0, 0),
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+        run(&conn, "PRAGMA foreign_keys = ON");
+        run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY)");
+        run(
+            &conn,
+            &format!(
+                "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE {on_delete})"
+            ),
+        );
+        if child_index {
+            run(&conn, "CREATE INDEX c_pid ON c(pid)");
+        }
+        run(&conn, "INSERT INTO p VALUES (1), (2)");
+        run(&conn, "INSERT INTO c VALUES (10, 2)");
+        run(&conn, "BEGIN CONCURRENT");
+        run_measured(&conn, sql, &[]);
+        let case = format!("ON DELETE {on_delete}, child index {child_index}, `{sql}`");
+        assert_eq!(
+            tx_read_range_count(&db, &conn, RangeCheck::Versions),
+            versions,
+            "{case}"
+        );
+        assert_eq!(
+            tx_read_range_count(&db, &conn, RangeCheck::Existence),
+            existence,
+            "{case}"
+        );
+        run(&conn, "COMMIT");
+    }
 }
 
 /// The cursors of an index method record that a SERIALIZABLE transaction read all of

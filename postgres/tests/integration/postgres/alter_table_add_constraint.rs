@@ -13,6 +13,7 @@ use super::cross_schema_foreign_keys::{
 };
 use super::descriptions::integrity_check;
 use crate::common::TempDatabase;
+use turso_core::mvcc::database::RangeCheck;
 use turso_pg::Connection;
 
 /// The query that lists the UNIQUE, FOREIGN KEY and CHECK constraints of
@@ -80,6 +81,40 @@ fn second_run_of_a_prepared_add_constraint_adds_no_second_name(db: TempDatabase)
 #[turso_macros::test]
 fn second_run_of_a_prepared_add_constraint_adds_no_second_name_in_mvcc(db: TempDatabase) {
     check_second_run_of_a_prepared_add_constraint(db, true);
+}
+
+/// In a transaction, the check of the rows of an added foreign key records its
+/// reads for the check at COMMIT: one range of versions for the scan of the
+/// child rows, and one point of existence for each probe of a parent key.
+#[turso_macros::test]
+fn added_foreign_key_check_records_its_reads_in_mvcc(db: TempDatabase) {
+    // GIVEN: two owners and two items, each with an owner. The keys of the
+    // owners do not follow each other, so the points of their probes do not
+    // join.
+    let conn = connect(&db, true);
+    conn.execute(
+        "CREATE TABLE owners (id int PRIMARY KEY);
+         CREATE TABLE items (id int PRIMARY KEY, owner_id int);
+         INSERT INTO owners VALUES (1), (3);
+         INSERT INTO items VALUES (1, 1), (2, 3);",
+    )
+    .unwrap();
+
+    // WHEN: a transaction adds a foreign key from the items to the owners.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("ALTER TABLE items ADD FOREIGN KEY (owner_id) REFERENCES owners")
+        .unwrap();
+
+    // THEN: the transaction recorded the scan of the items and the probes of
+    // owners 1 and 3.
+    let (tx_id, _) = conn.inner().get_mv_tx().unwrap();
+    let mv_store = db.db.get_mv_store().clone().unwrap();
+    let count = |check| mv_store.tx_read_range_count(tx_id, check).unwrap();
+    assert_eq!(
+        (count(RangeCheck::Versions), count(RangeCheck::Existence)),
+        (1, 2)
+    );
+    conn.execute("COMMIT").unwrap();
 }
 
 #[turso_macros::test]

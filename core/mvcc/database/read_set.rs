@@ -24,6 +24,8 @@ const MAX_RANGES_PER_TABLE: usize = 1024;
 pub(crate) enum ReadTracking {
     /// No cursor records its reads.
     Off,
+    /// Only the cursors of foreign key checks and foreign key actions record their reads.
+    FkOnly,
     /// All cursors record their reads.
     All,
 }
@@ -37,27 +39,46 @@ impl ReadTracking {
         match mode {
             TransactionMode::Concurrent => match isolation {
                 IsolationLevel::Serializable => Self::All,
-                IsolationLevel::Snapshot => Self::Off,
+                IsolationLevel::Snapshot => Self::FkOnly,
             },
             TransactionMode::None | TransactionMode::Read | TransactionMode::Write => Self::Off,
         }
     }
 
     /// The check of the ranges that a cursor records, or None when the cursor records
-    /// nothing.
-    pub(crate) fn range_check(self) -> Option<RangeCheck> {
-        match self {
-            Self::Off => None,
-            Self::All => Some(RangeCheck::Versions),
+    /// nothing. `fk_read` is how the cursor reads for a foreign key check or action, or
+    /// None when it does not read for one.
+    pub(crate) fn range_check(self, fk_read: Option<FkRead>) -> Option<RangeCheck> {
+        match (self, fk_read) {
+            (Self::Off, _) | (Self::FkOnly, None) => None,
+            (Self::FkOnly | Self::All, Some(FkRead::Probe)) => Some(RangeCheck::Existence),
+            (Self::FkOnly | Self::All, Some(FkRead::Scan)) | (Self::All, None) => {
+                Some(RangeCheck::Versions)
+            }
         }
     }
+}
+
+/// How a cursor reads for a foreign key check or a foreign key action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FkRead {
+    /// The cursor reads keys that hold the values of the foreign key columns: the rowid of
+    /// a parent, or a probe of a parent UNIQUE index or of a child index. A change of such
+    /// a value removes a key and adds another, so a check of the existence of keys finds
+    /// it.
+    Probe,
+    /// The cursor reads rows and compares the values of their foreign key columns, as a
+    /// scan of a child table without an index on those columns does. A change of such a
+    /// value keeps the key of the row, so only a check of its versions finds it.
+    Scan,
 }
 
 /// What a transaction records of the reads of a cursor, if it records reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CursorReads {
-    /// The key ranges that the cursor reads.
-    Ranges,
+    /// The key ranges that the cursor reads. `Some` is how the cursor reads for a foreign
+    /// key check or action.
+    Ranges(Option<FkRead>),
     /// All of the table of the cursor, recorded when the cursor opens. The cursor itself
     /// records nothing. An index method opens its cursors so: it keeps them until the
     /// transaction ends, so they could not move their ranges to the transaction when they
@@ -70,9 +91,12 @@ pub(crate) enum CursorReads {
 /// What COMMIT checks in a recorded range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RangeCheck {
-    /// A SERIALIZABLE read: each version in the range that began or ended after the
-    /// transaction began is a conflict.
+    /// A SERIALIZABLE read, or an [`FkRead::Scan`]: each version in the range that began
+    /// or ended after the transaction began is a conflict.
     Versions,
+    /// An [`FkRead::Probe`]: a key of the range is a conflict only if it exists at the end
+    /// of the transaction and not at its begin, or the opposite.
+    Existence,
 }
 
 /// A range of keys of one table or index. `lo` is not above `hi` in key order, whatever

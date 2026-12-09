@@ -45,6 +45,7 @@ use super::{
     explain::ExplainInfo,
     BranchOffset, CursorID, Insn, InsnReference, PrepareContext, PreparedProgram, Program,
 };
+use crate::mvcc::database::read_set::FkRead;
 use crate::translate::eqp::{EqpCteMaterialization, EqpDetail};
 use crate::translate::plan::BitSet;
 use std::num::NonZeroUsize;
@@ -353,6 +354,9 @@ pub struct ProgramBuilder {
     write_databases: BitSet,
     /// Set of attached database IDs that need read transactions.
     read_databases: BitSet,
+    /// How cursors read for a foreign key check or action. See
+    /// [`PreparedProgram::fk_reads`].
+    fk_reads: FkReads,
     /// Schema cookies for attached databases at prepare time.
     write_database_cookies: HashMap<usize, u32>,
     /// Schema cookies for attached databases opened for reading.
@@ -950,6 +954,7 @@ impl ProgramBuilder {
             txn_mode: TransactionMode::None,
             write_databases: BitSet::default(),
             read_databases: BitSet::default(),
+            fk_reads: FkReads::default(),
             write_database_cookies: HashMap::default(),
             read_database_cookies: HashMap::default(),
             mode: BuilderQueryMode::new(query_mode),
@@ -1551,6 +1556,7 @@ impl ProgramBuilder {
     pub(crate) fn release_cursor_id(&mut self, cursor_id: usize) {
         turso_assert!(cursor_id < self.next_free_cursor_id);
         turso_assert!(!self.free_cursor_ids.contains(&cursor_id));
+        self.fk_reads.clear(cursor_id);
 
         if cursor_id + 1 == self.next_free_cursor_id {
             self.cursor_ref.pop();
@@ -2536,6 +2542,35 @@ impl ProgramBuilder {
         Ok(schema_cookie)
     }
 
+    /// Marks `cursor_id` as a cursor that reads for a foreign key check, and how it reads.
+    pub(crate) fn mark_fk_read(
+        &mut self,
+        cursor_id: usize,
+        read: FkRead,
+    ) -> Result<(), alloc::TryReserveError> {
+        self.fk_reads.mark(cursor_id, read)
+    }
+
+    /// Marks each B-tree cursor of a foreign key action program (ON DELETE CASCADE and the
+    /// others) that is not marked yet. The reads of the action are the foreign key reads
+    /// of the write to the parent table. An index cursor of the action reads the keys of
+    /// an index on the foreign key columns. A table cursor reads rows, and it can scan the
+    /// child table and compare the values of the foreign key columns.
+    pub(crate) fn mark_fk_action_cursors(&mut self) -> Result<(), alloc::TryReserveError> {
+        for (cursor_id, (_, cursor_type)) in self.cursor_ref.iter().enumerate() {
+            if self.fk_reads.get(cursor_id).is_some() {
+                continue;
+            }
+            let read = match cursor_type {
+                CursorType::BTreeIndex(_) => FkRead::Probe,
+                CursorType::BTreeTable(_) => FkRead::Scan,
+                _ => continue,
+            };
+            self.fk_reads.mark(cursor_id, read)?;
+        }
+        Ok(())
+    }
+
     pub const fn begin_concurrent_operation(&mut self) {
         self.txn_mode = TransactionMode::Concurrent;
     }
@@ -2912,6 +2947,7 @@ impl ProgramBuilder {
             custom_collations,
             write_databases: self.write_databases,
             read_databases: self.read_databases,
+            fk_reads: self.fk_reads,
             destroys_btree,
         };
         Ok(prepared)
@@ -2932,6 +2968,40 @@ impl ProgramBuilder {
             sql,
         )?;
         Ok(Program::from_prepared(Arc::new(prepared)))
+    }
+}
+
+/// How the cursors of a program read for foreign key checks and actions.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FkReads {
+    probes: BitSet,
+    scans: BitSet,
+}
+
+impl FkReads {
+    /// How `cursor_id` reads for a foreign key check or action, or None when it does not
+    /// read for one.
+    pub(crate) fn get(&self, cursor_id: usize) -> Option<FkRead> {
+        if self.probes.get(cursor_id) {
+            Some(FkRead::Probe)
+        } else if self.scans.get(cursor_id) {
+            Some(FkRead::Scan)
+        } else {
+            None
+        }
+    }
+
+    fn mark(&mut self, cursor_id: usize, read: FkRead) -> Result<(), alloc::TryReserveError> {
+        self.clear(cursor_id);
+        match read {
+            FkRead::Probe => self.probes.set(cursor_id),
+            FkRead::Scan => self.scans.set(cursor_id),
+        }
+    }
+
+    fn clear(&mut self, cursor_id: usize) {
+        self.probes.clear(cursor_id);
+        self.scans.clear(cursor_id);
     }
 }
 

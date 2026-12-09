@@ -683,13 +683,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         reads: CursorReads,
     ) -> Option<Box<CursorReadRanges>> {
         match reads {
-            CursorReads::Ranges => {
-                let check = tx_shared.read_tracking.range_check()?;
+            CursorReads::Ranges(fk_read) => {
+                let check = tx_shared.read_tracking.range_check(fk_read)?;
                 tx_shared.read_set.lock().cursor_opened(table_id, check);
                 Some(Box::new(CursorReadRanges::new(check)))
             }
             CursorReads::WholeTable => {
-                if let Some(check) = tx_shared.read_tracking.range_check() {
+                if let Some(check) = tx_shared.read_tracking.range_check(None) {
                     tx_shared.read_set.lock().read_whole_table(table_id, check);
                 }
                 None
