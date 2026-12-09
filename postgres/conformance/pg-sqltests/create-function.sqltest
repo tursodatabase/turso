@@ -1600,6 +1600,68 @@ expect error {
     function nothing\(\) does not exist
 }
 
+test drop-function-that-does-not-exist-error-names-the-types-as-format-type-does {
+    DROP FUNCTION nothing(int4, bpchar, varchar(3), timestamptz, int[]);
+}
+@sqlstate 42883
+expect error {
+    function nothing\(integer, character, character varying, timestamp with time zone, integer\[\]\) does not exist
+}
+
+test drop-function-that-does-not-exist-error-names-the-schema {
+    CREATE SCHEMA app;
+    DROP FUNCTION app.nothing(int);
+}
+@sqlstate 42883
+expect error {
+    function app\.nothing\(integer\) does not exist
+}
+
+test drop-function-without-arguments-that-does-not-exist-error-names-the-schema {
+    CREATE SCHEMA app;
+    DROP FUNCTION app.nothing;
+}
+@sqlstate 42883
+expect error {
+    could not find a function named "app\.nothing"
+}
+
+test drop-function-with-a-type-that-does-not-exist-errors {
+    DROP FUNCTION nothing(int, nosuchtype);
+}
+@sqlstate 42704
+expect error {
+    type "nosuchtype" does not exist
+}
+
+test drop-function-with-an-enum-type-that-exists {
+    CREATE TYPE mood AS ENUM ('ok');
+    DROP FUNCTION nothing(mood);
+}
+@sqlstate 42883
+expect error {
+    function nothing\(mood\) does not exist
+}
+
+test comment-on-function-with-a-type-that-does-not-exist-errors {
+    COMMENT ON FUNCTION nothing(nosuchtype) IS 'x';
+}
+@sqlstate 42704
+expect error {
+    type "nosuchtype" does not exist
+}
+
+test drop-function-with-dependents-names-the-schema-of-a-function-that-is-not-on-the-search-path {
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.one(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+    CREATE TABLE t (a int DEFAULT app.one(1));
+    DROP FUNCTION app.one(int);
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function app\.one\(integer\) because other objects depend on it
+}
+
 test drop-function-without-arguments-that-does-not-exist-errors {
     DROP FUNCTION nothing;
 }
