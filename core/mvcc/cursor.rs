@@ -2096,9 +2096,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         // An insert at another key moves the cursor away from the heads.
         let on_same_row =
             matches!(&self.current_pos, CursorPosition::Loaded { row_id, .. } if *row_id == row.id);
+        // The key of the insert, when its write covers the point that the cursor read last.
+        let mut covered_point_key = None;
         if !on_same_row {
             self.heads_dir = None;
-            self.close_read_range();
+            if self.read_ranges.is_some() && self.close_read_range_before_insert(&row.id.row_id)? {
+                covered_point_key = Some(row.id.row_id.clone());
+            }
         }
         self.current_pos = CursorPosition::Loaded {
             row_id: row.id.clone(),
@@ -2139,6 +2143,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 .inspect_err(|_| {
                     self.current_pos = CursorPosition::BeforeFirst;
                 })?;
+        }
+        if let Some(written) = covered_point_key {
+            // Only a write that is in the write set covers the point, so a failed write
+            // keeps the point in the ranges of the cursor.
+            self.move_point_to_write(written);
         }
         self.invalidate_record();
         Ok(IOResult::Done(()))
@@ -2738,6 +2747,59 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 .lock()
                 .cursor_closed(self.table_id, *ranges);
         }
+    }
+
+    /// Ends the open range before an insert moves the cursor to `key`. Returns whether
+    /// the write of `key` covers the last range of the cursor: that range is a point
+    /// that matches `key`, and the check of the write set at COMMIT covers each row that
+    /// the point can match.
+    fn close_read_range_before_insert(&mut self, key: &RowKey) -> Result<bool> {
+        self.close_read_range();
+        let Some(point) = self
+            .read_ranges
+            .as_deref()
+            .and_then(CursorReadRanges::last_point)
+        else {
+            return Ok(false);
+        };
+        Ok(point == key && self.write_check_covers(point)?)
+    }
+
+    /// Moves the last range of the cursor, a point that the write of `written` covers,
+    /// to the transaction. The transaction keeps the point aside while the write is in
+    /// its write set, so an INSERT that probes each key and then writes it records no
+    /// range. A rollback that removes the write records the point again (see
+    /// [`TxReadSet::write_removed`]).
+    ///
+    /// [`TxReadSet::write_removed`]: crate::mvcc::database::read_set::TxReadSet::write_removed
+    fn move_point_to_write(&mut self, written: RowKey) {
+        let ranges = self
+            .read_ranges
+            .as_deref_mut()
+            .expect("only a cursor that records its reads has a point to move");
+        let point = ranges.pop_point();
+        self.tx_shared.read_set.lock().point_covered_by_write(
+            self.table_id,
+            written,
+            ranges.check,
+            point,
+        );
+    }
+
+    /// Whether the check of the write set at COMMIT covers each row that the point `key`
+    /// can match, after this transaction writes a row with that key. It covers a rowid,
+    /// and the indexed columns of a UNIQUE index without NULL (`check_index_for_conflicts`).
+    fn write_check_covers(&self, key: &RowKey) -> Result<bool> {
+        Ok(match (key, &self.mv_cursor_type) {
+            (RowKey::Int(_), MvccCursorType::Table) => true,
+            (RowKey::Record(key), MvccCursorType::Index(index_info)) => {
+                let indexed_columns = index_info.num_cols - usize::from(index_info.has_rowid);
+                index_info.is_unique
+                    && key.metadata.num_cols >= indexed_columns
+                    && !key.contains_null(indexed_columns)?
+            }
+            _ => false,
+        })
     }
 }
 
