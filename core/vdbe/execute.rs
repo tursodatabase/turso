@@ -18567,9 +18567,7 @@ pub fn op_hash_probe<C, P>(
     // For spilled hash tables, either buffer main-loop probe rows for grace
     // processing or probe a partition that grace logic already loaded.
     let found = if unlikely(hash_table.has_spilled()) {
-        // Same inline capacity as `with_register_values`, so joins with up to
-        // 8 keys do not allocate per probe row.
-        let probe_keys: SmallVec<[ValueRef; 8]> = registers_to_ref_values(key_regs).collect();
+        let probe_keys: RegisterValues = registers_to_ref_values(key_regs).collect();
         let hash = hash_table.hash_keys(&probe_keys);
         let partition_idx = partition_idx.unwrap_or_else(|| hash_table.partition_index(hash));
 
@@ -18662,11 +18660,15 @@ fn with_register_values<R>(registers: &[Register], f: impl FnOnce(&[ValueRef<'_>
         [] => f(&[]),
         [reg] => f(&[reg.get_value().as_ref()]),
         _ => {
-            let values: SmallVec<[ValueRef; 8]> = registers_to_ref_values(registers).collect();
+            let values: RegisterValues = registers_to_ref_values(registers).collect();
             f(&values)
         }
     }
 }
+
+/// Borrowed register values. The inline capacity lets joins with up to 8 keys
+/// handle each row without allocating.
+type RegisterValues<'a> = SmallVec<[ValueRef<'a>; 8]>;
 
 pub fn op_hash_next(
     _program: &Program,
@@ -20456,11 +20458,11 @@ mod tests {
         let probe_key = (0..1024)
             .map(|i| vec![Value::from_i64(i)])
             .find(|key| {
-                let partition_idx = ht.partition_for_keys(key).unwrap();
+                let partition_idx = ht.partition_index(ht.hash_keys(key));
                 !ht.is_partition_loaded(partition_idx)
             })
             .expect("expected an unloaded spilled partition");
-        let partition_idx = ht.partition_for_keys(&probe_key).unwrap();
+        let partition_idx = ht.partition_index(ht.hash_keys(&probe_key));
 
         (ht, probe_key, partition_idx)
     }

@@ -84,9 +84,6 @@ const ROW_ROWID_RANGE: Range<usize> = 8..16;
 const ROW_KEYS_LEN_RANGE: Range<usize> = 16..20;
 const ROW_HEADER_LEN: usize = 20;
 
-/// The record of zero values, which is the payload of a row without payload.
-const EMPTY_RECORD: &[u8] = &[1];
-
 /// A row of a hash table: the rowid of the build row, a record of the key values,
 /// and a record of the payload values, both in the SQLite record format. A row is
 /// stored as `[hash: 8][rowid: 8][key record length: 4][key record][payload record]`,
@@ -134,25 +131,6 @@ impl<'a> HashRow<'a> {
     pub fn payload_record(&self) -> &'a [u8] {
         self.payload
     }
-
-    #[cfg(test)]
-    fn key_values(&self) -> Vec<crate::types::Value> {
-        record_values(self.keys)
-    }
-
-    #[cfg(test)]
-    fn payload_values(&self) -> Vec<crate::types::Value> {
-        record_values(self.payload)
-    }
-}
-
-#[cfg(test)]
-fn record_values(record: &[u8]) -> Vec<crate::types::Value> {
-    ValueIterator::new(record)
-        .unwrap()
-        .map(|value| value.unwrap().to_owned().unwrap())
-        .try_collect()
-        .unwrap()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -511,7 +489,8 @@ struct RowSpan {
 /// takes little memory.
 const ROW_INITIAL_CHUNK_BYTES: usize = 4 * 1024;
 /// The first capacity of the spans, so that the first rows do not grow them in
-/// many small steps. [RowArena::clear] keeps spans of up to 4 times this capacity.
+/// many small steps. [RowArena::clear] keeps spans whose capacity is at most 4
+/// times the larger of their length and this capacity.
 const ROW_INITIAL_SPANS_CAP: usize = 128;
 /// The capacity of the later chunks. The first chunk grows to it in one step,
 /// so it is copied at most one time. A large chunk is allocated rarely, and when
@@ -551,8 +530,8 @@ impl<'v, K: AsValueRef, P: AsValueRef> NewRow<'v, K, P> {
 }
 
 impl RowArena {
-    /// Creates an arena pre-sized for a known row count and byte size (used
-    /// when reloading a spilled partition so parsing needs no reallocations).
+    /// Creates an arena pre-sized for a known row count and byte size, used
+    /// when a spill chunk is loaded, so parsing needs no reallocations.
     fn with_capacity_hint(num_entries: usize, total_bytes: usize) -> Result<Self> {
         let mut chunks = vec![];
         let mut chunk_bytes = 0;
@@ -803,15 +782,6 @@ impl RowArena {
             f(read_row_hash(bytes), bytes)?;
         }
         Ok(())
-    }
-
-    /// Gives row `position` the hash `hash`, for testing bucket/tag/full collisions.
-    #[cfg(test)]
-    fn set_hash(&mut self, position: usize, hash: u64) {
-        let span = self.spans[position];
-        let start = span.start as usize;
-        self.chunks[span.chunk as usize][start..start + ROW_HASH_RANGE.end]
-            .copy_from_slice(&hash.to_le_bytes());
     }
 }
 
@@ -2822,18 +2792,6 @@ impl HashTable {
         }
     }
 
-    /// [Self::probe_partition_with_hash] with the hash of `probe_keys`.
-    #[cfg(test)]
-    fn probe_partition<V: AsValueRef>(
-        &mut self,
-        partition_idx: usize,
-        probe_keys: &[V],
-        metrics: Option<&mut HashJoinMetrics>,
-    ) -> Result<Option<HashRow<'_>>> {
-        let hash = self.hash_keys(probe_keys);
-        self.probe_partition_with_hash(partition_idx, hash, probe_keys, metrics)
-    }
-
     /// Probe a loaded partition using a precomputed hash from [Self::hash_keys].
     pub fn probe_partition_with_hash<V: AsValueRef>(
         &mut self,
@@ -2890,12 +2848,6 @@ impl HashTable {
         self.probe_slots = 0..0;
         self.probe_match = None;
         self.current_probe_hash = None;
-    }
-
-    /// The partition of `probe_keys`.
-    #[cfg(test)]
-    pub(crate) fn partition_for_keys<V: AsValueRef>(&self, probe_keys: &[V]) -> Result<usize> {
-        Ok(self.partition_index(self.hash_keys(probe_keys)))
     }
 
     /// Computes the hash of `keys` under this table's collations.
@@ -6354,8 +6306,8 @@ mod hashtests {
     }
 
     #[test]
-    fn test_distinct_clear_after_growth_reaccepts_all_keys() {
-        // Given a DISTINCT hash table grown to 2000 keys
+    fn test_distinct_clear_after_2000_keys_reaccepts_all_keys() {
+        // Given a DISTINCT hash table that holds 2000 keys
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
             mem_budget: usize::MAX,
@@ -7501,7 +7453,8 @@ mod hashtests {
 
         // When the row length counts the payload but only the header is written,
         // then write_row panics instead of keeping uninitialized bytes as a row
-        let _ = arena.write_row(ROW_HEADER_LEN + EMPTY_RECORD.len(), |writer| {
+        let empty_record_len = record_size(NO_PAYLOAD).unwrap().total();
+        let _ = arena.write_row(ROW_HEADER_LEN + empty_record_len, |writer| {
             writer.bytes(&header)
         });
     }
@@ -7894,5 +7847,52 @@ mod hashtests {
         let _ = ht
             .insert(&[Value::from_i64(i)], i, &[payload], None)
             .unwrap();
+    }
+
+    /// Decodes stored records, so that tests can compare rows with values.
+    impl HashRow<'_> {
+        fn key_values(&self) -> Vec<Value> {
+            record_values(self.keys)
+        }
+
+        fn payload_values(&self) -> Vec<Value> {
+            record_values(self.payload)
+        }
+    }
+
+    fn record_values(record: &[u8]) -> Vec<Value> {
+        ValueIterator::new(record)
+            .unwrap()
+            .map(|value| value.unwrap().to_owned().unwrap())
+            .try_collect()
+            .unwrap()
+    }
+
+    impl RowArena {
+        /// Gives row `position` the hash `hash`, for testing bucket/tag/full collisions.
+        fn set_hash(&mut self, position: usize, hash: u64) {
+            let span = self.spans[position];
+            let start = span.start as usize;
+            self.chunks[span.chunk as usize][start..start + ROW_HASH_RANGE.end]
+                .copy_from_slice(&hash.to_le_bytes());
+        }
+    }
+
+    impl HashTable {
+        /// [HashTable::probe_partition_with_hash] with the hash of `probe_keys`.
+        fn probe_partition<V: AsValueRef>(
+            &mut self,
+            partition_idx: usize,
+            probe_keys: &[V],
+            metrics: Option<&mut HashJoinMetrics>,
+        ) -> Result<Option<HashRow<'_>>> {
+            let hash = self.hash_keys(probe_keys);
+            self.probe_partition_with_hash(partition_idx, hash, probe_keys, metrics)
+        }
+
+        /// The partition of `probe_keys`.
+        fn partition_for_keys<V: AsValueRef>(&self, probe_keys: &[V]) -> Result<usize> {
+            Ok(self.partition_index(self.hash_keys(probe_keys)))
+        }
     }
 }

@@ -2327,24 +2327,9 @@ mod immutable_record {
             return 2;
         }
         let mut varint_buf = [0u8; 9];
-        let len = write_short_varint(&mut varint_buf, value);
+        let len = write_varint(&mut varint_buf, value);
         copy_to_uninit(&mut dst[..len], &varint_buf[..len]);
         len
-    }
-
-    /// [`write_varint`] with the 1- and 2-byte cases inline.
-    #[inline(always)]
-    fn write_short_varint(out: &mut [u8], value: u64) -> usize {
-        if value <= 0x7f {
-            out[0] = value as u8;
-            return 1;
-        }
-        if value <= 0x3fff {
-            out[0] = (((value >> 7) & 0x7f) | 0x80) as u8;
-            out[1] = (value & 0x7f) as u8;
-            return 2;
-        }
-        write_varint(out, value)
     }
 
     /// Writes the record bytes of `value` for `serial_type` into `dst` and
