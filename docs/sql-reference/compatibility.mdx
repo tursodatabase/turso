@@ -70,6 +70,13 @@ overflow the stack of Turso. Thus Turso does not load such a view: a statement
 that reads it gets an error, `ALTER TABLE` gets the error of the limit, and
 `DROP VIEW` removes the view. A database with such a trigger does not open.
 
+The PostgreSQL frontend applies the limit on the depth of an expression too.
+It gives SQLSTATE `54001` and the message `stack depth limit exceeded` for
+that limit and for the stack, as PostgreSQL does for a statement that is too
+deep for its stack. PostgreSQL has no fixed limit: with its default
+`max_stack_depth`, it accepts about 1900 nested scalar subqueries on arm64
+and about 2000 on x86-64.
+
 ## PostgreSQL schema metadata
 
 The PostgreSQL opening functions initialize the relation catalog before returning
