@@ -360,6 +360,8 @@ pub struct CheckpointStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = 
     /// Set after `pager.commit_tx` succeeds; the publish window may still be pending (auto passive
     /// retries acquiring the brief write lock without re-committing).
     pager_commit_done: bool,
+    /// The I/O that `pager.commit_tx` waits for. Its WAL frames can be written already.
+    pager_commit_io: Option<Completion>,
     /// Root-map ops staged during collection; applied at publish.
     pending_rootmap_ops: Vec<RootMapOp>,
     /// Roots allocated this checkpoint; resolved until publish.
@@ -979,6 +981,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             staged_checkpoint_header: None,
             header_staged_for_commit: false,
             pager_commit_done: false,
+            pager_commit_io: None,
             pending_rootmap_ops: crate::alloc::vec![],
             pending_alloc_roots: std::collections::HashMap::new(),
             collect_table_cursor: TableWalkCursor::default(),
@@ -1064,6 +1067,31 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     /// of `step()`. This mirrors `step()` error handling and also resets pager/WAL
     /// checkpoint bookkeeping.
     pub fn cleanup_after_external_io_error(&mut self, err: LimboError) -> Result<()> {
+        // A pager commit that waits for I/O can have written its WAL frames, including the
+        // commit frame. A WAL rollback does not remove frames from the WAL file, so recovery
+        // can read them and get the new root pages and durable boundary of this checkpoint.
+        // Thus finish the commit, and then publish it below like a commit that is done.
+        // Continue only if the I/O that the commit waits for did not fail: the pager commit
+        // does not check all of its writes, so after a failed WAL header write it would write
+        // frames that recovery cannot read. A failed commit rolls back as before.
+        let mut commit_result = Ok(());
+        let commit_io = self.pager_commit_io.take();
+        if let (Some(commit_io), CheckpointState::CommitPagerTxn) = (commit_io, &self.state) {
+            commit_result = self.pager.io.wait_for_completion(commit_io).and_then(|()| {
+                self.pager.io.block(|| {
+                    self.pager.commit_tx(
+                        &self.connection,
+                        self.sync_mode,
+                        self.update_transaction_state,
+                    )
+                })
+            });
+            if commit_result.is_ok() {
+                self.pager_commit_done = true;
+                self.lock_states.pager_read_tx = false;
+                self.lock_states.pager_write_tx = false;
+            }
+        }
         // The pager commit made this checkpoint durable: the database file has its new root
         // pages and its durable boundary. A checkpoint that stops before its publish window,
         // for example because its statement is dropped at a yield point, must still publish
@@ -1126,7 +1154,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
         self.release_checkpoint_locks_if_needed();
 
-        publish_result.and(result)
+        commit_result.and(publish_result).and(result)
     }
 
     /// Returns all checkpointable [RowVersion]s for that `table_id`, and whether the row is in
@@ -3299,11 +3327,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     // On commit_tx failure the `?` rolls back the pager txn; durable_txid_max and
                     // the log offset stay put, so a retry re-stages from the previous boundary.
                     tracing::debug!("Committing pager transaction");
-                    match self.pager.commit_tx(
+                    let commit_result = self.pager.commit_tx(
                         &self.connection,
                         self.sync_mode,
                         self.update_transaction_state,
-                    )? {
+                    );
+                    self.pager_commit_io = match &commit_result {
+                        Ok(IOResult::IO(io)) => Some(io.0.clone()),
+                        _ => None,
+                    };
+                    match commit_result? {
                         IOResult::Done(_) => {
                             self.pager_commit_done = true;
                             self.lock_states.pager_read_tx = false;

@@ -5382,6 +5382,180 @@ fn dropping_checkpoint_after_pager_commit_publishes_root_pages() {
     );
 }
 
+/// An auto-checkpoint whose statement is dropped while its pager commit waits for I/O can
+/// already have written its WAL commit frame, which recovery reads. The commits after the
+/// drop must still be in the database after a restart.
+#[test]
+fn dropping_checkpoint_during_pager_commit_keeps_later_commits() {
+    use crate::queued_io::QueuedIo;
+
+    for target_io in 1.. {
+        let io = Arc::new(QueuedIo::new());
+        let mut db = MvccTestDbNoConn::new_with_random_db_and_io(io.clone(), DatabaseOpts::new());
+        let setup = db.connect();
+        setup
+            .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        setup
+            .execute("CREATE TABLE a(id INTEGER PRIMARY KEY, v BLOB)")
+            .unwrap();
+        for id in 0..20 {
+            setup
+                .execute(format!("INSERT INTO a VALUES ({id}, randomblob(2000))"))
+                .unwrap();
+        }
+        // The data pages of `a` come after its root page, so the checkpoint gives `t` a root
+        // page that is not equal to minus its table id.
+        setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        setup
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+            .unwrap();
+        setup.execute("INSERT INTO t VALUES (1, 0)").unwrap();
+
+        let ckpt_conn = db.connect();
+        ckpt_conn
+            .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+            .unwrap();
+        let park = FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
+        ckpt_conn.set_yield_injector(Some(park.clone()));
+        let mut stmt = ckpt_conn.prepare("INSERT INTO t VALUES (2, 0)").unwrap();
+        let mut io_in_commit = 0;
+        let dropped = loop {
+            match stmt.step().unwrap() {
+                StepResult::Yield | StepResult::IO => {
+                    if park.is_empty() {
+                        io_in_commit += 1;
+                        if io_in_commit == target_io {
+                            break true;
+                        }
+                    }
+                    io.step().unwrap();
+                }
+                StepResult::Done => break false,
+                other => panic!("target_io={target_io}: unexpected step result {other:?}"),
+            }
+        };
+        assert!(
+            park.is_empty(),
+            "the auto-checkpoint did not reach its pager commit"
+        );
+        drop(stmt);
+        ckpt_conn.set_yield_injector(None);
+
+        setup
+            .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+            .unwrap();
+        setup.execute("UPDATE t SET v = 1 WHERE id = 1").unwrap();
+        drop(ckpt_conn);
+        drop(setup);
+        io.drain_all().unwrap();
+
+        db.restart();
+        let conn = db.connect();
+        assert_eq!(
+            get_rows(&conn, "SELECT id, v FROM t ORDER BY id"),
+            vec![
+                vec![Value::from_i64(1), Value::from_i64(1)],
+                vec![Value::from_i64(2), Value::from_i64(0)],
+            ],
+            "target_io={target_io}"
+        );
+        assert_eq!(
+            get_rows(&conn, "PRAGMA integrity_check"),
+            vec![vec![Value::build_text("ok")]],
+            "target_io={target_io}"
+        );
+        if !dropped {
+            break;
+        }
+    }
+}
+
+/// When the WAL header write of an auto-checkpoint fails, the abort must roll back the pager
+/// commit and not finish it. The pager commit does not check that write, so if it continued,
+/// recovery would read a WAL without a header and lose the commits after the failure.
+#[test]
+fn failed_wal_header_write_during_checkpoint_pager_commit_keeps_later_commits() {
+    use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+
+    let io = Arc::new(QueuedIo::new());
+    let mut db = MvccTestDbNoConn::new_with_random_db_and_io(io.clone(), DatabaseOpts::new());
+    let setup = db.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE a(id INTEGER PRIMARY KEY, v BLOB)")
+        .unwrap();
+    for id in 0..20 {
+        setup
+            .execute(format!("INSERT INTO a VALUES ({id}, randomblob(2000))"))
+            .unwrap();
+    }
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v INTEGER)")
+        .unwrap();
+    setup.execute("INSERT INTO t VALUES (1, 0)").unwrap();
+
+    let ckpt_conn = db.connect();
+    ckpt_conn
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let park = FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
+    ckpt_conn.set_yield_injector(Some(park.clone()));
+    let mut stmt = ckpt_conn.prepare("INSERT INTO t VALUES (2, 0)").unwrap();
+    let mut failed_header_write = false;
+    let step_error = loop {
+        match stmt.step() {
+            Ok(StepResult::Yield | StepResult::IO) => {
+                let header_write = io.pending_events().into_iter().find(|event| {
+                    event.path.ends_with("-wal")
+                        && event.kind == QueuedIoOpKind::Pwrite
+                        && event.offset == 0
+                });
+                match header_write {
+                    Some(event) if park.is_empty() && !failed_header_write => {
+                        io.step_request(&event.id, true).unwrap();
+                        failed_header_write = true;
+                    }
+                    _ => io.step().unwrap(),
+                }
+            }
+            Ok(other) => panic!("unexpected step result {other:?}"),
+            Err(err) => break err,
+        }
+    };
+    assert!(
+        failed_header_write,
+        "the pager commit did not write a WAL header: {step_error}"
+    );
+    drop(stmt);
+    ckpt_conn.set_yield_injector(None);
+
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup.execute("UPDATE t SET v = 1 WHERE id = 1").unwrap();
+    drop(ckpt_conn);
+    drop(setup);
+    io.drain_all().unwrap();
+
+    db.restart();
+    let conn = db.connect();
+    assert_eq!(
+        get_rows(&conn, "SELECT id, v FROM t ORDER BY id"),
+        vec![
+            vec![Value::from_i64(1), Value::from_i64(1)],
+            vec![Value::from_i64(2), Value::from_i64(0)],
+        ]
+    );
+    assert_eq!(
+        get_rows(&conn, "PRAGMA integrity_check"),
+        vec![vec![Value::build_text("ok")]]
+    );
+}
+
 #[test]
 fn commit_between_checkpoint_snapshot_and_collection_survives_restart() {
     use turso_core::StepResult;
