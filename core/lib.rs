@@ -225,7 +225,10 @@ pub use types::array_text::{
     read_text_array_of_texts, text_array_literal, ArrayTextError,
 };
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
-pub use util::{database_path_from_uri, rewrite_select_expressions, IOExt};
+pub use util::{
+    database_path_from_uri, rewrite_select_expressions, walk_schema_expressions, IOExt,
+    SchemaExprOwner,
+};
 pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};

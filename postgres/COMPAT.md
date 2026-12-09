@@ -781,7 +781,7 @@ Upgrade is not supported.
 | ALTER TABLE / ENABLE REPLICA TRIGGER/RULE | ❌ Not supported | |
 | BEGIN ATOMIC function bodies | ❌ Not supported | |
 | CALL syntax for executing procedures | ❌ Not supported | |
-| CREATE FUNCTION | ❌ Not supported | Rejected with an error. A function that PostgreSQL rejects gets PostgreSQL's error; otherwise the error names the first unsupported feature, such as the language, RETURNS SETOF or an option |
+| CREATE FUNCTION | 🟡 Partial | Only `LANGUAGE sql` functions that return one value and whose body, given with `AS`, is one `SELECT` of one expression without `FROM`: the function is inlined where it is called, so it cannot return a set, modify data, call itself or have a subquery in its body. Not supported: `SECURITY DEFINER`, `STRICT` with parameters, `SET`, `SUPPORT`, `TRANSFORM`, `WINDOW`, parameter defaults, `OUT` and `VARIADIC` parameters, polymorphic and array types, a function with the name and number of arguments of a built-in function of tursopg or PostgreSQL, a function in `pg_catalog` or `information_schema`, and two functions of a schema with the same name and number of arguments. Only a superuser creates and replaces functions; every role may call one. See MANUAL.md |
 | Column level triggers | ❌ Not supported | |
 | CREATE PROCEDURE syntax for SQL stored procedures | ❌ Not supported | |
 | Event triggers | ❌ Not supported | |
@@ -801,7 +801,7 @@ Upgrade is not supported.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Procedural languages (PL/pgSQL, PL/Python, ...) | ❌ Not supported | CREATE FUNCTION and DO are rejected with an error |
+| Procedural languages (PL/pgSQL, PL/Python, ...) | ❌ Not supported | CREATE FUNCTION in a language other than `sql` and DO are rejected with an error |
 | CASE in pl/pgsql | ❌ Not supported | |
 | CONTINUE statement for PL/pgSQL | ❌ Not supported | |
 | CREATE TRANSFORM | ❌ Not supported | |

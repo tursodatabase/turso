@@ -55,6 +55,11 @@ pub struct TranslateResult {
     /// prepare a statement again from its text, and a new translation can
     /// choose another name. So the text must name the constraint.
     pub chosen_constraint_name: Option<(usize, String)>,
+    /// The name and number of arguments of each call that the statement
+    /// writes with the schema pg_catalog. The translation drops that
+    /// schema, so a frontend that knows functions of other schemas checks
+    /// these calls.
+    pub catalog_qualified_calls: Vec<(String, usize)>,
 }
 
 /// The sequence of a serial column of a CREATE TABLE statement.
@@ -110,6 +115,8 @@ pub struct PostgreSQLTranslator {
     translating_table_definition: std::cell::Cell<bool>,
     /// `TranslateResult::chosen_constraint_name` of the translation.
     chosen_constraint_name: std::cell::RefCell<Option<(usize, String)>>,
+    /// `TranslateResult::catalog_qualified_calls` of the translation.
+    catalog_qualified_calls: std::cell::RefCell<Vec<(String, usize)>>,
     /// None when nothing is known about the schema, as in tests.
     relation_name_is_taken: Option<RelationNameCheck>,
     /// None when nothing is known about the functions, as when a table
@@ -373,6 +380,7 @@ impl PostgreSQLTranslator {
             postreqs: vec![],
             serial_sequences: vec![],
             chosen_constraint_name: self.chosen_constraint_name.take(),
+            catalog_qualified_calls: self.catalog_qualified_calls.take(),
         })
     }
 
@@ -911,6 +919,7 @@ impl PostgreSQLTranslator {
             postreqs,
             serial_sequences,
             chosen_constraint_name: None,
+            catalog_qualified_calls: self.catalog_qualified_calls.take(),
         })
     }
 
@@ -3435,7 +3444,11 @@ impl PostgreSQLTranslator {
             }
         };
 
+        // A function that a user defines returns one value, so none can be
+        // in the FROM clause, and the functions of tursopg are in no schema.
+        object_name(&func_call.funcname, is_pg_catalog, "function")?;
         let func_name = function_name(&func_call.funcname)?;
+        self.note_catalog_qualified_call(func_call);
         let func_name = func_name.as_str();
         if func_call.func_variadic
             || func_call.agg_star
@@ -5351,6 +5364,7 @@ impl PostgreSQLTranslator {
         func_call: &pg_query::protobuf::FuncCall,
     ) -> Result<ast::Expr, ParseError> {
         let func_name = function_name(&func_call.funcname)?;
+        self.note_catalog_qualified_call(func_call);
         if self
             .is_internal_function
             .as_ref()
@@ -5601,6 +5615,29 @@ impl PostgreSQLTranslator {
             filter_over,
             schema_expr: Default::default(),
         })
+    }
+
+    /// Records `call` for [`TranslateResult::catalog_qualified_calls`] when
+    /// its name is written with the schema pg_catalog.
+    // FIXME(pg-search-path): A function call of the translated statement names
+    // no schema when the statement names pg_catalog, so it finds a function of
+    // the search path too. Keeping the schema in the call, for the lookup to
+    // search only pg_catalog, would replace this list.
+    fn note_catalog_qualified_call(&self, call: &pg_query::protobuf::FuncCall) {
+        use pg_query::protobuf::node::Node;
+
+        let [schema, name] = call.funcname.as_slice() else {
+            return;
+        };
+        let (Some(Node::String(schema)), Some(Node::String(name))) = (&schema.node, &name.node)
+        else {
+            return;
+        };
+        if is_pg_catalog(&schema.sval) {
+            self.catalog_qualified_calls
+                .borrow_mut()
+                .push((name.sval.clone(), call.args.len()));
+        }
     }
 
     /// Translate the WINDOW clause (named window definitions) from a SELECT statement.
@@ -10744,6 +10781,10 @@ pub const PG_CLASS_OID: i64 = 1259;
 /// schema.
 pub const PG_NAMESPACE_OID: i64 = 2615;
 
+/// PostgreSQL's oid of `pg_proc`, the `classoid` of a comment on a
+/// function.
+pub const PG_PROC_OID: i64 = 1255;
+
 /// A COMMENT ON statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgCommentOnStmt {
@@ -11032,6 +11073,7 @@ pub enum FrontendStmt {
     CreateSchema(PgCreateSchemaStmt),
     DropSchema(PgDropSchemaStmt),
     DropRelations(PgDropRelationsStmt),
+    CreateFunction(Box<PgCreateFunctionStmt>),
     RefreshMatview(PgRefreshMatviewStmt),
     CommentOn(PgCommentOnStmt),
     Grant(PgGrantStmt),
@@ -11047,10 +11089,8 @@ pub fn frontend_stmt(
     sql: &str,
     parse_result: &ParseResult,
 ) -> Result<Option<FrontendStmt>, ParseError> {
-    if let Some(NodeRef::CreateFunctionStmt(stmt)) =
-        parse_result.protobuf.nodes().first().map(|(node, ..)| node)
-    {
-        return Err(crate::create_function::reject_create_function(sql, stmt));
+    if let Some(stmt) = try_extract_create_function(sql, parse_result)? {
+        return Ok(Some(FrontendStmt::CreateFunction(Box::new(stmt))));
     }
     if let Some(stmt) = crate::prepared::try_extract_prepare(parse_result)? {
         return Ok(Some(FrontendStmt::Prepare(stmt)));
@@ -11100,6 +11140,18 @@ pub fn frontend_stmt(
     Ok(None)
 }
 
+/// A CREATE FUNCTION statement for a function written in SQL.
+#[derive(Debug, Clone)]
+pub struct PgCreateFunctionStmt {
+    /// The schema the statement names, None when it names none.
+    pub schema: Option<String>,
+    pub name: String,
+    pub or_replace: bool,
+    pub definition: SqlFunctionDefinition,
+    /// The statement's own text, which is what the frontend stores.
+    pub sql: String,
+}
+
 /// What a `CREATE FUNCTION ... LANGUAGE sql` statement defines, apart from
 /// the function's name.
 #[derive(Debug, Clone)]
@@ -11114,6 +11166,11 @@ pub struct SqlFunctionDefinition {
     /// parameter is in it as written: `$1` as a variable, a name as a column.
     pub body: ast::Expr,
     pub hints: FunctionPlannerHints,
+    /// The name and number of arguments of each call that the body writes
+    /// with the schema pg_catalog, as
+    /// [`TranslateResult::catalog_qualified_calls`] has them for a
+    /// statement.
+    pub catalog_qualified_calls: Vec<(String, usize)>,
 }
 
 /// What CREATE FUNCTION says about how the planner may treat a function.
@@ -11170,9 +11227,66 @@ impl FunctionVolatility {
     }
 }
 
-/// What the CREATE FUNCTION statement text `sql` defines. The frontend
-/// stores the statement's text and reads the definition back from it.
-pub fn parse_sql_function_definition(sql: &str) -> Result<SqlFunctionDefinition, ParseError> {
+/// The CREATE FUNCTION statement of `parse_result`, whose text is `sql`, or
+/// None if the statement is another kind. Errors for a function that
+/// tursopg cannot define: only a function in the SQL language, whose body
+/// is one SELECT of one expression without FROM, can be inlined where it is
+/// called.
+pub fn try_extract_create_function(
+    sql: &str,
+    parse_result: &ParseResult,
+) -> Result<Option<PgCreateFunctionStmt>, ParseError> {
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
+        return Ok(None);
+    };
+    crate::create_function::check_create_function(create)?;
+    let (schema, name) = match extract_key_columns(&create.funcname)?.as_slice() {
+        [name] => (None, name.clone()),
+        [schema, name] => (Some(schema.clone()), name.clone()),
+        names => unreachable!("check_create_function rejects the function name {names:?}"),
+    };
+    // A call names a function of a schema by the schema and the function in
+    // one name, so a dot in either would read as another schema and
+    // function. Function names are looked up without regard to case. The
+    // schema of a function is looked up by its name as written, where the
+    // schema of a table is found without regard to case, so a schema name
+    // with an uppercase letter would not be found.
+    if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+        || schema
+            .as_deref()
+            .is_some_and(|schema| schema.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR))
+    {
+        return Err(ParseError::not_supported(
+            "a dot in the function or schema name of CREATE FUNCTION",
+        ));
+    }
+    if schema
+        .iter()
+        .chain([&name])
+        .any(|name| name.bytes().any(|b| b.is_ascii_uppercase()))
+    {
+        return Err(ParseError::not_supported(
+            "an uppercase letter in the function or schema name of CREATE FUNCTION",
+        ));
+    }
+    let definition = sql_function_definition(create)?;
+    Ok(Some(PgCreateFunctionStmt {
+        schema,
+        name,
+        or_replace: create.replace,
+        definition,
+        sql: sql.trim().trim_end_matches(';').trim_end().to_string(),
+    }))
+}
+
+/// The name of the function that the CREATE FUNCTION statement text `sql`
+/// defines, without its schema, and what the statement defines. The
+/// frontend stores the statement's text and reads the definition back from
+/// it.
+pub fn parse_sql_function_definition(
+    sql: &str,
+) -> Result<(String, SqlFunctionDefinition), ParseError> {
     let parse_result = crate::parse(sql)?;
     let nodes = parse_result.protobuf.nodes();
     let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
@@ -11180,7 +11294,10 @@ pub fn parse_sql_function_definition(sql: &str) -> Result<SqlFunctionDefinition,
             "not a CREATE FUNCTION statement",
         ));
     };
-    sql_function_definition(create)
+    let name = extract_key_columns(&create.funcname)?
+        .pop()
+        .ok_or_else(|| ParseError::internal_error("a function without a name"))?;
+    Ok((name, sql_function_definition(create)?))
 }
 
 /// What `create` defines. Gives an internal error for a part of the
@@ -11254,7 +11371,8 @@ fn sql_function_definition(
         }
     }
     let source = source.ok_or_else(|| ParseError::internal_error("a function without a body"))?;
-    let body = PostgreSQLTranslator::new().translate_function_body(&source, return_type)?;
+    let translator = PostgreSQLTranslator::new();
+    let body = translator.translate_function_body(&source, return_type)?;
     Ok(SqlFunctionDefinition {
         parameters,
         return_type: return_type_name,
@@ -11262,6 +11380,7 @@ fn sql_function_definition(
         source,
         body,
         hints,
+        catalog_qualified_calls: translator.catalog_qualified_calls.take(),
     })
 }
 
@@ -12178,15 +12297,21 @@ fn no_such_function(name: &str) -> ParseError {
     )
 }
 
-/// The name of a function call, in the FROM clause or in an expression.
+/// The name of a function call, in the FROM clause or in an expression. A
+/// function of a schema other than the catalog is one that a user defined,
+/// and is named `schema.function`, which is how the frontend looks it up.
 fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseError> {
     if let [schema, name] = extract_key_columns(names)?.as_slice() {
-        if schema == "auth" {
+        if !is_pg_catalog(schema) {
             let qualified_name = qualified_function_name(schema, name);
-            return match name.as_str() {
-                "uid" | "email" | "jwt" => Ok(qualified_name),
-                _ => Err(no_such_function(&qualified_name)),
-            };
+            // CREATE FUNCTION refuses a name with a dot, which would read
+            // as another schema and function.
+            if schema.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+                || name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+            {
+                return Err(no_such_function(&qualified_name));
+            }
+            return Ok(qualified_name);
         }
     }
     let name = object_name(names, is_pg_catalog, "function")?;
@@ -12213,7 +12338,7 @@ const QUALIFIED_FUNCTION_NAME_SEPARATOR: char = '.';
 
 /// The name that a call of function `name` of schema `schema` has in the
 /// translated statement.
-fn qualified_function_name(schema: &str, name: &str) -> String {
+pub fn qualified_function_name(schema: &str, name: &str) -> String {
     format!("{schema}{QUALIFIED_FUNCTION_NAME_SEPARATOR}{name}")
 }
 
@@ -12274,6 +12399,7 @@ mod tests {
                 FrontendStmt::CreateSchema(_) => "create schema",
                 FrontendStmt::DropSchema(_) => "drop schema",
                 FrontendStmt::DropRelations(_) => "drop relations",
+                FrontendStmt::CreateFunction(_) => "create function",
                 FrontendStmt::RefreshMatview(_) => "refresh matview",
                 FrontendStmt::CommentOn(_) => "comment on",
                 FrontendStmt::Grant(_) => "grant",
@@ -12295,6 +12421,10 @@ mod tests {
             ("DISCARD ALL", "discard all"),
             ("CREATE SCHEMA IF NOT EXISTS app", "create schema"),
             ("DROP SCHEMA app CASCADE", "drop schema"),
+            (
+                "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                "create function",
+            ),
             ("REFRESH MATERIALIZED VIEW mv", "refresh matview"),
             ("COMMENT ON TABLE t IS 'x'", "comment on"),
             ("GRANT SELECT ON t TO alice", "grant"),
@@ -16470,8 +16600,17 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_schema_qualified_functions() {
-        assert_not_supported("SELECT myschema.f(1)", "schema-qualified function");
+    fn schema_qualified_functions_are_scalar_only() {
+        // A function of a schema is one that a user defined. The frontend
+        // looks it up by the schema and the name together.
+        let parsed = crate::parse("SELECT myschema.f(1)").unwrap();
+        let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+        assert!(
+            translated.to_string().contains("myschema.f"),
+            "{translated}"
+        );
+        assert_eq!(split_function_name("myschema.f"), (Some("myschema"), "f"));
+        assert_eq!(split_function_name("f"), (None, "f"));
         assert_not_supported(
             "SELECT * FROM myschema.generate_series(1, 3)",
             "schema-qualified function",
