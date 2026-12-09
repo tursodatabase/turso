@@ -106,7 +106,7 @@ Comparison operators, `IN` and `BETWEEN` also accept row values, which compare e
 | `OR` | Logical OR | `x = 1 OR x = 2` |
 | `NOT` | Logical NOT | `NOT x = 5` |
 
-In the PostgreSQL frontend, each argument of `AND`, `OR`, `NOT` and the `IS [NOT] TRUE`, `IS [NOT] FALSE` and `IS [NOT] UNKNOWN` tests must be a `boolean`, as in PostgreSQL. A column of a domain over `boolean` is a boolean. An argument of another type, such as an `integer` or `text` column or a column of a domain over `integer`, fails with SQLSTATE `42804`: for a column `x` of a domain `e` over `integer`, `NOT x` fails with `argument of NOT must be type boolean, not type e`. Some arguments are not checked yet, such as a cast of a string constant (`'abc'::text AND true`).
+In the PostgreSQL frontend, each argument of `AND`, `OR`, `NOT` and the `IS [NOT] TRUE`, `IS [NOT] FALSE` and `IS [NOT] UNKNOWN` tests must be a `boolean`, as in PostgreSQL. A column of a domain over `boolean` is a boolean. An argument of another type, such as an `integer` or `text` column or a column of a domain over `integer`, fails with SQLSTATE `42804`: for a column `x` of a domain `e` over `integer`, `NOT x` fails with `argument of NOT must be type boolean, not type e`. The same rule applies to a CHECK of `CREATE DOMAIN`, where `VALUE` has the base type of the domain: `CREATE DOMAIN d AS integer CHECK (NOT VALUE)` fails with `argument of NOT must be type boolean, not type integer`. Some arguments are not checked yet, such as a cast of a string constant (`'abc'::text AND true`).
 
 ### Bitwise Operators
 

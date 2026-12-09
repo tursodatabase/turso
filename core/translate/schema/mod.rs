@@ -3486,6 +3486,7 @@ pub fn translate_create_domain(
             bail_parse_error!("cannot create domain {shown}: it casts to itself");
         }
     }
+    check_domain_check_types(&normalized_name, base_type, constraints, resolver)?;
 
     // Build the CREATE DOMAIN SQL for persistence
     let sql = {
@@ -3512,6 +3513,71 @@ pub fn translate_create_domain(
         connection,
         program,
     )
+}
+
+/// Asks the dialect whether each CHECK of a new domain has a type that a
+/// condition can have, as CREATE TABLE asks it for the CHECK constraints of a
+/// table. As in PostgreSQL, `VALUE` has the base type that CREATE DOMAIN
+/// names. A column of the domain gets these CHECKs, so a CHECK that this
+/// refuses would make each table with such a column fail.
+fn check_domain_check_types(
+    domain_name: &str,
+    base_type: &str,
+    constraints: &[ast::DomainConstraint],
+    resolver: &Resolver,
+) -> Result<()> {
+    if constraints.is_empty() {
+        return Ok(());
+    }
+    // A table with one column `value` of the base type binds `VALUE` to that
+    // column, so the column's type is the type of `VALUE`.
+    let body = ast::CreateTableBody::ColumnsAndConstraints {
+        columns: vec![ColumnDefinition {
+            col_name: ast::Name::exact("value".to_string()),
+            col_type: Some(ast::Type {
+                name: base_type.to_string(),
+                size: None,
+                array_dimensions: 0,
+            }),
+            constraints: vec![],
+        }],
+        constraints: vec![],
+        options: ast::TableOptions {
+            without_rowid_text: None,
+            strict_text: Some("STRICT".to_string()),
+        },
+    };
+    let mut table = create_table(
+        domain_name,
+        &body,
+        0,
+        resolver.catalog.dialect.supports_namespaces(),
+        resolver.schema().ident_rules(),
+        resolver.catalog.dialect.foreign_key_column_count_check(),
+    )?;
+    table.resolve_custom_types(resolver.schema())?;
+    let (namespace, _) = crate::namespace::demangle_name(
+        resolver.catalog.dialect.supports_namespaces(),
+        domain_name,
+    );
+    let namespace = NamespaceRef {
+        database_id: MAIN_DB_ID,
+        id: namespace,
+    };
+    let self_table = Table::BTree(Arc::new(table.clone()));
+    for constraint in constraints {
+        let mut bound = constraint.check.as_ref().clone();
+        bind_self_reference(
+            &mut bound,
+            &self_table,
+            TableInternalId::SELF_TABLE,
+            namespace,
+            SelfReference::Check,
+            resolver,
+        )?;
+        check_check_constraint_type(&constraint.check, &bound, &table, &resolver.catalog)?;
+    }
+    Ok(())
 }
 
 /// Refuse a new type or domain whose name an existing type or stored

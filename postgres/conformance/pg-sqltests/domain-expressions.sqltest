@@ -121,6 +121,47 @@ expect {
     ee|d|N|f
 }
 
+# In the CHECK of CREATE DOMAIN, VALUE has the base type that CREATE DOMAIN
+# names. A column of the domain gets the CHECK, so CREATE DOMAIN refuses a
+# CHECK that is not boolean, as CREATE TABLE refuses it.
+test create-domain-with-not-of-value-over-int4 {
+    CREATE DOMAIN bad AS int4 CHECK (NOT VALUE);
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type integer}
+
+test create-domain-with-or-of-value-over-int4 {
+    CREATE DOMAIN bad AS int4 CHECK (VALUE > 0 OR VALUE);
+}
+@sqlstate 42804
+expect error {argument of OR must be type boolean, not type integer}
+
+test create-domain-with-check-of-value-over-text {
+    CREATE DOMAIN bad AS text CHECK (VALUE);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
+# Over a domain, VALUE has the type of that domain, not of the type under it.
+@setup domains
+test create-domain-with-is-true-of-value-over-a-domain {
+    CREATE DOMAIN bad AS e CHECK (VALUE IS TRUE);
+}
+@sqlstate 42804
+expect error {argument of IS TRUE must be type boolean, not type e}
+
+@setup domains
+test create-domain-with-not-of-value-over-a-domain-over-boolean {
+    CREATE DOMAIN good AS b CHECK (NOT VALUE OR VALUE IS NOT NULL);
+    CREATE TABLE g (v good);
+    INSERT INTO g VALUES (true), (false);
+    SELECT v FROM g ORDER BY v;
+}
+expect {
+    f
+    t
+}
+
 # A domain over an enum takes the type of the enum where PostgreSQL uses the
 # base type, and the enum has no cast to boolean.
 test not-of-a-domain-over-an-enum {
