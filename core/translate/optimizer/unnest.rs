@@ -131,9 +131,9 @@ use crate::sync::Arc;
 use crate::translate::{
     emitter::Resolver,
     expr::{
-        as_binary_components, expr_is_nondeterministic, expr_references_any_subquery,
-        expr_references_subquery_id, expr_type::TypeEnv, expression_can_fail_on_input,
-        get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
+        as_binary_components, as_comparison, expr_is_nondeterministic,
+        expr_references_any_subquery, expr_references_subquery_id, expr_type::TypeEnv,
+        expression_can_fail_on_input, get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
@@ -1428,20 +1428,8 @@ fn is_inner_outer_comparison(
     outer_table_ids: &[TableInternalId],
     inner_table_ids: &[TableInternalId],
 ) -> bool {
-    let (left, right) = match expr {
-        Expr::Binary(left, operator, right) if operator.is_comparison() => (left, right),
-        Expr::TypedCall {
-            function: _function,
-            args,
-            result: _result,
-            comparison: Some(_comparison),
-        } => {
-            let [left, right] = args.as_slice() else {
-                unreachable!("a typed call with a comparison has two arguments");
-            };
-            (left, right)
-        }
-        _ => return false,
+    let Some((left, _operator, right)) = as_comparison(expr) else {
+        return false;
     };
 
     let left_tables = collect_table_refs(left);
