@@ -785,6 +785,13 @@ pub enum Expr {
         /// with a comparison as that operator, for example to seek an index.
         /// PostgreSQL's planner finds it from the operator of an OpExpr in
         /// pg_amop.
+        // FIXME(pg-opclass): one engine operator for the call holds only for
+        // types that the engine orders as every index on them does, such as
+        // integers. PostgreSQL keeps the operator (OpExpr.opno) and finds its
+        // btree strategy in the operator family of each index (pg_amop).
+        // Replace this field with the operator's oid, and ask for the
+        // strategy per index, once indexes record their operator classes
+        // (pg_index.indclass).
         comparison: Option<Operator>,
     },
 }
