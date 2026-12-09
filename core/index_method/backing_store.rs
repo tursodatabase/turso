@@ -1,3 +1,4 @@
+use crate::mvcc::database::read_set::CursorReads;
 use crate::namespace::NamespaceId;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
@@ -339,6 +340,7 @@ impl BackingStore {
             self.root_page,
             MvccCursorType::Index(Arc::clone(&self.index_info)),
             Box::new(cursor),
+            CursorReads::WholeTable,
         )?))
     }
 

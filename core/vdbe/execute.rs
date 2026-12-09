@@ -8,7 +8,7 @@ use crate::error::SQLITE_CONSTRAINT_UNIQUE;
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
-use crate::mvcc::database::read_set::ReadTracking;
+use crate::mvcc::database::read_set::{CursorReads, ReadTracking};
 use crate::mvcc::database::{
     BootstrapState, CheckpointReadLockState, CheckpointStateMachine, TxID,
 };
@@ -1374,6 +1374,7 @@ pub fn op_open_read(
                         *root_page,
                         mv_cursor_type,
                         btree_cursor,
+                        CursorReads::Ranges,
                     )?
                     .with_work_counters(cursor_work.clone()),
                 )))
@@ -13823,6 +13824,7 @@ pub fn op_open_write(
                         root_page,
                         mv_cursor_type,
                         btree_cursor,
+                        CursorReads::Ranges,
                     )?
                     .with_work_counters(cursor_work.clone()),
                 )))
@@ -16595,6 +16597,7 @@ pub fn op_open_dup(
                             root_page,
                             MvccCursorType::Table,
                             cursor,
+                            CursorReads::Ranges,
                         )?
                         .with_work_counters(state.cursor_work.clone()),
                     ))
