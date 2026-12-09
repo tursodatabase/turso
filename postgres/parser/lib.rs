@@ -228,7 +228,13 @@ fn parse_error(error: pg_query::Error) -> ParseError {
 /// the vendored prost checks it when it reads the tree.
 pub(crate) fn is_stack_depth_error(error: &pg_query::Error) -> bool {
     match error {
-        pg_query::Error::Parse(message) => message == "stack depth limit exceeded",
+        // libpg_query refuses to write a tree deeper than 10000 messages
+        // (PG_QUERY_PROTOBUF_MAX_DEPTH). On a thread with a large stack, this
+        // limit stops a deep statement before the stack check does.
+        pg_query::Error::Parse(message) => {
+            message == "stack depth limit exceeded"
+                || message == "parse tree is nested too deeply to serialize to protobuf"
+        }
         // The message of a prost error ends with the description of the error.
         pg_query::Error::Decode(error) => {
             let message = error.to_string();
