@@ -8,7 +8,7 @@ use turso_core::{Connection, LimboError, Result, Value};
 /// Checks if an error is a recoverable error that should not fail the simulation.
 /// These errors indicate expected behavior, not bugs.
 ///
-/// - WriteWriteConflict: MVCC conflict, the DB rolled back the transaction
+/// - WriteWriteConflict, ReadWriteConflict: MVCC conflict, the DB rolled back the transaction
 /// - TxError: Transaction state error (e.g., BEGIN twice, COMMIT with no transaction)
 /// - Busy / BusySnapshot: another connection holds the write lock or
 ///   read snapshot. The simulator drives multiple connections against
@@ -28,6 +28,7 @@ fn is_recoverable_tx_error(err: &LimboError) -> bool {
     matches!(
         err,
         LimboError::WriteWriteConflict
+            | LimboError::ReadWriteConflict
             | LimboError::TxError(_)
             | LimboError::TransactionAlreadyActive
             | LimboError::NoActiveTransaction { .. }
@@ -42,7 +43,10 @@ fn is_recoverable_tx_error(err: &LimboError) -> bool {
 
 /// Returns true if the error indicates the transaction was rolled back by the database.
 fn error_causes_rollback(err: &LimboError) -> bool {
-    matches!(err, LimboError::WriteWriteConflict)
+    matches!(
+        err,
+        LimboError::WriteWriteConflict | LimboError::ReadWriteConflict
+    )
 }
 
 /// `PRAGMA wal_checkpoint` on a connection that has a transaction open is

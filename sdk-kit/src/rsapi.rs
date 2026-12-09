@@ -768,6 +768,9 @@ impl From<LimboError> for TursoError {
             LimboError::CommitDependencyAborted => TursoError::BusySnapshot(
                 "Commit dependency aborted, rollback and retry the whole transaction".to_string(),
             ),
+            err @ LimboError::ReadWriteConflict => {
+                TursoError::BusySnapshot(format!("{err}, rollback and retry the transaction"))
+            }
             LimboError::CompletionError(turso_core::CompletionError::IOError(kind, op)) => {
                 TursoError::IoError(kind, op)
             }
@@ -1930,6 +1933,22 @@ mod tests {
             ));
             assert!(error.to_string().contains("Commit dependency aborted"));
         }
+    }
+
+    #[test]
+    fn read_write_conflict_requires_transaction_retry() {
+        let error = TursoError::from(LimboError::ReadWriteConflict);
+        assert!(
+            matches!(
+                &error,
+                TursoError::BusySnapshot(message) if message == "could not serialize access due to read/write dependencies among transactions, rollback and retry the transaction"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(
+            error.to_capi_code(),
+            c::turso_status_code_t::TURSO_BUSY_SNAPSHOT
+        );
     }
 
     fn config_with_features(features: Option<&str>) -> TursoDatabaseConfig {

@@ -145,6 +145,9 @@ fn execute_and_display(conn: &Arc<Connection>, sql: &str, conn_name: &str) -> an
         Err(LimboError::WriteWriteConflict) => Err(anyhow::anyhow!(
             "write-write conflict (transaction rolled back)"
         )),
+        Err(LimboError::ReadWriteConflict) => Err(anyhow::anyhow!(
+            "read-write conflict (transaction rolled back)"
+        )),
         Err(e) => Err(anyhow::anyhow!("{e}")),
     }
 }
