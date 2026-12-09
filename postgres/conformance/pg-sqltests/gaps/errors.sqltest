@@ -399,14 +399,215 @@ test write-in-read-only-transaction {
 expect error {}
 
 # D-44: unknown type in cast
-@compat-gap "syntax:type-name"
 test unknown-type-in-cast {
     SELECT 1::nosuchtype;
 }
 @sqlstate 42704
 expect error {}
+
+test unknown-type-with-a-modifier-in-cast {
+    SELECT 1::nosuch(3);
+}
+@sqlstate 42704
+expect error {}
+
+test unknown-type-in-pg-catalog-with-a-modifier-in-cast {
+    SELECT 'x'::pg_catalog.nosuch(3);
+}
+@sqlstate 42704
+expect error {}
+
+test unknown-array-type-in-cast-names-the-brackets {
+    SELECT 1::nosuchtype[];
+}
+@sqlstate 42704
+expect error {
+    type "nosuchtype\[\]" does not exist
+}
+
+test regtype-of-an-array-name-with-brackets {
+    CREATE TYPE mood AS ENUM ('a');
+    SELECT '_mood[]'::regtype;
+}
+@sqlstate 42704
+expect error {}
+
+test cast-to-an-array-name-of-a-type-with-brackets {
+    CREATE TYPE mood AS ENUM ('a');
+    SELECT NULL::_mood[];
+}
+@sqlstate 42704
+expect error {}
+
+test cast-to-an-array-name-of-a-built-in-type-with-brackets {
+    SELECT NULL::_int4[];
+}
+@sqlstate 42704
+expect error {}
+
+test information-schema-type-is-not-in-pg-catalog {
+    SELECT 'tables'::regtype;
+}
+@sqlstate 42704
+expect error {
+    type "tables" does not exist
+}
+
+test information-schema-type-in-cast {
+    SELECT 1::tables;
+}
+@sqlstate 42704
+expect error {
+    type "tables" does not exist
+}
+
+@compat-gap "type:row-type-of-table"
+test cast-to-the-row-type-of-a-table {
+    CREATE TABLE t2 (a int, b text);
+    SELECT '(1,x)'::t2;
+}
+expect {
+    (1,x)
+}
 @sqlstate 0A000
-expect @tursopg error {}
+expect @tursopg error {
+    casts of type t2 are not supported
+}
+
+@compat-gap "type:row-type-of-view"
+test cast-null-to-the-row-type-of-a-view {
+    CREATE VIEW v AS SELECT 1 AS x;
+    SELECT NULL::v IS NULL;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type v are not supported
+}
+
+@compat-gap "type:array-of-enum"
+test cast-to-the-array-type-of-an-enum {
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    SELECT '{a}'::_mood;
+}
+expect {
+    {a}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type _mood are not supported
+}
+
+@compat-gap "type:money"
+test table-named-real-does-not-hide-the-type-of-a-money-column {
+    CREATE TABLE "real" (x int);
+    CREATE TABLE m (v money);
+    INSERT INTO m VALUES (1);
+    SELECT count(*), 2::money IS NOT NULL FROM m;
+}
+expect {
+    1|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    unsupported PostgreSQL type: money
+}
+
+test table-named-regproc-does-not-hide-the-type {
+    CREATE TABLE regproc (x int);
+    SELECT 'now'::regproc IS NOT NULL;
+}
+expect {
+    t
+}
+
+test table-named-regnamespace-does-not-hide-the-type {
+    CREATE TABLE regnamespace (x int);
+    SELECT 'public'::regnamespace IS NOT NULL;
+}
+expect {
+    t
+}
+
+test cast-to-a-table-off-the-search-path {
+    CREATE SCHEMA s;
+    CREATE TABLE s.foo (x int);
+    SELECT 1::foo;
+}
+@sqlstate 42704
+expect error {
+    type "foo" does not exist
+}
+
+test cast-to-an-unknown-type-in-a-schema {
+    CREATE SCHEMA s;
+    SELECT 1::s.nosuch;
+}
+@sqlstate 42704
+expect error {
+    type "s.nosuch" does not exist
+}
+
+test cast-to-an-unknown-type-in-pg-catalog {
+    SELECT 1::pg_catalog.nosuch;
+}
+@sqlstate 42704
+expect error {
+    type "pg_catalog.nosuch" does not exist
+}
+
+@compat-gap "type:row-type-of-table"
+test cast-to-a-table-on-the-search-path {
+    CREATE SCHEMA s;
+    CREATE TABLE s.foo (x int);
+    SET search_path = s, public;
+    SELECT NULL::foo IS NULL;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type foo are not supported
+}
+
+test cast-to-a-type-in-pg-toast-schema-does-not-exist {
+    SELECT 1::pg_toast.nosuch;
+}
+@sqlstate 42704
+expect error {}
+
+test create-table-with-a-type-in-pg-toast-schema-does-not-exist {
+    CREATE TABLE t (x pg_toast.nosuch);
+}
+@sqlstate 42704
+expect error {}
+
+@compat-gap "type:information-schema-type"
+test cast-to-an-information-schema-type {
+    SELECT 1::information_schema.cardinal_number;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    casts of type cardinal_number are not supported
+}
+
+@compat-gap "type:information-schema-type"
+test regtype-of-an-information-schema-type {
+    SELECT 'information_schema.cardinal_number'::regtype;
+}
+expect {
+    information_schema.cardinal_number
+}
+@sqlstate 0A000
+expect @tursopg error {
+    type "information_schema.cardinal_number" is not supported
+}
 
 # D-45: wrong arg type to function
 @compat-gap "function:lower"
@@ -451,4 +652,65 @@ test raise-style-error-via-invalid-regex {
 @sqlstate 2201B
 expect error {}
 expect @tursopg {
+}
+
+test quoted-upper-case-built-in-type-in-cast {
+    SELECT 1::"INT4";
+}
+@sqlstate 42704
+expect error {
+    type "INT4" does not exist
+}
+
+test quoted-upper-case-built-in-type-as-regtype {
+    SELECT '"INT4"'::regtype;
+}
+@sqlstate 42704
+expect error {
+    type "INT4" does not exist
+}
+
+test quoted-sql-standard-type-name-smallint-in-cast {
+    SELECT 1::"smallint";
+}
+@sqlstate 42704
+expect error {
+    type "smallint" does not exist
+}
+
+test quoted-sql-standard-type-name-bigint-in-cast {
+    SELECT 1::"bigint";
+}
+@sqlstate 42704
+expect error {
+    type "bigint" does not exist
+}
+
+test quoted-sql-standard-type-name-boolean-in-cast {
+    SELECT 1::"boolean";
+}
+@sqlstate 42704
+expect error {
+    type "boolean" does not exist
+}
+
+test quoted-sql-standard-type-name-as-regtype {
+    SELECT '"smallint"'::regtype;
+}
+@sqlstate 42704
+expect error {
+    type "smallint" does not exist
+}
+
+@compat-gap "type:array-of-relation-row"
+test regtype-of-the-array-name-of-a-table {
+    CREATE TABLE tt (x int);
+    SELECT '_tt'::regtype;
+}
+expect {
+    tt[]
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a regtype of the row type of the relation "_tt"
 }

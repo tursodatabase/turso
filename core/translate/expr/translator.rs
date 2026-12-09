@@ -32,6 +32,11 @@ pub enum NoConstantOptReason {
     /// Each value reuses the same register, so hoisting would collapse
     /// all values into the last one.
     InListEphemeral,
+    /// A BEFORE trigger of the statement assigns to the column, so it writes
+    /// the register of the column for each row. A constant that the statement
+    /// loads into that register one time keeps the value that the trigger set
+    /// for an earlier row.
+    TriggerAssignment,
 }
 
 /// Controls how binary expressions are emitted.
@@ -257,7 +262,31 @@ fn translate_expr_by_kind(
         ast::Expr::Like { .. } => {
             translate_like_expr(program, referenced_tables, expr, target_register, resolver)
         }
-        ast::Expr::Literal(lit) => emit_literal(program, lit, target_register),
+        // The dialect gives the value of its keyword when the statement runs,
+        // because the value can be different in the next run of a prepared
+        // statement.
+        ast::Expr::Literal(ast::Literal::Keyword(word))
+            if resolver.catalog.dialect.is_value_keyword(word) =>
+        {
+            emit_function_call(
+                program,
+                FuncCtx::new(Func::Dialect(word.clone()), 0),
+                &[],
+                target_register,
+            )?;
+            Ok(target_register)
+        }
+        ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
+            emit_literal(program, lit, target_register)
+        }
+        ast::Expr::TypedCall { function, args, .. } => translate_typed_call(
+            program,
+            referenced_tables,
+            *function,
+            args,
+            target_register,
+            resolver,
+        ),
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")
         }
@@ -1249,17 +1278,9 @@ fn translate_function_call_expr(
                     let env = TypeEnv::new(referenced_tables, resolver);
                     let written_types: Vec<ExprType> =
                         args.iter().map(|arg| type_of(arg, &env)).collect();
-                    if let Some(check) = external.func.check_argument_types() {
-                        // A domain is checked as its base type, as PostgreSQL resolves it.
-                        let names: Vec<String> = written_types
-                            .iter()
-                            .map(|ty| name_without_domains(ty.clone(), resolver.schema()))
-                            .collect();
-                        check(&names)?;
-                    }
                     written_types
                         .into_iter()
-                        .map(|ty| name_without_domains(ty, resolver.schema()))
+                        .map(|ty| argument_type_text(ty, resolver.schema()))
                         .collect()
                 }
                 _ => Vec::new(),
@@ -1942,6 +1963,28 @@ fn translate_function_call_expr(
                     )?;
                     Ok(target_register)
                 }
+                ScalarFunc::Record => {
+                    // A record is stored as an array of the values of its
+                    // fields. The names of the fields are in its type.
+                    if args.len() % 2 != 0
+                        || args
+                            .chunks_exact(2)
+                            .any(|field| extract_string_literal(&field[0]).is_err())
+                    {
+                        crate::bail_parse_error!(
+                            "record() takes a name and a value for each field"
+                        );
+                    }
+                    let values: Vec<&Box<ast::Expr>> = args.iter().skip(1).step_by(2).collect();
+                    translate_variadic_insn!(
+                        program,
+                        referenced_tables,
+                        resolver,
+                        values,
+                        target_register,
+                        MakeArray
+                    )
+                }
                 ScalarFunc::StructPack => {
                     translate_variadic_insn!(
                         program,
@@ -1958,7 +2001,7 @@ fn translate_function_call_expr(
                     // union_value('tag', val): resolve the tag against the
                     // target column's union type. The target is set by
                     // INSERT/UPDATE/UPSERT before translating the value.
-                    let Some(ref union_td) = program.target_union_type else {
+                    let Some(union_td) = program.target_union_type().cloned() else {
                         return Err(crate::LimboError::ParseError(
                                     "union_value() can only be used in INSERT/UPDATE targeting a union-typed column".to_string()
                                 ));
@@ -1966,24 +2009,27 @@ fn translate_function_call_expr(
                     let Some((tag_index, variant)) = union_td.find_union_variant(&tag_name) else {
                         return Err(crate::LimboError::ParseError(format!(
                             "unknown variant '{}' in union type '{}'",
-                            tag_name, union_td.name
+                            tag_name,
+                            union_td.display_name()
                         )));
                     };
-                    // If the variant's type is itself a union, set
-                    // target_union_type so nested union_value() resolves
-                    // against the inner union type, not the outer one.
-                    let inner_union_td = resolver
-                        .schema()
-                        .get_type_def_unchecked(&variant.type_name)
-                        .filter(|td| td.is_union())
-                        .cloned();
-                    let prev = program.target_union_type.take();
-                    program.target_union_type = inner_union_td;
+                    // If the variant's type is itself a union, a nested
+                    // union_value() resolves against the inner union type,
+                    // not the outer one.
                     let value_reg = program.alloc_register();
-                    let result =
-                        translate_expr(program, referenced_tables, &args[1], value_reg, resolver);
-                    program.target_union_type = prev;
-                    result?;
+                    program.with_target_union_type(
+                        resolver.schema(),
+                        &variant.type_name,
+                        |program| {
+                            translate_expr(
+                                program,
+                                referenced_tables,
+                                &args[1],
+                                value_reg,
+                                resolver,
+                            )
+                        },
+                    )?;
                     program.emit_insn(Insn::UnionPack {
                         tag_index,
                         value_reg,
@@ -3318,5 +3364,49 @@ fn translate_merged_column(
         }
     }
     program.preassign_label_to_next_insn(end_label);
+    Ok(target_register)
+}
+
+/// Emits a typed call. The function is found by its id, not its name, so a
+/// built-in function with the same name can't run.
+fn translate_typed_call(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    function: ast::FunctionId,
+    args: &[Box<ast::Expr>],
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    // The typer types all nodes of an expression or none. An untyped argument
+    // means a rewrite broke that. A register holds a value that a statement
+    // assigns to a column. Its type is the dialect type of the expression that
+    // computed the value (dialect_assignment_cast).
+    turso_assert!(
+        args.iter().all(|arg| matches!(
+            arg.as_ref(),
+            ast::Expr::TypedConst { .. }
+                | ast::Expr::TypedCall { .. }
+                | ast::Expr::Column { .. }
+                | ast::Expr::Register { .. }
+        )),
+        "a typed call has an untyped argument"
+    );
+    let func = resolver.resolve_function_id(function, args.len())?;
+    let start = program.alloc_registers(args.len());
+    for (i, arg) in args.iter().enumerate() {
+        translate_expr(program, referenced_tables, arg, start + i, resolver)?;
+    }
+    let func_ctx = FuncCtx {
+        pure_call: None,
+        func,
+        arg_count: crate::vdbe::insn::to_u32(args.len()),
+        // FIXME(pg-collation): BINARY works only because typed calls are
+        // integer functions. PostgreSQL passes the input collation
+        // (FuncExpr.inputcollid). Typed calls must carry it before text
+        // functions are typed.
+        collation: CollationSeq::BINARY,
+    };
+    let arg_registers: Vec<usize> = (start..start + args.len()).collect();
+    emit_function_call(program, func_ctx, &arg_registers, target_register)?;
     Ok(target_register)
 }

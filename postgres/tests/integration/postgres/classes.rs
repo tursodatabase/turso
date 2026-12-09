@@ -88,7 +88,7 @@ fn cancelled_catalog_initialization_can_be_reopened_at_every_io_boundary() {
         let file = io
             .open_file(path, turso_core::OpenFlags::default(), true)
             .unwrap();
-        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
                 file,
             )))
@@ -176,7 +176,7 @@ fn open_like_server_with_io(path: &str, io: Arc<dyn turso_core::IO>) -> Arc<turs
     let file = io
         .open_file(path, turso_core::OpenFlags::default(), true)
         .unwrap();
-    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
         .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
             file,
         )))
@@ -493,7 +493,7 @@ fn open_without_catalog(path: &str) -> Arc<turso_core::Database> {
     turso_core::Database::open(
         io,
         path,
-        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .storage(db_file)
             .flags(turso_core::OpenFlags::default())
             .db_opts(turso_core::DatabaseOpts::new().with_mvcc(true)),
@@ -511,8 +511,7 @@ fn a_database_with_relations_but_no_catalog_is_refused() {
         let conn = db
             .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
             .unwrap();
-        conn.create_namespace("app").unwrap();
-        conn.prepare("CREATE TABLE app.t (x int)")
+        conn.prepare("CREATE TABLE public.t (x int)")
             .unwrap()
             .run_ignore_rows()
             .unwrap();
@@ -533,31 +532,6 @@ fn a_database_with_relations_but_no_catalog_is_refused() {
             "read_only={read_only}: {error}"
         );
     }
-}
-
-/// The SQLite frontend makes such a file: it creates `sqlite_sequence` for
-/// an AUTOINCREMENT table and keeps it when the table is dropped.
-#[test]
-fn a_database_that_already_has_the_sequence_table_opens() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("has-sequence-table.db");
-    let path = path.to_str().unwrap();
-    {
-        let db = open_without_catalog(path);
-        let conn = db
-            .connect(turso_core::ConnectOpts::new(SessionRole::Superuser))
-            .unwrap();
-        conn.prepare_engine_schema_statement("CREATE TABLE sqlite_sequence(name,seq)")
-            .unwrap()
-            .run_ignore_rows()
-            .unwrap();
-    }
-
-    let db = open_like_server(path);
-    let pg = turso_pg::PgConnection::connect(&db).unwrap();
-    pg.execute("CREATE TABLE t (x INTEGER)").unwrap();
-    let (oid, ..) = class_row(pg.inner(), "t").unwrap();
-    assert_eq!(oid, 16384);
 }
 
 #[test]
@@ -706,10 +680,10 @@ fn every_new_class_row_has_all_the_columns_of_pg_class(db: TempDatabase) {
     pg.execute("CREATE INDEX t_x ON t (x)").unwrap();
     pg.execute("CREATE VIEW v AS SELECT x FROM t").unwrap();
 
-    let table = "0,0,2,0,0,0,-1,0,0,1,0,p,r,2,0,0,0,0,0,1,d,0,0,0,0,NULL,NULL";
-    let index = "0,0,403,0,0,1,0,0,0,0,0,p,i,1,0,0,0,0,0,1,d,0,0,0,0,NULL,NULL";
-    let sequence = "0,0,0,0,0,1,1,0,0,0,0,p,S,3,0,0,0,0,0,1,n,0,0,0,0,NULL,NULL";
-    let view = "0,0,0,0,0,0,-1,0,0,0,0,p,v,1,0,1,0,0,0,1,n,0,0,0,0,NULL,NULL";
+    let table = "0,0,2,0,0,0,-1,0,0,1,0,112,114,2,0,0,0,0,0,1,100,0,0,0,0,NULL,NULL";
+    let index = "0,0,403,0,0,1,0,0,0,0,0,112,105,1,0,0,0,0,0,1,100,0,0,0,0,NULL,NULL";
+    let sequence = "0,0,0,0,0,1,1,0,0,0,0,112,83,3,0,0,0,0,0,1,110,0,0,0,0,NULL,NULL";
+    let view = "0,0,0,0,0,0,-1,0,0,0,0,112,118,1,0,1,0,0,0,1,110,0,0,0,0,NULL,NULL";
     assert_eq!(stored_pg_class_columns(&conn, "t"), table);
     assert_eq!(stored_pg_class_columns(&conn, "t_x"), index);
     assert_eq!(stored_pg_class_columns(&conn, "t_id_seq"), sequence);
@@ -1187,7 +1161,7 @@ fn views_have_class_rows_and_return_rules(db: TempDatabase) {
     let pg = db.connect_postgres();
     pg.execute("CREATE TABLE t (a int, b text)").unwrap();
     pg.execute("CREATE VIEW v AS SELECT * FROM t").unwrap();
-    let rows = pg.prepare("SELECT c.relkind, c.relnatts, c.relhasrules, r.rulename, r.ev_type, r.ev_enabled, r.is_instead FROM pg_class c JOIN pg_rewrite r ON r.ev_class = c.oid WHERE c.relname = 'v'").unwrap().run_collect_rows().unwrap();
+    let rows = pg.prepare("SELECT c.relkind::text, c.relnatts, c.relhasrules, r.rulename, r.ev_type::text, r.ev_enabled::text, r.is_instead FROM pg_class c JOIN pg_rewrite r ON r.ev_class = c.oid WHERE c.relname = 'v'").unwrap().run_collect_rows().unwrap();
     assert_eq!(
         rows,
         vec![vec![
@@ -1896,6 +1870,31 @@ fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
     conn.execute("CREATE TYPE kept AS ENUM ('kept')").unwrap();
     let kept = label_oid(&conn, "kept").unwrap();
     assert!(kept > rolled_back, "{kept} {rolled_back}");
+}
+
+#[turso_macros::test(mvcc)]
+fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    conn.execute("CREATE POLICY p ON t USING (true)").unwrap();
+    conn.execute("CREATE TABLE u (x int)").unwrap();
+
+    let oids = oids_of(
+        &conn,
+        "SELECT oid FROM pg_class WHERE relname IN ('t', 't_pkey', 'u') \
+         UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
+    );
+    assert_eq!(oids, (16384..16384 + 4).collect::<Vec<i64>>());
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT count(*) FROM pg_class WHERE relname LIKE '%turso_internal_oids%'"
+        ),
+        [0]
+    );
+    assert!(conn
+        .execute("SELECT nextval('__turso_internal_oids')")
+        .is_err());
 }
 
 #[test]

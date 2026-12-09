@@ -120,7 +120,7 @@ fn check_enum_cast(
     if context == CastContext::Implicit {
         return Ok(());
     }
-    let CastSource::Typed(source) = source() else {
+    let CastSource::Typed(source, _) = source() else {
         return Ok(());
     };
     let (source_enum, target_enum) = (enum_type(&source), enum_type(target));
@@ -128,7 +128,7 @@ fn check_enum_cast(
         return Ok(());
     }
     let same_enum = matches!((source_enum, target_enum),
-        (Some(source), Some(target)) if source.name.eq_ignore_ascii_case(&target.name));
+        (Some(source), Some(target)) if source.stored_name().eq_ignore_ascii_case(target.stored_name()));
     let is_string = |ty: &TypeRef, place| -> Result<bool> {
         Ok(ty.array_dimensions == 0
             && matches!(cast_rule(ty, place)?, CastRule::Table(ty) if ty.is_string()))
@@ -177,7 +177,7 @@ fn enum_type(ty: &TypeRef) -> Option<&Arc<TypeDef>> {
 fn type_in_message(ty: &TypeRef) -> String {
     match &ty.identity {
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
-            turso_pg_parser::quote_identifier(&type_def.name)
+            turso_pg_parser::quote_identifier(type_def.display_name())
         }
         _ => crate::catalog::pg_type_oid(ty.name())
             .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
@@ -194,7 +194,7 @@ fn numeric_to_domain_base(source: &dyn Fn() -> CastSource, target: &TypeRef) -> 
     if !type_def.is_domain || target.array_dimensions > 0 {
         return None;
     }
-    let CastSource::Typed(source) = source() else {
+    let CastSource::Typed(source, _) = source() else {
         return None;
     };
     let source = match cast_rule(&source, NamePlace::Value) {
@@ -247,6 +247,94 @@ pub(crate) fn check_column_default(
     })))
 }
 
+/// Fails as PostgreSQL does when `condition` has a type with no assignment cast
+/// to `boolean`, the type of conditions. `condition` is the condition of
+/// `construct`, such as CHECK, or an argument of `construct`, such as NOT.
+/// `domain` gives the name of the domain that is the type of `condition`, if it
+/// is one.
+pub(crate) fn check_condition_type(
+    construct: &str,
+    condition: &ast::Expr,
+    source: &dyn Fn() -> CastSource,
+    domain: &dyn Fn() -> Option<String>,
+    boolean: &TypeRef,
+) -> Result<()> {
+    // A NULL or a string constant has no type of its own, so PostgreSQL reads
+    // it as a boolean.
+    match condition {
+        ast::Expr::Literal(ast::Literal::Null) => return Ok(()),
+        ast::Expr::Literal(ast::Literal::String(quoted)) => {
+            return check_condition_constant(construct, quoted);
+        }
+        _ => {}
+    }
+    // Each call of `source` finds the type of the condition again.
+    let source = source();
+    // FIXME(pg-catalog): PostgreSQL gives the type text to a combination of values that have no type, such as a CASE of string constants or `coalesce(NULL, NULL)`. Core gives such a CASE the type text only as the operand of an operator (`dialect_operand_type`). As the source of a cast, such a combination has no type. So this code hand-codes the PostgreSQL rule. An expression tree that carries PostgreSQL types replaces this code.
+    let source_type = if matches!(source, CastSource::Untyped) {
+        Text.formatted_name()
+    } else {
+        match table_cast(&|| source.clone(), boolean, CastContext::Assignment)? {
+            Some(cast) if resolve(cast.source, cast.target, cast.context).is_ok() => {
+                return Ok(());
+            }
+            Some(cast) => cast.source.formatted_name(),
+            None => match type_without_boolean_cast(&source) {
+                Some(name) => name,
+                None => return Ok(()),
+            },
+        }
+    };
+    // PostgreSQL names the domain, not the type under it.
+    let source_type = domain().unwrap_or(source_type);
+    Err(sqlstate_error(
+        SQLSTATE_DATATYPE_MISMATCH,
+        format!("argument of {construct} must be type boolean, not type {source_type}"),
+        None,
+    ))
+}
+
+/// The name of the type that `source` gives, if that type is an array or a type
+/// that CREATE TYPE made. The engine decides the casts of these types, and
+/// PostgreSQL has no cast of them to boolean. Returns None for other types.
+fn type_without_boolean_cast(source: &CastSource) -> Option<String> {
+    let CastSource::Typed(ty, _) = source else {
+        return None;
+    };
+    // FIXME(pg-catalog): pg_cast has no cast to boolean from an array or an enum. Its casts to boolean are only from integer and jsonb, and both casts are explicit. The engine casts arrays and enums by its own rules, so this code hand-codes that pg_cast has no such row. Array and enum types in pg_type, with their pg_cast rows, let `table_cast` decide these casts.
+    let name = match &ty.identity {
+        TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
+            type_def.display_name().to_string()
+        }
+        _ if ty.array_dimensions > 0 => crate::catalog::pg_type_oid(ty.name())
+            .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
+        _ => return None,
+    };
+    // PostgreSQL writes one pair of brackets after the name of an array type,
+    // also for an array with two or more dimensions.
+    Some(if ty.array_dimensions > 0 {
+        format!("{name}[]")
+    } else {
+        name
+    })
+}
+
+/// Fails for the string constant `quoted` that is the condition of `construct`,
+/// or an argument of `construct`. PostgreSQL reads the constant with the input
+/// function of boolean. So text that is not a boolean fails as that input
+/// function fails.
+fn check_condition_constant(construct: &str, quoted: &str) -> Result<()> {
+    let text = crate::deparse::unquote(quoted).expect("a string literal is quoted");
+    let read = crate::pg_type::type_input(Bool.oid()).expect("boolean has an INPUT");
+    read(None, &text)?;
+    // FIXME(pg-catalog): PostgreSQL gives the type boolean to a string constant that is a condition, or an argument of NOT, AND or OR, so `CHECK ('t')` is true. The engine reads the constant as text, and for the engine the text 't' is false. An expression tree that carries PostgreSQL types gives the constant its type and removes this error.
+    Err(sqlstate_error_with_hint(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("a string constant as an argument of {construct} is not supported"),
+        "Use true or false instead.",
+    ))
+}
+
 /// A cast between two types of `CASTS`, in the context it is resolved in.
 struct TableCast {
     source: CastType,
@@ -295,7 +383,7 @@ fn table_cast(
     let (source, context) = match source() {
         // A string literal or a parameter takes the input of the target type.
         CastSource::Untyped => (Text, CastContext::Explicit),
-        CastSource::Typed(source) => match cast_rule(&source, NamePlace::Value)? {
+        CastSource::Typed(source, _) => match cast_rule(&source, NamePlace::Value)? {
             CastRule::Table(cast_type) => {
                 source_is_a_guess = matches!(
                     &source.identity,
@@ -352,9 +440,9 @@ fn is_engine_named(target: &TypeRef, place: NamePlace) -> bool {
 
 fn is_numeric(source: CastSource) -> bool {
     match source {
-        CastSource::Typed(source) => {
+        CastSource::Typed(source, _) => {
             source.array_dimensions == 0
-                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.name == "numeric")
+                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.stored_name() == "numeric")
         }
         _ => false,
     }
@@ -362,10 +450,10 @@ fn is_numeric(source: CastSource) -> bool {
 
 fn is_time_type(source: CastSource) -> bool {
     match source {
-        CastSource::Typed(source) => {
+        CastSource::Typed(source, _) => {
             source.array_dimensions == 0
                 && matches!(&source.identity, TypeIdentity::Registered(type_def)
-                    if matches!(type_def.name.as_str(), "date" | "timestamp" | "timestamptz"))
+                    if matches!(type_def.stored_name(), "date" | "timestamp" | "timestamptz" | "interval"))
         }
         _ => false,
     }
@@ -373,9 +461,9 @@ fn is_time_type(source: CastSource) -> bool {
 
 fn is_jsonb(source: CastSource) -> bool {
     match source {
-        CastSource::Typed(source) => {
+        CastSource::Typed(source, _) => {
             source.array_dimensions == 0
-                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.name == "jsonb")
+                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.stored_name() == "jsonb")
         }
         _ => false,
     }
@@ -455,8 +543,8 @@ fn cast_rule(ty: &TypeRef, place: NamePlace) -> Result<CastRule> {
         // FIXME(pg-catalog): The engine casts a type made by CREATE TYPE or CREATE DOMAIN by its own rules, where PostgreSQL casts a domain as its base type, and an enum, in an assignment or implicit context, only to or from the same enum and the string types. pg_type rows for these types, with typtype and typbasetype, let this lookup decide them.
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => return Ok(CastRule::Engine),
         TypeIdentity::Registered(type_def) => (
-            registered_cast_type(&type_def.name),
-            type_def.name.to_ascii_lowercase(),
+            registered_cast_type(type_def.stored_name()),
+            type_def.stored_name().to_ascii_lowercase(),
         ),
         TypeIdentity::Name(name) => {
             let name = name.to_ascii_lowercase();
@@ -498,8 +586,10 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "oidvector" => OidVector,
         "bytea" => Bytea,
         "date" => Date,
+        "time" => Time,
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
+        "interval" => Interval,
         "json" => Json,
         "jsonb" => Jsonb,
         "float4" => Float4,
@@ -511,6 +601,7 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "numeric" => Numeric,
         "varchar" => Varchar,
         "bpchar" => BpChar,
+        "char" => Char,
         _ => return None,
     })
 }

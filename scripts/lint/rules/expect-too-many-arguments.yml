@@ -1,0 +1,12 @@
+# Bans `allow` for clippy::too_many_arguments. With `expect`, clippy reports
+# the attribute when the function takes 7 or fewer parameters. Thus an
+# exception does not stay after a change removes the parameters that needed it.
+id: expect-too-many-arguments
+language: rust
+severity: error
+message: "Write #[expect(clippy::too_many_arguments)] on the function, so that clippy reports the attribute when the function no longer needs it."
+rule:
+  any:
+    - kind: attribute_item
+    - kind: inner_attribute_item
+  regex: "\\ballow\\s*\\([^)]*\\bclippy::too_many_arguments\\b"

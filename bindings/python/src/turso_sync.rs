@@ -154,7 +154,7 @@ impl PyTursoSyncDatabaseConfig {
         pull_bytes_threshold=None,
         logical_mvcc_pull=None,
     ))]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         path: String,
         client_name: String,

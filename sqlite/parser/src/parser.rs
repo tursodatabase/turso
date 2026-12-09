@@ -15,8 +15,8 @@ use turso_ast::{
     NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody, PragmaValue, QualifiedName,
     RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable,
     Set, SortOrder, SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd,
-    TriggerEvent, TriggerTime, Type, TypeField, TypeOperator, TypeParam, TypeSize, UnaryOperator,
-    Update, Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
+    TriggerEvent, TriggerTime, Type, TypeField, TypeSize, UnaryOperator, Update, Upsert, UpsertDo,
+    UpsertIndex, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
 };
 use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
@@ -5199,8 +5199,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// Parse `CREATE TYPE [IF NOT EXISTS] name AS STRUCT(...) | UNION(...)`
-    /// or `CREATE TYPE [IF NOT EXISTS] name[(param, ...)] BASE base_type ...`
+    /// Parse `CREATE TYPE [IF NOT EXISTS] name AS STRUCT(...) | UNION(...) | ENUM(...)`
     fn parse_create_type(&mut self) -> Result<Stmt> {
         eat_assert!(self, TK_TYPE);
         let if_not_exists = self.parse_if_not_exists()?;
@@ -5257,193 +5256,9 @@ impl<'a> Parser<'a> {
             }
         }
 
-        // Parse optional parameter list: (name [type], name [type], ...)
-        let mut params = Vec::new();
-        if let Some(tok) = self.peek()? {
-            if tok.token_type == TK_LP {
-                eat_assert!(self, TK_LP);
-                loop {
-                    let param_tok = self.eat()?;
-                    let param_name = match param_tok {
-                        Some(t) if t.token_type == TK_ID => from_bytes(t.as_bytes()),
-                        _ => return Err(Error::ParseError("expected parameter name".to_owned())),
-                    };
-                    // Check for optional type annotation (next token is ID, not comma/RP)
-                    let param_ty = match self.peek()? {
-                        Some(t) if t.token_type == TK_ID => {
-                            let ty_tok = self.eat()?;
-                            Some(from_bytes(ty_tok.unwrap().as_bytes()).to_lowercase())
-                        }
-                        _ => None,
-                    };
-                    params.push(TypeParam {
-                        name: param_name,
-                        ty: param_ty,
-                    });
-                    match self.peek()? {
-                        Some(tok) if tok.token_type == TK_COMMA => {
-                            eat_assert!(self, TK_COMMA);
-                        }
-                        _ => break,
-                    }
-                }
-                eat_expect!(self, TK_RP);
-            }
-        }
-
-        // Parse BASE keyword + base type
-        let base_tok = self.eat()?;
-        match base_tok {
-            Some(tok) if tok.token_type == TK_ID => {
-                let kw = from_bytes_as_str(tok.as_bytes());
-                if !kw.eq_ignore_ascii_case("BASE") {
-                    return Err(Error::ParseError(format!("expected BASE, got {kw}")));
-                }
-            }
-            _ => return Err(Error::ParseError("expected BASE keyword".to_owned())),
-        }
-
-        let base_type_tok = self.eat()?;
-        let base = match base_type_tok {
-            Some(tok) if tok.token_type == TK_ID => from_bytes(tok.as_bytes()).to_lowercase(),
-            _ => return Err(Error::ParseError("expected base type name".to_owned())),
-        };
-
-        // Validate base type
-        match base.as_str() {
-            "text" | "integer" | "real" | "blob" => {}
-            _ => {
-                return Err(Error::ParseError(format!(
-                    "invalid base type '{base}', must be one of: text, integer, real, blob"
-                )));
-            }
-        }
-
-        let mut encode = None;
-        let mut coerce = None;
-        let mut default = None;
-        let mut operators = Vec::new();
-
-        // Parse optional clauses: ENCODE, COERCE, DEFAULT, OPERATOR
-        loop {
-            match self.peek()? {
-                Some(tok) if tok.token_type == TK_ID => {
-                    let kw = from_bytes_as_str(tok.as_bytes()).to_ascii_uppercase();
-                    match kw.as_str() {
-                        "ENCODE" => {
-                            eat_assert!(self, TK_ID);
-                            let expr = self.parse_expr(0)?;
-                            encode = Some(expr);
-                        }
-                        "COERCE" => {
-                            eat_assert!(self, TK_ID);
-                            let expr = self.parse_expr(0)?;
-                            coerce = Some(expr);
-                        }
-                        "OPERATOR" => {
-                            eat_assert!(self, TK_ID);
-                            // Parse operator symbol as a string literal: '+'
-                            let op_tok = eat_expect!(self, TK_STRING);
-                            let op_raw = from_bytes(op_tok.as_bytes());
-                            // Strip quotes from string literal
-                            let op = op_raw
-                                .strip_prefix('\'')
-                                .and_then(|s| s.strip_suffix('\''))
-                                .unwrap_or(&op_raw)
-                                .to_owned();
-                            // Only the built-in types have arithmetic operators.
-                            if op != "<" {
-                                return Err(Error::ParseError(format!(
-                                    "CREATE TYPE does not accept OPERATOR '{op}': only \
-                                     OPERATOR '<' is supported"
-                                )));
-                            }
-                            // Three syntaxes:
-                            // 1. OPERATOR 'op' func_name          (named)
-                            // 2. OPERATOR 'op' (type) -> func_name (old named)
-                            // 3. OPERATOR 'op'                     (naked: use base type)
-                            let func_name = if matches!(self.peek()?, Some(t) if t.token_type == TK_LP)
-                            {
-                                // Old syntax: skip (type) ->
-                                eat_assert!(self, TK_LP);
-                                self.eat()?; // consume type name
-                                eat_expect!(self, TK_RP);
-                                eat_expect!(self, TK_PTR);
-                                let func_tok = self.eat()?;
-                                match func_tok {
-                                    Some(t) if t.token_type == TK_ID => {
-                                        Some(from_bytes(t.as_bytes()))
-                                    }
-                                    _ => {
-                                        return Err(Error::ParseError(
-                                            "expected function name in OPERATOR clause".to_owned(),
-                                        ))
-                                    }
-                                }
-                            } else if matches!(self.peek()?, Some(t) if t.token_type == TK_ID) {
-                                // Check if the next ID is a clause keyword (not a function name)
-                                let next_kw = from_bytes_as_str(self.peek()?.unwrap().as_bytes())
-                                    .to_ascii_uppercase();
-                                match next_kw.as_str() {
-                                    "ENCODE" | "COERCE" | "OPERATOR" | "DEFAULT" => {
-                                        // Naked operator: no function name
-                                        None
-                                    }
-                                    _ => {
-                                        // Named operator: consume function name
-                                        let func_tok = self.eat()?;
-                                        match func_tok {
-                                            Some(t) if t.token_type == TK_ID => {
-                                                Some(from_bytes(t.as_bytes()))
-                                            }
-                                            _ => {
-                                                return Err(Error::ParseError(
-                                                    "expected function name in OPERATOR clause"
-                                                        .to_owned(),
-                                                ))
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                // End of statement or semicolon: naked operator
-                                None
-                            };
-                            // A plain OPERATOR '<' lets the type be sorted, by its
-                            // stored value. A function for it would never be called.
-                            if op == "<" && func_name.is_some() {
-                                return Err(Error::ParseError(
-                                    "OPERATOR '<' takes no function: a type that declares it \
-                                     sorts by its stored value"
-                                        .to_owned(),
-                                ));
-                            }
-                            operators.push(TypeOperator { op, func_name });
-                        }
-                        _ => break,
-                    }
-                }
-                Some(tok) if tok.token_type == TK_DEFAULT => {
-                    eat_assert!(self, TK_DEFAULT);
-                    let expr = self.parse_expr(0)?;
-                    default = Some(expr);
-                }
-                _ => break,
-            }
-        }
-
-        Ok(Stmt::CreateType {
-            if_not_exists,
-            type_name,
-            body: CreateTypeBody::CustomType {
-                params,
-                base,
-                encode,
-                coerce,
-                operators,
-                default,
-            },
-        })
+        Err(Error::ParseError(
+            "expected AS STRUCT, UNION or ENUM after the type name".to_owned(),
+        ))
     }
 
     /// Parse `CREATE DOMAIN [IF NOT EXISTS] name AS base_type

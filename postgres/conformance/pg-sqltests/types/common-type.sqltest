@@ -153,3 +153,38 @@ expect {
     [ab]
     [cd]
 }
+
+test values-of-a-timestamp-and-a-timestamptz-is-a-timestamptz {
+    SELECT x FROM (VALUES ('2026-01-01 10:00:00'::timestamp), ('2026-01-01 11:00:00+00'::timestamptz)) v(x) ORDER BY 1;
+    SELECT greatest('2026-01-01 10:00:00'::timestamp, '2026-01-01 11:00:00+00'::timestamptz);
+}
+expect {
+    2026-01-01 10:00:00+00
+    2026-01-01 11:00:00+00
+    2026-01-01 11:00:00+00
+}
+
+test values-with-a-leading-null-has-the-common-type-of-the-others {
+    SELECT x FROM (VALUES (NULL), ('2026-01-01 10:00:00'::timestamp), ('2026-01-01 11:00:00+00'::timestamptz)) v(x) ORDER BY 1 NULLS FIRST;
+}
+expect {
+
+    2026-01-01 10:00:00+00
+    2026-01-01 11:00:00+00
+}
+
+test coalesce-of-json-and-jsonb-has-no-common-type {
+    SELECT coalesce(NULL::json, '{}'::jsonb);
+}
+@sqlstate 42846
+expect error {
+    COALESCE could not convert type jsonb to json
+}
+
+test union-of-json-and-jsonb-has-no-common-type {
+    SELECT '{}'::json UNION SELECT '{}'::jsonb;
+}
+@sqlstate 42846
+expect error {
+    UNION could not convert type jsonb to json
+}

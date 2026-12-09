@@ -198,7 +198,6 @@ expect @tursopg error {
 
 # The array operators take two arrays of any element types in tursopg.
 # PostgreSQL has them only for arrays of the same element type.
-@compat-gap "operator:_int4 || _text"
 test concatenation-of-arrays-of-different-element-types {
     SELECT ARRAY[1,2]::int[] || ARRAY['a']::text[];
 }
@@ -206,31 +205,11 @@ test concatenation-of-arrays-of-different-element-types {
 expect error {
     operator does not exist: integer\[\] \|\| text\[\]
 }
-expect @tursopg {
-    {1,2,a}
-}
 
-@compat-gap "operator:_int4 @> _text"
-test containment-of-arrays-of-different-element-types {
-    SELECT ARRAY[1]::int[] @> ARRAY['a']::text[];
-}
-@sqlstate 42883
-expect error {
-    operator does not exist: integer\[\] @> text\[\]
-}
-expect @tursopg {
-    f
-}
-
-@compat-gap "operator:_int4 = _text"
 test equality-of-arrays-of-different-element-types {
     SELECT ARRAY[1,2]::int[] = ARRAY['1','2']::text[];
 }
 @sqlstate 42883
 expect error {
     operator does not exist: integer\[\] = text\[\]
-}
-@sqlstate 0A000
-expect @tursopg error {
-    cannot compare type int4\[\] with type text\[\]
 }

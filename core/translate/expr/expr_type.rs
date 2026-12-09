@@ -53,6 +53,12 @@ pub enum ExprType {
     NotKnownYet,
     /// Several values, as in `(a, b)` or `(SELECT x, y ...)`.
     RowValue,
+    /// A record: one value that has a field for each column of a row, such as
+    /// the row of a table. `fields` has the name and the type of each field.
+    /// A record is stored as an array of the values of its fields.
+    Record {
+        fields: Vec<(String, ExprType)>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -140,9 +146,9 @@ impl ExprType {
     /// The OUTPUT of a value of this type, when the type is not an array.
     pub(crate) fn output(&self, schema: &Schema) -> Option<TextOutput> {
         match self {
-            Self::Custom { type_def, .. } => schema.type_output(&type_def.name, true),
+            Self::Custom { type_def, .. } => schema.type_output(type_def.stored_name(), true),
             Self::Builtin(BuiltinType::Boolean) => {
-                schema.type_output(&schema.type_of_conditions()?.name, true)
+                schema.type_output(schema.type_of_conditions()?.stored_name(), true)
             }
             _ => None,
         }
@@ -195,13 +201,37 @@ impl ExprType {
 /// as in PostgreSQL.
 impl std::fmt::Display for ExprType {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.write_name(f, TypeDef::display_name)
+    }
+}
+
+impl ExprType {
+    /// The name that the schema stores the type under, which a lookup by name finds again.
+    pub(crate) fn stored_name_text(&self) -> String {
+        struct Stored<'a>(&'a ExprType);
+        impl std::fmt::Display for Stored<'_> {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                self.0.write_name(f, TypeDef::stored_name)
+            }
+        }
+        Stored(self).to_string()
+    }
+
+    fn write_name(
+        &self,
+        f: &mut std::fmt::Formatter<'_>,
+        custom_name: fn(&TypeDef) -> &str,
+    ) -> std::fmt::Result {
         match self {
-            Self::Custom { type_def, .. } => f.write_str(&type_def.name),
+            Self::Custom { type_def, .. } => f.write_str(custom_name(type_def)),
             Self::Array { element, .. } if element.is_unknown_element() => f.write_str("anyarray"),
             Self::Array {
                 element,
                 dimensions,
-            } => write!(f, "{element}{}", "[]".repeat(*dimensions as usize)),
+            } => {
+                element.write_name(f, custom_name)?;
+                f.write_str(&"[]".repeat(*dimensions as usize))
+            }
             Self::Builtin(builtin) => f.write_str(match builtin {
                 // SQLite has no boolean type, so a message names it as SQLite
                 // computes with it.
@@ -215,7 +245,7 @@ impl std::fmt::Display for ExprType {
             Self::Untyped => f.write_str("text"),
             Self::Null => f.write_str("null"),
             Self::Unknown | Self::NotKnownYet => f.write_str("unknown"),
-            Self::RowValue => f.write_str("record"),
+            Self::RowValue | Self::Record { .. } => f.write_str("record"),
         }
     }
 }
@@ -223,7 +253,7 @@ impl std::fmt::Display for ExprType {
 /// Type names are unique within a schema, so two definitions with the same name
 /// are the same type.
 pub fn same_type_def(a: &TypeDef, b: &TypeDef) -> bool {
-    a.name.eq_ignore_ascii_case(&b.name)
+    a.stored_name().eq_ignore_ascii_case(b.stored_name())
 }
 
 /// What an expression's column references and registers refer to.
@@ -265,7 +295,7 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
-    fn dialect(&self) -> &dyn Dialect {
+    pub(crate) fn dialect(&self) -> &dyn Dialect {
         match self {
             Self::Statement { resolver, .. } => resolver.catalog.dialect.as_ref(),
             Self::Table { dialect, .. } => *dialect,
@@ -408,6 +438,29 @@ impl ExprTyper<'_, '_> {
     ) -> Option<ExprType> {
         let subquery = self.env.resolver()?.row_value_subqueries.get(subquery_id)?;
         Some(subquery.column(column)?.expr_type.clone())
+    }
+
+    /// The type that the schema registers under `name`, with no parameters.
+    pub fn registered_type(&self, name: &str) -> Option<ExprType> {
+        let type_def = self.schema().get_type_def_unchecked(name)?;
+        Some(ExprType::Custom {
+            type_def: Arc::clone(type_def),
+            params: Vec::new(),
+        })
+    }
+
+    /// The type of the call `record(name1, value1, name2, value2, ...)`: a
+    /// record with the names that the call gives and the types of its values.
+    pub fn record_type(&self, args: &[Box<ast::Expr>]) -> ExprType {
+        ExprType::Record {
+            fields: args
+                .chunks_exact(2)
+                .map(|field| {
+                    let name = super::extract_string_literal(&field[0]).unwrap_or_default();
+                    (name, self.type_of(&field[1]))
+                })
+                .collect(),
+        }
     }
 
     /// The type of a name that is not bound to a column.
@@ -599,7 +652,7 @@ impl ColumnCustomType {
             _ => unreachable!("a column type has at most two parameters"),
         };
         ast::Type {
-            name: self.type_def.name.clone(),
+            name: self.type_def.stored_name().to_string(),
             size,
             array_dimensions: 0,
         }
@@ -791,7 +844,8 @@ pub(crate) fn type_ordering(ty: &ExprType, schema: &Schema) -> Option<TypeOrderi
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue => None,
+        | ExprType::RowValue
+        | ExprType::Record { .. } => None,
     }
 }
 
@@ -900,7 +954,8 @@ fn operand_type(ty: ExprType, custom_type: impl FnOnce(&TypeDef) -> ExprType) ->
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue => ty,
+        | ExprType::RowValue
+        | ExprType::Record { .. } => ty,
     }
 }
 
@@ -951,7 +1006,10 @@ fn arithmetic_type(lhs: &ExprType, rhs: &ExprType) -> ExprType {
     let has_no_number_type = |ty: &ExprType| {
         matches!(
             ty,
-            ExprType::Array { .. } | ExprType::RowValue | ExprType::Unknown
+            ExprType::Array { .. }
+                | ExprType::RowValue
+                | ExprType::Record { .. }
+                | ExprType::Unknown
         )
     };
     if has_no_number_type(lhs) || has_no_number_type(rhs) {
@@ -1070,14 +1128,15 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
         ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
             OperandType::Enum(ast::Type {
-                name: type_def.name.clone(),
+                name: type_def.stored_name().to_string(),
                 size: None,
                 array_dimensions: dimensions,
             })
         }
-        ExprType::Custom { type_def, .. } => registered(&type_def.name),
+        ExprType::Custom { type_def, .. } => registered(type_def.stored_name()),
+        ExprType::Record { .. } if dimensions == 0 => OperandType::Record,
         ExprType::Builtin(BuiltinType::Boolean) => match schema.type_of_conditions() {
-            Some(type_def) => registered(&type_def.name),
+            Some(type_def) => registered(type_def.stored_name()),
             None => engine(EngineType::Integer),
         },
         ExprType::Builtin(builtin) if reads_only_declared_types(expr, env) => {
@@ -1130,12 +1189,15 @@ pub(crate) fn cast_source_of_column_type(column: &Column, schema: &Schema) -> Ca
     if column.ty_str.is_empty() {
         return CastSource::Unnamed;
     }
-    CastSource::Typed(type_ref_of_name(
-        &column.ty_str,
-        column.array_dimensions(),
-        column_modifiers(column),
-        schema,
-    ))
+    CastSource::Typed(
+        type_ref_of_name(
+            &column.ty_str,
+            column.array_dimensions(),
+            column_modifiers(column),
+            schema,
+        ),
+        None,
+    )
 }
 
 /// The source of a value that is the result of `expr`, as a dialect sees it.
@@ -1146,17 +1208,26 @@ pub(crate) fn cast_source_of(expr: &ast::Expr, env: &TypeEnv, schema: &Schema) -
     if is_parameter && matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
         return CastSource::Untyped;
     }
-    dialect_cast_source(ty, schema)
+    let mut source = dialect_cast_source(ty, schema);
+    if let (CastSource::Typed(_, dialect_type), TypeEnv::Statement { tables, resolver }) =
+        (&mut source, env)
+    {
+        *dialect_type = crate::translate::expr::expr_dialect_type(expr, *tables, resolver);
+    }
+    source
 }
 
 /// The type of a cast operand as a dialect sees it.
 pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
     let typed = |identity, array_dimensions| {
-        CastSource::Typed(TypeRef {
-            identity,
-            array_dimensions,
-            modifiers: Vec::new(),
-        })
+        CastSource::Typed(
+            TypeRef {
+                identity,
+                array_dimensions,
+                modifiers: Vec::new(),
+            },
+            None,
+        )
     };
     let named = |name: &str| typed(TypeIdentity::Name(name.to_string()), 0);
     match without_domain(ty, schema) {
@@ -1174,7 +1245,7 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
             element,
             dimensions,
         } => match dialect_cast_source(*element, schema) {
-            CastSource::Typed(element) => typed(element.identity, dimensions),
+            CastSource::Typed(element, _) => typed(element.identity, dimensions),
             other => other,
         },
         _ => CastSource::Unnamed,
@@ -1248,8 +1319,10 @@ fn common_element_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
 fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
     use BuiltinType::{Decimal, Integer, Numeric, Real, Text};
     match (a, b) {
-        (ExprType::Unknown | ExprType::RowValue, _)
-        | (_, ExprType::Unknown | ExprType::RowValue) => ExprType::Unknown,
+        (ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }, _)
+        | (_, ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }) => {
+            ExprType::Unknown
+        }
         (ExprType::NotKnownYet, _) | (_, ExprType::NotKnownYet) => ExprType::NotKnownYet,
         (ExprType::Untyped, ExprType::Untyped) => ExprType::Untyped,
         (
@@ -1351,7 +1424,8 @@ fn read_type_unless_exact_numbers(ty: ExprType) -> ExprType {
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue => ty,
+        | ExprType::RowValue
+        | ExprType::Record { .. } => ty,
     }
 }
 
@@ -1374,8 +1448,28 @@ pub(crate) fn name_without_domains(ty: ExprType, schema: &Schema) -> String {
         ExprType::Array {
             element,
             dimensions,
-        } => ExprType::array(scalar(*element), dimensions).to_string(),
-        ty => scalar(ty).to_string(),
+        } => ExprType::array(scalar(*element), dimensions).stored_name_text(),
+        ty => scalar(ty).stored_name_text(),
+    }
+}
+
+/// The type as a function that receives the types of its arguments gets it:
+/// the name that [name_without_domains] gives, and for a record also its
+/// fields, as `record("id" integer, "s" text)`. The name `record` alone does
+/// not say what a record value holds.
+pub(crate) fn argument_type_text(ty: ExprType, schema: &Schema) -> String {
+    match ty {
+        ExprType::Record { fields } => {
+            let fields: Vec<String> = fields
+                .into_iter()
+                .map(|(name, ty)| {
+                    let name = name.replace('"', "\"\"");
+                    format!("\"{name}\" {}", argument_type_text(ty, schema))
+                })
+                .collect();
+            format!("record({})", fields.join(", "))
+        }
+        ty => name_without_domains(ty, schema),
     }
 }
 
@@ -1416,5 +1510,41 @@ fn builtin_type_of_affinity(affinity: Affinity) -> BuiltinType {
         Affinity::Numeric => BuiltinType::Numeric,
         Affinity::Text => BuiltinType::Text,
         Affinity::Blob | Affinity::None => BuiltinType::Any,
+    }
+}
+
+#[cfg(test)]
+mod type_name_tests {
+    use super::*;
+
+    fn type_of_schema(key: &str) -> ExprType {
+        ExprType::Custom {
+            type_def: Arc::new(TypeDef::from_domain(
+                key,
+                "integer",
+                false,
+                &[],
+                None,
+                format!("CREATE DOMAIN {key} AS integer"),
+            )),
+            params: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_message_names_a_user_type_without_the_prefix_of_its_key() {
+        let ty = type_of_schema("__turso_ns2_color");
+        assert_eq!(ty.to_string(), "color");
+        assert_eq!(ExprType::array(ty, 2).to_string(), "color[][]");
+    }
+
+    #[test]
+    fn a_lookup_name_keeps_the_key_of_a_user_type() {
+        let ty = type_of_schema("__turso_ns2_color");
+        assert_eq!(ty.stored_name_text(), "__turso_ns2_color");
+        assert_eq!(
+            ExprType::array(ty, 1).stored_name_text(),
+            "__turso_ns2_color[]"
+        );
     }
 }

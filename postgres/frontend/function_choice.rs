@@ -7,12 +7,14 @@ use crate::catalog::{pg_type_category, pg_type_oid};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::operand_type_name;
-use crate::pg_type::{numeric_function_name, NUMERIC_AVG, NUMERIC_SUM};
+use crate::pg_type::{numeric_function_name, INTERVAL_AVG, INTERVAL_SUM, NUMERIC_AVG, NUMERIC_SUM};
 use crate::procs::PROCS;
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, EngineType, FunctionChoice, OperandType};
 use turso_core::{Register, Result, Value};
-use turso_pg_parser::sqlstate::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION};
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_FUNCTION,
+};
 
 /// What a call of a function does when an argument is a numeric.
 #[derive(Clone, Copy)]
@@ -31,7 +33,7 @@ enum NumericRow {
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 54] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -47,6 +49,8 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("unlikely", NumericRow::PassThrough),
     ("to_json", NumericRow::PassThrough),
     ("to_jsonb", NumericRow::PassThrough),
+    // The engine's constructor of a record, which keeps each field as it is.
+    ("record", NumericRow::PassThrough),
     ("jsonb_field", NumericRow::PassThrough),
     ("jsonb_field_text", NumericRow::PassThrough),
     ("lag", NumericRow::PassThrough),
@@ -84,7 +88,7 @@ const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("acos", NumericRow::CastToFloat8),
     ("atan", NumericRow::CastToFloat8),
     ("to_char", NumericRow::CastToFloat8),
-    ("pg_timestamp_plus_interval", NumericRow::CastToFloat8),
+    ("make_interval", NumericRow::CastToFloat8),
 ];
 
 fn numeric_row(name: &str) -> Option<NumericRow> {
@@ -131,9 +135,18 @@ pub(crate) fn choose_function(
     if name == NUMERIC_SUM || name == NUMERIC_AVG {
         return Ok(cast_result("numeric"));
     }
+    if name == INTERVAL_SUM || name == INTERVAL_AVG {
+        return Ok(cast_result("interval"));
+    }
     let args = args();
     if name == "~~*" {
         return crate::operators::choose_ilike(&args);
+    }
+    if name == "row_to_json" && matches!(args.len(), 1 | 2) {
+        return choose_row_to_json(&args);
+    }
+    if let Some(choice) = crate::function_resolution::choose(&name, &args)? {
+        return Ok(choice);
     }
     if PROCS.iter().any(|row| row.name == name) {
         check_arguments_that_never_cast(&name, &args)?;
@@ -142,10 +155,16 @@ pub(crate) fn choose_function(
     if name == "numeric" && args.len() == 2 {
         return Ok(cast_result("numeric"));
     }
-    if args.iter().any(is_bpchar) {
-        if let Some(choice) = cast_bpchar_to_text(&name, &args) {
+    if args.iter().any(|arg| casts_to_text(arg).is_some()) {
+        if let Some(choice) = cast_to_text(&name, &args) {
             return Ok(choice);
         }
+    }
+    if name == "age" && matches!(args.len(), 1 | 2) {
+        return choose_age(&args);
+    }
+    if name == "date_trunc" && matches!(args.len(), 2 | 3) {
+        return choose_date_trunc(&args);
     }
     if args.iter().any(is_numeric) {
         return choose_numeric_call(&name, windowed, args);
@@ -164,12 +183,59 @@ pub(crate) fn choose_function(
                 &name
             };
             refuse_untyped_next_to_enum(what, &args[..args.len().min(2)], false)?;
-            FunctionChoice::LeftToTheEngine
+            match untyped_array_of_the_value(&name, &args) {
+                Some(choice) => choice,
+                None => FunctionChoice::LeftToTheEngine,
+            }
         }
         "to_char" if args.first().and_then(registered_time_type).is_some() => {
             FunctionChoice::Chosen(ChosenFunction {
                 function: Some("to_char_of_time_type".to_string()),
                 cast_args: vec![],
+                cast_result: None,
+            })
+        }
+        "sum" | "avg"
+            if matches!(
+                args.first().and_then(registered_time_type),
+                Some("interval" | "time")
+            ) =>
+        {
+            // FIXME(pg-catalog): A native aggregate cannot be a window function yet, as for numeric.
+            if windowed {
+                return Err(sqlstate_error(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("{name} of an interval as a window function is not supported"),
+                    None,
+                ));
+            }
+            // A time has no sum or avg of its own: it casts to interval implicitly.
+            let cast_args = match args.first().and_then(registered_time_type) {
+                Some("time") => vec![Some(type_named("interval"))],
+                _ => vec![],
+            };
+            FunctionChoice::Chosen(ChosenFunction {
+                function: Some(
+                    if name == "sum" {
+                        INTERVAL_SUM
+                    } else {
+                        INTERVAL_AVG
+                    }
+                    .to_string(),
+                ),
+                cast_args,
+                cast_result: Some(type_named("interval")),
+            })
+        }
+        "justify_days" | "justify_hours" | "justify_interval"
+            if matches!(
+                args.as_slice(),
+                [OperandType::StringLiteral(_) | OperandType::Untyped]
+            ) =>
+        {
+            FunctionChoice::Chosen(ChosenFunction {
+                function: None,
+                cast_args: vec![Some(type_named("interval"))],
                 cast_result: None,
             })
         }
@@ -196,6 +262,32 @@ pub(crate) fn choose_function(
     })
 }
 
+/// The choice of `value = ANY('{...}')` and `value <> ALL('{...}')`, which the
+/// translator writes as a call of `array_contains(array, value)`: the string
+/// literal is the array of the type of the value, as PostgreSQL reads an
+/// operand of unknown type next to the element type of an `ANY`.
+fn untyped_array_of_the_value(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
+    let [OperandType::StringLiteral(_), OperandType::Registered(element)] = args else {
+        return None;
+    };
+    if name != "array_contains"
+        || element.array_dimensions != 0
+        || !pg_type_oid(&element.name).is_some_and(crate::pg_type::has_array_form)
+    {
+        return None;
+    }
+    let array = ast::Type {
+        name: element.name.clone(),
+        size: element.size.clone(),
+        array_dimensions: 1,
+    };
+    Some(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args: vec![Some(array), None],
+        cast_result: None,
+    }))
+}
+
 /// Whether the engine has a function `name` that takes `arg_count` arguments,
 /// among its built-in functions and the aggregates of the percentile
 /// extension.
@@ -214,17 +306,19 @@ fn engine_has_function(name: &str, arg_count: usize) -> bool {
         || PERCENTILE_EXTENSION.contains(&name)
 }
 
-/// Casts each bpchar argument to text that a function of PostgreSQL takes as
-/// text, as the implicit cast of bpchar to text does, which drops the spaces at
-/// the end. A function that takes the bpchar itself (`octet_length`, `min`,
-/// `max`) or an argument of any type (`concat`, `format`, `to_json`) gets it as
-/// it is, with its spaces.
-fn cast_bpchar_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
+/// Casts each bpchar and each `"char"` argument to text that a function of
+/// PostgreSQL takes as text, as the implicit cast to text does. For a bpchar it
+/// drops the spaces at the end. A function that takes the type itself
+/// (`octet_length`, `min`, `max`) or an argument of any type (`concat`,
+/// `format`, `to_json`) gets it as it is.
+fn cast_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoice> {
     let cast_args: Vec<Option<ast::Type>> = args
         .iter()
         .enumerate()
         .map(|(index, arg)| {
-            (is_bpchar(arg) && takes_text_at(name, args.len(), index)).then(|| type_named("text"))
+            casts_to_text(arg)
+                .filter(|&oid| takes_text_at(name, args.len(), index, oid))
+                .map(|_| type_named("text"))
         })
         .collect();
     if cast_args.iter().all(Option::is_none) {
@@ -239,12 +333,11 @@ fn cast_bpchar_to_text(name: &str, args: &[OperandType]) -> Option<FunctionChoic
 
 /// FIXME(pg-catalog): `length`, `char_length` and `character_length` of a bpchar are `bpcharlen`, which counts the characters without the spaces at the end. This takes it for the length of the text that the cast gives, because the functions of pg_proc are not run under their oids yet. The function of the row replaces the exception.
 /// Whether PostgreSQL has a function `name` of `arg_count` arguments that
-/// takes text at `index` and no bpchar there. `length`, `char_length` and
+/// takes text at `index` and no type `own` there. `length`, `char_length` and
 /// `character_length` have a row for bpchar, but it counts the characters
 /// without the spaces at the end, as the length of the text does.
-fn takes_text_at(name: &str, arg_count: usize, index: usize) -> bool {
+fn takes_text_at(name: &str, arg_count: usize, index: usize, own: turso_pg_catalog::Oid) -> bool {
     const TEXT: turso_pg_catalog::Oid = 25;
-    const BPCHAR: turso_pg_catalog::Oid = 1042;
     if matches!(name, "length" | "char_length" | "character_length") {
         return true;
     }
@@ -255,12 +348,21 @@ fn takes_text_at(name: &str, arg_count: usize, index: usize) -> bool {
                 && row.proargtypes.get(index) == Some(&ty)
         })
     };
-    takes(TEXT) && !takes(BPCHAR)
+    takes(TEXT) && !takes(own)
 }
 
-fn is_bpchar(arg: &OperandType) -> bool {
-    matches!(arg, OperandType::Registered(ty)
-        if ty.array_dimensions == 0 && ty.name.eq_ignore_ascii_case("bpchar"))
+/// The `oid` of the registered type of `arg` when its implicit cast to text
+/// converts the value (see `converts_to_text`).
+fn casts_to_text(arg: &OperandType) -> Option<turso_pg_catalog::Oid> {
+    let OperandType::Registered(ty) = arg else {
+        return None;
+    };
+    if ty.array_dimensions > 0 {
+        return None;
+    }
+    pg_type_oid(&ty.name)
+        .filter(|&oid| crate::casts::converts_to_text(oid))
+        .and_then(|oid| turso_pg_catalog::Oid::try_from(oid).ok())
 }
 
 fn is_numeric(arg: &OperandType) -> bool {
@@ -465,7 +567,142 @@ fn choose_numeric_aggregate(name: &str, args: &[OperandType]) -> FunctionChoice 
     })
 }
 
-/// The registered date, timestamp or timestamptz type of an operand.
+/// The choice of `age(timestamp)` and `age(timestamp, timestamp)`, and of the
+/// versions for timestamptz, which compute alike in UTC. A date is cast to a
+/// timestamp, and an untyped literal to the type of the other argument, or to
+/// timestamptz. An argument of any other type finds no function.
+///
+/// FIXME(pg-catalog): This hand-codes the four rows of `age` in pg_proc and the
+/// implicit casts to their arguments. Resolving the call by the rows replaces it.
+fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
+    let other_is_timestamp = args.len() == 2
+        && args
+            .iter()
+            .any(|arg| registered_time_type(arg) == Some("timestamp"));
+    if let [OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed] = args {
+        return Err(sqlstate_error_with_hint(
+            SQLSTATE_AMBIGUOUS_FUNCTION,
+            "function age(unknown) is not unique",
+            "Could not choose a best candidate function. You might need to add explicit type casts.",
+        ));
+    }
+    let mut cast_args = Vec::new();
+    for arg in args {
+        cast_args.push(match arg {
+            OperandType::StringLiteral(_) | OperandType::Untyped => {
+                Some(type_named(if other_is_timestamp {
+                    "timestamp"
+                } else {
+                    "timestamptz"
+                }))
+            }
+            OperandType::Unnamed => None,
+            _ => match registered_time_type(arg) {
+                Some("timestamp" | "timestamptz") => None,
+                Some("date") => Some(type_named("timestamp")),
+                _ => {
+                    let names: Vec<String> = args.iter().map(operand_type_name).collect();
+                    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                    return Err(undefined_function("age", &names));
+                }
+            },
+        });
+    }
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args,
+        cast_result: None,
+    }))
+}
+
+/// The choice of `date_trunc(text, timestamp)`, `date_trunc(text, timestamptz)`,
+/// `date_trunc(text, timestamptz, text)` and `date_trunc(text, interval)`. A date in
+/// the second place is cast to timestamptz, the preferred type of the
+/// timestamps, and a time to interval. An untyped literal there is ambiguous
+/// (42725) unless a time zone follows. A second argument of any other type finds
+/// no function.
+///
+/// FIXME(pg-catalog): This hand-codes the rows of `date_trunc` in pg_proc and the
+/// implicit casts to their arguments. Resolving the call by the rows replaces it.
+fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
+    let names = || -> Vec<String> { args.iter().map(operand_type_name).collect() };
+    let cast = match &args[1] {
+        // With a time zone, the one row takes a timestamptz.
+        OperandType::StringLiteral(_) | OperandType::Untyped if args.len() == 3 => {
+            Some(type_named("timestamptz"))
+        }
+        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+            if args.len() == 2 =>
+        {
+            let names = names();
+            return Err(sqlstate_error_with_hint(
+                SQLSTATE_AMBIGUOUS_FUNCTION,
+                format!(
+                    "function date_trunc({}) is not unique",
+                    names.join(", ")
+                ),
+                "Could not choose a best candidate function. You might need to add explicit type casts.",
+            ));
+        }
+        OperandType::Unnamed => None,
+        arg => match registered_time_type(arg) {
+            Some("timestamp" | "timestamptz" | "interval") => None,
+            Some("date") => Some(type_named("timestamptz")),
+            Some("time") => Some(type_named("interval")),
+            _ => {
+                let names = names();
+                let names: Vec<&str> = names.iter().map(String::as_str).collect();
+                return Err(undefined_function("date_trunc", &names));
+            }
+        },
+    };
+    let mut cast_args = vec![None; args.len()];
+    cast_args[1] = cast;
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args,
+        cast_result: None,
+    }))
+}
+
+/// The choice of `row_to_json(record)` and `row_to_json(record, boolean)`.
+/// Arguments of any other types find no function. A NULL, a parameter and a
+/// string literal have no type of their own, so they take the type of the
+/// parameter, as in PostgreSQL.
+///
+/// FIXME(pg-catalog): This hand-codes the proargtypes of row_to_json in
+/// pg_proc, which are (record) and (record, boolean). Resolving the call by
+/// the rows replaces it.
+fn choose_row_to_json(args: &[OperandType]) -> Result<FunctionChoice> {
+    let has_no_type = |arg: &OperandType| {
+        matches!(
+            arg,
+            OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+        )
+    };
+    let record = &args[0];
+    let record_fits = has_no_type(record) || matches!(record, OperandType::Record);
+    let pretty_fits = args
+        .get(1)
+        .is_none_or(|pretty| has_no_type(pretty) || operand_type_name(pretty) == "boolean");
+    if !record_fits || !pretty_fits {
+        let names: Vec<String> = args.iter().map(operand_type_name).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        return Err(undefined_function("row_to_json", &names));
+    }
+    if matches!(record, OperandType::StringLiteral(_)) {
+        // PostgreSQL reads the literal as the text of a record, and it has
+        // no input for a record whose type is not declared.
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "input of anonymous composite types is not implemented",
+            None,
+        ));
+    }
+    Ok(FunctionChoice::LeftToTheEngine)
+}
+
+/// The registered date, timestamp, timestamptz or interval type of an operand.
 fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
     let OperandType::Registered(ty) = arg else {
         return None;
@@ -475,14 +712,16 @@ fn registered_time_type(arg: &OperandType) -> Option<&'static str> {
     }
     match ty.name.to_ascii_lowercase().as_str() {
         "date" => Some("date"),
+        "time" => Some("time"),
         "timestamp" => Some("timestamp"),
         "timestamptz" => Some("timestamptz"),
+        "interval" => Some("interval"),
         _ => None,
     }
 }
 
-/// Fails with 42883 for the function `name` of a date, timestamp or
-/// timestamptz, which PostgreSQL has no such function for.
+/// Fails with 42883 for the function `name` of a date, timestamp,
+/// timestamptz or interval, which PostgreSQL has no such function for.
 ///
 /// FIXME(pg-catalog): This hand-codes the absence of `sum`, `avg`, `abs` and `length` for the date and time types, where the engine would run its own function on the stored number. A lookup of the argument types in pg_proc replaces it.
 fn refuse_time_types(name: &str, args: &[OperandType]) -> Result<()> {
@@ -548,7 +787,12 @@ fn common_type_choice(name: &str, args: Vec<OperandType>) -> Result<FunctionChoi
     };
     let casts_to_common = |arg: &OperandType| match common {
         "float4" | "float8" => matches!(registered_number(arg), Some("numeric")),
-        _ => crate::operators::is_string_operand(arg),
+        _ => {
+            matches!(arg, OperandType::StringLiteral(_))
+                || crate::operators::is_string_operand(arg)
+                || matches!(arg, OperandType::Registered(ty)
+                    if ty.array_dimensions == 0 && !ty.name.eq_ignore_ascii_case(common))
+        }
     };
     Ok(FunctionChoice::Chosen(ChosenFunction {
         function: None,
@@ -732,6 +976,7 @@ const NETWORK_POLYMORPHIC_FUNCTIONS: &[&str] = &[
     "min",
     "nth_value",
     "nullif",
+    "record",
 ];
 
 /// The choice of the call of `name` when an argument is an inet or a cidr. The

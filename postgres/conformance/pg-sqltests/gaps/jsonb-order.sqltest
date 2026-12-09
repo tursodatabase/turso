@@ -38,6 +38,33 @@ expect {
 @sqlstate 42601
 expect @tursopg error {}
 
+# ALTER TABLE ADD UNIQUE makes an index, so it refuses jsonb as CREATE INDEX
+# does. An index that compares the stored text keeps both '1' and '1.0', but
+# PostgreSQL finds these two values equal.
+@compat-gap "type:jsonb"
+test jsonb-column-can-have-an-added-unique-constraint {
+    CREATE TABLE docs (id integer PRIMARY KEY, body jsonb);
+    INSERT INTO docs VALUES (1, '{"a":1}');
+    ALTER TABLE docs ADD UNIQUE (body);
+    SELECT conname FROM pg_constraint WHERE conrelid = 'docs'::regclass AND contype = 'u';
+}
+expect {
+    docs_body_key
+}
+@sqlstate 42601
+expect @tursopg error {}
+
+@compat-gap "type:jsonb"
+test added-unique-constraint-finds-equal-jsonb-values {
+    CREATE TABLE docs (body jsonb);
+    INSERT INTO docs VALUES ('1'), ('1.0');
+    ALTER TABLE docs ADD UNIQUE (body);
+}
+@sqlstate 23505
+expect error {could not create unique index "docs_body_key"}
+@sqlstate 42601
+expect @tursopg error {}
+
 @compat-gap "type:jsonb"
 test column-of-a-domain-over-jsonb-can-be-sorted {
     CREATE DOMAIN jsonb_doc AS jsonb;

@@ -11,7 +11,7 @@ use crate::{
     schema::{BTreeTable, Column, ColumnLayout, Index, PseudoCursorType, Schema, Table, Trigger},
     translate::{
         collate::CollationSeq,
-        emitter::{MaterializedColumnRef, TransactionMode},
+        emitter::{MaterializedColumnRef, Resolver, TransactionMode},
         plan::{ColumnMask, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
@@ -101,9 +101,7 @@ impl CursorKey {
             return false;
         }
         match (self.index.as_ref(), other.index.as_ref()) {
-            (Some(self_index), Some(other_index)) => self_index
-                .name
-                .eq_ignore_ascii_case(other_index.name.as_str()),
+            (Some(self_index), Some(other_index)) => self_index.name.is(other_index.name.as_str()),
             (None, None) => true,
             _ => false,
         }
@@ -347,6 +345,8 @@ pub struct ProgramBuilder {
     capture_data_changes_info: Option<CaptureDataChangesInfo>,
     /// Whether the main database uses MVCC journal mode, set once at translation time from the connection.
     mvcc_enabled: bool,
+    /// The rules that compare the names of schema objects, columns and scopes in the statement.
+    ident_rules: &'static dyn crate::schema::ident::IdentRules,
     // TODO: when we support multiple dbs, this should be a write mask to track which DBs need to be written
     txn_mode: TransactionMode,
     /// Set of database IDs that need write transactions (for attached databases).
@@ -409,13 +409,8 @@ pub struct ProgramBuilder {
     /// `union_value()` constructs a *new* value — the SQL syntax doesn't reference
     /// the target column, so the type must come from the INSERT/UPDATE/UPSERT context.
     ///
-    /// This follows the same save/restore pattern as `id_register_overrides`
-    /// (ENCODE context).
-    /// Callers must save with `.take()`, set the new value, translate the expression,
-    /// then restore the saved value. For nested unions (union-in-union), the
-    /// `UnionValueFunc` handler in expr.rs saves/restores this to the inner union
-    /// type before translating the value argument.
-    pub(crate) target_union_type: Option<Arc<crate::schema::TypeDef>>,
+    /// Only [Self::with_target_union_type] changes it.
+    target_union_type: Option<Arc<crate::schema::TypeDef>>,
     /// Whether the schema this program was translated against has any
     /// materialized views at all, set once by `epilogue()`. A schema change
     /// bumps the schema cookie, which forces a reprepare (see
@@ -445,6 +440,7 @@ impl ProgramBuilderFlags {
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
+    const CHECKS_EXISTING_ROWS: u16 = 1 << 13;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -572,6 +568,19 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_hides_constraint_values(&mut self, v: bool) {
         self.set(Self::HIDES_CONSTRAINT_VALUES, v)
+    }
+
+    #[inline]
+    /// If this flag is true, the statement checks constraints against the rows
+    /// that a table already has. ALTER TABLE ADD CONSTRAINT, CREATE INDEX and
+    /// REINDEX do this. Such a statement writes no new row, so a row that
+    /// breaks a constraint was in the table before the statement.
+    pub const fn checks_existing_rows(self) -> bool {
+        self.get(Self::CHECKS_EXISTING_ROWS)
+    }
+    #[inline]
+    pub const fn set_checks_existing_rows(&mut self, v: bool) {
+        self.set(Self::CHECKS_EXISTING_ROWS, v)
     }
 
     #[inline]
@@ -827,11 +836,13 @@ impl ProgramBuilder {
 
     pub fn new(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             None,
@@ -849,6 +860,7 @@ impl ProgramBuilder {
     /// than the level of the program that fires the trigger.
     pub fn new_for_trigger(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         trigger: Arc<Trigger>,
@@ -857,6 +869,7 @@ impl ProgramBuilder {
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             Some(trigger),
@@ -878,6 +891,7 @@ impl ProgramBuilder {
     /// program executes.
     pub fn new_for_subprogram(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         mvcc_enabled: bool,
@@ -885,6 +899,7 @@ impl ProgramBuilder {
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             None,
@@ -895,9 +910,10 @@ impl ProgramBuilder {
     }
 
     #[turso_macros::trace_stack]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn _new(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         trigger: Option<Arc<Trigger>>,
@@ -930,6 +946,7 @@ impl ProgramBuilder {
             start_offset: BranchOffset::Placeholder,
             capture_data_changes_info,
             mvcc_enabled,
+            ident_rules,
             txn_mode: TransactionMode::None,
             write_databases: BitSet::default(),
             read_databases: BitSet::default(),
@@ -1019,6 +1036,32 @@ impl ProgramBuilder {
         // pop
         self.views_being_expanded.pop();
 
+        result
+    }
+
+    /// The union type that `union_value()` resolves its tags against.
+    pub(crate) fn target_union_type(&self) -> Option<&Arc<crate::schema::TypeDef>> {
+        self.target_union_type.as_ref()
+    }
+
+    /// Runs `f` while `union_value()` resolves its tags against the type named
+    /// `type_name` in `schema`. If that type is not a union type, `union_value()`
+    /// fails in `f`. After `f`, also when `f` fails, the earlier type applies
+    /// again, because a nested `union_value()` is in an expression that can
+    /// still use the outer type.
+    pub(crate) fn with_target_union_type<T>(
+        &mut self,
+        schema: &Schema,
+        type_name: &str,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let union_type = schema
+            .get_type_def_unchecked(type_name)
+            .filter(|td| td.is_union())
+            .cloned();
+        let earlier = std::mem::replace(&mut self.target_union_type, union_type);
+        let result = f(self);
+        self.target_union_type = earlier;
         result
     }
 
@@ -1175,6 +1218,10 @@ impl ProgramBuilder {
         self.mvcc_enabled
     }
 
+    pub fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+        self.ident_rules
+    }
+
     pub fn set_mvcc_enabled(&mut self, enabled: bool) {
         self.mvcc_enabled = enabled;
     }
@@ -1192,8 +1239,11 @@ impl ProgramBuilder {
     pub fn extend(&mut self, opts: &ProgramBuilderOpts) {
         let needed = self.insns.len() + opts.approx_num_insns;
         if needed > self.insns.capacity() {
-            // At least double the capacity, as `Vec::reserve` does.
-            self.move_insns_to_capacity(needed.max(2 * self.insns.capacity()));
+            // At least double the capacity, as `Vec::reserve` does. Round up
+            // to a power of two, as `reserve_insns` does, so that an estimate
+            // that is a little too small often needs no doubling. Each
+            // doubling copies all the instructions.
+            self.move_insns_to_capacity(needed.next_power_of_two().max(2 * self.insns.capacity()));
         }
         self.cursor_ref.reserve(opts.num_cursors);
         self.label_to_resolved_offset
@@ -1559,6 +1609,8 @@ impl ProgramBuilder {
             if self.halt_may_abort(*err_code, *on_error) {
                 self.emitted_abort = true;
             }
+        } else if matches!(insn, Insn::FkRestrict { .. }) {
+            self.emitted_abort = true;
         }
         if let Insn::Column {
             cursor_id,
@@ -2441,17 +2493,20 @@ impl ProgramBuilder {
         self.write_databases.set(crate::MAIN_DB_ID)
     }
 
-    /// Begin a write operation on a specific database (for attached databases).
+    /// Starts a write on `database_id`. Returns the schema cookie of the database
+    /// at prepare time. The `Transaction` instruction of the epilogue compares
+    /// this cookie with the cookie in the database file.
     pub fn begin_write_on_database(
         &mut self,
         database_id: usize,
-        schema_cookie: u32,
-    ) -> Result<(), alloc::TryReserveError> {
+        resolver: &Resolver,
+    ) -> Result<u32, alloc::TryReserveError> {
+        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         self.txn_mode = TransactionMode::Write;
         self.write_databases.set(database_id)?;
         self.write_database_cookies
             .insert(database_id, schema_cookie);
-        Ok(())
+        Ok(schema_cookie)
     }
 
     pub fn begin_read_operation(&mut self) -> Result<(), alloc::TryReserveError> {
@@ -2462,21 +2517,23 @@ impl ProgramBuilder {
         self.read_databases.set(crate::MAIN_DB_ID)
     }
 
-    /// Begin a read operation on a specific attached database.
-    /// This ensures a Transaction instruction is emitted for the attached pager
-    /// so that a WAL read lock is acquired.
+    /// Starts a read on `database_id`. The epilogue then emits a `Transaction`
+    /// instruction for the pager of this database, so that the read gets a WAL
+    /// read lock. Returns the schema cookie of the database at prepare time,
+    /// which that instruction compares with the cookie in the database file.
     pub fn begin_read_on_database(
         &mut self,
         database_id: usize,
-        schema_cookie: u32,
-    ) -> Result<(), alloc::TryReserveError> {
+        resolver: &Resolver,
+    ) -> Result<u32, alloc::TryReserveError> {
+        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         if matches!(self.txn_mode, TransactionMode::None) {
             self.txn_mode = TransactionMode::Read;
         }
         self.read_databases.set(database_id)?;
         self.read_database_cookies
             .insert(database_id, schema_cookie);
-        Ok(())
+        Ok(schema_cookie)
     }
 
     pub const fn begin_concurrent_operation(&mut self) {
@@ -2797,6 +2854,17 @@ impl ProgramBuilder {
 
         self.parameters.list.dedup();
 
+        // The estimates of the translation reserve room for more instructions
+        // than most programs have. A prepared program can stay in a statement
+        // cache for a long time, so free the room that it does not use when
+        // that room is more than half of the list. A shrink is a `realloc`,
+        // which copies the list with allocators such as mimalloc. Thus only a
+        // list of at most 128 instructions (8 KiB) shrinks: the copy of a
+        // longer list made the prepare of large queries 5% slower.
+        if self.insns.len() <= 128 && self.insns.capacity() > 2 * self.insns.len() {
+            self.insns.shrink_to_fit();
+        }
+
         self.explain.build_ephemeral_cursors(&self.insns);
         let destroys_btree = self
             .insns
@@ -2835,6 +2903,7 @@ impl ProgramBuilder {
             )),
             is_multi_write: self.flags.is_multi_write(),
             hides_constraint_values: self.flags.hides_constraint_values(),
+            checks_existing_rows: self.flags.checks_existing_rows(),
             trigger: self.trigger.take(),
             is_subprogram: self.flags.is_subprogram(),
             has_materialized_views: self.has_materialized_views,
@@ -2888,8 +2957,12 @@ mod tests {
 
     #[test]
     fn cursor_override_scope_restores_prior_mapping_after_error() {
-        let mut builder =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(3, 0, 0));
+        let mut builder = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(3, 0, 0),
+        );
         let table_id = TableInternalId::default();
         let table_key = CursorKey::table(table_id);
         let main_cursor = builder.alloc_cursor_id_keyed(table_key.clone(), CursorType::Sorter);

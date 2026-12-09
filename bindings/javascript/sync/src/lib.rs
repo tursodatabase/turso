@@ -171,21 +171,21 @@ pub struct SyncEngineOpts {
 }
 
 struct SyncEngineOptsFilled {
-    pub encryption: Option<turso_sync_engine::sync_encryption::SyncEncryption>,
-    pub path: String,
-    pub remote_url: Option<String>,
-    pub client_name: String,
-    pub wal_pull_batch_size: u32,
-    pub long_poll_timeout: Option<std::time::Duration>,
-    pub tables_ignore: Vec<String>,
-    pub use_transform: bool,
-    pub protocol_version: DatabaseSyncEngineProtocolVersion,
-    pub bootstrap_if_empty: bool,
-    pub db_opts: turso_core::DatabaseOpts,
-    pub partial_sync_opts: Option<PartialSyncOpts>,
-    pub push_operations_threshold: Option<usize>,
-    pub pull_bytes_threshold: Option<usize>,
-    pub logical_mvcc_pull: Option<bool>,
+    encryption: Option<turso_sync_engine::sync_encryption::SyncEncryption>,
+    path: String,
+    remote_url: Option<String>,
+    client_name: String,
+    wal_pull_batch_size: u32,
+    long_poll_timeout: Option<std::time::Duration>,
+    tables_ignore: Vec<String>,
+    use_transform: bool,
+    protocol_version: DatabaseSyncEngineProtocolVersion,
+    bootstrap_if_empty: bool,
+    db_opts: turso_core::DatabaseOpts,
+    partial_sync_opts: Option<PartialSyncOpts>,
+    push_operations_threshold: Option<usize>,
+    pull_bytes_threshold: Option<usize>,
+    logical_mvcc_pull: Option<bool>,
 }
 
 #[napi]

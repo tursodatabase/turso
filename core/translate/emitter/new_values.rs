@@ -1,9 +1,11 @@
 use std::num::NonZeroUsize;
 
 use crate::ast;
-use crate::dialect::{CastContext, CastDecision, CastSource};
+use crate::dialect::{CastContext, CastDecision, CastSource, Untyped};
 use crate::schema::{BTreeTable, Column, ColumnLayout};
-use crate::translate::expr::{translate_expr_no_constant_opt, NoConstantOptReason};
+use crate::translate::expr::{
+    emit_custom_type_encode_columns, translate_expr_no_constant_opt, NoConstantOptReason,
+};
 use crate::translate::plan::ColumnMask;
 use crate::vdbe::affinity::Affinity;
 use crate::vdbe::insn::Insn;
@@ -112,6 +114,161 @@ pub(crate) fn emit_input_conversion(
     Ok(())
 }
 
+/// Emits a value for column `column_index` of `table` with `emit_value`, which
+/// writes the register that it gets, converts the value to the input type of
+/// the column, as [emit_input_conversion] converts the values of a row, and
+/// makes it the stored value of the column (see [emit_stored_values]). The
+/// value has no known source type. Returns the register of the value.
+pub(crate) fn emit_converted_value(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &Arc<BTreeTable>,
+    column_index: usize,
+    emit_value: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
+) -> Result<usize> {
+    if !table.is_strict {
+        let reg = program.alloc_register();
+        emit_value(program, reg)?;
+        let affinity = table.columns()[column_index].affinity();
+        if affinity != Affinity::Blob {
+            program.emit_insn(Insn::Affinity {
+                start_reg: reg,
+                count: NonZeroUsize::MIN,
+                affinities: std::iter::once(affinity.aff_mask()).collect(),
+            });
+        }
+        return Ok(reg);
+    }
+    // emit_input_conversion converts a row, so the value goes into a row of
+    // registers of its own, in the register of its column. The conversion
+    // reads only that register.
+    let layout = table.column_layout()?;
+    let row_start = program.alloc_registers(table.columns().len());
+    let value_reg = layout.to_register(row_start, column_index);
+    emit_value(program, value_reg)?;
+    let mut column = ColumnMask::default();
+    column.set(column_index)?;
+    emit_input_conversion(
+        program,
+        resolver,
+        table,
+        row_start,
+        &layout,
+        StatementValues::Only(&column),
+        &[],
+    )?;
+    emit_stored_values(
+        program,
+        resolver,
+        table,
+        row_start,
+        &layout,
+        StatementValues::Only(&column),
+    )?;
+    Ok(value_reg)
+}
+
+/// Checks the types of the generated columns of a STRICT `table` in the row
+/// of registers at `start_reg`, as the type check after ENCODE does. A
+/// statement calls this after it computes the generated columns in the stored
+/// form for its BEFORE triggers: SQLite checks the types of the row before it
+/// fires them, so a generated value of a wrong type fails before a trigger
+/// runs.
+pub(crate) fn emit_generated_column_type_check(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &Arc<BTreeTable>,
+    start_reg: usize,
+) -> Result<()> {
+    if !table.is_strict {
+        return Ok(());
+    }
+    let mut generated = ColumnMask::default();
+    for (index, column) in table.columns().iter().enumerate() {
+        if column.is_generated() {
+            generated.set(index)?;
+        }
+    }
+    if generated.is_empty() {
+        return Ok(());
+    }
+    // On a table with custom types, the check reads only the generated
+    // columns: the row keeps the text of an array that the statement gives
+    // (see emit_stored_values), which this check refuses. On another table it
+    // reads the whole row, which changes nothing: the other values were
+    // converted already or come from the table.
+    program.emit_insn(Insn::TypeCheck {
+        start_reg,
+        count: table.columns().len(),
+        check_generated: true,
+        table_reference: BTreeTable::type_check_table_ref(
+            table,
+            resolver.schema(),
+            Some(&generated),
+        ),
+    });
+    Ok(())
+}
+
+/// Runs the ENCODE of the columns of `table` that `values` names on the row
+/// of registers at `start_reg`, so that the registers hold the stored values
+/// of the columns, the values that a read of the row gives.
+///
+/// A statement calls this before its BEFORE triggers run. NEW then holds
+/// stored values, as OLD does, and a trigger reads a column of NEW as a query
+/// reads a column: an enum is the id of its label. PostgreSQL also converts
+/// the values to the types of their columns before the triggers run, so a
+/// value that its type refuses fails before them. The ENCODE of the
+/// statement after the triggers keeps a stored value as it is, as
+/// `UPDATE t SET c = c` needs.
+///
+/// An array keeps the value that the statement gives (see the FIXME below).
+pub(crate) fn emit_stored_values(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    table: &BTreeTable,
+    start_reg: usize,
+    layout: &ColumnLayout,
+    values: StatementValues,
+) -> Result<()> {
+    // Only a STRICT table has custom types.
+    if !table.is_strict {
+        return Ok(());
+    }
+    let mut given_columns = ColumnMask::default();
+    for (index, column) in table.columns().iter().enumerate() {
+        let statement_gave_value = match values {
+            StatementValues::All => !column.is_generated(),
+            StatementValues::Only(columns) => columns.get(index),
+            StatementValues::Stored => false,
+        };
+        // FIXME: A cast of a stored array to text gives the bytes of the
+        // stored record, also in a query, and a comparison of a stored array
+        // of NEW with a text literal is false. NEW kept the text of an array
+        // that the statement gave, which these reads handle, so an array
+        // keeps it. So the type modifiers of its elements, such as the length
+        // of varchar(3)[], apply only in the ENCODE after the triggers, where
+        // PostgreSQL applies them before, and a subscript of the array in NEW
+        // reads NULL. When the reads of a stored array work, an array can be
+        // stored here too.
+        if statement_gave_value && !column.is_array() {
+            given_columns.set(index)?;
+        }
+    }
+    if given_columns.is_empty() {
+        return Ok(());
+    }
+    emit_custom_type_encode_columns(
+        program,
+        resolver,
+        table.columns(),
+        start_reg,
+        Some(&given_columns),
+        table.name.as_str(),
+        layout,
+    )
+}
+
 /// Converts the value in `reg` to the type of `column` as the dialect does a
 /// cast on assignment. `source` gives the source of the value.
 pub(crate) fn emit_assignment_cast(
@@ -180,6 +337,9 @@ fn cast_on_assignment(
     if column.ty_str.is_empty() {
         return Ok(None);
     }
+    if let Some(converted) = dialect_assignment_cast(value, source, column, resolver)? {
+        return Ok(Some(converted));
+    }
     let target = crate::translate::expr::expr_type::type_ref_of_name(
         &column.ty_str,
         0,
@@ -195,4 +355,37 @@ fn cast_on_assignment(
         CastDecision::Applied(converted) => Some(converted),
         CastDecision::EngineRules => None,
     })
+}
+
+/// `value` converted to the type that the dialect assigns to `column`, when
+/// the dialect typed the expression of `value` and converts it. None when the
+/// dialect lets the engine's rules convert it.
+// FIXME(pg-catalog): a value that the typer did not type, or a conversion it
+// does not support, falls back to the dialect's apply_cast. Return SQLSTATE
+// 0A000 instead once the typer covers every node.
+#[turso_macros::funnel(id = "input-conversion")]
+fn dialect_assignment_cast(
+    value: &ast::Expr,
+    source: &dyn Fn() -> CastSource,
+    column: &Column,
+    resolver: &Resolver,
+) -> Result<Option<ast::Expr>> {
+    let typing = resolver.catalog.dialect.typing();
+    let (CastSource::Typed(_, Some(from)), Some(to)) = (
+        source(),
+        crate::translate::expr::column_dialect_type(column, resolver),
+    ) else {
+        typing.untyped(Untyped::Assignment)?;
+        return Ok(None);
+    };
+    let engine = crate::translate::expr::typing_context(None, resolver);
+    let converted = typing.coerce(value, from, to, CastContext::Assignment, &engine);
+    if converted.is_none() {
+        typing.untyped(Untyped::Conversion {
+            from,
+            to,
+            context: CastContext::Assignment,
+        })?;
+    }
+    Ok(converted)
 }

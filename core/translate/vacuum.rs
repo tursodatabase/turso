@@ -2,7 +2,7 @@
 
 use crate::ast::{Expr, Name, SubqueryType};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{expr_vector_size, translate_expr};
+use crate::translate::expr::{expr_vector_size, translate_expr, BindScope};
 use crate::translate::plan::EvalAt;
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
@@ -44,6 +44,7 @@ pub fn translate_vacuum(
                 program,
                 &mut subqueries,
                 &mut dest_expr,
+                &BindScope::default(),
                 resolver,
                 &connection,
             )?;

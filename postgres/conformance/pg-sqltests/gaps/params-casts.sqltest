@@ -216,15 +216,12 @@ expect {
 }
 
 # A-42: interval input forms
-@compat-gap "type:interval"
 test interval-input-forms {
     SELECT '1 day 2 hours'::interval, '90 minutes'::interval, 'P1DT2H'::interval;
 }
 expect {
     1 day 02:00:00|01:30:00|1 day 02:00:00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # A-43: timestamptz + interval
 test timestamptz-interval {
@@ -400,25 +397,18 @@ test jsonb-to-bytea-cast-does-not-exist {
 expect error {}
 
 # PostgreSQL 18 has no regdatabase type.
-@compat-gap "type:regdatabase"
 test regdatabase-type-does-not-exist {
     SELECT 1::regdatabase;
 }
 @sqlstate 42704
 expect error {}
-@sqlstate 0A000
-expect @tursopg error {}
 
 # Built-in types live in pg_catalog, so public.int4 names no type.
-@compat-gap "syntax:type-name"
 test public-qualified-builtin-type-does-not-exist {
     SELECT 1::public.int4;
 }
 @sqlstate 42704
 expect error {}
-expect @tursopg {
-    1
-}
 
 test numeric-with-a-scale-cast-to-an-integer {
     CREATE TABLE n (y numeric(10,2));

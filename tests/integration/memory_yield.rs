@@ -399,3 +399,110 @@ fn wasm_opfs_cache_spill_insert_hang() {
         }
     }
 }
+
+/// An explicit COMMIT that waits for IO ends the transaction in a second run
+/// of its `AutoCommit` instruction. That run must reset the CDC transaction
+/// id as the first run does, so that the next transaction gets a new id.
+#[test]
+fn commit_that_waits_for_io_resets_cdc_transaction_id() {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+    let db = Database::open_file(
+        io.clone(),
+        "commit_resets_cdc_transaction_id.db",
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE t(x)");
+    run_to_end(&conn, io.as_ref(), "PRAGMA capture_data_changes_conn('id')");
+    for x in [1, 2] {
+        run_to_end(&conn, io.as_ref(), "BEGIN");
+        run_to_end(&conn, io.as_ref(), &format!("INSERT INTO t VALUES ({x})"));
+        let (_, io_yields) = run_to_end(&conn, io.as_ref(), "COMMIT");
+        assert!(io_yields > 0, "COMMIT must wait for IO");
+    }
+
+    let (txn_ids, _) = run_to_end(
+        &conn,
+        io.as_ref(),
+        "SELECT change_txn_id FROM turso_cdc WHERE change_type = 1 ORDER BY change_id",
+    );
+    assert_eq!(txn_ids.len(), 2);
+    assert_ne!(
+        txn_ids[0], txn_ids[1],
+        "each transaction must get its own CDC transaction id"
+    );
+}
+
+/// RELEASE of the savepoint that started a transaction commits it. When the
+/// commit waits for IO, it must still remove the savepoint from the main
+/// pager. The transaction writes only to an attached database, so the commit
+/// of the main pager does not remove it. A stale savepoint makes the next
+/// SAVEPOINT that starts a transaction a nested one, and the RELEASE of that
+/// savepoint then does not commit.
+#[test]
+fn release_that_waits_for_io_removes_main_pager_savepoint() {
+    #[allow(clippy::arc_with_non_send_sync)]
+    let io: Arc<dyn IO> = Arc::new(MemoryYieldIO::new());
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        "release_removes_savepoint.db",
+        OpenFlags::Create,
+        turso_core::DatabaseOpts::new().with_attach(true),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    run_to_end(
+        &conn,
+        io.as_ref(),
+        "ATTACH 'release_removes_savepoint_aux.db' AS aux",
+    );
+    run_to_end(&conn, io.as_ref(), "CREATE TABLE aux.t(x)");
+    run_to_end(&conn, io.as_ref(), "SAVEPOINT a");
+    run_to_end(&conn, io.as_ref(), "INSERT INTO aux.t VALUES (1)");
+    let (_, io_yields) = run_to_end(&conn, io.as_ref(), "RELEASE a");
+    assert!(io_yields > 0, "RELEASE must wait for IO");
+    assert!(conn.get_auto_commit(), "RELEASE a must commit");
+
+    run_to_end(&conn, io.as_ref(), "SAVEPOINT b");
+    run_to_end(&conn, io.as_ref(), "INSERT INTO aux.t VALUES (2)");
+    run_to_end(&conn, io.as_ref(), "RELEASE b");
+    assert!(
+        conn.get_auto_commit(),
+        "RELEASE b must commit the transaction that SAVEPOINT b started"
+    );
+}
+
+/// Steps `sql` to the end. Returns the first column of each row and the
+/// number of times that the statement waited for IO.
+fn run_to_end(
+    conn: &Arc<turso_core::Connection>,
+    io: &dyn IO,
+    sql: &str,
+) -> (Vec<turso_core::Value>, usize) {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let mut rows = Vec::new();
+    let mut io_yields = 0;
+    loop {
+        match stmt.step().unwrap() {
+            StepResult::IO => {
+                io_yields += 1;
+                io.step().unwrap();
+            }
+            StepResult::Row => {
+                rows.push(stmt.row().unwrap().get_values().next().unwrap().clone());
+            }
+            StepResult::Done => return (rows, io_yields),
+            other => panic!("unexpected step result: {other:?}"),
+        }
+    }
+}

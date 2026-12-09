@@ -62,7 +62,7 @@ use crate::sync::Arc;
 use crate::translate::delete::plan_delete;
 use crate::translate::emitter::emit_program;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::WalkControl;
+use crate::translate::expr::{BindScope, WalkControl};
 use crate::util::walk_stmt_expressions;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, QueryMode};
 use crate::vdbe::Program;
@@ -79,9 +79,8 @@ use transaction::{translate_tx_begin, translate_tx_commit};
 use update::plan_update;
 
 #[instrument(skip_all, level = Level::DEBUG)]
-#[allow(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate(
     schema: &Schema,
     stmt: ast::Stmt,
@@ -107,9 +106,14 @@ pub fn translate(
         new_program_builder(&connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new(
                 query_mode,
+                schema.ident_rules(),
                 capture_data_changes_info,
-                // These options will be extended whithin each translate program
-                ProgramBuilderOpts::new(1, 32, 2),
+                // The translation of each statement extends these options.
+                // Room for 16 labels, because the list of labels of a simple
+                // INSERT grew two times from room for 2. The builder drops the
+                // list when it builds the program, so the program does not keep
+                // this room.
+                ProgramBuilderOpts::new(1, 32, 16),
             )
         })?;
     program.set_mvcc_enabled(connection.mvcc_enabled());
@@ -201,6 +205,7 @@ pub fn translate(
             &mut program,
             &connection,
             input,
+            &BindScope::default(),
         )?,
     };
 
@@ -255,6 +260,8 @@ pub(crate) fn build_program(
 /// uses stack. Thus, the functions on this recursive path keep their large values
 /// in a [Box], or in functions that are not inlined. The statement is in a [Box]
 /// for the same reason.
+///
+/// `root` is the scope that the statement starts from.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
 pub fn translate_inner(
     stmt: Box<ast::Stmt>,
@@ -262,17 +269,26 @@ pub fn translate_inner(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
+    root: &BindScope,
 ) -> Result<()> {
     // Subqueries are numbered per program, and a trigger body or foreign-key
     // action is compiled into a program of its own with the resolver of the
     // statement that fires it. So the same number can name a subquery of
     // each, and the statement's row-value and IN subqueries are set aside while
-    // another statement is compiled.
-    let callers_row_value_subqueries = std::mem::take(&mut resolver.row_value_subqueries);
-    let callers_in_subquery_column_types = std::mem::take(&mut resolver.in_subquery_column_types);
-    let result = translate_statement(stmt, resolver, program, connection, input);
-    resolver.row_value_subqueries = callers_row_value_subqueries;
-    resolver.in_subquery_column_types = callers_in_subquery_column_types;
+    // another statement is compiled. Only such a subprogram has a caller. The
+    // resolver of each other statement is new and has nothing to set aside,
+    // and a set-aside for it allocates two empty maps for each prepare.
+    let callers_subqueries = program.flags.is_subprogram().then(|| {
+        (
+            std::mem::take(&mut resolver.row_value_subqueries),
+            std::mem::take(&mut resolver.in_subquery_column_types),
+        )
+    });
+    let result = translate_statement(stmt, resolver, program, connection, input, root);
+    if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
+        resolver.row_value_subqueries = row_value_subqueries;
+        resolver.in_subquery_column_types = in_subquery_column_types;
+    }
     result
 }
 
@@ -288,6 +304,7 @@ fn translate_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
+    root: &BindScope,
 ) -> Result<()> {
     let is_write = matches!(
         *stmt,
@@ -392,7 +409,7 @@ fn translate_statement(
             where_clause: _where_clause,
             returning: _returning,
             truncate: _truncate,
-        } => translate_delete_statement(stmt, resolver, program, connection)?,
+        } => translate_delete_statement(stmt, resolver, program, connection, root)?,
         ast::Stmt::Insert {
             with: _with,
             or_conflict: _or_conflict,
@@ -401,9 +418,13 @@ fn translate_statement(
             body: _body,
             returning: _returning,
             overriding_system_value: _overriding_system_value,
-        } => translate_insert_statement(stmt, resolver, program, connection)?,
-        ast::Stmt::Update(_) => translate_update_statement(stmt, resolver, program, connection)?,
-        ast::Stmt::Select(_) => translate_select_statement(stmt, resolver, program, connection)?,
+        } => translate_insert_statement(stmt, resolver, program, connection, root)?,
+        ast::Stmt::Update(_) => {
+            translate_update_statement(stmt, resolver, program, connection, root)?
+        }
+        ast::Stmt::Select(_) => {
+            translate_select_statement(stmt, resolver, program, connection, root)?
+        }
         _ => translate_other_statement(
             stmt,
             resolver,
@@ -471,8 +492,9 @@ fn translate_delete_statement(
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<()> {
-    let plan = plan_delete_statement(stmt, resolver, program, connection)?;
+    let plan = plan_delete_statement(stmt, resolver, program, connection, root)?;
     emit_program(connection, resolver, program, plan)
 }
 
@@ -486,6 +508,7 @@ fn plan_delete_statement(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<plan::Plan> {
     let ast::Stmt::Delete {
         tbl_name,
@@ -513,6 +536,7 @@ fn plan_delete_statement(
         truncate,
         program,
         connection,
+        root,
     )
 }
 
@@ -524,6 +548,7 @@ fn translate_insert_statement(
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<()> {
     let ast::Stmt::Insert {
         with,
@@ -548,6 +573,7 @@ fn translate_insert_statement(
         overriding_system_value,
         program,
         connection,
+        root,
     )
 }
 
@@ -559,8 +585,9 @@ fn translate_update_statement(
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<()> {
-    let plan = plan_update_statement(stmt, resolver, program, connection)?;
+    let plan = plan_update_statement(stmt, resolver, program, connection, root)?;
     emit_program(connection, resolver, program, plan)
 }
 
@@ -574,6 +601,7 @@ fn plan_update_statement(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<plan::Plan> {
     let ast::Stmt::Update(update) = *stmt else {
         unreachable!("plan_update_statement plans an UPDATE")
@@ -583,7 +611,7 @@ fn plan_update_statement(
             "UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
         );
     }
-    plan_update(update, resolver, program, connection)
+    plan_update(update, resolver, program, connection, root)
 }
 
 /// Translates a SELECT for [translate_statement]. This function is not
@@ -594,6 +622,7 @@ fn translate_select_statement(
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
+    root: &BindScope,
 ) -> Result<()> {
     let ast::Stmt::Select(select) = *stmt else {
         unreachable!("translate_select_statement translates a SELECT")
@@ -604,6 +633,7 @@ fn translate_select_statement(
         program,
         plan::QueryDestination::ResultRows,
         connection,
+        root,
     )?;
     Ok(())
 }
@@ -979,8 +1009,12 @@ mod tests {
 
     #[test]
     fn view_expansion_restores_context_after_errors() {
-        let mut program =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(0, 0, 0));
+        let mut program = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(0, 0, 0),
+        );
 
         let result = program.with_view_expansion(0, "v", |program| {
             // The same view name in another schema is not a circular reference.
@@ -1067,6 +1101,7 @@ mod tests {
             .unwrap();
         // CREATE TABLE sqlite_sequence(name)
         let malformed_seq = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             3,
             SQLITE_SEQUENCE_TABLE_NAME.to_string(),
             crate::alloc::vec![],
@@ -1177,6 +1212,7 @@ mod tests {
         );
         let v = Column::new_default_text(Some("v".to_string()), "TEXT".to_string(), None);
         BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             2,
             "t".to_string(),
             crate::alloc::vec![("id".to_string(), ast::SortOrder::Asc)],

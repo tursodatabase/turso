@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/turso.png" alt="Turso Database" width="800"/>
+  <img src=".github/assets/turso.png" alt="Turso Database" width="800"/>
   <h1 align="center">Turso Database</h1>
 </p>
 
@@ -475,9 +475,9 @@ Turso 数据库是一个用 Rust 构建 SQLite 下一代形态的项目，高度
 
 感谢 Turso 的所有合作伙伴！
 
-<a href="https://antithesis.com/"><img src="assets/antithesis.jpg" width="400"></a>
+<a href="https://antithesis.com/"><img src=".github/assets/antithesis.jpg" width="400"></a>
 
-<a href="https://blacksmith.sh"><img src="assets/blacksmith.svg" width="400"></a>
+<a href="https://blacksmith.sh"><img src=".github/assets/blacksmith.svg" width="400"></a>
 
 ## 贡献者
 

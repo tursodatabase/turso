@@ -14,7 +14,7 @@ use crate::ast::{ResolveType, SortOrder};
 use crate::function::AccumulatorFunc;
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::{
-    schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index},
+    schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index, Sequence, UniqueSet},
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::TransactionMode, plan::BitSet},
@@ -318,6 +318,22 @@ pub struct AddColumnData {
     pub foreign_keys: Vec<Arc<ForeignKey>>,
 }
 
+/// Data for AddConstraint instruction (boxed to keep Insn small).
+#[derive(Debug, Clone)]
+pub struct AddConstraintData {
+    pub db: usize,
+    pub namespace: NamespaceId,
+    pub table: String,
+    /// The UNIQUE sets, foreign keys and CHECK constraints of the table with
+    /// the added constraint, as a load of the new table SQL reads them.
+    pub unique_sets: crate::alloc::Vec<UniqueSet>,
+    pub foreign_keys: crate::alloc::Vec<Arc<ForeignKey>>,
+    pub check_constraints: crate::alloc::Vec<CheckConstraint>,
+    /// The automatic index of an added UNIQUE constraint, without its root
+    /// page, and the register that has the root page.
+    pub automatic_index: Option<(Arc<Index>, usize)>,
+}
+
 /// Data for AlterColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AlterColumnData {
@@ -346,12 +362,8 @@ pub struct IntegrityCkData {
 pub struct AddSequenceData {
     pub db: usize,
     pub namespace: NamespaceId,
-    pub name: String,
-    pub start: i64,
-    pub increment: i64,
-    pub min_value: i64,
-    pub max_value: i64,
-    pub cycle: bool,
+    /// The sequence to add to the schema of `namespace`.
+    pub sequence: Sequence,
 }
 
 /// Data for SorterOpen instruction (boxed to keep Insn small).
@@ -504,7 +516,7 @@ pub struct ConstraintInfo {
     pub column_names: Vec<String>,
     pub violation_regs: Vec<usize>,
     pub row_col_names: Vec<String>,
-    pub parent_table: Option<String>,
+    pub foreign_key: Option<crate::ForeignKeyViolation>,
 }
 
 impl ConstraintInfo {
@@ -522,7 +534,7 @@ impl ConstraintInfo {
             column_names: cols,
             violation_regs: regs,
             row_col_names: vec![],
-            parent_table: None,
+            foreign_key: None,
         }
     }
 
@@ -536,11 +548,11 @@ impl ConstraintInfo {
             kind,
             constraint_name: index.constraint_name.clone(),
             index_name: Some(index.name.as_str().to_string()),
-            table_name: table.name.to_ascii_lowercase(),
+            table_name: table.name.key(),
             column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
             violation_regs: regs,
             row_col_names: vec![],
-            parent_table: None,
+            foreign_key: None,
         }
     }
 
@@ -553,7 +565,7 @@ impl ConstraintInfo {
             column_names: vec![col],
             violation_regs: vec![],
             row_col_names: vec![],
-            parent_table: None,
+            foreign_key: None,
         }
     }
 
@@ -571,10 +583,11 @@ impl ConstraintInfo {
             column_names: vec![],
             violation_regs: regs,
             row_col_names: row_names,
-            parent_table: None,
+            foreign_key: None,
         }
     }
 
+    /// A child row references a key that no row of `parent_table` has.
     pub fn fk(
         child_table: &str,
         name: Option<String>,
@@ -590,7 +603,33 @@ impl ConstraintInfo {
             column_names: cols,
             violation_regs: regs,
             row_col_names: vec![],
-            parent_table: Some(parent_table),
+            foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
+        }
+    }
+}
+
+/// What an `FkCounter` instruction counts.
+#[derive(Debug, Clone)]
+pub enum FkCount {
+    /// Adds one for a child row without its parent, or for a removed parent
+    /// key that a child row still references. Unless a later step takes the
+    /// count back, the end of the statement (or COMMIT, for a deferred key)
+    /// fails. `info` names the key when the error can report it.
+    Violation { info: Option<Box<ConstraintInfo>> },
+    /// Adds one for a child row that the CASCADE, SET NULL or SET DEFAULT
+    /// action of its key changes later in the statement. The action takes the
+    /// count back, so the end of the statement does not report it.
+    PendingAction,
+    /// Takes back one count, for a violation that a step repairs.
+    Repair,
+}
+
+impl FkCount {
+    /// The change to the counter.
+    pub fn delta(&self) -> isize {
+        match self {
+            Self::Violation { .. } | Self::PendingAction => 1,
+            Self::Repair => -1,
         }
     }
 }
@@ -1215,15 +1254,6 @@ pub enum Insn {
         dest: usize,
     },
 
-    /// Extract a subslice of elements from a record-format array BLOB.
-    /// Creates a new array blob from elements[start..end].
-    ArraySlice {
-        array_reg: usize,
-        start_reg: usize,
-        end_reg: usize,
-        dest: usize,
-    },
-
     // Make a record and write it to destination register.
     MakeRecord {
         start_reg: u32, // P1
@@ -1311,6 +1341,12 @@ pub enum Insn {
     /// SQLite emits this between trigger-body DML statements so `changes()` and
     /// `total_changes()` observe the just-completed statement without leaking into the next one.
     ResetCount,
+
+    /// Expire the prepared statements of the connection, as SQLite's
+    /// `OP_Expire` with P1 = 0 does. A statement that was prepared before
+    /// prepares again before its next run. A PRAGMA that changes a compiled
+    /// flag of the connection runs it.
+    Expire,
 
     /// Write the number of rows the current statement has changed so far into a register.
     /// Emitted at the end of INSERT/UPDATE/DELETE programs when PRAGMA count_changes is on,
@@ -1513,26 +1549,6 @@ pub enum Insn {
         dest_reg: usize,
         func: AccumulatorFunc,
         collation: Option<CollationSeq>,
-    },
-
-    /// Materialize an aggregate accumulator register from its persisted state
-    /// payload, read from `agg_payload_width(func)` registers starting at
-    /// `payload_start_reg`. The counterpart of AggContextStore; used by
-    /// materialized view maintenance to resume a group's aggregate state from
-    /// the view's state table.
-    AggContextLoad {
-        acc_reg: usize,
-        payload_start_reg: usize,
-        func: AccumulatorFunc,
-    },
-
-    /// Persist an aggregate accumulator's state payload into
-    /// `agg_payload_width(func)` registers starting at `payload_start_reg`,
-    /// for storage in a materialized view's state table.
-    AggContextStore {
-        acc_reg: usize,
-        payload_start_reg: usize,
-        func: AccumulatorFunc,
     },
 
     /// Add `arg_reg`'s row, `weight_reg` times, to a materialized view's
@@ -1886,12 +1902,14 @@ pub enum Insn {
         seq_name: String,
     },
     /// Name a namespace in the in-memory schema, after CREATE SCHEMA
-    /// inserted its row into the namespaces table.
+    /// stored its row.
     AddNamespace {
         /// The database the namespace is stored in
         db: usize,
-        /// The namespace being created
-        namespace: NamespaceId,
+        /// The register that holds the id of the namespace being created.
+        /// The catalog of the dialect gives the id while the statement
+        /// runs.
+        namespace_reg: usize,
         /// The name of the namespace
         name: String,
     },
@@ -2092,6 +2110,14 @@ pub enum Insn {
         index: NonZero<usize>,
         dest: usize,
     },
+    /// Move the value of register `src` into parameter `index` of a
+    /// subprogram: the register of its caller that [Insn::Param] reads.
+    /// Register `src` holds NULL after the move. A BEFORE trigger sets a
+    /// column of NEW with this opcode.
+    SetParam {
+        index: NonZero<usize>,
+        src: usize,
+    },
     /// If either register is null put null else put 0
     ZeroOrNull {
         /// Source register (P1).
@@ -2259,6 +2285,12 @@ pub enum Insn {
     AlterColumn {
         data: Box<AlterColumnData>,
     },
+    /// Add a constraint to a table of the in-memory schema. For a UNIQUE
+    /// constraint, also add its automatic index. The statement stores the
+    /// constraint and the index before this instruction.
+    AddConstraint {
+        data: Box<AddConstraintData>,
+    },
     /// Try to set the maximum page count for database P1 to the value in P3.
     /// Do not let the maximum page count fall below the current page count and
     /// do not change the maximum page count value if P3==0.
@@ -2301,12 +2333,11 @@ pub enum Insn {
         p2: Option<usize>,                             // P2: address of parent explain instruction
         detail: Box<crate::translate::eqp::EqpDetail>, // P4: structured plan that `Display`s to the detail text
     },
-    // Increment a "constraint counter" by P2 (P2 may be negative or positive).
-    // If P1 is non-zero, the database constraint counter is incremented (deferred foreign key constraints).
-    // Otherwise, if P1 is zero, the statement counter is incremented (immediate foreign key constraints).
+    // Add one to a foreign key counter, or take one back (P1 is +1 or -1).
+    // If P2 is non-zero, the database counter changes (deferred foreign keys).
+    // Otherwise the statement counter changes (immediate foreign keys).
     FkCounter {
-        constraint_info: Option<Box<ConstraintInfo>>,
-        increment_value: isize,
+        count: FkCount,
         deferred: bool,
     },
     // This opcode tests if a foreign key constraint-counter is currently zero. If so, jump to instruction P2. Otherwise, fall through to the next instruction.
@@ -2322,6 +2353,13 @@ pub enum Insn {
     // If violations exist, throw SQLITE_CONSTRAINT_FOREIGNKEY.
     FkCheck {
         deferred: bool,
+    },
+    /// Reports an immediate RESTRICT foreign key violation. It fails at once
+    /// when no counted immediate violation is open. Otherwise it keeps the
+    /// first RESTRICT violation of the statement, and the end of the
+    /// statement reports it unless an earlier violation is still open.
+    FkRestrict {
+        constraint_info: Option<Box<ConstraintInfo>>,
     },
 
     /// Build a hash table from a cursor for hash join.
@@ -2587,7 +2625,6 @@ impl InsnVariants {
             InsnVariants::BlobLen => execute::op_blob_len,
             InsnVariants::ArrayConcat => execute::op_array_concat,
             InsnVariants::ArraySetElement => execute::op_array_set_element,
-            InsnVariants::ArraySlice => execute::op_array_slice,
             InsnVariants::MakeRecord => execute::op_make_record,
             InsnVariants::ResultRow => execute::op_result_row,
             InsnVariants::Next => execute::op_next,
@@ -2604,6 +2641,7 @@ impl InsnVariants {
             InsnVariants::Integer => execute::op_integer,
             InsnVariants::Program => execute::op_program,
             InsnVariants::ResetCount => execute::op_reset_count,
+            InsnVariants::Expire => execute::op_expire,
             InsnVariants::ChangeCount => execute::op_change_count,
             InsnVariants::Real => execute::op_real,
             InsnVariants::RealAffinity => execute::op_real_affinity,
@@ -2628,8 +2666,6 @@ impl InsnVariants {
             InsnVariants::AggStep => execute::op_agg_step,
             InsnVariants::AggInverse => execute::op_agg_inverse,
             InsnVariants::AggFinal | InsnVariants::AggValue => execute::op_agg_final,
-            InsnVariants::AggContextLoad => execute::op_agg_context_load,
-            InsnVariants::AggContextStore => execute::op_agg_context_store,
             InsnVariants::IvmSumStep => execute::op_ivm_sum_step,
             InsnVariants::IvmSumFinalize => execute::op_ivm_sum_finalize,
             InsnVariants::SorterOpen => execute::op_sorter_open,
@@ -2661,9 +2697,9 @@ impl InsnVariants {
             InsnVariants::OpenWrite => execute::op_open_write,
             InsnVariants::Copy => execute::op_copy,
             InsnVariants::CreateBtree => execute::op_create_btree,
-            InsnVariants::IndexMethodCreate => execute::op_index_method_create,
-            InsnVariants::IndexMethodDestroy => execute::op_index_method_destroy,
-            InsnVariants::IndexMethodOptimize => execute::op_index_method_optimize,
+            InsnVariants::IndexMethodCreate => execute::op_index_method_run,
+            InsnVariants::IndexMethodDestroy => execute::op_index_method_run,
+            InsnVariants::IndexMethodOptimize => execute::op_index_method_run,
             InsnVariants::IndexMethodQuery => execute::op_index_method_query,
             InsnVariants::ClearBtree => execute::op_clear_btree,
             InsnVariants::Destroy => execute::op_destroy,
@@ -2693,6 +2729,7 @@ impl InsnVariants {
             InsnVariants::AddImm => execute::op_add_imm,
             InsnVariants::Variable => execute::op_variable,
             InsnVariants::Param => execute::op_param,
+            InsnVariants::SetParam => execute::op_set_param,
             InsnVariants::ZeroOrNull => execute::op_zero_or_null,
             InsnVariants::Not => execute::op_not,
             InsnVariants::IsTrue => execute::op_is_true,
@@ -2715,6 +2752,7 @@ impl InsnVariants {
             InsnVariants::DropColumn => execute::op_drop_column,
             InsnVariants::AddColumn => execute::op_add_column,
             InsnVariants::AlterColumn => execute::op_alter_column,
+            InsnVariants::AddConstraint => execute::op_add_constraint,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
             InsnVariants::JournalMode => execute::op_journal_mode,
             InsnVariants::IfNeg => execute::op_if_neg,
@@ -2726,6 +2764,7 @@ impl InsnVariants {
             InsnVariants::FkCounter => execute::op_fk_counter,
             InsnVariants::FkIfZero => execute::op_fk_if_zero,
             InsnVariants::FkCheck => execute::op_fk_check,
+            InsnVariants::FkRestrict => execute::op_fk_restrict,
             InsnVariants::VBegin => execute::op_vbegin,
             InsnVariants::VRename => execute::op_vrename,
             InsnVariants::FilterAdd => execute::op_filter_add,
@@ -2843,6 +2882,7 @@ impl Insn {
             | Self::DropColumn { .. }
             | Self::AddColumn { .. }
             | Self::AlterColumn { .. }
+            | Self::AddConstraint { .. }
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,

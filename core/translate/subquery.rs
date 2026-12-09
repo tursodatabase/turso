@@ -306,7 +306,6 @@ pub fn plan_subqueries_from_select_plan(
 /// read them, and moves them from `bound` to `planned`. Each
 /// [ast::Expr::SubqueryResult] gets the registers or the cursor of its
 /// subquery.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn plan_bound_subqueries<'e>(
     program: &mut ProgramBuilder,
     exprs: impl Iterator<Item = &'e mut ast::Expr>,
@@ -315,6 +314,11 @@ pub(crate) fn plan_bound_subqueries<'e>(
     table_references: &mut TableReferences,
     resolver: &Resolver,
 ) -> Result<()> {
+    // Only an expression that reads a subquery of `bound` or `planned` is
+    // changed. Without these subqueries, the walks of `exprs` have no effect.
+    if bound.is_empty() && planned.is_empty() {
+        return Ok(());
+    }
     let exprs: Vec<&mut ast::Expr> = exprs.collect();
     // The subqueries in the subqueries that `exprs` read are planned first, in
     // the order that they were bound, before the subqueries that contain
@@ -690,7 +694,7 @@ fn finish_in_subquery_plan(
 
     let ephemeral_index = Arc::new(Index {
         columns,
-        name: Ident::new(format!("ephemeral_index_where_sub_{subquery_id}")),
+        name: Ident::internal(format!("ephemeral_index_where_sub_{subquery_id}")),
         table_name: String::new(),
         ephemeral: true,
         has_rowid: false,
@@ -720,7 +724,7 @@ fn finish_in_subquery_plan(
 
 /// Binds the names and the subqueries of `exprs`, which are in `clause` of a
 /// statement that is not a SELECT, and plans the subqueries.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn bind_and_plan_subqueries<'a>(
     program: &mut ProgramBuilder,
     planned: &mut Vec<NonFromClauseSubquery>,
@@ -875,12 +879,13 @@ pub fn plan_subqueries_from_returning(
 /// Binds and plans the subqueries in an expression that has no FROM clause,
 /// such as a trigger WHEN clause or a VACUUM INTO path, so there are no outer
 /// query references. Trigger NEW/OLD references should already be rewritten
-/// to Expr::Register.
+/// to Expr::Register. `root` is the scope that the expression starts from.
 #[turso_macros::trace_stack]
 pub fn plan_subqueries_in_expr_without_from_clause(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     expr: &mut ast::Expr,
+    root: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
@@ -890,7 +895,7 @@ pub fn plan_subqueries_in_expr_without_from_clause(
         &mut TableReferences::new(vec![], vec![]),
         std::iter::once(expr),
         SubqueryOrigin::ExprWithoutFromClause,
-        &BindScope::default(),
+        root,
         resolver,
         connection,
     )
@@ -1320,7 +1325,6 @@ fn from_clause_visit_order(
 /// is in functions that are not inlined, so that their values are not in this
 /// frame while the subquery is emitted.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn emit_from_clause_table(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
@@ -2029,6 +2033,7 @@ fn emit_materialized_subquery_table(
     // needs the subquery's column layout so later Column opcodes can read
     // materialized rows through the normal table-cursor path.
     let ephemeral_table = Arc::new(BTreeTable::new(
+        program.ident_rules(),
         0,
         String::new(),
         crate::alloc::vec![],
@@ -2510,9 +2515,12 @@ pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Resul
     // evaluates those after the aggregation loop, in the output step). Mark it
     // so the emitter defers it, instead of taking an arbitrary row's NULL
     // during the scan.
-    for rc in plan.result_columns.iter_mut() {
-        if !rc.contains_aggregates && expr_reads_subquery(&rc.expr, &output_phase_subquery_ids) {
-            rc.contains_aggregates = true;
+    if !output_phase_subquery_ids.is_empty() {
+        for rc in plan.result_columns.iter_mut() {
+            if !rc.contains_aggregates && expr_reads_subquery(&rc.expr, &output_phase_subquery_ids)
+            {
+                rc.contains_aggregates = true;
+            }
         }
     }
 

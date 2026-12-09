@@ -9,7 +9,9 @@ use crate::security::permission::Object;
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
-use crate::translate::emitter::new_values::{emit_input_conversion, StatementValues};
+use crate::translate::emitter::new_values::{
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+};
 use crate::translate::emitter::RegisterColumn;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
@@ -35,10 +37,9 @@ use crate::{
             NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
-            build_index_affinity_string, child_index_for_fk, emit_fk_restrict_halt,
-            emit_fk_violation, emit_guarded_fk_decrement, emit_skip_if_any_null,
-            fk_constraint_info, index_probe, index_scan_match_any, open_read_index,
-            open_read_table, table_scan_match_any,
+            build_index_affinity_string, emit_fk_restrict_halt, emit_fk_violation,
+            emit_guarded_fk_decrement, emit_scan_fk_children, fk_constraint_info, index_probe,
+            open_read_index, open_read_table,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -52,7 +53,8 @@ use crate::{
             plan_subqueries_from_returning,
         },
         trigger_exec::{
-            fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
+            columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
+            has_triggers_including_temp, TriggerContext,
         },
         upsert::{
             bind_do_update, emit_upsert, resolve_upsert_target, BoundDoUpdate, ResolvedUpsertTarget,
@@ -73,6 +75,7 @@ use crate::{
     Connection, LimboError, Result, VirtualTable,
 };
 use gencol::compute_generated_columns;
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use turso_macros::turso_assert;
 
@@ -193,7 +196,7 @@ pub struct InsertEmitCtx<'a> {
 }
 
 impl<'a> InsertEmitCtx<'a> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn new(
         program: &mut ProgramBuilder,
         resolver: &Resolver,
@@ -248,7 +251,7 @@ impl<'a> InsertEmitCtx<'a> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn translate_insert(
     resolver: &mut Resolver,
@@ -261,37 +264,21 @@ pub fn translate_insert(
     overriding_system_value: bool,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> Result<()> {
     let opts = ProgramBuilderOpts::new(1, 30, 5);
     program.extend(&opts);
 
-    // Merge INSERT's WITH clause into the SELECT source's WITH clause.
-    // For VALUES/DEFAULT VALUES with subqueries, we route through the multi-row
-    // path which goes through translate_select and handles CTEs properly.
-    // The subqueries of RETURNING and of DO UPDATE can name the CTEs too.
+    // The SELECT or VALUES source, RETURNING and DO UPDATE can name the CTEs.
+    // A WITH clause of the source puts its CTEs on top of them, as SQLite's
+    // sqlite3WithPush does, so a CTE of the source can hide one of the INSERT.
     let cte_scope = with
-        .clone()
         .map(|with| CteScope::new(with, None, &[], program))
         .transpose()?;
-    if let Some(insert_with) = with {
-        if let InsertBody::Select(select, _) = &mut body {
-            match &mut select.with {
-                Some(select_with) => {
-                    // Prepend INSERT's CTEs to SELECT's CTEs
-                    let mut merged = insert_with.ctes;
-                    merged.append(&mut select_with.ctes);
-                    select_with.ctes = merged;
-                    select_with.recursive |= insert_with.recursive;
-                }
-                None => select.with = Some(insert_with),
-            }
-        } else {
-            // WITH clause on INSERT with VALUES or DEFAULT VALUES is not useful
-            // e.g. WITH unused AS (SELECT c FROM a) INSERT INTO b VALUES (1, 2, 3)
-            // but: we can, and indeed must, just ignore it instead of erroring.
-            // leaving this empty else block here for documentation.
-        }
-    }
+    let scope = BindScope {
+        ctes: cte_scope.as_ref(),
+        ..*root
+    };
 
     let namespace = resolver.resolve_queried_table(&tbl_name)?;
     let database_id = namespace.database_id;
@@ -309,7 +296,7 @@ pub fn translate_insert(
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
-    let lowercase_name = table.legacy_name();
+    let lowercase_name = table.legacy_name_ref();
     roles::check_write_privileges(
         resolver,
         connection,
@@ -328,8 +315,7 @@ pub fn translate_insert(
 
     let fk_enabled = connection.foreign_keys_enabled();
     if let Some(virtual_table) = &table.virtual_table() {
-        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-        program.begin_write_on_database(database_id, schema_cookie)?;
+        program.begin_write_on_database(database_id, resolver)?;
         translate_virtual_table_insert(
             program,
             resolver,
@@ -339,7 +325,7 @@ pub fn translate_insert(
             columns,
             body,
             returning,
-            cte_scope.as_ref(),
+            &scope,
             on_conflict,
             connection,
         )?;
@@ -364,7 +350,7 @@ pub fn translate_insert(
         program,
         connection,
         resolver,
-        cte_scope.as_ref(),
+        &scope,
         &table,
         &columns,
         &mut body,
@@ -382,8 +368,7 @@ pub fn translate_insert(
         Some(&lowercase_name),
     )?;
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     let updates_on_conflict = upsert_actions
         .iter()
@@ -402,7 +387,7 @@ pub fn translate_insert(
         table_name.as_str(),
         namespace,
         &mut returning,
-        cte_scope.as_ref(),
+        &scope,
         connection,
     )?;
     let reads_columns = updates_on_conflict
@@ -486,6 +471,11 @@ pub fn translate_insert(
         btree_table.rowid_alias_conflict_clause,
         on_conflict.is_some(),
     );
+    // Each constraint to check, one for each index and one for a rowid that
+    // the statement gives, adds about ten instructions: its key, its record,
+    // its insert and its checks. Make room for them at once, so that the
+    // instructions are not copied at each doubling of the Vec.
+    program.reserve_insns(10 * constraints.constraints_to_check.len());
     // Like SQLite, code only an upsert arm that some constraint check can jump
     // to, and bind the names of a DO UPDATE arm only then (insert.c
     // sqlite3GenerateConstraintChecks calls upsert.c sqlite3UpsertDoUpdate
@@ -519,7 +509,7 @@ pub fn translate_insert(
             connection,
             &mut table_references,
             tbl_name.alias.as_ref().map(|alias| alias.as_str()),
-            cte_scope.as_ref(),
+            &scope,
             sets,
             where_clause.as_deref_mut(),
             returning_as_written.clone(),
@@ -545,7 +535,7 @@ pub fn translate_insert(
     if !result_columns.is_empty() {
         ctx.returning_buffer = Some(ReturningBufferCtx::open(
             program,
-            &btree_table.name.to_ascii_lowercase(),
+            &btree_table.name.key(),
             &result_columns,
             &table_references,
         )?);
@@ -582,6 +572,7 @@ pub fn translate_insert(
         &columns,
         &table_references,
         namespace,
+        &scope,
     )?;
     let has_upsert = !upsert_actions.is_empty();
 
@@ -597,6 +588,22 @@ pub fn translate_insert(
         resolver.catalog.dialect.generates_integer_primary_keys(),
     )?;
 
+    let relevant_before_triggers = get_triggers_including_temp(
+        resolver,
+        namespace,
+        TriggerEvent::Insert,
+        TriggerTime::Before,
+        None,
+        &btree_table,
+        connection,
+    );
+    // NEW is the row itself (see emit_row_for_before_triggers), so a BEFORE trigger that
+    // assigns to NEW writes the registers of these columns.
+    let assigned_columns = columns_modified_by_triggers(
+        &relevant_before_triggers,
+        &btree_table,
+        resolver.catalog.dialect.as_ref(),
+    )?;
     translate_rows_and_open_tables(
         program,
         resolver,
@@ -604,6 +611,7 @@ pub fn translate_insert(
         &ctx,
         &values,
         inserting_multiple_rows,
+        &assigned_columns,
     )?;
 
     // Emit subqueries for RETURNING clause (uncorrelated subqueries are evaluated once)
@@ -619,28 +627,47 @@ pub fn translate_insert(
 
     // The row is now in the registers of `insertion`, as the source gave it. The rest follows
     // the order of sqlite3Insert:
-    //   1. BEFORE triggers, which see a converted copy of the row
+    //   1. BEFORE triggers, which see the row converted to the column types
     //   2. rowid: NewRowid or MustBeInt
     //   3. NOT NULL, conversion to the column types, generated columns
     //   4. CHECK, uniqueness, foreign keys
     //   5. MakeRecord, Insert, AFTER triggers
-    let relevant_before_triggers = get_triggers_including_temp(
-        resolver,
-        namespace,
-        TriggerEvent::Insert,
-        TriggerTime::Before,
-        None,
-        &btree_table,
-        connection,
-    );
     let has_before_triggers = !relevant_before_triggers.is_empty();
+    let value_sources = match ctx.table.is_strict {
+        true => insert_value_sources(&insertion, &ctx.value_sources, resolver)?,
+        false => Vec::new(),
+    };
     if has_before_triggers {
-        let new_registers = emit_new_row_for_before_triggers(
+        let new_key_reg =
+            emit_new_rowid_for_before_triggers(program, &insertion, has_user_provided_rowid);
+        // SQLite gives the BEFORE triggers a converted copy of the row. Here the triggers read
+        // the registers of the row itself, so the row is converted here, after the check of the
+        // rowid as in SQLite, and step 3 does not convert it again. Without BEFORE triggers,
+        // step 3 converts it after the first NOT NULL checks.
+        emit_input_conversion(
             program,
             resolver,
-            &insertion,
-            &btree_table,
-            has_user_provided_rowid,
+            ctx.table,
+            insertion.first_col_register(),
+            &ctx.table.column_layout()?,
+            StatementValues::of_insert(program),
+            &value_sources,
+        )?;
+        emit_stored_values(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+            &ctx.table.column_layout()?,
+            StatementValues::of_insert(program),
+        )?;
+        let new_registers =
+            emit_row_for_before_triggers(program, resolver, &insertion, &btree_table, new_key_reg)?;
+        emit_generated_column_type_check(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
         )?;
         // Determine the conflict resolution to propagate to triggers:
         // 1. If there's already an override from UPSERT DO UPDATE context, use it (forces ABORT)
@@ -705,7 +732,7 @@ pub fn translate_insert(
             // strictly greater. The helper is a no-op when the explicit
             // rowid is already <= current watermark.
             let seq_name = crate::schema::autoincrement_sequence_name(
-                &resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase()),
+                &resolver.mangle_name(ctx.namespace, &ctx.table.name.key()),
             );
             let seq = resolver
                 .with_schema(ctx.namespace.database_id, |s| {
@@ -714,7 +741,7 @@ pub fn translate_insert(
                 .ok_or_else(|| {
                     crate::LimboError::InternalError(format!(
                         "missing implicit sequence for AUTOINCREMENT table \"{}\"",
-                        ctx.table.name.to_ascii_lowercase()
+                        ctx.table.name.key()
                     ))
                 })?;
             crate::translate::sequence::emit_disk_advance_past(
@@ -754,48 +781,43 @@ pub fn translate_insert(
     //    3. check that `b` isn't null (the NOT NULL constraint)
     //
     // SQLite checks NOT NULL before the STRICT types, unless the table has generated columns:
-    // then the row is type checked first, before computing the generated columns. Columns with
-    // a custom type are always checked for NOT NULL after encoding, because their NOT NULL
-    // check looks at the decoded value.
+    // then the row is type checked first, before computing the generated columns. With BEFORE
+    // triggers, the row was converted before the triggers, so NOT NULL comes after the
+    // conversion too, as in SQLite. Columns with a custom type are always checked for NOT NULL
+    // after encoding, because their NOT NULL check looks at the decoded value.
     //TODO building the type-check table is expensive, we should cache it somehow.
     let maybe_type_check_table = ctx
         .table
         .is_strict
-        .then(|| BTreeTable::type_check_table_ref(ctx.table, resolver.schema()));
+        .then(|| BTreeTable::type_check_table_ref(ctx.table, resolver.schema(), None));
     let has_custom_type = |column: &Column| {
         resolver
             .schema()
             .column_has_custom_type(column, ctx.table.is_strict)
     };
     let types_checked_first = insertion.has_generated_columns()
+        || has_before_triggers
         || resolver.catalog.dialect.converts_values_before_not_null();
     if !types_checked_first {
         emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
             !column.is_generated() && !has_custom_type(column)
         })?;
     }
-    let value_sources = match ctx.table.is_strict {
-        true => insert_value_sources(&insertion, &ctx.value_sources, resolver),
-        false => Vec::new(),
-    };
-    emit_input_conversion(
-        program,
-        resolver,
-        ctx.table,
-        insertion.first_col_register(),
-        &ctx.table.column_layout()?,
-        StatementValues::of_insert(program),
-        &value_sources,
-    )?;
+    if !has_before_triggers {
+        emit_input_conversion(
+            program,
+            resolver,
+            ctx.table,
+            insertion.first_col_register(),
+            &ctx.table.column_layout()?,
+            StatementValues::of_insert(program),
+            &value_sources,
+        )?;
+    }
     if let Some(type_check_table) = &maybe_type_check_table {
         if !program.flags.writes_stored_values() {
             // Encode values for columns with custom types.
-            emit_custom_type_encode(
-                program,
-                resolver,
-                &insertion,
-                &ctx.table.name.to_ascii_lowercase(),
-            )?;
+            emit_custom_type_encode(program, resolver, &insertion, &ctx.table.name.key())?;
         }
 
         // Post-encode TypeCheck: validate that encode produced the correct storage type (BASE).
@@ -978,8 +1000,7 @@ pub fn translate_insert(
             &btree_table,
             insertion.first_col_register(),
             insertion.key_register(),
-            inserting_multiple_rows,
-            has_after_triggers || runs_in_trigger,
+            inserting_multiple_rows || has_after_triggers || runs_in_trigger,
             resolver,
             namespace,
             &fk_layout,
@@ -1023,7 +1044,7 @@ pub fn translate_insert(
         flag: insert_flags,
         // Runtime change attribution must use the resolved table identity,
         // not the SQL token spelling (`"t"`, `[t]`, aliases, case, ...).
-        table_name: btree_table.name.to_ascii_lowercase(),
+        table_name: btree_table.name.key(),
     });
     emit_remember_written_rowid(program, &ctx, insertion.key_register());
 
@@ -1159,19 +1180,15 @@ pub fn translate_insert(
     Ok(())
 }
 
-/// Builds the row that BEFORE INSERT triggers see as NEW, in registers of its own, and returns
-/// the register of each column followed by the register of the rowid.
-fn emit_new_row_for_before_triggers(
+/// The register that holds the rowid of NEW for the BEFORE INSERT triggers. The statement makes
+/// the rowid after the triggers, so until then SQLite shows -1, or the rowid that the statement
+/// gives, as an integer.
+fn emit_new_rowid_for_before_triggers(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
     insertion: &Insertion,
-    table: &Arc<BTreeTable>,
     has_user_provided_rowid: bool,
-) -> Result<Vec<usize>> {
-    let column_count = insertion.col_mappings.len();
-    let new_key_reg = program.alloc_registers(column_count + 1);
-    let new_first_col_reg = new_key_reg + 1;
-
+) -> usize {
+    let new_key_reg = program.alloc_register();
     if has_user_provided_rowid {
         program.emit_insn(Insn::Copy {
             src_reg: insertion.key_register(),
@@ -1193,28 +1210,25 @@ fn emit_new_row_for_before_triggers(
             target_pc: None,
         });
     } else {
-        // The rowid is not generated yet. SQLite shows -1 to the trigger.
         program.emit_insn(Insn::Integer {
             value: -1,
             dest: new_key_reg,
         });
     }
+    new_key_reg
+}
 
-    program.emit_insn(Insn::Copy {
-        src_reg: insertion.first_col_register(),
-        dst_reg: new_first_col_reg,
-        extra_amount: insertion.num_non_virtual_cols - 1,
-    });
-    emit_input_conversion(
-        program,
-        resolver,
-        table,
-        new_first_col_reg,
-        &table.column_layout()?,
-        StatementValues::of_insert(program),
-        &[],
-    )?;
-
+/// Computes the generated columns of the converted row for the BEFORE INSERT triggers, which
+/// read the registers of the row itself as NEW, and returns the register of each column of NEW
+/// followed by `new_key_reg`, the register of its rowid.
+fn emit_row_for_before_triggers(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    insertion: &Insertion,
+    table: &Arc<BTreeTable>,
+    new_key_reg: usize,
+) -> Result<Vec<usize>> {
+    // NEW reads the rowid alias column as the rowid.
     let new_registers: Vec<usize> = insertion
         .col_mappings
         .iter()
@@ -1222,11 +1236,14 @@ fn emit_new_row_for_before_triggers(
             if mapping.column.is_rowid_alias() {
                 new_key_reg
             } else {
-                new_first_col_reg + (mapping.register - insertion.first_col_register())
+                mapping.register
             }
         })
         .collect();
     if insertion.has_generated_columns() {
+        // emit_stored_values made the given values stored values, so the
+        // generated columns are computed in the stored form too, as in UPDATE
+        // and ON CONFLICT DO UPDATE.
         let dml_ctx = DmlColumnContext::from_column_reg_mapping(
             insertion
                 .col_mappings
@@ -1234,7 +1251,7 @@ fn emit_new_row_for_before_triggers(
                 .map(|mapping| mapping.column)
                 .zip(new_registers.iter().copied()),
             None,
-            DmlRowForm::UserFacing,
+            DmlRowForm::Stored,
         );
         compute_generated_columns(
             program,
@@ -1320,7 +1337,7 @@ pub(crate) fn emit_remember_written_rowid(
         flag: InsertFlags::new()
             .require_seek()
             .is_ephemeral_table_insert(),
-        table_name: ctx.table.name.to_ascii_lowercase(),
+        table_name: ctx.table.name.key(),
     });
 }
 
@@ -1432,7 +1449,7 @@ fn any_trigger_inserts_into(
             .flat_map(|trigger| trigger.commands.iter())
             .any(|command| {
                 matches!(command, ast::TriggerCmd::Insert { tbl_name, .. }
-                    if normalize_ident(tbl_name.as_str()).eq_ignore_ascii_case(table_name))
+                    if crate::schema::ident::same(resolver.schema().ident_rules(), normalize_ident(resolver.schema().ident_rules(), tbl_name.as_str()), table_name))
             })
     };
     resolver.with_schema(namespace.database_id, |schema| {
@@ -1571,6 +1588,7 @@ fn emit_commit_phase(
     Ok(())
 }
 
+/// `assigned_columns` are the columns that a BEFORE trigger of the statement assigns to.
 #[turso_macros::trace_stack]
 fn translate_rows_and_open_tables(
     program: &mut ProgramBuilder,
@@ -1579,6 +1597,7 @@ fn translate_rows_and_open_tables(
     ctx: &InsertEmitCtx,
     values: &[Box<Expr>],
     inserting_multiple_rows: bool,
+    assigned_columns: &ColumnMask,
 ) -> Result<()> {
     if inserting_multiple_rows {
         let select_result_start_reg = program
@@ -1591,6 +1610,7 @@ fn translate_rows_and_open_tables(
             resolver,
             &ctx.temp_table_ctx,
             ctx.table.is_strict,
+            assigned_columns,
         )?;
     } else {
         // Single row - populate registers directly
@@ -1600,7 +1620,14 @@ fn translate_rows_and_open_tables(
             db: ctx.namespace.database_id,
         });
 
-        translate_rows_single(program, values, insertion, resolver, ctx.table.is_strict)?;
+        translate_rows_single(
+            program,
+            values,
+            insertion,
+            resolver,
+            ctx.table.is_strict,
+            assigned_columns,
+        )?;
     }
 
     // Open all the index btrees for writing
@@ -1623,7 +1650,7 @@ fn emit_rowid_generation(
 ) -> Result<()> {
     if ctx.table.has_autoincrement && is_mvcc {
         let seq_name = crate::schema::autoincrement_sequence_name(
-            &resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase()),
+            &resolver.mangle_name(ctx.namespace, &ctx.table.name.key()),
         );
         let seq = resolver
             .with_schema(ctx.namespace.database_id, |s| {
@@ -1632,7 +1659,7 @@ fn emit_rowid_generation(
             .ok_or_else(|| {
                 crate::LimboError::InternalError(format!(
                     "missing implicit sequence for AUTOINCREMENT table \"{}\"",
-                    ctx.table.name.to_ascii_lowercase()
+                    ctx.table.name.key()
                 ))
             })?;
         crate::translate::sequence::emit_disk_read_nextval(
@@ -1714,7 +1741,7 @@ fn emit_rowid_generation(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn resolve_upserts(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -1837,8 +1864,7 @@ fn open_autoincrement_state(
     // statement wrote it, as in SQLite. The read of an existing row replaces
     // this name with the name that the row has.
     let table_name = resolver.mangle_name(ctx.namespace, ctx.table.name.as_str());
-    let normalized_table_name =
-        resolver.mangle_name(ctx.namespace, &ctx.table.name.to_ascii_lowercase());
+    let normalized_table_name = resolver.mangle_name(ctx.namespace, &ctx.table.name.key());
     let table_name_reg = program.emit_string8_new_reg(table_name.clone());
     // An older Turso version wrote the row with the normalized name.
     let normalized_table_name_reg = (normalized_table_name != table_name)
@@ -1925,7 +1951,7 @@ fn emit_notnulls(
         // If a NOT NULL constraint violation occurs, the REPLACE conflict resolution replaces the NULL value with the default value for that column,
         // or if the column has no default value, then the ABORT algorithm is used
         if on_replace {
-            if let Some(default_expr) = column_mapping.column.default.as_ref() {
+            if let Some(default_expr) = column_mapping.column.bound_default() {
                 let skip_label = program.allocate_label();
 
                 program.emit_insn(Insn::NotNull {
@@ -1942,7 +1968,7 @@ fn emit_notnulls(
                         program,
                         column_mapping.column,
                         default_expr,
-                        &ctx.table.name.to_ascii_lowercase(),
+                        &ctx.table.name.key(),
                         crate::translate::expr::DefaultTarget::Row {
                             table: ctx.table,
                             start_reg: insertion.first_col_register(),
@@ -2018,7 +2044,7 @@ fn emit_notnulls(
                 column_names: vec![col_name],
                 violation_regs: all_regs,
                 row_col_names: all_names,
-                parent_table: None,
+                foreign_key: None,
             };
             // HaltIfNull runs for every row, so jump over the decode of the
             // reported row unless the value is NULL.
@@ -2083,12 +2109,15 @@ fn check_upsert_privileges(
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let target = &table_references.joined_tables()[0];
-    let name = target.table.legacy_name();
-    let object = || Object::Table(name.clone());
     let updates = upsert_actions
         .iter()
         .any(|(_, _, upsert)| matches!(upsert.do_clause, ast::UpsertDo::Set { .. }));
+    if !updates && !reads_columns {
+        return Ok(());
+    }
+    let target = &table_references.joined_tables()[0];
+    let name = target.table.legacy_name_ref();
+    let object = || Object::Table(name.to_string());
     if updates {
         roles::check_privilege(
             resolver,
@@ -2096,7 +2125,7 @@ fn check_upsert_privileges(
             target.namespace,
             &name,
             ast::Privilege::Update,
-            object(),
+            object,
         )?;
     }
     if reads_columns {
@@ -2106,7 +2135,7 @@ fn check_upsert_privileges(
             target.namespace,
             &name,
             ast::Privilege::Select,
-            object(),
+            object,
         )?;
     }
     Ok(())
@@ -2208,7 +2237,7 @@ fn resolve_defaults_in_row(
             continue;
         }
         *expr = match insert_target_column(table, columns, i) {
-            Some(col) => column_default_expr(col, is_strict, resolver),
+            Some(col) => written_default_expr(col, is_strict, resolver),
             None => Box::new(ast::Expr::Literal(ast::Literal::Null)),
         };
     }
@@ -2228,34 +2257,67 @@ fn insert_target_column<'a>(
             .nth(position);
     }
     columns.get(position).and_then(|name| {
-        let name = crate::util::normalize_ident(name.as_str());
+        let name = table.ident_rules().key(name.as_str());
         table.get_column_by_name(&name).map(|(_, col)| col)
     })
 }
 
-/// The value a column takes when a statement writes DEFAULT to it.
+/// The value a column takes when a statement writes DEFAULT to it, for a
+/// statement that has bound its expressions already. The expression is the
+/// bound DEFAULT of the schema, so it is not bound again.
 pub(crate) fn column_default_expr(
     column: &Column,
     is_strict: bool,
     resolver: &Resolver,
-) -> Box<Expr> {
-    column.default.clone().unwrap_or_else(|| {
-        if let Ok(Some(resolved)) = resolver.schema().resolve_type(&column.ty_str, is_strict) {
-            if let Some(default_expr) = resolved.default_expr() {
-                return Box::new(default_expr.clone());
-            }
-        }
-        Box::new(ast::Expr::Literal(ast::Literal::Null))
-    })
+) -> Result<Box<Expr>> {
+    Ok(Box::new(
+        bound_column_default(column, is_strict, resolver)?
+            .map_or(Expr::Literal(ast::Literal::Null), Cow::into_owned),
+    ))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The value that a column takes when a statement writes DEFAULT to it, for a
+/// statement that binds its expressions later: the DEFAULT as written, which
+/// the statement binds as it binds the rest of its row.
+fn written_default_expr(column: &Column, is_strict: bool, resolver: &Resolver) -> Box<Expr> {
+    let default = column.default.as_deref().cloned().or_else(|| {
+        let resolved = resolver
+            .schema()
+            .resolve_type(&column.ty_str, is_strict)
+            .ok()??;
+        resolved.default_expr().cloned()
+    });
+    Box::new(default.unwrap_or(Expr::Literal(ast::Literal::Null)))
+}
+
+/// The bound DEFAULT that a statement stores in `column`: the one of the
+/// column, else the one of its type or domain. None when it has neither.
+fn bound_column_default<'a>(
+    column: &'a Column,
+    is_strict: bool,
+    resolver: &Resolver,
+) -> Result<Option<Cow<'a, Expr>>> {
+    if let Some(default) = column.bound_default() {
+        return Ok(Some(Cow::Borrowed(default)));
+    }
+    let Some(resolved) = resolver.schema().resolve_type(&column.ty_str, is_strict)? else {
+        return Ok(None);
+    };
+    let Some(default) = resolved.default_expr() else {
+        return Ok(None);
+    };
+    let mut default = default.clone();
+    crate::translate::expr::bind_column_default(&mut default, false, resolver)?;
+    Ok(Some(Cow::Owned(default)))
+}
+
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn bind_insert(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     resolver: &Resolver,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     table: &Table,
     columns: &[ast::Name],
     body: &mut InsertBody,
@@ -2276,19 +2338,8 @@ fn bind_insert(
                 .columns()
                 .iter()
                 .filter(|c| !c.hidden() && !c.is_generated())
-                .map(|c| {
-                    c.default.clone().unwrap_or_else(|| {
-                        if let Ok(Some(resolved)) =
-                            resolver.schema().resolve_type(&c.ty_str, is_strict)
-                        {
-                            if let Some(default_expr) = resolved.default_expr() {
-                                return Box::new(default_expr.clone());
-                            }
-                        }
-                        Box::new(ast::Expr::Literal(ast::Literal::Null))
-                    })
-                })
-                .collect();
+                .map(|c| column_default_expr(c, is_strict, resolver))
+                .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
             // Resolve Expr::Default in all VALUES rows before any compilation.
@@ -2323,12 +2374,7 @@ fn bind_insert(
                             // string when DQS is on and any other name is an error.
                             let mut no_tables = TableReferences::new(vec![], vec![]);
                             for expr in values_expr.iter_mut().flat_map(|v| v.iter_mut()) {
-                                bind_and_rewrite_expr(
-                                    expr,
-                                    Some(&mut no_tables),
-                                    &BindScope::default(),
-                                    resolver,
-                                )?;
+                                bind_and_rewrite_expr(expr, Some(&mut no_tables), scope, resolver)?;
                             }
                             values = values_expr.pop().unwrap_or_else(Vec::new);
                         }
@@ -2350,7 +2396,7 @@ fn bind_insert(
                 program,
                 connection,
                 resolver,
-                ctes,
+                scope,
                 namespace,
                 table,
                 alias,
@@ -2382,7 +2428,8 @@ fn bind_insert(
 /// For DefaultValues, we allocate the cursor and extend the empty values vector with either the
 /// default expressions registered for the columns, or NULLs, so they can be translated into
 /// registers later.
-#[allow(clippy::too_many_arguments, clippy::vec_box)]
+#[expect(clippy::too_many_arguments)]
+#[allow(clippy::vec_box)]
 #[turso_macros::trace_stack]
 fn init_source_emission<'a>(
     program: &mut ProgramBuilder,
@@ -2395,6 +2442,7 @@ fn init_source_emission<'a>(
     columns: &[ast::Name],
     table_references: &TableReferences,
     namespace: NamespaceRef,
+    scope: &BindScope,
 ) -> Result<()> {
     // Check if INSERT triggers exist - if so, we need to use ephemeral table for VALUES with more than one row
     let has_insert_triggers = has_triggers_including_temp(
@@ -2448,6 +2496,7 @@ fn init_source_emission<'a>(
                     resolver,
                     connection,
                     &value_columns,
+                    scope,
                 )?;
                 ctx.value_sources = value_sources;
                 let cursor_id = program.alloc_cursor_id_keyed(
@@ -2511,17 +2560,9 @@ fn init_source_emission<'a>(
                 .collect();
             let num_values = storable_columns.len();
             let is_strict = table.is_strict();
-            values.extend(storable_columns.iter().map(|c| {
-                c.default.clone().unwrap_or_else(|| {
-                    if let Ok(Some(resolved)) = resolver.schema().resolve_type(&c.ty_str, is_strict)
-                    {
-                        if let Some(default_expr) = resolved.default_expr() {
-                            return Box::new(default_expr.clone());
-                        }
-                    }
-                    Box::new(ast::Expr::Literal(ast::Literal::Null))
-                })
-            }));
+            for column in &storable_columns {
+                values.push(column_default_expr(column, is_strict, resolver)?);
+            }
             (
                 num_values,
                 program.alloc_cursor_id_keyed(
@@ -2636,7 +2677,11 @@ impl<'a> Insertion<'a> {
     }
 
     /// Returns the column mapping for a given column name.
-    pub fn get_col_mapping_by_name(&self, name: &str) -> Option<&ColMapping<'a>> {
+    pub fn get_col_mapping_by_name(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+        name: &str,
+    ) -> Option<&ColMapping<'a>> {
         if let InsertionKey::RowidAlias(mapping) = &self.key {
             // If the key is a rowid alias, a NULL is emitted as the column value,
             // so we need to return the key mapping instead so that the non-NULL rowid is used
@@ -2645,7 +2690,7 @@ impl<'a> Insertion<'a> {
                 .column
                 .name
                 .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                .is_some_and(|n| crate::schema::ident::same(rules, n, name))
             {
                 return Some(mapping);
             }
@@ -2654,7 +2699,7 @@ impl<'a> Insertion<'a> {
             col.column
                 .name
                 .as_ref()
-                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+                .is_some_and(|n| crate::schema::ident::same(rules, n, name))
         })
     }
 }
@@ -2788,7 +2833,7 @@ fn build_insertion<'a>(
         // Case 2: Columns specified - map named columns to their values
         // Map each named column to its value index
         for (value_index, column_name) in columns.iter().enumerate() {
-            let column_name = normalize_ident(column_name.as_str());
+            let column_name = program.ident_rules().key(column_name.as_str());
             if let Some((idx_in_table, col_in_table)) = table.get_column_by_name(&column_name) {
                 // Generated columns cannot be written to directly
                 col_in_table.ensure_not_generated("INSERT into", &column_name)?;
@@ -2800,7 +2845,7 @@ fn build_insertion<'a>(
                 }
             } else if !ROWID_STRS
                 .iter()
-                .any(|s| s.eq_ignore_ascii_case(&column_name))
+                .any(|s| crate::schema::ident::same(table.ident_rules(), s, &column_name))
             {
                 crate::bail_parse_error!(
                     "table {} has no column named {}",
@@ -2870,10 +2915,15 @@ fn rowid_value_index(table: &Table, columns: &[ast::Name]) -> Option<usize> {
             .position(|c| c.is_rowid_alias())
     } else {
         columns.iter().rposition(|name| {
-            let name = normalize_ident(name.as_str());
+            // The key borrows the name when the name is already a key, which
+            // is the usual case. INSERT translation calls this function more
+            // than once for each named column.
+            let name = table.ident_rules().key(name.as_str());
             match table.get_column_by_name(&name) {
                 Some((_, column)) => column.is_rowid_alias(),
-                None => ROWID_STRS.iter().any(|s| s.eq_ignore_ascii_case(&name)),
+                None => ROWID_STRS
+                    .iter()
+                    .any(|s| crate::schema::ident::same(table.ident_rules(), s, &name)),
             }
         })
     }
@@ -2889,6 +2939,7 @@ fn translate_rows_multiple<'short, 'long: 'short>(
     resolver: &Resolver,
     temp_table_ctx: &Option<TempTableCtx>,
     is_strict: bool,
+    assigned_columns: &ColumnMask,
 ) -> Result<()> {
     if let Some(ref temp_table_ctx) = temp_table_ctx {
         // Rewind loop to read from ephemeral table
@@ -2920,7 +2971,14 @@ fn translate_rows_multiple<'short, 'long: 'short>(
             }
             Ok(())
         };
-    translate_rows_base(program, insertion, translate_value_fn, resolver, is_strict)
+    translate_rows_base(
+        program,
+        insertion,
+        translate_value_fn,
+        resolver,
+        is_strict,
+        assigned_columns,
+    )
 }
 /// Populates the column registers with values for a single row
 fn translate_rows_single(
@@ -2929,6 +2987,7 @@ fn translate_rows_single(
     insertion: &Insertion,
     resolver: &Resolver,
     is_strict: bool,
+    assigned_columns: &ColumnMask,
 ) -> Result<()> {
     let translate_value_fn =
         |prg: &mut ProgramBuilder, value_index: usize, column_register: usize| -> Result<()> {
@@ -2944,7 +3003,14 @@ fn translate_rows_single(
             )?;
             Ok(())
         };
-    translate_rows_base(program, insertion, translate_value_fn, resolver, is_strict)
+    translate_rows_base(
+        program,
+        insertion,
+        translate_value_fn,
+        resolver,
+        is_strict,
+        assigned_columns,
+    )
 }
 
 /// Translate the key and the columns of the insertion.
@@ -2958,6 +3024,7 @@ fn translate_rows_base<'short, 'long: 'short>(
     mut translate_value_fn: impl FnMut(&mut ProgramBuilder, usize, usize) -> Result<()>,
     resolver: &Resolver,
     is_strict: bool,
+    assigned_columns: &ColumnMask,
 ) -> Result<()> {
     translate_key(
         program,
@@ -2966,13 +3033,19 @@ fn translate_rows_base<'short, 'long: 'short>(
         resolver,
         is_strict,
     )?;
-    for col in insertion.col_mappings.iter() {
+    // col_mappings has one entry for each column of the table, in the order of the table.
+    for (index, col) in insertion.col_mappings.iter().enumerate() {
         if col.column.is_rowid_alias() {
             // Although a non-NULL integer key is used for the insertion key,
             // the rowid alias column is emitted as NULL.
             program.emit_insn(Insn::SoftNull { reg: col.register });
             continue;
         }
+        let default_load = if assigned_columns.get(index) {
+            DefaultLoad::ForEachRow
+        } else {
+            DefaultLoad::IntoColumnRegister
+        };
         translate_column(
             program,
             col.column,
@@ -2981,6 +3054,7 @@ fn translate_rows_base<'short, 'long: 'short>(
             &mut translate_value_fn,
             resolver,
             is_strict,
+            default_load,
         )?;
     }
 
@@ -3004,6 +3078,7 @@ fn translate_key(
             &mut translate_value_fn,
             resolver,
             is_strict,
+            DefaultLoad::IntoColumnRegister,
         ),
         InsertionKey::LiteralRowid {
             value_index,
@@ -3016,11 +3091,25 @@ fn translate_key(
             &mut translate_value_fn,
             resolver,
             is_strict,
+            DefaultLoad::IntoColumnRegister,
         ),
         InsertionKey::Autogenerated { .. } => Ok(()), // will be populated later
     }
 }
 
+/// How [translate_column_default] loads a constant DEFAULT into the register of its column.
+#[derive(Clone, Copy)]
+enum DefaultLoad {
+    /// Into the column register, one time before the loop of the statement.
+    IntoColumnRegister,
+    /// Into the column register for each row. A BEFORE trigger that assigns to the column
+    /// writes the column register, so the constant is not loaded into it only once (see
+    /// [NoConstantOptReason::TriggerAssignment]).
+    ForEachRow,
+}
+
+/// `default_load` says how a constant DEFAULT of the column gets into `column_register`.
+#[expect(clippy::too_many_arguments)]
 fn translate_column(
     program: &mut ProgramBuilder,
     column: &Column,
@@ -3029,20 +3118,12 @@ fn translate_column(
     translate_value_fn: &mut impl FnMut(&mut ProgramBuilder, usize, usize) -> Result<()>,
     resolver: &Resolver,
     is_strict: bool,
+    default_load: DefaultLoad,
 ) -> Result<()> {
     if let Some(value_index) = value_index {
-        // Save/restore target_union_type so union_value() resolves tags
-        // against this column's union type. See ProgramBuilder::target_union_type.
-        let union_td = resolver
-            .schema()
-            .get_type_def_unchecked(&column.ty_str)
-            .filter(|td| td.is_union())
-            .cloned();
-        let prev = program.target_union_type.take();
-        program.target_union_type = union_td;
-        let result = translate_value_fn(program, value_index, column_register);
-        program.target_union_type = prev;
-        result?;
+        program.with_target_union_type(resolver.schema(), &column.ty_str, |program| {
+            translate_value_fn(program, value_index, column_register)
+        })?;
     } else if column.is_generated() {
     } else if column.hidden() {
         program.emit_insn(Insn::Null {
@@ -3050,27 +3131,34 @@ fn translate_column(
             dest_end: None,
         });
     } else {
-        translate_column_default(program, column, column_register, resolver, is_strict)?;
+        translate_column_default(
+            program,
+            column,
+            column_register,
+            resolver,
+            is_strict,
+            default_load,
+        )?;
     }
     Ok(())
 }
 
+/// `default_load` says how a constant DEFAULT gets into `column_register`.
 fn translate_column_default(
     program: &mut ProgramBuilder,
     column: &Column,
     column_register: usize,
     resolver: &Resolver,
     is_strict: bool,
+    default_load: DefaultLoad,
 ) -> Result<()> {
     let resolved = resolver
         .schema()
         .resolve_type(&column.ty_str, is_strict)
         .ok()
         .flatten();
-    let default_expr = column
-        .default
-        .as_deref()
-        .or_else(|| resolved.as_ref().and_then(|r| r.default_expr()));
+    let default_expr = bound_column_default(column, is_strict, resolver)?;
+    let default_expr = default_expr.as_deref();
     let Some(default_expr) = default_expr else {
         program.emit_insn(Insn::Null {
             dest: column_register,
@@ -3078,7 +3166,6 @@ fn translate_column_default(
         });
         return Ok(());
     };
-    // FIXME(registered-types): A DEFAULT is translated without the binding pass, so a string literal next to a bytea in it is not read as bytea. The dialect refuses a bare string literal compared with such a value (`check_string_literal_comparison`). A typed expression tree that every context analyzes once replaces this.
     let has_custom_encode = resolved.as_ref().is_some_and(|r| r.has_encode_or_coerce());
     if has_custom_encode {
         translate_expr_no_constant_opt(
@@ -3090,7 +3177,21 @@ fn translate_column_default(
             NoConstantOptReason::CustomTypeEncode,
         )?;
     } else {
-        translate_expr(program, None, default_expr, column_register, resolver)?;
+        match default_load {
+            DefaultLoad::IntoColumnRegister => {
+                translate_expr(program, None, default_expr, column_register, resolver)?;
+            }
+            DefaultLoad::ForEachRow => {
+                translate_expr_no_constant_opt(
+                    program,
+                    None,
+                    default_expr,
+                    column_register,
+                    resolver,
+                    NoConstantOptReason::TriggerAssignment,
+                )?;
+            }
+        }
     }
     Ok(())
 }
@@ -3114,14 +3215,14 @@ fn emit_pk_uniqueness_check(
             .iter()
             .map(|(name, _)| {
                 let col = insertion
-                    .get_col_mapping_by_name(name)
+                    .get_col_mapping_by_name(ctx.table.name.rules(), name)
                     .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"));
                 col.column.affinity().aff_mask()
             })
             .collect::<String>();
         for (i, (name, _)) in ctx.table.primary_key_columns.iter().enumerate() {
             let src_reg = insertion
-                .get_col_mapping_by_name(name)
+                .get_col_mapping_by_name(ctx.table.name.rules(), name)
                 .unwrap_or_else(|| panic!("primary key column missing from insertion: {name}"))
                 .register;
             program.emit_insn(Insn::Copy {
@@ -3248,7 +3349,7 @@ fn emit_pk_uniqueness_check(
 
 /// Emit bytecode to check index uniqueness constraint.
 /// Handles partial index predicates, ON REPLACE and UPSERT routing.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_index_uniqueness_check(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
@@ -3319,7 +3420,7 @@ fn emit_index_uniqueness_check(
 }
 
 /// Emit bytecode for unique index conflict detection and handling.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_unique_index_check(
     program: &mut ProgramBuilder,
     ctx: &mut InsertEmitCtx,
@@ -3518,7 +3619,7 @@ fn emit_preflight_constraint_checks(
 /// Translates an INSERT into a virtual table. Each row is passed to the module's
 /// xUpdate through `VUpdate`. As in SQLite, RETURNING is computed before the
 /// row is written, the way a BEFORE trigger sees it.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn translate_virtual_table_insert(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -3528,7 +3629,7 @@ fn translate_virtual_table_insert(
     columns: Vec<ast::Name>,
     mut body: InsertBody,
     mut returning: Vec<ResultColumn>,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     on_conflict: Option<ResolveType>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
@@ -3563,7 +3664,7 @@ fn translate_virtual_table_insert(
         program,
         connection,
         resolver,
-        ctes,
+        scope,
         &table,
         &columns,
         &mut body,
@@ -3578,7 +3679,7 @@ fn translate_virtual_table_insert(
         table_name,
         namespace,
         &mut returning,
-        ctes,
+        scope,
         connection,
     )?;
     let reads_columns = roles::reads_columns_of(
@@ -3621,8 +3722,15 @@ fn translate_virtual_table_insert(
         let InsertBody::Select(select, _) = body else {
             unreachable!("only a SELECT or VALUES body inserts multiple rows");
         };
-        let (yield_reg, num_values, _) =
-            emit_insert_select_coroutine(program, select, halt_label, resolver, connection, &[])?;
+        let (yield_reg, num_values, _) = emit_insert_select_coroutine(
+            program,
+            select,
+            halt_label,
+            resolver,
+            connection,
+            &[],
+            scope,
+        )?;
         // As in SQLite, the rows are copied into a temporary table first when
         // the SELECT reads the virtual table that the INSERT writes to.
         let temp_table_ctx = if program.is_table_open(&table) {
@@ -3662,6 +3770,8 @@ fn translate_virtual_table_insert(
      * argv[2..] = column values
      * */
     let insertion = build_insertion(program, &table, &columns, num_values, true)?;
+    // A virtual table has no triggers, so no trigger assigns to a column.
+    let assigned_columns = ColumnMask::default();
     match &row_source {
         Some((select_result_start_reg, temp_table_ctx)) => translate_rows_multiple(
             program,
@@ -3670,8 +3780,16 @@ fn translate_virtual_table_insert(
             resolver,
             temp_table_ctx,
             false,
+            &assigned_columns,
         )?,
-        None => translate_rows_single(program, &values, &insertion, resolver, false)?,
+        None => translate_rows_single(
+            program,
+            &values,
+            &insertion,
+            resolver,
+            false,
+            &assigned_columns,
+        )?,
     }
 
     // Like SQLite, RETURNING reads a copy of the row with column affinity
@@ -3787,7 +3905,7 @@ fn translate_virtual_table_insert(
 /// Builds the table references of an INSERT, which hold only the target table,
 /// and plans the INSERT's RETURNING clause against them: its CTEs, its
 /// subqueries and its result columns.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn plan_insert_returning(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -3795,7 +3913,7 @@ fn plan_insert_returning(
     table_name: &str,
     namespace: NamespaceRef,
     returning: &mut [ResultColumn],
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     connection: &Arc<Connection>,
 ) -> Result<(
     TableReferences,
@@ -3805,7 +3923,7 @@ fn plan_insert_returning(
     let mut table_references = TableReferences::new(
         vec![JoinedTable {
             table: table.clone(),
-            identifier: normalize_ident(table_name),
+            identifier: normalize_ident(resolver.schema().ident_rules(), table_name),
             has_alias: false,
             internal_id: program.table_reference_counter.next(),
             op: Operation::default_scan_for(table),
@@ -3828,7 +3946,7 @@ fn plan_insert_returning(
         connection,
         &mut table_references,
         returning,
-        ctes,
+        scope,
     )?;
     Ok((table_references, result_columns, returning_subqueries))
 }
@@ -3841,7 +3959,7 @@ pub(crate) fn plan_returning(
     connection: &Arc<Connection>,
     table_references: &mut TableReferences,
     returning: &mut [ResultColumn],
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
 ) -> Result<(Vec<ResultSetColumn>, Vec<NonFromClauseSubquery>)> {
     // Plan subqueries in RETURNING expressions before processing
     // (so SubqueryResult nodes are cloned into result_columns)
@@ -3851,10 +3969,7 @@ pub(crate) fn plan_returning(
         &mut returning_subqueries,
         table_references,
         returning,
-        &BindScope {
-            ctes,
-            ..BindScope::default()
-        },
+        scope,
         resolver,
         connection,
     )?;
@@ -3865,7 +3980,7 @@ pub(crate) fn plan_returning(
 /// Emits the RETURNING row of an INSERT from the registers that hold the
 /// inserted row: the subqueries of the RETURNING clause that read the row,
 /// then the result columns.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_insert_returning_row(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -3903,8 +4018,9 @@ pub(crate) fn emit_insert_returning_row(
 
 /// Emits a coroutine that yields the rows of the SELECT, or of the multi-row
 /// VALUES, that an INSERT reads. `value_columns` has the column that each
-/// value of a row is written to. Returns the coroutine's yield register, the
-/// number of columns in each row, and the source type of each value of a row.
+/// value of a row is written to. `scope` is the scope of the INSERT, which has
+/// its CTEs. Returns the coroutine's yield register, the number of columns in
+/// each row, and the source type of each value of a row.
 fn emit_insert_select_coroutine(
     program: &mut ProgramBuilder,
     select: ast::Select,
@@ -3912,6 +4028,7 @@ fn emit_insert_select_coroutine(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     value_columns: &[Option<&Column>],
+    scope: &BindScope,
 ) -> Result<(usize, usize, Vec<crate::dialect::CastSource>)> {
     let yield_reg = program.alloc_register();
     let jump_on_definition_label = program.allocate_label();
@@ -3935,6 +4052,7 @@ fn emit_insert_select_coroutine(
             query_destination,
             connection,
             value_columns,
+            scope,
         )
     })?;
 
@@ -4023,6 +4141,7 @@ fn insert_select_temp_table(
         })
         .try_collect()?;
     Ok(Arc::new(BTreeTable::new(
+        table.ident_rules(),
         0,
         table.legacy_name(),
         crate::alloc::vec![],
@@ -4077,7 +4196,7 @@ fn emit_index_column_value_for_insert(
             dest_reg,
         )?;
     } else {
-        let Some(cm) = insertion.get_col_mapping_by_name(&idx_col.name) else {
+        let Some(cm) = insertion.get_col_mapping_by_name(table.name.rules(), &idx_col.name) else {
             return Err(LimboError::PlanningError(
                 "Column not found in INSERT".to_string(),
             ));
@@ -4115,7 +4234,7 @@ struct PreflightCtx<'a, 'b> {
     table_references: &'b mut TableReferences,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_constraints_to_check(
     table_name: &str,
     upsert_actions: &[(ResolvedUpsertTarget, BranchOffset, Box<Upsert>)],
@@ -4333,17 +4452,16 @@ fn emit_replace_delete_conflicting_row(
 /// For each outgoing FK on `child_tbl`, if the NEW tuple's FK columns are all non-NULL,
 /// verify that the referenced parent key exists.
 ///
-/// A missing parent of a deferred FK or of a multi-row insert counts a
-/// violation. For a single-row insert of an immediate FK, it halts, or, when
-/// `parent_may_come_later`, counts a violation that keeps the error info of
-/// the halt.
-#[allow(clippy::too_many_arguments)]
+/// A missing parent of a deferred FK counts a violation for COMMIT to check.
+/// For an immediate FK, it halts unless `parent_may_come_later` (a multi-row
+/// insert, an AFTER trigger, or a nested trigger program), in which case it
+/// counts a violation with the halt's error info.
+#[expect(clippy::too_many_arguments)]
 pub fn emit_fk_child_insert_checks(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
     new_start_reg: usize,
     new_rowid_reg: usize,
-    inserting_multiple_rows: bool,
     parent_may_come_later: bool,
     resolver: &Resolver,
     namespace: NamespaceRef,
@@ -4353,15 +4471,14 @@ pub fn emit_fk_child_insert_checks(
     for fk_ref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_tbl.name.as_str(), None)
     })? {
-        let is_self_ref = fk_ref.fk.parent_namespace == namespace.id
-            && child_tbl
-                .name
-                .eq_ignore_ascii_case(fk_ref.fk.parent_table.as_str());
+        let is_self_ref = fk_ref.is_self_referencing();
         let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
+
         let emit_missing_parent = |p: &mut ProgramBuilder| -> crate::Result<()> {
-            if is_deferred || inserting_multiple_rows {
-                return emit_fk_violation(p, is_deferred, None);
+            if is_deferred {
+                return emit_fk_violation(p, true, None);
             }
+
             let fk_col_regs: Vec<usize> = fk_ref
                 .fk
                 .child_columns
@@ -4378,6 +4495,7 @@ pub fn emit_fk_child_insert_checks(
                 &fk_ref.fk,
                 fk_col_regs,
             )?);
+
             if parent_may_come_later {
                 emit_fk_violation(p, false, Some(constraint_info))
             } else {
@@ -4562,12 +4680,12 @@ fn build_parent_key_image_for_insert(
             insertion.key_register()
         } else {
             insertion
-                .get_col_mapping_by_name(pname)
+                .get_col_mapping_by_name(parent_table.name.rules(), pname)
                 .ok_or_else(|| {
                     crate::LimboError::PlanningError(format!(
                         "Column '{}' not present in INSERT image for parent {}",
                         pname,
-                        parent_table.name.to_ascii_lowercase()
+                        parent_table.name.key()
                     ))
                 })?
                 .register
@@ -4636,56 +4754,25 @@ pub fn emit_parent_side_fk_decrement_on_insert(
             target_pc: skip_fk,
         });
 
-        let (new_pk_start, n_cols) =
+        let (new_pk_start, _) =
             build_parent_key_image_for_insert(program, parent_table, &pref, insertion)?;
 
-        // Nothing to do if the key contains NULLs, because a NULL parent key
-        // never matches any child row (SQL NULL semantics)
-        emit_skip_if_any_null(program, new_pk_start, n_cols, skip_fk);
-
-        let child_tbl = &pref.child_table;
-        if let Some(ix) = child_index_for_fk(resolver, database_id, &pref) {
-            let icur = open_read_index(program, &ix, database_id);
-            // Copy key into probe regs and apply child-index affinities
-            let probe_start = program.alloc_registers(n_cols);
-            for i in 0..n_cols {
-                program.emit_insn(Insn::Copy {
-                    src_reg: new_pk_start + i,
-                    dst_reg: probe_start + i,
-                    extra_amount: 0,
-                });
-            }
-            if let Some(count) = NonZeroUsize::new(n_cols) {
-                program.emit_insn(Insn::Affinity {
-                    start_reg: probe_start,
-                    count,
-                    affinities: build_index_affinity_string(&ix, child_tbl),
-                });
-            }
-
-            // Decrement once per matching child row
-            index_scan_match_any(program, icur, probe_start, n_cols, None, |p| {
+        // Decrement once per matching child row.
+        emit_scan_fk_children(
+            program,
+            &pref,
+            new_pk_start,
+            None,
+            database_id,
+            resolver,
+            |p| {
                 let next = p.allocate_label();
                 emit_guarded_fk_decrement(p, next, is_deferred);
                 p.preassign_label_to_next_insn(next);
                 Ok(())
-            })?;
-        } else {
-            table_scan_match_any(
-                program,
-                &pref,
-                new_pk_start,
-                None,
-                database_id,
-                resolver,
-                |p| {
-                    let next = p.allocate_label();
-                    emit_guarded_fk_decrement(p, next, is_deferred);
-                    p.preassign_label_to_next_insn(next);
-                    Ok(())
-                },
-            )?;
-        }
+            },
+        )?;
+
         program.preassign_label_to_next_insn(skip_fk);
     }
     Ok(())
@@ -4697,22 +4784,22 @@ fn insert_value_sources(
     insertion: &Insertion,
     value_sources: &[crate::dialect::CastSource],
     resolver: &Resolver,
-) -> Vec<crate::dialect::CastSource> {
+) -> Result<Vec<crate::dialect::CastSource>> {
     insertion
         .col_mappings
         .iter()
         .map(|mapping| match mapping.value_index {
-            Some(index) => value_sources
+            Some(index) => Ok(value_sources
                 .get(index)
                 .cloned()
-                .unwrap_or(crate::dialect::CastSource::Unnamed),
+                .unwrap_or(crate::dialect::CastSource::Unnamed)),
             None => {
-                let default = column_default_expr(mapping.column, true, resolver);
-                crate::translate::expr::expr_type::cast_source_of(
+                let default = column_default_expr(mapping.column, true, resolver)?;
+                Ok(crate::translate::expr::expr_type::cast_source_of(
                     &default,
                     &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
                     resolver.schema(),
-                )
+                ))
             }
         })
         .collect()
@@ -4734,7 +4821,7 @@ fn emit_custom_type_encode(
         .iter()
         .map(|m| m.column.clone())
         .collect();
-    let layout = ColumnLayout::from_columns(&columns)?;
+    let layout = ColumnLayout::from_columns(resolver.schema().ident_rules(), &columns)?;
     let stored_columns = ColumnMask::try_from_iter(
         columns
             .iter()

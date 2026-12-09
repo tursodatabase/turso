@@ -51,7 +51,7 @@ use crate::{
     error::SQLITE_CONSTRAINT_CHECK,
     function::Func,
     sync::Arc,
-    util::{exprs_are_equivalent, normalize_ident, parse_numeric_literal},
+    util::{exprs_are_equivalent, parse_numeric_literal},
     CaptureDataChangesExt, Connection, DatabaseCatalog, LimboError, Result, RwLock, SymbolTable,
 };
 use rustc_hash::FxHashMap as HashMap;
@@ -395,7 +395,7 @@ impl<'a> Resolver<'a> {
         result
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         schema: &'a Schema,
         database_schemas: &'a RwLock<HashMap<usize, Arc<Schema>>>,
@@ -666,6 +666,14 @@ impl<'a> Resolver<'a> {
         self.catalog.resolve_function(func_name, arg_count)
     }
 
+    pub fn resolve_function_id(
+        &self,
+        function: ast::FunctionId,
+        arg_count: usize,
+    ) -> Result<Func, LimboError> {
+        self.catalog.resolve_function_id(function, arg_count)
+    }
+
     pub(crate) fn enable_expr_to_reg_cache(&mut self) {
         self.expr_to_reg_cache_enabled = true;
     }
@@ -785,7 +793,7 @@ impl<'a> Resolver<'a> {
             .catalog
             .symbol_table
             .table_overlays
-            .get(&normalize_ident(table_name))?;
+            .get(&*self.schema().ident_rules().key(table_name))?;
         self.with_schema(namespace.database_id, |schema| {
             schema.get_btree_table(namespace.id, table_name)
         })?;
@@ -1417,7 +1425,6 @@ pub fn emit_cdc_full_record(
     Ok(Some(columns_reg))
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Allocate the rowid for a CDC row into `dest_reg`. The CDC table's `change_id`
 /// column is `INTEGER PRIMARY KEY`, so the rowid IS the change id.
 ///
@@ -1502,7 +1509,7 @@ pub fn emit_cdc_delete(
 /// Writes one CDC row. Each CDC version has its own columns:
 /// - v1: (change_id, change_time, change_type, table_name, id, before, after, updates)
 /// - v2: (change_id, change_time, change_txn_id, change_type, table_name, id, before, after, updates)
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_cdc_insns(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -1909,45 +1916,7 @@ pub(crate) fn init_limit(
 
     if limit_ctx.initialize_counter {
         if let Some(expr) = limit {
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: limit_ctx.reg_limit,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: limit_ctx.reg_limit,
-                        });
-                        program.add_comment(program.offset(), "LIMIT counter");
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: limit_ctx.reg_limit,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    let r = limit_ctx.reg_limit;
-
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        r,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                    program.emit_insn(Insn::MustBeInt {
-                        reg: r,
-                        target_pc: None,
-                    });
-                }
-            }
+            emit_limit_counter(program, expr, limit_ctx.reg_limit, &t_ctx.resolver)?;
         }
     }
 
@@ -1955,51 +1924,13 @@ pub(crate) fn init_limit(
         if let Some(expr) = offset {
             let offset_reg = program.alloc_register();
             t_ctx.reg_offset = Some(offset_reg);
-            match expr.as_ref() {
-                Expr::Literal(Literal::Numeric(n)) => match parse_numeric_literal(n)? {
-                    crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
-                        program.emit_insn(Insn::Integer {
-                            value,
-                            dest: offset_reg,
-                        });
-                    }
-                    crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
-                        program.emit_insn(Insn::Real {
-                            value: value.into(),
-                            dest: offset_reg,
-                        });
-                        program.emit_insn(Insn::MustBeInt {
-                            reg: offset_reg,
-                            target_pc: None,
-                        });
-                    }
-                    _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
-                },
-                _ => {
-                    _ = translate_expr_no_constant_opt(
-                        program,
-                        None,
-                        expr,
-                        offset_reg,
-                        &t_ctx.resolver,
-                        NoConstantOptReason::RegisterReuse,
-                    )?;
-                }
-            }
-            program.add_comment(program.offset(), "OFFSET counter");
-            program.emit_insn(Insn::MustBeInt {
-                reg: offset_reg,
-                target_pc: None,
-            });
-
-            let combined_reg = program.alloc_register();
-            t_ctx.reg_limit_offset_sum = Some(combined_reg);
-            program.add_comment(program.offset(), "OFFSET + LIMIT");
-            program.emit_insn(Insn::OffsetLimit {
-                limit_reg: limit_ctx.reg_limit,
+            t_ctx.reg_limit_offset_sum = Some(emit_offset_counter(
+                program,
+                expr,
                 offset_reg,
-                combined_reg,
-            });
+                limit_ctx.reg_limit,
+                &t_ctx.resolver,
+            )?);
         }
     }
 
@@ -2011,6 +1942,122 @@ pub(crate) fn init_limit(
     });
 
     Ok(())
+}
+
+/// Emits the bytecode that sets the LIMIT counter `reg_limit` to the value of
+/// `limit`. The bytecode evaluates the expression each time it runs, because
+/// the counter changes after the bytecode sets it.
+pub(crate) fn emit_limit_counter(
+    program: &mut ProgramBuilder,
+    limit: &Expr,
+    reg_limit: usize,
+    resolver: &Resolver,
+) -> Result<()> {
+    match limit {
+        Expr::Literal(Literal::Numeric(n))
+        | Expr::TypedConst {
+            value: Literal::Numeric(n),
+            ..
+        } => match parse_numeric_literal(n)? {
+            crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
+                program.add_comment(program.offset(), "LIMIT counter");
+                program.emit_insn(Insn::Integer {
+                    value,
+                    dest: reg_limit,
+                });
+            }
+            crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
+                program.emit_insn(Insn::Real {
+                    value: value.into(),
+                    dest: reg_limit,
+                });
+                program.add_comment(program.offset(), "LIMIT counter");
+                program.emit_insn(Insn::MustBeInt {
+                    reg: reg_limit,
+                    target_pc: None,
+                });
+            }
+            _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
+        },
+        _ => {
+            _ = translate_expr_no_constant_opt(
+                program,
+                None,
+                limit,
+                reg_limit,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+            program.emit_insn(Insn::MustBeInt {
+                reg: reg_limit,
+                target_pc: None,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Emits the bytecode that sets the OFFSET counter `reg_offset` to the value
+/// of `offset`, and a new register to the sum of the OFFSET and the LIMIT
+/// counter `reg_limit`. Returns the new register. The bytecode evaluates the
+/// expression each time it runs, because the counter changes after the
+/// bytecode sets it.
+pub(crate) fn emit_offset_counter(
+    program: &mut ProgramBuilder,
+    offset: &Expr,
+    reg_offset: usize,
+    reg_limit: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    match offset {
+        Expr::Literal(Literal::Numeric(n))
+        | Expr::TypedConst {
+            value: Literal::Numeric(n),
+            ..
+        } => match parse_numeric_literal(n)? {
+            crate::types::Value::Numeric(crate::Numeric::Integer(value)) => {
+                program.emit_insn(Insn::Integer {
+                    value,
+                    dest: reg_offset,
+                });
+            }
+            crate::types::Value::Numeric(crate::Numeric::Float(value)) => {
+                program.emit_insn(Insn::Real {
+                    value: value.into(),
+                    dest: reg_offset,
+                });
+                program.emit_insn(Insn::MustBeInt {
+                    reg: reg_offset,
+                    target_pc: None,
+                });
+            }
+            _ => unreachable!("parse_numeric_literal only returns Integer or Float"),
+        },
+        _ => {
+            _ = translate_expr_no_constant_opt(
+                program,
+                None,
+                offset,
+                reg_offset,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+        }
+    }
+    program.add_comment(program.offset(), "OFFSET counter");
+    program.emit_insn(Insn::MustBeInt {
+        reg: reg_offset,
+        target_pc: None,
+    });
+
+    let combined_reg = program.alloc_register();
+    program.add_comment(program.offset(), "OFFSET + LIMIT");
+    program.emit_insn(Insn::OffsetLimit {
+        limit_reg: reg_limit,
+        offset_reg: reg_offset,
+        combined_reg,
+    });
+    Ok(combined_reg)
 }
 
 /// Emits `target_columns`, plus the columns needed by `target_columns`, into a
@@ -2134,7 +2181,7 @@ pub(crate) fn emit_columns_and_dependencies(
 
 /// Emit code to load the value of an IndexColumn from the OLD image of the row being updated.
 /// Handling expression indexes and regular columns
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_index_column_value_old_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2239,7 +2286,7 @@ fn generated_column(
 /// Emit code to load the value of an IndexColumn from the NEW image of the row being updated.
 /// Handling expression indexes and regular columns. A virtual column is copied from its
 /// register, because UPDATE computes the virtual columns of the NEW image before the index keys.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_index_column_value_new_image(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2284,7 +2331,7 @@ fn emit_index_column_value_new_image(
 /// Emit bytecode for evaluating CHECK constraints, each with its expression
 /// bound to the first table of `referenced_tables`.
 /// Assumes the resolver cache is already populated with column-to-register mappings.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_check_constraint_bytecode(
     program: &mut ProgramBuilder,
     check_constraints: &[(&CheckConstraint, ast::Expr)],
@@ -2357,7 +2404,7 @@ fn emit_check_constraint_bytecode(
 /// `stored_columns` gives each column's register, holding the row's stored
 /// value, after ENCODE.
 /// `halt_on_error` is the resolve type carried by the Halt of a failed CHECK.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_check_constraints<'a>(
     program: &mut ProgramBuilder,
     check_constraints: &[CheckConstraint],
@@ -2395,7 +2442,7 @@ pub(crate) fn emit_check_constraints<'a>(
                 halt_on_error,
                 skip_row_label,
                 referenced_tables,
-                &table.name.to_ascii_lowercase(),
+                &table.name.key(),
                 stored_column_mappings,
             )
         },

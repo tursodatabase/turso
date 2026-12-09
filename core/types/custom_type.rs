@@ -212,6 +212,12 @@ pub trait Type: Debug + Send + Sync {
         false
     }
 
+    /// Whether the type is a pseudo-type: the type of an expression, never
+    /// the type of a column.
+    fn is_pseudo(&self) -> bool {
+        false
+    }
+
     /// The value of a column of the type that has no DEFAULT of its own.
     fn default(&self) -> Option<Box<ast::Expr>> {
         None
@@ -318,7 +324,7 @@ impl UserType {
             }],
             base: "integer".to_string(),
             encode: Some(Box::new(super::enum_type::enum_encode(
-                &crate::util::dequote(name),
+                &crate::schema::type_key::display_name_of_key(&crate::util::dequote(name)),
                 &values,
             ))),
             coerce: None,

@@ -6,7 +6,7 @@ use crate::schema::CheckConstraint;
 use crate::security::policy::RowPolicy;
 use crate::translate::collate::can_have_collation;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{walk_expr, WalkControl};
+use crate::translate::expr::{self, walk_expr, walk_expr_mut, WalkControl};
 use crate::translate::plan::BitSet;
 use crate::types::IOResult;
 use crate::types::IOResultOr;
@@ -120,10 +120,15 @@ const QUOTE_PAIRS: &[(char, char)] = &[
     ('\'', '\''), // string sometimes used as identifier quoting
 ];
 
-pub fn normalize_ident(identifier: &str) -> String {
-    // quotes normalization already happened in the parser layer (see Name ast node implementation)
-    // so, we only need to apply SQLite's ASCII-only identifier case folding.
-    identifier.to_ascii_lowercase()
+pub fn normalize_ident(rules: &dyn crate::schema::ident::IdentRules, identifier: &str) -> String {
+    rules.key(identifier).into_owned()
+}
+
+/// The name of a function, module, collation or pragma without the case of
+/// its ASCII letters. These names are not names of schema objects, so the
+/// rules of the dialect do not apply to them.
+pub fn fold_ascii_case(name: &str) -> String {
+    name.to_ascii_lowercase()
 }
 
 /// Escape a SQL string literal payload for safe interpolation inside single quotes.
@@ -741,6 +746,38 @@ fn exprs_match(
             exprs_match(expr1, expr2, operands_can_swap, self_table)
         }
         (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
+        (
+            Expr::TypedConst {
+                value: value1,
+                ty: ty1,
+            },
+            Expr::TypedConst {
+                value: value2,
+                ty: ty2,
+            },
+        ) => ty1 == ty2 && check_literal_equivalency(value1, value2),
+        (
+            Expr::TypedCall {
+                function: function1,
+                args: args1,
+                result: result1,
+                comparison: _comparison1,
+            },
+            Expr::TypedCall {
+                function: function2,
+                args: args2,
+                result: result2,
+                comparison: _comparison2,
+            },
+        ) => {
+            function1 == function2
+                && result1 == result2
+                && args1.len() == args2.len()
+                && args1
+                    .iter()
+                    .zip(args2)
+                    .all(|(a1, a2)| exprs_match(a1, a2, operands_can_swap, self_table))
+        }
         (Expr::Id(id1), Expr::Id(id2)) => check_ident_equivalency(id1.as_str(), id2.as_str()),
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
             op1 == op2 && exprs_match(expr1, expr2, operands_can_swap, self_table)
@@ -1524,7 +1561,7 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
             return Ok(x != 0);
         }
     } else if let Expr::Name(name) = expr {
-        let ident = normalize_ident(name.as_str());
+        let ident = fold_ascii_case(name.as_str());
         if TRUE_VALUES.contains(&ident.as_str()) {
             return Ok(true);
         }
@@ -1541,11 +1578,14 @@ pub fn parse_pragma_bool(expr: &Expr) -> Result<bool> {
 /// Extract column name from an expression (e.g., for SELECT clauses).
 /// Like SQLite's sqlite3ColumnsFromExprList(), it looks through parentheses
 /// and COLLATE, so `(x)` and `x COLLATE nocase` are named x.
-pub fn extract_column_name_from_expr(expr: &ast::Expr) -> Option<String> {
+pub fn extract_column_name_from_expr(
+    rules: &dyn crate::schema::ident::IdentRules,
+    expr: &ast::Expr,
+) -> Option<String> {
     let name = crate::translate::expr::column_reference_name(expr)?;
     match crate::translate::expr::skip_parens_and_collate(expr) {
         ast::Expr::Id(_) => Some(name.as_str().to_string()),
-        _ => Some(normalize_ident(name.as_str())),
+        _ => Some(normalize_ident(rules, name.as_str())),
     }
 }
 
@@ -2181,6 +2221,211 @@ pub fn visit_expr_with_subqueries<V: AstVisitor>(expr: &ast::Expr, visitor: &mut
     Ok(())
 }
 
+/// Rewrite all expressions in a SELECT tree, including CTEs, compounds, ORDER BY,
+/// LIMIT/OFFSET, FROM/JOIN subqueries, and window clauses.
+pub fn rewrite_select_expressions<F>(select: &mut ast::Select, rewrite_expr: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    // Rewrite WITH clause (CTEs)
+    if let Some(with_clause) = &mut select.with {
+        for cte in &mut with_clause.ctes {
+            rewrite_select_expressions(&mut cte.select, rewrite_expr)?;
+        }
+    }
+
+    rewrite_one_select_expressions(&mut select.body.select, rewrite_expr)?;
+
+    // Rewrite compound SELECT arms (UNION/EXCEPT/INTERSECT)
+    for compound in &mut select.body.compounds {
+        rewrite_one_select_expressions(&mut compound.select, rewrite_expr)?;
+    }
+
+    // Rewrite top-level ORDER BY
+    for sorted_col in &mut select.order_by {
+        rewrite_expression_tree(&mut sorted_col.expr, rewrite_expr)?;
+    }
+
+    // Rewrite top-level LIMIT/OFFSET
+    if let Some(limit) = &mut select.limit {
+        rewrite_expression_tree(&mut limit.expr, rewrite_expr)?;
+        if let Some(offset) = &mut limit.offset {
+            rewrite_expression_tree(offset, rewrite_expr)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn rewrite_one_select_expressions<F>(
+    one_select: &mut ast::OneSelect,
+    rewrite_expr: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    match one_select {
+        ast::OneSelect::Select {
+            columns,
+            from,
+            where_clause,
+            group_by,
+            window_clause,
+            distinctness,
+        } => {
+            for expr in distinctness
+                .iter_mut()
+                .flat_map(|distinctness| distinctness.exprs_mut())
+            {
+                rewrite_expression_tree(expr, rewrite_expr)?;
+            }
+
+            for col in columns {
+                if let ast::ResultColumn::Expr(expr, alias) = col {
+                    let written_name = expr::column_reference_name(expr).cloned();
+                    rewrite_expression_tree(expr, rewrite_expr)?;
+                    // A FROM subquery names its column by the name of a column
+                    // reference as written, also after the rewrite replaced it.
+                    if let Some(name) = written_name {
+                        let has_alias = alias.as_ref().is_some_and(ast::As::is_explicit);
+                        if !has_alias && expr::column_reference_name(expr).is_none() {
+                            *alias = Some(ast::As::ReplacedColumnName(name));
+                        }
+                    }
+                }
+            }
+
+            if let Some(from_clause) = from {
+                rewrite_from_clause_expressions(from_clause, rewrite_expr)?;
+            }
+
+            if let Some(where_expr) = where_clause {
+                rewrite_expression_tree(where_expr, rewrite_expr)?;
+            }
+
+            if let Some(group_by) = group_by {
+                for expr in &mut group_by.exprs {
+                    rewrite_expression_tree(expr, rewrite_expr)?;
+                }
+                if let Some(having_expr) = &mut group_by.having {
+                    rewrite_expression_tree(having_expr, rewrite_expr)?;
+                }
+            }
+
+            for window_def in window_clause {
+                rewrite_window_expressions(&mut window_def.window, rewrite_expr)?;
+            }
+        }
+        ast::OneSelect::Values(values) => {
+            for row in values {
+                for expr in row {
+                    rewrite_expression_tree(expr, rewrite_expr)?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn rewrite_from_clause_expressions<F>(
+    from_clause: &mut ast::FromClause,
+    rewrite_expr: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    rewrite_select_table_expressions(&mut from_clause.select, rewrite_expr)?;
+
+    for join in &mut from_clause.joins {
+        rewrite_select_table_expressions(&mut join.table, rewrite_expr)?;
+        if let Some(ast::JoinConstraint::On(expr)) = &mut join.constraint {
+            rewrite_expression_tree(expr, rewrite_expr)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn rewrite_select_table_expressions<F>(
+    select_table: &mut ast::SelectTable,
+    rewrite_expr: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    match select_table {
+        ast::SelectTable::Table(..) => {}
+        ast::SelectTable::TableCall(_, args, _) => {
+            for arg in args {
+                rewrite_expression_tree(arg, rewrite_expr)?;
+            }
+        }
+        ast::SelectTable::Select { select, .. } => {
+            rewrite_select_expressions(select, rewrite_expr)?;
+        }
+        ast::SelectTable::Sub(from_clause, _) => {
+            rewrite_from_clause_expressions(from_clause, rewrite_expr)?;
+        }
+    }
+    Ok(())
+}
+
+fn rewrite_window_expressions<F>(window: &mut ast::Window, rewrite_expr: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    for expr in &mut window.partition_by {
+        rewrite_expression_tree(expr, rewrite_expr)?;
+    }
+
+    for sorted_col in &mut window.order_by {
+        rewrite_expression_tree(&mut sorted_col.expr, rewrite_expr)?;
+    }
+
+    if let Some(frame_clause) = &mut window.frame_clause {
+        rewrite_frame_bound_expressions(&mut frame_clause.start, rewrite_expr)?;
+        if let Some(end) = &mut frame_clause.end {
+            rewrite_frame_bound_expressions(end, rewrite_expr)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn rewrite_frame_bound_expressions<F>(
+    frame_bound: &mut ast::FrameBound,
+    rewrite_expr: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    match frame_bound {
+        ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => {
+            rewrite_expression_tree(expr, rewrite_expr)?;
+        }
+        ast::FrameBound::CurrentRow
+        | ast::FrameBound::UnboundedFollowing
+        | ast::FrameBound::UnboundedPreceding => {}
+    }
+    Ok(())
+}
+
+fn rewrite_expression_tree<F>(expr: &mut ast::Expr, rewrite_expr: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    walk_expr_mut(
+        expr,
+        &mut |e: &mut ast::Expr| -> Result<expr::WalkControl> {
+            rewrite_expr(e)?;
+            Ok(WalkControl::Continue)
+        },
+    )?;
+
+    Ok(())
+}
+
 pub fn validate_select_for_views(
     select_stmt: &ast::Select,
     resolver: &Resolver,
@@ -2288,10 +2533,10 @@ fn reject_cross_db_qualified_name(
         return Ok(());
     }
     if let Some(table_db_name) = &qualified_name.namespace {
-        let is_cross_db = resolver
-            .catalog
-            .namespace_database_id(&normalize_ident(table_db_name.as_str()))
-            != Some(view_database_id);
+        let is_cross_db = resolver.catalog.namespace_database_id(&normalize_ident(
+            resolver.schema().ident_rules(),
+            table_db_name.as_str(),
+        )) != Some(view_database_id);
         if is_cross_db {
             return Err(crate::LimboError::ParseError(format!(
                 "view cannot reference table in attached database: {qualified_name}"
@@ -2330,6 +2575,31 @@ pub fn check_expr_references_column(expr: &ast::Expr, col_name_normalized: &str)
     found
 }
 
+/// The expression of `SELECT <expr>` without FROM or any other clause.
+pub(crate) fn single_value_of(select: &ast::Select) -> Option<&ast::Expr> {
+    if select.with.is_some()
+        || !select.body.compounds.is_empty()
+        || !select.order_by.is_empty()
+        || select.limit.is_some()
+    {
+        return None;
+    }
+    match &select.body.select {
+        ast::OneSelect::Select {
+            distinctness: None,
+            columns,
+            from: None,
+            where_clause: None,
+            group_by: None,
+            window_clause,
+        } if window_clause.is_empty() => match columns.as_slice() {
+            [ast::ResultColumn::Expr(expr, _)] => Some(expr),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -2340,11 +2610,23 @@ pub mod tests {
 
     #[test]
     fn test_normalize_ident() {
-        assert_eq!(normalize_ident("foo"), "foo");
-        assert_eq!(normalize_ident("FOO"), "foo");
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "foo"),
+            "foo"
+        );
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "FOO"),
+            "foo"
+        );
         // SQLite folds only ASCII; non-ASCII bytes pass through untouched.
-        assert_eq!(normalize_ident("ὈΔΥΣΣΕΎΣ"), "ὈΔΥΣΣΕΎΣ");
-        assert_eq!(normalize_ident("Foo_ΔΥΣ"), "foo_ΔΥΣ");
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "ὈΔΥΣΣΕΎΣ"),
+            "ὈΔΥΣΣΕΎΣ"
+        );
+        assert_eq!(
+            normalize_ident(crate::schema::ident::SqliteIdentRules::get(), "Foo_ΔΥΣ"),
+            "foo_ΔΥΣ"
+        );
     }
 
     #[test]

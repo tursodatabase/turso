@@ -232,6 +232,7 @@ impl ReturningBufferCtx {
             })
             .try_collect()?;
         let buffer_table = Arc::new(BTreeTable::new(
+            program.ident_rules(),
             0,
             table_name.to_string(),
             crate::alloc::vec![],
@@ -296,7 +297,7 @@ pub(crate) fn emit_returning_scan_back(program: &mut ProgramBuilder, buf: &Retur
 /// When `returning_buffer` is `Some`, the results are buffered into an ephemeral table
 /// instead of being yielded immediately. A subsequent call to `emit_returning_scan_back`
 /// will drain the buffer and yield the rows to the caller.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_returning_results<'a>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,

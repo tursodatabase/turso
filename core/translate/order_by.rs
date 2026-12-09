@@ -75,7 +75,7 @@ pub struct EmitOrderBy;
 
 impl EmitOrderBy {
     /// Initialize resources needed for ORDER BY processing
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn init(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
@@ -97,7 +97,7 @@ impl EmitOrderBy {
                     crate::bail_parse_error!(
                         "cannot ORDER BY column '{}' of type '{}': type has no order",
                         col.name.as_deref().unwrap_or("?"),
-                        type_def.name
+                        type_def.display_name()
                     );
                 }
             }
@@ -163,7 +163,7 @@ impl EmitOrderBy {
                 ))?;
             }
             let index = Arc::new(Index {
-                name: Ident::new(index_name),
+                name: Ident::internal(index_name),
                 table_name: String::new(),
                 ephemeral: true,
                 root_page: 0,

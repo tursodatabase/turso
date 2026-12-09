@@ -77,7 +77,7 @@ fn pg_constraint_gives_the_actions_of_a_foreign_key_to_another_schema(db: TempDa
     // WHEN: the actions are read from `pg_constraint`.
     let actions = rows(
         &conn,
-        "SELECT confupdtype, confdeltype FROM pg_constraint WHERE contype = 'f'",
+        "SELECT confupdtype::text, confdeltype::text FROM pg_constraint WHERE contype = 'f'",
     );
 
     // THEN: the update action is `c` for CASCADE and the delete action is `n`

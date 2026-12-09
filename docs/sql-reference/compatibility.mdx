@@ -72,8 +72,10 @@ which come from the running binary and are not stored in the database file,
 and the comments that statements wrote, which are stored in the file. `COMMENT ON`
 stores the comment of a table, view, materialized view, index, sequence, table
 column or schema, in the transaction of the statement, and `COMMENT ON
-... IS NULL` removes it. `COMMENT ON` a built-in object, such as the schema
-`public`, fails with SQLSTATE 0A000, so its built-in comment stays. Dropping the relation, the column or the schema
+... IS NULL` removes it. `COMMENT ON SCHEMA public` replaces or removes the
+built-in comment of `public`. `COMMENT ON` any other built-in object, such as the
+schema `pg_catalog` or the schema `information_schema`, fails with SQLSTATE
+0A000, so its built-in comment stays. PostgreSQL stores the comment. Dropping the relation, the column or the schema
 deletes its comments. `obj_description(oid, 'pg_class')`,
 `obj_description(oid, 'pg_namespace')` and `col_description(table_oid,
 column_number)` read them. `COMMENT ON` any other kind of object, such as a
@@ -93,6 +95,11 @@ The public schema reports `pg_database_owner` as its owner, with `CREATE` and
 `USAGE` for that role and `USAGE` for `PUBLIC`, matching PostgreSQL's defaults.
 The catalogs and role-name lookup expose this built-in role alongside `turso`.
 This metadata does not implement role management or permission enforcement.
+
+In PostgreSQL mode, a name in double quotes keeps its case, and two names that
+differ only in case are two names. The parser puts an unquoted name in lower
+case, and after that the names of schemas, tables, columns, indexes and
+sequences are compared exactly, so `"Api"` and `api` are two schemas.
 
 PostgreSQL schema catalogs preserve mixed-case table and column names, including
 declared primary-key, unique, and foreign-key constraint names, in dumps.

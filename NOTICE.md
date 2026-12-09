@@ -105,6 +105,13 @@ The FTS profiler depends on spin, distributed by the spin-rs authors:
 * License: licenses/perf/spin-mit-license.md (MIT License)
 * Homepage: https://github.com/mvdnes/spin-rs
 
+The PostgreSQL frontend contains Rust translated from PostgreSQL 18.6 in
+postgres/frontend/resolve/, the rules that choose a function from the types of
+its arguments:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org
+
 The PostgreSQL frontend depends on Chumsky, distributed by the Chumsky authors:
 
 * License: licenses/chumsky-mit-license.md (MIT License)
@@ -127,8 +134,10 @@ The PostgreSQL dump fuzzer uses comfy-table, distributed by its authors:
 * Homepage: https://github.com/nukesor/comfy-table
 
 postgres/catalog/upstream/postgres.bki is the file that PostgreSQL's genbki.pl
-generates from the catalog data files of the PostgreSQL source tree, and
-postgres/catalog/src/generated.rs is generated from that file:
+generates from the catalog data files of the PostgreSQL source tree.
+postgres/catalog/upstream/initdb.bki has the rows of the system catalogs of a
+cluster that PostgreSQL's initdb made. postgres/catalog/src/generated.rs is
+generated from those two files:
 
 * License: licenses/postgres-license.md (PostgreSQL License)
 * Homepage: https://www.postgresql.org/

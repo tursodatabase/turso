@@ -1,12 +1,13 @@
 //! The operators of PostgreSQL's `pg_operator` that the frontend has, and
 //! the refusal of an operator that has no row for the types of its operands.
 
-use crate::casts::{resolve, wraps_negative_integers, CastType};
+use crate::casts::{converts_to_text, resolve, wraps_negative_integers, CastType};
 use crate::catalog::{pg_type_category, pg_type_name, pg_type_oid};
-use crate::error::sqlstate_error;
+use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::{built_in_input_error, format_type, undefined_operator_of};
 use crate::pg_type::{
-    type_input, DateOperator, FloatOperator, FloatType, IntegerOperator, IntegerType,
+    built_in_array_element, built_in_type, type_input, DateOperator, FloatOperator, FloatType,
+    IntegerOperator, IntegerType, IntervalOperator,
 };
 use turso_core::ast;
 use turso_core::dialect::{
@@ -14,10 +15,11 @@ use turso_core::dialect::{
     OperatorChoice, OperatorFunction,
 };
 use turso_core::types::Type as _;
-use turso_core::Result;
+use turso_core::{LimboError, Result};
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_TEXT_REPRESENTATION,
+    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
 };
 
 /// A row of `pg_operator`. A type is the `oid` of its `pg_type` row, and
@@ -74,19 +76,15 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     let Some(types) = checked_operand_types(operands) else {
         return Ok(OperatorChoice::LeftToTheEngine);
     };
-    // FIXME(pg-catalog): `OPERATORS` has no row of `@>`, where PostgreSQL has rows for arrays, jsonb and ranges. Until it has them all, the engine runs this operator when no operand is bytea.
-    if op == "@>" && !has_bytea(&types) {
-        return Ok(OperatorChoice::LeftToTheEngine);
-    }
-    if op == "&&" && !has_network(&types) {
-        return Ok(OperatorChoice::LeftToTheEngine);
-    }
-    // FIXME(pg-catalog): `OPERATORS` has the comparisons of jsonb and the rows of `jsonb - x`, which `jsonb_operator_choice` decides, and no other row that takes a json or jsonb operand, where PostgreSQL has rows such as `jsonb -> text` and `jsonb ? text`. Until it has them all, the engine runs every other operator on an operand of these types.
+    // FIXME(pg-catalog): `OPERATORS` has the comparisons of jsonb, `jsonb || jsonb` and the rows of `jsonb - x`, which `jsonb_operator_choice` decides, and no other row that takes a json or jsonb operand, where PostgreSQL has rows such as `jsonb -> text` and `jsonb ? text`. Until it has them all, the engine runs every other operator on an operand of these types, and `||` when the engine's text may be a jsonb value.
     let has_json = types
         .iter()
         .flatten()
         .any(|ty| matches!(ty.oid, JSON | JSONB));
-    if has_json && !COMPARISONS.contains(&op) {
+    let has_row_of_json = OPERATORS
+        .iter()
+        .any(|row| row.name == op && (row.left == JSONB || row.right == JSONB));
+    if has_json && !COMPARISONS.contains(&op) && (!has_row_of_json || text_is_a_guess(&types)) {
         return Ok(OperatorChoice::LeftToTheEngine);
     }
     // `bytea_operator_choice` decides `||` with a bytea, and refuses it with
@@ -97,7 +95,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
             .iter()
             .map(|ty| ty.as_ref().map(|ty| ty.oid))
             .collect();
-        check_operator(op, &oids, text_is_a_guess(&types))?;
+        check_operator(op, &oids, guesses(&types))?;
     }
     if has_bytea(&types) {
         if let Some(choice) = bytea_operator_choice(op, &types) {
@@ -122,7 +120,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         ([OperandType::StringLiteral(literal), _], [_, Some(ty)])
         | ([_, OperandType::StringLiteral(literal)], [Some(ty), _]) => (literal, ty),
         _ => {
-            let choice = implicit_cast_choice(op, &types);
+            let choice = implicit_cast_choice(op, &types)?;
             return Ok(choice.unwrap_or_else(|| operator_function_choice(op, &types)));
         }
     };
@@ -144,11 +142,11 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     // The engine reads a literal next to a value of another type as that
     // type already, with the input function of the type.
     if pg_type_category(ty.oid) != Some("N") {
-        return Ok(implicit_cast_choice(op, &types).unwrap_or(OperatorChoice::LeftToTheEngine));
+        return Ok(implicit_cast_choice(op, &types)?.unwrap_or(OperatorChoice::LeftToTheEngine));
     }
     let takes_two = |row: &&Operator| row.name == op && row.left == ty.oid && row.right == ty.oid;
     let Some(row) = OPERATORS.iter().find(takes_two) else {
-        return Ok(implicit_cast_choice(op, &types).unwrap_or(OperatorChoice::LeftToTheEngine));
+        return Ok(implicit_cast_choice(op, &types)?.unwrap_or(OperatorChoice::LeftToTheEngine));
     };
     if is_spelling_left_to_the_engine(literal, ty) {
         return Ok(OperatorChoice::LeftToTheEngine);
@@ -187,7 +185,7 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     let fits = |operand: &OperandType| match operand {
         OperandType::Enum(ty) => ty.name.eq_ignore_ascii_case(&enum_type.name),
         OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => true,
-        OperandType::Registered(_) | OperandType::Engine { .. } => false,
+        OperandType::Registered(_) | OperandType::Engine { .. } | OperandType::Record => false,
     };
     if COMPARISONS.contains(&op) && operands.iter().all(fits) {
         return Ok(());
@@ -236,12 +234,27 @@ fn enum_concatenation(operands: &[OperandType]) -> Option<OperatorChoice> {
 
 /// The function that runs `ILIKE` for operands of these types, which the translator writes as a call of `~~*`.
 pub(crate) fn choose_ilike(operands: &[OperandType]) -> Result<FunctionChoice> {
-    choose_like("~~*", operands)?;
+    let cast_args = match choose_like("~~*", operands)? {
+        OperatorChoice::Chosen(chosen) => chosen
+            .cast_operands
+            .iter()
+            .map(|cast| cast.then(text_type))
+            .collect(),
+        OperatorChoice::LeftToTheEngine => vec![],
+    };
     Ok(FunctionChoice::Chosen(ChosenFunction {
         function: None,
-        cast_args: vec![],
+        cast_args,
         cast_result: None,
     }))
+}
+
+fn text_type() -> ast::Type {
+    ast::Type {
+        name: "text".to_string(),
+        size: None,
+        array_dimensions: 0,
+    }
 }
 
 /// The choice of `~~`, which is `LIKE`, and of `~~*`, which is `ILIKE`. The
@@ -251,6 +264,7 @@ pub(crate) fn choose_ilike(operands: &[OperandType]) -> Result<FunctionChoice> {
 /// spaces of a bpchar as `bpchariclike` does. The operand
 /// types are checked when they are all known.
 fn choose_like(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
+    let mut cast_operands = vec![];
     if let Some(types) = checked_operand_types(operands) {
         if has_bytea(&types) {
             if let Some(choice) = bytea_operator_choice("~~", &types) {
@@ -261,17 +275,25 @@ fn choose_like(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
                 .iter()
                 .map(|ty| ty.as_ref().map(|ty| ty.oid))
                 .collect();
-            check_operator(op, &oids, text_is_a_guess(&types))?;
+            check_operator(op, &oids, guesses(&types))?;
+            if let Some(OperatorChoice::Chosen(chosen)) = implicit_cast_choice(op, &types)? {
+                cast_operands = chosen.cast_operands;
+            }
         }
     }
+    let converts = cast_operands.contains(&true);
     let row = OPERATORS
         .iter()
         .find(|row| row.name == op && row.left == TEXT && row.right == TEXT)
         .expect("OPERATORS has the row of the operator for text");
     Ok(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
-        operands: vec![],
-        cast_operands: vec![],
+        operands: if converts {
+            vec![text_type(), text_type()]
+        } else {
+            vec![]
+        },
+        cast_operands: if converts { cast_operands } else { vec![] },
         function: Some(OperatorFunction {
             name: if op == "~~*" { "~~*" } else { "textlike" }.to_string(),
             result: ast::Type {
@@ -387,7 +409,11 @@ fn operand_oid(operand: &OperandType) -> Option<(i64, u32)> {
 /// array type has one name, whatever the number of its dimensions.
 pub(crate) fn operand_type_name(operand: &OperandType) -> String {
     let (name, array_dimensions) = match operand {
-        OperandType::Enum(ty) => return turso_pg_parser::quote_identifier(&ty.name),
+        OperandType::Enum(ty) => {
+            return turso_pg_parser::quote_identifier(
+                &turso_core::schema::type_key::display_name_of_key(&ty.name),
+            )
+        }
         // FIXME(pg-catalog): The engine stores a float4, a float8, a money and a numeric without a type modifier as REAL, so a REAL value can be any of them. Core names this type real in its errors, which is the PostgreSQL name of float4, so this does too. A registered type for each of them gives the PostgreSQL name.
         OperandType::Engine {
             ty: EngineType::Real,
@@ -402,9 +428,13 @@ pub(crate) fn operand_type_name(operand: &OperandType) -> String {
             *array_dimensions,
         ),
         OperandType::Registered(ty) => (
-            pg_type_oid(&ty.name).map_or_else(|| ty.name.clone(), |oid| format_type(oid, None)),
+            pg_type_oid(&ty.name).map_or_else(
+                || turso_core::schema::type_key::display_name_of_key(&ty.name),
+                |oid| format_type(oid, None),
+            ),
             ty.array_dimensions,
         ),
+        OperandType::Record => return "record".to_string(),
         OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {
             return "unknown".to_string()
         }
@@ -486,7 +516,7 @@ fn has_network(types: &[Option<Checked>]) -> bool {
 ///
 /// FIXME(pg-catalog): PostgreSQL runs the functions of these rows, such as `date_cmp_timestamp`, which turn an out-of-range date into infinity where the cast fails. The functions of pg_proc replace the casts.
 fn date_and_timestamp_comparison(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
-    let is_time_type = |oid: i64| [DATE, TIMESTAMP, TIMESTAMPTZ].contains(&oid);
+    let is_time_type = |oid: i64| [DATE, TIME, TIMESTAMP, TIMESTAMPTZ, INTERVAL].contains(&oid);
     if !COMPARISONS.contains(&op) {
         return None;
     }
@@ -523,9 +553,9 @@ fn date_and_timestamp_comparison(op: &str, types: &[Option<Checked>]) -> Option<
     }))
 }
 
-/// The choice of a comparison of a date or a timestamp with a string literal or
-/// a parameter: the row of the type takes the operands, and the other operand
-/// is read as the type with its INPUT.
+/// The choice of a comparison of a date, a timestamp or an interval with a
+/// string literal or a parameter: the row of the type takes the operands, and
+/// the other operand is read as the type with its INPUT.
 fn same_type_comparison(
     op: &str,
     known: &Checked,
@@ -702,6 +732,56 @@ fn bytea_row_choice(row: &Operator) -> OperatorChoice {
     })
 }
 
+/// Whether casting the operand to the type `wanted` changes its stored form: a
+/// date becomes the timestamp at its midnight, and a time becomes the interval
+/// since midnight.
+fn converts_stored_form(operand: Option<&Checked>, wanted: i64) -> bool {
+    operand.is_some_and(|operand| {
+        operand.engine.is_none()
+            && matches!(
+                (operand.oid, wanted),
+                (DATE, TIMESTAMP | TIMESTAMPTZ) | (TIME, INTERVAL)
+            )
+    })
+}
+
+/// The choice of a prefix operator for an operand that no row takes as it is
+/// but that casts implicitly to the operand of one, such as `-time`, which is
+/// `-interval`.
+fn prefix_implicit_cast_choice(op: &str, operand: &Checked) -> Option<OperatorChoice> {
+    let has_exact_row = OPERATORS
+        .iter()
+        .any(|row| row.name == op && row.left == NONE && row.right == operand.oid);
+    if has_exact_row {
+        return None;
+    }
+    let rows: Vec<&Operator> = OPERATORS
+        .iter()
+        .filter(|row| row.name == op && row.left == NONE)
+        .filter(|row| implicitly_casts(operand.oid, row.right))
+        .collect();
+    let [row] = rows[..] else {
+        return None;
+    };
+    Some(OperatorChoice::Chosen(ChosenOperator {
+        id: row.oid,
+        operands: vec![row_type(row.right)],
+        cast_operands: vec![converts_stored_form(Some(operand), row.right)],
+        function: row_function(row),
+    }))
+}
+
+/// The type of `oid` as a type of the operands of a choice.
+fn row_type(oid: i64) -> ast::Type {
+    ast::Type {
+        name: pg_type_name(oid)
+            .expect("a row names types of pg_type")
+            .to_string(),
+        size: None,
+        array_dimensions: 0,
+    }
+}
+
 /// FIXME(registered-types): The engine casts an operand that is not a string literal only when the choice says so (`cast_operands`), and this says so for a cast that wraps a negative integer, which is the cast of an integer to oid, for the cast of a number to a float in the arithmetic of a registered float, and for a cast that writes the operand as text (see `writes_as_text`). The cast of any other operand to the type of the row is left to the engine, which compares the stored values. Once the operand casts come from the operator that `id` names, the choice of any operator says so.
 /// PostgreSQL's choice of an operator for operands that no row takes as they
 /// are (`oper_select_candidate` in parse_oper.c). An operand of unknown type,
@@ -711,17 +791,21 @@ fn bytea_row_choice(row: &Operator) -> OperatorChoice {
 /// unknown type converting to any type, and a pseudo-type taking every type that
 /// is not an array. Of the candidates, the ones that most operands have the
 /// type of, then the ones that most operands have the type of or the preferred
-/// type of its category, which is float8 for numbers and text for strings, and
-/// then, for an operand of unknown type, the ones that take a string there. A
-/// choice is only given when it is one row, and a cast changes an operand, and
-/// the operands that it casts are those.
-fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorChoice> {
+/// type of the category of that operand, which is float8 for numbers and text
+/// for strings, and then, for an operand of unknown type, the ones that take a
+/// string there. More than one row left fails with 42725. A choice is only
+/// given when a cast changes an operand, and the operands that it casts are
+/// those.
+fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Result<Option<OperatorChoice>> {
+    if let [Some(operand)] = types {
+        return Ok(prefix_implicit_cast_choice(op, operand));
+    }
     let [left, right] = types else {
-        return None;
+        return Ok(None);
     };
     let given = [left, right].map(|ty| ty.as_ref().map(|ty| ty.oid));
     if given == [None, None] {
-        return None;
+        return Ok(None);
     }
     let assumed = [given[0].or(given[1]), given[1].or(given[0])];
     let exact_row = OPERATORS.iter().find(|row| {
@@ -729,7 +813,10 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
     });
     let row = match exact_row {
         Some(row) => row,
-        None => select_candidate(op, given)?,
+        None => match select_candidate(op, given, guesses(types))? {
+            Some(row) => row,
+            None => return Ok(None),
+        },
     };
     let float_arithmetic = is_float_arithmetic(op, types);
     let casts = |operand: Option<&Checked>, wanted: i64| {
@@ -737,34 +824,62 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Option<OperatorC
             || (float_arithmetic && casts_to_float(operand, wanted))
             || writes_as_text(operand, wanted)
     };
-    let cast_operands = vec![
-        casts(left.as_ref(), row.left),
-        casts(right.as_ref(), row.right),
-    ];
-    if !cast_operands.contains(&true) {
-        return None;
-    }
-    let wanted = |oid: i64| ast::Type {
-        name: if oid == ANYNONARRAY {
-            "text"
-        } else {
-            pg_type_name(oid).expect("a row names types of pg_type")
-        }
-        .to_string(),
-        size: None,
-        array_dimensions: 0,
+    let unknown_array = |operand: &Option<Checked>, other: &Option<Checked>, wanted: i64| {
+        let known = other
+            .as_ref()
+            .filter(|ty| pg_type_category(ty.oid) == Some("A"))?;
+        (operand.is_none() && matches!(wanted, ANYARRAY | ANYCOMPATIBLEARRAY))
+            .then(|| known.cast_to.clone())
     };
-    Some(OperatorChoice::Chosen(ChosenOperator {
+    let array_of_the_other = [
+        unknown_array(left, right, row.left),
+        unknown_array(right, left, row.right),
+    ];
+    let function = row_function(row);
+    // An operand of unknown type is read as the type of its place in the row,
+    // which a function of the frontend needs: it takes the stored form.
+    let reads_unknown = |operand: &Option<Checked>| function.is_some() && operand.is_none();
+    let cast_operands = vec![
+        casts(left.as_ref(), row.left)
+            || array_of_the_other[0].is_some()
+            || converts_stored_form(left.as_ref(), row.left)
+            || reads_unknown(left),
+        casts(right.as_ref(), row.right)
+            || array_of_the_other[1].is_some()
+            || converts_stored_form(right.as_ref(), row.right)
+            || reads_unknown(right),
+    ];
+    if !cast_operands.contains(&true) && function.is_none() {
+        return Ok(None);
+    }
+    let wanted = |oid: i64, array: Option<ast::Type>| {
+        array.unwrap_or_else(|| ast::Type {
+            name: if oid == ANYNONARRAY {
+                "text"
+            } else {
+                pg_type_name(oid).expect("a row names types of pg_type")
+            }
+            .to_string(),
+            size: None,
+            array_dimensions: 0,
+        })
+    };
+    let [left_array, right_array] = array_of_the_other;
+    Ok(Some(OperatorChoice::Chosen(ChosenOperator {
         id: row.oid,
-        operands: vec![wanted(row.left), wanted(row.right)],
+        operands: vec![wanted(row.left, left_array), wanted(row.right, right_array)],
         cast_operands,
-        function: None,
-    }))
+        function,
+    })))
 }
 
 /// The rows named `op` that the operands convert to with implicit casts, narrowed
 /// as `oper_select_candidate` does, and the one row that is left.
-fn select_candidate(op: &str, given: [Option<i64>; 2]) -> Option<&'static Operator> {
+fn select_candidate(
+    op: &str,
+    given: [Option<i64>; 2],
+    guesses: Guesses,
+) -> Result<Option<&'static Operator>> {
     let slot_type = |row: &Operator, slot: usize| if slot == 0 { row.left } else { row.right };
     let takes = |row: &Operator, slot: usize| {
         given[slot].is_none_or(|oid| implicitly_casts(oid, slot_type(row, slot)))
@@ -778,42 +893,121 @@ fn select_candidate(op: &str, given: [Option<i64>; 2]) -> Option<&'static Operat
         (0..2)
             .filter(|&slot| {
                 given[slot].is_some_and(|oid| {
-                    oid == slot_type(row, slot) || is_preferred_type(slot_type(row, slot))
+                    oid == slot_type(row, slot)
+                        || (pg_type_category(oid) == pg_type_category(slot_type(row, slot))
+                            && is_preferred_type(slot_type(row, slot)))
                 })
             })
             .count()
     };
     let mut candidates: Vec<&'static Operator> = OPERATORS
         .iter()
-        .filter(|row| row.name == op && row.left != NONE && takes(row, 0) && takes(row, 1))
+        .filter(|row| {
+            row.name == op
+                && row.left != NONE
+                && takes(row, 0)
+                && takes(row, 1)
+                && polymorphic_types_agree(row, given, guesses)
+        })
         .collect();
-    let most = candidates.iter().map(|row| exact_matches(row)).max()?;
+    let Some(most) = candidates.iter().map(|row| exact_matches(row)).max() else {
+        return Ok(None);
+    };
     candidates.retain(|row| exact_matches(row) == most);
-    let most_preferred = candidates.iter().map(|row| preferred_matches(row)).max()?;
+    let Some(most_preferred) = candidates.iter().map(|row| preferred_matches(row)).max() else {
+        return Ok(None);
+    };
     candidates.retain(|row| preferred_matches(row) == most_preferred);
     if candidates.len() > 1 && given.contains(&None) {
-        let takes_a_string_where_unknown = |row: &&Operator| {
-            (0..2)
-                .filter(|&slot| given[slot].is_none())
-                .all(|slot| pg_type_category(slot_type(row, slot)) == Some("S"))
-        };
-        if candidates.iter().any(takes_a_string_where_unknown) {
-            candidates.retain(takes_a_string_where_unknown);
+        keep_the_category_of_unknown_operands(&mut candidates, given, slot_type);
+    }
+    if candidates.len() > 1 && given.contains(&None) {
+        let known: Vec<i64> = given.iter().flatten().copied().collect();
+        if known.windows(2).all(|pair| pair[0] == pair[1]) {
+            let same_as_known = |row: &Operator| {
+                let known_type = known.first().copied();
+                (0..2).filter(|&slot| given[slot].is_none()).all(|slot| {
+                    let ty = slot_type(row, slot);
+                    known_type.is_some_and(|known| ty == known || implicitly_casts(known, ty))
+                        || (is_polymorphic(ty) && polymorphic_takes(ty, known_type))
+                }) && polymorphic_types_agree(row, [known_type; 2], guesses)
+            };
+            if candidates.iter().filter(|row| same_as_known(row)).count() == 1 {
+                candidates.retain(|row| same_as_known(row));
+            }
         }
     }
     match candidates[..] {
-        [row] => Some(row),
-        _ => None,
+        [row] => Ok(Some(row)),
+        _ => Err(operator_is_not_unique(op, given)),
     }
 }
 
+/// The step of `func_select_candidate` that looks at the type category of each
+/// operand of unknown type: it takes the category of the candidates, the string
+/// category when the candidates differ and one of them is a string, and keeps
+/// the candidates of that category, and the ones that take the preferred type of
+/// it when one does. Nothing is kept out when the categories conflict.
+fn keep_the_category_of_unknown_operands(
+    candidates: &mut Vec<&'static Operator>,
+    given: [Option<i64>; 2],
+    slot_type: impl Fn(&Operator, usize) -> i64,
+) {
+    let mut wanted: Vec<(usize, Option<&'static str>, bool)> = Vec::new();
+    for slot in (0..2).filter(|&slot| given[slot].is_none()) {
+        let mut category = None;
+        let mut has_preferred = false;
+        let mut conflict = false;
+        for row in candidates.iter() {
+            let ty = slot_type(row, slot);
+            let (current, preferred) = (pg_type_category(ty), is_preferred_type(ty));
+            if category.is_none() {
+                category = Some(current);
+                has_preferred = preferred;
+            } else if category == Some(current) {
+                has_preferred |= preferred;
+            } else if current == Some("S") {
+                category = Some(current);
+                has_preferred = preferred;
+            } else {
+                conflict = true;
+            }
+        }
+        if conflict && category != Some(Some("S")) {
+            return;
+        }
+        wanted.push((slot, category.flatten(), has_preferred));
+    }
+    candidates.retain(|row| {
+        wanted.iter().all(|&(slot, category, has_preferred)| {
+            let ty = slot_type(row, slot);
+            pg_type_category(ty) == category && (!has_preferred || is_preferred_type(ty))
+        })
+    });
+}
+
+fn operator_is_not_unique(op: &str, given: [Option<i64>; 2]) -> LimboError {
+    let name = |oid: Option<i64>| oid.map_or("unknown".to_string(), |oid| format_type(oid, None));
+    sqlstate_error_with_hint(
+        SQLSTATE_AMBIGUOUS_FUNCTION,
+        format!(
+            "operator is not unique: {} {op} {}",
+            name(given[0]),
+            name(given[1])
+        ),
+        "Could not choose a best candidate operator. You might need to add explicit type casts.",
+    )
+}
+
 /// Whether casting the operand to the type `wanted` of a row writes it as
-/// text: a bpchar casts to text without the spaces that pad it, and the
-/// functions of `anynonarray || text` and `text || anynonarray` write the
-/// operand with the output function of its type.
+/// text: the implicit cast of its type to text converts it (see
+/// `converts_to_text`), and the functions of `anynonarray || text` and
+/// `text || anynonarray` write the operand with the output function of its
+/// type.
 fn writes_as_text(operand: Option<&Checked>, wanted: i64) -> bool {
-    operand
-        .is_some_and(|operand| (wanted == TEXT && operand.oid == BPCHAR) || wanted == ANYNONARRAY)
+    operand.is_some_and(|operand| {
+        (wanted == TEXT && converts_to_text(operand.oid)) || wanted == ANYNONARRAY
+    })
 }
 
 /// Whether `op` is an arithmetic operator and an operand is of a registered
@@ -873,23 +1067,32 @@ fn operator_function_choice(op: &str, types: &[Option<Checked>]) -> OperatorChoi
 fn operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
     integer_operator_function(op, types)
         .or_else(|| float_operator_function(op, types))
-        .or_else(|| date_operator_function(op, types))
+        .or_else(|| {
+            let oids: Vec<i64> = types.iter().map(|ty| ty.oid).collect();
+            let row = OPERATORS.iter().find(|row| {
+                row.name == op
+                    && match oids[..] {
+                        [right] => row.left == NONE && row.right == right,
+                        [left, right] => row.left == left && row.right == right,
+                        _ => false,
+                    }
+            })?;
+            row_function(row)
+        })
 }
 
-/// The function that runs `op` on a date and an integer, or on two dates.
-fn date_operator_function(op: &str, types: &[&Checked]) -> Option<OperatorFunction> {
-    let [left, right] = types else {
+/// The function of the row `row` when a function of the frontend runs it: the
+/// function that `oprcode` of the row names in PostgreSQL, if the frontend has
+/// one with that name, and the type `oprresult` of the row.
+fn row_function(row: &Operator) -> Option<OperatorFunction> {
+    let operator = turso_pg_catalog::PgOperator::by_oid(u32::try_from(row.oid).ok()?)?;
+    let name = turso_pg_catalog::PgProc::by_oid(operator.oprcode)?.proname;
+    if !DateOperator::is_function(name) && !IntervalOperator::is_operator_function(name) {
         return None;
-    };
-    let name = |ty: &Checked| pg_type_name(ty.oid);
-    let operator = DateOperator::find(op, name(left)?, name(right)?)?;
+    }
     Some(OperatorFunction {
-        name: operator.function_name().to_string(),
-        result: ast::Type {
-            name: operator.result_type().to_string(),
-            size: None,
-            array_dimensions: 0,
-        },
+        name: name.to_string(),
+        result: row_type(row.result),
     })
 }
 
@@ -959,7 +1162,7 @@ fn float_type(oid: i64) -> Option<FloatType> {
     }
 }
 
-fn integer_type(oid: i64) -> Option<IntegerType> {
+pub(crate) fn integer_type(oid: i64) -> Option<IntegerType> {
     match oid {
         INT2 => Some(IntegerType::Int2),
         INT4 => Some(IntegerType::Int4),
@@ -1016,7 +1219,7 @@ pub(crate) fn choose_list_operator(
     let row = OPERATORS.iter().find(takes_two);
     if row.is_none() {
         // A list of json values has no operator, as in PostgreSQL.
-        check_operator(op, &[Some(common), Some(common)], text_is_a_guess(&types))?;
+        check_operator(op, &[Some(common), Some(common)], guesses(&types))?;
     }
     let Some(ty) = types
         .iter()
@@ -1107,6 +1310,10 @@ fn common_type(types: &[Option<i64>]) -> Option<i64> {
 /// error holds the two types. When it is in the same category it becomes the
 /// candidate if the candidate is not the preferred type of the category, the
 /// candidate casts implicitly to it in `pg_cast`, and it does not cast back.
+// FIXME(pg-catalog): turso_pg_typing::common_type applies the same rule to
+// typed expressions, from the pg_cast rows. Move this rule, its inputs of
+// unknown type and its pair of types for the error, and select_candidate,
+// into that crate, so that one copy reads the catalog.
 fn select_common_type(types: &[Option<i64>]) -> std::result::Result<i64, [i64; 2]> {
     let mut candidate: Option<i64> = None;
     for &ty in types.iter().flatten() {
@@ -1143,7 +1350,7 @@ pub(crate) fn is_string_operand(operand: &OperandType) -> bool {
 /// already, and when the engine decides.
 ///
 /// FIXME(registered-types): The number types are decided by `common_float_type`, and any
-/// other common type is found only when an input is of a registered string type. The engine
+/// other common type is found only when an input is of a registered type. The engine
 /// types an integer or a decimal that has no registered type as one of its own types, which stands for
 /// several of PostgreSQL's, so the common type of such inputs is left to the engine. A
 /// type for each value replaces this.
@@ -1154,12 +1361,11 @@ pub(crate) fn common_type_name(
     if let Some(float) = common_float_type(operands) {
         return Ok(Some(float));
     }
+    refuse_enum_next_to_another_type(construct, operands)?;
     let Some(types) = checked_operand_types(operands) else {
         return Ok(None);
     };
-    let is_registered_string =
-        |ty: &Checked| ty.engine.is_none() && pg_type_category(ty.oid) == Some("S");
-    if !types.iter().flatten().any(is_registered_string) {
+    if !types.iter().flatten().any(|ty| ty.engine.is_none()) {
         return Ok(None);
     }
     let oids: Vec<Option<i64>> = types
@@ -1181,10 +1387,72 @@ pub(crate) fn common_type_name(
         }
         Err(_) => return Ok(None),
     };
-    if types.iter().flatten().all(|ty| ty.oid == chosen) {
+    let has_literal = operands
+        .iter()
+        .any(|operand| matches!(operand, OperandType::StringLiteral(_)));
+    let literal_needs_type = has_literal && pg_type_category(chosen) != Some("S");
+    if types.iter().flatten().all(|ty| ty.oid == chosen) && !literal_needs_type {
         return Ok(None);
     }
+    let all_registered = types.iter().flatten().all(|ty| ty.engine.is_none());
+    if let Some(unconvertible) = types
+        .iter()
+        .flatten()
+        .find(|ty| all_registered && !implicitly_casts(ty.oid, chosen))
+    {
+        return Err(sqlstate_error(
+            SQLSTATE_CANNOT_COERCE,
+            format!(
+                "{construct} could not convert type {} to {}",
+                format_type(unconvertible.oid, None),
+                format_type(chosen, None)
+            ),
+            None,
+        ));
+    }
     Ok(pg_type_name(chosen))
+}
+
+/// Fails as `select_common_type` does when an input is an enum and another
+/// input, that is not a literal or a parameter, is not the same enum: an enum
+/// has no type in common with another type.
+fn refuse_enum_next_to_another_type(construct: &str, operands: &[OperandType]) -> Result<()> {
+    let Some(first) = operands.iter().find(|operand| {
+        !matches!(
+            operand,
+            OperandType::StringLiteral(_) | OperandType::Untyped
+        )
+    }) else {
+        return Ok(());
+    };
+    let is_enum = |operand: &OperandType| matches!(operand, OperandType::Enum(_));
+    if !operands.iter().any(is_enum) {
+        return Ok(());
+    }
+    let same_enum = |other: &OperandType| match (first, other) {
+        (OperandType::Enum(a), OperandType::Enum(b)) => {
+            a.array_dimensions == 0 && a.name.eq_ignore_ascii_case(&b.name)
+        }
+        _ => false,
+    };
+    let mismatch = operands.iter().find(|other| {
+        !matches!(
+            other,
+            OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+        ) && !same_enum(other)
+    });
+    match mismatch {
+        Some(other) => Err(sqlstate_error(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!(
+                "{construct} types {} and {} cannot be matched",
+                operand_type_name(first),
+                operand_type_name(other)
+            ),
+            None,
+        )),
+        None => Ok(()),
+    }
 }
 
 /// FIXME(pg-catalog): This finds the common type only when it is a float4 or a float8 and an operand is of a registered float type. The common type of any other operands is left to the engine. The implicit casts of pg_cast and the categories of pg_type decide it for every type.
@@ -1217,7 +1485,8 @@ fn casts_implicitly(from: i64, to: i64) -> bool {
 }
 
 /// FIXME(pg-catalog): This hand-codes the rows of pg_cast with castcontext 'i' between the types of `CHECKED_TYPES`. A lookup in pg_cast replaces it, and `fits`, which takes the implicit casts to be every cast within a typcategory, uses the same lookup.
-const IMPLICIT_CASTS: [(i64, i64); 18] = [
+const IMPLICIT_CASTS: [(i64, i64); 19] = [
+    (TIME, INTERVAL),
     (DATE, TIMESTAMP),
     (DATE, TIMESTAMPTZ),
     (TIMESTAMP, TIMESTAMPTZ),
@@ -1373,16 +1642,18 @@ fn checked_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>
                 ty,
                 array_dimensions,
             } => checked_engine_type(*ty, *array_dimensions).map(Some),
-            OperandType::Enum(_) | OperandType::Unnamed => None,
+            OperandType::Enum(_) | OperandType::Record | OperandType::Unnamed => None,
         })
         .collect()
 }
 
 fn checked_registered_type(ty: &ast::Type) -> Option<Checked> {
-    if ty.array_dimensions > 0 {
-        return None;
-    }
-    let oid = pg_type_oid(&ty.name).filter(|oid| CHECKED_TYPES.contains(oid))?;
+    let element = pg_type_oid(&ty.name).filter(|oid| CHECKED_TYPES.contains(oid))?;
+    let oid = match ty.array_dimensions {
+        0 => element,
+        1 => array_type_oid(element)?,
+        _ => return None,
+    };
     Some(Checked {
         oid,
         cast_to: ty.clone(),
@@ -1390,12 +1661,22 @@ fn checked_registered_type(ty: &ast::Type) -> Option<Checked> {
     })
 }
 
+/// The oid of the array of the type `element` (`typarray` of its pg_type row),
+/// `None` when it has no array.
+fn array_type_oid(element: i64) -> Option<i64> {
+    built_in_type(element)
+        .map(|ty| ty.array_oid)
+        .filter(|&oid| oid != 0)
+}
+
 /// FIXME(registered-types): An integer that has no registered type is taken to be an integer (int4), but it may be a bigint, such as count(*) or an integer written with more digits. So a string literal next to it is cast to bigint, and `check_number_literal` only refuses one out of the range of int4 when it is out of the range of int8. A type for each value replaces this.
 fn checked_engine_type(ty: EngineType, array_dimensions: u32) -> Option<Checked> {
-    if array_dimensions > 0 {
-        return None;
-    }
-    let oid = engine_type_oid(ty)?;
+    let element = engine_type_oid(ty)?;
+    let oid = match array_dimensions {
+        0 => element,
+        1 => array_type_oid(element)?,
+        _ => return None,
+    };
     let cast_to = match ty {
         EngineType::Integer => "bigint",
         _ => ty.sql_name(),
@@ -1405,7 +1686,7 @@ fn checked_engine_type(ty: EngineType, array_dimensions: u32) -> Option<Checked>
         cast_to: ast::Type {
             name: cast_to.to_string(),
             size: None,
-            array_dimensions: 0,
+            array_dimensions,
         },
         engine: Some(ty),
     })
@@ -1414,7 +1695,7 @@ fn checked_engine_type(ty: EngineType, array_dimensions: u32) -> Option<Checked>
 /// FIXME(registered-types): The engine type stands for several PostgreSQL types, and this takes the one that PostgreSQL gives a literal of that kind, or the widest: an integer may also be a bigint (`count(*)`), and a real may also be a real. A type for each value replaces this.
 /// The PostgreSQL type that an engine type is taken to be, `None` for one that
 /// `CHECKED_TYPES` does not name.
-fn engine_type_oid(ty: EngineType) -> Option<i64> {
+pub(crate) fn engine_type_oid(ty: EngineType) -> Option<i64> {
     match ty {
         EngineType::Integer => Some(INT4),
         EngineType::Real => Some(FLOAT8),
@@ -1426,20 +1707,21 @@ fn engine_type_oid(ty: EngineType) -> Option<i64> {
 
 /// Fails with SQLSTATE 42883 when no row of `OPERATORS` named `op` takes
 /// operands of these types.
-fn check_operator(op: &str, types: &[Option<i64>], text_is_a_guess: bool) -> Result<()> {
+fn check_operator(op: &str, types: &[Option<i64>], guesses: Guesses) -> Result<()> {
     if types.iter().all(Option::is_none) {
         return Ok(());
     }
     // FIXME(registered-types): See `fits`. A text operand that the engine typed may be a uuid or json value, so only its comparisons are decided.
-    if text_is_a_guess && types.contains(&Some(TEXT)) && !COMPARISONS.contains(&op) {
+    if guesses.text && types.contains(&Some(TEXT)) && !COMPARISONS.contains(&op) {
         return Ok(());
     }
     let takes_operands = |row: &Operator| match types {
-        [right] => row.left == NONE && fits(*right, row.right, text_is_a_guess),
+        [right] => row.left == NONE && fits(*right, row.right, guesses.text),
         [left, right] => {
             row.left != NONE
-                && fits(*left, row.left, text_is_a_guess)
-                && fits(*right, row.right, text_is_a_guess)
+                && fits(*left, row.left, guesses.text)
+                && fits(*right, row.right, guesses.text)
+                && polymorphic_types_agree(row, [*left, *right], guesses)
         }
         _ => false,
     };
@@ -1469,9 +1751,10 @@ fn check_operator(op: &str, types: &[Option<i64>], text_is_a_guess: bool) -> Res
 /// operand finds no operator. Only the comparisons of json and jsonb are
 /// decided here, and `jsonb - x` in `jsonb_operator_choice`. text[] is listed
 /// for the row of `jsonb - text[]`.
-const CHECKED_TYPES: [i64; 27] = [
+const CHECKED_TYPES: [i64; 33] = [
     BOOL,
     BYTEA,
+    CHAR,
     NAME,
     OID,
     REGCLASS,
@@ -1486,9 +1769,14 @@ const CHECKED_TYPES: [i64; 27] = [
     BPCHAR,
     VARCHAR,
     ANYNONARRAY,
+    ANYARRAY,
+    ANYCOMPATIBLE,
+    ANYCOMPATIBLEARRAY,
     DATE,
+    TIME,
     TIMESTAMP,
     TIMESTAMPTZ,
+    INTERVAL,
     UUID,
     CIDR,
     INET,
@@ -1507,21 +1795,90 @@ fn fits(operand: Option<i64>, expected: i64, text_is_a_guess: bool) -> bool {
     if operand.is_some_and(|operand| operand == OID || is_oid_alias(operand)) || expected == OID {
         return fits_oid(operand, expected);
     }
-    if expected == ANYNONARRAY {
-        return operand.is_none_or(|operand| pg_type_category(operand) != Some("A"));
+    if is_polymorphic(expected) {
+        return polymorphic_takes(expected, operand);
     }
     let expected_oid = expected;
     let expected = pg_type_category(expected);
     match operand {
         None => true,
+        Some(operand) if pg_type_category(operand) == Some("D") && expected == Some("D") => {
+            operand == expected_oid || implicitly_casts(operand, expected_oid)
+        }
+        Some(operand) if casts_implicitly(operand, expected_oid) => true,
         // PostgreSQL has no comparison of json, and no implicit cast from
         // json, so a json operand takes no row.
         Some(JSON) => false,
         Some(TEXT) if text_is_a_guess => matches!(expected, Some("S" | "I" | "U")),
         // The types of category U have no implicit casts between them.
+        Some(CHAR) => implicitly_casts(CHAR, expected_oid),
+        Some(operand) if expected_oid == CHAR => operand == CHAR,
         Some(operand) if expected == Some("U") => operand == expected_oid,
         Some(operand) => pg_type_category(operand) == expected,
     }
+}
+
+/// Whether `oid` is a polymorphic pseudo-type, which a row of `pg_operator`
+/// takes in place of a type that its operands must agree on.
+fn is_polymorphic(oid: i64) -> bool {
+    matches!(
+        oid,
+        ANYARRAY
+            | ANYELEMENT
+            | ANYNONARRAY
+            | ANYCOMPATIBLE
+            | ANYCOMPATIBLEARRAY
+            | ANYCOMPATIBLENONARRAY
+    )
+}
+
+/// Whether an operand of type `operand`, of unknown type when it is `None`,
+/// is one that the polymorphic pseudo-type `expected` takes: the array
+/// pseudo-types take arrays, the nonarray ones take any other type, and the
+/// element ones take any type.
+fn polymorphic_takes(expected: i64, operand: Option<i64>) -> bool {
+    let is_array = operand.is_some_and(|oid| pg_type_category(oid) == Some("A"));
+    match expected {
+        ANYARRAY | ANYCOMPATIBLEARRAY => operand.is_none() || is_array,
+        ANYNONARRAY | ANYCOMPATIBLENONARRAY => !is_array,
+        _ => true,
+    }
+}
+
+/// Whether the operands of types `given` agree on the types that the
+/// polymorphic pseudo-types of `row` stand for, as PostgreSQL resolves them in
+/// `check_generic_type_consistency` and `select_common_type`: every anyarray
+/// is one type, an anyelement is the element of it, and the anycompatible
+/// operands and the elements of the anycompatiblearray operands have a common
+/// type. An operand of unknown type agrees with any.
+fn polymorphic_types_agree(row: &Operator, given: [Option<i64>; 2], guesses: Guesses) -> bool {
+    let given = given.map(|oid| oid.filter(|&oid| !(guesses.text && oid == TEXT)));
+    let element_of = |array: i64| built_in_array_element(array).map(|ty| ty.oid);
+    let mut array_type = None;
+    let mut element_type = None;
+    let mut compatible = vec![];
+    for (slot, given) in [row.left, row.right].into_iter().zip(given) {
+        let Some(given) = given else {
+            continue;
+        };
+        match slot {
+            ANYARRAY if !guesses.types && array_type.is_some_and(|ty| ty != given) => return false,
+            ANYARRAY => array_type = Some(given),
+            ANYELEMENT if !guesses.types && element_type.is_some_and(|ty| ty != given) => {
+                return false
+            }
+            ANYELEMENT => element_type = Some(given),
+            ANYCOMPATIBLE => compatible.push(Some(given)),
+            ANYCOMPATIBLEARRAY => compatible.push(element_of(given)),
+            _ => {}
+        }
+    }
+    if let (Some(array), Some(element)) = (array_type, element_type) {
+        if !guesses.types && element_of(array).is_some_and(|ty| ty != element) {
+            return false;
+        }
+    }
+    select_common_type(&compatible).is_ok()
 }
 
 /// Whether an operand is the text that the engine gives a value of a type it
@@ -1531,6 +1888,22 @@ fn text_is_a_guess(types: &[Option<Checked>]) -> bool {
         .iter()
         .flatten()
         .any(|ty| ty.oid == TEXT && ty.engine.is_some())
+}
+
+/// What the types of the operands of an operator may only be guesses of.
+#[derive(Clone, Copy)]
+struct Guesses {
+    /// An operand is the text of the engine, which may be another type.
+    text: bool,
+    /// An operand has a type of the engine, which stands for several types.
+    types: bool,
+}
+
+fn guesses(types: &[Option<Checked>]) -> Guesses {
+    Guesses {
+        text: text_is_a_guess(types),
+        types: types.iter().flatten().any(|ty| ty.engine.is_some()),
+    }
 }
 
 /// Whether the type is one of the reg types that take the operators of oid.
@@ -1580,7 +1953,7 @@ fn cast_type_of(oid: i64) -> Option<CastType> {
 /// them, and `IMPLICIT_CASTS` for the others.
 fn implicitly_casts(from: i64, to: i64) -> bool {
     from == to
-        || (to == ANYNONARRAY && pg_type_category(from) != Some("A"))
+        || (is_polymorphic(to) && polymorphic_takes(to, Some(from)))
         || casts_implicitly(from, to)
         || matches!(
             (cast_type_of(from), cast_type_of(to)),
@@ -1594,6 +1967,7 @@ const COMPARISONS: [&str; 6] = ["=", "<>", "<", "<=", ">", ">="];
 const NONE: i64 = 0;
 const BOOL: i64 = 16;
 const BYTEA: i64 = 17;
+const CHAR: i64 = 18;
 const INT8: i64 = 20;
 const INT2: i64 = 21;
 const INT4: i64 = 23;
@@ -1610,13 +1984,20 @@ const MACADDR8: i64 = 774;
 const MACADDR: i64 = 829;
 const INET: i64 = 869;
 const DATE: i64 = 1082;
+const TIME: i64 = 1083;
 const TIMESTAMP: i64 = 1114;
 const TIMESTAMPTZ: i64 = 1184;
+const INTERVAL: i64 = 1186;
 const NUMERIC: i64 = 1700;
 const UUID: i64 = 2950;
 const JSONB: i64 = 3802;
 const BPCHAR: i64 = 1042;
 const ANYNONARRAY: i64 = 2776;
+const ANYARRAY: i64 = 2277;
+const ANYELEMENT: i64 = 2283;
+const ANYCOMPATIBLE: i64 = 5077;
+const ANYCOMPATIBLEARRAY: i64 = 5078;
+const ANYCOMPATIBLENONARRAY: i64 = 5079;
 const VARCHAR: i64 = 1043;
 const TEXT_ARRAY: i64 = 1009;
 
@@ -1653,6 +2034,7 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (82, ">=", INT4, INT8, BOOL, 420, 37, false, false),
     (85, "<>", BOOL, BOOL, BOOL, 85, 91, false, false),
     (91, "=", BOOL, BOOL, BOOL, 91, 85, true, true),
+    (92, "=", CHAR, CHAR, BOOL, 92, 630, true, true),
     (93, "=", NAME, NAME, BOOL, 93, 643, true, true),
     (94, "=", INT2, INT2, BOOL, 94, 519, true, true),
     (95, "<", INT2, INT2, BOOL, 520, 524, false, false),
@@ -1671,6 +2053,9 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (263, ">=", TEXT, NAME, BOOL, 256, 261, false, false),
     (264, ">", TEXT, NAME, BOOL, 255, 262, false, false),
     (265, "<>", TEXT, NAME, BOOL, 259, 260, false, false),
+    (349, "||", ANYCOMPATIBLEARRAY, ANYCOMPATIBLE, ANYCOMPATIBLEARRAY, 0, 0, false, false),
+    (374, "||", ANYCOMPATIBLE, ANYCOMPATIBLEARRAY, ANYCOMPATIBLEARRAY, 0, 0, false, false),
+    (375, "||", ANYCOMPATIBLEARRAY, ANYCOMPATIBLEARRAY, ANYCOMPATIBLEARRAY, 0, 0, false, false),
     (410, "=", INT8, INT8, BOOL, 410, 411, true, true),
     (411, "<>", INT8, INT8, BOOL, 411, 410, false, false),
     (412, "<", INT8, INT8, BOOL, 413, 415, false, false),
@@ -1748,6 +2133,11 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (623, ">", FLOAT4, FLOAT4, BOOL, 622, 624, false, false),
     (624, "<=", FLOAT4, FLOAT4, BOOL, 625, 623, false, false),
     (625, ">=", FLOAT4, FLOAT4, BOOL, 624, 622, false, false),
+    (630, "<>", CHAR, CHAR, BOOL, 630, 92, false, false),
+    (631, "<", CHAR, CHAR, BOOL, 633, 634, false, false),
+    (632, "<=", CHAR, CHAR, BOOL, 634, 633, false, false),
+    (633, ">", CHAR, CHAR, BOOL, 631, 632, false, false),
+    (634, ">=", CHAR, CHAR, BOOL, 632, 631, false, false),
     (639, "~", NAME, TEXT, BOOL, 0, 640, false, false),
     (640, "!~", NAME, TEXT, BOOL, 0, 639, false, false),
     (641, "~", TEXT, TEXT, BOOL, 0, 642, false, false),
@@ -1794,6 +2184,14 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1059, "<=", BPCHAR, BPCHAR, BOOL, 1061, 1060, false, false),
     (1060, ">", BPCHAR, BPCHAR, BOOL, 1058, 1059, false, false),
     (1061, ">=", BPCHAR, BPCHAR, BOOL, 1059, 1058, false, false),
+    (1070, "=", ANYARRAY, ANYARRAY, BOOL, 1070, 1071, true, true),
+    (1071, "<>", ANYARRAY, ANYARRAY, BOOL, 1071, 1070, false, false),
+    (1072, "<", ANYARRAY, ANYARRAY, BOOL, 1073, 1075, false, false),
+    (1073, ">", ANYARRAY, ANYARRAY, BOOL, 1072, 1074, false, false),
+    (1074, "<=", ANYARRAY, ANYARRAY, BOOL, 1075, 1073, false, false),
+    (1075, ">=", ANYARRAY, ANYARRAY, BOOL, 1074, 1072, false, false),
+    (1076, "+", DATE, INTERVAL, TIMESTAMP, 2551, 0, false, false),
+    (1077, "-", DATE, INTERVAL, TIMESTAMP, 0, 0, false, false),
     (1093, "=", DATE, DATE, BOOL, 1093, 1094, true, true),
     (1094, "<>", DATE, DATE, BOOL, 1094, 1093, false, false),
     (1095, "<", DATE, DATE, BOOL, 1097, 1098, false, false),
@@ -1803,6 +2201,12 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1099, "-", DATE, DATE, INT4, 0, 0, false, false),
     (1100, "+", DATE, INT4, DATE, 2555, 0, false, false),
     (1101, "-", DATE, INT4, DATE, 0, 0, false, false),
+    (1108, "=", TIME, TIME, BOOL, 1108, 1109, true, true),
+    (1109, "<>", TIME, TIME, BOOL, 1109, 1108, false, false),
+    (1110, "<", TIME, TIME, BOOL, 1112, 1113, false, false),
+    (1111, "<=", TIME, TIME, BOOL, 1113, 1112, false, false),
+    (1112, ">", TIME, TIME, BOOL, 1110, 1111, false, false),
+    (1113, ">=", TIME, TIME, BOOL, 1111, 1110, false, false),
     (1116, "+", FLOAT4, FLOAT8, FLOAT8, 1126, 0, false, false),
     (1117, "-", FLOAT4, FLOAT8, FLOAT8, 0, 0, false, false),
     (1118, "/", FLOAT4, FLOAT8, FLOAT8, 0, 0, false, false),
@@ -1855,6 +2259,24 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1323, "<=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1325, 1324, false, false),
     (1324, ">", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1322, 1323, false, false),
     (1325, ">=", TIMESTAMPTZ, TIMESTAMPTZ, BOOL, 1323, 1322, false, false),
+    (1327, "+", TIMESTAMPTZ, INTERVAL, TIMESTAMPTZ, 2554, 0, false, false),
+    (1328, "-", TIMESTAMPTZ, TIMESTAMPTZ, INTERVAL, 0, 0, false, false),
+    (1329, "-", TIMESTAMPTZ, INTERVAL, TIMESTAMPTZ, 0, 0, false, false),
+    (1330, "=", INTERVAL, INTERVAL, BOOL, 1330, 1331, true, true),
+    (1331, "<>", INTERVAL, INTERVAL, BOOL, 1331, 1330, false, false),
+    (1332, "<", INTERVAL, INTERVAL, BOOL, 1334, 1335, false, false),
+    (1333, "<=", INTERVAL, INTERVAL, BOOL, 1335, 1334, false, false),
+    (1334, ">", INTERVAL, INTERVAL, BOOL, 1332, 1333, false, false),
+    (1335, ">=", INTERVAL, INTERVAL, BOOL, 1333, 1332, false, false),
+    (1336, "-", NONE, INTERVAL, INTERVAL, 0, 0, false, false),
+    (1337, "+", INTERVAL, INTERVAL, INTERVAL, 1337, 0, false, false),
+    (1338, "-", INTERVAL, INTERVAL, INTERVAL, 0, 0, false, false),
+    (1360, "+", DATE, TIME, TIMESTAMP, 1363, 0, false, false),
+    (1363, "+", TIME, DATE, TIMESTAMP, 1360, 0, false, false),
+    (1399, "-", TIME, TIME, INTERVAL, 0, 0, false, false),
+    (1583, "*", INTERVAL, FLOAT8, INTERVAL, 1584, 0, false, false),
+    (1584, "*", FLOAT8, INTERVAL, INTERVAL, 1583, 0, false, false),
+    (1585, "/", INTERVAL, FLOAT8, INTERVAL, 0, 0, false, false),
     (1625, "~~*", NAME, TEXT, BOOL, 0, 1626, false, false),
     (1626, "!~~*", NAME, TEXT, BOOL, 0, 1625, false, false),
     (1627, "~~*", TEXT, TEXT, BOOL, 0, 1628, false, false),
@@ -1875,6 +2297,9 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (1760, "*", NUMERIC, NUMERIC, NUMERIC, 1760, 0, false, false),
     (1761, "/", NUMERIC, NUMERIC, NUMERIC, 0, 0, false, false),
     (1762, "%", NUMERIC, NUMERIC, NUMERIC, 0, 0, false, false),
+    (1800, "+", TIME, INTERVAL, TIME, 1849, 0, false, false),
+    (1801, "-", TIME, INTERVAL, TIME, 0, 0, false, false),
+    (1849, "+", INTERVAL, TIME, TIME, 1800, 0, false, false),
     (1862, "=", INT2, INT8, BOOL, 1868, 1863, true, true),
     (1863, "<>", INT2, INT8, BOOL, 1869, 1862, false, false),
     (1864, "<", INT2, INT8, BOOL, 1871, 1867, false, false),
@@ -1923,6 +2348,9 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (2063, "<=", TIMESTAMP, TIMESTAMP, BOOL, 2065, 2064, false, false),
     (2064, ">", TIMESTAMP, TIMESTAMP, BOOL, 2062, 2063, false, false),
     (2065, ">=", TIMESTAMP, TIMESTAMP, BOOL, 2063, 2062, false, false),
+    (2066, "+", TIMESTAMP, INTERVAL, TIMESTAMP, 2553, 0, false, false),
+    (2067, "-", TIMESTAMP, TIMESTAMP, INTERVAL, 0, 0, false, false),
+    (2068, "-", TIMESTAMP, INTERVAL, TIMESTAMP, 0, 0, false, false),
     (2345, "<", DATE, TIMESTAMP, BOOL, 2375, 2348, false, false),
     (2346, "<=", DATE, TIMESTAMP, BOOL, 2374, 2349, false, false),
     (2347, "=", DATE, TIMESTAMP, BOOL, 2373, 2350, true, false),
@@ -1959,7 +2387,13 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (2543, ">=", TIMESTAMPTZ, TIMESTAMP, BOOL, 2535, 2540, false, false),
     (2544, ">", TIMESTAMPTZ, TIMESTAMP, BOOL, 2534, 2541, false, false),
     (2545, "<>", TIMESTAMPTZ, TIMESTAMP, BOOL, 2539, 2542, false, false),
+    (2551, "+", INTERVAL, DATE, TIMESTAMP, 1076, 0, false, false),
+    (2553, "+", INTERVAL, TIMESTAMP, TIMESTAMP, 2066, 0, false, false),
+    (2554, "+", INTERVAL, TIMESTAMPTZ, TIMESTAMPTZ, 1327, 0, false, false),
     (2555, "+", INT4, DATE, DATE, 1100, 0, false, false),
+    (2750, "&&", ANYARRAY, ANYARRAY, BOOL, 2750, 0, false, false),
+    (2751, "@>", ANYARRAY, ANYARRAY, BOOL, 2752, 0, false, false),
+    (2752, "<@", ANYARRAY, ANYARRAY, BOOL, 2751, 0, false, false),
     (2779, "||", TEXT, ANYNONARRAY, TEXT, 0, 0, false, false),
     (2780, "||", ANYNONARRAY, TEXT, TEXT, 0, 0, false, false),
     (2972, "=", UUID, UUID, BOOL, 2972, 2973, true, true),
@@ -1974,6 +2408,7 @@ pub(crate) const OPERATORS: &[Operator] = operators![
     (3243, ">", JSONB, JSONB, BOOL, 3242, 3244, false, false),
     (3244, "<=", JSONB, JSONB, BOOL, 3245, 3243, false, false),
     (3245, ">=", JSONB, JSONB, BOOL, 3244, 3242, false, false),
+    (3284, "||", JSONB, JSONB, JSONB, 0, 0, false, false),
     (3285, "-", JSONB, TEXT, JSONB, 0, 0, false, false),
     (3286, "-", JSONB, INT4, JSONB, 0, 0, false, false),
     (2634, "~", NONE, INET, INET, 0, 0, false, false),
@@ -2189,6 +2624,158 @@ mod tests {
             let error = choose_operator(refused.0, &refused.1).expect_err("no row takes these");
             assert!(error.to_string().contains("operator does not exist"));
         }
+    }
+
+    #[test]
+    fn an_interval_is_computed_by_the_functions_of_its_rows() {
+        let integer = || engine(EngineType::Integer);
+        let function = |op: &str, operands: &[OperandType]| {
+            let Ok(OperatorChoice::Chosen(chosen)) = choose_operator(op, operands) else {
+                return None;
+            };
+            let function = chosen.function?;
+            Some((chosen.id, function.name, function.result.name))
+        };
+        let expected =
+            |id, name: &str, result: &str| Some((id, name.to_string(), result.to_string()));
+        let interval = || registered("interval");
+        assert_eq!(
+            function("+", &[interval(), interval()]),
+            expected(1337, "interval_pl", "interval")
+        );
+        assert_eq!(
+            function("-", &[interval()]),
+            expected(1336, "interval_um", "interval")
+        );
+        assert_eq!(
+            function("*", &[interval(), integer()]),
+            expected(1583, "interval_mul", "interval")
+        );
+        assert_eq!(
+            function("*", &[registered("float8"), interval()]),
+            expected(1584, "mul_d_interval", "interval")
+        );
+        assert_eq!(
+            function("+", &[registered("timestamptz"), interval()]),
+            expected(1327, "timestamptz_pl_interval", "timestamptz")
+        );
+        assert_eq!(
+            function("+", &[interval(), registered("date")]),
+            expected(2551, "interval_pl_date", "timestamp")
+        );
+        assert_eq!(
+            function("-", &[registered("timestamp"), registered("timestamptz")]),
+            expected(1328, "timestamptz_mi", "interval")
+        );
+        for refused in [
+            ("*", [interval(), interval()]),
+            ("+", [interval(), integer()]),
+            ("-", [interval(), registered("date")]),
+        ] {
+            let error = choose_operator(refused.0, &refused.1).expect_err("no row takes these");
+            assert!(error.to_string().contains("operator does not exist"));
+        }
+    }
+
+    #[test]
+    fn an_untyped_literal_next_to_a_time_type_is_resolved_as_postgres_resolves_it() {
+        let literal = || OperandType::StringLiteral("1 day".to_string());
+        let choice = |op: &str, operands: &[OperandType]| {
+            choose_operator(op, operands).map(|choice| match choice {
+                OperatorChoice::Chosen(chosen) => Some((
+                    chosen.id,
+                    chosen
+                        .operands
+                        .iter()
+                        .map(|operand| operand.name.clone())
+                        .collect::<Vec<_>>(),
+                    chosen.cast_operands,
+                )),
+                OperatorChoice::LeftToTheEngine => None,
+            })
+        };
+        let names = |left: &str, right: &str| vec![left.to_string(), right.to_string()];
+        assert_eq!(
+            choice("+", &[registered("timestamp"), literal()]).unwrap(),
+            Some((2066, names("timestamp", "interval"), vec![false, true]))
+        );
+        assert_eq!(
+            choice("+", &[literal(), registered("timestamptz")]).unwrap(),
+            Some((2554, names("interval", "timestamptz"), vec![true, false]))
+        );
+        assert_eq!(
+            choice("-", &[registered("timestamp"), literal()]).unwrap(),
+            Some((2067, names("timestamp", "timestamp"), vec![false, true]))
+        );
+        assert_eq!(
+            choice("*", &[registered("interval"), literal()]).unwrap(),
+            Some((1583, names("interval", "float8"), vec![false, true]))
+        );
+        let error = choice("+", &[registered("date"), literal()]).expect_err("two rows take it");
+        assert!(error
+            .to_string()
+            .contains("operator is not unique: date + unknown"));
+    }
+
+    #[test]
+    fn a_time_casts_to_an_interval_where_no_row_takes_it() {
+        let integer = || engine(EngineType::Integer);
+        let time = || registered("time");
+        let interval = || registered("interval");
+        let chosen = |op: &str, operands: &[OperandType]| match choose_operator(op, operands) {
+            Ok(OperatorChoice::Chosen(chosen)) => {
+                let mut casts = chosen.cast_operands;
+                casts.resize(chosen.operands.len(), false);
+                (
+                    chosen.id,
+                    chosen.function.map(|function| function.name),
+                    casts,
+                )
+            }
+            _ => panic!("a row takes {op}"),
+        };
+        assert_eq!(
+            chosen("+", &[time(), interval()]),
+            (
+                1800,
+                Some("time_pl_interval".to_string()),
+                vec![false, false]
+            )
+        );
+        assert_eq!(
+            chosen("-", &[time(), time()]),
+            (1399, Some("time_mi_time".to_string()), vec![false, false])
+        );
+        assert_eq!(
+            chosen("+", &[registered("date"), time()]),
+            (1360, Some("datetime_pl".to_string()), vec![false, false])
+        );
+        assert_eq!(
+            chosen("=", &[time(), interval()]),
+            (1330, None, vec![true, false])
+        );
+        assert_eq!(
+            chosen("*", &[time(), integer()]),
+            (1583, Some("interval_mul".to_string()), vec![true, false])
+        );
+        assert_eq!(
+            chosen("-", &[time()]),
+            (1336, Some("interval_um".to_string()), vec![true])
+        );
+        assert_eq!(
+            chosen("-", &[registered("date"), time()]),
+            (
+                1077,
+                Some("date_mi_interval".to_string()),
+                vec![false, true]
+            )
+        );
+        let error = choose_operator("+", &[time(), time()]).expect_err("two rows take it");
+        assert!(error
+            .to_string()
+            .contains("operator is not unique: time without time zone + time without time zone"));
+        let error = choose_operator("+", &[time(), integer()]).expect_err("no row takes it");
+        assert!(error.to_string().contains("operator does not exist"));
     }
 
     #[test]

@@ -8,11 +8,15 @@ use turso_core::dialect::{
 use turso_core::function::{AggFunc, Func, ResultType, ReturnType, ScalarFunc, WindowFunc};
 use turso_core::schema::{Schema, TypeDef};
 use turso_core::sync::Arc;
+use turso_core::{Numeric, Value};
+use turso_pg_parser::role_keyword::RoleKeyword;
 
 /// The type of `expr`. `expr` has no parentheses, unary plus or COLLATE around it.
 pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     match expr {
-        ast::Expr::Literal(literal) => literal_type(literal),
+        ast::Expr::Literal(literal) => literal_type(literal, typer),
+        ast::Expr::TypedConst { ty, .. } => registered_type_of(ty.id, typer),
+        ast::Expr::TypedCall { result, .. } => registered_type_of(*result, typer),
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -30,7 +34,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             ..
         } => cast_type(type_name, typer.schema()),
         ast::Expr::Unary(op, inner) => match op {
-            ast::UnaryOperator::Not => ExprType::Builtin(BuiltinType::Boolean),
+            ast::UnaryOperator::Not => registered(typer, "bool"),
             ast::UnaryOperator::BitwiseNot => {
                 custom_operator_type(expr, &[typer.type_of(inner)], typer)
                     .unwrap_or(ExprType::Builtin(BuiltinType::Integer))
@@ -93,7 +97,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         | ast::Expr::SubqueryResult {
             query_type: ast::SubqueryType::Exists { .. } | ast::SubqueryType::In { .. },
             ..
-        } => ExprType::Builtin(BuiltinType::Boolean),
+        } => registered(typer, "bool"),
         // `x REGEXP p` calls regexp(p, x), which an extension may define.
         ast::Expr::Like {
             op: ast::LikeOperator::Regexp,
@@ -139,19 +143,51 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
     }
 }
 
-fn literal_type(literal: &ast::Literal) -> ExprType {
+fn literal_type(literal: &ast::Literal, typer: &ExprTyper) -> ExprType {
     match literal {
         ast::Literal::Null => ExprType::Null,
         ast::Literal::String(_) => ExprType::Untyped,
-        ast::Literal::Blob(_) => ExprType::Builtin(BuiltinType::Blob),
-        ast::Literal::True | ast::Literal::False => ExprType::Builtin(BuiltinType::Boolean),
-        _ => match literal_default_value(literal).map(|v| v.value_type()) {
-            Ok(turso_core::types::ValueType::Integer) => ExprType::Builtin(BuiltinType::Integer),
-            Ok(turso_core::types::ValueType::Float) => ExprType::Builtin(BuiltinType::Decimal),
-            Ok(turso_core::types::ValueType::Text) => ExprType::Builtin(BuiltinType::Text),
-            _ => ExprType::Builtin(BuiltinType::Any),
+        ast::Literal::Blob(_) => registered(typer, "bytea"),
+        ast::Literal::True | ast::Literal::False => registered(typer, "bool"),
+        ast::Literal::Numeric(_) => match literal_default_value(literal) {
+            Ok(Value::Numeric(Numeric::Integer(value))) => registered(
+                typer,
+                if i32::try_from(value).is_ok() {
+                    "int4"
+                } else {
+                    "int8"
+                },
+            ),
+            _ => registered(typer, "numeric"),
         },
+        ast::Literal::CurrentDate => registered(typer, "date"),
+        ast::Literal::CurrentTimestamp => registered(typer, "timestamptz"),
+        // FIXME(pg-aggregate-argument-cast): PostgreSQL gives a role keyword
+        // the type name (transformSQLValueFunction in parse_expr.c). tursopg
+        // gives it text, the type that the functions that ran these keywords
+        // returned, because a call that casts an argument of type name to
+        // text fails inside an aggregate, such as sum(length(n)) for a name
+        // column. The type name replaces text when that call works.
+        ast::Literal::Keyword(word) if RoleKeyword::from_word(word).is_some() => {
+            ExprType::Builtin(BuiltinType::Text)
+        }
+        ast::Literal::CurrentTime | ast::Literal::Keyword(_) => ExprType::Unknown,
     }
+}
+
+/// The engine's type for pg_type oid `ty`, looked up by its typname.
+// FIXME(pg-catalog): exists only because the hand-written type_of still runs on
+// typed nodes and the schema registers types by name. Remove it with type_of
+// once the typer types every node.
+fn registered_type_of(ty: ast::TypeId, typer: &ExprTyper) -> ExprType {
+    let row = turso_pg_catalog::PgType::by_oid(ty.0).expect("the typer gives only pg_type oids");
+    registered(typer, row.typname)
+}
+
+fn registered(typer: &ExprTyper, name: &str) -> ExprType {
+    typer
+        .registered_type(name)
+        .unwrap_or_else(|| panic!("the schema registers {name}"))
 }
 
 fn binary_type(
@@ -193,7 +229,7 @@ fn binary_type(
         | Operator::And
         | Operator::Or
         | Operator::ArrayContains
-        | Operator::ArrayOverlap => ExprType::Builtin(BuiltinType::Boolean),
+        | Operator::ArrayOverlap => registered(typer, "bool"),
         // `||` joins arrays when either side is an array.
         Operator::Concat => {
             let types = [typer.type_of(lhs), typer.type_of(rhs)];
@@ -250,6 +286,7 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -
         Func::Scalar(ScalarFunc::StringToArray) => {
             ExprType::array(ExprType::Builtin(BuiltinType::Text), 1)
         }
+        Func::Scalar(ScalarFunc::Record) => typer.record_type(args),
         Func::Agg(AggFunc::ArrayAgg) => ExprType::array(
             args.first()
                 .map_or(ExprType::Builtin(BuiltinType::Any), |arg| {
@@ -354,7 +391,7 @@ fn declared_return_type(
 ) -> ExprType {
     match return_type {
         ReturnType::Integer => ExprType::Builtin(BuiltinType::Integer),
-        ReturnType::Boolean => ExprType::Builtin(BuiltinType::Boolean),
+        ReturnType::Boolean => registered(typer, "bool"),
         ReturnType::Real => ExprType::Builtin(BuiltinType::Real),
         ReturnType::Text => ExprType::Builtin(BuiltinType::Text),
         ReturnType::Blob => ExprType::Builtin(BuiltinType::Blob),
@@ -442,8 +479,10 @@ fn common_element_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
 fn common_scalar_type(a: ExprType, b: ExprType, schema: &Schema) -> ExprType {
     use BuiltinType::{Decimal, Integer, Numeric, Real, Text};
     match (a, b) {
-        (ExprType::Unknown | ExprType::RowValue, _)
-        | (_, ExprType::Unknown | ExprType::RowValue) => ExprType::Unknown,
+        (ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }, _)
+        | (_, ExprType::Unknown | ExprType::RowValue | ExprType::Record { .. }) => {
+            ExprType::Unknown
+        }
         (ExprType::NotKnownYet, _) | (_, ExprType::NotKnownYet) => ExprType::NotKnownYet,
         (ExprType::Untyped, ExprType::Untyped) => ExprType::Untyped,
         (
@@ -543,7 +582,8 @@ fn negated_type(ty: ExprType) -> ExprType {
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue => arithmetic_type(
+        | ExprType::RowValue
+        | ExprType::Record { .. } => arithmetic_type(
             &ExprType::Builtin(BuiltinType::Integer),
             &sqlite_operand_type(ty),
         ),
@@ -582,7 +622,10 @@ fn arithmetic_type(lhs: &ExprType, rhs: &ExprType) -> ExprType {
     let has_no_number_type = |ty: &ExprType| {
         matches!(
             ty,
-            ExprType::Array { .. } | ExprType::RowValue | ExprType::Unknown
+            ExprType::Array { .. }
+                | ExprType::RowValue
+                | ExprType::Record { .. }
+                | ExprType::Unknown
         )
     };
     if has_no_number_type(lhs) || has_no_number_type(rhs) {
@@ -619,7 +662,8 @@ fn operand_type(ty: ExprType, custom_type: impl FnOnce(&TypeDef) -> ExprType) ->
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue => ty,
+        | ExprType::RowValue
+        | ExprType::Record { .. } => ty,
     }
 }
 
@@ -633,7 +677,8 @@ fn stored_type_unless_exact_numbers(ty: ExprType) -> ExprType {
         | ExprType::Null
         | ExprType::Unknown
         | ExprType::NotKnownYet
-        | ExprType::RowValue => ty,
+        | ExprType::RowValue
+        | ExprType::Record { .. } => ty,
     }
 }
 
