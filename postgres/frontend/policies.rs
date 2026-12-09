@@ -205,14 +205,10 @@ pub(crate) fn emit_create_policy(
         };
         let stored = stored_condition(expr, sql);
         let Some((read_back, _)) = parse_stored_condition(&stored) else {
-            return Err(sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!(
-                    "the conditions of policy \"{}\" cannot be stored",
-                    policy.name
-                ),
-                None,
-            ));
+            return Err(crate::error::not_supported(format!(
+                "storing the conditions of policy \"{}\"",
+                policy.name
+            )));
         };
         // The stored text can parse to a tree that is not the tree the
         // statement compiled. The session uses the tree that a later load
