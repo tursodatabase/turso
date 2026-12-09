@@ -1,3 +1,5 @@
+use turso_ast as ast;
+
 /// The system catalog rows the typer reads.
 pub trait Catalog {
     /// The oid of the type that the written type name `name` stands for.
@@ -16,6 +18,14 @@ pub trait Catalog {
 
     /// The pg_proc row `oid`.
     fn function(&self, oid: u32) -> Option<FunctionRow>;
+
+    /// The engine's comparison operator that gives the same result as
+    /// pg_operator row `operator`, from the btree strategy in pg_amop of the
+    /// row or, for `<>`, of its negator.
+    /// None when the engine does not order values as the operator's btree
+    /// operator family does, because the optimizer then seeks an index
+    /// with the engine's order.
+    fn comparison(&self, operator: u32) -> Option<ast::Operator>;
 }
 
 /// The pg_proc columns the typer reads.
@@ -30,6 +40,8 @@ pub struct FunctionRow {
 /// The pg_operator columns the typer reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OperatorRow {
+    /// `oid`.
+    pub oid: u32,
     /// `oprcode`: the function that implements the operator.
     pub function: u32,
     /// `oprresult`: the result type.

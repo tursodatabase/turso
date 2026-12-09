@@ -780,6 +780,12 @@ pub enum Expr {
         args: Vec<Box<Expr>>,
         /// The result type. PostgreSQL keeps no modifier for it.
         result: TypeId,
+        /// The engine's comparison operator that gives the same result as
+        /// the call on its two arguments, or None. The optimizer uses a call
+        /// with a comparison as that operator, for example to seek an index.
+        /// PostgreSQL's planner finds it from the operator of an OpExpr in
+        /// pg_amop.
+        comparison: Option<Operator>,
     },
 }
 

@@ -316,6 +316,7 @@ impl DialectTyping for TestDialect {
                 function,
                 args: vec![left.clone(), Box::new(constant)],
                 result: ty.id,
+                comparison: None,
             };
             Ok(turso_core::WalkControl::SkipChildren)
         })?;
@@ -327,6 +328,7 @@ impl DialectTyping for TestDialect {
         FunctionInfo {
             strict: true,
             volatility: Volatility::Immutable,
+            leakproof: false,
         }
     }
 

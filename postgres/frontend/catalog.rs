@@ -788,6 +788,7 @@ impl DialectTyping for PostgresDialect {
             .expect("the function of a typed call is a pg_proc row");
         FunctionInfo {
             strict: row.proisstrict,
+            leakproof: row.proleakproof,
             volatility: match row.provolatile {
                 'i' => Volatility::Immutable,
                 's' => Volatility::Stable,

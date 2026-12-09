@@ -195,11 +195,11 @@ fn column_of_a_type_that_tursopg_does_not_have_is_refused() {
 }
 
 /// PostgreSQL types each operator from its operands only, so an operator
-/// that the typer types runs its function also under one that it can't
-/// type, such as a comparison.
+/// that the typer types runs its function also under a node that it can't
+/// type, such as IS NOT NULL.
 #[test]
-fn typed_operator_under_an_untyped_comparison_runs_its_function() {
-    assert_typed(&connect(), "SELECT n::int4 * 2 > 4 FROM t");
+fn typed_operator_under_an_untyped_node_runs_its_function() {
+    assert_typed(&connect(), "SELECT n::int4 * 2 IS NOT NULL FROM t");
 }
 
 /// An index on `n * 2` holds the typed call of int4mul, so a WHERE term must
@@ -259,4 +259,104 @@ fn strict_typing_refuses_a_part_that_the_typer_cant_type() {
         assert!(error.to_string().contains(part), "{sql}: {error}");
         fallback.execute(sql).unwrap();
     }
+}
+
+/// The plan of `sql` on tables t (n int4) and u (k bigint, m int2), with an
+/// index on t.n and on u.k.
+fn plan_with_indexes(sql: &str) -> Vec<String> {
+    let conn = connect();
+    conn.execute("CREATE TABLE u (k bigint, m int2)").unwrap();
+    conn.execute("CREATE INDEX u_k ON u (k)").unwrap();
+    conn.execute("CREATE INDEX t_n ON t (n)").unwrap();
+    program(&conn, sql)
+}
+
+/// A typed integer comparison runs the function of its pg_operator row.
+#[test]
+fn typed_integer_comparison_runs_its_function() {
+    let conn = connect();
+    conn.execute("CREATE TABLE u (k bigint, m int2)").unwrap();
+    let calls = function_calls(&conn, "SELECT m FROM u WHERE m = 70000");
+    assert_eq!(calls.len(), 1, "{calls:#?}");
+    assert!(calls[0].contains("int24eq"), "{calls:#?}");
+}
+
+/// The optimizer uses a typed comparison as the comparison of its btree
+/// strategy (pg_amop): it seeks an index for it and runs no function.
+#[test]
+fn typed_comparison_seeks_an_index() {
+    for (sql, seek) in [
+        ("SELECT k FROM u WHERE k = 5", "SeekGE"),
+        ("SELECT k FROM u WHERE 5 = k", "SeekGE"),
+        ("SELECT k FROM u WHERE k < 3", "IdxGE"),
+        ("SELECT t.n FROM t JOIN u ON u.k = t.n", "SeekGE"),
+    ] {
+        let program = plan_with_indexes(sql);
+        assert!(
+            program.iter().any(|insn| insn.starts_with(seek)),
+            "{sql}: {program:#?}"
+        );
+        assert!(
+            !program.iter().any(|insn| insn.starts_with("Function")),
+            "{sql}: {program:#?}"
+        );
+    }
+}
+
+/// int24eq never fails (pg_proc.proleakproof), so EXISTS with a typed `=`
+/// between an inner and an outer column becomes a semi-join, which builds
+/// an automatic index on u.m.
+#[test]
+fn exists_with_a_typed_comparison_becomes_a_semi_join() {
+    let program =
+        plan_with_indexes("SELECT n FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.m = t.n)");
+    assert!(
+        program.iter().any(|insn| insn.starts_with("OpenAutoindex")),
+        "{program:#?}"
+    );
+}
+
+/// The OR-to-IN rewrite reads a typed `=`, so `k = 1 OR k = 2` becomes
+/// `k IN (1, 2)`: one loop over an ephemeral table of the values, which
+/// seeks the index for each, and no RowSet of two seeks' rowids.
+#[test]
+fn or_of_typed_equalities_becomes_an_in_list() {
+    let sql = "SELECT k FROM u WHERE k = 1 OR k = 2";
+    let program = plan_with_indexes(sql);
+    assert!(
+        program.iter().any(|insn| insn.starts_with("OpenEphemeral")),
+        "{sql}: {program:#?}"
+    );
+    assert!(
+        !program.iter().any(|insn| insn.starts_with("RowSet")),
+        "{sql}: {program:#?}"
+    );
+}
+
+/// A typed `<>` records `!=`, the negation of its negator `=`, so EXISTS with
+/// it becomes a semi-join: a nested loop with no subroutine for the subquery.
+#[test]
+fn exists_with_a_typed_not_equals_becomes_a_semi_join() {
+    let sql = "SELECT n FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.m <> t.n)";
+    let program = plan_with_indexes(sql);
+    assert!(
+        !program.iter().any(|insn| insn.starts_with("BeginSubrtn")),
+        "{sql}: {program:#?}"
+    );
+}
+
+/// A typed `k = 5` is NULL for a NULL k, so it proves `k IS NOT NULL`, the
+/// WHERE of a partial index, and the query seeks that index.
+#[test]
+fn typed_comparison_proves_a_partial_index_is_not_null() {
+    let conn = connect();
+    conn.execute("CREATE TABLE u (k bigint)").unwrap();
+    conn.execute("CREATE INDEX u_k ON u (k) WHERE k IS NOT NULL")
+        .unwrap();
+    let sql = "SELECT k FROM u WHERE k = 5";
+    let program = program(&conn, sql);
+    assert!(
+        program.iter().any(|insn| insn.starts_with("SeekGE")),
+        "{sql}: {program:#?}"
+    );
 }

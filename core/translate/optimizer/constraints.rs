@@ -1787,6 +1787,16 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
             rhs,
         ) => implies(rhs, true) || implies(lhs, true),
 
+        // A typed call with a comparison gives the same result as that
+        // comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`), which is NULL when an
+        // input is NULL.
+        ast::Expr::TypedCall {
+            function: _function,
+            args,
+            result: _result,
+            comparison: Some(_comparison),
+        } => args.iter().any(|arg| implies(arg, true)),
+
         // These are also NULL when an input is NULL, and they are TRUE only
         // when both inputs are TRUE.
         ast::Expr::Binary(lhs, Multiply | Modulus | BitwiseAnd | Divide, rhs) => {
