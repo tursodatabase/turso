@@ -65,6 +65,7 @@ pub use builtin_catalog::{
 pub use float_out::{float4_text, float8_text, float_numeric_text};
 pub use generated::*;
 pub use pinned::PinRule;
+pub use text_out::push_array;
 
 /// Whether the object with the oid `oid` in the catalog with the oid
 /// `catalog` is pinned: PostgreSQL refuses to drop it, because the system

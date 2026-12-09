@@ -1,16 +1,15 @@
 # CREATE FUNCTION, CREATE PROCEDURE and the statements around them.
 #
-# tursopg does not support functions yet. When PostgreSQL rejects a
-# statement, tursopg gives the same error. Otherwise tursopg names the first
-# feature it does not support. Each gap test has a `@compat-gap` label; when tursopg
-# gives the PostgreSQL answer the tursopg run fails with "gap fixed", and then
-# you delete `@compat-gap` and the `expect @tursopg` block.
+# tursopg supports functions in the SQL language whose body is one SELECT of
+# one expression. When PostgreSQL rejects a statement, tursopg gives the same
+# error. Otherwise tursopg names the first feature it does not support. Each
+# gap test has a `@compat-gap` label; when tursopg gives the PostgreSQL answer
+# the tursopg run fails with "gap fixed", and then you delete `@compat-gap`
+# and the `expect @tursopg` block.
 
 @database :memory:
 
-# A plain SQL function, which is the first kind of function tursopg will
-# support.
-@compat-gap "syntax:create-function"
+# A plain SQL function.
 test sql-function {
     CREATE FUNCTION one() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT one();
@@ -18,12 +17,7 @@ test sql-function {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test sql-function-with-parameter {
     CREATE FUNCTION add_one(int) RETURNS int AS $$ SELECT $1 + 1 $$ LANGUAGE sql;
     SELECT add_one(41);
@@ -31,12 +25,7 @@ test sql-function-with-parameter {
 expect {
     42
 }
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test sql-function-in-public-schema {
     CREATE FUNCTION public.one() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT public.one();
@@ -44,12 +33,7 @@ test sql-function-in-public-schema {
 expect {
     1
 }
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test sql-function-in-other-schema {
     CREATE SCHEMA app;
     CREATE FUNCTION app.one() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
@@ -57,10 +41,6 @@ test sql-function-in-other-schema {
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a schema-qualified function name is not supported
 }
 
 test sql-function-in-missing-schema {
@@ -71,17 +51,12 @@ expect error {
     schema "nosuch" does not exist
 }
 
-@compat-gap "syntax:create-function"
 test create-or-replace-function {
     CREATE OR REPLACE FUNCTION one() RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT one();
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE OR REPLACE FUNCTION is not supported
 }
 
 @compat-gap "syntax:create-procedure"
@@ -142,17 +117,12 @@ expect error {
 
 # Function bodies
 
-@compat-gap "syntax:create-function"
 test single-quoted-function-body {
     CREATE FUNCTION one() RETURNS int AS 'SELECT 1' LANGUAGE sql;
     SELECT one();
 }
 expect {
     1
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a function body that is not dollar-quoted is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -309,17 +279,12 @@ expect error {
     cannot determine result data type
 }
 
-@compat-gap "syntax:create-function"
 test named-parameter {
     CREATE FUNCTION add_one(x int) RETURNS int AS $$ SELECT x + 1 $$ LANGUAGE sql;
     SELECT add_one(41);
 }
 expect {
     42
-}
-@sqlstate 0A000
-expect @tursopg error {
-    a named function parameter is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -438,18 +403,13 @@ expect error {
     type nosuch does not exist
 }
 
-@compat-gap "syntax:create-function"
 test range-parameter {
     CREATE FUNCTION f(int4range) RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {
-    CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
+@compat-gap "type:pg_lsn"
 test pg-lsn-result {
     CREATE FUNCTION f() RETURNS pg_lsn AS $$ SELECT '0/0'::pg_lsn $$ LANGUAGE sql;
 }
@@ -457,7 +417,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    CREATE FUNCTION is not supported
+    casts of type pg_lsn are not supported
 }
 
 test missing-qualified-parameter-type {
@@ -665,7 +625,6 @@ expect error {
 
 # Options
 
-@compat-gap "syntax:create-function"
 test immutable-function {
     CREATE FUNCTION one() RETURNS int IMMUTABLE AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT provolatile FROM pg_proc WHERE proname = 'one';
@@ -673,12 +632,7 @@ test immutable-function {
 expect {
     i
 }
-@sqlstate 0A000
-expect @tursopg error {
-    IMMUTABLE in CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test stable-function {
     CREATE FUNCTION one() RETURNS int STABLE AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT provolatile FROM pg_proc WHERE proname = 'one';
@@ -686,22 +640,13 @@ test stable-function {
 expect {
     s
 }
-@sqlstate 0A000
-expect @tursopg error {
-    STABLE in CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test volatile-function {
     CREATE FUNCTION one() RETURNS int VOLATILE AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT provolatile FROM pg_proc WHERE proname = 'one';
 }
 expect {
     v
-}
-@sqlstate 0A000
-expect @tursopg error {
-    VOLATILE in CREATE FUNCTION is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -717,7 +662,6 @@ expect @tursopg error {
     WINDOW in CREATE FUNCTION is not supported
 }
 
-@compat-gap "syntax:create-function"
 test leakproof-function {
     CREATE FUNCTION one() RETURNS int LEAKPROOF AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT proleakproof FROM pg_proc WHERE proname = 'one';
@@ -725,22 +669,13 @@ test leakproof-function {
 expect {
     t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LEAKPROOF in CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test not-leakproof-function {
     CREATE FUNCTION one() RETURNS int NOT LEAKPROOF AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT proleakproof FROM pg_proc WHERE proname = 'one';
 }
 expect {
     f
-}
-@sqlstate 0A000
-expect @tursopg error {
-    NOT LEAKPROOF in CREATE FUNCTION is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -756,7 +691,6 @@ expect @tursopg error {
     SECURITY DEFINER in CREATE FUNCTION is not supported
 }
 
-@compat-gap "syntax:create-function"
 test security-invoker-function {
     CREATE FUNCTION one() RETURNS int EXTERNAL SECURITY INVOKER AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT prosecdef FROM pg_proc WHERE proname = 'one';
@@ -764,12 +698,7 @@ test security-invoker-function {
 expect {
     f
 }
-@sqlstate 0A000
-expect @tursopg error {
-    SECURITY INVOKER in CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test called-on-null-input-function {
     CREATE FUNCTION one() RETURNS int CALLED ON NULL INPUT AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT proisstrict FROM pg_proc WHERE proname = 'one';
@@ -777,13 +706,8 @@ test called-on-null-input-function {
 expect {
     f
 }
-@sqlstate 0A000
-expect @tursopg error {
-    CALLED ON NULL INPUT in CREATE FUNCTION is not supported
-}
 
 # RETURNS NULL ON NULL INPUT is another spelling of STRICT.
-@compat-gap "syntax:create-function"
 test returns-null-on-null-input-function {
     CREATE FUNCTION one() RETURNS int RETURNS NULL ON NULL INPUT AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT proisstrict FROM pg_proc WHERE proname = 'one';
@@ -791,12 +715,53 @@ test returns-null-on-null-input-function {
 expect {
     t
 }
-@sqlstate 0A000
-expect @tursopg error {
-    STRICT in CREATE FUNCTION is not supported
+
+test parallel-function-with-an-unknown-word-errors {
+    CREATE FUNCTION one() RETURNS int PARALLEL foo AS $$ SELECT 1 $$ LANGUAGE sql;
+}
+@sqlstate 42601
+expect error {
+    parameter "parallel" must be SAFE, RESTRICTED, or UNSAFE
 }
 
-@compat-gap "syntax:create-function"
+# PostgreSQL reads the PARALLEL option before it looks for the language.
+test parallel-function-with-an-unknown-word-and-a-language-that-does-not-exist-errors {
+    CREATE FUNCTION one() RETURNS int PARALLEL foo AS $$ SELECT 1 $$ LANGUAGE nolang;
+}
+@sqlstate 42601
+expect error {
+    parameter "parallel" must be SAFE, RESTRICTED, or UNSAFE
+}
+
+test parallel-function-with-each-word {
+    CREATE FUNCTION one() RETURNS int PARALLEL SAFE AS $$ SELECT 1 $$ LANGUAGE sql;
+    CREATE FUNCTION two() RETURNS int PARALLEL RESTRICTED AS $$ SELECT 2 $$ LANGUAGE sql;
+    CREATE FUNCTION three() RETURNS int PARALLEL UNSAFE AS $$ SELECT 3 $$ LANGUAGE sql;
+    SELECT proname, proparallel FROM pg_proc WHERE proname IN ('one', 'two', 'three') ORDER BY proname;
+}
+expect {
+    one|s
+    three|u
+    two|r
+}
+
+test function-with-100-parameters {
+    CREATE FUNCTION many(p0 int, p1 int, p2 int, p3 int, p4 int, p5 int, p6 int, p7 int, p8 int, p9 int, p10 int, p11 int, p12 int, p13 int, p14 int, p15 int, p16 int, p17 int, p18 int, p19 int, p20 int, p21 int, p22 int, p23 int, p24 int, p25 int, p26 int, p27 int, p28 int, p29 int, p30 int, p31 int, p32 int, p33 int, p34 int, p35 int, p36 int, p37 int, p38 int, p39 int, p40 int, p41 int, p42 int, p43 int, p44 int, p45 int, p46 int, p47 int, p48 int, p49 int, p50 int, p51 int, p52 int, p53 int, p54 int, p55 int, p56 int, p57 int, p58 int, p59 int, p60 int, p61 int, p62 int, p63 int, p64 int, p65 int, p66 int, p67 int, p68 int, p69 int, p70 int, p71 int, p72 int, p73 int, p74 int, p75 int, p76 int, p77 int, p78 int, p79 int, p80 int, p81 int, p82 int, p83 int, p84 int, p85 int, p86 int, p87 int, p88 int, p89 int, p90 int, p91 int, p92 int, p93 int, p94 int, p95 int, p96 int, p97 int, p98 int, p99 int) RETURNS int LANGUAGE sql AS 'SELECT p0 + p99';
+    SELECT pronargs FROM pg_proc WHERE proname = 'many';
+}
+expect {
+    100
+}
+
+# PostgreSQL counts the parameters before it checks the body.
+test function-with-101-parameters-errors {
+    CREATE FUNCTION many(p0 int, p1 int, p2 int, p3 int, p4 int, p5 int, p6 int, p7 int, p8 int, p9 int, p10 int, p11 int, p12 int, p13 int, p14 int, p15 int, p16 int, p17 int, p18 int, p19 int, p20 int, p21 int, p22 int, p23 int, p24 int, p25 int, p26 int, p27 int, p28 int, p29 int, p30 int, p31 int, p32 int, p33 int, p34 int, p35 int, p36 int, p37 int, p38 int, p39 int, p40 int, p41 int, p42 int, p43 int, p44 int, p45 int, p46 int, p47 int, p48 int, p49 int, p50 int, p51 int, p52 int, p53 int, p54 int, p55 int, p56 int, p57 int, p58 int, p59 int, p60 int, p61 int, p62 int, p63 int, p64 int, p65 int, p66 int, p67 int, p68 int, p69 int, p70 int, p71 int, p72 int, p73 int, p74 int, p75 int, p76 int, p77 int, p78 int, p79 int, p80 int, p81 int, p82 int, p83 int, p84 int, p85 int, p86 int, p87 int, p88 int, p89 int, p90 int, p91 int, p92 int, p93 int, p94 int, p95 int, p96 int, p97 int, p98 int, p99 int, p100 int) RETURNS int LANGUAGE sql AS 'SELECT no_such_function()';
+}
+@sqlstate 54023
+expect error {
+    functions cannot have more than 100 arguments
+}
+
 test parallel-function {
     CREATE FUNCTION one() RETURNS int PARALLEL SAFE AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT proparallel FROM pg_proc WHERE proname = 'one';
@@ -804,22 +769,13 @@ test parallel-function {
 expect {
     s
 }
-@sqlstate 0A000
-expect @tursopg error {
-    PARALLEL SAFE in CREATE FUNCTION is not supported
-}
 
-@compat-gap "syntax:create-function"
 test cost-function {
     CREATE FUNCTION one() RETURNS int COST 10 AS $$ SELECT 1 $$ LANGUAGE sql;
     SELECT procost FROM pg_proc WHERE proname = 'one';
 }
 expect {
     10
-}
-@sqlstate 0A000
-expect @tursopg error {
-    COST in CREATE FUNCTION is not supported
 }
 
 test zero-cost-function {
@@ -949,9 +905,7 @@ expect @tursopg error {
     a named argument in a function call is not supported
 }
 
-# Statements on functions and triggers. No function or trigger can exist, so
-# PostgreSQL rejects them too. To give PostgreSQL's errors, tursopg would have
-# to look the functions and triggers up.
+# Statements on functions and triggers that do not exist.
 
 @compat-gap "syntax:drop-function"
 test drop-function {
@@ -1080,4 +1034,1435 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     a function parameter of type app\.emp is not supported
+}
+
+# Functions that tursopg defines and inlines where they are called.
+
+test create-function-without-parameters {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    SELECT answer(), answer() + 1;
+}
+expect {
+    42|43
+}
+
+test create-function-reads-a-parameter-by-name {
+    CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x + 1';
+    SELECT add_one(41), add_one(add_one(1));
+}
+expect {
+    42|3
+}
+
+test create-function-reads-a-parameter-by-number {
+    CREATE FUNCTION twice(int) RETURNS int LANGUAGE sql AS 'SELECT $1 * 2';
+    SELECT twice(21);
+}
+expect {
+    42
+}
+
+test create-function-with-two-parameters {
+    CREATE FUNCTION label(id int, name text) RETURNS text LANGUAGE sql AS $$ SELECT name || '#' || id::text $$;
+    SELECT label(7, 'row');
+}
+expect {
+    row#7
+}
+
+test create-function-with-language-after-the-body-and-a-semicolon-in-the-body {
+    CREATE FUNCTION answer() RETURNS int AS $$
+        SELECT 42;
+    $$ LANGUAGE sql STABLE;
+    SELECT answer();
+}
+expect {
+    42
+}
+
+test function-reads-a-parameter-twice {
+    CREATE FUNCTION double(x int) RETURNS int LANGUAGE sql AS 'SELECT x + x';
+    CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    SELECT double(4), double(add_one(1)), double(abs(-3)), double(double(1));
+}
+expect {
+    8|4|6|4
+}
+
+# An aggregate gives one value for a group, and a window function one value
+# for a row.
+test aggregate-argument-for-a-parameter-that-the-body-reads-twice {
+    CREATE FUNCTION double(x bigint) RETURNS bigint LANGUAGE sql AS 'SELECT x + x';
+    CREATE TABLE t (v int);
+    INSERT INTO t VALUES (1), (2), (19);
+    SELECT double(sum(v)), double(count(*)), double(count(v) + max(v)) FROM t;
+}
+expect {
+    44|6|44
+}
+
+test window-function-argument-for-a-parameter-that-the-body-reads-twice {
+    CREATE FUNCTION double(x bigint) RETURNS bigint LANGUAGE sql AS 'SELECT x + x';
+    CREATE TABLE t (v int);
+    INSERT INTO t VALUES (1), (2), (19);
+    SELECT v, double(row_number() OVER (ORDER BY v)) FROM t ORDER BY v;
+}
+expect {
+    1|2
+    2|4
+    19|6
+}
+
+# A STABLE function, like now(), gives one value for a statement.
+test stable-function-argument-for-a-parameter-that-the-body-reads-twice {
+    CREATE FUNCTION same(x timestamptz) RETURNS bool LANGUAGE sql AS 'SELECT x = x';
+    CREATE FUNCTION twice(x text) RETURNS text LANGUAGE sql AS 'SELECT x || x';
+    SELECT set_config('app.word', 'ab', false);
+    SELECT same(now()), same(statement_timestamp()), twice(current_setting('app.word'));
+}
+expect {
+    ab
+    t|t|abab
+}
+
+# What a function computes decides, not how it is declared.
+test volatile-function-with-a-stable-body-as-an-argument-for-a-parameter-that-the-body-reads-twice {
+    CREATE FUNCTION double(x numeric) RETURNS numeric LANGUAGE sql AS 'SELECT x + x';
+    CREATE FUNCTION two() RETURNS numeric LANGUAGE sql VOLATILE AS 'SELECT 2.0';
+    SELECT double(two()), double(double(two()));
+}
+expect {
+    4.0|8.0
+}
+
+# PostgreSQL does not inline a function whose body is more volatile than
+# its declaration, so it calls dice() once.
+@compat-gap "syntax:create-function"
+test stable-function-with-a-volatile-body-as-an-argument-for-a-parameter-that-the-body-reads-twice {
+    CREATE FUNCTION same(x float8) RETURNS bool LANGUAGE sql AS 'SELECT x = x';
+    CREATE FUNCTION dice() RETURNS float8 LANGUAGE sql STABLE AS 'SELECT random()';
+    SELECT same(dice());
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function same reads parameter 1 more than once, and an argument for it that can give a different value each time it is computed is not supported
+}
+
+# PostgreSQL ignores the type modifier of a return type.
+test function-whose-return-type-has-a-length-returns-a-longer-text {
+    CREATE FUNCTION same(a text) RETURNS varchar(2) LANGUAGE sql AS $$ SELECT a $$;
+    SELECT same('abcd');
+}
+expect {
+    abcd
+}
+
+test function-whose-return-type-is-char-with-a-length-does-not-pad {
+    CREATE FUNCTION same(a text) RETURNS char(5) LANGUAGE sql AS $$ SELECT a $$;
+    SELECT octet_length(same('ab'));
+    SELECT octet_length(same('abcdefg'));
+}
+expect {
+    2
+    7
+}
+
+test function-whose-return-type-has-a-scale-does-not-round {
+    CREATE FUNCTION same(a numeric) RETURNS numeric(5,1) LANGUAGE sql AS $$ SELECT a $$;
+    SELECT same(1.26);
+}
+expect {
+    1.26
+}
+
+test function-whose-body-casts-to-a-type-with-a-length-cuts {
+    CREATE FUNCTION cut(a text) RETURNS varchar(2) LANGUAGE sql AS $$ SELECT a::varchar(2) $$;
+    SELECT cut('abcd');
+}
+expect {
+    ab
+}
+
+test default-that-calls-a-function-whose-return-type-has-a-length {
+    CREATE FUNCTION same(a text) RETURNS varchar(2) LANGUAGE sql AS $$ SELECT a $$;
+    CREATE TABLE d (v text DEFAULT same('hello'));
+    INSERT INTO d DEFAULT VALUES;
+    SELECT v FROM d;
+}
+expect {
+    hello
+}
+
+test function-returns-a-uuid-and-text {
+    CREATE FUNCTION an_id() RETURNS uuid LANGUAGE sql AS $$ SELECT 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'::uuid $$;
+    CREATE FUNCTION a_name() RETURNS text LANGUAGE sql AS $$ SELECT 'row' $$;
+    SELECT an_id(), a_name() || '!';
+}
+expect {
+    a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|row!
+}
+
+test function-argument-is-cast-to-the-parameter-type {
+    CREATE FUNCTION as_id(id uuid) RETURNS text LANGUAGE sql AS 'SELECT id::text';
+    SELECT as_id('A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11');
+}
+expect {
+    a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+}
+
+test function-calls-another-function {
+    CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    CREATE FUNCTION add_two(x int) RETURNS int LANGUAGE sql AS 'SELECT add_one(add_one(x))';
+    SELECT add_two(40);
+}
+expect {
+    42
+}
+
+# The body takes the place of the call, so an aggregate in it would compute
+# one value for the rows of the calling query: `SELECT a, sum_of(a) FROM t`
+# would give one row. PostgreSQL runs such a body for each call.
+@compat-gap "syntax:create-function"
+test function-whose-body-has-an-aggregate {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2), (3);
+    CREATE FUNCTION sum_of(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT sum(x) $$;
+    SELECT a, sum_of(a) FROM t ORDER BY a;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an aggregate or window function in the body of function sum_of is not supported
+}
+
+# stddev is not one of the aggregates that the engine has built in.
+@compat-gap "syntax:create-function"
+test function-whose-body-has-an-aggregate-that-is-not-built-in {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2), (3);
+    CREATE FUNCTION sd(x int) RETURNS numeric LANGUAGE sql AS $$ SELECT stddev(x) $$;
+    SELECT count(*) FROM (SELECT sd(a) FROM t) AS q;
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an aggregate or window function in the body of function sd is not supported
+}
+
+# mode() has no argument, so its name with the number of arguments does not
+# find the aggregate.
+@compat-gap "syntax:create-function"
+test function-whose-body-has-an-aggregate-with-within-group {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2), (3);
+    CREATE FUNCTION most(x int) RETURNS int LANGUAGE sql AS $$ SELECT mode() WITHIN GROUP (ORDER BY x) $$;
+    SELECT a, most(a) FROM t ORDER BY a;
+}
+expect {
+    1|1
+    2|2
+    3|3
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an aggregate or window function in the body of function most is not supported
+}
+
+@compat-gap "syntax:create-function"
+test function-whose-body-has-an-aggregate-with-filter {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2), (3);
+    CREATE FUNCTION positive(x int) RETURNS bigint LANGUAGE sql AS $$ SELECT count(x) FILTER (WHERE x > 0) $$;
+    SELECT a, positive(a) FROM t ORDER BY a;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an aggregate or window function in the body of function positive is not supported
+}
+
+# PostgreSQL does not put a body with a subquery in place of the call. It
+# runs the body as a query of its own. tursopg only puts a body in place of
+# the call, so it does not create the function.
+@compat-gap "syntax:create-function"
+test function-whose-body-has-a-subquery {
+    CREATE TABLE settings (name text PRIMARY KEY, value int);
+    INSERT INTO settings VALUES ('limit', 10);
+    CREATE FUNCTION row_limit() RETURNS int LANGUAGE sql STABLE AS $$ SELECT (SELECT value FROM settings WHERE name = 'limit') $$;
+    SELECT row_limit();
+    UPDATE settings SET value = 20;
+    SELECT row_limit();
+}
+expect {
+    10
+    20
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in a function body is not supported
+}
+
+@compat-gap "syntax:create-function"
+test function-whose-body-has-exists {
+    CREATE TABLE members (id int PRIMARY KEY);
+    INSERT INTO members VALUES (1);
+    CREATE FUNCTION has_members() RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT EXISTS (SELECT 1 FROM members) $$;
+    SELECT has_members();
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in a function body is not supported
+}
+
+@compat-gap "syntax:create-function"
+test function-whose-body-has-in-with-a-subquery {
+    CREATE TABLE members (id int PRIMARY KEY);
+    INSERT INTO members VALUES (1);
+    CREATE FUNCTION is_member(x int) RETURNS boolean LANGUAGE sql STABLE AS $$ SELECT x IN (SELECT id FROM members) $$;
+    SELECT is_member(1), is_member(2);
+}
+expect {
+    t|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a subquery in a function body is not supported
+}
+
+test function-in-where-default-and-view {
+    CREATE FUNCTION current_tenant() RETURNS int LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('app.tenant', true), '')::int $$;
+    CREATE TABLE notes (id int PRIMARY KEY, tenant int DEFAULT current_tenant(), body text);
+    CREATE VIEW my_notes AS SELECT id, body FROM notes WHERE tenant = current_tenant();
+    SELECT set_config('app.tenant', '1', false);
+    INSERT INTO notes (id, body) VALUES (1, 'one');
+    SELECT set_config('app.tenant', '2', false);
+    INSERT INTO notes (id, body) VALUES (2, 'two'), (3, 'three');
+    SELECT id FROM notes WHERE tenant = current_tenant() ORDER BY id;
+    SELECT * FROM my_notes ORDER BY id;
+    SELECT set_config('app.tenant', '1', false);
+    SELECT * FROM my_notes ORDER BY id;
+}
+expect {
+    1
+    2
+    2
+    3
+    2|two
+    3|three
+    1
+    1|one
+}
+
+test function-in-a-schema {
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    SELECT app.answer();
+    SET search_path TO app, public;
+    SELECT answer();
+    CREATE FUNCTION seven() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    SELECT app.seven();
+}
+expect {
+    42
+    42
+    7
+}
+
+test function-of-a-schema-is-not-found-without-the-schema {
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    SELECT answer();
+}
+@sqlstate 42883
+expect error {
+    function answer\(\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: answer
+}
+
+test functions-with-the-same-name-and-different-numbers-of-parameters {
+    CREATE FUNCTION pick(a int) RETURNS int LANGUAGE sql AS 'SELECT a';
+    CREATE FUNCTION pick(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT b';
+    SELECT pick(1), pick(1, 2);
+}
+expect {
+    1|2
+}
+
+test create-or-replace-function-changes-the-body {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE VIEW answers AS SELECT answer() AS a;
+    CREATE OR REPLACE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    SELECT answer();
+    SELECT a FROM answers;
+}
+expect {
+    42
+    42
+}
+
+test create-function-that-exists-errors {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 2';
+}
+@sqlstate 42723
+expect error {
+    function "answer" already exists with same argument types
+}
+
+test create-or-replace-function-with-another-return-type-errors {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION answer() RETURNS text LANGUAGE sql AS $$ SELECT 'x' $$;
+}
+@sqlstate 42P13
+expect error {
+    cannot change return type of existing function
+}
+
+test create-function-without-language-errors {
+    CREATE FUNCTION answer() RETURNS int AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    no language specified
+}
+
+# tursopg keeps no objects of users in the schemas of PostgreSQL itself.
+@compat-gap "syntax:create-function"
+test create-function-in-pg-catalog {
+    CREATE FUNCTION pg_catalog.user_answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    SELECT pg_catalog.user_answer();
+}
+expect {
+    42
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function in the schema pg_catalog is not supported
+}
+
+@compat-gap "syntax:create-function"
+test create-function-in-information-schema {
+    CREATE FUNCTION information_schema.user_answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    SELECT information_schema.user_answer();
+}
+expect {
+    42
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function in the schema information_schema is not supported
+}
+
+test create-function-in-a-missing-schema-errors {
+    CREATE FUNCTION nowhere.answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 3F000
+expect error {
+    schema "nowhere" does not exist
+}
+
+test create-function-whose-body-names-a-missing-column-errors {
+    CREATE FUNCTION broken(x int) RETURNS int LANGUAGE sql AS 'SELECT y';
+}
+@sqlstate 42703
+expect error {
+    column "y" does not exist
+}
+
+test create-function-whose-body-names-a-missing-parameter-errors {
+    CREATE FUNCTION broken(x int) RETURNS int LANGUAGE sql AS 'SELECT $2';
+}
+@sqlstate 42P02
+expect error {
+    there is no parameter \$2
+}
+
+test create-function-whose-body-calls-a-missing-function-errors {
+    CREATE FUNCTION broken() RETURNS int LANGUAGE sql AS 'SELECT no_such_function(1)';
+}
+@sqlstate 42883
+expect error {
+    function no_such_function\(integer\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: no_such_function
+}
+
+test create-function-is-undone-by-rollback {
+    BEGIN;
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    SELECT answer();
+    ROLLBACK;
+    SELECT count(*) FROM pg_proc WHERE proname = 'answer';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 43';
+    SELECT answer();
+}
+expect {
+    42
+    0
+    43
+}
+
+test create-function-is-undone-by-rollback-to-savepoint {
+    BEGIN;
+    CREATE FUNCTION kept() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SAVEPOINT s;
+    CREATE FUNCTION dropped() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    CREATE OR REPLACE FUNCTION kept() RETURNS int LANGUAGE sql AS 'SELECT 3';
+    ROLLBACK TO SAVEPOINT s;
+    COMMIT;
+    SELECT kept();
+    SELECT count(*) FROM pg_proc WHERE proname = 'dropped';
+}
+expect {
+    1
+    0
+}
+
+test pg-proc-lists-a-function {
+    CREATE FUNCTION label(id int, name text) RETURNS text LANGUAGE sql STABLE AS 'SELECT name';
+    SELECT proname, pronargs, provolatile, prosrc, proargnames, prorettype, proargtypes, prolang, oid >= 16384
+    FROM pg_proc WHERE proname = 'label';
+    SELECT n.nspname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE p.proname = 'label';
+}
+expect {
+    label|2|s|SELECT name|{id,name}|25|23 25|14|t
+    public
+}
+
+test pg-proc-quotes-argument-names-as-postgres-does {
+    CREATE FUNCTION odd_names(int, "a b" int, "null" int, "q""t" int, x int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT proargnames FROM pg_proc WHERE proname = 'odd_names';
+}
+expect {
+    {"","a b","null","q\"t",x}
+}
+
+test drop-schema-with-a-function-needs-cascade {
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    DROP SCHEMA app;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop schema app because other objects depend on it
+}
+@sqlstate 2BP01
+expect @tursopg error {
+    cannot drop schema "app" because other objects depend on it
+}
+
+test drop-schema-cascade-drops-its-functions {
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    DROP SCHEMA app CASCADE;
+    SELECT count(*) FROM pg_proc WHERE proname = 'answer';
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.answer() RETURNS int LANGUAGE sql AS 'SELECT 43';
+    SELECT app.answer();
+}
+expect {
+    0
+    43
+}
+
+# Calls
+
+@compat-gap "syntax:create-function"
+test functions-that-call-each-other-error-when-called {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION g() RETURNS int LANGUAGE sql AS 'SELECT f() + 1';
+    CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT g() + 1';
+    SELECT g();
+}
+@sqlstate 54001
+expect error {
+    stack depth limit exceeded
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function g makes an expression that is nested more than 48 levels deep, which is not supported
+}
+
+# tursopg compiles the body when it creates the function, and the function
+# does not exist yet.
+@compat-gap "syntax:create-function"
+test function-that-calls-itself-errors {
+    CREATE FUNCTION r() RETURNS int LANGUAGE sql AS 'SELECT r() + 1';
+    SELECT r();
+}
+@sqlstate 54001
+expect error {
+    stack depth limit exceeded
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: r
+}
+
+@compat-gap "syntax:create-function"
+test replaced-function-that-calls-itself-errors-when-called {
+    CREATE FUNCTION q() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE OR REPLACE FUNCTION q() RETURNS int LANGUAGE sql AS 'SELECT q() + 1';
+    SELECT q();
+}
+@sqlstate 54001
+expect error {
+    stack depth limit exceeded
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function q makes an expression that is nested more than 48 levels deep, which is not supported
+}
+
+# The place of the function's schema on the search path does not change
+# what tursopg does with a body that calls its function.
+@compat-gap "syntax:create-function"
+test replaced-function-that-calls-itself-in-the-first-schema-of-the-search-path {
+    CREATE SCHEMA s;
+    CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SET search_path = s, public;
+    CREATE OR REPLACE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT f() + 1';
+    SELECT s.f();
+}
+@sqlstate 54001
+expect error {
+    stack depth limit exceeded
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function s.f makes an expression that is nested more than 48 levels deep, which is not supported
+}
+
+@compat-gap "syntax:create-function"
+test replaced-function-that-calls-itself-in-a-later-schema-of-the-search-path {
+    CREATE SCHEMA s;
+    CREATE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SET search_path = public, s;
+    CREATE OR REPLACE FUNCTION s.f() RETURNS int LANGUAGE sql AS 'SELECT f() + 1';
+    SELECT s.f();
+}
+@sqlstate 54001
+expect error {
+    stack depth limit exceeded
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function s.f makes an expression that is nested more than 48 levels deep, which is not supported
+}
+
+# The body of tw reads x twice, so tursopg looks at what a() computes.
+@compat-gap "syntax:create-function"
+test functions-that-call-each-other-in-an-argument-for-a-parameter-that-the-body-reads-twice {
+    CREATE FUNCTION a() RETURNS float8 LANGUAGE sql VOLATILE AS 'SELECT 1.0';
+    CREATE FUNCTION b() RETURNS float8 LANGUAGE sql VOLATILE AS 'SELECT a() + a()';
+    CREATE OR REPLACE FUNCTION a() RETURNS float8 LANGUAGE sql VOLATILE AS 'SELECT b() + b()';
+    CREATE FUNCTION tw(x float8) RETURNS float8 LANGUAGE sql AS 'SELECT x - x';
+    SELECT tw(a());
+}
+@sqlstate 54001
+expect error {
+    stack depth limit exceeded
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function tw makes an expression that is nested more than 48 levels deep, which is not supported
+}
+
+# The sort term of WITHIN GROUP is an argument too, so the call names a
+# function with two parameters, which does not exist.
+test call-of-a-sql-function-with-within-group-errors {
+    CREATE FUNCTION one(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+    SELECT one(1) WITHIN GROUP (ORDER BY 1);
+}
+@sqlstate 42883
+expect error {
+    function one\(integer, integer\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: one
+}
+
+test call-of-a-sql-function-with-a-parameter-for-the-term-of-within-group-errors {
+    CREATE FUNCTION two(x int, y int) RETURNS int LANGUAGE sql AS 'SELECT x + y';
+    SELECT two(1) WITHIN GROUP (ORDER BY 1);
+}
+@sqlstate 42809
+expect error {
+    WITHIN GROUP specified, but two is not an aggregate function
+}
+@sqlstate 42809
+expect @tursopg error {
+    WITHIN GROUP may not be used with non-aggregate two\(\)
+}
+
+test call-of-a-sql-function-with-over-errors {
+    CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 10';
+    SELECT ten(1) OVER ();
+}
+@sqlstate 42809
+expect error {
+    OVER specified, but ten is not a window function nor an aggregate function
+}
+@sqlstate 42809
+expect @tursopg error {
+    ten\(\) may not be used as a window function
+}
+
+test call-of-a-sql-function-with-filter-errors {
+    CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 10';
+    SELECT ten(1) FILTER (WHERE true);
+}
+@sqlstate 42809
+expect error {
+    FILTER specified, but ten is not an aggregate function
+}
+@sqlstate 42809
+expect @tursopg error {
+    FILTER may not be used with non-aggregate ten\(\)
+}
+
+test call-of-a-sql-function-with-distinct-errors {
+    CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 10';
+    SELECT ten(DISTINCT 1);
+}
+@sqlstate 42809
+expect error {
+    DISTINCT specified, but ten is not an aggregate function
+}
+@sqlstate 42809
+expect @tursopg error {
+    DISTINCT may not be used with non-aggregate ten\(\)
+}
+
+test call-of-a-sql-function-with-order-by-errors {
+    CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 10';
+    SELECT ten(1 ORDER BY 1);
+}
+@sqlstate 42809
+expect error {
+    ORDER BY specified, but ten is not an aggregate function
+}
+@sqlstate 42809
+expect @tursopg error {
+    ORDER BY may not be used with non-aggregate ten\(\)
+}
+
+@compat-gap "syntax:create-function"
+test sql-function-in-an-index-expression {
+    CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
+    CREATE TABLE t (a int);
+    CREATE INDEX t_ten ON t (ten(a));
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function ten is not supported in an index
+}
+
+@compat-gap "syntax:create-function"
+test sql-function-in-the-where-clause-of-a-partial-index {
+    CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
+    CREATE TABLE t (a int);
+    CREATE INDEX t_a ON t (a) WHERE ten(a) > 0;
+    SELECT 1;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function ten is not supported in an index
+}
+
+@compat-gap "syntax:create-function"
+test sql-function-in-a-generated-column {
+    CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';
+    CREATE TABLE t (a int, b int GENERATED ALWAYS AS (ten(a)) STORED);
+    INSERT INTO t (a) VALUES (2);
+    SELECT b FROM t;
+}
+expect {
+    20
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function ten is not supported in a generated column
+}
+
+# Names
+
+@compat-gap "syntax:create-function"
+test function-name-with-an-uppercase-letter {
+    CREATE FUNCTION "MyFn"() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT "MyFn"();
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an uppercase letter in the function or schema name of CREATE FUNCTION is not supported
+}
+
+@compat-gap "syntax:create-function"
+test function-in-a-schema-whose-name-has-an-uppercase-letter {
+    CREATE SCHEMA "S2";
+    CREATE FUNCTION "S2".g() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT "S2".g();
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an uppercase letter in the function or schema name of CREATE FUNCTION is not supported
+}
+
+@compat-gap "syntax:create-function"
+test function-name-with-a-dot {
+    CREATE FUNCTION "a.b"() RETURNS int LANGUAGE sql AS 'SELECT 4';
+    SELECT "a.b"();
+}
+expect {
+    4
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a dot in the function or schema name of CREATE FUNCTION is not supported
+}
+
+@compat-gap "syntax:create-function"
+test function-in-a-schema-whose-name-has-a-dot {
+    CREATE SCHEMA "my.s";
+    CREATE FUNCTION "my.s".f() RETURNS int LANGUAGE sql AS 'SELECT 5';
+    SELECT "my.s".f();
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a dot in the function or schema name of CREATE FUNCTION is not supported
+}
+
+test call-of-a-name-with-a-dot-does-not-call-a-function-of-a-schema {
+    CREATE SCHEMA a;
+    CREATE FUNCTION a.b() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT "a.b"();
+}
+@sqlstate 42883
+expect error {
+    function a.b\(\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: a.b
+}
+
+@compat-gap "syntax:create-function"
+test function-with-the-name-of-a-built-in-function {
+    CREATE FUNCTION hex(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'h' $$;
+    SELECT hex(5);
+}
+expect {
+    h
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function with the name and number of parameters of the built-in function hex is not supported
+}
+
+# PostgreSQL has left(text, integer) and tursopg does not. A call without a
+# schema finds the built-in function first in PostgreSQL.
+@compat-gap "syntax:create-function"
+test function-with-the-name-of-a-postgresql-function-that-tursopg-lacks {
+    CREATE FUNCTION left(a text, b int) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$;
+    SELECT left('abc', 1);
+}
+expect {
+    a
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function with the name and number of parameters of the built-in function left is not supported
+}
+
+# PostgreSQL chooses between the two functions by the types of the arguments.
+@compat-gap "syntax:create-function"
+test function-with-the-name-of-a-postgresql-function-and-other-argument-types {
+    CREATE FUNCTION left(a int, b int) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$;
+    SELECT left(1, 2);
+}
+expect {
+    mine
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function with the name and number of parameters of the built-in function left is not supported
+}
+
+test function-with-the-name-of-a-postgresql-function-and-another-number-of-arguments {
+    CREATE FUNCTION left(a text) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$;
+    SELECT left('abc');
+}
+expect {
+    mine
+}
+
+# PostgreSQL has jsonb_in(cstring), which the cast calls.
+@compat-gap "syntax:create-function"
+test function-with-the-name-of-a-function-that-a-cast-calls {
+    CREATE FUNCTION jsonb_in(x text) RETURNS text LANGUAGE sql AS $$ SELECT 'mine' $$;
+    SELECT '{"a":1}'::jsonb;
+}
+expect {
+    {"a": 1}
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function with the name and number of parameters of the built-in function jsonb_in is not supported
+}
+
+# A subquery that the caller writes as an argument belongs to the calling
+# statement: it reads the caller's tables and WITH queries.
+test argument-that-is-a-correlated-subquery {
+    CREATE TABLE t (a int);
+    CREATE TABLE u (k int, b int);
+    INSERT INTO t VALUES (1), (2);
+    INSERT INTO u VALUES (1, 10), (1, 20), (2, 5);
+    CREATE FUNCTION add1(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    SELECT a, add1((SELECT max(b) FROM u WHERE u.k = t.a)) FROM t ORDER BY a;
+}
+expect {
+    1|21
+    2|6
+}
+
+test argument-that-is-a-subquery-of-a-with-query {
+    CREATE FUNCTION add1(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    WITH settings AS (SELECT 100 AS v) SELECT add1((SELECT v FROM settings));
+}
+expect {
+    101
+}
+
+# PostgreSQL chooses among the functions of the schemas of the search path
+# by the types of the arguments. tursopg takes the first schema that has the
+# name and the number of arguments, which could be the wrong function here.
+@compat-gap "syntax:create-function"
+test call-without-a-schema-of-a-name-that-two-schemas-define-with-other-types {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT f(1::int);
+}
+expect {
+    public.f 1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call without a schema of function f, which the schemas s and public of the search path define with different parameter types, is not supported
+}
+
+test call-with-a-schema-of-a-name-that-two-schemas-define-with-other-types {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    SELECT public.f(1), s.f('a');
+    SET search_path = public;
+    SELECT f(1);
+}
+expect {
+    public.f 1|s.f a
+    public.f 1
+}
+
+@compat-gap "syntax:create-function"
+test default-that-calls-a-name-that-two-schemas-define-with-other-types {
+    CREATE SCHEMA s;
+    CREATE FUNCTION public.f(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.f ' || x $$;
+    CREATE FUNCTION s.f(x text) RETURNS text LANGUAGE sql AS $$ SELECT 's.f ' || x $$;
+    SET search_path = s, public;
+    CREATE TABLE public.t (id int, a text DEFAULT f(1));
+    INSERT INTO public.t (id) VALUES (1);
+    SELECT a FROM public.t;
+}
+expect {
+    public.f 1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a call without a schema of function f, which the schemas s and public of the search path define with different parameter types, is not supported
+}
+
+# With the same parameter types, the first schema of the search path has
+# the function that PostgreSQL calls.
+test call-without-a-schema-of-a-name-that-two-schemas-define-with-the-same-types {
+    CREATE SCHEMA s2;
+    CREATE FUNCTION public.g(x int) RETURNS text LANGUAGE sql AS $$ SELECT 'public.g ' || x $$;
+    CREATE FUNCTION s2.g(x int) RETURNS text LANGUAGE sql AS $$ SELECT 's2.g ' || x $$;
+    SET search_path = s2, public;
+    SELECT g(1);
+    SET search_path = public, s2;
+    SELECT g(1);
+}
+expect {
+    s2.g 1
+    public.g 1
+}
+
+# A stored expression keeps its function
+
+test default-check-and-view-keep-their-function-when-the-search-path-changes {
+    CREATE SCHEMA a;
+    CREATE SCHEMA b;
+    CREATE FUNCTION a.f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION b.f() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    SET search_path = a, public;
+    CREATE TABLE public.t (id int, v int DEFAULT f(), w int CHECK (w <> f()));
+    ALTER TABLE public.t ADD COLUMN u int DEFAULT f();
+    CREATE VIEW public.vw AS SELECT f() AS x;
+    SET search_path = b, public;
+    INSERT INTO public.t (id, w) VALUES (1, 2);
+    SELECT v, w, u FROM public.t;
+    SELECT x FROM public.vw;
+    SET search_path = public;
+    SELECT x FROM public.vw;
+}
+expect {
+    1|2|1
+    1
+    1
+}
+
+@compat-gap "syntax:drop-schema"
+test drop-schema-cascade-with-a-function-that-a-default-of-another-schema-calls {
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.z() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE TABLE tz (id int, v int DEFAULT app.z());
+    DROP SCHEMA app CASCADE;
+    INSERT INTO tz (id) VALUES (1);
+    SELECT v IS NULL FROM tz;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP SCHEMA "app" CASCADE is not supported when an object of another schema depends on an object of the schema
+}
+
+test parameter-name-used-more-than-once {
+    CREATE FUNCTION f(a int, a int) RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql;
+}
+@sqlstate 42P13
+expect error {
+    parameter name "a" used more than once
+}
+
+# What tursopg does not support in a call
+
+# The body of each function is nested 40 levels deep, so the body of f2
+# with the body of f1 in it is too deep for tursopg, and CREATE FUNCTION f2
+# fails.
+@compat-gap "syntax:create-function"
+test functions-whose-bodies-nest-deeply-call-each-other {
+    CREATE FUNCTION f1(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT -(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(x))))))))))))))))))))))))))))))))))))))))';
+    CREATE FUNCTION f2(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT -(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(f1(x)))))))))))))))))))))))))))))))))))))))))';
+    CREATE FUNCTION f3(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT -(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(f2(x)))))))))))))))))))))))))))))))))))))))))';
+    CREATE FUNCTION f4(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT -(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(f3(x)))))))))))))))))))))))))))))))))))))))))';
+    CREATE FUNCTION f5(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT -(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(f4(x)))))))))))))))))))))))))))))))))))))))))';
+    CREATE FUNCTION f6(x bigint) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT -(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(-(f5(x)))))))))))))))))))))))))))))))))))))))))';
+    SELECT f6(1);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function f1 makes an expression that is nested more than 48 levels deep, which is not supported
+}
+
+# A level that is a function call takes the most stack to compile. The
+# parser accepts each body, which has 40 levels. Without the limit on the
+# whole expression, the 80 levels of the two bodies stopped the server:
+# its threads have a stack of 2 MiB.
+@compat-gap "syntax:create-function"
+test functions-whose-bodies-nest-calls-deeply-call-each-other {
+    CREATE FUNCTION h0(x int) RETURNS int LANGUAGE sql AS 'SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(x))))))))))))))))))))))))))))))))))))))))';
+    CREATE FUNCTION h1(x int) RETURNS int LANGUAGE sql AS 'SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(h0(x)))))))))))))))))))))))))))))))))))))))))';
+    SELECT h1(-1);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an expression that is nested more than 48 levels deep after the calls of SQL functions in it are inlined is not supported
+}
+
+test call-nested-deeply-of-a-function-whose-body-nests-calls {
+    CREATE FUNCTION h0(x int) RETURNS int LANGUAGE sql AS 'SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(x))))))))))))))))))))';
+    SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(h0(-1)))))))))))))))))))));
+}
+expect {
+    1
+}
+
+# The default keeps the call of h0, so an INSERT compiles the body that h0
+# has then, 40 levels below the top of the default.
+@compat-gap "syntax:create-function"
+test function-becomes-deep-after-a-deep-default-calls-it {
+    CREATE FUNCTION h0(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+    CREATE TABLE t (id int, a int DEFAULT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(h0(-1))))))))))))))))))))))))))))))))))))))))));
+    CREATE OR REPLACE FUNCTION h0(x int) RETURNS int LANGUAGE sql AS 'SELECT abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(abs(x))))))))))))))))))))))))))))))))))))))))';
+    INSERT INTO t (id) VALUES (1);
+    SELECT a FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function public.h0 makes an expression that is nested more than 48 levels deep, which is not supported
+}
+
+@compat-gap "syntax:create-function"
+test call-with-an-argument-that-has-no-implicit-cast-to-the-parameter {
+    CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    SELECT add_one(1.5);
+}
+@sqlstate 42883
+expect error {
+    function add_one\(numeric\) does not exist
+}
+expect @tursopg {
+    3
+}
+
+@compat-gap "syntax:create-function"
+test call-with-a-text-argument-for-an-integer-parameter {
+    CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    SELECT add_one('7'::text);
+}
+@sqlstate 42883
+expect error {
+    function add_one\(text\) does not exist
+}
+expect @tursopg {
+    8
+}
+
+test policy-that-calls-a-sql-function {
+    CREATE TABLE docs (id int PRIMARY KEY, owner int);
+    CREATE FUNCTION me() RETURNS int LANGUAGE sql STABLE AS $$ SELECT 2 $$;
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON docs USING (owner = me());
+    SELECT polname FROM pg_policy;
+}
+expect {
+    p
+}
+
+# A policy keeps its call, so replacing the function changes the policy, also
+# when the policy calls the function in a subquery.
+test policy-whose-function-is-replaced {
+    CREATE FUNCTION me() RETURNS int LANGUAGE sql STABLE AS $$ SELECT 2 $$;
+    CREATE TABLE docs (id int PRIMARY KEY, owner int);
+    INSERT INTO docs VALUES (1, 1), (2, 2);
+    ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON docs USING (owner = (SELECT me()));
+    CREATE ROLE replaced_function_reader;
+    GRANT SELECT ON docs TO replaced_function_reader;
+    CREATE OR REPLACE FUNCTION me() RETURNS int LANGUAGE sql STABLE AS $$ SELECT 1 $$;
+    SET ROLE replaced_function_reader;
+    SELECT id FROM docs;
+}
+expect {
+    1
+}
+
+# CREATE POLICY accepts auth.uid() while it is tursopg's built-in function.
+# A function created later with that name takes its place in the policy.
+@skip-if postgres "PostgreSQL has no built-in auth.uid()"
+test policy-whose-built-in-function-a-sql-function-replaces {
+    CREATE TABLE p (a uuid);
+    INSERT INTO p VALUES ('00000000-0000-0000-0000-000000000001'), ('00000000-0000-0000-0000-000000000002');
+    ALTER TABLE p ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p0 ON p USING (a = auth.uid());
+    CREATE ROLE r;
+    GRANT SELECT ON p TO r;
+    CREATE SCHEMA auth;
+    CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE
+        AS $$ SELECT '00000000-0000-0000-0000-000000000002'::uuid $$;
+    SET ROLE r;
+    SELECT * FROM p;
+}
+expect {
+    00000000-0000-0000-0000-000000000002
+}
+
+# tursopg binds the CHECK constraints of a table without the functions that
+# users defined, so it types the call as its built-in auth.uid(), which
+# returns uuid. It refuses a function of that name with another return type.
+@compat-gap "syntax:create-function"
+test function-that-replaces-a-built-in-function-with-another-return-type-errors {
+    CREATE SCHEMA auth;
+    CREATE FUNCTION auth.uid() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    CREATE TABLE u (b int CHECK (b < auth.uid()));
+    INSERT INTO u VALUES (1);
+    SELECT b FROM u;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function with the name of the built-in function auth\.uid and another return type is not supported
+}
+
+test check-constraint-with-a-function-that-replaces-a-built-in-function-of-the-same-type {
+    CREATE SCHEMA auth;
+    CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql
+        AS $$ SELECT '00000000-0000-0000-0000-000000000002'::uuid $$;
+    CREATE TABLE u (b uuid CHECK (b <> auth.uid()));
+    INSERT INTO u VALUES ('00000000-0000-0000-0000-000000000001');
+    INSERT INTO u VALUES ('00000000-0000-0000-0000-000000000002');
+}
+@sqlstate 23514
+expect error {
+    new row for relation "u" violates check constraint "u_b_check"
+}
+
+test function-that-replaces-a-built-in-function-with-its-return-type {
+    CREATE SCHEMA auth;
+    CREATE FUNCTION auth.email() RETURNS text LANGUAGE sql AS $$ SELECT 'a@example.com' $$;
+    CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"a": 1}'::jsonb $$;
+    SELECT auth.email(), auth.jwt();
+}
+expect {
+    a@example.com|{"a": 1}
+}
+
+# tursopg compiles a call as the body with the arguments in place of the
+# parameters, so an argument for a parameter that the body does not read
+# would not be compiled at all.
+@compat-gap "syntax:create-function"
+test argument-that-is-not-a-literal-for-a-parameter-that-the-body-does-not-read {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2), (3);
+    CREATE FUNCTION zero(x bigint) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+    SELECT zero(count(*)) FROM t;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an argument of function zero that is not a literal for parameter 1, which its body does not read
+}
+
+test literal-arguments-for-parameters-that-the-body-does-not-read {
+    CREATE FUNCTION zero(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
+    CREATE FUNCTION first(int, int) RETURNS int LANGUAGE sql AS 'SELECT $1';
+    SELECT zero(5), zero(-5), zero(NULL), first(1, 2);
+}
+expect {
+    1|1|1|1
+}
+
+test pg-proc-joins-pg-language-for-a-sql-function {
+    CREATE FUNCTION g(x bigint) RETURNS bigint LANGUAGE sql AS $$ SELECT x $$;
+    SELECT p.proname, l.lanname, l.lanpltrusted
+    FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang
+    WHERE p.proname = 'g';
+}
+expect {
+    g|sql|t
+}
+
+# More checks of CREATE FUNCTION and DROP FUNCTION
+
+test replace-function-with-another-parameter-name-errors {
+    CREATE FUNCTION p(x text) RETURNS text LANGUAGE sql AS 'SELECT x';
+    CREATE OR REPLACE FUNCTION p(y text) RETURNS text LANGUAGE sql AS 'SELECT y';
+}
+@sqlstate 42P13
+expect error {
+    cannot change name of input parameter "x"
+}
+
+test replace-function-can-name-a-parameter-that-had-no-name {
+    CREATE FUNCTION p(text) RETURNS text LANGUAGE sql AS 'SELECT $1';
+    CREATE OR REPLACE FUNCTION p(y text) RETURNS text LANGUAGE sql AS 'SELECT y';
+    SELECT p('a');
+}
+expect {
+    a
+}
+
+test catalog-qualified-call-does-not-find-a-function-of-public {
+    CREATE FUNCTION nx(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a - b';
+    SELECT pg_catalog.nx(3, 1);
+}
+@sqlstate 42883
+expect error {
+    function pg_catalog\.nx
+}
+
+test catalog-qualified-call-in-a-function-body-does-not-find-a-function-of-public {
+    CREATE FUNCTION nx(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a - b';
+    CREATE FUNCTION outer_nx() RETURNS int LANGUAGE sql AS 'SELECT pg_catalog.nx(3, 1)';
+}
+@sqlstate 42883
+expect error {
+    function pg_catalog\.nx
+}
+
+test catalog-qualified-call-in-a-check-constraint-does-not-find-a-function-of-public {
+    CREATE FUNCTION nx(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a - b';
+    CREATE TABLE c (w int CHECK (pg_catalog.nx(w, 1) > 0));
+}
+@sqlstate 42883
+expect error {
+    function pg_catalog\.nx
+}
+
+test catalog-qualified-call-in-a-default-does-not-find-a-function-of-public {
+    CREATE FUNCTION nx(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a - b';
+    CREATE TABLE c (w int DEFAULT pg_catalog.nx(3, 1));
+}
+@sqlstate 42883
+expect error {
+    function pg_catalog\.nx
+}
+
+test catalog-qualified-call-of-a-built-in-function-in-a-function-body {
+    CREATE FUNCTION low(a text) RETURNS text LANGUAGE sql AS 'SELECT pg_catalog.lower(a)';
+    SELECT low('AB');
+}
+expect {
+    ab
+}
+
+test view-keeps-the-function-of-its-subqueries-when-the-search-path-changes {
+    CREATE SCHEMA s2;
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION s2.f() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    CREATE VIEW v AS SELECT f() AS top, (SELECT f()) AS sub, EXISTS (SELECT 1 WHERE f() = 1) AS e, 1 IN (SELECT f()) AS i;
+    SET search_path = s2, public;
+    SELECT * FROM public.v;
+}
+expect {
+    1|1|t|t
+}
+
+# A domain whose CHECK calls a function, and a function that casts to the
+# domain, used to call each other until tursopg ran out of stack.
+@compat-gap "syntax:create-domain"
+test domain-check-that-calls-a-sql-function {
+    CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE DOMAIN dm AS int CHECK (VALUE > f());
+    SELECT 5::dm;
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    function f is not supported in domain CHECK expressions
+}
+
+@compat-gap "syntax:create-function"
+test function-body-of-another-type-than-the-return-type {
+    CREATE FUNCTION bad() RETURNS int LANGUAGE sql AS $$ SELECT 'abc'::text $$;
+}
+@sqlstate 42P13
+expect error {
+    return type mismatch in function declared to return integer
+}
+expect @tursopg {
+}
+
+# A statement that reads a column
+
+# Each row stores a column whose default is not a constant, so a statement
+# that reads the column does not compile the default. The rows stay readable
+# when the function that the default calls changes so that a call of it is
+# refused.
+test select-of-a-column-whose-default-calls-a-function-that-was-replaced {
+    CREATE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+    CREATE TABLE t (a int, b int DEFAULT f((random() * 10)::int));
+    INSERT INTO t VALUES (1, 2);
+    CREATE OR REPLACE FUNCTION f(x int) RETURNS int LANGUAGE sql AS 'SELECT x + x';
+    SELECT a, b FROM t;
+}
+expect {
+    1|2
+}
+
+test select-of-a-column-whose-default-calls-a-function-that-now-calls-itself {
+    CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+    CREATE TABLE t (a int, b int DEFAULT g(1));
+    INSERT INTO t VALUES (1, 2);
+    CREATE OR REPLACE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT g(x) + 1';
+    SELECT a, b FROM t WHERE b = 2;
+}
+expect {
+    1|2
+}
+
+test added-column-with-a-default-that-calls-a-function-keeps-its-values {
+    CREATE FUNCTION h(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN b int DEFAULT h(4);
+    CREATE OR REPLACE FUNCTION h(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 100';
+    INSERT INTO t (a) VALUES (2);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|5
+    2|104
+}
+
+test added-column-with-a-constant-default-reads-the-default-in-old-rows {
+    CREATE FUNCTION k(x int) RETURNS int LANGUAGE sql AS 'SELECT x * 2';
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN b int DEFAULT 5;
+    ALTER TABLE t ADD COLUMN c text DEFAULT 'x';
+    INSERT INTO t (a) VALUES (2);
+    SELECT a, b, c, k(b) FROM t ORDER BY a;
+}
+expect {
+    1|5|x|10
+    2|5|x|10
 }

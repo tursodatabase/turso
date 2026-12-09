@@ -1,0 +1,339 @@
+//! Functions that users define with `CREATE FUNCTION ... LANGUAGE sql`,
+//! where the behavior depends on more than one connection, on the database
+//! file, or on what tursopg does not support. The SQL behavior that
+//! PostgreSQL shares is in `create-function.sqltest`.
+
+use crate::common::TempDatabase;
+use turso_core::Value;
+use turso_pg::PgConnection;
+
+fn query(conn: &PgConnection, sql: &str) -> Vec<Vec<Value>> {
+    conn.prepare(sql).unwrap().run_collect_rows().unwrap()
+}
+
+fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
+    let error = match conn.prepare(sql) {
+        Ok(mut stmt) => stmt.run_collect_rows().expect_err(sql),
+        Err(error) => error,
+    };
+    error.sqlstate.to_string()
+}
+
+#[test]
+fn functions_are_stored_in_the_database_file() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA app").unwrap();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    conn.execute(
+        "CREATE FUNCTION app.label(id int, name text) RETURNS text LANGUAGE sql IMMUTABLE \
+         AS $$ SELECT name || '''#''' || id::text $$",
+    )
+    .unwrap();
+    conn.execute("CREATE VIEW labels AS SELECT app.label(id, 'row') AS label FROM t")
+        .unwrap();
+    conn.execute("INSERT INTO t VALUES (7)").unwrap();
+    let oid = query(&conn, "SELECT oid FROM pg_proc WHERE proname = 'label'");
+    // The table and the index of its primary key took the first two oids,
+    // and the view the one after the function's.
+    assert_eq!(oid, [[Value::from_i64(16386)]]);
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(
+        query(&conn, "SELECT label FROM labels"),
+        [[Value::build_text("row'#'7")]]
+    );
+    assert_eq!(
+        query(&conn, "SELECT oid FROM pg_proc WHERE proname = 'label'"),
+        oid
+    );
+    // The oid of a function is not given to a relation made later.
+    conn.execute("CREATE TABLE u (id int)").unwrap();
+    assert_eq!(
+        query(&conn, "SELECT oid FROM pg_class WHERE relname = 'u'"),
+        [[Value::from_i64(16388)]]
+    );
+}
+
+#[test]
+fn a_database_made_before_functions_gets_the_functions_table_when_opened() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    drop(conn);
+    db.connect_limbo()
+        .prepare_engine_schema_statement("DROP TABLE __turso_internal_functions")
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap();
+    assert_eq!(
+        query(&conn, "SELECT answer() FROM t UNION ALL SELECT answer()"),
+        [[Value::from_i64(42)]]
+    );
+}
+
+/// A call finds a function by the name and the number of parameters of
+/// its row, and the engine inlines the body of the stored statement. A row
+/// that disagrees with its statement is damaged: the call fails with an
+/// error and does not reach the engine's assertion on the parameters that
+/// a body reads.
+#[test]
+fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
+    for (damage, call) in [
+        ("SET pronargs = 1", "SELECT add(1)"),
+        ("SET proname = 'plus'", "SELECT plus(1, 2)"),
+    ] {
+        let db = TempDatabase::builder().build();
+        let conn = db.connect_postgres();
+        conn.execute(
+            "CREATE FUNCTION add(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'",
+        )
+        .unwrap();
+        drop(conn);
+        db.connect_limbo()
+            .prepare_engine_schema_statement(&format!("UPDATE __turso_internal_functions {damage}"))
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap();
+
+        let db = db.reopen();
+        let conn = db.connect_postgres();
+        let error = match conn.prepare(call) {
+            Ok(mut stmt) => stmt.run_collect_rows().expect_err(call),
+            Err(error) => error,
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("has the definition of function add with 2 parameters"),
+            "{damage}: {message}"
+        );
+    }
+}
+
+#[test]
+fn what_tursopg_cannot_define_is_refused_as_not_supported() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
+    for sql in [
+        "CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS 'BEGIN RETURN 1; END'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql RETURN 1",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql BEGIN ATOMIC SELECT 1; END",
+        "CREATE FUNCTION f() RETURNS SETOF int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f() RETURNS void LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f() RETURNS TABLE (a int) LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f(OUT a int) LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f(VARIADIC a int[]) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f(a int DEFAULT 1) RETURNS int LANGUAGE sql AS 'SELECT a'",
+        "CREATE FUNCTION f(a anyelement) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql STRICT AS 'SELECT a'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql SECURITY DEFINER AS 'SELECT 1'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql SET search_path = public AS 'SELECT 1'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT id FROM t'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1, 2'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1; SELECT 2'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'INSERT INTO t VALUES (1) RETURNING id'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT count(*)'",
+        "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT max(1)'",
+        "CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT (SELECT a)'",
+        "CREATE PROCEDURE p() LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION \"F\"() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION \"f.g\"() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE FUNCTION hex(a int) RETURNS text LANGUAGE sql AS 'SELECT ''h'''",
+        "CREATE FUNCTION abs(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT a + b'",
+        "CREATE FUNCTION current_setting(a text) RETURNS text LANGUAGE sql AS 'SELECT a'",
+    ] {
+        assert_eq!(sqlstate_of(&conn, sql), "0A000", "{sql}");
+    }
+    assert_eq!(
+        query(&conn, "SELECT count(*) FROM pg_proc WHERE prolang = 14"),
+        [[Value::from_i64(0)]]
+    );
+
+    // A function with the same name and number of arguments as another but
+    // with other argument types would be a second function in PostgreSQL.
+    conn.execute("CREATE FUNCTION f(a int) RETURNS int LANGUAGE sql AS 'SELECT a'")
+        .unwrap();
+    for sql in [
+        "CREATE FUNCTION f(a text) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE OR REPLACE FUNCTION f(a text) RETURNS int LANGUAGE sql AS 'SELECT 1'",
+    ] {
+        assert_eq!(sqlstate_of(&conn, sql), "0A000", "{sql}");
+    }
+    assert_eq!(query(&conn, "SELECT f(5)"), [[Value::from_i64(5)]]);
+}
+
+#[test]
+fn a_call_stands_for_an_expression_of_a_limited_depth() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    // Each function calls the one before it, so the expression that a call
+    // of it stands for is nested deeper than for the one before.
+    conn.execute("CREATE FUNCTION g0(x int) RETURNS int LANGUAGE sql AS 'SELECT x'")
+        .unwrap();
+    let create = |i: usize| {
+        format!(
+            "CREATE FUNCTION g{i}(x int) RETURNS int LANGUAGE sql AS 'SELECT g{}(x) + 1'",
+            i - 1
+        )
+    };
+    for i in 1..12 {
+        conn.execute(create(i)).unwrap();
+    }
+    assert_eq!(query(&conn, "SELECT g11(1)"), [[Value::from_i64(12)]]);
+    // CREATE FUNCTION compiles the body, which calls g11.
+    assert_eq!(sqlstate_of(&conn, &create(12)), "0A000");
+    // A call in an argument is a part of the expression too.
+    assert_eq!(sqlstate_of(&conn, "SELECT g11(g11(1))"), "0A000");
+    assert_eq!(sqlstate_of(&conn, "SELECT g3(g3(g3(g3(1))))"), "0A000");
+    assert_eq!(
+        query(&conn, "SELECT g3(g3(g3(1)))"),
+        [[Value::from_i64(10)]]
+    );
+}
+
+/// Inlining copies an argument for each time that a body reads its
+/// parameter, and a body that makes two calls stands for both. tursopg
+/// refuses a call that adds more than 10,000 expressions to its statement,
+/// which would take seconds to compile.
+#[test]
+fn a_call_stands_for_a_limited_number_of_expressions() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    let message_of = |sql: &str| match conn.prepare(sql) {
+        Ok(mut stmt) => stmt.run_collect_rows().expect_err(sql).to_string(),
+        Err(error) => error.to_string(),
+    };
+
+    // The body reads x 100 times, so a call has 100 copies of its argument,
+    // and a call of a call has 10,000.
+    let parameters = vec!["x"; 100].join(", ");
+    conn.execute(format!(
+        "CREATE FUNCTION many(x text) RETURNS text LANGUAGE sql IMMUTABLE \
+         AS 'SELECT concat({parameters})'"
+    ))
+    .unwrap();
+    let argument = format!("concat({})", vec!["'a'"; 50].join(", "));
+    assert_eq!(
+        query(&conn, &format!("SELECT length(many({argument}))")),
+        [[Value::from_i64(5000)]]
+    );
+    let nested = format!("SELECT length(many(many({argument})))");
+    assert_eq!(sqlstate_of(&conn, &nested), "0A000");
+    assert!(
+        message_of(&nested).contains("more than 10000 expressions"),
+        "{}",
+        message_of(&nested)
+    );
+
+    // Each function calls the one before it twice, so each one stands for
+    // twice as many expressions.
+    conn.execute("CREATE FUNCTION d0(x int) RETURNS int LANGUAGE sql AS 'SELECT x'")
+        .unwrap();
+    for i in 1..=8 {
+        conn.execute(format!(
+            "CREATE FUNCTION d{i}(x int) RETURNS int LANGUAGE sql AS 'SELECT d{0}(x) + d{0}(x)'",
+            i - 1
+        ))
+        .unwrap();
+    }
+    assert_eq!(query(&conn, "SELECT d8(1)"), [[Value::from_i64(256)]]);
+    // CREATE FUNCTION compiles a call of the function, so the first
+    // function that stands for too many expressions is not created.
+    let refused = (9..16)
+        .map(|i| {
+            format!(
+                "CREATE FUNCTION d{i}(x int) RETURNS int LANGUAGE sql AS 'SELECT d{0}(x) + d{0}(x)'",
+                i - 1
+            )
+        })
+        .find(|create| conn.execute(create).is_err())
+        .expect("a function that stands for too many expressions");
+    assert_eq!(sqlstate_of(&conn, &refused), "0A000");
+    assert!(
+        message_of(&refused).contains("more than 10000 expressions"),
+        "{}",
+        message_of(&refused)
+    );
+}
+
+#[test]
+fn a_statement_calls_a_function_any_number_of_times() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE FUNCTION seven() RETURNS int LANGUAGE sql AS 'SELECT 7'")
+        .unwrap();
+    conn.execute("CREATE TABLE t (a int)").unwrap();
+    let values = vec!["(seven())"; 1001].join(", ");
+    conn.execute(format!("INSERT INTO t VALUES {values}"))
+        .unwrap();
+    assert_eq!(
+        query(&conn, "SELECT count(*), sum(a) FROM t"),
+        [[Value::from_i64(1001), Value::from_i64(7007)]]
+    );
+}
+
+#[test]
+fn an_argument_that_changes_between_reads_is_refused_for_a_parameter_read_twice() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE FUNCTION double(x float8) RETURNS float8 LANGUAGE sql AS 'SELECT x + x'")
+        .unwrap();
+    conn.execute("CREATE FUNCTION once(x float8) RETURNS float8 LANGUAGE sql AS 'SELECT x + 1'")
+        .unwrap();
+    conn.execute(
+        "CREATE FUNCTION dice() RETURNS float8 LANGUAGE sql AS 'SELECT floor(random() * 6)'",
+    )
+    .unwrap();
+    for sql in [
+        "SELECT double(random())",
+        "SELECT double(extract(epoch FROM clock_timestamp()))",
+        "SELECT double(sum(random())) FROM generate_series(1, 2)",
+        "SELECT double(dice())",
+        "SELECT double((SELECT 1.5))",
+    ] {
+        assert_eq!(sqlstate_of(&conn, sql), "0A000", "{sql}");
+    }
+    assert_eq!(
+        query(&conn, "SELECT double(once(1.5)), once(random()) >= 1"),
+        [[Value::from_f64(5.0), Value::from_i64(1)]]
+    );
+}
+
+/// A read-only open creates no table. In a database without the functions
+/// table, CREATE FUNCTION fails as a statement that writes in a read-only
+/// database, as the statements of the other catalog tables do.
+#[test]
+fn a_read_only_database_without_the_functions_table_refuses_create_function() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.inner()
+        .prepare_engine_schema_statement("DROP TABLE __turso_internal_functions")
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    conn.close().unwrap();
+    drop(conn);
+    let TempDatabase { path, io, db } = db;
+    drop(db);
+    let db = turso_pg::open_database_with_io(
+        io,
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default() | turso_core::OpenFlags::ReadOnly,
+        turso_core::DatabaseOpts::new().with_encryption(true),
+    )
+    .unwrap();
+    let conn = turso_pg::PgConnection::connect(&db).unwrap();
+
+    let error = conn
+        .execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "25006", "{error}");
+}

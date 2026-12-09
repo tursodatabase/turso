@@ -11,8 +11,8 @@
 //! an overlay of the same name that returns the built-in comments of
 //! PostgreSQL, which are in the binary, and the stored rows. `COMMENT ON`
 //! writes stored rows with statements of the engine in the user's
-//! transaction. A statement that drops a relation or a column
-//! deletes its comments in its own bytecode, and one that drops a schema is
+//! transaction. A statement that drops a relation, a column or a
+//! function deletes its comments in its own bytecode, and one that drops a schema is
 //! followed by an engine statement that does.
 //!
 //! A statement does not change a built-in comment: `COMMENT ON` a built-in
@@ -33,6 +33,7 @@ use turso_pg_parser::sqlstate::{
 };
 use turso_pg_parser::translator::{
     is_catalog_table_name, PgCommentObject, PgCommentOnStmt, PG_CLASS_OID, PG_NAMESPACE_OID,
+    PG_PROC_OID,
 };
 
 use crate::catalog::namespace_oid;
@@ -284,18 +285,21 @@ fn check_owner(
     ))
 }
 
-/// What the running statement removes from a relation.
+/// What the running statement drops: a relation, a column of one, or a
+/// function.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dropped {
     /// The relation itself: its comment and the comments of its columns go.
     Relation,
+    /// A function: its comment goes.
+    Function,
     /// The column with this number. Its comment goes, and the comments of
     /// the columns after it move to the numbers those columns now have.
     Column(i64),
 }
 
 /// Deletes the comments that go with what the running statement drops from
-/// the relation with oid `oid`.
+/// the relation or function with oid `oid`.
 pub(crate) fn emit_delete_comments(
     program: &mut ProgramBuilder,
     schema: &Schema,
@@ -310,7 +314,11 @@ pub(crate) fn emit_delete_comments(
     let objoid_reg = program.alloc_register();
     program.emit_int(oid, objoid_reg);
     let classoid_reg = program.alloc_register();
-    program.emit_int(PG_CLASS_OID, classoid_reg);
+    let classoid = match dropped {
+        Dropped::Relation | Dropped::Column(_) => PG_CLASS_OID,
+        Dropped::Function => PG_PROC_OID,
+    };
+    program.emit_int(classoid, classoid_reg);
 
     writer.for_each_row(program, |program, row, next| {
         for (column, expected_reg) in [(OBJOID_COLUMN, objoid_reg), (CLASSOID_COLUMN, classoid_reg)]
