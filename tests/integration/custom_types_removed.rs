@@ -25,6 +25,10 @@ impl Dialect for CustomTypesDialect {
         false
     }
 
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
+        false
+    }
+
     fn resolve_sql_function(
         &self,
         _scope: &turso_core::FunctionScope<'_>,

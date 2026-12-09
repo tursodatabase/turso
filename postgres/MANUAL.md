@@ -292,7 +292,9 @@ SQLSTATE `0A000`:
 - An aggregate or window function in the body, such as `sum(x)`,
   `stddev(x)` or `mode() WITHIN GROUP (ORDER BY x)`.
 - An argument other than a literal or a parameter, such as `count(*)` or a
-  column, for a parameter that the body does not read. The call fails.
+  column, for a parameter that the body does not read. The call fails. A
+  number, `true`, `false`, `NULL` and a string are literals. A literal with
+  a type, such as `date '2020-01-01'`, and a cast are not.
 - A function that calls itself, directly or through other functions. A
   call of it fails. `CREATE FUNCTION` fails for a new function whose body
   calls the function, because the function does not exist when tursopg

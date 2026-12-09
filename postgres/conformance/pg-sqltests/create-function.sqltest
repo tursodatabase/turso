@@ -2607,6 +2607,31 @@ expect @tursopg error {
     an argument of function zero that is not a literal for parameter 1, which its body does not read
 }
 
+test number-and-boolean-literals-for-a-parameter-that-the-body-does-not-read {
+    CREATE FUNCTION k(x numeric) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION kb(x bool) RETURNS int LANGUAGE sql AS 'SELECT 2';
+    SELECT k(1.5), k(-1.5), k(+1), k(1e3), k(.5), kb(true), kb(false);
+}
+expect {
+    1|1|1|1|1|2|2
+}
+
+# PostgreSQL reads the text of a literal with a type when it analyzes the
+# statement. tursopg reads it when the statement runs, so it cannot leave
+# such an argument out.
+@compat-gap "syntax:create-function"
+test typed-literal-for-a-parameter-that-the-body-does-not-read {
+    CREATE FUNCTION kd(x date) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT kd(date '2020-01-01');
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an argument of function kd that is not a literal for parameter 1, which its body does not read
+}
+
 test literal-arguments-for-parameters-that-the-body-does-not-read {
     CREATE FUNCTION zero(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';
     CREATE FUNCTION first(int, int) RETURNS int LANGUAGE sql AS 'SELECT $1';

@@ -356,6 +356,15 @@ impl Dialect for PostgresDialect {
         RoleKeyword::from_word(word).is_some()
     }
 
+    // FIXME(pg-catalog): PostgreSQL makes a Const of a literal when it
+    // analyzes the statement, and reports text that the type does not
+    // accept there, so a Const cannot fail. The translator writes the
+    // constants below as casts, as it writes casts of a user. A translator
+    // that writes `Expr::TypedConst` would replace this.
+    fn is_constant_that_cannot_fail(&self, expr: &ast::Expr) -> bool {
+        turso_pg_parser::translator::PostgreSQLTranslator::is_constant_that_cannot_fail(expr)
+    }
+
     fn is_stable_function(&self, func: &Func) -> bool {
         // The functions of the frontend are extension functions to the
         // engine.

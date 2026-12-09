@@ -1050,6 +1050,10 @@ fn test_errors_on_zero_divisor_dialect() {
             false
         }
 
+        fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
+            false
+        }
+
         fn resolve_sql_function(
             &self,
             _scope: &turso_core::FunctionScope<'_>,
