@@ -32,7 +32,9 @@ use turso_core::security::roles::RoleId;
 use turso_core::{CmdContext, Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
 use turso_parser::parser::Parser;
 use turso_pg_catalog::{CatalogTable, PgPolicy};
-use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+};
 
 use crate::catalog::{role_id_from_oid, role_oid};
 use crate::catalog_table::catalog;
@@ -203,11 +205,15 @@ pub(crate) fn emit_create_policy(
             continue;
         };
         let stored = stored_condition(expr, sql);
-        if parse_stored_condition(&stored).is_none_or(|(read_back, _)| read_back != *expr) {
-            return Err(crate::error::not_supported(format!(
-                "the conditions of policy \"{}\" cannot be stored",
-                policy.name
-            )));
+        if parse_stored_condition(&stored).is_none() {
+            return Err(sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "the conditions of policy \"{}\" cannot be stored",
+                    policy.name
+                ),
+                None,
+            ));
         }
         program.emit_insn(Insn::String8 {
             value: stored,
