@@ -16261,8 +16261,8 @@ mod tests {
     #[test]
     fn fail_closed_cast_type_modifiers() {
         assert_not_supported("SELECT now()::timestamp(0)", "a type modifier in a cast");
-        assert_not_supported("SELECT 'a'::varchar(3)[]", "a type modifier in a cast");
-        assert_translates("SELECT '1.5'::numeric, 'a'::varchar, 1::int[]");
+        assert_not_supported("SELECT 'a'::int4(3)[]", "a type modifier in a cast");
+        assert_translates("SELECT '1.5'::numeric, 'a'::varchar, 1::int[], 'a'::varchar(3)[]");
         assert_translates(
             "SELECT '1.239'::numeric(5, 2), CAST('abcdef' AS varchar(3)), 'a'::char(3)",
         );

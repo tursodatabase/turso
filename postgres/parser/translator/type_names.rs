@@ -209,10 +209,9 @@ fn last_first(offsets: &RefCell<BTreeMap<usize, String>>) -> Vec<(usize, String)
 
 /// Whether a CAST to `written` may write a type modifier.
 pub(super) fn takes_modifier_in_cast(written: &WrittenType) -> bool {
-    written.dimensions == 0
-        && ["varchar", "bpchar", "numeric"]
-            .iter()
-            .any(|takes| written.base.eq_ignore_ascii_case(takes))
+    ["varchar", "bpchar", "numeric"]
+        .iter()
+        .any(|takes| written.base.eq_ignore_ascii_case(takes))
 }
 
 /// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
