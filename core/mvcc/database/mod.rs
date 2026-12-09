@@ -2057,7 +2057,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         }
     }
 
-    fn new(
+    /// The state machine is large, so it is written into its box. A returned
+    /// `Result<Self>` was copied out of this function, out of the `Result` and
+    /// into the box.
+    fn new_boxed(
         state: CommitState<Clock, A>,
         tx_id: TxID,
         mvcc_store: Arc<MvStore<Clock, A>>,
@@ -2065,7 +2068,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         db_id: usize,
         commit_coordinator: Arc<CommitCoordinator>,
         header: Arc<RwLock<Option<DatabaseHeader>>>,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let pager = connection.get_pager_from_database_index(&db_id)?;
         let sync_mode = connection.get_sync_mode_for_database(db_id)?;
         // Use the connection's tx-level schema_did_change flag as the
@@ -2099,26 +2102,29 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         connection
             .n_active_mvcc_commits
             .fetch_add(1, Ordering::SeqCst);
-        Ok(Self {
-            state,
-            is_finalized: false,
-            #[cfg(any(test, injected_yields))]
-            yield_instance_id: connection.next_yield_instance_id(),
-            did_commit_schema_change: schema_did_change_from_tx,
-            tx_id,
-            tx_entry,
-            mvcc_store,
-            connection,
-            db_id,
-            commit_coordinator,
-            pager,
-            header,
-            pending_log_append_bytes: None,
-            group_batch: None,
-            wrote_logical_log: false,
-            sync_mode,
-            _phantom: PhantomData,
-        })
+        Ok(Box::write(
+            Box::new_uninit(),
+            Self {
+                state,
+                is_finalized: false,
+                #[cfg(any(test, injected_yields))]
+                yield_instance_id: connection.next_yield_instance_id(),
+                did_commit_schema_change: schema_did_change_from_tx,
+                tx_id,
+                tx_entry,
+                mvcc_store,
+                connection,
+                db_id,
+                commit_coordinator,
+                pager,
+                header,
+                pending_log_append_bytes: None,
+                group_batch: None,
+                wrote_logical_log: false,
+                sync_mode,
+                _phantom: PhantomData,
+            },
+        ))
     }
 
     /// The committing transaction, or `None` if it is not (or no longer) in
@@ -7328,7 +7334,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         connection: &Arc<Connection>,
         db_id: usize,
     ) -> Result<StateMachine<Box<CommitStateMachine<Clock, A>>>> {
-        let state = Box::new(CommitStateMachine::new(
+        let state = CommitStateMachine::new_boxed(
             CommitState::Initial,
             tx_id,
             self.clone(),
@@ -7336,7 +7342,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             db_id,
             self.commit_coordinator.clone(),
             self.global_header.clone(),
-        )?);
+        )?;
         let state_machine = StateMachine::new(state);
         Ok(state_machine)
     }
