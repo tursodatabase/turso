@@ -132,6 +132,13 @@ test array-remove-from-an-array-of-two-dimensions-is-refused {
 @sqlstate 0A000
 expect error {}
 
+test cardinality-of-the-text-of-an-array-of-two-dimensions {
+    SELECT cardinality('{{repeat:1:{}}{1,2},{3,4}}'::int[]);
+}
+expect {
+    4
+}
+
 test arrays-compare-their-elements-in-every-dimension {
     SELECT ARRAY[ARRAY[1],ARRAY[2],ARRAY[3]] < ARRAY[1,NULL,3], ARRAY[3] < ARRAY[ARRAY[1,2]];
 }
@@ -179,6 +186,15 @@ test a-subscript-after-a-slice-is-a-slice-from-one {
 }
 expect {
     {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test a-bytea-element-that-looks-like-an-array-is-not-a-dimension {
+    SELECT array_length(ARRAY['\x0209'::bytea], 2) IS NULL,
+           array_lower(ARRAY['\x0209'::bytea], 2) IS NULL,
+           array_upper(ARRAY['\x0209'::bytea], 2) IS NULL;
+}
+expect {
+    t|t|t
 }
 
 test a-second-subscript-of-an-array-of-one-dimension-is-null {

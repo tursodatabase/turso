@@ -46,46 +46,19 @@ pub(crate) fn compute_array_length(val: &Value) -> Option<i64> {
     }
 }
 
-/// Compute the element count at array dimension `dim` (1-based). For `dim == 1`,
-/// returns the same value as [`compute_array_length`]. For `dim > 1`, the array
-/// is assumed to be uniform — each outer element is itself an array — and the
-/// walker recurses into element zero `dim - 1` times.
-///
-/// Returns `None` for NULL or non-array input, for `dim < 1`, for an empty
-/// array, and for `dim` deeper than the array's actual nesting. Matches PostgreSQL's
-/// `array_length(arr, dim)` contract — except Turso doesn't track per-
-/// dimension lower bounds, so `array_upper(arr, dim)` equals this function
-/// for all valid `dim`.
+/// The number of elements of dimension `dim` (1-based) of an array. None for NULL, for a value that
+/// is not an array, for an empty array and for a `dim` that the array does not have.
 pub(crate) fn compute_array_length_at_dim(val: &Value, dim: i64) -> Option<i64> {
-    if dim < 1 {
-        return None;
-    }
-    if dim == 1 {
-        return compute_array_length(val).filter(|length| *length > 0);
-    }
-    // dim > 1: peek into element zero and recurse. Uniform-shape arrays let
-    // us answer "length at depth N" by looking at any element at depth 1;
-    // element zero is the cheapest to extract.
-    let first = array_values_from_any(val)?.into_iter().next()?;
-    compute_array_length_at_dim(&first, dim - 1)
+    array_dimension(val, dim).map(|(_, length)| length)
 }
 
-/// The number of elements of an array of `dimensions` dimensions: the product
-/// of the lengths of its dimensions. None for NULL and for a value that is not
-/// an array. The lengths of the inner dimensions are read from the first
-/// element, as [compute_array_length_at_dim] does.
-pub(crate) fn compute_cardinality(val: &Value, dimensions: i64) -> Option<i64> {
+/// The number of elements of an array in all its dimensions. None for NULL and for a value that is
+/// not an array.
+pub(crate) fn compute_cardinality(val: &Value) -> Option<i64> {
     if matches!(val, Value::Null) {
         return None;
     }
-    let mut total = array_from_any(val)?.elements.len() as i64;
-    for dim in 2..=dimensions {
-        match array_dimension(val, dim) {
-            Some((_, length)) => total *= length,
-            None => return Some(0),
-        }
-    }
-    Some(total)
+    array_leaves(val).map(|leaves| leaves.len() as i64)
 }
 
 /// The lower bound of array dimension `dim` (1-based). None for NULL, for a
@@ -101,18 +74,15 @@ pub(crate) fn compute_array_upper_at_dim(val: &Value, dim: i64) -> Option<i64> {
     array_dimension(val, dim).map(|(lower_bound, length)| lower_bound + length - 1)
 }
 
-/// The lower bound and the length of dimension `dim`. Inner dimensions are
-/// read from the first element, as [compute_array_length_at_dim] does.
+/// The lower bound and the length of dimension `dim`, from the dimensions the array stores.
 fn array_dimension(val: &Value, dim: i64) -> Option<(i64, i64)> {
-    if dim < 1 || matches!(val, Value::Null) {
+    let array = array_from_any(val)?;
+    if array.elements.is_empty() {
         return None;
     }
-    let array = array_from_any(val)?;
-    let first = array.elements.first()?;
-    if dim == 1 {
-        return Some((i64::from(array.lower_bound), array.elements.len() as i64));
-    }
-    array_dimension(first, dim - 1)
+    let index = usize::try_from(dim.checked_sub(1)?).ok()?;
+    let (lower_bound, length) = *array.shape().ok()?.get(index)?;
+    Some((i64::from(lower_bound), length as i64))
 }
 
 /// Fails unless `array` is empty or has one dimension, as array_append and array_prepend need.

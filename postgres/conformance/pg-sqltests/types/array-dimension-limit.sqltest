@@ -289,3 +289,30 @@ test a-slice-with-a-subscript-in-front-of-six-dimensions {
 expect {
     {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
 }
+
+test the-length-of-each-of-six-dimensions {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_length(a, 1), array_length(a, 6), array_length(a, 7) IS NULL FROM t;
+}
+expect {
+    1|2|t
+}
+
+test the-bounds-of-the-sixth-dimension {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_lower(a, 6), array_upper(a, 6), array_upper(a, 7) IS NULL FROM t;
+}
+expect {
+    1|2|t
+}
+
+test cardinality-of-a-six-dimensional-array {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT cardinality(a) FROM t;
+}
+expect {
+    2
+}

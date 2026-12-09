@@ -1110,10 +1110,8 @@ pub fn call_builtin_scalar(
             )
         }
         ScalarFunc::Cardinality => {
-            check_arg_count(args, 2)?;
-            let dimensions = args[1].get_value().as_int().unwrap_or(1);
-            Ok(compute_cardinality(args[0].get_value(), dimensions)
-                .map_or(Value::Null, Value::from_i64))
+            check_arg_count(args, 1)?;
+            Ok(compute_cardinality(args[0].get_value()).map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
             check_arg_count(args, 2)?;

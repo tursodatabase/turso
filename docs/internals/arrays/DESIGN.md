@@ -116,7 +116,7 @@ written.
 | `INSERT`, `UPDATE`, `CAST(x AS integer[])` | `ArrayEncode` reads the value as a text or a stored array, converts each leaf to the element type, and writes the stored form. It keeps the dimensions and the lower bounds. |
 | `SELECT` of an array column | `ArrayDecode` prints the array as text. |
 | `a[i]`, `a[i:j]`, `a[i] = x` | `ArrayElement`, the function `array_slice` and `ArraySetElement` count subscripts from the lower bound. A slice starts at 1. |
-| `array_length`, `array_lower`, `array_upper` | `ArrayLength`, and the scalar functions of the same names, read the bounds of one dimension. |
+| `array_length`, `array_lower`, `array_upper` | `ArrayLength`, and the scalar functions of the same names, read the bounds of one dimension from `ArrayValue::shape`. |
 | `a || b`, `array_append`, `array_cat` | `ArrayConcat` calls the functions in `core/vdbe/array.rs`. |
 | An element-wise cast such as `a::bigint[]` | A loop in `core/translate/expr/arrays.rs` converts each leaf, an element that is not an array, in the order the array is written, whatever its dimensions. `ArrayLeafCount` and `ArrayLeaf` read the leaves, and `ArraySetLeaves` puts the converted leaves back in the shape of the original array, with its dimensions and its lower bounds. |
 
@@ -166,6 +166,9 @@ bytes of its elements.
   slice, every plain `[n]` of the chain is `[1:n]`, so `a[2][2:2]` and
   `a[1:2][2]` are slices. A dimension the array does not have, or a range with no
   element, gives an empty array.
+- `array_length`, `array_lower` and `array_upper` read the bounds of a dimension
+  from the dimensions the array stores, and a dimension the array does not have
+  is NULL. `cardinality` counts the leaves of the value.
 
 ## Comparison, ordering and hashing
 
