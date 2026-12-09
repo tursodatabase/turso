@@ -142,6 +142,53 @@ pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
     }
 }
 
+/// Returns `(x, not, value)` for `x IS [NOT] TRUE` and `x IS [NOT] FALSE`,
+/// written as a binary IS with the TRUE or FALSE keyword (see
+/// [truth_test_rhs]) or as a BooleanTest. `value` is true for TRUE. Each
+/// reader of a truth test reads it here.
+pub fn truth_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool, bool)> {
+    match expr {
+        ast::Expr::Binary(operand, op @ (ast::Operator::Is | ast::Operator::IsNot), rhs) => {
+            truth_test_rhs(rhs).map(|value| (operand.as_ref(), *op == ast::Operator::IsNot, value))
+        }
+        ast::Expr::BooleanTest {
+            expr: operand,
+            not,
+            value: ast::TruthValue::True,
+        } => Some((operand.as_ref(), *not, true)),
+        ast::Expr::BooleanTest {
+            expr: operand,
+            not,
+            value: ast::TruthValue::False,
+        } => Some((operand.as_ref(), *not, false)),
+        _ => None,
+    }
+}
+
+/// Returns `(x, true)` for `x IS NULL` and `x ISNULL`, and `(x, false)` for
+/// `x IS NOT NULL`, `x NOTNULL` and `x NOT NULL`. `x IS [NOT] UNKNOWN` is
+/// `x IS [NOT] NULL`. Each reader of a null test reads it here.
+pub fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
+    let is_null_literal = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::Null));
+    match unwrap_parens(expr).unwrap_or(expr) {
+        ast::Expr::IsNull(operand) => Some((operand.as_ref(), true)),
+        ast::Expr::NotNull(operand) => Some((operand.as_ref(), false)),
+        ast::Expr::Binary(operand, ast::Operator::Is, rhs) if is_null_literal(rhs) => {
+            Some((operand.as_ref(), true))
+        }
+        ast::Expr::Binary(operand, ast::Operator::IsNot, rhs) if is_null_literal(rhs) => {
+            Some((operand.as_ref(), false))
+        }
+        // UNKNOWN is the NULL boolean.
+        ast::Expr::BooleanTest {
+            expr: operand,
+            not,
+            value: ast::TruthValue::Unknown,
+        } => Some((operand.as_ref(), !*not)),
+        _ => None,
+    }
+}
+
 /// Skip parentheses and COLLATE around an expression. SQLite's parser keeps
 /// no node for parentheses, and SQLite's sqlite3ExprSkipCollate() skips
 /// COLLATE, so `(t.x) COLLATE nocase` names a column like `t.x` does.

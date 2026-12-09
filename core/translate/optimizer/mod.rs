@@ -1051,6 +1051,7 @@ fn wrapper_reads_only_aggregate(result_expr: &Expr, aggregate: &Expr) -> Result<
                     | Expr::InList { .. }
                     | Expr::IsNull(..)
                     | Expr::NotNull(..)
+                    | Expr::BooleanTest { .. }
                     | Expr::Like { .. }
             )
         {

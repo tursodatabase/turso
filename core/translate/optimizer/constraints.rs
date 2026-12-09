@@ -13,8 +13,8 @@ use crate::{
     translate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
-            as_binary_components, bound_to_table, expr_is_volatile, get_expr_affinity,
-            truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
+            as_binary_components, bound_to_table, expr_is_volatile, get_expr_affinity, null_test,
+            truth_test, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
         },
         expression_index::index_expression_position,
         plan::{
@@ -1659,29 +1659,6 @@ fn query_term_implies_predicate(query: &ast::Expr, predicate: &ast::Expr) -> boo
             .is_some_and(|condition| query_term_implies_predicate(condition, predicate))
 }
 
-/// Returns `(x, true)` for `x IS NULL` and `x ISNULL`, and `(x, false)` for
-/// `x IS NOT NULL`, `x NOTNULL` and `x NOT NULL`.
-fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
-    let is_null_literal = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::Null));
-    match unwrap_parens(expr).unwrap_or(expr) {
-        ast::Expr::IsNull(operand) => Some((operand.as_ref(), true)),
-        ast::Expr::NotNull(operand) => Some((operand.as_ref(), false)),
-        ast::Expr::Binary(operand, ast::Operator::Is, rhs) if is_null_literal(rhs) => {
-            Some((operand.as_ref(), true))
-        }
-        ast::Expr::Binary(operand, ast::Operator::IsNot, rhs) if is_null_literal(rhs) => {
-            Some((operand.as_ref(), false))
-        }
-        // UNKNOWN is the NULL boolean, so `x IS UNKNOWN` is `x IS NULL`.
-        ast::Expr::BooleanTest {
-            expr: operand,
-            not,
-            value: ast::TruthValue::Unknown,
-        } => Some((operand.as_ref(), !*not)),
-        _ => None,
-    }
-}
-
 /// Returns `x` if `expr` is one of these, where `z` is NULL, FALSE or 0:
 ///
 ///   iif(x, y)    CASE WHEN x THEN y END
@@ -1759,6 +1736,10 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
     }
     let implies =
         |expr: &ast::Expr, when_not_null: bool| expr_implies_not_null(expr, operand, when_not_null);
+    // `x IS TRUE` and `x IS FALSE` are FALSE for a NULL x.
+    if let Some((lhs, false, _value)) = truth_test(expr) {
+        return !when_not_null && implies(lhs, true);
+    }
     match expr {
         // `x IN (...)` and `x NOT IN (...)` are NULL for a NULL x, unless the
         // list is empty.
@@ -1808,16 +1789,6 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
         ast::Expr::Binary(lhs, Multiply | Modulus | BitwiseAnd | Divide, rhs) => {
             implies(rhs, when_not_null) || implies(lhs, when_not_null)
         }
-
-        // `x IS TRUE` and `x IS FALSE` are FALSE for a NULL x.
-        ast::Expr::Binary(lhs, Is, rhs) if truth_test_rhs(rhs).is_some() => {
-            !when_not_null && implies(lhs, true)
-        }
-        ast::Expr::BooleanTest {
-            expr: lhs,
-            not: false,
-            value: ast::TruthValue::True | ast::TruthValue::False,
-        } => !when_not_null && implies(lhs, true),
 
         ast::Expr::Unary(UnaryOperator::Not | UnaryOperator::BitwiseNot, inner) => {
             implies(inner, true)
@@ -2036,19 +2007,20 @@ fn estimate_bound_expr_selectivity(
             );
             (l + r - l * r).min(1.0)
         }
-        Expr::Binary(_, ast::Operator::Is, rhs)
-            if matches!(rhs.as_ref(), Expr::Literal(ast::Literal::Null)) =>
+        Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, _)
+        | Expr::BooleanTest { .. }
+        | Expr::IsNull(_)
+        | Expr::NotNull(_)
+            if null_test(expr).is_some() =>
         {
-            params.sel_is_null
-        }
-        Expr::Binary(_, ast::Operator::IsNot, rhs)
-            if matches!(rhs.as_ref(), Expr::Literal(ast::Literal::Null)) =>
-        {
-            params.sel_is_not_null
+            let (_, is_null) = null_test(expr).expect("the guard found a null test");
+            if is_null {
+                params.sel_is_null
+            } else {
+                params.sel_is_not_null
+            }
         }
         Expr::Binary(lhs, op, rhs) => leaf_selectivity(lhs, rhs, (*op).into()),
-        Expr::IsNull(_) => params.sel_is_null,
-        Expr::NotNull(_) => params.sel_is_not_null,
         Expr::Between {
             not,
             lhs: _lhs,

@@ -676,18 +676,16 @@ fn translate_binary_expr(
     };
     // Handle IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE specially.
     // These use truth semantics (only non-zero numbers are truthy) rather than equality.
-    if matches!(op, ast::Operator::Is | ast::Operator::IsNot) {
-        if let Some(is_true_literal) = truth_test_rhs(e2) {
-            return translate_truth_test_expr(
-                program,
-                referenced_tables,
-                e1,
-                *op == ast::Operator::IsNot,
-                is_true_literal,
-                target_register,
-                resolver,
-            );
-        }
+    if let Some((operand, not, is_true_literal)) = truth_test(expr) {
+        return translate_truth_test_expr(
+            program,
+            referenced_tables,
+            operand,
+            not,
+            is_true_literal,
+            target_register,
+            resolver,
+        );
     }
 
     if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?

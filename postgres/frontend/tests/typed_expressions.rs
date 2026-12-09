@@ -427,3 +427,39 @@ fn typed_comparison_proves_a_partial_index_is_not_null() {
         "{sql}: {program:#?}"
     );
 }
+
+/// `v IS UNKNOWN` is `v IS NULL`, so WHERE jumps on the NULL check of `v`
+/// instead of computing 1 or 0 first and jumping on that.
+#[test]
+fn is_unknown_in_where_jumps_on_the_null_check() {
+    let conn = connect();
+    conn.execute("CREATE TABLE b (v boolean)").unwrap();
+    let sql = "SELECT v FROM b WHERE v IS UNKNOWN";
+    let program = program(&conn, sql);
+    assert!(
+        program.iter().any(|insn| insn.starts_with("NotNull")),
+        "{sql}: {program:#?}"
+    );
+    assert!(
+        !program.iter().any(|insn| insn.starts_with("IfNot")),
+        "{sql}: {program:#?}"
+    );
+}
+
+/// A boolean test of `max(n)` still reads only the last entry of the index
+/// on n, as `max(n) IS NULL` does.
+#[test]
+fn a_boolean_test_of_max_reads_one_index_entry() {
+    let conn = connect();
+    conn.execute("CREATE INDEX t_n ON t (n)").unwrap();
+    for sql in [
+        "SELECT max(n) IS NULL FROM t",
+        "SELECT (max(n) > 0) IS TRUE FROM t",
+    ] {
+        let program = program(&conn, sql);
+        assert!(
+            !program.iter().any(|insn| insn.starts_with("Next")),
+            "{sql}: {program:#?}"
+        );
+    }
+}
