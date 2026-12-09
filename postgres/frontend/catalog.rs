@@ -757,8 +757,7 @@ impl DialectTyping for PostgresDialect {
         expr: &mut turso_core::ast::Expr,
         context: &dyn turso_core::ast::TypingContext,
     ) -> Result<()> {
-        crate::typing_hook::type_expr(expr, context);
-        Ok(())
+        crate::typing_hook::type_expr(expr, context)
     }
 
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
