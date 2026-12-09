@@ -1,5 +1,6 @@
 //! The layout of a `sqlite_schema` record: (type, name, tbl_name, rootpage, sql).
 
+#[cfg(test)]
 use crate::schema::TURSO_TYPES_TABLE_NAME;
 use crate::types::{
     ImmutableRecord, ImmutableRecordRef, TextRef, TextSubtype, ValueIterator, ValueRef,
@@ -79,10 +80,6 @@ impl<'a> SqliteSchemaRow<'a> {
         ];
         ImmutableRecord::from_values(columns, columns.len())
     }
-
-    fn is_types_table(&self) -> bool {
-        self.row_type == "table" && self.name == TURSO_TYPES_TABLE_NAME
-    }
 }
 
 fn text_column<'a>(value: ValueRef<'a>, column: &str) -> Result<&'a str> {
@@ -98,10 +95,11 @@ fn text_column<'a>(value: ValueRef<'a>, column: &str) -> Result<&'a str> {
 /// in `records` is its row.
 pub(crate) fn types_table_root_page<'a>(
     records: impl IntoIterator<Item = &'a [u8]>,
+    name: &str,
 ) -> Result<Option<i64>> {
     for record in records {
         let row = SqliteSchemaRow::from_record_bytes(record)?;
-        if row.is_types_table() {
+        if row.row_type == "table" && row.name == name {
             return Ok(Some(row.root_page));
         }
     }
@@ -201,11 +199,15 @@ mod tests {
         let user_table = table_record("t", 2);
         let types_table = table_record(TURSO_TYPES_TABLE_NAME, 7);
         assert_eq!(
-            types_table_root_page([user_table.get_payload()]).unwrap(),
+            types_table_root_page([user_table.get_payload()], TURSO_TYPES_TABLE_NAME).unwrap(),
             None
         );
         assert_eq!(
-            types_table_root_page([user_table.get_payload(), types_table.get_payload()]).unwrap(),
+            types_table_root_page(
+                [user_table.get_payload(), types_table.get_payload()],
+                TURSO_TYPES_TABLE_NAME
+            )
+            .unwrap(),
             Some(7)
         );
     }

@@ -86,8 +86,8 @@ type InternalFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// A function that returns what the schema of a table uses a name for. Its
 /// arguments are the name of the schema if the statement gives one, the name of
-/// the table, and the name to check.
-type ConstraintNameCheck = Box<dyn Fn(Option<&str>, &str, &str) -> NameUse>;
+/// the table (None for a new domain), and the name to check.
+type ConstraintNameCheck = Box<dyn Fn(Option<&str>, Option<&str>, &str) -> NameUse>;
 
 /// What the schema of a table already uses a name for. ALTER TABLE ADD
 /// CONSTRAINT uses this to choose the name of a new constraint, or to refuse
@@ -235,7 +235,7 @@ impl PostgreSQLTranslator {
     /// the schema of the table uses `name` for.
     pub fn with_constraint_name_check(
         mut self,
-        name_use: impl Fn(Option<&str>, &str, &str) -> NameUse + 'static,
+        name_use: impl Fn(Option<&str>, Option<&str>, &str) -> NameUse + 'static,
     ) -> Self {
         self.constraint_name_use = Some(Box::new(name_use));
         self
@@ -1832,7 +1832,7 @@ impl PostgreSQLTranslator {
             self.constraint_name_use
                 .as_ref()
                 .map_or_else(NameUse::default, |name_use| {
-                    name_use(schema, &relation.relname, name)
+                    name_use(schema, Some(&relation.relname), name)
                 })
         };
         if constraint.conname.is_empty() {
@@ -6683,6 +6683,10 @@ impl PostgreSQLTranslator {
         let mut default = None;
         let mut not_null = false;
         let mut constraints = Vec::new();
+        let mut check_names = std::collections::HashSet::new();
+        let parts = extract_key_columns(&domain.domainname)?;
+        let bare_name = parts.last().expect("a domain has a name");
+        let schema = (parts.len() == 2).then(|| parts[0].as_str());
 
         for constraint_node in &domain.constraints {
             let Some(Node::Constraint(constraint)) = &constraint_node.node else {
@@ -6711,12 +6715,22 @@ impl PostgreSQLTranslator {
                     if let Some(ref raw_expr) = constraint.raw_expr {
                         let check_expr = self.translate_expr(raw_expr)?;
                         let name = if constraint.conname.is_empty() {
-                            None
+                            available_object_name(bare_name, None, "check", |name| {
+                                Ok::<_, ParseError>(
+                                    check_names.contains(name)
+                                        || self.constraint_name_use.as_ref().is_some_and(|used| {
+                                            used(schema, None, name).constraint
+                                        }),
+                                )
+                            })?
                         } else {
-                            Some(constraint.conname.clone())
+                            constraint.conname.clone()
                         };
+                        if !check_names.insert(name.clone()) {
+                            return Err(ParseError::sqlstate(SQLSTATE_DUPLICATE_OBJECT, format!("constraint \"{name}\" for domain \"{bare_name}\" already exists")));
+                        }
                         constraints.push(ast::DomainConstraint {
-                            name,
+                            name: Some(name),
                             check: Box::new(check_expr),
                         });
                     } else {

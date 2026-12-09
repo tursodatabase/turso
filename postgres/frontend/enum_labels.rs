@@ -41,8 +41,6 @@ pub(crate) fn emit_enum_labels(
     let typid_reg = match change {
         EnumLabelChange::Create { type_oid_reg, .. } => {
             let oid = crate::oids::emit_allocate_oid(program, ctx)?;
-            // The generated pg_type array row uses the next OID.
-            crate::oids::emit_allocate_oid(program, ctx)?;
             program.emit_insn(Insn::Copy {
                 src_reg: oid,
                 dst_reg: type_oid_reg,
@@ -52,14 +50,7 @@ pub(crate) fn emit_enum_labels(
         }
         _ => {
             let reg = program.alloc_register();
-            program.emit_int(
-                user_type_oid(
-                    ctx.schema
-                        .get_type_def_unchecked(type_name)
-                        .expect("ALTER TYPE resolved the enum"),
-                ),
-                reg,
-            );
+            program.emit_int(user_type_oid(ctx.schema, type_name), reg);
             reg
         }
     };
@@ -92,17 +83,11 @@ pub(crate) fn emit_delete_enum_labels(
     schema: &Schema,
     type_name: &str,
 ) -> Result<()> {
-    let Some(ty) = schema
-        .get_type_def_unchecked(type_name)
-        .filter(|ty| ty.enum_identity().is_some())
-    else {
-        return Ok(());
-    };
     let Some(writer) = CatalogWriter::open(program, schema, catalog::<PgEnum>())? else {
         return Ok(());
     };
     let typid_reg = program.alloc_register();
-    program.emit_int(user_type_oid(ty), typid_reg);
+    program.emit_int(user_type_oid(schema, type_name), typid_reg);
     writer.for_each_row(program, |program, row, next| {
         emit_skip_unless_type(program, row, typid_reg, next);
         writer.delete(program, row);

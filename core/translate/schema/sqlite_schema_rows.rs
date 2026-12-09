@@ -38,6 +38,10 @@ use crate::{turso_assert, CaptureDataChangesExt, Result, MAIN_DB_ID};
 pub struct SqliteCatalog;
 
 impl Catalog for SqliteCatalog {
+    fn type_definitions(&self) -> crate::schema::TypeDefinitionStorage {
+        crate::schema::TypeDefinitionStorage::SQLITE
+    }
+
     fn emit(
         &self,
         program: &mut ProgramBuilder,

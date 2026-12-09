@@ -52,7 +52,22 @@ pub type Oid = u32;
 #[rustfmt::skip]
 mod generated;
 mod builtin_catalog;
+impl PgType {
+    /// Catalog access by OID for frontend-selected rows in ascending OID order.
+    pub fn rows_by_oid(rows: &'static [Self]) -> impl BuiltinRows {
+        builtin_rows::CatalogRows::new(
+            rows,
+            Some(|row| row.oid),
+            &[0],
+            Some(|row, _| i64::from(row.oid)),
+            Some(|row| (Self::OID, row.oid)),
+            Self::ROWS.version(),
+        )
+    }
+}
+
 mod builtin_rows;
+pub use builtin_rows::CatalogRow;
 #[cfg(test)]
 mod cell;
 mod float_out;

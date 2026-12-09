@@ -21,12 +21,9 @@ pub(crate) const FIRST_NORMAL_OBJECT_ID: i64 = turso_pg_catalog::FIRST_NORMAL_OB
 /// The sequence that gives the oids.
 const OID_SEQUENCE_NAME: &str = "__turso_internal_oids";
 
-/// The virtual pg_type catalog uses the last 10,000 OIDs for domains.
-pub(crate) const FIRST_GENERATED_DOMAIN_OID: i64 = u32::MAX as i64 + 1 - 10_000;
-
-const _: () = assert!(FIRST_GENERATED_DOMAIN_OID - 1 == 4294957295);
+/// An oid of PostgreSQL has 32 bits, so the sequence ends at the largest one.
 const CREATE_OID_SEQUENCE_SQL: &str =
-    "CREATE SEQUENCE __turso_internal_oids START WITH 16384 MINVALUE 16384 MAXVALUE 4294957295";
+    "CREATE SEQUENCE __turso_internal_oids START WITH 16384 MINVALUE 16384 MAXVALUE 4294967295";
 
 // The statement above spells the first oid so that it can be a constant.
 const _: () = assert!(FIRST_NORMAL_OBJECT_ID == 16384);

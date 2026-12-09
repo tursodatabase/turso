@@ -455,7 +455,7 @@ fn oid_without_casts(arg: &OperandType) -> Option<i64> {
     if ty.array_dimensions > 0 {
         return None;
     }
-    pg_type_oid(&ty.name).filter(|&oid| pg_type_category(oid) == Some("U"))
+    pg_type_oid(&ty.name).filter(|&oid| pg_type_category(oid) == Some('U'))
 }
 
 /// The registered float type of an operand, as `float4` or `float8`.

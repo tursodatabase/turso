@@ -2080,7 +2080,7 @@ fn json_array_layout(
     // is registered, and adds one dimension.
     let element_of_values = crate::pg_type::BUILT_IN_TYPES
         .iter()
-        .find(|ty| ty.name == element_type)
+        .find(|ty| ty.row.typname == element_type)
         .and_then(|ty| ty.support.array_element());
     let (element, dimensions) = match element_of_values {
         Some(element) => (JsonElement::of_type(element), dimensions + 1),

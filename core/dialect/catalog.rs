@@ -26,6 +26,9 @@ use std::{cell::Cell, sync::Arc};
 /// Where a dialect stores the objects of a database. DDL translation
 /// creates and fills the B-trees; the catalog stores what describes them.
 pub trait Catalog: Send + Sync {
+    /// Where schema loading and recovery find the definitions written by type DDL.
+    fn type_definitions(&self) -> crate::schema::TypeDefinitionStorage;
+
     /// Emits the bytecode that stores `cmd`, in the transaction of the
     /// statement being compiled.
     fn emit(
@@ -549,6 +552,8 @@ pub struct CreateVirtualTable<'a> {
 pub struct CreateType<'a> {
     pub name: &'a str,
     pub sql: &'a TypeText,
+    /// Holds the type OID allocated while writing the labels of a new enum.
+    pub enum_oid_reg: Option<usize>,
 }
 
 /// What a statement does to the labels of an enum type.

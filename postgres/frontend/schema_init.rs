@@ -18,12 +18,13 @@ pub(crate) struct TableInit {
 
 /// Every table of the frontend, in the order in which they are created.
 /// The stored tables of the catalog tables come after them.
-static TABLE_INITS: [TableInit; 5] = [
+static TABLE_INITS: [TableInit; 6] = [
     oids::TABLE_INIT,
     classes::TABLE_INIT,
     roles::TABLE_INIT,
     auth_members::TABLE_INIT,
     catalog_table::TABLE_INIT,
+    crate::catalog::CONSTRAINT_INIT,
 ];
 
 /// The statements that create the frontend's tables that `schema` lacks.
@@ -58,5 +59,5 @@ pub(crate) fn initialize_statements(
 /// table of [`catalog_table`]. Such a table has no class row: every role
 /// reads it, through its overlay, and no user statement writes it.
 pub(crate) fn is_stored_catalog_table(namespace: NamespaceId, name: &str) -> bool {
-    namespace.is_root() && catalog_table::is_catalog_table(name)
+    namespace.is_root() && (catalog_table::is_catalog_table(name) || name == "pg_constraint")
 }

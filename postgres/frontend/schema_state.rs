@@ -4,6 +4,7 @@
 //! with their memberships of [`crate::auth_members`], each loaded from its
 //! own table.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use turso_core::schema::Schema;
@@ -20,6 +21,9 @@ use crate::roles::{self, RoleCatalog};
 pub(crate) struct SchemaState {
     pub(crate) classes: Arc<ClassCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
+    /// Element and array OIDs by namespace OID and type name.
+    pub(crate) types: Arc<BTreeMap<(i64, String), (i64, i64)>>,
+    pub(crate) domain_checks: Arc<BTreeMap<i64, Vec<Value>>>,
 }
 
 /// The frontend's schema state, or None when it is not loaded, as in a
@@ -37,16 +41,15 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
     ]
 }
 
-/// Loads the frontend's schema state. It reads three tables in order:
-/// classes, roles, memberships. `reading` is the table being read now, None
-/// before the first one. When a table ends, its rows go into `classes` or
-/// `roles`. The step stores the result only after the last table, because
-/// a statement must never see classes without their roles.
+/// Loads the frontend catalogs into one schema snapshot. Readers see the
+/// state only after all catalog reads finish.
 #[derive(Default)]
 struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
     roles: RoleCatalog,
+    types: BTreeMap<(i64, String), (i64, i64)>,
+    domain_checks: BTreeMap<i64, Vec<Value>>,
 }
 
 struct TableRows {
@@ -59,6 +62,8 @@ enum Table {
     Classes,
     Roles,
     Memberships,
+    Types,
+    DomainChecks,
 }
 
 impl LoadStep for SchemaStateRows {
@@ -72,7 +77,9 @@ impl LoadStep for SchemaStateRows {
             Some(Table::Roles) => {
                 auth_members::schema_state_query(schema).map(|sql| (Table::Memberships, sql))
             }
-            Some(Table::Memberships) => None,
+            Some(Table::Memberships) => schema.get_btree_table(turso_core::NamespaceId::ROOT, "pg_type").map(|_| (Table::Types, "SELECT typnamespace, typname, oid, typarray FROM pg_type WHERE typtype IN ('e', 'd')".to_string())),
+            Some(Table::Types) => schema.get_btree_table(turso_core::NamespaceId::ROOT, "pg_constraint").map(|_| (Table::DomainChecks, "SELECT * FROM pg_constraint".to_string())),
+            Some(Table::DomainChecks) => None,
         };
         // Stop at the first table that is missing. Memberships point at
         // roles, so without a roles table there are none to read.
@@ -104,6 +111,29 @@ impl LoadStep for SchemaStateRows {
             }
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
+            Table::Types => {
+                for row in rows {
+                    let invalid = || LimboError::Corrupt("invalid pg_type OID or name".into());
+                    self.types.insert(
+                        (
+                            row[0].as_int().ok_or_else(invalid)?,
+                            row[1].to_text().ok_or_else(invalid)?.to_string(),
+                        ),
+                        (
+                            row[2].as_int().ok_or_else(invalid)?,
+                            row[3].as_int().ok_or_else(invalid)?,
+                        ),
+                    );
+                }
+            }
+            Table::DomainChecks => {
+                for row in rows {
+                    let oid = row[0]
+                        .as_int()
+                        .ok_or_else(|| LimboError::Corrupt("invalid pg_constraint OID".into()))?;
+                    self.domain_checks.insert(oid, row.clone());
+                }
+            }
         }
         Ok(())
     }
@@ -114,6 +144,8 @@ impl SchemaStateRows {
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
             classes: Arc::new(std::mem::take(&mut self.classes)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
+            types: Arc::new(std::mem::take(&mut self.types)),
+            domain_checks: Arc::new(std::mem::take(&mut self.domain_checks)),
         }));
         Ok(())
     }

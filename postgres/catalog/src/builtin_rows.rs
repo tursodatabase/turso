@@ -11,7 +11,7 @@ use crate::text_out::{float4_as_f64, push_array, push_vector, Float4};
 use crate::Oid;
 
 /// A row of the table of a catalog.
-pub(crate) trait CatalogRow: Sync + 'static {
+pub trait CatalogRow: Sync + 'static {
     /// Writes the values of the row, in the order of the columns of the
     /// `CREATE_SQL` of the catalog, to the end of `out`.
     fn write_values(&self, out: &mut dyn RowSink);

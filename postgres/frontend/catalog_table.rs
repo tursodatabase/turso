@@ -55,7 +55,7 @@ use turso_ext::{
 };
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum,
-    PgInitPrivs, PgNamespace, RowObject, RowSink,
+    PgInitPrivs, PgNamespace, PgType, RowObject, RowSink,
 };
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 use turso_sqlite::SqliteDialect;
@@ -81,7 +81,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 4]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 5]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -94,6 +94,11 @@ static CATALOG_TABLES: LazyLock<[Catalog; 4]> = LazyLock::new(|| {
         // No statement writes it yet. pg_dump compares the ACL of an object
         // with its row here.
         Catalog::of::<PgInitPrivs>(),
+        {
+            static ROWS: LazyLock<Box<dyn BuiltinRows>> =
+                LazyLock::new(|| Box::new(PgType::rows_by_oid(&crate::pg_type::CATALOG_TYPES)));
+            Catalog::with_rows::<PgType>(&**ROWS)
+        },
     ]
 });
 
@@ -181,6 +186,10 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
+        Self::with_rows::<C>(C::ROWS)
+    }
+
+    fn with_rows<C: CatalogTable>(rows: &'static dyn BuiltinRows) -> Self {
         // FIXME(registered-types): see parse_catalog_sql.
         let table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
             .unwrap_or_else(|error| {
@@ -193,8 +202,16 @@ impl Catalog {
             "{} has a type for each column",
             C::NAME
         );
-        let declared_types = C::COLUMN_TYPES.iter().map(|ty| declared_type(ty)).collect();
-        let key = C::ROWS.key_columns();
+        let declared_types = C::COLUMN_TYPES
+            .iter()
+            .zip(&columns)
+            .map(|(ty, name)| match (C::NAME, *name, *ty) {
+                ("pg_type", "typmodin", _) => Some("TEXT"),
+                ("pg_type", _, "char") => Some("char"),
+                _ => declared_type(ty),
+            })
+            .collect();
+        let key = rows.key_columns();
         assert!(
             (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
             "a tombstone holds the key of a row of {}",
@@ -234,16 +251,16 @@ impl Catalog {
             table,
             declared_types,
             table_oid: i64::from(C::OID),
-            rows: C::ROWS,
+            rows,
             object,
             deletable: Vec::new(),
             create_sql,
             select_sql,
         };
-        catalog.deletable = (0..C::ROWS.len())
+        catalog.deletable = (0..rows.len())
             .filter(|&index| {
                 let mut row = Vec::new();
-                C::ROWS.row(index, &mut ValueRow(&mut row));
+                rows.row(index, &mut ValueRow(&mut row));
                 catalog
                     .key_values(&row)
                     .is_ok_and(|key| catalog.is_writable(&key))
@@ -537,7 +554,7 @@ impl VirtualTableModule for CatalogVTab {
         for (column, declared) in columns.iter_mut().zip(&self.0.declared_types) {
             if let Some(ty) = declared {
                 column.ty_str = ty.to_string();
-                column.written_ty_str = None;
+                column.written_ty_str = (*ty == "char").then(|| "\"char\"".to_owned());
             }
         }
         drop(columns);
@@ -654,7 +671,7 @@ enum Current {
 }
 
 /// The values of a built-in row, as the values of core.
-struct ValueRow<'a>(&'a mut Vec<Value>);
+pub(crate) struct ValueRow<'a>(pub(crate) &'a mut Vec<Value>);
 
 impl RowSink for ValueRow<'_> {
     fn null(&mut self) {
@@ -780,7 +797,21 @@ impl VirtualTableCursor for CatalogCursor {
         let value = match self.current {
             Current::Done => Value::Null,
             // `tableoid` is the column after the columns of the catalog.
-            _ if column == self.catalog.column_count() => Value::from_i64(self.catalog.table_oid),
+            _ if column >= self.catalog.column_count() => Value::from_i64(self.catalog.table_oid),
+            _ if self.catalog.declared_types[column] == Some("char") => {
+                let text = self.row[column]
+                    .to_text()
+                    .expect("catalog char columns contain text");
+                Value::from_i64(i64::from(crate::pg_type::char_input(text)))
+            }
+            _ if self.catalog.name() == PgType::NAME && column == 19 => {
+                let oid = self.row[column]
+                    .as_int()
+                    .expect("typmodin is a function OID");
+                Value::build_text(
+                    turso_pg_catalog::PgProc::by_oid(oid as u32).map_or("-", |proc| proc.proname),
+                )
+            }
             _ => self.row[column].clone(),
         };
         Ok(IOResult::Done(value))
@@ -1029,7 +1060,7 @@ mod tests {
         );
         assert_eq!(declared_column_type("pg_enum", "enumlabel"), Some("name"));
         assert_eq!(declared_column_type("pg_enum", "enumtypid"), None);
-        assert_eq!(declared_column_type("pg_type", "typname"), None);
+        assert_eq!(declared_column_type("pg_type", "typname"), Some("name"));
     }
 
     #[test]

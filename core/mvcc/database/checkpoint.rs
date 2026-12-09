@@ -3831,8 +3831,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
 /// checkpoint: scans the on-disk `sqlite_schema` B-tree (root page 1) and overlays the
 /// MVCC delta visible at `snapshot_ts`, matching exactly the rows the checkpoint
 /// collects. The live schema would include post-snapshot objects and mis-map index ids.
-/// It then reads the types table the same way, because indexes take their columns'
-/// type orders from the CREATE TYPE statements stored there.
+/// It reads the type catalogs at the same snapshot to recover the type orders
+/// used by index keys.
 enum BuildLocalSchemaViewState {
     Rewind,
     ReadRowid,
@@ -3860,6 +3860,8 @@ pub struct BuildLocalSchemaViewStateMachine<
     rows: HashMap<i64, ImmutableRecordRef<'static>>,
     /// The sqlite_schema rows, once that scan is done.
     schema_rows: Option<HashMap<i64, ImmutableRecordRef<'static>>>,
+    type_source: usize,
+    type_rows: crate::schema::TypeCatalogRows,
     finalized: bool,
 }
 
@@ -3884,6 +3886,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> BuildLocalSchemaViewStateMachi
             snapshot_ts,
             state: BuildLocalSchemaViewState::Rewind,
             rows: HashMap::default(),
+            type_source: 0,
+            type_rows: Default::default(),
             schema_rows: None,
             finalized: false,
         }
@@ -3996,23 +4000,42 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
             },
             BuildLocalSchemaViewState::MergeMvccDelta => {
                 self.merge_mvcc_delta();
-                self.state = if self.schema_rows.is_none() {
-                    BuildLocalSchemaViewState::StartTypesScan
+                if self.schema_rows.is_none() {
+                    self.schema_rows = Some(std::mem::take(&mut self.rows));
                 } else {
-                    BuildLocalSchemaViewState::Done
-                };
+                    let name = self
+                        .connection
+                        .dialect()
+                        .catalog()
+                        .type_definitions()
+                        .tables[self.type_source]
+                        .0;
+                    for (rowid, record) in self.rows.drain() {
+                        self.type_rows.insert_record(name, rowid, &record)?;
+                    }
+                    self.type_source += 1;
+                }
+                self.state = BuildLocalSchemaViewState::StartTypesScan;
                 Ok(TransitionResult::Continue)
             }
             BuildLocalSchemaViewState::StartTypesScan => {
-                let schema_rows = std::mem::take(&mut self.rows);
-                let types_table_root_page = if self.connection.experimental_custom_types_enabled() {
-                    types_table_root_page(schema_rows.values().map(|record| record.get_payload()))?
-                } else {
-                    None
-                };
-                self.schema_rows = Some(schema_rows);
-                let Some(root_page) = types_table_root_page else {
+                let storage = self.connection.dialect().catalog().type_definitions();
+                let Some(&(table, column_count)) = storage
+                    .tables
+                    .get(self.type_source)
+                    .filter(|_| self.connection.experimental_custom_types_enabled())
+                else {
                     self.state = BuildLocalSchemaViewState::Done;
+                    return Ok(TransitionResult::Continue);
+                };
+                let schema_rows = self
+                    .schema_rows
+                    .as_ref()
+                    .expect("the schema scan is complete");
+                let Some(root_page) =
+                    types_table_root_page(schema_rows.values().map(|r| r.get_payload()), table)?
+                else {
+                    self.type_source += 1;
                     return Ok(TransitionResult::Continue);
                 };
                 self.table_id = self
@@ -4022,8 +4045,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                 // A types table that no checkpoint has written yet has no B-tree.
                 let btree_root_page = self.mvstore.resolve_root_page(root_page);
                 if btree_root_page > 0 {
-                    // The types table has two columns: name and sql.
-                    self.cursor = BTreeCursor::new_table(self.pager.clone(), btree_root_page, 2);
+                    self.cursor =
+                        BTreeCursor::new_table(self.pager.clone(), btree_root_page, column_count);
                     self.state = BuildLocalSchemaViewState::Rewind;
                 } else {
                     self.state = BuildLocalSchemaViewState::MergeMvccDelta;
@@ -4036,13 +4059,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition
                     .schema_rows
                     .as_ref()
                     .expect("sqlite_schema is scanned before the types table");
-                // The scan after sqlite_schema, if any, was of the types table.
-                let mut type_rows: std::vec::Vec<_> = self.rows.iter().collect();
-                type_rows.sort_unstable_by_key(|(rowid, _)| **rowid);
-                let type_sqls = type_rows
-                    .into_iter()
-                    .map(|(_, record)| Schema::type_sql_from_record(record))
-                    .collect::<Result<std::vec::Vec<_>>>()?;
+                let type_sqls = (self
+                    .connection
+                    .dialect()
+                    .catalog()
+                    .type_definitions()
+                    .definitions)(&self.type_rows)?;
                 let tvfs = MvStore::<Clock, A>::capture_table_valued_functions(
                     &self.connection.schema.read(),
                 );

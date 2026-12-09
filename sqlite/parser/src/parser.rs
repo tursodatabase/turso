@@ -5337,7 +5337,9 @@ impl<'a> Parser<'a> {
                     eat_assert!(self, TK_CONSTRAINT);
                     let cname_tok = self.eat()?;
                     let cname = match cname_tok {
-                        Some(t) if t.token_type == TK_ID => from_bytes(t.as_bytes()),
+                        Some(t) if t.token_type == TK_ID => {
+                            Name::from_bytes(t.as_bytes()).into_string()
+                        }
                         _ => return Err(Error::ParseError("expected constraint name".to_owned())),
                     };
                     eat_expect!(self, TK_CHECK);

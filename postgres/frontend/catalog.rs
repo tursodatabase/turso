@@ -1,8 +1,7 @@
 use crate::functions::validate_pg_input;
 use crate::namespaces::namespace_oid;
 use crate::pg_type::{
-    built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
-    InformationSchemaFacts, BUILT_IN_TYPES,
+    built_in_array_element, built_in_type, InformationSchemaFacts, BUILT_IN_TYPES, CATALOG_TYPES,
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
@@ -1174,7 +1173,9 @@ pub(crate) fn registered_type_oid(name: &str) -> Option<i64> {
     BUILT_IN_TYPES
         .iter()
         .find(|ty| {
-            ty.name == name || ty.support.name() == name || ty.support.aliases().contains(&name)
+            ty.row.typname == name
+                || ty.support.name() == name
+                || ty.support.aliases().contains(&name)
         })
         .map(|ty| ty.oid)
 }
@@ -1354,6 +1355,8 @@ macro_rules! builtin_catalogs {
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
             (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
+            (2606, "pg_constraint", RelationKind::Table, false),
+            (1247, "pg_type", RelationKind::Table, false),
         ];
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
@@ -1372,7 +1375,7 @@ builtin_catalogs! {
     (1261, "pg_auth_members", PgAuthMembersTable, Table, true),
     (2605, "pg_cast", PgCastTable, Table, false),
     (PG_CLASS_OID, "pg_class", PgClassTable, Table, false),
-    (2606, "pg_constraint", PgConstraintTable, Table, false),
+
     (1262, "pg_database", PgDatabaseTable, Table, true),
     (2608, "pg_depend", PgDependTable, Table, false),
     (2610, "pg_index", PgIndexTable, Table, false),
@@ -1388,7 +1391,7 @@ builtin_catalogs! {
     (12048, "pg_sequences", PgSequencesTable, View, false),
     (12104, "pg_settings", PgSettingsTable, View, false),
     (12033, "pg_tables", PgTablesTable, View, false),
-    (1247, "pg_type", PgTypeTable, Table, false),
+
 }
 
 /// The exposed columns, excluding hidden implementation and system columns.
@@ -1407,7 +1410,9 @@ pub(crate) fn builtin_catalog_columns(
             PgEnum::NAME => PgEnum::CREATE_SQL,
             PgInitPrivs::NAME => PgInitPrivs::CREATE_SQL,
             PgNamespace::NAME => PgNamespace::CREATE_SQL,
+            "pg_type" => turso_pg_catalog::PgType::CREATE_SQL,
             "pg_class" => PgClassTable::SCHEMA,
+            "pg_constraint" => PG_CONSTRAINT_SQL,
             _ => panic!("a registered catalog has a schema: {name}"),
         };
         fallback = PostgresDialect::default()
@@ -1591,7 +1596,10 @@ struct InformationSchemaRelation {
 /// The position of the column `name` in the rows of the catalog `T`, as the schema that `T`
 /// declares gives it.
 fn column_index<T: SnapshotRows>(name: &str) -> usize {
-    let schema = T::SCHEMA;
+    schema_column_index(T::SCHEMA, name)
+}
+
+fn schema_column_index(schema: &str, name: &str) -> usize {
     let start = schema.find('(').expect("a schema has a column list") + 1;
     let end = schema.rfind(')').expect("a schema has a column list");
     let mut depth = 0;
@@ -1821,14 +1829,14 @@ struct TypeColumns {
 impl TypeColumns {
     fn new() -> Self {
         Self {
-            oid: column_index::<PgTypeTable>("oid"),
-            name: column_index::<PgTypeTable>("typname"),
-            namespace: column_index::<PgTypeTable>("typnamespace"),
-            length: column_index::<PgTypeTable>("typlen"),
-            kind: column_index::<PgTypeTable>("typtype"),
-            element: column_index::<PgTypeTable>("typelem"),
-            not_null: column_index::<PgTypeTable>("typnotnull"),
-            base_type: column_index::<PgTypeTable>("typbasetype"),
+            oid: schema_column_index(turso_pg_catalog::PgType::CREATE_SQL, "oid"),
+            name: schema_column_index(turso_pg_catalog::PgType::CREATE_SQL, "typname"),
+            namespace: schema_column_index(turso_pg_catalog::PgType::CREATE_SQL, "typnamespace"),
+            length: schema_column_index(turso_pg_catalog::PgType::CREATE_SQL, "typlen"),
+            kind: schema_column_index(turso_pg_catalog::PgType::CREATE_SQL, "typtype"),
+            element: schema_column_index(turso_pg_catalog::PgType::CREATE_SQL, "typelem"),
+            not_null: schema_column_index(turso_pg_catalog::PgType::CREATE_SQL, "typnotnull"),
+            base_type: schema_column_index(turso_pg_catalog::PgType::CREATE_SQL, "typbasetype"),
         }
     }
 }
@@ -1992,7 +2000,7 @@ impl SnapshotRows for InformationSchemaColumnsTable {
 
         let catalog = db_name_from_path(conn.db_file_path());
         let namespaces = namespace_names(conn);
-        let types: HashMap<i64, Vec<Value>> = PgTypeTable::load_rows(conn)
+        let types: HashMap<i64, Vec<Value>> = type_rows(conn)
             .into_iter()
             .map(|row| (integer(&row[type_columns.oid]), row))
             .collect();
@@ -2158,7 +2166,7 @@ impl SnapshotRows for PgAttributeTable {
                 let col_name = col.name.clone().unwrap_or_default();
                 let type_oid = attribute_type_oid(&schema, col, table.is_strict());
                 let storage = if col.is_array() {
-                    "x"
+                    'x'
                 } else {
                     type_storage(&schema, &col.ty_str)
                 };
@@ -2185,7 +2193,7 @@ impl SnapshotRows for PgAttributeTable {
                     Value::from_i64(-1),                                // attcacheoff
                     Value::from_i64(attribute_typmod(col)),             // atttypmod
                     Value::from_i64(1),                                 // attbyval
-                    Value::build_text(storage),                         // attstorage
+                    Value::build_text(storage.to_string()),             // attstorage
                     Value::Text("i".into()),                            // attalign (int)
                     Value::Text("".into()),
                     Value::from_i64(notnull),      // attnotnull
@@ -2341,15 +2349,15 @@ fn attribute_type_oid(
     column: &turso_core::schema::Column,
     is_strict: bool,
 ) -> i64 {
-    let (element, is_enum) = match schema.get_type_def(&column.ty_str, is_strict) {
-        Some(td) if !td.is_builtin => (user_type_oid(td), td.enum_values().is_some()),
-        _ => (sqlite_type_to_pg_oid(&column.ty_str), false),
+    let (element, array) = match schema.get_type_def(&column.ty_str, is_strict) {
+        Some(td) if !td.is_builtin => type_oids(schema, td.stored_name()),
+        _ => (sqlite_type_to_pg_oid(&column.ty_str), 0),
     };
     if column.array_dimensions() == 0 {
         return element;
     }
-    if is_enum {
-        return enum_array_type_oid(element);
+    if array != 0 {
+        return array;
     }
     built_in_type(element)
         .map(|ty| ty.array_oid)
@@ -3058,65 +3066,9 @@ impl SnapshotRows for PgIndexesTable {
 // pg_type
 // ──────────────────────────────────────────────────────────────────────
 
-/// A pg_type row of a built-in type or of the array of one.
-struct PgTypeInfo {
-    oid: i64,
-    name: String,
-    typtype: &'static str,
-    typcategory: &'static str,
-    typispreferred: bool,
-    typlen: i64,
-    typarray: i64,
-    typelem: i64,
-    typbyval: bool,
-    typalign: &'static str,
-    typstorage: &'static str,
-    typdelim: &'static str,
-}
-
-impl PgTypeInfo {
-    fn of(ty: &BuiltInType) -> Self {
-        Self {
-            oid: ty.oid,
-            name: ty.name.to_string(),
-            typtype: ty.typtype(),
-            typcategory: ty.category,
-            typispreferred: ty.is_preferred,
-            typlen: ty.len,
-            typarray: ty.array_oid,
-            typelem: ty.element_oid(),
-            typbyval: ty.by_value,
-            typalign: ty.align,
-            typstorage: ty.storage,
-            typdelim: ty.delimiter,
-        }
-    }
-
-    /// The row of the array of `element`, as PostgreSQL makes it: a
-    /// varlena type that is aligned as a double when its element is.
-    fn of_array(element: &BuiltInType) -> Self {
-        Self {
-            oid: element.array_oid,
-            name: format!("_{}", element.name),
-            typtype: "b",
-            typcategory: "A",
-            typispreferred: false,
-            typlen: -1,
-            typarray: 0,
-            typelem: element.oid,
-            typbyval: false,
-            typalign: if element.align == "d" { "d" } else { "i" },
-            typstorage: "x",
-            typdelim: element.delimiter,
-        }
-    }
-}
-
-const PG_TYPE_SQL: &str = "CREATE TABLE pg_type (oid INTEGER, typname name, typnamespace INTEGER, typowner INTEGER, typlen INTEGER, typbyval BOOLEAN, typtype \"char\", typcategory \"char\", typispreferred BOOLEAN, typisdefined BOOLEAN, typdelim \"char\", typrelid INTEGER, typsubscript TEXT, typelem INTEGER, typarray INTEGER, typinput TEXT, typoutput TEXT, typreceive TEXT, typsend TEXT, typmodin TEXT, typmodout TEXT, typanalyze TEXT, typalign \"char\", typstorage \"char\", typnotnull BOOLEAN, typbasetype INTEGER, typtypmod INTEGER, typndims INTEGER, typcollation INTEGER, typdefaultbin TEXT, typdefault TEXT, typacl TEXT, tableoid INTEGER HIDDEN) STRICT";
-
 /// The `typname` of the built-in type with this oid.
 pub(crate) fn pg_type_name(oid: i64) -> Option<&'static str> {
-    built_in_type(oid).map(|info| info.name)
+    built_in_type(oid).map(|info| info.row.typname)
 }
 
 /// The name of the type made by CREATE TYPE or CREATE DOMAIN that has the oid
@@ -3129,10 +3081,10 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
         .values()
         .filter(|ty| !ty.is_builtin)
         .find_map(|ty| {
-            let element = user_type_oid(ty);
-            if oid == element {
+            let (element, array) = type_oids(&schema, ty.stored_name());
+            if element == oid {
                 Some((ty, ""))
-            } else if ty.enum_identity().is_some() && oid == enum_array_type_oid(element) {
+            } else if array != 0 && array == oid {
                 Some((ty, "[]"))
             } else {
                 None
@@ -3162,238 +3114,163 @@ fn user_type_namespace(type_def: &TypeDef) -> NamespaceId {
         .expect("a type that a user made belongs to a namespace")
 }
 
-/// The name of a type of the registry as it was written, without the quotes
-/// of an identifier that needed them.
-pub(crate) fn written_type_name(name: &str) -> String {
-    match name
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    {
-        Some(inner) => inner.replace("\"\"", "\""),
-        None => name.to_string(),
-    }
-}
-
 /// The `typcategory` of the built-in type with this oid: `A` for the array of
 /// a built-in type.
-pub(crate) fn pg_type_category(oid: i64) -> Option<&'static str> {
+pub(crate) fn pg_type_category(oid: i64) -> Option<char> {
     built_in_type(oid)
-        .map(|info| info.category)
-        .or_else(|| built_in_array_element(oid).map(|_| "A"))
+        .map(|info| info.row.typcategory)
+        .or_else(|| built_in_array_element(oid).map(|_| 'A'))
 }
 
-#[derive(Debug)]
-struct PgTypeTable;
+fn type_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    let mut rows: Vec<_> = CATALOG_TYPES.iter().map(make_type_row).collect();
 
-impl SnapshotRows for PgTypeTable {
-    const SCHEMA: &'static str = PG_TYPE_SQL;
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 50;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let mut rows = Vec::new();
-
-        for ty in &BUILT_IN_TYPES {
-            rows.push(make_type_row(&PgTypeInfo::of(ty)));
-            if ty.array_oid != 0 {
-                rows.push(make_type_row(&PgTypeInfo::of_array(ty)));
-            }
+    let schema = conn.current_schema();
+    for td in schema.type_registry().values() {
+        if td.is_builtin {
+            continue;
         }
-
-        let schema = conn.current_schema();
-        for td in schema.type_registry().values() {
-            if td.is_builtin {
-                continue;
-            }
-            let is_enum = td.enum_values().is_some();
-            // FIXME(pg-catalog): the oids of enum_in, enum_out, enum_recv and enum_send that
-            // pg_proc lists replace these numbers.
-            let enum_proc = |oid: i64| {
-                if is_enum {
-                    Value::from_i64(oid)
-                } else {
-                    Value::Null
-                }
-            };
-            let (typtype, typcategory, typbasetype) = if td.is_domain {
-                let base_oid = match schema.get_type_def_unchecked(td.base()) {
-                    Some(base) if !base.is_builtin => user_type_oid(base),
-                    _ => sqlite_type_to_pg_oid(td.base()),
-                };
-                let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
-                ("d", base_category, base_oid)
-            } else if td.enum_values().is_some() {
-                ("e", "E", 0)
-            } else {
-                ("b", "U", 0)
-            };
-            let oid = user_type_oid(td);
-            let storage = type_storage(&schema, td.stored_name());
-            let not_null = i64::from(td.is_domain && td.not_null);
-            rows.push(vec![
-                Value::from_i64(oid),                                                // oid
-                Value::Text(td.display_name().into()),                               // typname
-                Value::from_i64(type_namespace_oid(td)),                             // typnamespace
-                Value::from_i64(10),                                                 // typowner
-                Value::from_i64(4),                                                  // typlen
-                Value::from_i64(1),                                                  // typbyval
-                Value::build_text(typtype),                                          // typtype
-                Value::build_text(typcategory),                                      // typcategory
-                Value::from_i64(0),     // typispreferred
-                Value::from_i64(1),     // typisdefined
-                Value::build_text(","), // typdelim
-                Value::from_i64(0),     // typrelid
-                Value::Null,            // typsubscript
-                Value::from_i64(0),     // typelem
-                Value::from_i64(if is_enum { enum_array_type_oid(oid) } else { 0 }), // typarray
-                enum_proc(3506),        // typinput (enum_in)
-                enum_proc(3507),        // typoutput (enum_out)
-                enum_proc(3532),        // typreceive (enum_recv)
-                enum_proc(3533),        // typsend (enum_send)
-                Value::build_text("-"), // typmodin
-                Value::Null,            // typmodout
-                Value::Null,            // typanalyze
-                Value::build_text("i"), // typalign
-                Value::build_text(storage), // typstorage
-                Value::from_i64(not_null), // typnotnull
-                Value::from_i64(typbasetype), // typbasetype
-                Value::from_i64(-1),    // typtypmod
-                Value::from_i64(0),     // typndims
-                Value::from_i64(0),     // typcollation
-                Value::Null,            // typdefaultbin
-                Value::Null,            // typdefault
-                Value::Null,            // typacl
-            ]);
-            if is_enum {
-                rows.push(enum_array_type_row(
-                    td.display_name(),
-                    oid,
-                    type_namespace_oid(td),
-                ));
-            }
-        }
-        rows
+        rows.extend(user_type_rows(
+            &schema,
+            td.stored_name(),
+            td.is_domain.then_some(td.base()),
+            td.not_null,
+            td.default_expr(),
+            td.enum_values().is_some(),
+            type_oids(&schema, td.stored_name()),
+        ));
     }
+    rows
 }
 
-/// The oid of the schema that has the type.
-fn type_namespace_oid(type_def: &TypeDef) -> i64 {
-    namespace_oid(user_type_namespace(type_def))
-}
-
-/// The `pg_type` row of the array type of an enum type.
-///
-/// FIXME(pg-catalog): The functions of an array type are the ones that
-/// `pg_proc` lists, which tursopg does not have under their oids. A `pg_proc`
-/// with them replaces these names.
-fn enum_array_type_row(enum_name: &str, enum_oid: i64, namespace_oid: i64) -> Vec<Value> {
-    vec![
-        Value::from_i64(enum_array_type_oid(enum_oid)), // oid
-        Value::Text(format!("_{enum_name}").into()),    // typname
-        Value::from_i64(namespace_oid),                 // typnamespace
-        Value::from_i64(10),                            // typowner
-        Value::from_i64(-1),                            // typlen
-        Value::from_i64(0),                             // typbyval
-        Value::build_text("b"),                         // typtype
-        Value::build_text("A"),                         // typcategory
-        Value::from_i64(0),                             // typispreferred
-        Value::from_i64(1),                             // typisdefined
-        Value::build_text(","),                         // typdelim
-        Value::from_i64(0),                             // typrelid
-        Value::build_text("array_subscript_handler"),   // typsubscript
-        Value::from_i64(enum_oid),                      // typelem
-        Value::from_i64(0),                             // typarray
-        Value::build_text("array_in"),                  // typinput
-        Value::build_text("array_out"),                 // typoutput
-        Value::build_text("array_recv"),                // typreceive
-        Value::build_text("array_send"),                // typsend
-        Value::build_text("-"),                         // typmodin
-        Value::build_text("-"),                         // typmodout
-        Value::build_text("array_typanalyze"),          // typanalyze
-        Value::build_text("i"),                         // typalign
-        Value::build_text("x"),                         // typstorage
-        Value::from_i64(0),                             // typnotnull
-        Value::from_i64(0),                             // typbasetype
-        Value::from_i64(-1),                            // typtypmod
-        Value::from_i64(0),                             // typndims
-        Value::from_i64(0),                             // typcollation
-        Value::Null,                                    // typdefaultbin
-        Value::Null,                                    // typdefault
-        Value::Null,                                    // typacl
-    ]
-}
-
-pub(crate) fn user_type_oid(ty: &TypeDef) -> i64 {
-    if let Some(identity) = ty.enum_identity() {
-        return identity as i64;
+/// The catalog rows for a user type and its array, when supported.
+pub(crate) fn user_type_rows(
+    schema: &Schema,
+    name: &str,
+    base: Option<&str>,
+    not_null: bool,
+    default: Option<&ast::Expr>,
+    is_enum: bool,
+    (oid, array): (i64, i64),
+) -> Vec<Vec<Value>> {
+    let key = TypeKey::parse(name);
+    let namespace = namespace_oid(
+        key.namespace()
+            .expect("a PostgreSQL type belongs to a namespace"),
+    );
+    let base_oid = base.map_or(0, |base| match schema.get_type_def_unchecked(base) {
+        Some(def) if !def.is_builtin => user_type_oid(schema, def.stored_name()),
+        _ => sqlite_type_to_pg_oid(base),
+    });
+    let base_row = built_in_type(base_oid).map(|ty| ty.row);
+    let category = if is_enum {
+        'E'
+    } else {
+        base_row.map_or('U', |row| row.typcategory)
+    };
+    let default = default
+        .map(|expr| Value::build_text(expr.to_string()))
+        .unwrap_or(Value::Null);
+    let zero = Value::from_i64(0);
+    let row = vec![
+        Value::from_i64(oid),
+        Value::build_text(key.name().to_string()),
+        Value::from_i64(namespace),
+        Value::from_i64(10),
+        Value::from_i64(base_row.map_or(4, |row| row.typlen.into())),
+        Value::from_i64(base_row.is_none_or(|row| row.typbyval).into()),
+        Value::build_text(if is_enum {
+            "e"
+        } else if base.is_some() {
+            "d"
+        } else {
+            "b"
+        }),
+        Value::build_text(category.to_string()),
+        zero.clone(),
+        Value::from_i64(1),
+        Value::build_text(","),
+        zero.clone(),
+        zero.clone(),
+        zero.clone(),
+        Value::from_i64(array),
+        Value::from_i64(if is_enum { 3506 } else { 2597 }),
+        Value::from_i64(if is_enum {
+            3507
+        } else {
+            base_row.map_or(0, |row| row.typoutput.into())
+        }),
+        Value::from_i64(if is_enum { 3532 } else { 2598 }),
+        Value::from_i64(if is_enum {
+            3533
+        } else {
+            base_row.map_or(0, |row| row.typsend.into())
+        }),
+        zero.clone(),
+        zero.clone(),
+        zero.clone(),
+        Value::build_text(base_row.map_or('i', |row| row.typalign).to_string()),
+        Value::build_text(
+            base.map_or('p', |base| type_storage(schema, base))
+                .to_string(),
+        ),
+        Value::from_i64(not_null.into()),
+        Value::from_i64(base_oid),
+        Value::from_i64(-1),
+        zero.clone(),
+        Value::from_i64(base_row.map_or(0, |row| row.typcollation.into())),
+        Value::Null,
+        default,
+        Value::Null,
+    ];
+    let mut rows = vec![row];
+    if is_enum {
+        let mut array_row = make_type_row(
+            turso_pg_catalog::PgType::by_oid(1007).expect("int4[] has a catalog row"),
+        );
+        array_row[0] = Value::from_i64(array);
+        array_row[1] = Value::build_text(format!("_{}", key.name()));
+        array_row[2] = Value::from_i64(namespace);
+        array_row[13] = Value::from_i64(oid);
+        rows.push(array_row);
     }
-    let name = ty.stored_name();
-    crate::oids::FIRST_GENERATED_DOMAIN_OID
-        + (written_type_name(name)
-            .as_bytes()
-            .iter()
-            .fold(0u64, |acc, &b| acc.wrapping_mul(31).wrapping_add(b as u64))
-            % 10000) as i64
+    rows
 }
 
-/// The oid of the array type of the enum type whose oid is `element_oid`.
-/// CREATE TYPE reserves the next OID for the array while it holds the schema write lock.
-pub(crate) fn enum_array_type_oid(element_oid: i64) -> i64 {
-    element_oid + 1
+pub(crate) fn type_oids(schema: &Schema, name: &str) -> (i64, i64) {
+    let key = TypeKey::parse(name);
+    let ns = namespace_oid(key.namespace().expect("a user type has a namespace"));
+    crate::schema_state::schema_state(schema)
+        .expect("user types have catalog state")
+        .types[&(ns, key.name().to_string())]
 }
 
-fn type_storage<'a>(schema: &'a Schema, mut name: &'a str) -> &'static str {
+pub(crate) fn user_type_oid(schema: &Schema, name: &str) -> i64 {
+    type_oids(schema, name).0
+}
+
+fn type_storage<'a>(schema: &'a Schema, mut name: &'a str) -> char {
     while let Some(ty) = schema.get_type_def_unchecked(name) {
         if ty.is_builtin {
             break;
         }
         if !ty.is_domain {
-            return "p";
+            return 'p';
         }
         name = ty.base();
     }
     let oid = sqlite_type_to_pg_oid(name);
     built_in_type(oid)
         .expect("column type OIDs refer to PostgreSQL base types")
-        .storage
+        .row
+        .typstorage
 }
 
-fn make_type_row(t: &PgTypeInfo) -> Vec<Value> {
-    vec![
-        Value::from_i64(t.oid),                                       // oid
-        Value::build_text(t.name.clone()),                            // typname
-        Value::from_i64(11),                                          // typnamespace (pg_catalog)
-        Value::from_i64(10),                                          // typowner
-        Value::from_i64(t.typlen),                                    // typlen
-        Value::from_i64(i64::from(t.typbyval)),                       // typbyval
-        Value::build_text(t.typtype),                                 // typtype
-        Value::build_text(t.typcategory),                             // typcategory
-        Value::from_i64(i64::from(t.typispreferred)),                 // typispreferred
-        Value::from_i64(1),                                           // typisdefined
-        Value::build_text(t.typdelim),                                // typdelim
-        Value::from_i64(0),                                           // typrelid
-        Value::Null,                                                  // typsubscript
-        Value::from_i64(t.typelem),                                   // typelem
-        Value::from_i64(t.typarray),                                  // typarray
-        Value::Null,                                                  // typinput
-        Value::Null,                                                  // typoutput
-        Value::Null,                                                  // typreceive
-        Value::Null,                                                  // typsend
-        Value::build_text(type_modifier_input(t.oid).unwrap_or("-")), // typmodin
-        Value::Null,                                                  // typmodout
-        Value::Null,                                                  // typanalyze
-        Value::build_text(t.typalign),                                // typalign
-        Value::build_text(t.typstorage),                              // typstorage
-        Value::from_i64(0),                                           // typnotnull
-        Value::from_i64(0),                                           // typbasetype
-        Value::from_i64(-1),                                          // typtypmod
-        Value::from_i64(0),                                           // typndims
-        Value::from_i64(0),                                           // typcollation
-        Value::Null,                                                  // typdefaultbin
-        Value::Null,                                                  // typdefault
-        Value::Null,                                                  // typacl
-    ]
+fn make_type_row(ty: &turso_pg_catalog::PgType) -> Vec<Value> {
+    use turso_pg_catalog::CatalogRow;
+    let mut values = Vec::new();
+    ty.write_values(&mut crate::catalog_table::ValueRow(&mut values));
+    values
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -3494,10 +3371,26 @@ enum ConstraintKind {
     Check,
 }
 
-const PG_CONSTRAINT_SQL: &str = "CREATE TABLE pg_constraint (oid INTEGER, conname name, connamespace INTEGER, contype \"char\", condeferrable BOOLEAN, condeferred BOOLEAN, convalidated BOOLEAN, conrelid INTEGER, contypid INTEGER, conindid INTEGER, conparentid INTEGER, confrelid INTEGER, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal BOOLEAN, coninhcount INTEGER, connoinherit BOOLEAN, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, conexclop TEXT, conbin TEXT, tableoid INTEGER HIDDEN) STRICT";
+macro_rules! constraint_schema {
+    ($oid:literal, $end:literal) => {
+        concat!("CREATE TABLE pg_constraint (oid ", $oid, ", conname name, connamespace INTEGER, contype \"char\", condeferrable BOOLEAN, condeferred BOOLEAN, convalidated BOOLEAN, conrelid INTEGER, contypid INTEGER, conindid INTEGER, conparentid INTEGER, confrelid INTEGER, confupdtype \"char\", confdeltype \"char\", confmatchtype \"char\", conislocal BOOLEAN, coninhcount INTEGER, connoinherit BOOLEAN, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, conexclop TEXT, conbin TEXT", $end)
+    };
+}
+pub(crate) const CONTYPID: usize = 8;
+pub(crate) const CONBIN: usize = 24;
+pub(crate) const CONSTRAINT_COLUMNS: usize = CONBIN + 1;
+
+pub(crate) const CONSTRAINT_INIT: crate::schema_init::TableInit = crate::schema_init::TableInit {
+    table: "pg_constraint",
+    statements: &[constraint_schema!("INTEGER PRIMARY KEY", ")")],
+};
+const PG_CONSTRAINT_SQL: &str = constraint_schema!("INTEGER", ", tableoid INTEGER HIDDEN) STRICT");
 
 #[derive(Debug)]
 struct PgConstraintTable;
+impl PgConstraintTable {
+    const CATALOG_OID: i64 = 2606;
+}
 
 impl SnapshotRows for PgConstraintTable {
     const SCHEMA: &'static str = PG_CONSTRAINT_SQL;
@@ -3674,6 +3567,11 @@ impl SnapshotRows for PgConstraintTable {
                     text_or_null(conbin),                                 // conbin
                 ]
             })
+            .chain(
+                crate::schema_state::schema_state(&schema)
+                    .into_iter()
+                    .flat_map(|state| state.domain_checks.values().cloned()),
+            )
             .collect()
     }
 }
@@ -3688,13 +3586,13 @@ pub(crate) fn pg_constraint_name_use(
     conn: &Connection,
     rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
     namespace: NamespaceId,
-    table: &str,
+    table: Option<&str>,
     name: &str,
 ) -> (bool, bool) {
     let rows = rows.get_or_init(|| PgConstraintTable::load_rows(conn));
     let schema = conn.current_schema();
     let namespace_oid = namespace_oid(namespace);
-    let table_oid = stored_relation_oid(&schema, namespace, table);
+    let table_oid = table.and_then(|table| stored_relation_oid(&schema, namespace, table));
     let mut in_namespace = false;
     let mut of_table = false;
     for constraint in rows.iter().map(Vec::as_slice).map(ConstraintRow::from_row) {
@@ -3896,6 +3794,7 @@ impl SnapshotRows for PgSequencesTable {
 
 pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
     options = register_builtin_catalogs(options);
+    options = options.table_overlay("pg_constraint", SnapshotCatalog::<PgConstraintTable>::new());
     options = options.native_module(
         "unnest",
         VTabKind::TableValuedFunction,
@@ -4387,6 +4286,7 @@ struct ConstraintRow<'a> {
     namespace_oid: i64,
     kind: ConstraintKind,
     table_oid: i64,
+    domain_oid: i64,
     index_oid: i64,
     referenced_table_oid: i64,
     column_numbers: Option<&'a str>,
@@ -4488,6 +4388,18 @@ impl SnapshotRows for PgDependTable {
 
         // Report constraints' dependencies on local columns and foreign-key references.
         for constraint in constraints {
+            if constraint.domain_oid != 0 {
+                rows.push(dependency_row(
+                    ObjectAddress::whole::<PgConstraintTable>(constraint.oid),
+                    ObjectAddress {
+                        catalog_oid: turso_pg_catalog::PgType::OID.into(),
+                        object_oid: constraint.domain_oid,
+                        column_number: WHOLE_OBJECT_COLUMN_NUMBER,
+                    },
+                    DependencyKind::Auto,
+                ));
+                continue;
+            }
             // Use automatic dependencies for local columns, or the whole table if none are listed.
             for column_number in catalog_column_numbers(constraint.column_numbers) {
                 rows.push(dependency_row(
@@ -4863,6 +4775,7 @@ impl<'a> ConstraintRow<'a> {
             table_oid: row[Self::TABLE_OID_COLUMN]
                 .as_int()
                 .expect("catalog OIDs are integers"),
+            domain_oid: row[CONTYPID].as_int().expect("catalog OIDs are integers"),
             index_oid: row[Self::INDEX_OID_COLUMN]
                 .as_int()
                 .expect("catalog OIDs are integers"),
@@ -5518,6 +5431,11 @@ fn ref_act_to_sql(code: &str) -> &'static str {
 /// Look up a constraint by OID and return its definition string.
 pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option<String> {
     let schema = conn.current_schema();
+    if let Some(row) = crate::schema_state::schema_state(&schema)
+        .and_then(|state| state.domain_checks.get(&target_oid))
+    {
+        return Some(format!("CHECK (({}))", row[CONBIN].to_text()?));
+    }
     let constraint =
         catalog_constraints(&schema).find(|constraint| constraint.oid == target_oid)?;
     let btree = constraint.table;
@@ -6436,6 +6354,102 @@ mod tests {
     }
 
     #[test]
+    fn type_catalog_stores_user_types_and_reloads_their_definitions() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("user-types.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        for open in 0..3 {
+            let db = crate::session::open_database_with_io(
+                io.clone(),
+                path.to_str().unwrap(),
+                crate::OpenFlags::default(),
+                crate::DatabaseOpts::new(),
+            )
+            .unwrap();
+            let conn = crate::Connection::connect(&db).unwrap();
+            if open == 0 {
+                // Recreating public gives it a new engine namespace ID.
+                conn.execute("CREATE SCHEMA anchor").unwrap();
+                conn.execute("DROP SCHEMA public").unwrap();
+                conn.execute("CREATE SCHEMA public").unwrap();
+                conn.execute("CREATE TYPE mood AS ENUM ('sad', 'happy')")
+                    .unwrap();
+                conn.execute("CREATE DOMAIN positive AS integer CHECK (VALUE > 0)")
+                    .unwrap();
+                conn.execute("CREATE TABLE t (m mood, n positive)").unwrap();
+                conn.execute("CREATE INDEX t_m ON t(m)").unwrap();
+                conn.execute("INSERT INTO t VALUES ('sad', 1)").unwrap();
+                conn.execute("ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'")
+                    .unwrap();
+                conn.execute("BEGIN").unwrap();
+                conn.execute("CREATE TYPE discarded AS ENUM ('gone')")
+                    .unwrap();
+                conn.execute("ROLLBACK").unwrap();
+            }
+            let core = conn.inner();
+            let schema = core.current_schema();
+            assert!(schema
+                .get_btree_table(NamespaceId::ROOT, "pg_type")
+                .is_some());
+            assert!(!schema.has_table(
+                NamespaceId::ROOT,
+                turso_core::schema::TURSO_TYPES_TABLE_NAME
+            ));
+            let mood = schema
+                .type_registry()
+                .values()
+                .find(|ty| ty.display_name() == "mood")
+                .unwrap();
+            let catalog_oid = core
+                .prepare_engine_schema_statement("SELECT oid FROM pg_type WHERE typname = 'mood'")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(
+                mood.enum_identity(),
+                Some(catalog_oid[0][0].as_int().unwrap() as u64)
+            );
+            assert_eq!(
+                schema
+                    .get_btree_table(NamespaceId::ROOT, "pg_type")
+                    .unwrap()
+                    .columns()
+                    .len(),
+                <turso_pg_catalog::PgType as CatalogTable>::COLUMN_TYPES.len()
+            );
+            let stored = core
+                .prepare_engine_schema_statement("SELECT typname FROM pg_type ORDER BY typname")
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            assert_eq!(
+                stored,
+                ["_mood", "mood", "positive"].map(|name| vec![Value::from_text(name)])
+            );
+            assert!(conn.execute("INSERT INTO t VALUES ('happy', -1)").is_err());
+            let mut stmt = conn
+                .query("SELECT m::text AS label FROM t ORDER BY t.m")
+                .unwrap()
+                .unwrap();
+            let mut expected = vec![vec![Value::from_text("blue")]];
+            if open == 2 {
+                expected.insert(0, vec![Value::from_text("neutral")]);
+            }
+            assert_eq!(stmt.run_collect_rows().unwrap(), expected);
+            drop(stmt);
+            if open == 1 {
+                core.checkpoint(turso_core::CheckpointMode::Truncate {
+                    upper_bound_inclusive: None,
+                })
+                .unwrap();
+                conn.execute("ALTER TYPE mood ADD VALUE 'neutral' BEFORE 'blue'")
+                    .unwrap();
+                conn.execute("INSERT INTO t VALUES ('neutral', 2)").unwrap();
+            }
+        }
+    }
+
+    #[test]
     fn enum_identity_matches_its_catalog_oid_after_reopen() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("enum-identity.db");
@@ -6657,8 +6671,6 @@ mod tests {
             "pg_indexes",
             "pg_get_tabledef",
             "pg_index",
-            "pg_constraint",
-            "pg_type",
             "pg_attrdef",
             "pg_input_error_info",
             "pg_sequence",

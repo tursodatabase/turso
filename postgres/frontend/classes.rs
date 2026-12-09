@@ -875,20 +875,24 @@ pub(crate) fn row_security_policies<'a>(
 pub(crate) struct PostgresCatalog;
 
 impl Catalog for PostgresCatalog {
+    fn type_definitions(&self) -> turso_core::schema::TypeDefinitionStorage {
+        crate::pg_type::DEFINITION_STORAGE
+    }
+
     fn emit(
         &self,
         program: &mut ProgramBuilder,
         ctx: &CmdContext<'_>,
         cmd: &CatalogCmd<'_>,
     ) -> turso_core::Result<()> {
-        // FIXME: These two commands return before the catalog of SQLite sees
-        // them. A schema has no row in `sqlite_schema`, and the catalog of
-        // SQLite stores no namespaces, so it refuses both commands with an
-        // error. Every other command goes to it first, for its
-        // `sqlite_schema` rows, and gets its class rows below. A catalog
-        // that says for each command whether the catalog of SQLite has a
-        // part in it would replace this early return.
+        // Namespaces and types live entirely in the PostgreSQL catalogs.
         match cmd {
+            CatalogCmd::CreateType(ty) => return crate::pg_type::storage::create(program, ctx, ty),
+            // ALTER TYPE changes only the labels, which emit_enum_labels wrote.
+            CatalogCmd::ReplaceType(_) => return Ok(()),
+            CatalogCmd::DropType(ty) => {
+                return crate::pg_type::storage::drop_type(program, ctx, ty.name);
+            }
             CatalogCmd::CreateSchema(schema) => {
                 return crate::namespaces::emit_create_schema(program, ctx, schema)
             }
@@ -1079,13 +1083,6 @@ impl Catalog for PostgresCatalog {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
             }
-            CatalogCmd::DropType(ty) => {
-                let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
-                    || ty.name.to_string(),
-                    |type_def| type_def.stored_name().to_string(),
-                );
-                crate::enum_labels::emit_delete_enum_labels(program, ctx.schema, &registered)?;
-            }
             // A trigger has no class row, and neither has a virtual table,
             // a domain or a schema.
             CatalogCmd::CreateTrigger(_)
@@ -1093,6 +1090,7 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::CreateVirtualTable(_)
             | CatalogCmd::CreateType(_)
             | CatalogCmd::ReplaceType(_)
+            | CatalogCmd::DropType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
         }
@@ -1176,7 +1174,7 @@ fn refuse_constraint_name_of_table(
         ctx.connection,
         &std::cell::OnceCell::new(),
         namespace,
-        table.name.as_str(),
+        Some(table.name.as_str()),
         name,
     );
     if of_table {

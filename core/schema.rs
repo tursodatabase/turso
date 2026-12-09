@@ -147,7 +147,7 @@ use crate::util::{
     column_declared_type, is_rowid_alias_type, type_from_name, UnparsedFromSqlIndex,
 };
 use crate::Result;
-use crate::{bail_parse_error, LimboError, Pager, SymbolTable, ValueRef, VirtualTable};
+use crate::{bail_parse_error, LimboError, Pager, SymbolTable, Value, ValueRef, VirtualTable};
 use bitflags::bitflags;
 use column_info::{ColumnInfo, NewColumnInfoParams};
 use core::fmt;
@@ -164,6 +164,73 @@ pub const SCHEMA_TABLE_NAME_ALT: &str = "sqlite_master";
 pub const TEMP_SCHEMA_TABLE_NAME: &str = "sqlite_temp_schema";
 pub const TEMP_SCHEMA_TABLE_NAME_ALT: &str = "sqlite_temp_master";
 pub const SQLITE_SEQUENCE_TABLE_NAME: &str = "sqlite_sequence";
+/// A consistent snapshot of the stored catalogs needed to load custom types.
+/// The key is the source table and rowid. Rowid aliases in a B-tree record
+/// contain NULL, so consumers use the key for the rowid.
+#[derive(Default, Clone)]
+pub struct TypeCatalogRows(pub std::collections::BTreeMap<(&'static str, i64), Vec<Value>>);
+
+impl TypeCatalogRows {
+    pub(crate) fn insert_record(
+        &mut self,
+        table: &'static str,
+        rowid: i64,
+        record: &ImmutableRecordRef,
+    ) -> crate::Result<()> {
+        let values = record
+            .iter()?
+            .map(|v| Ok(v?.to_owned()?))
+            .collect::<crate::Result<_>>()?;
+        self.0.insert((table, rowid), values);
+        Ok(())
+    }
+
+    pub(crate) fn insert_row(
+        &mut self,
+        table: &'static str,
+        row: &crate::vdbe::Row,
+    ) -> crate::Result<()> {
+        self.0.insert(
+            (table, row.get::<i64>(0)?),
+            row.get_values().skip(1).cloned().collect(),
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct TypeDefinitionStorage {
+    /// The primary type catalog first, then any tables that complete its rows.
+    /// The number of stored columns is used when opening a raw B-tree cursor.
+    pub tables: &'static [(&'static str, usize)],
+    pub definitions: fn(&TypeCatalogRows) -> crate::Result<Vec<String>>,
+}
+
+impl TypeDefinitionStorage {
+    pub const SQLITE: Self = Self {
+        tables: &[(TURSO_TYPES_TABLE_NAME, 2)],
+        definitions: |rows| {
+            rows.0
+                .values()
+                .map(|row| {
+                    row.get(1)
+                        .and_then(Value::to_text)
+                        .map(str::to_string)
+                        .ok_or_else(|| {
+                            LimboError::Corrupt(format!(
+                                "{TURSO_TYPES_TABLE_NAME} contains a row without CREATE TYPE sql"
+                            ))
+                        })
+                })
+                .collect()
+        },
+    };
+
+    pub(crate) fn query(table: &str) -> String {
+        format!("SELECT rowid, * FROM {table}")
+    }
+}
+
 pub const TURSO_TYPES_TABLE_NAME: &str = "__turso_internal_types";
 pub const DBSP_TABLE_PREFIX: &str = "__turso_internal_dbsp_state_v";
 /// Hidden per-view value-multiset table backing MIN/MAX and DISTINCT
@@ -329,7 +396,6 @@ pub enum OperatorArg {
 pub const BINARY_OPERATORS: [&str; 9] = ["+", "-", "*", "/", "%", "&", "|", "<<", ">>"];
 pub const PREFIX_OPERATORS: [&str; 2] = ["-", "~"];
 
-/// Custom type definition, loaded from sqlite_turso_types
 #[derive(Debug, Clone)]
 /// A fully-resolved custom type: the chain of TypeDefs from the named type
 /// up to the ultimate primitive, plus the primitive name itself.
@@ -1035,7 +1101,7 @@ pub enum MakeFromBtreePhase {
     /// driving the schema reparse).
     PopulatingSequencesRewind,
     PopulatingSequencesFetch,
-    /// Reading the CREATE TYPE statements stored in the types table, so that
+    /// Reading type catalog rows before building indexes, so that
     /// indexes are built from tables whose columns already know their types.
     LoadingTypesStart,
     LoadingTypesRewind,
@@ -1058,8 +1124,9 @@ pub struct MakeFromBtreeState {
     /// Cursor for the source currently being scanned (the back of
     /// `sequence_sources` is popped onto this when entering Rewind).
     sequence_cursor: Option<BTreeCursor>,
-    /// CREATE TYPE statements read from the types table.
-    type_sqls: Vec<String>,
+    /// Index of the type catalog being scanned.
+    type_table_index: usize,
+    type_rows: TypeCatalogRows,
 }
 
 impl Default for MakeFromBtreeState {
@@ -1077,7 +1144,8 @@ impl MakeFromBtreeState {
             read_tx_active: false,
             sequence_sources: vec![],
             sequence_cursor: None,
-            type_sqls: vec![],
+            type_table_index: 0,
+            type_rows: TypeCatalogRows::default(),
         }
     }
 
@@ -1289,7 +1357,7 @@ pub struct Schema {
     /// integrity_check needs to know about these pages to avoid false positives about "page never used".
     pub dropped_root_pages: HashSet<i64>,
 
-    /// Custom type registry, loaded from sqlite_turso_types
+    /// Custom type registry loaded from the dialect's type catalogs.
     type_registry: type_registry::TypeRegistry,
 
     /// Whether the database was opened with custom types enabled. Without
@@ -2773,7 +2841,7 @@ impl Schema {
     }
 
     /// Resolve custom type affinities for all STRICT tables in the schema.
-    /// Call this after loading user-defined types from __turso_internal_types
+    /// Call this after loading user-defined types from the catalog
     /// so that columns declared with custom types use the BASE type's affinity.
     pub fn resolve_all_custom_type_affinities(&mut self) -> Result<()> {
         let mut tables: SmallVec<[_; 8]> = SmallVec::with_capacity(8);
@@ -3656,9 +3724,15 @@ impl Schema {
                 }
 
                 MakeFromBtreePhase::LoadingTypesStart => {
-                    let types_table = self
-                        .get_btree_table(NamespaceId::ROOT, TURSO_TYPES_TABLE_NAME)
-                        .filter(|_| load_custom_types);
+                    let sources = dialect.catalog().type_definitions().tables;
+                    let Some(&(name, _)) = sources
+                        .get(state.type_table_index)
+                        .filter(|_| load_custom_types)
+                    else {
+                        state.phase = MakeFromBtreePhase::BuildingIndexes;
+                        continue;
+                    };
+                    let types_table = self.get_btree_table(NamespaceId::ROOT, name);
                     match types_table {
                         // A types table created in MVCC mode and not yet
                         // checkpointed has a negative root page and its rows
@@ -3671,7 +3745,7 @@ impl Schema {
                             ));
                             state.phase = MakeFromBtreePhase::LoadingTypesRewind;
                         }
-                        _ => state.phase = MakeFromBtreePhase::BuildingIndexes,
+                        _ => state.type_table_index += 1,
                     }
                 }
 
@@ -3689,14 +3763,20 @@ impl Schema {
                         .cursor
                         .as_mut()
                         .expect("cursor must be initialized in LoadingTypesStart");
-                    let Some(record) = return_if_io!(cursor.record()) else {
+                    let Some(rowid) = return_if_io!(cursor.rowid()) else {
                         state.cursor = None;
-                        state.phase = MakeFromBtreePhase::BuildingIndexes;
+                        state.type_table_index += 1;
+                        state.phase = MakeFromBtreePhase::LoadingTypesStart;
                         continue;
                     };
+                    let record = return_if_io!(cursor.record()).ok_or_else(|| {
+                        LimboError::Corrupt("type catalog row has no record".into())
+                    })?;
+                    let source =
+                        dialect.catalog().type_definitions().tables[state.type_table_index].0;
                     state
-                        .type_sqls
-                        .push(Self::type_sql_from_record(&record.as_record_ref())?);
+                        .type_rows
+                        .insert_record(source, rowid, &record.as_record_ref())?;
                     state.phase = MakeFromBtreePhase::LoadingTypesAdvance;
                 }
 
@@ -3717,7 +3797,8 @@ impl Schema {
                         .unbuilt
                         .take()
                         .expect("unbuilt must be initialized in Init phase");
-                    let type_sqls = std::mem::replace(&mut state.type_sqls, vec![]);
+                    let type_sqls =
+                        (dialect.catalog().type_definitions().definitions)(&state.type_rows)?;
                     self.populate_types_views_then_indices(
                         dialect, syms, &type_sqls, unbuilt, false,
                     )?;
@@ -3730,17 +3811,6 @@ impl Schema {
                     return Ok(IOResult::Done(()));
                 }
             }
-        }
-    }
-
-    /// The CREATE TYPE statement stored in a row of the types table,
-    /// which is (name TEXT PRIMARY KEY, sql TEXT).
-    pub(crate) fn type_sql_from_record(record: &ImmutableRecordRef) -> Result<String> {
-        match record.get_value_opt(1) {
-            Some(ValueRef::Text(sql)) => Ok(sql.as_str().to_string()),
-            _ => Err(LimboError::Corrupt(format!(
-                "{TURSO_TYPES_TABLE_NAME} contains a row without CREATE TYPE sql"
-            ))),
         }
     }
 

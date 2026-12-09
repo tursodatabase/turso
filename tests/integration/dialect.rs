@@ -2282,6 +2282,10 @@ struct CatalogWithAStep {
 }
 
 impl turso_core::Catalog for CatalogWithAStep {
+    fn type_definitions(&self) -> turso_core::schema::TypeDefinitionStorage {
+        turso_core::schema::TypeDefinitionStorage::SQLITE
+    }
+
     fn emit(
         &self,
         program: &mut turso_core::ProgramBuilder,
@@ -2357,6 +2361,10 @@ struct NotesCommands {
 }
 
 impl turso_core::Catalog for NotesCommands {
+    fn type_definitions(&self) -> turso_core::schema::TypeDefinitionStorage {
+        turso_core::schema::TypeDefinitionStorage::SQLITE
+    }
+
     fn emit(
         &self,
         program: &mut turso_core::ProgramBuilder,

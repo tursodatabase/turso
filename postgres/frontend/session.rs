@@ -1960,11 +1960,17 @@ fn constraint_name_use(
     conn: &Arc<Connection>,
     constraint_rows: &std::cell::OnceCell<Vec<Vec<Value>>>,
     schema: Option<&str>,
-    table: &str,
+    table: Option<&str>,
     name: &str,
 ) -> NameUse {
-    // The statement fails later for a table that does not exist.
-    let Some(namespace) = table_namespace(conn, schema, table) else {
+    let namespace = match table {
+        Some(table) => table_namespace(conn, schema, table),
+        None => schema
+            .map(str::to_owned)
+            .or_else(|| current_schema(conn))
+            .and_then(|schema| conn.qualifier(&schema)),
+    };
+    let Some(namespace) = namespace else {
         return NameUse::default();
     };
     let relation = class_name_is_taken(conn, &namespace, name);

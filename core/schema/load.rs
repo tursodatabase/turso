@@ -3,9 +3,7 @@
 
 use crate::connection::Connection;
 use crate::namespace::NamespaceId;
-use crate::schema::{
-    Schema, Sequence, SequencesByNamespace, UnbuiltViewsAndIndexes, TURSO_TYPES_TABLE_NAME,
-};
+use crate::schema::{Schema, Sequence, SequencesByNamespace, UnbuiltViewsAndIndexes};
 use crate::statement::StatementOrigin;
 use crate::sync::Arc;
 use crate::types::{IOResult, IOResultOr};
@@ -515,42 +513,43 @@ impl LoadStep for Sequences {
     }
 }
 
-/// Reads the CREATE TYPE statements from the custom types table.
+/// Reads a consistent snapshot of the type catalogs before building indexes.
 pub(crate) struct CustomTypes {
     conn: Arc<Connection>,
-    queried: bool,
+    next: usize,
+    rows: super::TypeCatalogRows,
 }
 
 impl CustomTypes {
     pub(crate) fn new(conn: Arc<Connection>) -> Self {
         Self {
             conn,
-            queried: false,
+            next: 0,
+            rows: Default::default(),
         }
     }
 }
 
 impl LoadStep for CustomTypes {
     fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
-        if self.queried {
-            return Ok(None);
-        }
-        self.queried = true;
-        if self.conn.experimental_custom_types_enabled()
-            && load
-                .schema()
-                .has_table(NamespaceId::ROOT, TURSO_TYPES_TABLE_NAME)
-        {
-            return Ok(Some(LoadQuery::internal_helper(format!(
-                "SELECT name, sql FROM {TURSO_TYPES_TABLE_NAME}"
-            ))));
+        let storage = self.conn.dialect().catalog().type_definitions();
+        if self.conn.experimental_custom_types_enabled() {
+            while let Some(&(name, _)) = storage.tables.get(self.next) {
+                self.next += 1;
+                if load.schema().has_table(NamespaceId::ROOT, name) {
+                    return Ok(Some(LoadQuery::internal_helper(
+                        super::TypeDefinitionStorage::query(name),
+                    )));
+                }
+            }
+            load.type_sqls = (storage.definitions)(&self.rows)?;
         }
         Ok(None)
     }
 
-    fn row(&mut self, load: &mut SchemaLoad, row: &Row) -> Result<()> {
-        load.type_sqls.push(row.get::<&str>(1)?.to_string());
-        Ok(())
+    fn row(&mut self, _: &mut SchemaLoad, row: &Row) -> Result<()> {
+        let name = self.conn.dialect().catalog().type_definitions().tables[self.next - 1].0;
+        self.rows.insert_row(name, row)
     }
 }
 

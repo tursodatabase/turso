@@ -3216,3 +3216,80 @@ test regclass-of-integer-primary-key-index-has-no-schema {
 expect {
     t_pkey
 }
+
+test pg-type-name-has-its-catalog-element-and-collation {
+    SELECT typname, typelem, typcollation FROM pg_type WHERE oid = 19;
+}
+expect {
+    name|18|950
+}
+
+test pg-type-allocated-oid-after-drop {
+    CREATE TYPE e AS ENUM ('a', 'b');
+    CREATE TABLE saved AS SELECT oid FROM pg_type WHERE typname = 'e';
+    DROP TYPE e;
+    CREATE TYPE e AS ENUM ('b', 'a');
+    SELECT count(*) FROM pg_type t, saved s WHERE typname = 'e' AND t.oid <> s.oid;
+    CREATE TABLE vals (v e);
+    CREATE INDEX vals_v ON vals(v);
+    INSERT INTO vals VALUES ('a'), ('b');
+    SELECT v::text AS label FROM vals ORDER BY vals.v;
+}
+expect {
+    1
+    b
+    a
+}
+
+test pg-type-domain-check-rollback-and-recreate {
+    CREATE DOMAIN n AS integer CONSTRAINT pos CHECK (VALUE > 0);
+    BEGIN;
+    DROP DOMAIN n;
+    CREATE DOMAIN n AS integer CONSTRAINT neg CHECK (VALUE < 0);
+    ROLLBACK;
+    SELECT conname FROM pg_constraint WHERE contypid = 'n'::regtype;
+    DROP DOMAIN n;
+    CREATE DOMAIN n AS integer CONSTRAINT zero CHECK (VALUE = 0);
+    SELECT conname FROM pg_constraint WHERE contypid = 'n'::regtype;
+}
+expect {
+    pos
+    zero
+}
+
+test pg-type-enum-order-after-create-rollback {
+    BEGIN;
+    CREATE TYPE phase AS ENUM ('middle', 'first', 'last');
+    CREATE TABLE discarded (p phase);
+    CREATE INDEX discarded_p ON discarded(p);
+    INSERT INTO discarded VALUES ('first'), ('last');
+    ROLLBACK;
+    CREATE TYPE phase AS ENUM ('last', 'first', 'middle');
+    CREATE TABLE phases (p phase);
+    CREATE INDEX phases_p ON phases(p);
+    INSERT INTO phases VALUES ('first'), ('middle'), ('last');
+    SELECT p::text AS label FROM phases ORDER BY phases.p;
+}
+expect {
+    last
+    first
+    middle
+}
+
+test pg-type-domain-check-names {
+    CREATE DOMAIN "Bounded Number" AS integer CHECK (VALUE > 0) CONSTRAINT "Upper Bound" CHECK (VALUE < 10);
+    SELECT conname FROM pg_constraint WHERE contypid = '"Bounded Number"'::regtype ORDER BY conname;
+}
+expect {
+    Bounded Number_check
+    Upper Bound
+}
+
+test pg-type-domain-generated-check-name-in-schema {
+    CREATE TABLE t (x integer CONSTRAINT n_check CHECK (x > 1));
+    CREATE DOMAIN n AS integer CHECK (VALUE > 0);
+    SELECT conname FROM pg_constraint WHERE contypid = 'n'::regtype;
+}
+expect {
+    n_check1
+}

@@ -11,6 +11,7 @@ use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMar
 use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yield};
 use crate::namespace::NamespaceId;
 use crate::schema::{Schema, Sequence, Table};
+use crate::schema::{TypeCatalogRows, TypeDefinitionStorage};
 use crate::skiplist::comparator::BasicComparator;
 use crate::skiplist::equivalent::{Comparable, Equivalent};
 use crate::skiplist::map::Entry;
@@ -56,7 +57,7 @@ use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use std::borrow::Borrow;
-use std::collections::{BTreeMap, HashMap as StdHashMap};
+use std::collections::HashMap as StdHashMap;
 use std::fmt::Debug;
 use std::marker::PhantomData;
 use std::ops::Bound;
@@ -4564,7 +4565,7 @@ pub enum RecoverLogicalLogState {
         stmt: Option<Box<crate::Statement>>,
         schema_rows: HashMap<i64, ImmutableRecord>,
     },
-    /// Reading the CREATE TYPE statements already in the types table, so that
+    /// Reading the stored type catalog rows so that
     /// schemas rebuilt during replay give indexes their columns' type orders.
     QueryTypes {
         reader: Box<StreamingLogicalLogReader>,
@@ -4572,8 +4573,8 @@ pub enum RecoverLogicalLogState {
         persistent_tx_ts_max: u64,
         cookie: u32,
         schema_rows: HashMap<i64, ImmutableRecord>,
-        stmt: Option<Box<crate::Statement>>,
-        type_sqls: BTreeMap<i64, String>,
+        statements: std::collections::VecDeque<(&'static str, Box<crate::Statement>)>,
+        type_rows: TypeCatalogRows,
     },
     Replay {
         ctx: Box<RecoverCtx>,
@@ -4592,8 +4593,8 @@ pub struct RecoverCtx {
     replay_cutoff_ts: u64,
     max_commit_ts_seen: u64,
     schema_rows: HashMap<i64, ImmutableRecord>,
-    /// CREATE TYPE statements in the types table, by rowid.
-    type_sqls: BTreeMap<i64, String>,
+    /// Current rows of the type catalogs, keyed by table and rowid.
+    type_rows: TypeCatalogRows,
     dropped_root_pages: HashSet<i64>,
     current_schema: Arc<Schema>,
     index_infos: HashMap<(MVTableId, IndexOpKind), Arc<IndexInfo>>,
@@ -9827,43 +9828,47 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     };
                     // Types created after the last checkpoint have their rows
                     // only in the log; replay reads them from there.
-                    let types_table_in_btree = connection.experimental_custom_types_enabled()
-                        && connection
-                            .schema
-                            .read()
-                            .get_btree_table(
-                                NamespaceId::ROOT,
-                                crate::schema::TURSO_TYPES_TABLE_NAME,
-                            )
-                            .is_some_and(|table| table.root_page > 0);
-                    let stmt = if types_table_in_btree {
-                        connection
-                            .query(format!(
-                                "SELECT rowid, sql FROM {}",
-                                crate::schema::TURSO_TYPES_TABLE_NAME
-                            ))?
-                            .map(Box::new)
-                    } else {
-                        None
-                    };
+                    let storage = connection.dialect().catalog().type_definitions();
+                    let mut statements = std::collections::VecDeque::new();
+                    if connection.experimental_custom_types_enabled() {
+                        for &(table, _) in storage.tables {
+                            if connection
+                                .schema
+                                .read()
+                                .get_btree_table(NamespaceId::ROOT, table)
+                                .is_some_and(|t| t.root_page > 0)
+                            {
+                                statements.push_back((
+                                    table,
+                                    Box::new(connection.prepare_engine_metadata_read(
+                                        &TypeDefinitionStorage::query(table),
+                                    )?),
+                                ));
+                            }
+                        }
+                    }
                     *st = RecoverLogicalLogState::QueryTypes {
                         reader,
                         preserved_tvfs,
                         persistent_tx_ts_max,
                         cookie,
                         schema_rows,
-                        stmt,
-                        type_sqls: BTreeMap::new(),
+                        statements,
+                        type_rows: TypeCatalogRows::default(),
                     };
                 }
                 RecoverLogicalLogState::QueryTypes {
-                    stmt, type_sqls, ..
+                    statements,
+                    type_rows,
+                    ..
                 } => {
-                    if let Some(stmt) = stmt {
-                        return_if_io!(stmt.run_with_row_callback_nonblock(|row| {
-                            type_sqls.insert(row.get::<i64>(0)?, row.get::<&str>(1)?.to_string());
-                            Ok(())
-                        }));
+                    while let Some((table, stmt)) = statements.front_mut() {
+                        return_if_io!(
+                            stmt.run_with_row_callback_nonblock(
+                                |row| type_rows.insert_row(table, row)
+                            )
+                        );
+                        statements.pop_front();
                     }
                     let RecoverLogicalLogState::QueryTypes {
                         reader,
@@ -9871,7 +9876,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         persistent_tx_ts_max,
                         cookie,
                         schema_rows,
-                        type_sqls,
+                        type_rows,
                         ..
                     } = std::mem::take(st)
                     else {
@@ -9887,7 +9892,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             replay_cutoff_ts: persistent_tx_ts_max,
                             max_commit_ts_seen: persistent_tx_ts_max,
                             schema_rows,
-                            type_sqls,
+                            type_rows,
                             dropped_root_pages: HashSet::default(),
                             current_schema,
                             index_infos: HashMap::default(),
@@ -10001,7 +10006,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let replay_cutoff_ts = ctx.replay_cutoff_ts;
         let cookie = ctx.cookie;
         let mut schema_rows = std::mem::take(&mut ctx.schema_rows);
-        let mut type_sqls = std::mem::take(&mut ctx.type_sqls);
+        let mut type_rows = std::mem::take(&mut ctx.type_rows);
         let mut dropped_root_pages = std::mem::take(&mut ctx.dropped_root_pages);
         let mut current_schema = ctx.current_schema.clone();
         let mut index_infos = std::mem::take(&mut ctx.index_infos);
@@ -10105,39 +10110,44 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // CREATE TYPE and DROP TYPE write the types table. The rebuilt
             // schema needs those types to give indexes their columns' type
             // orders, so stage the types table the same way.
-            let types_table_id = if connection.experimental_custom_types_enabled() {
-                let schema_rows = schema_rows_after.as_ref().unwrap_or(&schema_rows);
-                types_table_root_page(schema_rows.values().map(|record| record.get_payload()))?
-                    .map(|root_page| self.get_table_id_from_root_page(root_page))
-            } else {
-                None
-            };
-            let mut type_sqls_after: Option<BTreeMap<i64, String>> = None;
-            for parsed_op in &frame {
-                match parsed_op {
+            let storage = connection.dialect().catalog().type_definitions();
+            let mut sources = Vec::new();
+            if connection.experimental_custom_types_enabled() {
+                let rows = schema_rows_after.as_ref().unwrap_or(&schema_rows);
+                for &(name, _) in storage.tables {
+                    if let Some(root) =
+                        types_table_root_page(rows.values().map(|r| r.get_payload()), name)?
+                    {
+                        sources.push((self.get_table_id_from_root_page(root), name));
+                    }
+                }
+            }
+            let mut types_changed = false;
+            for op in &frame {
+                let (rowid, data) = match op {
                     ParsedOp::UpsertTable {
                         rowid,
                         record_bytes,
                         ..
-                    } if Some(rowid.table_id) == types_table_id => {
-                        let sql = Schema::type_sql_from_record(
-                            &ImmutableRecordRef::from_bin_record(record_bytes),
+                    } => (rowid, Some(record_bytes)),
+                    ParsedOp::DeleteTable { rowid, .. } => (rowid, None),
+                    _ => continue,
+                };
+                if let Some(&(_, table)) = sources.iter().find(|(id, _)| *id == rowid.table_id) {
+                    let key = rowid.row_id.to_int_or_panic();
+                    if let Some(data) = data {
+                        type_rows.insert_record(
+                            table,
+                            key,
+                            &ImmutableRecordRef::from_bin_record(data),
                         )?;
-                        type_sqls_after
-                            .get_or_insert_with(|| type_sqls.clone())
-                            .insert(rowid.row_id.to_int_or_panic(), sql);
+                    } else {
+                        type_rows.0.remove(&(table, key));
                     }
-                    ParsedOp::DeleteTable { rowid, .. }
-                        if Some(rowid.table_id) == types_table_id =>
-                    {
-                        type_sqls_after
-                            .get_or_insert_with(|| type_sqls.clone())
-                            .remove(&rowid.row_id.to_int_or_panic());
-                    }
-                    _ => {}
+                    types_changed = true;
                 }
             }
-            if type_sqls_after.is_some() && schema_rows_after.is_none() {
+            if types_changed && schema_rows_after.is_none() {
                 schema_rows_after = Some(schema_rows.clone());
             }
             // schema_rows_after is Some if the frame changes the schema
@@ -10145,14 +10155,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
             let schema_after = match schema_rows_after.as_ref() {
                 Some(schema_rows_after) => {
-                    let type_sqls_after = type_sqls_after.as_ref().unwrap_or(&type_sqls);
+                    let definitions = (storage.definitions)(&type_rows)?;
                     Some(
                         self.build_schema_from_rows(
                             connection,
                             schema_rows_after
                                 .iter()
                                 .map(|(rowid, record)| (*rowid, record.get_payload())),
-                            &type_sqls_after.values().cloned().collect::<Vec<_>>(),
+                            &definitions,
                             self.global_schema_cookie().unwrap_or(cookie),
                             &ctx.preserved_table_valued_functions,
                         )?,
@@ -10568,9 +10578,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let schema_after = schema_after
                     .expect("schema_after must exist when frame_changes_schema is true");
                 schema_rows = schema_rows_after;
-                if let Some(type_sqls_after) = type_sqls_after {
-                    type_sqls = type_sqls_after;
-                }
                 install_schema(schema_after.clone());
                 current_schema = schema_after;
                 // The frame may have decoded DROP INDEX entries using the
@@ -10582,7 +10589,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
         ctx.max_commit_ts_seen = max_commit_ts_seen;
         ctx.schema_rows = schema_rows;
-        ctx.type_sqls = type_sqls;
+        ctx.type_rows = type_rows;
         ctx.dropped_root_pages = dropped_root_pages;
         ctx.current_schema = current_schema;
         ctx.index_infos = index_infos;

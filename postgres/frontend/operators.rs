@@ -141,7 +141,7 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
     };
     // The engine reads a literal next to a value of another type as that
     // type already, with the input function of the type.
-    if pg_type_category(ty.oid) != Some("N") {
+    if pg_type_category(ty.oid) != Some('N') {
         return Ok(implicit_cast_choice(op, &types)?.unwrap_or(OperatorChoice::LeftToTheEngine));
     }
     let takes_two = |row: &&Operator| row.name == op && row.left == ty.oid && row.right == ty.oid;
@@ -827,7 +827,7 @@ fn implicit_cast_choice(op: &str, types: &[Option<Checked>]) -> Result<Option<Op
     let unknown_array = |operand: &Option<Checked>, other: &Option<Checked>, wanted: i64| {
         let known = other
             .as_ref()
-            .filter(|ty| pg_type_category(ty.oid) == Some("A"))?;
+            .filter(|ty| pg_type_category(ty.oid) == Some('A'))?;
         (operand.is_none() && matches!(wanted, ANYARRAY | ANYCOMPATIBLEARRAY))
             .then(|| known.cast_to.clone())
     };
@@ -953,7 +953,7 @@ fn keep_the_category_of_unknown_operands(
     given: [Option<i64>; 2],
     slot_type: impl Fn(&Operator, usize) -> i64,
 ) {
-    let mut wanted: Vec<(usize, Option<&'static str>, bool)> = Vec::new();
+    let mut wanted: Vec<(usize, Option<char>, bool)> = Vec::new();
     for slot in (0..2).filter(|&slot| given[slot].is_none()) {
         let mut category = None;
         let mut has_preferred = false;
@@ -966,14 +966,14 @@ fn keep_the_category_of_unknown_operands(
                 has_preferred = preferred;
             } else if category == Some(current) {
                 has_preferred |= preferred;
-            } else if current == Some("S") {
+            } else if current == Some('S') {
                 category = Some(current);
                 has_preferred = preferred;
             } else {
                 conflict = true;
             }
         }
-        if conflict && category != Some(Some("S")) {
+        if conflict && category != Some(Some('S')) {
             return;
         }
         wanted.push((slot, category.flatten(), has_preferred));
@@ -1243,7 +1243,7 @@ pub(crate) fn choose_list_operator(
     } else {
         ty
     };
-    let is_number = pg_type_category(common) == Some("N");
+    let is_number = pg_type_category(common) == Some('N');
     let Some(row) = row.filter(|_| is_number || type_input(common).is_some()) else {
         return Ok(Some(OperatorChoice::LeftToTheEngine));
     };
@@ -1341,7 +1341,7 @@ fn select_common_type(types: &[Option<i64>]) -> std::result::Result<i64, [i64; 2
 /// varchar, bpchar and name.
 pub(crate) fn is_string_operand(operand: &OperandType) -> bool {
     operand_oid(operand)
-        .is_some_and(|(oid, dimensions)| dimensions == 0 && pg_type_category(oid) == Some("S"))
+        .is_some_and(|(oid, dimensions)| dimensions == 0 && pg_type_category(oid) == Some('S'))
 }
 
 /// The type that the inputs of `construct`, a CASE, UNION, COALESCE or other
@@ -1390,7 +1390,7 @@ pub(crate) fn common_type_name(
     let has_literal = operands
         .iter()
         .any(|operand| matches!(operand, OperandType::StringLiteral(_)));
-    let literal_needs_type = has_literal && pg_type_category(chosen) != Some("S");
+    let literal_needs_type = has_literal && pg_type_category(chosen) != Some('S');
     if types.iter().flatten().all(|ty| ty.oid == chosen) && !literal_needs_type {
         return Ok(None);
     }
@@ -1802,18 +1802,18 @@ fn fits(operand: Option<i64>, expected: i64, text_is_a_guess: bool) -> bool {
     let expected = pg_type_category(expected);
     match operand {
         None => true,
-        Some(operand) if pg_type_category(operand) == Some("D") && expected == Some("D") => {
+        Some(operand) if pg_type_category(operand) == Some('D') && expected == Some('D') => {
             operand == expected_oid || implicitly_casts(operand, expected_oid)
         }
         Some(operand) if casts_implicitly(operand, expected_oid) => true,
         // PostgreSQL has no comparison of json, and no implicit cast from
         // json, so a json operand takes no row.
         Some(JSON) => false,
-        Some(TEXT) if text_is_a_guess => matches!(expected, Some("S" | "I" | "U")),
+        Some(TEXT) if text_is_a_guess => matches!(expected, Some('S' | 'I' | 'U')),
         // The types of category U have no implicit casts between them.
         Some(CHAR) => implicitly_casts(CHAR, expected_oid),
         Some(operand) if expected_oid == CHAR => operand == CHAR,
-        Some(operand) if expected == Some("U") => operand == expected_oid,
+        Some(operand) if expected == Some('U') => operand == expected_oid,
         Some(operand) => pg_type_category(operand) == expected,
     }
 }
@@ -1837,7 +1837,7 @@ fn is_polymorphic(oid: i64) -> bool {
 /// pseudo-types take arrays, the nonarray ones take any other type, and the
 /// element ones take any type.
 fn polymorphic_takes(expected: i64, operand: Option<i64>) -> bool {
-    let is_array = operand.is_some_and(|oid| pg_type_category(oid) == Some("A"));
+    let is_array = operand.is_some_and(|oid| pg_type_category(oid) == Some('A'));
     match expected {
         ANYARRAY | ANYCOMPATIBLEARRAY => operand.is_none() || is_array,
         ANYNONARRAY | ANYCOMPATIBLENONARRAY => !is_array,
@@ -1941,7 +1941,7 @@ fn casts_wrapping(operand: Option<&Checked>, wanted: i64) -> bool {
 /// Whether the type `oid` is the preferred type of its category (`typispreferred`
 /// of its pg_type row).
 fn is_preferred_type(oid: i64) -> bool {
-    crate::pg_type::built_in_type(oid).is_some_and(|ty| ty.is_preferred)
+    crate::pg_type::built_in_type(oid).is_some_and(|ty| ty.row.typispreferred)
 }
 
 fn cast_type_of(oid: i64) -> Option<CastType> {

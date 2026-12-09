@@ -28,7 +28,7 @@ use crate::schema::{
     create_table, translate_ident_to_string_literal, type_registry_key, BTreeCharacteristics,
     BTreeTable, ColDef, Column, ConstraintPlacement, ForeignKey, ForeignKeyTargetProblem,
     RelationKind, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
-    SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
+    SQLITE_SEQUENCE_TABLE_NAME,
 };
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
@@ -3082,9 +3082,14 @@ fn emit_type_definition(
     cmd_context: &CmdContext<'_>,
     name: &str,
     sql: TypeText,
+    enum_oid_reg: Option<usize>,
     replace: bool,
 ) -> Result<()> {
-    let create = CreateType { name, sql: &sql };
+    let create = CreateType {
+        name,
+        sql: &sql,
+        enum_oid_reg,
+    };
     let cmd = if replace {
         CatalogCmd::ReplaceType(create)
     } else {
@@ -3108,6 +3113,7 @@ fn emit_type_definition(
 fn persist_type_definition(
     normalized_name: String,
     sql: TypeText,
+    enum_oid_reg: Option<usize>,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -3116,11 +3122,21 @@ fn persist_type_definition(
     // creating it sets the schema cookie.
     let types_table_exists = resolver
         .schema()
-        .get_btree_table(NamespaceId::ROOT, TURSO_TYPES_TABLE_NAME)
+        .get_btree_table(
+            NamespaceId::ROOT,
+            resolver.catalog.dialect.catalog().type_definitions().tables[0].0,
+        )
         .is_some();
 
     let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
-    emit_type_definition(program, &cmd_context, &normalized_name, sql, false)?;
+    emit_type_definition(
+        program,
+        &cmd_context,
+        &normalized_name,
+        sql,
+        enum_oid_reg,
+        false,
+    )?;
 
     if types_table_exists {
         // Only when this path emitted no cookie above. `AddType` registers the type in the
@@ -3209,6 +3225,7 @@ pub fn translate_create_type(
     check_name_not_cast_to("type", &normalized_name, resolver)?;
 
     // Build canonical SQL (without IF NOT EXISTS) for persistence.
+    let mut enum_oid_reg = None;
     let sql = match body {
         ast::CreateTypeBody::Enum { labels, identity } => {
             if let Some(identity) = identity {
@@ -3244,6 +3261,7 @@ pub fn translate_create_type(
                 let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
                 let written: Vec<&str> = labels.iter().map(|label| label.label.as_str()).collect();
                 let oid_reg = program.alloc_register();
+                enum_oid_reg = Some(oid_reg);
                 let mut id_regs = catalog.emit_enum_labels(
                     program,
                     &cmd_context,
@@ -3281,7 +3299,14 @@ pub fn translate_create_type(
         _ => TypeText::Literal(build_create_type_sql(&normalized_name, body)?),
     };
 
-    persist_type_definition(normalized_name, sql, resolver, connection, program)
+    persist_type_definition(
+        normalized_name,
+        sql,
+        enum_oid_reg,
+        resolver,
+        connection,
+        program,
+    )
 }
 
 /// Build canonical CREATE TYPE SQL from a normalized name and parsed body.
@@ -3525,7 +3550,9 @@ pub fn translate_create_domain(
 
     // Build the CREATE DOMAIN SQL for persistence
     let sql = {
-        let mut s = format!("CREATE DOMAIN {normalized_name} AS {base_type}");
+        let name = crate::util::quote_identifier(&crate::util::dequote(&normalized_name));
+        let base = crate::util::quote_identifier(&crate::util::dequote(base_type));
+        let mut s = format!("CREATE DOMAIN {name} AS {base}");
         if let Some(ref def) = default {
             s.push_str(&format!(" DEFAULT {def}"));
         }
@@ -3534,7 +3561,10 @@ pub fn translate_create_domain(
         }
         for c in constraints {
             if let Some(ref name) = c.name {
-                s.push_str(&format!(" CONSTRAINT {name}"));
+                s.push_str(&format!(
+                    " CONSTRAINT {}",
+                    crate::util::quote_identifier(name)
+                ));
             }
             s.push_str(&format!(" CHECK ({})", c.check));
         }
@@ -3544,6 +3574,7 @@ pub fn translate_create_domain(
     persist_type_definition(
         normalized_name,
         TypeText::Literal(sql),
+        None,
         resolver,
         connection,
         program,
@@ -3666,7 +3697,7 @@ pub fn translate_alter_type(
         TypeText::Literal(type_sql_text(&pieces)?)
     };
 
-    emit_type_definition(program, &cmd_context, &normalized_name, sql, true)?;
+    emit_type_definition(program, &cmd_context, &normalized_name, sql, None, true)?;
     emit_schema_cookie(resolver, program);
     Ok(())
 }
