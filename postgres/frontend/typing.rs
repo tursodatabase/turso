@@ -436,13 +436,14 @@ fn declared_return_type(
 /// the type it is stored as. Any other mix is `Any`.
 fn common_type<'e>(exprs: impl Iterator<Item = &'e ast::Expr>, typer: &ExprTyper) -> ExprType {
     let exprs: Vec<&ast::Expr> = exprs.collect();
-    if let Some(ty) = typer.chosen_common_type(&exprs) {
+    // The type of each expression is computed one time. A CASE in a branch of
+    // a CASE computes the types of its own branches, so a second computation
+    // would double the work at each level of nesting.
+    let types: Vec<ExprType> = exprs.iter().map(|expr| typer.type_of(expr)).collect();
+    if let Some(ty) = typer.chosen_common_type(&exprs, &types) {
         return ty;
     }
-    common_of_types(
-        exprs.into_iter().map(|expr| typer.type_of(expr)),
-        typer.schema(),
-    )
+    common_of_types(types.into_iter(), typer.schema())
 }
 
 fn common_of_types(types: impl Iterator<Item = ExprType>, schema: &Schema) -> ExprType {
