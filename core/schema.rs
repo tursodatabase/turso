@@ -4334,9 +4334,9 @@ impl Schema {
         Ok(result)
     }
 
-    /// Binds each generated column, CHECK constraint, index expression and
-    /// partial index WHERE clause that is not bound yet, as SQLite's
-    /// sqlite3ResolveSelfReference does when it reads the schema. Each is bound
+    /// Binds each generated column, CHECK constraint, column DEFAULT, index
+    /// expression and partial index WHERE clause that is not bound yet, as
+    /// SQLite's sqlite3ResolveSelfReference does when it reads the schema. Each is bound
     /// one time, and each statement that uses it uses the bound expression. As
     /// in SQLite while init.busy is set, a call of an unknown function is not
     /// an error. Each other error fails the pass with SQLite's "malformed
@@ -4354,6 +4354,7 @@ impl Schema {
         type GeneratedColumns = Vec<(usize, Expr)>;
         let mut bound_checks: Vec<(NamespaceId, String, Checks)> = vec![];
         let mut bound_generated: Vec<(NamespaceId, String, GeneratedColumns)> = vec![];
+        let mut bound_defaults: Vec<(NamespaceId, String, GeneratedColumns)> = vec![];
         let mut bound_indexes: Vec<(NamespaceId, String, usize, BoundIndexExpressions)> = vec![];
         {
             let database_schemas = RwLock::new(HashMap::default());
@@ -4393,6 +4394,16 @@ impl Schema {
                 )?;
                 Ok(expr)
             };
+            let bind_default = |expr: &Expr, name: &str| -> Result<Expr> {
+                let mut expr = expr.clone();
+                crate::translate::expr::bind_column_default(&mut expr, true, &resolver).map_err(
+                    |err| {
+                        LimboError::Corrupt(format!("malformed database schema ({name}) - {err}"))
+                    },
+                )?;
+                Ok(expr)
+            };
+            let binds_defaults = resolver.catalog.dialect.binds_names_at_create();
             let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
             for (&id, namespace) in &self.namespaces {
                 for (name, table) in &namespace.tables {
@@ -4417,6 +4428,21 @@ impl Schema {
                             })
                             .try_collect::<Result<_>>()??;
                         bound_checks.push((id, name.clone(), checks));
+                    }
+                    if binds_defaults {
+                        let defaults = btree
+                            .columns()
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, column)| column.default_bound.is_none())
+                            .filter_map(|(pos, column)| Some((pos, column.default.as_deref()?)))
+                            .map(|(pos, expr)| {
+                                bind_default(expr, btree.name.as_str()).map(|e| (pos, e))
+                            })
+                            .try_collect::<Result<Vec<_>>>()??;
+                        if !defaults.is_empty() {
+                            bound_defaults.push((id, name.clone(), defaults));
+                        }
                     }
                     // Most tables have no generated column. The flag skips
                     // them without a read of their columns, which are in
@@ -4519,6 +4545,20 @@ impl Schema {
                 {
                     *bound = Some(Box::new(expr));
                 }
+            }
+        }
+        for (id, name, defaults) in bound_defaults {
+            let table = self
+                .namespaces
+                .get_mut(&id)
+                .and_then(|namespace| namespace.tables.get_mut(&name))
+                .expect("table was read above");
+            let Table::BTree(btree) = Arc::make_mut(table) else {
+                unreachable!("only a B-tree table has column defaults");
+            };
+            let mut columns = Arc::make_mut(btree).columns_mut();
+            for (pos, expr) in defaults {
+                columns[pos].default_bound = Some(Box::new(expr));
             }
         }
         for (id, table_name, pos, bound) in bound_indexes {
@@ -7165,9 +7205,9 @@ impl BTreeTable {
         });
     }
 
-    /// Binds each generated column and CHECK constraint that is not bound yet,
-    /// for a statement that uses a copy of the table that the schema does not
-    /// have, as ALTER TABLE does. The schema binds its own tables in
+    /// Binds each generated column, CHECK constraint and DEFAULT that is not
+    /// bound yet, for a statement that uses a copy of the table that the
+    /// schema does not have, as ALTER TABLE does. The schema binds its own tables in
     /// [Schema::bind_schema_expressions].
     pub fn bind_expressions(
         &mut self,
@@ -7188,6 +7228,9 @@ impl BTreeTable {
         };
         let self_table = Table::BTree(Arc::new(self.clone()));
         for column in &mut self.columns {
+            if column.default_bound.is_none() {
+                column.bind_default(resolver)?;
+            }
             if let GeneratedType::Virtual { expr, bound } | GeneratedType::Stored { expr, bound } =
                 &mut column.generated_type
             {
@@ -8655,7 +8698,12 @@ pub struct Column {
     /// valid SQL, e.g. `[x] INT` has the declared type `x] IN`.
     pub written_ty_str: Option<String>,
     pub ty_params: std::vec::Vec<Box<Expr>>,
+    /// The DEFAULT as written. [Column::bound_default] has it bound.
     pub default: Option<Box<Expr>>,
+    /// The DEFAULT bound by [Schema::bind_schema_expressions] or by the
+    /// statement that creates the column. None until then, and for a column
+    /// with no DEFAULT.
+    pub(crate) default_bound: Bound<Box<Expr>>,
     generated_type: GeneratedType,
     generated_always: bool,
     pub identity: Option<ast::IdentityKind>,
@@ -8820,6 +8868,7 @@ impl Column {
             written_ty_str: None,
             ty_params: std::vec::Vec::new(),
             default,
+            default_bound: None,
             generated_type,
             generated_always: false,
             identity: None,
@@ -9044,6 +9093,26 @@ impl Column {
             }
             GeneratedType::NotGenerated => None,
         }
+    }
+
+    /// Binds [Column::default] for a statement that makes the column, as ALTER
+    /// TABLE ADD COLUMN does.
+    pub(crate) fn bind_default(
+        &mut self,
+        resolver: &crate::translate::emitter::Resolver,
+    ) -> Result<()> {
+        if let Some(default) = self.default.as_deref() {
+            let mut default = default.clone();
+            crate::translate::expr::bind_column_default(&mut default, false, resolver)?;
+            self.default_bound = Some(Box::new(default));
+        }
+        Ok(())
+    }
+
+    /// The DEFAULT as a statement translates it: bound when the dialect binds
+    /// stored expressions at create, else as written.
+    pub fn bound_default(&self) -> Option<&Expr> {
+        self.default_bound.as_deref().or(self.default.as_deref())
     }
 
     /// The generation expression bound by [Schema::bind_schema_expressions].

@@ -43,8 +43,8 @@ mod arrays;
 mod binary;
 mod binding;
 pub(crate) use binding::{
-    bind_self_reference, bind_stored_self_reference, bound_to_table, QueryBindContext,
-    SelfReference,
+    bind_column_default, bind_self_reference, bind_stored_self_reference, bound_to_table,
+    QueryBindContext, SelfReference,
 };
 pub(crate) use binding::{pure_call_place, validate_function_tail};
 mod columns;

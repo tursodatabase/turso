@@ -75,6 +75,7 @@ use crate::{
     Connection, LimboError, Result, VirtualTable,
 };
 use gencol::compute_generated_columns;
+use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use turso_macros::turso_assert;
 
@@ -635,7 +636,7 @@ pub fn translate_insert(
     //   5. MakeRecord, Insert, AFTER triggers
     let has_before_triggers = !relevant_before_triggers.is_empty();
     let value_sources = match ctx.table.is_strict {
-        true => insert_value_sources(&insertion, &ctx.value_sources, resolver),
+        true => insert_value_sources(&insertion, &ctx.value_sources, resolver)?,
         false => Vec::new(),
     };
     if has_before_triggers {
@@ -1952,7 +1953,7 @@ fn emit_notnulls(
         // If a NOT NULL constraint violation occurs, the REPLACE conflict resolution replaces the NULL value with the default value for that column,
         // or if the column has no default value, then the ABORT algorithm is used
         if on_replace {
-            if let Some(default_expr) = column_mapping.column.default.as_ref() {
+            if let Some(default_expr) = column_mapping.column.bound_default() {
                 let skip_label = program.allocate_label();
 
                 program.emit_insn(Insn::NotNull {
@@ -2235,7 +2236,7 @@ fn resolve_defaults_in_row(
             continue;
         }
         *expr = match insert_target_column(table, columns, i) {
-            Some(col) => column_default_expr(col, is_strict, resolver),
+            Some(col) => written_default_expr(col, is_strict, resolver),
             None => Box::new(ast::Expr::Literal(ast::Literal::Null)),
         };
     }
@@ -2260,20 +2261,53 @@ fn insert_target_column<'a>(
     })
 }
 
-/// The value a column takes when a statement writes DEFAULT to it.
+/// The value a column takes when a statement writes DEFAULT to it, for a
+/// statement that has bound its expressions already. The expression is the
+/// bound DEFAULT of the schema, so it is not bound again.
 pub(crate) fn column_default_expr(
     column: &Column,
     is_strict: bool,
     resolver: &Resolver,
-) -> Box<Expr> {
-    column.default.clone().unwrap_or_else(|| {
-        if let Ok(Some(resolved)) = resolver.schema().resolve_type(&column.ty_str, is_strict) {
-            if let Some(default_expr) = resolved.default_expr() {
-                return Box::new(default_expr.clone());
-            }
-        }
-        Box::new(ast::Expr::Literal(ast::Literal::Null))
-    })
+) -> Result<Box<Expr>> {
+    Ok(Box::new(
+        bound_column_default(column, is_strict, resolver)?
+            .map_or(Expr::Literal(ast::Literal::Null), Cow::into_owned),
+    ))
+}
+
+/// The value that a column takes when a statement writes DEFAULT to it, for a
+/// statement that binds its expressions later: the DEFAULT as written, which
+/// the statement binds as it binds the rest of its row.
+fn written_default_expr(column: &Column, is_strict: bool, resolver: &Resolver) -> Box<Expr> {
+    let default = column.default.as_deref().cloned().or_else(|| {
+        let resolved = resolver
+            .schema()
+            .resolve_type(&column.ty_str, is_strict)
+            .ok()??;
+        resolved.default_expr().cloned()
+    });
+    Box::new(default.unwrap_or(Expr::Literal(ast::Literal::Null)))
+}
+
+/// The bound DEFAULT that a statement stores in `column`: the one of the
+/// column, else the one of its type or domain. None when it has neither.
+fn bound_column_default<'a>(
+    column: &'a Column,
+    is_strict: bool,
+    resolver: &Resolver,
+) -> Result<Option<Cow<'a, Expr>>> {
+    if let Some(default) = column.bound_default() {
+        return Ok(Some(Cow::Borrowed(default)));
+    }
+    let Some(resolved) = resolver.schema().resolve_type(&column.ty_str, is_strict)? else {
+        return Ok(None);
+    };
+    let Some(default) = resolved.default_expr() else {
+        return Ok(None);
+    };
+    let mut default = default.clone();
+    crate::translate::expr::bind_column_default(&mut default, false, resolver)?;
+    Ok(Some(Cow::Owned(default)))
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2303,19 +2337,8 @@ fn bind_insert(
                 .columns()
                 .iter()
                 .filter(|c| !c.hidden() && !c.is_generated())
-                .map(|c| {
-                    c.default.clone().unwrap_or_else(|| {
-                        if let Ok(Some(resolved)) =
-                            resolver.schema().resolve_type(&c.ty_str, is_strict)
-                        {
-                            if let Some(default_expr) = resolved.default_expr() {
-                                return Box::new(default_expr.clone());
-                            }
-                        }
-                        Box::new(ast::Expr::Literal(ast::Literal::Null))
-                    })
-                })
-                .collect();
+                .map(|c| column_default_expr(c, is_strict, resolver))
+                .collect::<Result<_>>()?;
         }
         InsertBody::Select(select, upsert_opt) => {
             // Resolve Expr::Default in all VALUES rows before any compilation.
@@ -2536,17 +2559,9 @@ fn init_source_emission<'a>(
                 .collect();
             let num_values = storable_columns.len();
             let is_strict = table.is_strict();
-            values.extend(storable_columns.iter().map(|c| {
-                c.default.clone().unwrap_or_else(|| {
-                    if let Ok(Some(resolved)) = resolver.schema().resolve_type(&c.ty_str, is_strict)
-                    {
-                        if let Some(default_expr) = resolved.default_expr() {
-                            return Box::new(default_expr.clone());
-                        }
-                    }
-                    Box::new(ast::Expr::Literal(ast::Literal::Null))
-                })
-            }));
+            for column in &storable_columns {
+                values.push(column_default_expr(column, is_strict, resolver)?);
+            }
             (
                 num_values,
                 program.alloc_cursor_id_keyed(
@@ -3147,10 +3162,8 @@ fn translate_column_default(
         .resolve_type(&column.ty_str, is_strict)
         .ok()
         .flatten();
-    let default_expr = column
-        .default
-        .as_deref()
-        .or_else(|| resolved.as_ref().and_then(|r| r.default_expr()));
+    let default_expr = bound_column_default(column, is_strict, resolver)?;
+    let default_expr = default_expr.as_deref();
     let Some(default_expr) = default_expr else {
         program.emit_insn(Insn::Null {
             dest: column_register,
@@ -3158,7 +3171,6 @@ fn translate_column_default(
         });
         return Ok(());
     };
-    // FIXME(registered-types): A DEFAULT is translated without the binding pass, so a string literal next to a bytea in it is not read as bytea. The dialect refuses a bare string literal compared with such a value (`check_string_literal_comparison`). A typed expression tree that every context analyzes once replaces this.
     let has_custom_encode = resolved.as_ref().is_some_and(|r| r.has_encode_or_coerce());
     if has_custom_encode {
         translate_expr_no_constant_opt(
@@ -4777,22 +4789,22 @@ fn insert_value_sources(
     insertion: &Insertion,
     value_sources: &[crate::dialect::CastSource],
     resolver: &Resolver,
-) -> Vec<crate::dialect::CastSource> {
+) -> Result<Vec<crate::dialect::CastSource>> {
     insertion
         .col_mappings
         .iter()
         .map(|mapping| match mapping.value_index {
-            Some(index) => value_sources
+            Some(index) => Ok(value_sources
                 .get(index)
                 .cloned()
-                .unwrap_or(crate::dialect::CastSource::Unnamed),
+                .unwrap_or(crate::dialect::CastSource::Unnamed)),
             None => {
-                let default = column_default_expr(mapping.column, true, resolver);
-                crate::translate::expr::expr_type::cast_source_of(
+                let default = column_default_expr(mapping.column, true, resolver)?;
+                Ok(crate::translate::expr::expr_type::cast_source_of(
                     &default,
                     &crate::translate::expr::expr_type::TypeEnv::new(None, resolver),
                     resolver.schema(),
-                )
+                ))
             }
         })
         .collect()

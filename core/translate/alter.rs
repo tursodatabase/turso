@@ -315,7 +315,7 @@ fn emit_add_column_custom_type_default_check(
     let custom_type = resolver
         .schema()
         .resolve_type(&column.ty_str, original_btree.is_strict)?;
-    if let (Some(default_expr), Some(_)) = (column.default.as_ref(), custom_type) {
+    if let (Some(default_expr), Some(_)) = (column.bound_default(), custom_type) {
         emit_if_table_has_rows(program, original_btree, database_id, |program| {
             let default_reg = program.alloc_register();
             crate::translate::expr::emit_encoded_default(
@@ -1024,6 +1024,7 @@ pub fn translate_alter_table(
             }
 
             check_column_type(&col_def, table_name, btree.is_strict, &resolver.catalog)?;
+            column.bind_default(resolver)?;
             crate::translate::schema::check_default_type(&column, resolver)?;
             let default_type_mismatch = btree.is_strict && strict_default_type_mismatch(&column)?;
             if btree.is_strict {
@@ -1042,6 +1043,7 @@ pub fn translate_alter_table(
                 {
                     if let Some(type_default) = resolved.default_expr() {
                         column.default = Some(Box::new(type_default.clone()));
+                        column.bind_default(resolver)?;
                     }
                 }
             }
@@ -1130,7 +1132,7 @@ pub fn translate_alter_table(
                     .ok()
                     .flatten()
                     .and_then(|r| r.default_expr().cloned());
-                let effective_default = column.default.as_deref().or(type_default.as_ref());
+                let effective_default = column.bound_default().or(type_default.as_ref());
 
                 // SQLite is very strict about what constitutes a "constant" default
                 // for ALTER TABLE ADD COLUMN: only literals, signed literals, and
@@ -2459,7 +2461,7 @@ fn emit_check_of_row(
 /// Whether the dialect's cast on assignment changes the DEFAULT of `column`
 /// when a row stores it.
 fn dialect_converts_default(column: &Column, resolver: &Resolver) -> Result<bool> {
-    let Some(default) = column.default.as_deref() else {
+    let Some(default) = column.bound_default() else {
         return Ok(false);
     };
     let source = || {
@@ -3011,8 +3013,7 @@ fn emit_rewrite_table_rows(
                 }
                 None => {
                     let default = rewritten_table.columns()[column_index]
-                        .default
-                        .as_deref()
+                        .bound_default()
                         .expect("a rewritten column without a source value must have a default");
                     translate_expr_no_constant_opt(
                         program,

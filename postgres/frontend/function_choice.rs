@@ -145,6 +145,9 @@ pub(crate) fn choose_function(
     if name == "row_to_json" && matches!(args.len(), 1 | 2) {
         return choose_row_to_json(&args);
     }
+    if let Some(choice) = crate::function_resolution::choose(&name, &args)? {
+        return Ok(choice);
+    }
     if PROCS.iter().any(|row| row.name == name) {
         check_arguments_that_never_cast(&name, &args)?;
     }

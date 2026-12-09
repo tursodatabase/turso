@@ -122,7 +122,7 @@ pub fn emit_stored_column(
             let custom_type = resolver
                 .schema()
                 .resolve_type(&column.ty_str, table.is_strict)?;
-            match (column.default.as_ref(), custom_type) {
+            match (column.bound_default(), custom_type) {
                 (Some(default_expr), Some(_)) => Some((table, column, default_expr)),
                 (Some(default_expr), None) if column.is_array() => {
                     Some((table, column, default_expr))

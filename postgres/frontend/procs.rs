@@ -78,7 +78,10 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1317, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 23, "textlen"),
     (1318, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1042], 23, "bpcharlen"),
     (1362, "hostmask", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_hostmask"),
+    (1373, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1082], 16, "date_finite"),
     (1387, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26], 25, "pg_get_constraintdef"),
+    (1389, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1184], 16, "timestamp_finite"),
+    (1390, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186], 16, "interval_finite"),
     (1394, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "float4abs"),
     (1395, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "float8abs"),
     (1396, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[20], 20, "int8abs"),
@@ -96,6 +99,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2006, "byteanlike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "byteanlike"),
     (2010, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23, "byteaoctetlen"),
     (2011, "byteacat", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 17, "byteacat"),
+    (2048, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114], 16, "timestamp_finite"),
     (2085, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 23, 23], 17, "bytea_substr"),
     (2086, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 23], 17, "bytea_substr_no_len"),
     (2100, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700, "aggregate_dummy"),
@@ -187,6 +191,29 @@ const NATIVE_SOURCES: &[&str] = &[
     "array_to_text_null",
 ];
 
+/// The `prosrc` of the functions that the frontend implements under that
+/// name, and that the resolver chooses the row of.
+const RESOLVED_SOURCES: &[&str] = &["date_finite", "timestamp_finite", "interval_finite"];
+
+/// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of
+/// any row of `pg_proc`, so that PostgreSQL has no function of that name.
+pub(crate) fn is_internal_name(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            turso_pg_catalog::PG_PROC
+                .iter()
+                .map(|row| row.proname)
+                .collect()
+        });
+    PROCS.iter().any(|proc| proc.source == name) && !NAMES.contains(name)
+}
+
+/// Whether every row of `PROCS` named `name` has one of `RESOLVED_SOURCES`.
+pub(crate) fn is_resolved(name: &str) -> bool {
+    let mut rows = PROCS.iter().filter(|proc| proc.name == name).peekable();
+    rows.peek().is_some() && rows.all(|proc| RESOLVED_SOURCES.contains(&proc.source))
+}
+
 /// Whether the function `name` has a row in `PROCS` whose implementation is a
 /// native function of the frontend.
 pub(crate) fn is_native(name: &str) -> bool {
@@ -222,6 +249,45 @@ mod tests {
     #[test]
     fn every_native_source_is_the_source_of_a_row() {
         for source in NATIVE_SOURCES {
+            assert!(
+                PROCS.iter().any(|proc| proc.source == *source),
+                "no row has the source {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resolved_function_has_every_row_that_pg_proc_has() {
+        for source in RESOLVED_SOURCES {
+            let name = PROCS
+                .iter()
+                .find(|proc| proc.source == *source)
+                .expect("a resolved source is the source of a row")
+                .name;
+            for row in turso_pg_catalog::PG_PROC
+                .iter()
+                .filter(|row| row.proname == name && row.prokind == 'f')
+            {
+                assert!(
+                    PROCS.iter().any(|proc| proc.oid == i64::from(row.oid)),
+                    "PROCS has no row for {name} with oid {}",
+                    row.oid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_sources_of_a_resolved_function_are_internal_names() {
+        for source in RESOLVED_SOURCES {
+            assert!(is_internal_name(source), "{source} is a name in pg_proc");
+        }
+        assert!(!is_internal_name("isfinite"));
+    }
+
+    #[test]
+    fn every_resolved_source_is_the_source_of_a_row() {
+        for source in RESOLVED_SOURCES {
             assert!(
                 PROCS.iter().any(|proc| proc.source == *source),
                 "no row has the source {source}"

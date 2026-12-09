@@ -427,9 +427,13 @@ pub trait Dialect: Send + Sync + 'static {
     /// The rules that say when two names are the same name.
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
-    /// Whether a sequence named without a schema in an expression stored in
-    /// the schema is bound to the schema it is found in when the expression
-    /// is created.
+    /// Whether an expression stored in the schema is bound when it is
+    /// created. A sequence named without a schema is bound to the schema it
+    /// is found in, and a call in a column DEFAULT is chosen and checked.
+    ///
+    /// SQLite stores such an expression as written and resolves it when a
+    /// statement uses it, so a database can hold a DEFAULT that names no
+    /// function and must still open.
     fn binds_names_at_create(&self) -> bool {
         false
     }

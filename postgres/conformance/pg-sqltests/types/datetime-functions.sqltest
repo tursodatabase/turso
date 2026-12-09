@@ -1,0 +1,149 @@
+# Functions of date, timestamp, timestamptz and interval. The expected rows are
+# PostgreSQL 18's, with the session time zone at UTC.
+
+@database :memory:
+
+test isfinite-of-every-type {
+    SELECT isfinite(date '2026-01-01'), isfinite(date 'infinity'), isfinite(date '-infinity'),
+           isfinite(timestamp '2026-01-01'), isfinite(timestamp 'infinity'),
+           isfinite(timestamptz '2026-01-01+00'), isfinite(timestamptz '-infinity'),
+           isfinite(interval '1 day'), isfinite(interval 'infinity'), isfinite(interval '-infinity');
+}
+expect {
+    t|f|f|t|f|t|f|t|f|f
+}
+
+test isfinite-of-null {
+    SELECT isfinite(NULL::timestamptz), isfinite(NULL::date), isfinite(NULL::interval);
+}
+expect {
+    ||
+}
+
+test isfinite-of-integer {
+    SELECT isfinite(1);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-time {
+    SELECT isfinite(time '10:00');
+}
+expect {
+    t
+}
+
+test isfinite-of-a-null-integer {
+    SELECT isfinite(NULL::int);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-an-empty-integer-table {
+    CREATE TABLE t (i int);
+    SELECT isfinite(i) FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-text {
+    SELECT isfinite('x'::text);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-an-untyped-literal {
+    SELECT isfinite('2026-01-01');
+}
+@sqlstate 42725
+expect error {}
+
+test isfinite-of-a-boolean-null {
+    SELECT isfinite(NULL::boolean);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-an-enum {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    SELECT isfinite('ok'::mood);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-bytea {
+    SELECT isfinite('\x41'::bytea);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-an-array {
+    SELECT isfinite(ARRAY[date '2020-01-01']);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-source-name-of-a-date-is-not-a-function {
+    SELECT date_finite(1);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-source-name-of-a-timestamp-is-not-a-function {
+    SELECT timestamp_finite(5);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-source-name-of-an-interval-is-not-a-function {
+    SELECT interval_finite('x');
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-source-name-quoted-is-not-a-function {
+    SELECT "date_finite"(date '2026-01-01');
+}
+@sqlstate 42883
+expect error {}
+
+
+test isfinite-in-a-column-default {
+    CREATE TABLE d (id int DEFAULT 2, b boolean DEFAULT isfinite(date '2020-01-01'), c boolean DEFAULT isfinite(interval '1 day'));
+    INSERT INTO d (id) VALUES (1);
+    INSERT INTO d DEFAULT VALUES;
+    INSERT INTO d VALUES (3, DEFAULT, DEFAULT);
+    SELECT id, b, c FROM d ORDER BY id;
+}
+expect {
+    1|t|t
+    2|t|t
+    3|t|t
+}
+
+test isfinite-in-a-default-added-to-a-table {
+    CREATE TABLE d (id int);
+    INSERT INTO d VALUES (1);
+    ALTER TABLE d ADD COLUMN b boolean DEFAULT isfinite(timestamp '2020-01-01 00:00:00');
+    SELECT b FROM d;
+}
+expect {
+    t
+}
+
+test isfinite-in-a-domain-default {
+    CREATE DOMAIN fin AS boolean DEFAULT isfinite('infinity'::date);
+    CREATE TABLE d (id int, b fin);
+    INSERT INTO d (id) VALUES (1);
+    INSERT INTO d DEFAULT VALUES;
+    INSERT INTO d VALUES (3, DEFAULT);
+    INSERT INTO d VALUES (4, true);
+    UPDATE d SET b = DEFAULT WHERE id = 4;
+    SELECT id, b FROM d ORDER BY id NULLS LAST;
+}
+expect {
+    1|f
+    3|f
+    4|f
+    |f
+}

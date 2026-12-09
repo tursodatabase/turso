@@ -471,6 +471,26 @@ pub(crate) fn bind_stored_self_reference(
     )
 }
 
+/// Binds the DEFAULT of a column. It names no column and allows any call that
+/// a statement can make, so it has no table and no schema-expression rules.
+/// With `stored_schema`, the default comes from the stored schema, as in
+/// [bind_stored_self_reference].
+pub(crate) fn bind_column_default(
+    expr: &mut ast::Expr,
+    stored_schema: bool,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    if !resolver.catalog.dialect.binds_names_at_create() {
+        return Ok(());
+    }
+    let scope = BindScope {
+        stored_schema,
+        ..BindScope::default()
+    };
+    let mut no_tables = TableReferences::new(vec![], vec![]);
+    bind_names(expr, Some(&mut no_tables), &scope, resolver, None)
+}
+
 /// A copy of `expr`, a schema expression that is bound to
 /// [TableInternalId::SELF_TABLE], with its columns bound to `internal_id`: the
 /// table of the statement that evaluates the expression.

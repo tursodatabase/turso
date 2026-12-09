@@ -1,0 +1,264 @@
+// Translated from PostgreSQL 18.6, src/backend/parser/parse_coerce.c and src/backend/catalog/pg_inherits.c. See licenses/postgres-license.md.
+
+use super::catalog::{
+    get_base_type, get_element_type, get_type_category_preferred, is_complex, is_polymorphic_type,
+    typeid_type_is_composite, CastMethod, Catalog, ANYARRAYOID, ANYCOMPATIBLEARRAYOID,
+    ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID, ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID,
+    ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID, ANYNONARRAYOID, ANYOID, ANYRANGEOID,
+    INT2VECTOROID, INTERNALOID, INVALID_OID, OIDVECTOROID, RECORDARRAYOID, RECORDOID,
+    TYPCATEGORY_INVALID, TYPCATEGORY_STRING, UNKNOWNOID,
+};
+use super::{ArgCoercion, Reason};
+use turso_core::dialect::CastContext as CoercionContext;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CoercionPathType {
+    None,
+    Func(i64),
+    RelabelType,
+    CoerceViaIo,
+}
+
+pub(crate) fn coerce_type(
+    catalog: &dyn Catalog,
+    input_type_id: i64,
+    target_type_id: i64,
+    ccontext: CoercionContext,
+) -> Result<ArgCoercion, Reason> {
+    if target_type_id == input_type_id {
+        return Ok(ArgCoercion::None);
+    }
+
+    if target_type_id == ANYOID
+        || target_type_id == ANYELEMENTOID
+        || target_type_id == ANYNONARRAYOID
+        || target_type_id == ANYCOMPATIBLEOID
+        || target_type_id == ANYCOMPATIBLENONARRAYOID
+    {
+        return Ok(ArgCoercion::None);
+    }
+
+    if (target_type_id == ANYARRAYOID
+        || target_type_id == ANYENUMOID
+        || target_type_id == ANYRANGEOID
+        || target_type_id == ANYMULTIRANGEOID
+        || target_type_id == ANYCOMPATIBLEARRAYOID
+        || target_type_id == ANYCOMPATIBLERANGEOID
+        || target_type_id == ANYCOMPATIBLEMULTIRANGEOID)
+        && input_type_id != UNKNOWNOID
+    {
+        get_base_type(catalog, input_type_id)?;
+        return Ok(ArgCoercion::None);
+    }
+
+    // An argument of type unknown is always an untyped literal or a parameter here.
+    if input_type_id == UNKNOWNOID {
+        get_base_type(catalog, target_type_id)?;
+        return Ok(ArgCoercion::Literal);
+    }
+
+    let coercion = match find_coercion_pathway(catalog, target_type_id, input_type_id, ccontext)? {
+        CoercionPathType::None => None,
+        CoercionPathType::Func(func_id) => Some(ArgCoercion::Function(func_id)),
+        CoercionPathType::CoerceViaIo => Some(ArgCoercion::ViaInputOutput),
+        CoercionPathType::RelabelType => Some(ArgCoercion::Relabel),
+    };
+    if let Some(coercion) = coercion {
+        get_base_type(catalog, target_type_id)?;
+        return Ok(coercion);
+    }
+
+    if input_type_id == RECORDOID && is_complex(catalog, target_type_id)? {
+        return Err(Reason::Composite);
+    }
+
+    if target_type_id == RECORDOID && is_complex(catalog, input_type_id)? {
+        return Err(Reason::Composite);
+    }
+
+    if target_type_id == RECORDARRAYOID && is_complex_array(catalog, input_type_id)? {
+        return Err(Reason::Composite);
+    }
+
+    if type_inherits_from(catalog, input_type_id, target_type_id)?
+        || type_is_of_typed_table(catalog, input_type_id)?
+    {
+        return Err(Reason::Composite);
+    }
+
+    panic!(
+        "failed to find conversion function from {} to {}",
+        catalog.format_type_name(input_type_id),
+        catalog.format_type_name(target_type_id)
+    );
+}
+
+pub(crate) fn can_coerce_type(
+    catalog: &dyn Catalog,
+    input_typeids: &[i64],
+    target_typeids: &[i64],
+    ccontext: CoercionContext,
+) -> Result<bool, Reason> {
+    assert_eq!(
+        input_typeids.len(),
+        target_typeids.len(),
+        "every input type has a target type"
+    );
+    for (&input_type_id, &target_type_id) in input_typeids.iter().zip(target_typeids) {
+        if input_type_id == target_type_id {
+            continue;
+        }
+
+        if input_type_id == INTERNALOID || target_type_id == INTERNALOID {
+            return Ok(false);
+        }
+
+        if target_type_id == ANYOID {
+            continue;
+        }
+
+        if is_polymorphic_type(target_type_id) {
+            return Err(Reason::Polymorphic);
+        }
+
+        if input_type_id == UNKNOWNOID {
+            continue;
+        }
+
+        let pathtype = find_coercion_pathway(catalog, target_type_id, input_type_id, ccontext)?;
+        if pathtype != CoercionPathType::None {
+            continue;
+        }
+
+        if input_type_id == RECORDOID && is_complex(catalog, target_type_id)? {
+            return Err(Reason::Composite);
+        }
+
+        if target_type_id == RECORDOID && is_complex(catalog, input_type_id)? {
+            return Err(Reason::Composite);
+        }
+
+        if target_type_id == RECORDARRAYOID && is_complex_array(catalog, input_type_id)? {
+            return Err(Reason::Composite);
+        }
+
+        if type_inherits_from(catalog, input_type_id, target_type_id)?
+            || type_is_of_typed_table(catalog, input_type_id)?
+        {
+            continue;
+        }
+
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+pub(crate) fn type_category(catalog: &dyn Catalog, type_id: i64) -> Result<char, Reason> {
+    let (typcategory, _) = get_type_category_preferred(catalog, type_id)?;
+    assert_ne!(typcategory, TYPCATEGORY_INVALID);
+    Ok(typcategory)
+}
+
+pub(crate) fn is_preferred_type(
+    catalog: &dyn Catalog,
+    category: char,
+    type_id: i64,
+) -> Result<bool, Reason> {
+    let (typcategory, typispreferred) = get_type_category_preferred(catalog, type_id)?;
+    if category == typcategory || category == TYPCATEGORY_INVALID {
+        Ok(typispreferred)
+    } else {
+        Ok(false)
+    }
+}
+
+pub(crate) fn find_coercion_pathway(
+    catalog: &dyn Catalog,
+    target_type_id: i64,
+    source_type_id: i64,
+    ccontext: CoercionContext,
+) -> Result<CoercionPathType, Reason> {
+    let mut result = CoercionPathType::None;
+
+    let source_type_id = if source_type_id != INVALID_OID {
+        get_base_type(catalog, source_type_id)?
+    } else {
+        source_type_id
+    };
+    let target_type_id = if target_type_id != INVALID_OID {
+        get_base_type(catalog, target_type_id)?
+    } else {
+        target_type_id
+    };
+
+    if source_type_id == target_type_id {
+        return Ok(CoercionPathType::RelabelType);
+    }
+
+    if source_type_id == INTERNALOID || target_type_id == INTERNALOID {
+        return Ok(CoercionPathType::None);
+    }
+
+    if let Some(cast_form) = catalog.pg_cast(source_type_id, target_type_id) {
+        if ccontext >= cast_form.context {
+            result = match cast_form.method {
+                CastMethod::Function(castfunc) => CoercionPathType::Func(castfunc),
+                CastMethod::InputOutput => CoercionPathType::CoerceViaIo,
+                CastMethod::Binary => CoercionPathType::RelabelType,
+            };
+        }
+    } else {
+        if target_type_id != OIDVECTOROID && target_type_id != INT2VECTOROID {
+            let target_elem = get_element_type(catalog, target_type_id);
+            let source_elem = get_element_type(catalog, source_type_id);
+            if target_elem != INVALID_OID && source_elem != INVALID_OID {
+                let elempathtype =
+                    find_coercion_pathway(catalog, target_elem, source_elem, ccontext)?;
+                if elempathtype != CoercionPathType::None {
+                    return Err(Reason::Array);
+                }
+            }
+        }
+
+        let to_string = ccontext >= CoercionContext::Assignment
+            && type_category(catalog, target_type_id)? == TYPCATEGORY_STRING;
+        if to_string
+            || (ccontext >= CoercionContext::Explicit
+                && type_category(catalog, source_type_id)? == TYPCATEGORY_STRING)
+        {
+            result = CoercionPathType::CoerceViaIo;
+        }
+    }
+
+    Ok(result)
+}
+
+fn is_complex_array(catalog: &dyn Catalog, typid: i64) -> Result<bool, Reason> {
+    let elemtype = get_element_type(catalog, typid);
+
+    Ok(elemtype != INVALID_OID && is_complex(catalog, elemtype)?)
+}
+
+fn type_is_of_typed_table(catalog: &dyn Catalog, reltype_id: i64) -> Result<bool, Reason> {
+    if is_complex(catalog, reltype_id)? {
+        return Err(Reason::Composite);
+    }
+
+    Ok(false)
+}
+
+fn type_inherits_from(
+    catalog: &dyn Catalog,
+    subclass_type_id: i64,
+    superclass_type_id: i64,
+) -> Result<bool, Reason> {
+    if !is_complex(catalog, subclass_type_id)? {
+        return Ok(false);
+    }
+    if !typeid_type_is_composite(catalog, superclass_type_id)? {
+        return Ok(false);
+    }
+
+    Err(Reason::Composite)
+}
