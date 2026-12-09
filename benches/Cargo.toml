@@ -112,6 +112,12 @@ harness = false
 required-features = ["bench"]
 
 [[bench]]
+name = "hash_join_sql_benchmark"
+path = "hash_join_sql_benchmark.rs"
+harness = false
+required-features = ["bench"]
+
+[[bench]]
 name = "write_perf_benchmark"
 path = "write_perf_benchmark.rs"
 harness = false
