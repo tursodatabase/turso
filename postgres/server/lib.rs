@@ -2213,9 +2213,27 @@ mod tests {
         sql: &str,
         parameter: &str,
     ) -> Vec<BackendEvent> {
+        execute_with_typed_text_parameter(client, sql, None, parameter)
+    }
+
+    /// As `execute_with_text_parameter`, with Parse declaring the parameter's
+    /// type as `type_oid`, as drivers such as postgres.js do.
+    fn execute_with_typed_text_parameter(
+        client: &mut PgConn,
+        sql: &str,
+        type_oid: Option<u32>,
+        parameter: &str,
+    ) -> Vec<BackendEvent> {
         let mut parse = vec![0];
         parse.extend_from_slice(sql.as_bytes());
-        parse.extend_from_slice(b"\0\0\0");
+        parse.push(0);
+        match type_oid {
+            Some(oid) => {
+                parse.extend_from_slice(&1u16.to_be_bytes());
+                parse.extend_from_slice(&oid.to_be_bytes());
+            }
+            None => parse.extend_from_slice(&0u16.to_be_bytes()),
+        }
         client.write_message(b'P', &parse).unwrap();
         let mut bind = b"\0\0\0\0\0\x01".to_vec();
         bind.extend_from_slice(&(parameter.len() as u32).to_be_bytes());
@@ -2769,5 +2787,70 @@ mod tests {
             .unwrap_or_else(|| panic!("{events:?}"));
         // PostgreSQL 18 sends [21, 1700].
         assert_eq!(oids, [Type::INT2.oid(), Type::FLOAT8.oid()]);
+    }
+
+    /// Known gap: a text parameter that Parse declares as timestamptz or date
+    /// is read as the integer tursopg stores for the value, which is then out
+    /// of range. postgres.js declares a JavaScript Date as timestamptz. An
+    /// untyped parameter works.
+    #[test]
+    fn typed_date_and_time_parameters_are_a_known_gap() {
+        let (mut client, _conn) = copy_test_client();
+        client
+            .simple_query("CREATE TABLE typed (tz timestamptz, d date)")
+            .unwrap();
+        // PostgreSQL 18 inserts the row.
+        let events = execute_with_typed_text_parameter(
+            &mut client,
+            "INSERT INTO typed (tz) VALUES ($1)",
+            Some(Type::TIMESTAMPTZ.oid()),
+            "2020-02-29 12:34:56+00",
+        );
+        assert_eq!(error_sqlstate(&events), Some("22008"), "{events:?}");
+        // PostgreSQL 18 inserts the row.
+        let events = execute_with_typed_text_parameter(
+            &mut client,
+            "INSERT INTO typed (d) VALUES ($1)",
+            Some(Type::DATE.oid()),
+            "2020-02-29",
+        );
+        assert_eq!(error_sqlstate(&events), Some("22007"), "{events:?}");
+        let events = execute_with_text_parameter(
+            &mut client,
+            "INSERT INTO typed (tz) VALUES ($1)",
+            "2020-02-29 12:34:56+00",
+        );
+        assert_eq!(error_sqlstate(&events), None, "{events:?}");
+        assert_row_count(&mut client, "typed", "1");
+    }
+
+    /// Known gap: PostgreSQL describes an enum column with the oid of its
+    /// enum type. tursopg describes it as int4 and sends the label, so a
+    /// client that decodes by type reads the label as a number.
+    #[test]
+    fn enum_column_described_as_int4_is_a_known_gap() {
+        let (mut client, _conn) = copy_test_client();
+        client
+            .simple_query("CREATE TYPE mood AS ENUM ('happy', 'sad')")
+            .unwrap();
+        client
+            .simple_query("CREATE TABLE feelings (m mood)")
+            .unwrap();
+        client
+            .simple_query("INSERT INTO feelings VALUES ('happy')")
+            .unwrap();
+        let events = client.simple_query("SELECT m FROM feelings").unwrap();
+        let oids: Vec<u32> = events
+            .iter()
+            .find_map(|event| match event {
+                BackendEvent::RowDescription(columns) => {
+                    Some(columns.iter().map(|c| c.type_oid).collect())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{events:?}"));
+        // PostgreSQL 18 sends the oid of mood in pg_type.
+        assert_eq!(oids, [Type::INT4.oid()]);
+        assert_eq!(data_rows(&events), [[Some("happy".to_owned())]]);
     }
 }
