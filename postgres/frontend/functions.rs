@@ -476,6 +476,24 @@ pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
     native_scalar_function(name, arity, deterministic, step, true)
 }
 
+/// The public name of a function that the resolver chooses the row of. The
+/// engine looks up the name and the number of arguments when it binds a
+/// statement, and the resolver then renames the call to the `prosrc` of its
+/// row, so this function runs only for a call that the resolver did not choose.
+pub(crate) fn resolved_function(
+    name: &'static str,
+    arity: FunctionArity,
+    deterministic: bool,
+) -> ExternalFunc {
+    native_scalar_function(name, arity, deterministic, not_resolved, false)
+}
+
+fn not_resolved(_: &ScalarFuncContext<'_>, _: &[Register]) -> Result<Value> {
+    Err(LimboError::InternalError(
+        "the call was not resolved to a row of pg_proc".to_string(),
+    ))
+}
+
 /// A PostgreSQL function that takes the stored form of a registered type
 /// that is not numeric. A blob that it gets is never a stored numeric, so the
 /// function does not look for one.

@@ -10,7 +10,9 @@ use super::input::{validate_date, DATE_MASK};
 use super::interval::Interval;
 use super::part::{part_of, Part, Source};
 use crate::error::sqlstate_error;
-use crate::functions::{pg_scalar_function, StoredNumeric, Timestamp, Timestamptz};
+use crate::functions::{
+    pg_scalar_function, resolved_function, StoredNumeric, Timestamp, Timestamptz,
+};
 use turso_core::native_ext::FunctionArity;
 use turso_core::{LimboError, Numeric, OpenOptions, Register, Result, Value};
 use turso_pg_catalog::printf_g;
@@ -20,12 +22,7 @@ use turso_pg_parser::sqlstate::{
 
 pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
     options
-        .extension_function(pg_scalar_function(
-            "isfinite",
-            FunctionArity::Exact(1),
-            true,
-            |_, _| isfinite_not_resolved(),
-        ))
+        .extension_function(resolved_function("isfinite", FunctionArity::Exact(1), true))
         .extension_function(pg_scalar_function(
             "date_finite",
             FunctionArity::Exact(1),
@@ -44,17 +41,11 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             true,
             |_, args| interval_finite(args),
         ))
-        .extension_function(pg_scalar_function(
-            "extract",
-            FunctionArity::Exact(2),
-            true,
-            |_, _| part_not_resolved("extract"),
-        ))
-        .extension_function(pg_scalar_function(
+        .extension_function(resolved_function("extract", FunctionArity::Exact(2), true))
+        .extension_function(resolved_function(
             "date_part",
             FunctionArity::Exact(2),
             true,
-            |_, _| part_not_resolved("date_part"),
         ))
         .extension_function(pg_scalar_function(
             "extract_date",
@@ -117,15 +108,6 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             false,
             |_, args| make_timestamp(args).map(|micros| micros.map(Timestamptz)),
         ))
-}
-
-/// The name `isfinite` has to exist when the statement is bound. The resolver
-/// replaces it with the `prosrc` of the row it chooses, so this runs only for
-/// a call that the resolver did not choose.
-fn isfinite_not_resolved() -> Result<Option<bool>> {
-    Err(LimboError::InternalError(
-        "isfinite was not resolved to a row of pg_proc".to_string(),
-    ))
 }
 
 fn stored_integer(name: &str, args: &[Register]) -> Result<Option<i64>> {
@@ -236,14 +218,6 @@ fn make_timestamp_internal(
         .and_then(|micros| micros.checked_add(time))
         .filter(|micros| is_valid_timestamp(*micros))
         .ok_or_else(|| overflow(format!("timestamp out of range: {date_text} {time_text}")))
-}
-
-/// The name `extract` and `date_part` have to exist when the statement is
-/// bound. The resolver replaces each with the `prosrc` of the row it chooses.
-fn part_not_resolved(name: &str) -> Result<Option<f64>> {
-    Err(LimboError::InternalError(format!(
-        "{name} was not resolved to a row of pg_proc"
-    )))
 }
 
 /// `extract_date`, `extract_timestamp`, `extract_timestamptz` and
