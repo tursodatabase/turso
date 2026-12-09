@@ -613,13 +613,18 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
          a INTEGER REFERENCES plain_parent(id) ON DELETE NO ACTION, \
          b INTEGER REFERENCES plain_parent(id) ON DELETE RESTRICT)",
     )?;
+    conn.execute("CREATE TABLE no_fks(id INTEGER PRIMARY KEY)")?;
+    // EXPLAIN lists the main program first, and its addresses are the row
+    // numbers. The FK action programs that follow start again at address 0.
     let delete_uses_rowset = |conn: &Arc<Connection>, table: &str, where_clause: &str| {
         limbo_exec_rows(
             conn,
             &format!("EXPLAIN DELETE FROM {table} WHERE {where_clause}"),
         )
         .iter()
-        .any(|row| row[1] == RValue::Text("RowSetAdd".to_string()))
+        .enumerate()
+        .take_while(|(addr, row)| row[0] == RValue::Integer(*addr as i64))
+        .any(|(_, row)| row[1] == RValue::Text("RowSetAdd".to_string()))
     };
 
     assert!(!delete_uses_rowset(&conn, "parent", "id > 5"));
@@ -635,7 +640,11 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
         "parent",
         "id = 1 + (random() & 1)"
     ));
-    assert!(!delete_uses_rowset(&conn, "plain_parent", "id > 5"));
+    // Like SQLite, a DELETE from any parent or child table collects the rowids
+    // first, also for NO ACTION and RESTRICT keys.
+    assert!(delete_uses_rowset(&conn, "plain_parent", "id > 5"));
+    assert!(delete_uses_rowset(&conn, "plain_child", "id > 5"));
+    assert!(!delete_uses_rowset(&conn, "no_fks", "id > 5"));
 
     conn.execute("INSERT INTO parent(id) VALUES (1), (2)")?;
     conn.execute("INSERT INTO child(id, pid) VALUES (1, 1), (2, 2)")?;

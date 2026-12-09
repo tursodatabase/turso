@@ -1,0 +1,39 @@
+@database :memory:
+
+# When foreign key constraints are on and a DELETE removes rows of a child or
+# parent table, SQLite collects the rowids first and then deletes the rows in
+# rowid order, not in the order of a covering index that the scan could use. The
+# order decides whether a self-referencing ON DELETE RESTRICT key fails, because
+# RESTRICT fails when a parent row goes before a row that references it.
+
+test delete-restrict-self-reference-fails-when-parent-has-lower-rowid {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, r INTEGER REFERENCES t(u) ON DELETE RESTRICT);
+    INSERT INTO t VALUES (1, 3, NULL), (8, 2, 3);
+    DELETE FROM t;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test delete-restrict-self-reference-passes-when-child-has-lower-rowid {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, r INTEGER REFERENCES t(u) ON DELETE RESTRICT);
+    INSERT INTO t VALUES (1, 3, 2), (8, 2, NULL);
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# RESTRICT fails at once also when the key is deferred.
+test delete-deferred-restrict-self-reference-fails-when-parent-has-lower-rowid {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, r INTEGER REFERENCES t(u) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
+    INSERT INTO t VALUES (1, 3, NULL), (8, 2, 3);
+    DELETE FROM t WHERE 1;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
