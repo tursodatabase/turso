@@ -1374,7 +1374,7 @@ pub fn op_open_read(
                         *root_page,
                         mv_cursor_type,
                         btree_cursor,
-                        CursorReads::Ranges,
+                        CursorReads::Ranges(program.fk_reads.get(*cursor_id)),
                     )?
                     .with_work_counters(cursor_work.clone()),
                 )))
@@ -13824,7 +13824,7 @@ pub fn op_open_write(
                         root_page,
                         mv_cursor_type,
                         btree_cursor,
-                        CursorReads::Ranges,
+                        CursorReads::Ranges(program.fk_reads.get(*cursor_id)),
                     )?
                     .with_work_counters(cursor_work.clone()),
                 )))
@@ -16597,7 +16597,8 @@ pub fn op_open_dup(
                             root_page,
                             MvccCursorType::Table,
                             cursor,
-                            CursorReads::Ranges,
+                            // The copy reads for the same purpose as the cursor it copies.
+                            CursorReads::Ranges(program.fk_reads.get(*original_cursor_id)),
                         )?
                         .with_work_counters(state.cursor_work.clone()),
                     ))
