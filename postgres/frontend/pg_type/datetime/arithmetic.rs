@@ -296,7 +296,7 @@ pub(super) fn iso_year(year: i32, mon: i32, mday: i32) -> i32 {
 }
 
 /// `isoweek2j`: the Julian day of the Monday of ISO week `week` of `year`.
-fn iso_week_to_julian(year: i32, week: i32) -> i32 {
+pub(super) fn iso_week_to_julian(year: i32, week: i32) -> i32 {
     let day4 = date2j(year, 1, 4);
     let day0 = weekday(day4 - 1);
     (week - 1) * 7 + (day4 - day0)
