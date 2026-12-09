@@ -911,28 +911,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-# The functions behind the operators of intervals are not callable by name:
-# only the operator gives their result a type.
-@compat-gap "function:timestamp_mi"
-test timestamp-mi-by-name {
-    SELECT timestamp_mi(timestamp '2024-01-02', timestamp '2024-01-01')::text;
-}
-expect {
-    1 day
-}
-@sqlstate 0A000
-expect @tursopg error {}
-
-@compat-gap "function:interval_pl"
-test interval-pl-by-name {
-    SELECT interval_pl(interval '1 day', interval '1 day')::text;
-}
-expect {
-    2 days
-}
-@sqlstate 0A000
-expect @tursopg error {}
-
 @compat-gap "function:extract"
 test extract-of-a-time {
     SELECT extract(hour FROM time '10:20:30');
@@ -987,5 +965,15 @@ test date-part-of-a-bare-null {
 }
 @sqlstate 42725
 expect error {}
+@sqlstate 42P18
+expect @tursopg error {}
+
+@compat-gap "function:interval_pl"
+test interval-pl-by-name-bare-null-argument {
+    SELECT interval_pl(NULL, interval '1 day') IS NULL;
+}
+expect {
+    t
+}
 @sqlstate 42P18
 expect @tursopg error {}

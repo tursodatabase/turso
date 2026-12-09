@@ -345,32 +345,14 @@ pub fn datetime_result_type(name: &str) -> Option<&'static str> {
     })
 }
 
-/// FIXME(pg-catalog): The functions behind the operators of intervals and
-/// times, which the frontend registers under the names of their `oprcode`. A
-/// call by name has no result type, because only the operator that chooses the
-/// function gives it one, so the translator refuses it. Resolving a call by the
-/// `prorettype` of its pg_proc row replaces this.
+/// FIXME(pg-catalog): The functions behind the operators of times, which the
+/// frontend registers under the names of their `oprcode`. The type time is not
+/// supported, so the translator refuses a call by name. Resolving a call by
+/// the pg_proc row of the function replaces this.
 pub fn is_operator_function_of_time(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "interval_pl"
-            | "interval_mi"
-            | "interval_um"
-            | "interval_mul"
-            | "mul_d_interval"
-            | "interval_div"
-            | "timestamp_mi"
-            | "timestamptz_mi"
-            | "timestamp_pl_interval"
-            | "timestamp_mi_interval"
-            | "interval_pl_timestamp"
-            | "timestamptz_pl_interval"
-            | "timestamptz_mi_interval"
-            | "interval_pl_timestamptz"
-            | "date_pl_interval"
-            | "date_mi_interval"
-            | "interval_pl_date"
-            | "time_pl_interval"
+        "time_pl_interval"
             | "time_mi_interval"
             | "interval_pl_time"
             | "time_mi_time"

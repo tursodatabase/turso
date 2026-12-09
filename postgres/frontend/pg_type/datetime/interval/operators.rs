@@ -409,12 +409,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_translator_refuses_every_operator_function_by_name() {
+    fn the_translator_refuses_the_operator_functions_of_time_by_name() {
+        let of_time = [
+            "time_pl_interval",
+            "time_mi_interval",
+            "interval_pl_time",
+            "time_mi_time",
+            "datetime_pl",
+            "timedate_pl",
+        ];
         for operator in OPERATORS {
-            assert!(
-                turso_pg_parser::functions::is_operator_function_of_time(operator.function_name()),
-                "{} can be called by name",
-                operator.function_name()
+            let name = operator.function_name();
+            assert_eq!(
+                turso_pg_parser::functions::is_operator_function_of_time(name),
+                of_time.contains(&name),
+                "{name} is refused by name only for time"
             );
         }
     }

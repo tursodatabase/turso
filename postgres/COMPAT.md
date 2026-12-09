@@ -373,12 +373,12 @@ date`, `interval + timestamp`, `interval + timestamptz`, and `timestamp - timest
 which give an interval. An untyped literal next to
 one of these is read as PostgreSQL resolves it: `timestamp + '1 day'` reads an interval and
 `timestamp - '1 day'` fails with 22007. `sum`, `avg`, `justify_days`, `justify_hours`, `justify_interval`, `make_interval` without
-named arguments, `make_timestamp`, `make_timestamptz`, `age`, and `extract` and `date_part` of a date, timestamp, timestamptz or interval work. A time casts to an interval implicitly, so the operators of interval, `sum` and `avg` take a time too. Gaps: `make_timestamptz` with a time zone argument fails with 0A000, a bare `NULL` as an argument of `make_timestamp`, or as the unit of `date_part`, fails with 42P18, `extract` and `date_part` of a time fail with 0A000, and an index on `extract` or `date_part` of a timestamptz is accepted, where PostgreSQL refuses it with 42P17; an interval type
+named arguments, `make_timestamp`, `make_timestamptz`, `age`, and `extract` and `date_part` of a date, timestamp, timestamptz or interval work. A time casts to an interval implicitly, so the operators of interval, `sum` and `avg` take a time too. Gaps: `make_timestamptz` with a time zone argument fails with 0A000, a bare `NULL` as an argument of `make_timestamp`, of an operator function such as `interval_pl`, or as the unit of `date_part` fails with 42P18, `extract` and `date_part` of a time fail with 0A000, and an index on `extract` or `date_part` of a timestamptz is accepted, where PostgreSQL refuses it with 42P17; an interval type
 modifier (`interval(3)`, `interval day to second`) and an interval array fail with 0A000;
 `sum` and `avg` of an interval fail with 0A000 as window functions; `to_char` of an
 interval is not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column
 of those types still runs on the stored numbers, where an interval step counts as one microsecond; the functions behind the
-operators (`interval_pl`, `timestamp_mi`) cannot be called by name; the session setting `IntervalStyle` is `postgres` only;
+operators of times (`time_pl_interval`) cannot be called by name; the session setting `IntervalStyle` is `postgres` only;
 a timestamptz plus an interval is computed in UTC; the binary format is refused.
 
 `now()`, `transaction_timestamp()` and `CURRENT_TIMESTAMP` are the time the
