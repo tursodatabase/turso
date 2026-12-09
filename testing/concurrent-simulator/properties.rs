@@ -1128,6 +1128,15 @@ pub struct SequenceCorrectnessProperty {
     /// that commits before nextval returns, so the value stays used even if
     /// the outer transaction rolls back (see `create-sequence.mdx`).
     concurrent_txns: HashSet<u64>,
+    /// fiber_id -> name of the sequence that its running CREATE SEQUENCE
+    /// creates.
+    in_flight_creates: HashMap<usize, String>,
+    /// Sequences whose parameters the tracker does not know. A dropped
+    /// CREATE SEQUENCE can commit before its auto-checkpoint, so the
+    /// sequence can exist with parameters that the tracker did not record.
+    /// A later CREATE SEQUENCE IF NOT EXISTS then does nothing, and its
+    /// parameters are not the parameters of the sequence.
+    unknown_sequences: HashSet<String>,
 }
 
 impl Default for SequenceCorrectnessProperty {
@@ -1182,6 +1191,8 @@ impl SequenceCorrectnessProperty {
             pending_setval_re_emission: HashMap::new(),
             seq_default_tables: HashMap::new(),
             concurrent_txns: HashSet::new(),
+            in_flight_creates: HashMap::new(),
+            unknown_sequences: HashSet::new(),
         }
     }
 
@@ -1238,6 +1249,9 @@ impl Property for SequenceCorrectnessProperty {
             }
             self.seqs_with_setval_ever.insert(seq_name.clone());
         }
+        if let Operation::CreateSequence { seq_name, .. } = op {
+            self.in_flight_creates.insert(fiber_id, seq_name.clone());
+        }
         if let Operation::NextVal { seq_name } = op {
             // Snapshot the baseline NOW so the commit-time wrong-direction
             // check can compare against what was committed when this NextVal
@@ -1262,6 +1276,9 @@ impl Property for SequenceCorrectnessProperty {
         op: &Operation,
         result: &OpResult,
     ) -> anyhow::Result<()> {
+        if let Operation::CreateSequence { .. } = op {
+            self.in_flight_creates.remove(&fiber_id);
+        }
         // Handle NextVal/SetVal errors
         if let Operation::NextVal { seq_name } | Operation::SetVal { seq_name, .. } = op {
             if let Err(e) = result {
@@ -1272,6 +1289,7 @@ impl Property for SequenceCorrectnessProperty {
                 let err_msg = e.to_string();
                 // Sequence may have been dropped concurrently
                 if err_msg.contains("does not exist") {
+                    self.unknown_sequences.remove(seq_name);
                     self.params.remove(seq_name);
                     self.all_values.remove(seq_name);
                     self.watermark.remove(seq_name);
@@ -1415,7 +1433,7 @@ impl Property for SequenceCorrectnessProperty {
                 // this guard, subsequent NextVal results would be validated
                 // against the new params and falsely trip the bounds /
                 // wrong-direction checks.
-                if self.params.contains_key(seq_name) {
+                if self.params.contains_key(seq_name) || self.unknown_sequences.contains(seq_name) {
                     return Ok(());
                 }
                 self.params.insert(
@@ -1436,6 +1454,7 @@ impl Property for SequenceCorrectnessProperty {
                     .insert(seq_name.clone(), initial_wm);
             }
             Operation::DropSequence { seq_name } => {
+                self.unknown_sequences.remove(seq_name);
                 self.all_values.remove(seq_name);
                 self.watermark.remove(seq_name);
                 self.committed_watermark.remove(seq_name);
@@ -2079,6 +2098,11 @@ impl Property for SequenceCorrectnessProperty {
         }
         self.in_flight_nextval_baselines
             .retain(|(fid, _), _| *fid != fiber_id);
+        if let Some(seq_name) = self.in_flight_creates.remove(&fiber_id) {
+            if !self.params.contains_key(&seq_name) {
+                self.unknown_sequences.insert(seq_name);
+            }
+        }
         Ok(())
     }
 
@@ -2097,6 +2121,12 @@ impl Property for SequenceCorrectnessProperty {
         // op_halt didn't run before drain is discarded by the engine's
         // connection drop, so it can no longer affect any atomic.
         self.in_flight_setvals.clear();
+        // A CREATE SEQUENCE that runs at the restart can commit.
+        for (_, seq_name) in std::mem::take(&mut self.in_flight_creates) {
+            if !self.params.contains_key(&seq_name) {
+                self.unknown_sequences.insert(seq_name);
+            }
+        }
 
         // Reset all_values across restart. Per the engine's bundled-rollback
         // contract (see core/schema.rs Sequence design block) the in-memory
@@ -2180,6 +2210,8 @@ impl Property for SequenceCorrectnessProperty {
         // wipe in that case; the tracker's existing view remains the
         // best available approximation of disk state.
         if !persisted_sequences.is_empty() {
+            // The parameters of each sequence that exists are read below.
+            self.unknown_sequences.clear();
             self.params
                 .retain(|seq_name, _| persisted_sequences.contains_key(seq_name));
             self.watermark
@@ -2439,6 +2471,48 @@ mod tests {
         tester.nextval(None, 1).unwrap();
         tester.nextval(None, 6).unwrap();
         assert!(tester.nextval(None, 6).is_err());
+    }
+
+    #[test]
+    fn sequence_params_are_unknown_after_a_dropped_create() {
+        let mut property = SequenceCorrectnessProperty::new();
+        let create = |start, max_value| Operation::CreateSequence {
+            seq_name: "s".to_string(),
+            start,
+            increment: start,
+            min_value: 1,
+            max_value,
+            cycle: false,
+        };
+        // The dropped CREATE can commit before its auto-checkpoint, so the
+        // engine can keep START 5 and the default MAXVALUE.
+        property
+            .init_op(0, 0, None, 1, &create(5, i64::MAX))
+            .unwrap();
+        property.abort_fiber(0, None).unwrap();
+        // CREATE SEQUENCE IF NOT EXISTS does nothing then.
+        let create_bounded = create(1, 13);
+        property.init_op(0, 1, None, 2, &create_bounded).unwrap();
+        property
+            .finish_op(0, 1, None, 2, 2, &create_bounded, &Ok(vec![]))
+            .unwrap();
+        let nextval = Operation::NextVal {
+            seq_name: "s".to_string(),
+        };
+        for (exec_id, value) in [(3, 5), (4, 10), (5, 15)] {
+            property.init_op(0, 1, None, exec_id, &nextval).unwrap();
+            property
+                .finish_op(
+                    0,
+                    1,
+                    None,
+                    exec_id,
+                    exec_id,
+                    &nextval,
+                    &Ok(vec![vec![Value::from_i64(value)]]),
+                )
+                .unwrap();
+        }
     }
 
     /// Feeds operations on the sequence `s` (START 1, INCREMENT 5, CYCLE)
