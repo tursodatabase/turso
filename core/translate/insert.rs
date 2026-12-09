@@ -37,9 +37,8 @@ use crate::{
             NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
-            build_index_affinity_string, emit_fk_restrict_halt, emit_fk_violation,
-            emit_guarded_fk_decrement, emit_scan_fk_children, fk_constraint_info, index_probe,
-            open_read_index, open_read_table,
+            emit_fk_child_new_key_check, emit_guarded_fk_decrement, emit_scan_fk_children,
+            ChildRowWrite,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -66,10 +65,7 @@ use crate::{
         builder::{
             CursorKey, CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder, ProgramBuilderOpts,
         },
-        insn::{
-            to_u32, CmpInsFlags, ConstraintInfo, IdxInsertFlags, InsertFlags, Insn,
-            RegisterOrLiteral,
-        },
+        insn::{to_u32, ConstraintInfo, IdxInsertFlags, InsertFlags, Insn, RegisterOrLiteral},
         BranchOffset,
     },
     Connection, LimboError, Result, VirtualTable,
@@ -4448,14 +4444,8 @@ fn emit_replace_delete_conflicting_row(
     )
 }
 
-/// Child-side FK checks for one inserted row:
-/// For each outgoing FK on `child_tbl`, if the NEW tuple's FK columns are all non-NULL,
-/// verify that the referenced parent key exists.
-///
-/// A missing parent of a deferred FK counts a violation for COMMIT to check.
-/// For an immediate FK, it halts unless `parent_may_come_later` (a multi-row
-/// insert, an AFTER trigger, or a nested trigger program), in which case it
-/// counts a violation with the halt's error info.
+/// Emits the child-side foreign key checks of one inserted row: the check of
+/// [emit_fk_child_new_key_check] for each foreign key of `child_tbl`.
 #[expect(clippy::too_many_arguments)]
 pub fn emit_fk_child_insert_checks(
     program: &mut ProgramBuilder,
@@ -4471,193 +4461,19 @@ pub fn emit_fk_child_insert_checks(
     for fk_ref in resolver.with_schema(database_id, |s| {
         s.resolved_fks_for_child(namespace.id, child_tbl.name.as_str(), None)
     })? {
-        let is_self_ref = fk_ref.is_self_referencing();
-        let is_deferred = resolver.fk_is_deferred(&fk_ref.fk);
-
-        let emit_missing_parent = |p: &mut ProgramBuilder| -> crate::Result<()> {
-            if is_deferred {
-                return emit_fk_violation(p, true, None);
-            }
-
-            let fk_col_regs: Vec<usize> = fk_ref
-                .fk
-                .child_columns
-                .iter()
-                .map(|col_name| {
-                    let (i, col) = child_tbl.get_column(col_name).unwrap();
-                    layout.column_register(new_start_reg, new_rowid_reg, i, col)
-                })
-                .collect();
-            let constraint_info = Box::new(fk_constraint_info(
-                p,
-                resolver,
-                child_tbl,
-                &fk_ref.fk,
-                fk_col_regs,
-            )?);
-
-            if parent_may_come_later {
-                emit_fk_violation(p, false, Some(constraint_info))
-            } else {
-                emit_fk_restrict_halt(p, Some(constraint_info))
-            }
-        };
-
-        // Short-circuit if any NEW component is NULL
-        let fk_ok = program.allocate_label();
-        for cname in &fk_ref.fk.child_columns {
-            let (i, col) = child_tbl.get_column(cname).unwrap();
-            program.emit_insn(Insn::IsNull {
-                reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
-                target_pc: fk_ok,
-            });
-        }
-        let parent_tbl = resolver
-            .with_schema(database_id, |s| {
-                s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-            })
-            .expect("parent btree");
-        if fk_ref.parent_uses_rowid {
-            let pcur = open_read_table(program, &parent_tbl, database_id);
-
-            // first child col carries rowid
-            let (i_child, col_child) = child_tbl.get_column(&fk_ref.fk.child_columns[0]).unwrap();
-            let val_reg = layout.column_register(new_start_reg, new_rowid_reg, i_child, col_child);
-
-            // Normalize rowid to integer for both the probe and the same-row fast path.
-            let tmp = program.alloc_register();
-            program.emit_insn(Insn::Copy {
-                src_reg: val_reg,
-                dst_reg: tmp,
-                extra_amount: 0,
-            });
-            let violation = program.allocate_label();
-            program.emit_insn(Insn::MustBeInt {
-                reg: tmp,
-                target_pc: Some(violation),
-            });
-
-            // If this is a self-reference *and* the child FK equals NEW rowid,
-            // the constraint will be satisfied once this row is inserted
-            if is_self_ref {
-                program.emit_insn(Insn::Eq {
-                    lhs: tmp,
-                    rhs: new_rowid_reg,
-                    target_pc: fk_ok,
-                    flags: CmpInsFlags::default(),
-                    collation: CollationSeq::for_internal_values(),
-                });
-            }
-
-            program.emit_insn(Insn::NotExists {
-                cursor: pcur,
-                rowid_reg: tmp,
-                target_pc: violation,
-            });
-            program.emit_insn(Insn::Close { cursor_id: pcur });
-            program.emit_insn(Insn::Goto { target_pc: fk_ok });
-
-            // Missing parent: counted, or Halt before Insert
-            program.preassign_label_to_next_insn(violation);
-            program.emit_insn(Insn::Close { cursor_id: pcur });
-            emit_missing_parent(program)?;
-            program.preassign_label_to_next_insn(fk_ok);
-        } else {
-            let idx = fk_ref
-                .parent_unique_index
-                .as_ref()
-                .expect("parent unique index required");
-            let ncols = fk_ref.fk.child_columns.len();
-
-            if is_self_ref {
-                // A self-referential INSERT is checked before the new row has
-                // been written to the parent index. Without a shortcut, even
-                // an exact self-reference would look like a missing parent.
-                // SQLite handles that by comparing the pending INSERT registers
-                // directly before it builds the affinity-coerced index probe.
-                //
-                //   CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER UNIQUE,
-                //                  pk TEXT REFERENCES t(k));
-                //   INSERT INTO t(id, k, pk) VALUES (1, 1, '1');
-                //
-                // In that INSERT image, the child key is pk=TEXT '1' and this
-                // row's parent key is k=INTEGER 1. Those stored values are not
-                // the same, so the same-row shortcut must not fire.
-                //
-                // The normal parent-index probe asks a different question:
-                // "after applying the parent key affinity, does this child key
-                // match some parent row that is already in the index?" That is
-                // why cross-row checks may coerce TEXT '1' to INTEGER 1 before
-                // seeking t(k). For this same-row case there is no parent index
-                // entry yet, so reusing the coerced probe would invent a match
-                // that SQLite rejects.
-                let mismatch = program.allocate_label();
-                for (i, &child_pos) in fk_ref.child_pos.iter().enumerate() {
-                    let child_reg = layout.column_register(
-                        new_start_reg,
-                        new_rowid_reg,
-                        child_pos,
-                        &child_tbl.columns()[child_pos],
-                    );
-                    let parent_pos = fk_ref.parent_pos[i];
-                    let parent_reg = layout.column_register(
-                        new_start_reg,
-                        new_rowid_reg,
-                        parent_pos,
-                        &child_tbl.columns()[parent_pos],
-                    );
-                    program.emit_insn(Insn::Ne {
-                        lhs: child_reg,
-                        rhs: parent_reg,
-                        target_pc: mismatch,
-                        flags: CmpInsFlags::default().jump_if_null(),
-                        // Keep this as BINARY. Even with
-                        // `k TEXT COLLATE NOCASE UNIQUE, pk TEXT REFERENCES t(k)`,
-                        // SQLite rejects same-row INSERT `(k, pk)=('A', 'a')`;
-                        // NOCASE applies to the later parent-index lookup only.
-                        collation: super::collate::CollationSeq::for_internal_values(),
-                    });
-                }
-                // All equal: same-row OK
-                program.emit_insn(Insn::Goto { target_pc: fk_ok });
-                program.preassign_label_to_next_insn(mismatch);
-            }
-
-            let icur = open_read_index(program, idx, database_id);
-
-            // Build NEW child probe from child NEW values, apply parent-index affinities.
-            let probe = {
-                let start = program.alloc_registers(ncols);
-                for (k, cname) in fk_ref.fk.child_columns.iter().enumerate() {
-                    let (i, col) = child_tbl.get_column(cname).unwrap();
-                    program.emit_insn(Insn::Copy {
-                        src_reg: layout.column_register(new_start_reg, new_rowid_reg, i, col),
-                        dst_reg: start + k,
-                        extra_amount: 0,
-                    });
-                }
-                if let Some(cnt) = NonZeroUsize::new(ncols) {
-                    program.emit_insn(Insn::Affinity {
-                        start_reg: start,
-                        count: cnt,
-                        affinities: build_index_affinity_string(idx, &parent_tbl),
-                    });
-                }
-                start
-            };
-            index_probe(
-                program,
-                icur,
-                probe,
-                ncols,
-                // on_found: parent exists, FK satisfied
-                |_p| Ok(()),
-                // on_not_found: counted, or Halt
-                &emit_missing_parent,
-            )?;
-            program.emit_insn(Insn::Goto { target_pc: fk_ok });
-            program.preassign_label_to_next_insn(fk_ok);
-        }
+        emit_fk_child_new_key_check(
+            program,
+            child_tbl,
+            &fk_ref,
+            new_start_reg,
+            new_rowid_reg,
+            layout,
+            ChildRowWrite::Insert {
+                parent_may_come_later,
+            },
+            database_id,
+            resolver,
+        )?;
     }
     Ok(())
 }
