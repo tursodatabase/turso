@@ -212,3 +212,6 @@ At the end of a run, the output shows the number of commits and the number of st
 ```text
 281 commits; failed statements: 133 write-write conflicts, 9 read-write conflicts, 177 other errors
 ```
+
+CI runs the Elle workloads in the modes `default`, `mvcc`, `mvcc-passive` and `mvcc-serializable`.
+It checks the `default` and `mvcc-serializable` histories for `serializable`, and the other MVCC histories for `snapshot-isolation`.
