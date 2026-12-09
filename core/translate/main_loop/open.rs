@@ -637,6 +637,14 @@ pub(super) fn emit_table_read_start(
                     let mut in_values_cursor_ids = Vec::new();
                     let mut seek_loop_end = loop_end;
                     for (key_pos, source) in seek_def.in_key_components() {
+                        // The rows come in index order, which ORDER BY can
+                        // use: a backward scan, or a DESC index column, reads
+                        // the IN values from the last to the first.
+                        let desc_column = index
+                            .as_ref()
+                            .is_some_and(|index| index.columns[key_pos].order == SortOrder::Desc);
+                        let reverse =
+                            (seek_def.iter_dir == IterationDirection::Backwards) != desc_column;
                         let meta = emit_in_values_loop_start(
                             program,
                             table_references,
@@ -644,6 +652,7 @@ pub(super) fn emit_table_read_start(
                             index.as_ref(),
                             source,
                             key_pos,
+                            reverse,
                             seek_loop_end,
                         )?;
                         seek_loop_end = meta.next_val_label;
