@@ -2145,3 +2145,106 @@ fn step_until_done(stmt: &mut turso_core::Statement) -> Result<()> {
         }
     }
 }
+
+fn isolation_of(conn: &Arc<Connection>, pragma: &str) -> String {
+    let rows = get_rows(conn, &format!("PRAGMA {pragma}"));
+    assert_eq!(rows.len(), 1);
+    match &rows[0][0] {
+        Value::Text(text) => text.as_str().to_string(),
+        other => panic!("expected text, got {other:?}"),
+    }
+}
+
+/// What this test checks: `PRAGMA transaction_isolation = ...` works only inside a transaction, before its first statement.
+/// Why this matters: A transaction must not run half of its statements at one level and half at another.
+#[test]
+fn test_transaction_isolation_set_only_before_first_statement() {
+    const MESSAGE: &str =
+        "transaction_isolation can only be set inside a transaction, before its first statement";
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    match conn.execute("PRAGMA transaction_isolation = 'serializable'") {
+        Err(LimboError::TxError(message)) => assert_eq!(message, MESSAGE),
+        other => panic!("expected the tx error, got {other:?}"),
+    }
+    assert_eq!(isolation_of(&conn, "transaction_isolation"), "snapshot");
+
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("SELECT 1 FROM t").unwrap();
+    match conn.execute("PRAGMA transaction_isolation = 'serializable'") {
+        Err(LimboError::TxError(message)) => assert_eq!(message, MESSAGE),
+        other => panic!("expected the tx error, got {other:?}"),
+    }
+    conn.execute("ROLLBACK").unwrap();
+}
+
+/// What this test checks: The level a transaction chose applies to it and ends with it, on COMMIT and on ROLLBACK.
+/// Why this matters: A level that leaks into the next transaction would silently change its isolation.
+#[test]
+fn test_transaction_isolation_applies_to_one_transaction() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    for end in ["COMMIT", "ROLLBACK"] {
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        conn.execute("PRAGMA transaction_isolation = 'serializable'")
+            .unwrap();
+        assert_eq!(isolation_of(&conn, "transaction_isolation"), "serializable");
+        // Starts the MVCC transaction, so this reads the level stored in the MvStore.
+        conn.execute("SELECT * FROM t").unwrap();
+        assert_eq!(isolation_of(&conn, "transaction_isolation"), "serializable");
+        // A failed statement does not end the transaction or change its level.
+        assert!(conn.execute("SELECT * FROM missing").is_err());
+        assert_eq!(isolation_of(&conn, "transaction_isolation"), "serializable");
+        assert_eq!(
+            isolation_of(&conn, "default_transaction_isolation"),
+            "snapshot"
+        );
+        conn.execute(end).unwrap();
+        assert_eq!(isolation_of(&conn, "transaction_isolation"), "snapshot");
+    }
+}
+
+/// What this test checks: A prepared `PRAGMA transaction_isolation = ...` sets the level each time it runs.
+/// Why this matters: A statement that is prepared once and reused must not skip the setting.
+#[test]
+fn test_prepared_transaction_isolation_pragma_sets_on_every_run() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+
+    let mut set = conn
+        .prepare("PRAGMA transaction_isolation = 'serializable'")
+        .unwrap();
+    for _ in 0..2 {
+        conn.execute("BEGIN CONCURRENT").unwrap();
+        assert_eq!(isolation_of(&conn, "transaction_isolation"), "snapshot");
+        step_until_done(&mut set).unwrap();
+        set.reset().unwrap();
+        assert_eq!(isolation_of(&conn, "transaction_isolation"), "serializable");
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(isolation_of(&conn, "transaction_isolation"), "snapshot");
+    }
+}
+
+/// What this test checks: `EXPLAIN PRAGMA default_transaction_isolation = ...` does not change the setting.
+/// Why this matters: EXPLAIN must not run the statement it describes.
+#[test]
+fn test_explain_isolation_pragma_does_not_set() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+
+    let rows = get_rows(
+        &conn,
+        "EXPLAIN PRAGMA default_transaction_isolation = 'serializable'",
+    );
+    assert!(!rows.is_empty());
+    assert_eq!(
+        isolation_of(&conn, "default_transaction_isolation"),
+        "snapshot"
+    );
+}
