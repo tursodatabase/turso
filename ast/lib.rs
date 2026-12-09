@@ -731,8 +731,20 @@ pub enum Expr {
         /// table function arguments
         args: Vec<Box<Expr>>,
     },
-    /// `IS NULL`
+    /// `IS NULL`. The parsers also write `x IS NULL` and `x IS NOT DISTINCT
+    /// FROM NULL` as this node, so a null test has one form.
     IsNull(Box<Expr>),
+    /// `expr IS [NOT] TRUE`, `IS [NOT] FALSE` or `IS [NOT] UNKNOWN`: a test of
+    /// a boolean value (SQLite's TK_TRUTH, PostgreSQL's BooleanTest). Only
+    /// the PostgreSQL frontend writes UNKNOWN.
+    BooleanTest {
+        /// the value tested
+        expr: Box<Expr>,
+        /// `NOT`
+        not: bool,
+        /// TRUE, FALSE or UNKNOWN
+        value: TruthValue,
+    },
     /// `LIKE`
     Like {
         /// expression
@@ -750,7 +762,8 @@ pub enum Expr {
     Literal(Literal),
     /// Name
     Name(Name),
-    /// `NOT NULL` or `NOTNULL`
+    /// `NOT NULL` or `NOTNULL`. The parsers also write `x IS NOT NULL` and
+    /// `x IS DISTINCT FROM NULL` as this node.
     NotNull(Box<Expr>),
     /// Parenthesized subexpression
     Parenthesized(Vec<Box<Expr>>),
@@ -812,6 +825,13 @@ pub enum Expr {
         /// with a comparison as that operator, for example to seek an index.
         /// PostgreSQL's planner finds it from the operator of an OpExpr in
         /// pg_amop.
+        // FIXME(pg-opclass): one engine operator for the call holds only for
+        // types that the engine orders as every index on them does, such as
+        // integers. PostgreSQL keeps the operator (OpExpr.opno) and finds its
+        // btree strategy in the operator family of each index (pg_amop).
+        // Replace this field with the operator's oid, and ask for the
+        // strategy per index, once indexes record their operator classes
+        // (pg_index.indclass).
         comparison: Option<Operator>,
     },
 }
@@ -1116,6 +1136,19 @@ pub fn blob_literal_bytes(blob: &str) -> impl Iterator<Item = u8> + '_ {
             let hex_byte = std::str::from_utf8(pair).expect("parser validated hex string");
             u8::from_str_radix(hex_byte, 16).expect("parser validated hex digit")
         })
+}
+
+/// The value that a [Expr::BooleanTest] tests for. UNKNOWN is the NULL
+/// boolean.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TruthValue {
+    /// `TRUE`
+    True,
+    /// `FALSE`
+    False,
+    /// `UNKNOWN`
+    Unknown,
 }
 
 /// Textual comparison operator in an expression

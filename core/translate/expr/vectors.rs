@@ -118,7 +118,7 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         Expr::InTable { .. } => {
             crate::bail_parse_error!("InTable is not supported in this position")
         }
-        Expr::IsNull(expr) => {
+        Expr::IsNull(expr) | Expr::BooleanTest { expr, .. } => {
             let evs_expr = expr_vector_size(expr)?;
             if evs_expr != 1 {
                 crate::bail_parse_error!("row value misused");

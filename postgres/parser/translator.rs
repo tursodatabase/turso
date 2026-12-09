@@ -4260,34 +4260,24 @@ impl PostgreSQLTranslator {
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("BooleanTest missing arg"))?;
                 let expr = self.translate_operand(arg)?;
-                // Map IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE / IS UNKNOWN / IS NOT UNKNOWN
-                match BoolTestType::try_from(bt.booltesttype) {
-                    Ok(BoolTestType::IsTrue) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::Is,
-                        Box::new(ast::Expr::Literal(ast::Literal::True)),
-                    )),
-                    Ok(BoolTestType::IsNotTrue) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::IsNot,
-                        Box::new(ast::Expr::Literal(ast::Literal::True)),
-                    )),
-                    Ok(BoolTestType::IsFalse) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::Is,
-                        Box::new(ast::Expr::Literal(ast::Literal::False)),
-                    )),
-                    Ok(BoolTestType::IsNotFalse) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::IsNot,
-                        Box::new(ast::Expr::Literal(ast::Literal::False)),
-                    )),
-                    Ok(BoolTestType::IsUnknown) => Ok(ast::Expr::IsNull(Box::new(expr))),
-                    Ok(BoolTestType::IsNotUnknown) => Ok(ast::Expr::NotNull(Box::new(expr))),
-                    _ => Err(ParseError::internal_error(
-                        "BooleanTest: unsupported test type",
-                    )),
-                }
+                let (not, value) = match BoolTestType::try_from(bt.booltesttype) {
+                    Ok(BoolTestType::IsTrue) => (false, ast::TruthValue::True),
+                    Ok(BoolTestType::IsNotTrue) => (true, ast::TruthValue::True),
+                    Ok(BoolTestType::IsFalse) => (false, ast::TruthValue::False),
+                    Ok(BoolTestType::IsNotFalse) => (true, ast::TruthValue::False),
+                    Ok(BoolTestType::IsUnknown) => (false, ast::TruthValue::Unknown),
+                    Ok(BoolTestType::IsNotUnknown) => (true, ast::TruthValue::Unknown),
+                    _ => {
+                        return Err(ParseError::internal_error(
+                            "BooleanTest: unsupported test type",
+                        ))
+                    }
+                };
+                Ok(ast::Expr::BooleanTest {
+                    expr: Box::new(expr),
+                    not,
+                    value,
+                })
             }
             Some(pg_query::protobuf::node::Node::CoalesceExpr(coalesce)) => {
                 let args = coalesce
@@ -4737,10 +4727,10 @@ impl PostgreSQLTranslator {
                     .rexpr
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("DISTINCT FROM: missing rhs"))?;
-                Ok(ast::Expr::Binary(
-                    Box::new(self.translate_operand(lhs)?),
+                Ok(distinct_expr(
+                    self.translate_operand(lhs)?,
                     ast::Operator::IsNot,
-                    Box::new(self.translate_operand(rhs)?),
+                    self.translate_operand(rhs)?,
                 ))
             }
             AExprKind::AexprNotDistinct => {
@@ -4753,10 +4743,10 @@ impl PostgreSQLTranslator {
                     .rexpr
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("NOT DISTINCT FROM: missing rhs"))?;
-                Ok(ast::Expr::Binary(
-                    Box::new(self.translate_operand(lhs)?),
+                Ok(distinct_expr(
+                    self.translate_operand(lhs)?,
                     ast::Operator::Is,
-                    Box::new(self.translate_operand(rhs)?),
+                    self.translate_operand(rhs)?,
                 ))
             }
             AExprKind::AexprNullif => {
@@ -6736,19 +6726,58 @@ impl PostgreSQLTranslator {
     /// is itself an operator expression gets wrapped here. Without this the
     /// grouping is lost when the expression is written back as SQL, for example
     /// `(1+2)*3` in a DEFAULT stored in the table SQL would become `1 + 2 * 3`.
+    /// The match lists each kind of node, so that a new kind must be put in
+    /// one of the two groups.
+    ///
+    /// FIXME(pg-stored-sql): a view, an index and a table that ALTER rebuilds
+    /// store SQL that is written from the tree (ast/fmt.rs), which writes no
+    /// parentheses that the tree does not hold. When the PostgreSQL frontend
+    /// stores PostgreSQL text, the parentheses are not needed for those.
     fn translate_operand(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
         let expr = self.translate_expr(node)?;
         Ok(match expr {
+            // These nodes are written as an operator with operands around it.
             ast::Expr::Binary(..)
             | ast::Expr::Unary(..)
             | ast::Expr::Between { .. }
             | ast::Expr::Like { .. }
             | ast::Expr::IsNull(_)
             | ast::Expr::NotNull(_)
+            | ast::Expr::BooleanTest { .. }
             | ast::Expr::InList { .. }
             | ast::Expr::InSelect { .. }
             | ast::Expr::InTable { .. } => ast::Expr::Parenthesized(vec![Box::new(expr)]),
-            _ => expr,
+            // These nodes are written as one unit, such as a name, a constant,
+            // a call or a CASE ... END, or as an operand followed by COLLATE, a
+            // subscript or a field name, which binds more tightly than each
+            // operator above.
+            ast::Expr::Register { .. }
+            | ast::Expr::AggregateOfEnclosingQuery { .. }
+            | ast::Expr::Case { .. }
+            | ast::Expr::Cast { .. }
+            | ast::Expr::Collate { .. }
+            | ast::Expr::DoublyQualified { .. }
+            | ast::Expr::Exists { .. }
+            | ast::Expr::FieldAccess { .. }
+            | ast::Expr::FunctionCall { .. }
+            | ast::Expr::FunctionCallStar { .. }
+            | ast::Expr::MergedColumn { .. }
+            | ast::Expr::Id { .. }
+            | ast::Expr::Column { .. }
+            | ast::Expr::RowId { .. }
+            | ast::Expr::Literal { .. }
+            | ast::Expr::Name { .. }
+            | ast::Expr::Parenthesized { .. }
+            | ast::Expr::Qualified { .. }
+            | ast::Expr::Raise { .. }
+            | ast::Expr::Subquery { .. }
+            | ast::Expr::Parameter { .. }
+            | ast::Expr::SubqueryResult { .. }
+            | ast::Expr::Default
+            | ast::Expr::Array { .. }
+            | ast::Expr::Subscript { .. }
+            | ast::Expr::TypedConst { .. }
+            | ast::Expr::TypedCall { .. } => expr,
         })
     }
 
@@ -12404,6 +12433,26 @@ fn table_star(node: &pg_query::protobuf::Node) -> Option<String> {
     }
 }
 
+/// `lhs IS [NOT] DISTINCT FROM rhs`, where `op` is IS for NOT DISTINCT and
+/// IS NOT for DISTINCT. As in PostgreSQL (transformAExprDistinct), a bare
+/// NULL on either side gives a NullTest of the other side, which needs no
+/// `=` operator for its type.
+fn distinct_expr(lhs: ast::Expr, op: ast::Operator, rhs: ast::Expr) -> ast::Expr {
+    let is_null = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::Null));
+    let operand = if is_null(&rhs) {
+        lhs
+    } else if is_null(&lhs) {
+        rhs
+    } else {
+        return ast::Expr::Binary(Box::new(lhs), op, Box::new(rhs));
+    };
+    match op {
+        ast::Operator::Is => ast::Expr::IsNull(Box::new(operand)),
+        ast::Operator::IsNot => ast::Expr::NotNull(Box::new(operand)),
+        other => unreachable!("{other:?} is not IS or IS NOT"),
+    }
+}
+
 /// The numbers of arguments that the function `name` takes, when its first
 /// parameter is polymorphic: PostgreSQL takes its type from the argument.
 // FIXME(pg-catalog): This hand-codes the proargtypes of to_json and to_jsonb
@@ -14196,8 +14245,15 @@ mod tests {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
                 assert!(
-                    matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)),
-                    "IS TRUE should map to IS TRUE, got: {w:?}"
+                    matches!(
+                        &**w,
+                        ast::Expr::BooleanTest {
+                            not: false,
+                            value: ast::TruthValue::True,
+                            ..
+                        }
+                    ),
+                    "IS TRUE should map to a boolean test, got: {w:?}"
                 );
             }
         }
@@ -14213,7 +14269,14 @@ mod tests {
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
-                assert!(matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)));
+                assert!(matches!(
+                    &**w,
+                    ast::Expr::BooleanTest {
+                        not: false,
+                        value: ast::TruthValue::False,
+                        ..
+                    }
+                ));
             }
         }
     }
@@ -14229,8 +14292,15 @@ mod tests {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
                 assert!(
-                    matches!(&**w, ast::Expr::IsNull(_)),
-                    "IS UNKNOWN should map to IS NULL"
+                    matches!(
+                        &**w,
+                        ast::Expr::BooleanTest {
+                            not: false,
+                            value: ast::TruthValue::Unknown,
+                            ..
+                        }
+                    ),
+                    "IS UNKNOWN is a boolean test, as IS TRUE is"
                 );
             }
         }

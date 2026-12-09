@@ -604,6 +604,21 @@ fn exprs_match(
         (None, None) => true,
         _ => false,
     };
+    // A null test and a truth test match by what they test, not by their
+    // form: `x ISNULL` and `x IS UNKNOWN` test what `x IS NULL` tests.
+    if let (Some((operand1, is_null1)), Some((operand2, is_null2))) =
+        (expr::null_test(expr1), expr::null_test(expr2))
+    {
+        return is_null1 == is_null2
+            && exprs_match(operand1, operand2, operands_can_swap, self_table);
+    }
+    if let (Some((operand1, not1, value1)), Some((operand2, not2, value2))) =
+        (expr::truth_test(expr1), expr::truth_test(expr2))
+    {
+        return not1 == not2
+            && value1 == value2
+            && exprs_match(operand1, operand2, operands_can_swap, self_table);
+    }
     match (expr1, expr2) {
         (
             Expr::Between {
@@ -738,12 +753,6 @@ fn exprs_match(
             name1.as_str().eq_ignore_ascii_case(name2.as_str())
                 && options_match(&filter1.filter_clause, &filter2.filter_clause)
                 && filter1.over_clause == filter2.over_clause
-        }
-        (Expr::NotNull(expr1), Expr::NotNull(expr2)) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
-        }
-        (Expr::IsNull(expr1), Expr::IsNull(expr2)) => {
-            exprs_match(expr1, expr2, operands_can_swap, self_table)
         }
         (Expr::Literal(lit1), Expr::Literal(lit2)) => check_literal_equivalency(lit1, lit2),
         (

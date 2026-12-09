@@ -631,51 +631,47 @@ fn translate_leaf_condition_expr(
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _) => {
             unreachable!("AND and OR are translated by translate_condition_expr()")
         }
-        // Handle IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE in conditions
-        // Delegate to translate_expr which handles these correctly with IsTrue instruction
-        ast::Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, e2)
-            if truth_test_rhs(e2).is_some() =>
-        {
+        // IS [NOT] TRUE and IS [NOT] FALSE give a value, and the jump tests it.
+        ast::Expr::BooleanTest { .. } if truth_test(expr).is_some() => {
             let reg = program.alloc_register();
             translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
             emit_cond_jump(program, condition_metadata, reg);
         }
-        // Handle IS NULL/IS NOT NULL in conditions using IsNull/NotNull opcodes.
-        // "a IS NULL" is parsed as Binary(a, Is, Null), but we need to use the IsNull opcode
-        // (not Eq/Ne with null_eq flag) for correct NULL handling in WHERE clauses.
-        ast::Expr::Binary(e1, ast::Operator::Is, e2)
-            if matches!(e2.as_ref(), ast::Expr::Literal(ast::Literal::Null)) =>
-        {
+        // A null test jumps on IsNull or NotNull of its operand. `x IS
+        // UNKNOWN` is `x IS NULL`.
+        ast::Expr::BooleanTest { .. } | ast::Expr::IsNull(_) | ast::Expr::NotNull(_) => {
+            let (operand, is_null) =
+                null_test(expr).expect("a boolean test that is not a truth test is a null test");
             let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), e1, cur_reg, resolver)?;
-            if condition_metadata.jump_if_condition_is_true {
-                program.emit_insn(Insn::IsNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_true,
-                });
+            translate_expr(program, Some(referenced_tables), operand, cur_reg, resolver)?;
+            let (when_true, when_false) = if is_null {
+                (
+                    Insn::IsNull {
+                        reg: cur_reg,
+                        target_pc: condition_metadata.jump_target_when_true,
+                    },
+                    Insn::NotNull {
+                        reg: cur_reg,
+                        target_pc: condition_metadata.jump_target_when_false,
+                    },
+                )
             } else {
-                program.emit_insn(Insn::NotNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_false,
-                });
-            }
-        }
-        ast::Expr::Binary(e1, ast::Operator::IsNot, e2)
-            if matches!(e2.as_ref(), ast::Expr::Literal(ast::Literal::Null)) =>
-        {
-            let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), e1, cur_reg, resolver)?;
-            if condition_metadata.jump_if_condition_is_true {
-                program.emit_insn(Insn::NotNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_true,
-                });
+                (
+                    Insn::NotNull {
+                        reg: cur_reg,
+                        target_pc: condition_metadata.jump_target_when_true,
+                    },
+                    Insn::IsNull {
+                        reg: cur_reg,
+                        target_pc: condition_metadata.jump_target_when_false,
+                    },
+                )
+            };
+            program.emit_insn(if condition_metadata.jump_if_condition_is_true {
+                when_true
             } else {
-                program.emit_insn(Insn::IsNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_false,
-                });
-            }
+                when_false
+            });
         }
         ast::Expr::Binary(e1, op, e2) => {
             if let Some(result_reg) =
@@ -784,36 +780,6 @@ fn translate_leaf_condition_expr(
             crate::bail_parse_error!(
                 "parenthesized conditional should have exactly one expression"
             );
-        }
-        ast::Expr::NotNull(expr) => {
-            let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), expr, cur_reg, resolver)?;
-            if condition_metadata.jump_if_condition_is_true {
-                program.emit_insn(Insn::NotNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_true,
-                });
-            } else {
-                program.emit_insn(Insn::IsNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_false,
-                });
-            }
-        }
-        ast::Expr::IsNull(expr) => {
-            let cur_reg = program.alloc_register();
-            translate_expr(program, Some(referenced_tables), expr, cur_reg, resolver)?;
-            if condition_metadata.jump_if_condition_is_true {
-                program.emit_insn(Insn::IsNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_true,
-                });
-            } else {
-                program.emit_insn(Insn::NotNull {
-                    reg: cur_reg,
-                    target_pc: condition_metadata.jump_target_when_false,
-                });
-            }
         }
         // NOT is coded as jumps by translate_condition_expr(). The other unary
         // operators give a value, so the jump tests that value.

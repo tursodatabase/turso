@@ -359,6 +359,19 @@ impl Printer<'_> {
             ast::Expr::Binary(lhs, operator, rhs) => self.operator(lhs, *operator, rhs),
             ast::Expr::IsNull(operand) => self.null_test(operand, "IS NULL"),
             ast::Expr::NotNull(operand) => self.null_test(operand, "IS NOT NULL"),
+            ast::Expr::BooleanTest {
+                expr: operand,
+                not,
+                value,
+            } => {
+                let value = match value {
+                    ast::TruthValue::True => "TRUE",
+                    ast::TruthValue::False => "FALSE",
+                    ast::TruthValue::Unknown => "UNKNOWN",
+                };
+                let not = if *not { "NOT " } else { "" };
+                self.null_test(operand, &format!("IS {not}{value}"))
+            }
             ast::Expr::InList { lhs, not, rhs } => self.in_list(lhs, *not, rhs),
             ast::Expr::Between {
                 lhs,

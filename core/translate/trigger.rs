@@ -488,6 +488,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::RowId { .. }
                 | ast::Expr::InList { .. }
                 | ast::Expr::IsNull(..)
+                | ast::Expr::BooleanTest { .. }
                 | ast::Expr::Like { .. }
                 | ast::Expr::Literal(..)
                 | ast::Expr::TypedConst { .. }

@@ -306,7 +306,9 @@ fn resolve_check_expr_type(
                 }
             }
         }
-        ast::Expr::NotNull(_) | ast::Expr::IsNull(_) => Ok(CheckExprType::Integer),
+        ast::Expr::NotNull(_) | ast::Expr::IsNull(_) | ast::Expr::BooleanTest { .. } => {
+            Ok(CheckExprType::Integer)
+        }
         ast::Expr::FunctionCall {
             name,
             args,
@@ -621,6 +623,7 @@ fn validate_check_types_in_expr(
         | ast::Expr::Collate(_, _)
         | ast::Expr::IsNull(_)
         | ast::Expr::NotNull(_)
+        | ast::Expr::BooleanTest { .. }
         | ast::Expr::Like { .. }
         | ast::Expr::InSelect { .. }
         | ast::Expr::InTable { .. }

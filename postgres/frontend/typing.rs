@@ -89,6 +89,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         | ast::Expr::InTable { .. }
         | ast::Expr::IsNull(_)
         | ast::Expr::NotNull(_)
+        | ast::Expr::BooleanTest { .. }
         | ast::Expr::Like {
             op: ast::LikeOperator::Like | ast::LikeOperator::Glob,
             ..
