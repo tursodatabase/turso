@@ -9645,8 +9645,7 @@ fn check_transaction_options(
                     .ok_or_else(|| ParseError::not_supported("this transaction isolation level"))?;
                 if check_isolation_level(&level).is_err() {
                     return Err(ParseError::not_supported(format!(
-                        "ISOLATION LEVEL {} (Turso transactions are snapshot isolation, \
-                         i.e. REPEATABLE READ)",
+                        "ISOLATION LEVEL {} (Turso supports REPEATABLE READ and SERIALIZABLE)",
                         level.to_uppercase()
                     )));
                 }
@@ -9678,17 +9677,21 @@ pub enum IsolationLevelError {
 }
 
 /// Checks a transaction isolation level name of BEGIN, SET TRANSACTION or the
-/// isolation parameters. Turso runs every PostgreSQL transaction at REPEATABLE READ.
+/// isolation parameters. Turso runs PostgreSQL transactions at REPEATABLE READ or
+/// SERIALIZABLE.
 pub fn check_isolation_level(value: &str) -> Result<(), IsolationLevelError> {
     // PostgreSQL compares the value with the enum names ignoring case, but keeps every
     // space, so ' repeatable read' is an invalid value.
-    if value.eq_ignore_ascii_case("repeatable read") {
+    if ["repeatable read", "serializable"]
+        .iter()
+        .any(|level| value.eq_ignore_ascii_case(level))
+    {
         return Ok(());
     }
     // FIXME(pg-guc): hand-codes the enum values of the isolation level parameters
     // (serializable, repeatable read, read committed, read uncommitted). A lookup in
     // pg_settings.enumvals would replace this list.
-    if ["serializable", "read committed", "read uncommitted"]
+    if ["read committed", "read uncommitted"]
         .iter()
         .any(|level| value.eq_ignore_ascii_case(level))
     {
@@ -9770,6 +9773,28 @@ pub fn set_transaction_access_mode(parse_result: &ParseResult) -> Option<bool> {
     last_access_mode_option(set_transaction_options(parse_result)?)
 }
 
+/// The isolation level that a BEGIN or START TRANSACTION statement names, in
+/// lowercase, or None when the statement is not one or names no level.
+pub fn begin_isolation_level(parse_result: &ParseResult) -> Option<String> {
+    use pg_query::protobuf::{node::Node, TransactionStmtKind};
+
+    let Node::TransactionStmt(txn) = crate::first_statement(parse_result)? else {
+        return None;
+    };
+    match TransactionStmtKind::try_from(txn.kind) {
+        Ok(TransactionStmtKind::TransStmtBegin | TransactionStmtKind::TransStmtStart) => {
+            last_isolation_option(&txn.options)
+        }
+        _ => None,
+    }
+}
+
+/// The isolation level that a SET TRANSACTION statement names, in lowercase,
+/// or None when the statement is not SET TRANSACTION or names no level.
+pub fn set_transaction_isolation_level(parse_result: &ParseResult) -> Option<String> {
+    last_isolation_option(set_transaction_options(parse_result)?)
+}
+
 /// The options of a SET TRANSACTION statement, or None when the statement is
 /// not SET TRANSACTION.
 fn set_transaction_options(parse_result: &ParseResult) -> Option<&[pg_query::protobuf::Node]> {
@@ -9781,6 +9806,12 @@ fn set_transaction_options(parse_result: &ParseResult) -> Option<&[pg_query::pro
     (stmt.kind == VariableSetKind::VarSetMulti as i32
         && stmt.name.eq_ignore_ascii_case("transaction"))
     .then_some(stmt.args.as_slice())
+}
+
+/// The isolation level that a list of transaction options names, in
+/// lowercase.
+fn last_isolation_option(options: &[pg_query::protobuf::Node]) -> Option<String> {
+    last_transaction_option(options, "transaction_isolation", isolation_option_level)
 }
 
 /// The access mode set by a list of transaction options: Some(true) for READ
@@ -16398,10 +16429,6 @@ mod tests {
     fn fail_closed_transaction_isolation_levels() {
         for (sql, needle) in [
             (
-                "BEGIN ISOLATION LEVEL SERIALIZABLE",
-                "ISOLATION LEVEL SERIALIZABLE",
-            ),
-            (
                 "BEGIN ISOLATION LEVEL READ COMMITTED",
                 "ISOLATION LEVEL READ COMMITTED",
             ),
@@ -16414,16 +16441,36 @@ mod tests {
             assert_not_supported(sql, needle);
         }
         assert_translates("BEGIN ISOLATION LEVEL REPEATABLE READ, READ WRITE, NOT DEFERRABLE");
+        assert_translates("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        assert_translates("START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE");
         assert_translates("BEGIN");
+    }
+
+    #[test]
+    fn isolation_level_of_begin_and_set_transaction() {
+        let begin = |sql: &str| begin_isolation_level(&crate::parse(sql).unwrap());
+        let set = |sql: &str| set_transaction_isolation_level(&crate::parse(sql).unwrap());
+        assert_eq!(
+            begin("BEGIN ISOLATION LEVEL SERIALIZABLE").as_deref(),
+            Some("serializable")
+        );
+        assert_eq!(
+            begin("START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").as_deref(),
+            Some("repeatable read")
+        );
+        assert_eq!(begin("BEGIN READ ONLY"), None);
+        assert_eq!(begin("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"), None);
+        assert_eq!(
+            set("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY").as_deref(),
+            Some("serializable")
+        );
+        assert_eq!(set("SET TRANSACTION READ ONLY"), None);
+        assert_eq!(set("BEGIN ISOLATION LEVEL SERIALIZABLE"), None);
     }
 
     #[test]
     fn fail_closed_set_transaction_options() {
         for (sql, needle) in [
-            (
-                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-                "SERIALIZABLE",
-            ),
             (
                 "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
                 "READ COMMITTED",
@@ -16440,6 +16487,7 @@ mod tests {
         }
         for sql in [
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
             "SET TRANSACTION READ WRITE, NOT DEFERRABLE",
         ] {
             assert!(
