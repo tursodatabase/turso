@@ -14357,3 +14357,67 @@ fn statements_of_a_connection_wait_for_the_auto_checkpoint_of_its_commit() {
         }
     }
 }
+
+/// An AUTOINCREMENT insert commits its sequence update in an inner tx. When
+/// the statement is dropped after the inner commit wrote its log record, the
+/// inner tx is committed and must stay committed. It used to be rolled back
+/// in memory, so the in-memory sqlite_sequence rows did not match the log,
+/// and a later checkpoint deleted a rowid that was not in the B-tree.
+#[test]
+fn test_dropped_autoincrement_insert_after_inner_log_write_keeps_sequence() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let setup = db.connect();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)")
+        .unwrap();
+    setup.execute("INSERT INTO t(v) VALUES ('a')").unwrap();
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    // Only a non-exclusive outer tx makes the insert use the inner tx.
+    let conn = db.connect();
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    let log_written = FixedYieldInjector::new([CommitYieldPoint::LogRecordMarkedWritten.point()]);
+    conn.set_yield_injector(Some(log_written.clone()));
+    let mut insert = conn.prepare("INSERT INTO t(v) VALUES ('b')").unwrap();
+    for _ in 0..10_000 {
+        match insert.step().unwrap() {
+            StepResult::IO | StepResult::Yield if log_written.is_empty() => break,
+            StepResult::IO | StepResult::Yield => {}
+            other => panic!("INSERT ended before LogRecordMarkedWritten: {other:?}"),
+        }
+    }
+    assert!(log_written.is_empty());
+    conn.set_yield_injector(None);
+    drop(insert);
+    conn.execute("ROLLBACK").unwrap();
+
+    assert_eq!(
+        get_rows(&setup, "SELECT name, seq FROM sqlite_sequence"),
+        vec![vec![Value::build_text("t"), Value::from_i64(2)]]
+    );
+    setup.execute("INSERT INTO t(v) VALUES ('c')").unwrap();
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    assert_integrity_ok(&setup);
+
+    let expected_sequence = vec![vec![Value::build_text("t"), Value::from_i64(3)]];
+    let expected_rows = vec![
+        vec![Value::from_i64(1), Value::build_text("a")],
+        vec![Value::from_i64(3), Value::build_text("c")],
+    ];
+    assert_eq!(
+        get_rows(&setup, "SELECT name, seq FROM sqlite_sequence"),
+        expected_sequence
+    );
+    assert_eq!(get_rows(&setup, "SELECT id, v FROM t"), expected_rows);
+    drop(setup);
+    drop(conn);
+
+    db.restart();
+    let conn = db.connect();
+    assert_eq!(
+        get_rows(&conn, "SELECT name, seq FROM sqlite_sequence"),
+        expected_sequence
+    );
+    assert_eq!(get_rows(&conn, "SELECT id, v FROM t"), expected_rows);
+    assert_integrity_ok(&conn);
+}
