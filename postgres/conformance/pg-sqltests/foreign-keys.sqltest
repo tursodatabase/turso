@@ -654,3 +654,100 @@ expect {
     fb|p_u_key
     fvw|p_v_w_key
 }
+
+# When several unique indexes have the referenced columns, conindid is the
+# oldest one that existed when the foreign key was made. Indexes made later
+# do not change it.
+test fk-conindid-is-oldest-matching-index {
+    CREATE TABLE p (id int, u int);
+    CREATE TABLE c (b int);
+    CREATE UNIQUE INDEX z ON p (u);
+    CREATE UNIQUE INDEX a ON p (u);
+    ALTER TABLE c ADD CONSTRAINT f FOREIGN KEY (b) REFERENCES p (u);
+    CREATE UNIQUE INDEX m ON p (u);
+    ALTER TABLE p ADD CONSTRAINT k UNIQUE (u);
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+}
+expect {
+    z
+}
+
+# An index matches when it has the referenced columns in any order.
+test fk-conindid-matches-index-columns-in-any-order {
+    CREATE TABLE p (x int, y int);
+    CREATE UNIQUE INDEX r ON p (y, x);
+    ALTER TABLE p ADD CONSTRAINT k UNIQUE (x, y);
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES p (x, y));
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+}
+expect {
+    r
+}
+
+# A partial unique index cannot be the index of a referenced key.
+test fk-conindid-skips-partial-index {
+    CREATE TABLE p (id int, u int);
+    CREATE UNIQUE INDEX pp ON p (u) WHERE u > 0;
+    CREATE UNIQUE INDEX pu ON p (u);
+    CREATE TABLE c (b int CONSTRAINT f REFERENCES p (u));
+    SELECT conindid::regclass::text FROM pg_constraint WHERE conname = 'f';
+}
+expect {
+    pu
+}
+
+# A foreign key that names no columns uses the primary key index, also
+# when other unique indexes have the same columns.
+test fk-conindid-prefers-primary-key-index {
+    CREATE TABLE p (id int PRIMARY KEY, UNIQUE (id));
+    CREATE UNIQUE INDEX pi ON p (id);
+    CREATE TABLE c (a int CONSTRAINT fa REFERENCES p (id), b int CONSTRAINT fb REFERENCES p);
+    SELECT conname, conindid::regclass::text FROM pg_constraint
+    WHERE conrelid = 'c'::regclass ORDER BY conname;
+}
+expect {
+    fa|p_pkey
+    fb|p_pkey
+}
+
+test fk-without-referenced-columns-to-itself-in-pg-constraint {
+    CREATE TABLE t (x int, y int, px int, py int, PRIMARY KEY (x, y),
+        CONSTRAINT f FOREIGN KEY (px, py) REFERENCES t);
+    SELECT f.confkey = k.conkey, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f' AND k.conname = 't_pkey';
+}
+expect {
+    t|t_pkey
+}
+
+test fk-without-referenced-columns-to-other-schema-in-pg-constraint {
+    CREATE SCHEMA s;
+    CREATE TABLE s.p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES s.p);
+    SELECT f.confkey = k.conkey, f.conindid::regclass::text
+    FROM pg_constraint f, pg_constraint k
+    WHERE f.conname = 'f' AND k.conname = 'p_pkey';
+}
+expect {
+    t|s.p_pkey
+}
+
+# pg_depend has the dependencies of a foreign key on the referenced columns
+# and on the index in conindid.
+test fk-without-referenced-columns-in-pg-depend {
+    CREATE TABLE p (z int, x int, y int, PRIMARY KEY (x, y));
+    CREATE UNIQUE INDEX pxy ON p (x, y);
+    CREATE TABLE c (a int, b int, CONSTRAINT f FOREIGN KEY (a, b) REFERENCES p);
+    SELECT refobjid::regclass::text, refobjsubid, deptype FROM pg_depend
+    WHERE classid = 'pg_constraint'::regclass
+      AND objid = (SELECT oid FROM pg_constraint WHERE conname = 'f')
+      AND refobjid <> 'c'::regclass
+    ORDER BY 1, 2;
+}
+expect {
+    p|2|n
+    p|3|n
+    p_pkey|0|n
+}
+

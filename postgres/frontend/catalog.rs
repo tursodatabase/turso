@@ -5,6 +5,7 @@ use crate::pg_type::{
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use std::collections::BTreeSet;
 use std::fmt::{self, Debug, Display, Formatter, Write as _};
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -3567,6 +3568,19 @@ impl SnapshotRows for PgConstraintTable {
                     .get(&(constraint.namespace, table.name.key()))
                     .copied()
                     .unwrap_or(0);
+                let foreign_key = match constraint.source {
+                    ConstraintSource::ForeignKey(fk) => Some(fk),
+                    _ => None,
+                };
+                let parent = foreign_key.and_then(|fk| {
+                    schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+                });
+                let confrelid = foreign_key.map_or(0, |fk| {
+                    tbl_oid_map
+                        .get(&(fk.parent_namespace, fk.parent_table.key()))
+                        .copied()
+                        .unwrap_or(0)
+                });
                 let (conname, kind, conindid, conkey) = match constraint.source {
                     ConstraintSource::RowidPrimaryKey => {
                         let index = indexes
@@ -3637,7 +3651,11 @@ impl SnapshotRows for PgConstraintTable {
                             Some(table),
                             fk.child_columns.iter().map(String::as_str),
                         );
-                        (conname, ConstraintKind::ForeignKey, 0, Some(conkey))
+                        let conindid = parent
+                            .as_deref()
+                            .and_then(|parent| foreign_key_index(&indexes, confrelid, fk, parent))
+                            .map_or(0, |index| index.oid);
+                        (conname, ConstraintKind::ForeignKey, conindid, Some(conkey))
                     }
                     ConstraintSource::Check(chk) => {
                         let conname = chk
@@ -3648,19 +3666,7 @@ impl SnapshotRows for PgConstraintTable {
                         (conname, ConstraintKind::Check, 0, conkey)
                     }
                 };
-                let foreign_key = match constraint.source {
-                    ConstraintSource::ForeignKey(fk) => Some(fk),
-                    _ => None,
-                };
-                let confrelid = foreign_key.map_or(0, |fk| {
-                    tbl_oid_map
-                        .get(&(fk.parent_namespace, fk.parent_table.key()))
-                        .copied()
-                        .unwrap_or(0)
-                });
                 let confkey = foreign_key.map(|fk| {
-                    let parent =
-                        schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
                     column_numbers_text(
                         parent.as_deref(),
                         referenced_columns(fk, parent.as_deref()),
@@ -5717,6 +5723,50 @@ fn referenced_columns<'a>(fk: &'a ForeignKey, parent: Option<&'a BTreeTable>) ->
     } else {
         fk.parent_columns.iter().map(String::as_str).collect()
     }
+}
+
+/// The index of `parent` that the foreign key `fk` depends on, which
+/// pg_constraint gives in conindid. `parent_oid` is the oid of `parent`.
+///
+/// PostgreSQL chooses the index when it creates the foreign key. When the
+/// foreign key names no columns, it is the primary key index
+/// (transformFkeyGetPrimaryKey). Otherwise it is the first index in oid order
+/// that is unique, has no WHERE clause and no expressions, and has the
+/// referenced columns in any order (transformFkeyCheckAttrs). An index that
+/// is made later has a higher oid, so this function gives the index of the
+/// creation while that index exists.
+fn foreign_key_index<'a>(
+    indexes: &'a [CatalogIndex],
+    parent_oid: i64,
+    fk: &ForeignKey,
+    parent: &BTreeTable,
+) -> Option<&'a CatalogIndex> {
+    let mut parent_indexes = indexes.iter().filter(|index| index.table_oid == parent_oid);
+    if fk.parent_columns.is_empty() {
+        return parent_indexes.find(|index| index.primary);
+    }
+    let columns = fk
+        .parent_columns
+        .iter()
+        .map(|name| parent.get_column(name).map(|(pos, _)| pos))
+        .collect::<Option<BTreeSet<usize>>>()?;
+    parent_indexes
+        .filter(|index| {
+            index.unique
+                && index.where_clause.is_none()
+                && index.columns.len() == fk.parent_columns.len()
+                && index
+                    .columns
+                    .iter()
+                    .all(|column| column.expression.is_none())
+                && index
+                    .columns
+                    .iter()
+                    .map(|column| column.position)
+                    .collect::<BTreeSet<usize>>()
+                    == columns
+        })
+        .min_by_key(|index| index.oid)
 }
 
 /// The 1-based numbers of the columns `names` of `table`, separated by
