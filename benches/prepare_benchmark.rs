@@ -259,6 +259,35 @@ fn agg_window_functions(bencher: Bencher) {
     );
 }
 
+// A CASE in the THEN branch of a CASE, at each level, in the PostgreSQL
+// dialect. The type of a CASE is the common type of its branches, so the
+// planner finds the type of each branch. If it finds the type of a branch
+// more than one time, the time doubles at each level. The SQLite dialect
+// finds the type of each branch one time, so this benchmark uses the
+// PostgreSQL dialect.
+#[turso_macros::divan_bench_single_call(args = [4, 8, 16])]
+fn select_nested_case_branches_postgres(bencher: Bencher, depth: usize) {
+    let io = Arc::new(MemoryIO::new());
+    let db = Database::open_file(
+        io,
+        ":memory:",
+        Arc::new(turso_pg::PostgresDialect::default()),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let sql = format!(
+        "SELECT {}1{}",
+        "CASE WHEN true THEN ".repeat(depth),
+        " ELSE 0 END".repeat(depth)
+    );
+    let _warmup = conn.prepare(&sql).unwrap();
+    bencher.bench_local(|| {
+        black_box(conn.prepare(black_box(&sql)).unwrap());
+    });
+}
+
 // --- Subqueries ------------------------------------------------------------
 
 #[turso_macros::divan_bench_single_call]
