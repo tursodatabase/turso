@@ -980,7 +980,7 @@ impl MultiprocessWhopper {
             let in_tx = self.connection_states[connection_idx]
                 .fiber_state
                 .is_in_tx();
-            match crate::error_handling::classify_op_error(error, in_tx) {
+            match crate::error_handling::classify_op_error(&op, error, in_tx) {
                 crate::error_handling::ErrorAction::Rollback => {
                     debug!(
                         "connection {}: auto-rollback after {:?}",
@@ -991,6 +991,7 @@ impl MultiprocessWhopper {
                 crate::error_handling::ErrorAction::ClearTxn => {
                     self.connection_states[connection_idx].txn_id = None;
                 }
+                crate::error_handling::ErrorAction::KeepTxn => {}
                 crate::error_handling::ErrorAction::Respawn => {
                     error!(
                         "process {} hit corruption on step {} via connection {}: {} -- respawning",

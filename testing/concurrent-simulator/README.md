@@ -181,3 +181,45 @@ java -jar /tmp/elle-cli/target/elle-cli-0.1.9-standalone.jar \
     --directory elle-results \
     elle-history.edn
 ```
+
+### Foreign keys
+
+Elle has no model of foreign keys. It finds cycles in the dependencies between the reads
+and writes of the history. The reads of a foreign key check occur inside the engine, and
+the history does not show them. Thus Elle cannot find a broken foreign key, and the
+simulator searches for it.
+
+With `--elle-foreign-keys`, the Elle table gets three foreign key columns that reference
+the table `elle_parents`:
+
+- `parent` references the `INTEGER PRIMARY KEY` of the parent. The engine checks it at the end of each statement.
+- `lazy_parent` references a `UNIQUE` column of the parent, with `DEFERRABLE INITIALLY DEFERRED`. The engine checks it at COMMIT.
+- `weak_parent` has `ON DELETE SET NULL`. A parent delete changes the Elle rows that reference the parent.
+
+Each connection runs `PRAGMA foreign_keys = ON`. Half of the Elle writes also change one
+foreign key column in the same statement. Thus the foreign key check decides if the Elle
+write succeeds. Other workloads insert and delete parent rows.
+
+If a write in a transaction fails with a foreign key error, the engine undoes only that
+statement, and the transaction continues. The history gives the write a failed transaction
+of its own, on process 1000000 plus the fiber number. If a read sees the value of that
+write, Elle reports an aborted read (G1a).
+
+The `ElleForeignKeysHold` property fails if a search finds a row that references a missing
+parent. A search is a query or `PRAGMA foreign_key_check`. During the run, fibers search
+outside of transactions. At the end of the run, the simulator reopens the database and
+does both searches again.
+
+```shell
+./target/debug/turso_whopper \
+    --elle list-append \
+    --elle-foreign-keys \
+    --elle-output elle-history.edn \
+    --max-steps 100000
+```
+
+In MVCC mode, the foreign key checks of a `BEGIN CONCURRENT` transaction read its snapshot.
+Thus one transaction can insert a child row while another deletes the parent, and both
+commit ([#5955](https://github.com/tursodatabase/turso/issues/5955)). With `--enable-mvcc`,
+the search finds such a row in most runs. For this reason, CI uses `--elle-foreign-keys`
+only without MVCC.

@@ -453,6 +453,11 @@ struct PendingAutoCommit {
     op: ElleOp,
 }
 
+/// The first Elle process of the failed writes that `emit_failed_write` records. The
+/// process of fiber `f` is `FAILED_WRITE_PROCESS_OFFSET + f`. The offset is larger than
+/// all fiber ids, so the processes of the fibers and of the failed writes are different.
+const FAILED_WRITE_PROCESS_OFFSET: usize = 1_000_000;
+
 /// Property that records Elle history for transactional consistency checking.
 /// Events are buffered in memory and sorted by index before writing to file.
 pub struct ElleHistoryRecorder {
@@ -512,6 +517,61 @@ impl ElleHistoryRecorder {
             ops,
             time,
         });
+    }
+
+    /// Record an Elle write. In a transaction, a write that fails with a foreign key error
+    /// fails alone: the engine undoes the statement, and the transaction stays open. Elle
+    /// has no event for a failed part of a transaction, so the write gets a failed
+    /// transaction of its own. If a read then sees its value, Elle finds an aborted read.
+    fn record_write(
+        &mut self,
+        fiber_id: usize,
+        txn_id: Option<u64>,
+        start_exec_id: u64,
+        end_exec_id: u64,
+        result: &OpResult,
+        op: ElleOp,
+    ) {
+        match (txn_id, result) {
+            (None, _) => self.emit_auto_commit(fiber_id, end_exec_id, result, op),
+            (Some(_), Err(LimboError::ForeignKeyConstraint(_))) => {
+                self.emit_failed_write(fiber_id, start_exec_id, end_exec_id, op)
+            }
+            (Some(_), _) => self.accumulate_txn_op(fiber_id, start_exec_id, result, op),
+        }
+    }
+
+    /// Emit invoke + fail events for a write that failed inside an open transaction.
+    /// Elle permits one open operation for each process, and the transaction of the fiber
+    /// can be open already. Thus the events use a process that only failed writes use.
+    fn emit_failed_write(
+        &mut self,
+        fiber_id: usize,
+        start_exec_id: u64,
+        end_exec_id: u64,
+        op: ElleOp,
+    ) {
+        assert!(
+            fiber_id < FAILED_WRITE_PROCESS_OFFSET,
+            "fiber {fiber_id} uses the process of a failed write"
+        );
+        let process = FAILED_WRITE_PROCESS_OFFSET + fiber_id;
+        let invoke_index = self.next_index();
+        self.add_event(
+            invoke_index,
+            ElleEventType::Invoke,
+            process,
+            vec![op.clone()],
+            start_exec_id,
+        );
+        let fail_index = self.next_index();
+        self.add_event(
+            fail_index,
+            ElleEventType::Fail,
+            process,
+            vec![op],
+            end_exec_id,
+        );
     }
 
     /// Accumulate an Elle op into a pending transaction.
@@ -787,22 +847,14 @@ impl Property for ElleHistoryRecorder {
                     key: key.clone(),
                     value: *value,
                 };
-                if txn_id.is_some() {
-                    self.accumulate_txn_op(fiber_id, start_exec_id, result, op);
-                } else {
-                    self.emit_auto_commit(fiber_id, end_exec_id, result, op);
-                }
+                self.record_write(fiber_id, txn_id, start_exec_id, end_exec_id, result, op);
             }
             Operation::ElleRwWrite { key, value, .. } => {
                 let op = ElleOp::Write {
                     key: key.clone(),
                     value: *value,
                 };
-                if txn_id.is_some() {
-                    self.accumulate_txn_op(fiber_id, start_exec_id, result, op);
-                } else {
-                    self.emit_auto_commit(fiber_id, end_exec_id, result, op);
-                }
+                self.record_write(fiber_id, txn_id, start_exec_id, end_exec_id, result, op);
             }
             Operation::ElleRwRead { key, .. } => {
                 let completion_op = ElleOp::RwRead {
@@ -935,6 +987,53 @@ impl Property for ElleHistoryRecorder {
         self.export()?;
         Ok(())
     }
+}
+
+/// Property that fails when an Elle table has a row whose foreign key references a parent
+/// that does not exist. Elle has no model of foreign keys, so this property examines the
+/// results of [`Operation::ElleFindOrphans`].
+pub struct ElleForeignKeysHold;
+
+impl Property for ElleForeignKeysHold {
+    fn finish_op(
+        &mut self,
+        _step: usize,
+        _fiber_id: usize,
+        _txn_id: Option<u64>,
+        _start_exec_id: u64,
+        _end_exec_id: u64,
+        op: &Operation,
+        result: &OpResult,
+    ) -> anyhow::Result<()> {
+        let Operation::ElleFindOrphans { .. } = op else {
+            return Ok(());
+        };
+        let Ok(rows) = result else {
+            return Ok(());
+        };
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let rows: Vec<String> = rows.iter().map(|row| row_text(row)).collect();
+        bail!(
+            "foreign key violation: {} rows reference a parent that does not exist: {}. Search: `{}`",
+            rows.len(),
+            rows.join(", "),
+            op.sql()
+        )
+    }
+}
+
+/// A row as SQL values in parentheses, for example `(k1, 3, NULL)`.
+pub(crate) fn row_text(row: &[Value]) -> String {
+    let values: Vec<String> = row
+        .iter()
+        .map(|value| match value {
+            Value::Null => "NULL".to_string(),
+            value => value.to_string(),
+        })
+        .collect();
+    format!("({})", values.join(", "))
 }
 
 /// Parse the read result from query rows.
@@ -2356,6 +2455,7 @@ mod tests {
                     table_name: "elle_lists".to_string(),
                     key: "k".to_string(),
                     value: 5,
+                    fk: None,
                 },
                 &Ok(vec![]),
             )
@@ -2386,6 +2486,7 @@ mod tests {
                     table_name: "elle_rw".to_string(),
                     key: "k".to_string(),
                     value: 9,
+                    fk: None,
                 },
             )
             .unwrap();
@@ -2399,6 +2500,90 @@ mod tests {
             ElleEventType::Invoke
         ));
         assert!(matches!(recorder.events[1].event_type, ElleEventType::Info));
+    }
+
+    #[test]
+    fn elle_history_gives_a_foreign_key_error_of_an_open_transaction_its_own_failed_txn() {
+        let mut recorder = ElleHistoryRecorder::new(test_output_path("fk-error-in-txn"));
+        let begin = Operation::Begin {
+            mode: crate::operations::TxMode::Immediate,
+        };
+        let append = |key: &str, value| Operation::ElleAppend {
+            table_name: "elle_lists".to_string(),
+            key: key.to_string(),
+            value,
+            fk: None,
+        };
+        let fk_error = Err(LimboError::ForeignKeyConstraint(
+            "FOREIGN KEY constraint failed".into(),
+        ));
+        let ops = [
+            (begin, Ok(vec![])),
+            (append("a", 1), Ok(vec![])),
+            (append("b", 2), fk_error),
+            (append("c", 3), Ok(vec![])),
+            (Operation::Commit, Ok(vec![])),
+        ];
+        for (exec_id, (op, result)) in (10..).step_by(2).zip(&ops) {
+            recorder.init_op(0, 3, Some(9), exec_id, op).unwrap();
+            recorder
+                .finish_op(0, 3, Some(9), exec_id, exec_id + 1, op, result)
+                .unwrap();
+        }
+
+        let mut events: Vec<_> = recorder.events.iter().collect();
+        events.sort_by_key(|event| event.index);
+        let events: Vec<(String, usize, Vec<String>)> = events
+            .iter()
+            .map(|event| {
+                let ops = event.ops.iter().map(ElleOp::to_edn).collect();
+                (event.event_type.to_string(), event.process, ops)
+            })
+            .collect();
+        let append_edn = |key: &str, value| format!("[:append \"{key}\" {value}]");
+        let txn = vec![append_edn("a", 1), append_edn("c", 3)];
+        let failed = vec![append_edn("b", 2)];
+        assert_eq!(
+            events,
+            [
+                (":invoke".to_string(), 3, txn.clone()),
+                (":invoke".to_string(), 1_000_003, failed.clone()),
+                (":fail".to_string(), 1_000_003, failed),
+                (":ok".to_string(), 3, txn),
+            ]
+        );
+    }
+
+    #[test]
+    fn elle_foreign_keys_hold_fails_only_when_a_search_finds_rows() {
+        let mut property = ElleForeignKeysHold;
+        let search = Operation::ElleFindOrphans {
+            table_name: "elle_lists".to_string(),
+            pragma: false,
+        };
+        let mut finish =
+            |op: &Operation, result: OpResult| property.finish_op(0, 0, None, 1, 2, op, &result);
+        assert!(finish(&search, Ok(vec![])).is_ok());
+        assert!(finish(&search, Err(LimboError::Busy)).is_ok());
+        let row = vec![
+            Value::build_text("k1"),
+            Value::from_i64(3),
+            Value::Null,
+            Value::Null,
+        ];
+        assert!(
+            finish(
+                &Operation::ElleRead {
+                    table_name: "elle_lists".to_string(),
+                    key: "k1".to_string(),
+                },
+                Ok(vec![row.clone()])
+            )
+            .is_ok()
+        );
+        let error = finish(&search, Ok(vec![row])).unwrap_err().to_string();
+        assert!(error.contains("1 rows"), "{error}");
+        assert!(error.contains("(k1, 3, NULL, NULL)"), "{error}");
     }
 
     #[test]

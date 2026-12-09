@@ -11,6 +11,9 @@ use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
 
+use rand::{Rng, seq::IndexedRandom};
+use rand_chacha::ChaCha8Rng;
+
 /// Elle operation types for the list-append and rw-register models.
 /// List-append: objects are lists of integers, transactions append values or read lists.
 /// Rw-register: objects are single integers, transactions write or read single values.
@@ -217,6 +220,170 @@ pub const ELLE_RW_REGISTER_KEY_COUNT: usize = 4;
 /// Generate an Elle key name from an index.
 pub fn elle_key_name(index: usize) -> String {
     format!("k{index}")
+}
+
+/// The table of the parent rows that the foreign keys of an Elle table reference.
+pub const ELLE_PARENT_TABLE: &str = "elle_parents";
+
+/// Number of parent rows. The parent ids are `0..ELLE_PARENT_COUNT`. With fewer parents,
+/// more Elle rows reference each parent, and most parent deletes fail. With more parents,
+/// a parent delete seldom overlaps a write that references the same parent.
+pub const ELLE_PARENT_COUNT: i64 = 8;
+
+/// SQL that creates an Elle table. `columns` are the Elle columns of the table, for example
+/// `key TEXT PRIMARY KEY, val INTEGER`. With `foreign_keys`, the table also gets the columns
+/// of [`ElleFkColumn::ALL`]. Then the SQL also creates the parent table with all its rows,
+/// and an index on the `parent` column.
+pub fn elle_table_sql(table_name: &str, columns: &str, foreign_keys: bool) -> String {
+    if !foreign_keys {
+        return format!("CREATE TABLE IF NOT EXISTS {table_name} ({columns})");
+    }
+    let fk_columns: Vec<String> = ElleFkColumn::ALL
+        .iter()
+        .map(|column| column.definition())
+        .collect();
+    let parents: Vec<String> = (0..ELLE_PARENT_COUNT)
+        .map(|id| format!("({id}, '{}')", elle_parent_name(id)))
+        .collect();
+    format!(
+        "CREATE TABLE IF NOT EXISTS {ELLE_PARENT_TABLE} \
+           (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE); \
+         INSERT INTO {ELLE_PARENT_TABLE} (id, name) VALUES {} ON CONFLICT DO NOTHING; \
+         CREATE TABLE IF NOT EXISTS {table_name} ({columns}, {}); \
+         CREATE INDEX IF NOT EXISTS {table_name}_{parent} ON {table_name} ({parent})",
+        parents.join(", "),
+        fk_columns.join(", "),
+        parent = ElleFkColumn::Parent.name(),
+    )
+}
+
+/// A query that returns the rows of `table_name` with a foreign key column that references
+/// a parent that does not exist. It reads the tables directly and does not use the foreign
+/// key code of the engine.
+pub fn elle_orphan_rows_sql(table_name: &str) -> String {
+    let names: Vec<&str> = ElleFkColumn::ALL
+        .iter()
+        .map(|column| column.name())
+        .collect();
+    let orphan: Vec<String> = ElleFkColumn::ALL
+        .iter()
+        .map(|column| {
+            format!(
+                "({name} IS NOT NULL AND NOT EXISTS \
+                   (SELECT 1 FROM {ELLE_PARENT_TABLE} WHERE {key} = child.{name}))",
+                name = column.name(),
+                key = column.parent_key(),
+            )
+        })
+        .collect();
+    format!(
+        "SELECT key, {} FROM {table_name} AS child WHERE {}",
+        names.join(", "),
+        orphan.join(" OR ")
+    )
+}
+
+/// Picks the foreign key change of an Elle write. Without `foreign_keys`, it returns None
+/// and does not use `rng`, so that the seeds of runs without foreign keys do not change.
+/// Half of the writes change no foreign key. Each other write sets a random foreign key
+/// column to NULL or, with the same probability, to a random parent. Without the NULL
+/// values, each parent has references from many Elle rows, and most parent deletes fail.
+pub fn random_elle_fk_write(foreign_keys: bool, rng: &mut ChaCha8Rng) -> Option<ElleFkWrite> {
+    if !foreign_keys || rng.random_bool(0.5) {
+        return None;
+    }
+    let column = *ElleFkColumn::ALL
+        .choose(rng)
+        .expect("ElleFkColumn::ALL is not empty");
+    let parent = if rng.random_bool(0.5) {
+        None
+    } else {
+        Some(random_elle_parent(rng))
+    };
+    Some(ElleFkWrite { column, parent })
+}
+
+/// Picks a parent id. Some ids can have no row, after a delete.
+pub fn random_elle_parent(rng: &mut ChaCha8Rng) -> i64 {
+    rng.random_range(0..ELLE_PARENT_COUNT)
+}
+
+/// A change of a foreign key column that an Elle write makes in the same statement as its
+/// append or write. Thus the foreign key check decides whether the Elle operation succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ElleFkWrite {
+    pub column: ElleFkColumn,
+    /// The parent that the column references after the write. None writes NULL.
+    pub parent: Option<i64>,
+}
+
+impl ElleFkWrite {
+    /// The value of the column after the write, as SQL.
+    pub fn sql_value(&self) -> String {
+        self.column.sql_value(self.parent)
+    }
+}
+
+/// A foreign key column of an Elle table. Each column uses a different kind of foreign key.
+/// All of them reference [`ELLE_PARENT_TABLE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElleFkColumn {
+    /// Checked at the end of each statement against the rowid key of the parent. It has
+    /// an index, so a parent delete finds the Elle rows with an index probe.
+    Parent,
+    /// Checked at COMMIT (`DEFERRABLE INITIALLY DEFERRED`) against a UNIQUE key of the
+    /// parent. It has no index, so a parent delete scans the Elle table.
+    LazyParent,
+    /// `ON DELETE SET NULL`: a parent delete writes the Elle rows that reference the parent.
+    WeakParent,
+}
+
+impl ElleFkColumn {
+    pub const ALL: [ElleFkColumn; 3] = [Self::Parent, Self::LazyParent, Self::WeakParent];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Parent => "parent",
+            Self::LazyParent => "lazy_parent",
+            Self::WeakParent => "weak_parent",
+        }
+    }
+
+    /// The definition of the column in CREATE TABLE.
+    fn definition(self) -> String {
+        let (column_type, clause) = match self {
+            Self::Parent => ("INTEGER", ""),
+            Self::LazyParent => ("TEXT", " DEFERRABLE INITIALLY DEFERRED"),
+            Self::WeakParent => ("INTEGER", " ON DELETE SET NULL"),
+        };
+        format!(
+            "{} {column_type} REFERENCES {ELLE_PARENT_TABLE}({}){clause}",
+            self.name(),
+            self.parent_key()
+        )
+    }
+
+    /// The column of the parent table that this column references.
+    fn parent_key(self) -> &'static str {
+        match self {
+            Self::LazyParent => "name",
+            Self::Parent | Self::WeakParent => "id",
+        }
+    }
+
+    /// The SQL value that references parent `id`, or NULL.
+    fn sql_value(self, id: Option<i64>) -> String {
+        match (self, id) {
+            (_, None) => "NULL".to_string(),
+            (Self::LazyParent, Some(id)) => format!("'{}'", elle_parent_name(id)),
+            (Self::Parent | Self::WeakParent, Some(id)) => id.to_string(),
+        }
+    }
+}
+
+/// The UNIQUE name of parent `id`. [`ElleFkColumn::LazyParent`] references it.
+pub fn elle_parent_name(id: i64) -> String {
+    format!("p{id}")
 }
 
 #[cfg(test)]

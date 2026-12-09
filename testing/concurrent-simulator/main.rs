@@ -10,9 +10,10 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 #[cfg(all(any(unix, target_os = "windows"), target_pointer_width = "64"))]
 use turso_whopper::multiprocess::{MultiprocessOpts, MultiprocessWhopper};
 use turso_whopper::{
-    StepResult, Whopper, WhopperOpts,
+    Operation, StepResult, Whopper, WhopperOpts,
     chaotic_btree::BtreeRebalanceProfile,
     chaotic_elle::{ChaoticElleProfile, ChaoticWorkloadProfile, ElleModelKind},
+    elle::elle_table_sql,
     fts::FtsProfile,
     properties::*,
     swarm::SwarmConfig,
@@ -86,6 +87,11 @@ struct Args {
     /// Output path for Elle history EDN file
     #[arg(long, default_value = "elle-history.edn")]
     elle_output: String,
+    /// Give the Elle table foreign keys to a parent table, and enforce them with
+    /// `PRAGMA foreign_keys = ON`. Elle has no model of foreign keys, so the run also
+    /// searches for rows that reference a parent that does not exist.
+    #[arg(long, requires = "elle")]
+    elle_foreign_keys: bool,
     /// Dump database files to simulator-output directory after run
     #[arg(long)]
     dump_db: bool,
@@ -267,6 +273,10 @@ fn run_multiprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyh
         FtsProfile::from_mode(&args.mode).is_none(),
         "FTS profiles require one process because multiprocess mode does not run their recovery and cache checks"
     );
+    anyhow::ensure!(
+        !args.elle_foreign_keys,
+        "--elle-foreign-keys requires one process because multiprocess workers do not enable foreign keys"
+    );
     if args.enable_mvcc {
         eprintln!("MVCC mode not yet supported with multiprocess mode");
         std::process::exit(1);
@@ -417,6 +427,18 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
         }
     }
 
+    if loop_err.is_none() && args.elle_foreign_keys {
+        loop_err = find_elle_orphans_after_reopen(args, &mut whopper).err();
+        let stats = &whopper.stats;
+        println!(
+            "FK: {} foreign key errors, {} parent inserts, {} parent deletes, {} orphan searches",
+            stats.elle_fk_errors,
+            stats.elle_parent_inserts,
+            stats.elle_parent_deletes,
+            stats.elle_orphan_checks
+        );
+    }
+
     if loop_err.is_none() && FtsProfile::from_mode(&args.mode).is_some() {
         if let Err(error) = whopper.reopen() {
             loop_err = Some(error);
@@ -477,20 +499,26 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
     Ok(())
 }
 
+/// Searches the Elle table for rows whose foreign keys reference a missing parent, after a
+/// reopen that ends all open transactions. The search runs twice: with a query, and with
+/// `PRAGMA foreign_key_check`. The `ElleForeignKeysHold` property examines the results.
+fn find_elle_orphans_after_reopen(args: &Args, whopper: &mut Whopper) -> anyhow::Result<()> {
+    let elle_model = args.elle.expect("--elle-foreign-keys requires --elle");
+    let (table_name, _) = elle_table(elle_model);
+    let ops = [false, true].map(|pragma| Operation::ElleFindOrphans {
+        table_name: table_name.to_string(),
+        pragma,
+    });
+    whopper.reopen_and_run(&ops)
+}
+
 fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> BuildArtifacts {
     if let Some(elle_model) = args.elle {
         let elle_counter = Arc::new(std::sync::atomic::AtomicI64::new(1));
+        let foreign_keys = args.elle_foreign_keys;
 
-        let (table_name, create_sql) = match elle_model {
-            ElleModel::ListAppend => (
-                "elle_lists",
-                "CREATE TABLE IF NOT EXISTS elle_lists (key TEXT PRIMARY KEY, vals TEXT DEFAULT '')",
-            ),
-            ElleModel::RwRegister => (
-                "elle_rw",
-                "CREATE TABLE IF NOT EXISTS elle_rw (key TEXT PRIMARY KEY, val INTEGER)",
-            ),
-        };
+        let (table_name, columns) = elle_table(elle_model);
+        let create_sql = elle_table_sql(table_name, columns, foreign_keys);
 
         let model_kind = match elle_model {
             ElleModel::ListAppend => ElleModelKind::ListAppend,
@@ -500,17 +528,26 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
         let chaotic: Vec<(f64, &'static str, Box<dyn ChaoticWorkloadProfile>)> = vec![(
             0.3,
             "chaotic-elle",
-            Box::new(ChaoticElleProfile::new(
-                table_name.to_string(),
-                model_kind,
-                elle_counter.clone(),
-                args.enable_mvcc,
-            )),
+            Box::new(
+                ChaoticElleProfile::new(
+                    table_name.to_string(),
+                    model_kind,
+                    elle_counter.clone(),
+                    args.enable_mvcc,
+                )
+                .with_foreign_keys(foreign_keys),
+            ),
         )];
 
-        let w: Vec<(u32, Box<dyn Workload>)> = match elle_model {
+        let mut w: Vec<(u32, Box<dyn Workload>)> = match elle_model {
             ElleModel::ListAppend => vec![
-                (40, Box::new(ElleAppendWorkload::with_counter(elle_counter))),
+                (
+                    40,
+                    Box::new(
+                        ElleAppendWorkload::with_counter(elle_counter)
+                            .with_foreign_keys(foreign_keys),
+                    ),
+                ),
                 (30, Box::new(ElleReadWorkload)),
                 (30, Box::new(BeginWorkload)),
                 (15, Box::new(CommitWorkload)),
@@ -519,7 +556,10 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             ElleModel::RwRegister => vec![
                 (
                     40,
-                    Box::new(ElleRwWriteWorkload::with_counter(elle_counter)),
+                    Box::new(
+                        ElleRwWriteWorkload::with_counter(elle_counter)
+                            .with_foreign_keys(foreign_keys),
+                    ),
                 ),
                 (30, Box::new(ElleRwReadWorkload)),
                 (30, Box::new(BeginWorkload)),
@@ -529,8 +569,14 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
         };
 
         let output_path = PathBuf::from(&args.elle_output);
-        let p: Vec<Box<dyn Property>> = vec![Box::new(ElleHistoryRecorder::new(output_path))];
-        let et = vec![(table_name.to_string(), create_sql.to_string())];
+        let mut p: Vec<Box<dyn Property>> = vec![Box::new(ElleHistoryRecorder::new(output_path))];
+        if foreign_keys {
+            w.push((6, Box::new(ElleInsertParentWorkload)));
+            w.push((6, Box::new(ElleDeleteParentWorkload)));
+            w.push((10, Box::new(ElleFindOrphansWorkload)));
+            p.push(Box::new(ElleForeignKeysHold));
+        }
+        let et = vec![(table_name.to_string(), create_sql)];
 
         (w, p, et, chaotic)
     } else if is_btree_rebalance_mode(&args.mode) {
@@ -709,6 +755,7 @@ fn build_inprocess_opts(
         .with_mvcc_checkpoint_threshold(args.mvcc_checkpoint_threshold)
         .with_enable_encryption(args.enable_encryption)
         .with_elle_tables(elle_tables)
+        .with_foreign_keys(args.elle_foreign_keys)
         .with_workloads(workloads)
         .with_properties(properties)
         .with_chaotic_profiles(chaotic_profiles)
@@ -719,6 +766,14 @@ fn build_inprocess_opts(
     };
 
     Ok(opts)
+}
+
+/// The name and the Elle columns of the table of an Elle model.
+fn elle_table(elle_model: ElleModel) -> (&'static str, &'static str) {
+    match elle_model {
+        ElleModel::ListAppend => ("elle_lists", "key TEXT PRIMARY KEY, vals TEXT DEFAULT ''"),
+        ElleModel::RwRegister => ("elle_rw", "key TEXT PRIMARY KEY, val INTEGER"),
+    }
 }
 
 fn is_btree_rebalance_mode(mode: &str) -> bool {
@@ -818,6 +873,41 @@ mod tests {
                 assert_eq!(opts.chaotic_profiles.len(), 1);
             }
         }
+    }
+
+    #[test]
+    fn elle_foreign_keys_add_the_foreign_key_workloads_and_property() {
+        for (model, table_name) in [("list-append", "elle_lists"), ("rw-register", "elle_rw")] {
+            let args = Args::parse_from(["whopper", "--elle", model, "--elle-foreign-keys"]);
+            let opts = build_inprocess_opts(&args, 811, None).unwrap();
+            assert!(opts.foreign_keys);
+            let [(name, sql)] = opts.elle_tables.as_slice() else {
+                panic!("one Elle table: {:?}", opts.elle_tables);
+            };
+            assert_eq!(name, table_name);
+            assert!(sql.contains("REFERENCES elle_parents"), "{sql}");
+            let names: Vec<&str> = opts.workloads.iter().map(|(_, w)| w.name()).collect();
+            for workload in ["ElleInsertParent", "ElleDeleteParent", "ElleFindOrphans"] {
+                assert!(names.contains(&workload), "{names:?}");
+            }
+            assert_eq!(opts.properties.len(), 2);
+        }
+
+        let args = Args::parse_from(["whopper", "--elle", "list-append"]);
+        let opts = build_inprocess_opts(&args, 811, None).unwrap();
+        assert!(!opts.foreign_keys);
+        assert_eq!(
+            opts.elle_tables,
+            [(
+                "elle_lists".to_string(),
+                "CREATE TABLE IF NOT EXISTS elle_lists (key TEXT PRIMARY KEY, vals TEXT DEFAULT '')"
+                    .to_string()
+            )]
+        );
+        assert_eq!(opts.workloads.len(), 5);
+        assert_eq!(opts.properties.len(), 1);
+
+        assert!(Args::try_parse_from(["whopper", "--elle-foreign-keys"]).is_err());
     }
 
     #[test]

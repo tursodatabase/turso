@@ -288,6 +288,9 @@ pub struct WhopperOpts {
     pub enable_encryption: bool,
     /// Elle tables to create: vec of (table_name, create_sql).
     pub elle_tables: Vec<(String, String)>,
+    /// Run `PRAGMA foreign_keys = ON` on each fiber connection, so that the engine enforces
+    /// the foreign keys of the tables.
+    pub foreign_keys: bool,
     /// Workloads with weights: (weight, workload). Higher weight = more likely.
     pub workloads: Vec<(u32, Box<dyn Workload>)>,
     /// Properties to check
@@ -359,6 +362,7 @@ impl Default for WhopperOpts {
             experimental_mvcc_passive_checkpoint: false,
             enable_encryption: false,
             elle_tables: vec![],
+            foreign_keys: false,
             workloads: vec![],
             properties: vec![],
             chaotic_profiles: vec![],
@@ -500,6 +504,11 @@ impl WhopperOpts {
         self
     }
 
+    pub fn with_foreign_keys(mut self, foreign_keys: bool) -> Self {
+        self.foreign_keys = foreign_keys;
+        self
+    }
+
     pub fn with_workloads(mut self, workloads: Vec<(u32, Box<dyn Workload>)>) -> Self {
         self.workloads = workloads;
         self
@@ -557,6 +566,16 @@ pub struct Stats {
     pub elle_writes: usize,
     /// Elle-mode: read operations (list-read + rw-read)
     pub elle_reads: usize,
+    /// Elle-mode: statements that failed with a foreign key error
+    pub elle_fk_errors: usize,
+    /// Elle-mode: statements that inserted a row into the parent table of the foreign
+    /// keys. A rollback can undo the insert later.
+    pub elle_parent_inserts: usize,
+    /// Elle-mode: statements that deleted a row from the parent table of the foreign
+    /// keys. A rollback can undo the delete later.
+    pub elle_parent_deletes: usize,
+    /// Elle-mode: completed searches for rows with a missing parent
+    pub elle_orphan_checks: usize,
     /// Multiprocess: corruption events detected and survived
     pub corruption_events: usize,
     /// Sequence nextval calls
@@ -701,6 +720,8 @@ pub struct Whopper {
     /// See [`WhopperOpts::checkpoint_probe_probability`].
     checkpoint_probe_probability: f64,
     fts_profile: Option<fts::FtsProfile>,
+    /// See [`WhopperOpts::foreign_keys`].
+    foreign_keys: bool,
 }
 
 impl Whopper {
@@ -883,6 +904,7 @@ impl Whopper {
             allocation_fault_injector,
             checkpoint_probe_probability: opts.checkpoint_probe_probability,
             fts_profile: opts.fts_profile,
+            foreign_keys: opts.foreign_keys,
         };
 
         whopper.open_connections()?;
@@ -1175,13 +1197,14 @@ impl Whopper {
 
             if let Err(error) = op_result {
                 let in_tx = ctx.fiber.state.is_in_tx() && !ctx.fiber.connection.get_auto_commit();
-                match crate::error_handling::classify_op_error(&error, in_tx) {
+                match crate::error_handling::classify_op_error(&completed_op, &error, in_tx) {
                     crate::error_handling::ErrorAction::Rollback => {
                         ctx.fiber.current_op = Some(Operation::Rollback);
                     }
                     crate::error_handling::ErrorAction::ClearTxn => {
                         ctx.fiber.txn_id = None;
                     }
+                    crate::error_handling::ErrorAction::KeepTxn => {}
                     // In-process whopper has no worker process to respawn,
                     // so Corrupt/CheckpointFailed surface as fatal here.
                     crate::error_handling::ErrorAction::Respawn
@@ -1361,6 +1384,47 @@ impl Whopper {
             self.reopen()?;
         }
         self.finalize_properties()?;
+        Ok(())
+    }
+
+    /// Reopens the database, then runs `ops` one after another on the connection of fiber 0
+    /// and gives each result to the properties. The reopen ends all open transactions, so
+    /// the ops read only committed rows.
+    pub fn reopen_and_run(&mut self, ops: &[Operation]) -> anyhow::Result<()> {
+        self.reopen()?;
+        let fiber_idx = 0;
+        for op in ops {
+            let exec_id = self.context.state.gen_execution_id();
+            let connection = &self.context.fibers[fiber_idx].connection;
+            let mut rows = Vec::new();
+            let result = connection
+                .prepare(op.sql())
+                .and_then(|mut stmt| {
+                    stmt.run_with_row_callback(|row| {
+                        rows.push(row.get_values().cloned().collect());
+                        Ok(())
+                    })
+                })
+                .map(|()| rows);
+            op.apply_state_changes(
+                &mut self.context.state,
+                &mut self.stats,
+                &mut self.rng,
+                &result,
+            );
+            for property in &self.properties {
+                property.lock().unwrap().finish_op(
+                    self.current_step,
+                    fiber_idx,
+                    None,
+                    exec_id,
+                    exec_id,
+                    op,
+                    &result,
+                )?;
+            }
+            result?;
+        }
         Ok(())
     }
 
@@ -1747,6 +1811,13 @@ impl Whopper {
                     ),
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create fiber connection {}: {}", i, e))?;
+            if self.foreign_keys {
+                conn.execute("PRAGMA foreign_keys = ON")?;
+                assert!(
+                    conn.foreign_keys_enabled(),
+                    "PRAGMA foreign_keys = ON did not enable foreign keys on connection {i}"
+                );
+            }
             self.context.fibers.push(SimulatorFiber {
                 connection: conn,
                 yield_injector: Arc::new(SimulatorYieldInjector::new(fiber_yield_seed(

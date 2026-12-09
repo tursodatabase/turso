@@ -3,6 +3,7 @@
 use rand_chacha::ChaCha8Rng;
 use turso_core::{LimboError, Value};
 
+use crate::elle::{ELLE_PARENT_TABLE, ElleFkWrite, elle_orphan_rows_sql, elle_parent_name};
 use crate::{SamplesContainer, SequenceParams, SimulatorFiber, SimulatorState, Stats};
 
 /// Maximum number of keys to remember per table
@@ -101,6 +102,8 @@ pub enum Operation {
         table_name: String,
         key: String,
         value: i64,
+        /// A foreign key column that the same statement changes
+        fk: Option<ElleFkWrite>,
     },
     /// Read an Elle list by key
     ElleRead { table_name: String, key: String },
@@ -109,9 +112,20 @@ pub enum Operation {
         table_name: String,
         key: String,
         value: i64,
+        /// A foreign key column that the same statement changes
+        fk: Option<ElleFkWrite>,
     },
     /// Read a single value from an Elle rw-register key
     ElleRwRead { table_name: String, key: String },
+    /// Insert a row of the parent table of the Elle foreign keys, if it does not exist.
+    /// Returns the id if the statement inserted the row.
+    ElleInsertParent { id: i64 },
+    /// Delete a row of the parent table of the Elle foreign keys. Returns the id if the
+    /// statement deleted the row.
+    ElleDeleteParent { id: i64 },
+    /// Find the rows of an Elle table whose foreign keys reference a missing parent, with
+    /// a query (`elle_orphan_rows_sql`) or with `PRAGMA foreign_key_check`.
+    ElleFindOrphans { table_name: String, pragma: bool },
     /// Create a sequence with specified parameters
     CreateSequence {
         seq_name: String,
@@ -226,15 +240,18 @@ impl Operation {
                 table_name,
                 key,
                 value,
+                fk,
             } => {
                 // Append value to vals column. If empty, set to value. Otherwise append with comma.
                 // Uses CASE to handle empty string vs non-empty string
+                let (fk_column, fk_value, fk_set) = elle_fk_write_sql(fk);
                 format!(
-                    "INSERT INTO {table_name} (key, vals) VALUES ('{key}', '{value}') \
+                    "INSERT INTO {table_name} (key, vals{fk_column}) \
+                     VALUES ('{key}', '{value}'{fk_value}) \
                      ON CONFLICT(key) DO UPDATE SET vals = CASE \
                        WHEN vals = '' THEN '{value}' \
                        ELSE vals || ',' || '{value}' \
-                     END"
+                     END{fk_set}"
                 )
             }
             Operation::ElleRead { table_name, key } => {
@@ -244,14 +261,34 @@ impl Operation {
                 table_name,
                 key,
                 value,
+                fk,
             } => {
+                let (fk_column, fk_value, fk_set) = elle_fk_write_sql(fk);
                 format!(
-                    "INSERT INTO {table_name} (key, val) VALUES ('{key}', {value}) \
-                     ON CONFLICT(key) DO UPDATE SET val = {value}"
+                    "INSERT INTO {table_name} (key, val{fk_column}) \
+                     VALUES ('{key}', {value}{fk_value}) \
+                     ON CONFLICT(key) DO UPDATE SET val = {value}{fk_set}"
                 )
             }
             Operation::ElleRwRead { table_name, key } => {
                 format!("SELECT val FROM {table_name} WHERE key = '{key}'")
+            }
+            Operation::ElleInsertParent { id } => {
+                format!(
+                    "INSERT INTO {ELLE_PARENT_TABLE} (id, name) VALUES ({id}, '{}') \
+                     ON CONFLICT DO NOTHING RETURNING id",
+                    elle_parent_name(*id)
+                )
+            }
+            Operation::ElleDeleteParent { id } => {
+                format!("DELETE FROM {ELLE_PARENT_TABLE} WHERE id = {id} RETURNING id")
+            }
+            Operation::ElleFindOrphans { table_name, pragma } => {
+                if *pragma {
+                    format!("PRAGMA foreign_key_check({table_name})")
+                } else {
+                    elle_orphan_rows_sql(table_name)
+                }
             }
             Operation::CreateSequence {
                 seq_name,
@@ -396,10 +433,13 @@ impl Operation {
         rng: &mut ChaCha8Rng,
         result: &OpResult,
     ) {
-        // Only apply state changes on success
-        if result.is_err() {
-            return;
+        if let Err(LimboError::ForeignKeyConstraint(_)) = result {
+            stats.elle_fk_errors += 1;
         }
+        // Only apply state changes on success
+        let Ok(rows) = result else {
+            return;
+        };
 
         match self {
             Operation::CreateSimpleTable { table_name } => {
@@ -448,6 +488,15 @@ impl Operation {
             }
             Operation::ElleRead { .. } | Operation::ElleRwRead { .. } => {
                 stats.elle_reads += 1;
+            }
+            Operation::ElleInsertParent { .. } if !rows.is_empty() => {
+                stats.elle_parent_inserts += 1;
+            }
+            Operation::ElleDeleteParent { .. } if !rows.is_empty() => {
+                stats.elle_parent_deletes += 1;
+            }
+            Operation::ElleFindOrphans { .. } => {
+                stats.elle_orphan_checks += 1;
             }
             Operation::CreateSequence {
                 seq_name,
@@ -513,6 +562,24 @@ impl Operation {
     }
 }
 
+/// The parts of an Elle upsert that change a foreign key column: the column for the
+/// INSERT column list, its value for VALUES, and the assignment for DO UPDATE SET.
+/// All three are empty if the upsert changes no foreign key column.
+fn elle_fk_write_sql(fk: &Option<ElleFkWrite>) -> (String, String, String) {
+    match fk {
+        Some(fk) => {
+            let column = fk.column.name();
+            let value = fk.sql_value();
+            (
+                format!(", {column}"),
+                format!(", {value}"),
+                format!(", {column} = {value}"),
+            )
+        }
+        None => (String::new(), String::new(), String::new()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -522,6 +589,8 @@ mod tests {
     use turso_sqlite::SqliteDialect;
 
     use super::*;
+    use crate::elle::{ElleFkColumn, elle_table_sql};
+    use crate::properties::row_text;
 
     #[test]
     fn fts_comparison_sql_detects_duplicate_match_rows() {
@@ -591,6 +660,102 @@ mod tests {
         for value in &row[7..] {
             assert!(matches!(value, Value::Text(text) if text.as_str() == "1:9"));
         }
+    }
+
+    #[test]
+    fn elle_foreign_key_operations_obey_the_foreign_keys() {
+        let io = Arc::new(MemoryIO::new());
+        let database = Database::open_file(io, ":memory:", Arc::new(SqliteDialect)).unwrap();
+        let connection = database
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        connection.execute("PRAGMA foreign_keys = ON").unwrap();
+        let columns = "key TEXT PRIMARY KEY, vals TEXT DEFAULT ''";
+        connection
+            .execute(elle_table_sql("elle_lists", columns, true))
+            .unwrap();
+        let append = |key: &str, value: i64, column: ElleFkColumn, parent: Option<i64>| {
+            let op = Operation::ElleAppend {
+                table_name: "elle_lists".to_string(),
+                key: key.to_string(),
+                value,
+                fk: Some(ElleFkWrite { column, parent }),
+            };
+            query_all(&connection, &op.sql())
+        };
+        let run = |op: Operation| query_all(&connection, &op.sql());
+        let row = |key: &str| {
+            let sql = format!(
+                "SELECT vals, parent, lazy_parent, weak_parent FROM elle_lists WHERE key = '{key}'"
+            );
+            text(query_all(&connection, &sql))
+        };
+        let search = |pragma| {
+            let op = Operation::ElleFindOrphans {
+                table_name: "elle_lists".to_string(),
+                pragma,
+            };
+            text(query_all(&connection, &op.sql()))
+        };
+        let no_rows: [&str; 0] = [];
+
+        // A parent with a reference cannot be deleted.
+        append("k0", 1, ElleFkColumn::Parent, Some(1)).unwrap();
+        assert!(is_fk_error(&run(Operation::ElleDeleteParent { id: 1 })));
+        // A parent without references is deleted once, and inserted again once.
+        assert_eq!(text(run(Operation::ElleDeleteParent { id: 7 })), ["(7)"]);
+        assert_eq!(text(run(Operation::ElleDeleteParent { id: 7 })), no_rows);
+        // A write that references a missing parent fails, and does not append its value.
+        assert!(is_fk_error(&append("k0", 2, ElleFkColumn::Parent, Some(7))));
+        assert_eq!(row("k0"), ["(1, 1, NULL, NULL)"]);
+        assert_eq!(text(run(Operation::ElleInsertParent { id: 7 })), ["(7)"]);
+        assert_eq!(text(run(Operation::ElleInsertParent { id: 7 })), no_rows);
+        append("k0", 2, ElleFkColumn::Parent, Some(7)).unwrap();
+        assert_eq!(row("k0"), ["(1,2, 7, NULL, NULL)"]);
+
+        // A delete of a parent sets the ON DELETE SET NULL references to NULL.
+        append("k1", 3, ElleFkColumn::WeakParent, Some(3)).unwrap();
+        assert_eq!(row("k1"), ["(3, NULL, NULL, 3)"]);
+        assert_eq!(text(run(Operation::ElleDeleteParent { id: 3 })), ["(3)"]);
+        assert_eq!(row("k1"), ["(3, NULL, NULL, NULL)"]);
+
+        // In a transaction, a foreign key error fails only its statement. A deferred
+        // violation fails the COMMIT, and the transaction stays open.
+        connection.execute("BEGIN").unwrap();
+        append("k2", 4, ElleFkColumn::Parent, None).unwrap();
+        assert!(is_fk_error(&append("k2", 5, ElleFkColumn::Parent, Some(3))));
+        append("k2", 6, ElleFkColumn::LazyParent, Some(3)).unwrap();
+        assert!(is_fk_error(&run(Operation::Commit)));
+        assert!(!connection.get_auto_commit());
+        append("k2", 7, ElleFkColumn::LazyParent, None).unwrap();
+        run(Operation::Commit).unwrap();
+        assert_eq!(row("k2"), ["(4,6,7, NULL, NULL, NULL)"]);
+
+        // Both searches find a row that references a missing parent.
+        assert_eq!(search(false), no_rows);
+        assert_eq!(search(true), no_rows);
+        connection.execute("PRAGMA foreign_keys = OFF").unwrap();
+        assert_eq!(text(run(Operation::ElleDeleteParent { id: 7 })), ["(7)"]);
+        assert_eq!(search(false), ["(k0, 7, NULL, NULL)"]);
+        assert_eq!(search(true).len(), 1);
+    }
+
+    fn is_fk_error(result: &OpResult) -> bool {
+        matches!(result, Err(LimboError::ForeignKeyConstraint(_)))
+    }
+
+    fn text(result: OpResult) -> Vec<String> {
+        result.unwrap().iter().map(|row| row_text(row)).collect()
+    }
+
+    fn query_all(connection: &Arc<turso_core::Connection>, sql: &str) -> OpResult {
+        let mut statement = connection.prepare(sql)?;
+        let mut rows = Vec::new();
+        statement.run_with_row_callback(|row| {
+            rows.push(row.get_values().cloned().collect());
+            Ok(())
+        })?;
+        Ok(rows)
     }
 
     fn query_one(connection: &Arc<turso_core::Connection>, sql: &str) -> Vec<Value> {

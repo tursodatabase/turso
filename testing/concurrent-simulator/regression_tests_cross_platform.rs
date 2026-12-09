@@ -584,3 +584,101 @@ fn test_mvcc_checkpointed_upsert_changing_ipk() {
     }
     whopper.finalize_properties().expect("finalize properties");
 }
+
+/// A WAL run with foreign keys goes through each foreign key path, and no Elle row
+/// references a missing parent. In WAL mode, one transaction writes at a time, so the
+/// foreign key checks of a statement see all committed rows.
+#[test]
+fn test_elle_foreign_keys_hold_in_wal_mode() {
+    use std::sync::atomic::AtomicI64;
+    use turso_whopper::chaotic_elle::{ChaoticElleProfile, ChaoticWorkloadProfile, ElleModelKind};
+    use turso_whopper::elle::elle_table_sql;
+    use turso_whopper::properties::{ElleForeignKeysHold, ElleHistoryRecorder};
+    use turso_whopper::workloads::{
+        BeginWorkload, CommitWorkload, ElleAppendWorkload, ElleDeleteParentWorkload,
+        ElleFindOrphansWorkload, ElleInsertParentWorkload, ElleReadWorkload, RollbackWorkload,
+        Workload,
+    };
+    use turso_whopper::{Operation, StepResult, Whopper, WhopperOpts};
+
+    let history_path =
+        std::env::temp_dir().join(format!("elle-foreign-keys-{}.edn", std::process::id()));
+    let _ = std::fs::remove_file(&history_path);
+    let elle_counter = Arc::new(AtomicI64::new(1));
+    let workloads: Vec<(u32, Box<dyn Workload>)> = vec![
+        (
+            40,
+            Box::new(
+                ElleAppendWorkload::with_counter(elle_counter.clone()).with_foreign_keys(true),
+            ),
+        ),
+        (30, Box::new(ElleReadWorkload)),
+        (30, Box::new(BeginWorkload)),
+        (15, Box::new(CommitWorkload)),
+        (5, Box::new(RollbackWorkload)),
+        (6, Box::new(ElleInsertParentWorkload)),
+        (6, Box::new(ElleDeleteParentWorkload)),
+        (10, Box::new(ElleFindOrphansWorkload)),
+    ];
+    let chaotic: Vec<(f64, &'static str, Box<dyn ChaoticWorkloadProfile>)> = vec![(
+        0.3,
+        "chaotic-elle",
+        Box::new(
+            ChaoticElleProfile::new(
+                "elle_lists".to_string(),
+                ElleModelKind::ListAppend,
+                elle_counter,
+                false,
+            )
+            .with_foreign_keys(true),
+        ),
+    )];
+    let columns = "key TEXT PRIMARY KEY, vals TEXT DEFAULT ''";
+    let opts = WhopperOpts::fast()
+        .with_seed(1)
+        .with_max_steps(30_000)
+        .with_max_connections(4)
+        .with_elle_tables(vec![(
+            "elle_lists".to_string(),
+            elle_table_sql("elle_lists", columns, true),
+        )])
+        .with_foreign_keys(true)
+        .with_workloads(workloads)
+        .with_properties(vec![
+            Box::new(ElleHistoryRecorder::new(history_path.clone())),
+            Box::new(ElleForeignKeysHold),
+        ])
+        .with_chaotic_profiles(chaotic);
+    let mut whopper = Whopper::new(opts).expect("create whopper");
+    while !whopper.is_done() {
+        match whopper.step() {
+            Ok(StepResult::Ok) => {}
+            Ok(StepResult::WalSizeLimitExceeded) => break,
+            Err(e) => panic!("elle foreign key simulation failed: {e}"),
+        }
+    }
+    let searches = [false, true].map(|pragma| Operation::ElleFindOrphans {
+        table_name: "elle_lists".to_string(),
+        pragma,
+    });
+    whopper
+        .reopen_and_run(&searches)
+        .expect("no row references a missing parent");
+    whopper.finalize_properties().expect("export elle history");
+    let history = std::fs::read_to_string(&history_path).expect("read elle history");
+    let _ = std::fs::remove_file(&history_path);
+
+    let stats = &whopper.stats;
+    assert!(stats.elle_fk_errors > 0, "{stats:?}");
+    assert!(stats.elle_parent_deletes > 0, "{stats:?}");
+    assert!(stats.elle_parent_inserts > 0, "{stats:?}");
+    assert!(stats.elle_orphan_checks > 2, "{stats:?}");
+    // A write that fails with a foreign key error in an open transaction gets a failed
+    // transaction of its own, on a process that the fibers do not use.
+    assert!(
+        history
+            .lines()
+            .any(|line| line.starts_with("{:type :fail") && line.contains(":process 100000")),
+        "no failed write of an open transaction in the history"
+    );
+}

@@ -15,7 +15,10 @@ use sql_generation::{
     },
 };
 
-use crate::elle::{ELLE_LIST_APPEND_KEY_COUNT, ELLE_RW_REGISTER_KEY_COUNT, elle_key_name};
+use crate::elle::{
+    ELLE_LIST_APPEND_KEY_COUNT, ELLE_RW_REGISTER_KEY_COUNT, elle_key_name, random_elle_fk_write,
+    random_elle_parent,
+};
 use crate::operations::{Operation, TxMode};
 use crate::{FiberState, SimulatorState};
 
@@ -536,20 +539,28 @@ impl Workload for CreateElleTableWorkload {
 pub struct ElleAppendWorkload {
     /// Counter for generating unique append values
     pub value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    /// If true, some appends also change a foreign key column of the row.
+    pub foreign_keys: bool,
 }
 
 impl ElleAppendWorkload {
     pub fn new() -> Self {
-        Self {
-            value_counter: std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)),
-        }
+        Self::with_counter(std::sync::Arc::new(std::sync::atomic::AtomicI64::new(1)))
     }
 
     /// Create with a shared counter (for coordinating with chaotic Elle workloads).
     pub fn with_counter(counter: std::sync::Arc<std::sync::atomic::AtomicI64>) -> Self {
         Self {
             value_counter: counter,
+            foreign_keys: false,
         }
+    }
+
+    /// Let some appends change a foreign key column. The Elle table must have the
+    /// foreign key columns of `elle_table_sql`.
+    pub fn with_foreign_keys(mut self, foreign_keys: bool) -> Self {
+        self.foreign_keys = foreign_keys;
+        self
     }
 }
 
@@ -574,6 +585,7 @@ impl Workload for ElleAppendWorkload {
             table_name,
             key,
             value,
+            fk: random_elle_fk_write(self.foreign_keys, rng),
         })
     }
 }
@@ -601,6 +613,8 @@ impl Workload for ElleReadWorkload {
 pub struct ElleRwWriteWorkload {
     /// Counter for generating unique write values
     pub value_counter: std::sync::Arc<std::sync::atomic::AtomicI64>,
+    /// If true, some writes also change a foreign key column of the row.
+    pub foreign_keys: bool,
 }
 
 impl ElleRwWriteWorkload {
@@ -608,7 +622,15 @@ impl ElleRwWriteWorkload {
     pub fn with_counter(counter: std::sync::Arc<std::sync::atomic::AtomicI64>) -> Self {
         Self {
             value_counter: counter,
+            foreign_keys: false,
         }
+    }
+
+    /// Let some writes change a foreign key column. The Elle table must have the
+    /// foreign key columns of `elle_table_sql`.
+    pub fn with_foreign_keys(mut self, foreign_keys: bool) -> Self {
+        self.foreign_keys = foreign_keys;
+        self
     }
 }
 
@@ -627,6 +649,7 @@ impl Workload for ElleRwWriteWorkload {
             table_name,
             key,
             value,
+            fk: random_elle_fk_write(self.foreign_keys, rng),
         })
     }
 }
@@ -643,6 +666,55 @@ impl Workload for ElleRwReadWorkload {
         let key = elle_key_name(rng.random_range(0..ELLE_RW_REGISTER_KEY_COUNT));
 
         Some(Operation::ElleRwRead { table_name, key })
+    }
+}
+
+// ============================================================================
+// Elle Foreign Key Workloads
+// ============================================================================
+
+/// Insert a random parent row of the Elle foreign keys again, after a delete.
+pub struct ElleInsertParentWorkload;
+
+impl Workload for ElleInsertParentWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        Some(Operation::ElleInsertParent {
+            id: random_elle_parent(rng),
+        })
+    }
+}
+
+/// Delete a random parent row of the Elle foreign keys. The delete fails if an Elle row
+/// references the parent through a foreign key without `ON DELETE SET NULL`.
+pub struct ElleDeleteParentWorkload;
+
+impl Workload for ElleDeleteParentWorkload {
+    fn generate(&self, _ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        Some(Operation::ElleDeleteParent {
+            id: random_elle_parent(rng),
+        })
+    }
+}
+
+/// Search an Elle table for rows whose foreign keys reference a missing parent. The
+/// search runs only outside of transactions: inside a transaction, it can see the rows of
+/// a deferred foreign key violation that the COMMIT will refuse.
+pub struct ElleFindOrphansWorkload;
+
+impl Workload for ElleFindOrphansWorkload {
+    fn generate(&self, ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation> {
+        if *ctx.fiber_state != FiberState::Idle {
+            return None;
+        }
+        let table_name = ctx.sim_state.elle_tables.pick(rng)?.0.clone();
+        Some(Operation::ElleFindOrphans {
+            table_name,
+            pragma: rng.random_bool(0.5),
+        })
+    }
+
+    fn checks_results(&self) -> bool {
+        true
     }
 }
 

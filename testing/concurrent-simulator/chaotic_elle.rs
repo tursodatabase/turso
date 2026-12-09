@@ -27,8 +27,12 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use rand::Rng;
 use rand_chacha::ChaCha8Rng;
+use turso_core::LimboError;
 
-use crate::elle::{ELLE_LIST_APPEND_KEY_COUNT, ELLE_RW_REGISTER_KEY_COUNT, elle_key_name};
+use crate::elle::{
+    ELLE_LIST_APPEND_KEY_COUNT, ELLE_RW_REGISTER_KEY_COUNT, ElleFkWrite, elle_key_name,
+    random_elle_fk_write,
+};
 use crate::operations::{OpResult, Operation, TxMode};
 
 /// A chaotic workload instance (one per fiber, drives a single transaction).
@@ -55,8 +59,14 @@ pub enum ElleModelKind {
 #[derive(Debug, Clone)]
 enum PlannedOp {
     Begin,
-    Read { key: String },
-    Write { key: String, value: i64 },
+    Read {
+        key: String,
+    },
+    Write {
+        key: String,
+        value: i64,
+        fk: Option<ElleFkWrite>,
+    },
     Commit,
     Rollback,
 }
@@ -105,16 +115,18 @@ impl ChaoticElleWorkload {
                     key: key.clone(),
                 },
             },
-            PlannedOp::Write { key, value } => match self.model {
+            PlannedOp::Write { key, value, fk } => match self.model {
                 ElleModelKind::ListAppend => Operation::ElleAppend {
                     table_name: self.table_name.clone(),
                     key: key.clone(),
                     value: *value,
+                    fk: *fk,
                 },
                 ElleModelKind::RwRegister => Operation::ElleRwWrite {
                     table_name: self.table_name.clone(),
                     key: key.clone(),
                     value: *value,
+                    fk: *fk,
                 },
             },
             PlannedOp::Commit => Operation::Commit,
@@ -127,9 +139,16 @@ impl ChaoticWorkload for ChaoticElleWorkload {
     fn next(&mut self, result: Option<OpResult>) -> Option<Operation> {
         // On error, bail out — simulator auto-rollback handles cleanup,
         // ElleHistoryRecorder emits :fail for the pending transaction.
+        // A write that fails with a foreign key error is different: it fails
+        // alone, and the transaction stays open for the next operation.
         if let Some(Err(e)) = &result {
-            tracing::trace!("operation error: {}", e);
-            return None;
+            let last = self.index.checked_sub(1).map(|index| &self.ops[index]);
+            let write_failed_alone = matches!(e, LimboError::ForeignKeyConstraint(_))
+                && matches!(last, Some(PlannedOp::Write { .. }));
+            if !write_failed_alone {
+                tracing::trace!("operation error: {}", e);
+                return None;
+            }
         }
 
         if self.index >= self.ops.len() {
@@ -151,6 +170,8 @@ pub struct ChaoticElleProfile {
     model: ElleModelKind,
     value_counter: Arc<AtomicI64>,
     enable_mvcc: bool,
+    /// If true, some writes also change a foreign key column of the row.
+    foreign_keys: bool,
 }
 
 impl ChaoticElleProfile {
@@ -165,7 +186,15 @@ impl ChaoticElleProfile {
             model,
             value_counter,
             enable_mvcc,
+            foreign_keys: false,
         }
+    }
+
+    /// Let some writes change a foreign key column. The Elle table must have the
+    /// foreign key columns of `elle_table_sql`.
+    pub fn with_foreign_keys(mut self, foreign_keys: bool) -> Self {
+        self.foreign_keys = foreign_keys;
+        self
     }
 
     /// Allocate a globally unique append value.
@@ -212,10 +241,7 @@ impl ChaoticElleProfile {
             PlannedOp::Read {
                 key: keys[0].clone(),
             },
-            PlannedOp::Write {
-                key: keys[1].clone(),
-                value: self.next_value(),
-            },
+            self.write(keys[1].clone(), rng),
             PlannedOp::Commit,
         ]
     }
@@ -240,10 +266,7 @@ impl ChaoticElleProfile {
         vec![
             PlannedOp::Begin,
             PlannedOp::Read { key: key.clone() },
-            PlannedOp::Write {
-                key,
-                value: self.next_value(),
-            },
+            self.write(key, rng),
             PlannedOp::Commit,
         ]
     }
@@ -254,10 +277,8 @@ impl ChaoticElleProfile {
         let n = rng.random_range(1..=3);
         let mut ops = vec![PlannedOp::Begin];
         for _ in 0..n {
-            ops.push(PlannedOp::Write {
-                key: self.random_key(rng),
-                value: self.next_value(),
-            });
+            let key = self.random_key(rng);
+            ops.push(self.write(key, rng));
         }
         ops.push(PlannedOp::Rollback);
         ops
@@ -279,10 +300,7 @@ impl ChaoticElleProfile {
             if rng.random_bool(0.5) {
                 ops.push(PlannedOp::Read { key: other_key });
             } else {
-                ops.push(PlannedOp::Write {
-                    key: other_key,
-                    value: self.next_value(),
-                });
+                ops.push(self.write(other_key, rng));
             }
         }
 
@@ -298,10 +316,8 @@ impl ChaoticElleProfile {
         let n = rng.random_range(2..=3);
         let mut ops = vec![PlannedOp::Begin];
         for _ in 0..n {
-            ops.push(PlannedOp::Write {
-                key: self.random_key(rng),
-                value: self.next_value(),
-            });
+            let key = self.random_key(rng);
+            ops.push(self.write(key, rng));
         }
         ops.push(PlannedOp::Commit);
         ops
@@ -317,14 +333,20 @@ impl ChaoticElleProfile {
             if rng.random_bool(0.5) {
                 ops.push(PlannedOp::Read { key });
             } else {
-                ops.push(PlannedOp::Write {
-                    key,
-                    value: self.next_value(),
-                });
+                ops.push(self.write(key, rng));
             }
         }
         ops.push(PlannedOp::Commit);
         ops
+    }
+
+    /// Plan a write of a new unique value to `key`.
+    fn write(&self, key: String, rng: &mut ChaCha8Rng) -> PlannedOp {
+        PlannedOp::Write {
+            key,
+            value: self.next_value(),
+            fk: random_elle_fk_write(self.foreign_keys, rng),
+        }
     }
 }
 
@@ -360,5 +382,95 @@ impl ChaoticWorkloadProfile for ChaoticElleProfile {
             self.enable_mvcc,
             ops,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rand::SeedableRng;
+
+    use super::*;
+
+    #[test]
+    fn foreign_key_error_of_a_write_does_not_end_the_transaction() {
+        let mut workload = workload(vec![
+            PlannedOp::Begin,
+            write("k0"),
+            write("k1"),
+            PlannedOp::Commit,
+        ]);
+        assert!(matches!(workload.next(None), Some(Operation::Begin { .. })));
+        assert!(matches!(
+            workload.next(Some(Ok(vec![]))),
+            Some(Operation::ElleAppend { .. })
+        ));
+        assert!(matches!(
+            workload.next(fk_error()),
+            Some(Operation::ElleAppend { .. })
+        ));
+        assert!(matches!(
+            workload.next(Some(Ok(vec![]))),
+            Some(Operation::Commit)
+        ));
+        // A COMMIT that fails leaves the transaction to the rollback of the driver.
+        assert!(workload.next(fk_error()).is_none());
+    }
+
+    #[test]
+    fn other_error_of_a_write_ends_the_transaction() {
+        let mut workload = workload(vec![PlannedOp::Begin, write("k0"), PlannedOp::Commit]);
+        workload.next(None).unwrap();
+        workload.next(Some(Ok(vec![]))).unwrap();
+        assert!(
+            workload
+                .next(Some(Err(LimboError::WriteWriteConflict)))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn only_a_profile_with_foreign_keys_plans_foreign_key_writes() {
+        let counter = Arc::new(AtomicI64::new(1));
+        let profile = |foreign_keys| {
+            ChaoticElleProfile::new(
+                "elle_lists".to_string(),
+                ElleModelKind::ListAppend,
+                counter.clone(),
+                false,
+            )
+            .with_foreign_keys(foreign_keys)
+        };
+        let fk_writes = |profile: ChaoticElleProfile| {
+            let mut rng = ChaCha8Rng::seed_from_u64(7);
+            (0..100)
+                .flat_map(|_| profile.build_blind_multi_writer(&mut rng))
+                .filter(|op| matches!(op, PlannedOp::Write { fk: Some(_), .. }))
+                .count()
+        };
+        assert_eq!(fk_writes(profile(false)), 0);
+        assert!(fk_writes(profile(true)) > 0);
+    }
+
+    fn workload(ops: Vec<PlannedOp>) -> ChaoticElleWorkload {
+        ChaoticElleWorkload::new(
+            "elle_lists".to_string(),
+            ElleModelKind::ListAppend,
+            false,
+            ops,
+        )
+    }
+
+    fn write(key: &str) -> PlannedOp {
+        PlannedOp::Write {
+            key: key.to_string(),
+            value: 1,
+            fk: None,
+        }
+    }
+
+    fn fk_error() -> Option<OpResult> {
+        Some(Err(LimboError::ForeignKeyConstraint(
+            "FOREIGN KEY constraint failed".into(),
+        )))
     }
 }
