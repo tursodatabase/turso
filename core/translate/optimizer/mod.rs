@@ -2776,7 +2776,8 @@ fn optimize_table_access(
         initial_input_cardinality,
         None,
         true,
-        // FIXME: UPDATE and DELETE do not use an IN column in a seek key yet.
+        // FIXME: The planner of a one-table UPDATE or DELETE does not use an
+        // IN column in a seek key yet. UPDATE ... FROM uses the SELECT planner.
         false,
     )?
     else {

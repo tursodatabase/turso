@@ -359,8 +359,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
 
         if let Some(idx) = self.seek_index {
             for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
-                // The IN values were encoded when they were read into the
-                // temporary index.
+                // The IN values are encoded where they are read.
                 if self.seek_def.is_in_key_component(i) {
                     continue;
                 }
