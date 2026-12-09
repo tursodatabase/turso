@@ -211,6 +211,7 @@ impl PostgreSQLTranslator {
         &self,
         parse_result: &ParseResult,
     ) -> Result<TranslateResult, ParseError> {
+        self.stack_reserve.set(None);
         let nodes = parse_result.protobuf.nodes();
         let Some(node) = nodes.first() else {
             return Err(ParseError::sqlstate(
@@ -2836,6 +2837,7 @@ impl PostgreSQLTranslator {
         &self,
         select: &pg_query::protobuf::SelectStmt,
     ) -> Result<ast::Select, ParseError> {
+        self.check_stack_depth()?;
         // Top-level SELECT INTO is intercepted (and its IntoClause stripped)
         // before translation, so an INTO seen here is in a nested position,
         // which PG rejects during parse analysis.
@@ -9823,6 +9825,68 @@ pub(crate) fn one_selected_value(parse_result: &ParseResult) -> Option<&pg_query
         return None;
     };
     target.val.as_deref()
+}
+
+/// Counts one more level of nested expression until it is dropped.
+struct ExprDepthGuard<'a> {
+    depth: &'a std::cell::Cell<usize>,
+}
+
+impl<'a> ExprDepthGuard<'a> {
+    /// Refuses an expression deeper than [`turso_ast::MAX_EXPR_DEPTH`], as
+    /// the SQLite parser does, because the planner recurses over expressions
+    /// without a check. PostgreSQL accepts deeper expressions and stops only
+    /// at its stack limit, with the same error.
+    fn enter(depth: &'a std::cell::Cell<usize>) -> Result<Self, ParseError> {
+        if depth.get() >= turso_ast::MAX_EXPR_DEPTH {
+            return Err(crate::stack_depth_limit_exceeded());
+        }
+        depth.set(depth.get() + 1);
+        Ok(Self { depth })
+    }
+}
+
+impl Drop for ExprDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.set(self.depth.get() - 1);
+    }
+}
+
+/// The translator stops when less stack than this is left. On a stack that
+/// is smaller than four times this value, a quarter of the stack that is left
+/// at the first check is the reserve.
+const STACK_RESERVE: usize = 256 * 1024;
+
+impl PostgreSQLTranslator {
+    /// Refuses to translate deeper when the stack is almost used, as
+    /// PostgreSQL does with `check_stack_depth()`. The first check of a
+    /// translation sets the reserve: `STACK_RESERVE`, or a quarter of the
+    /// stack that is left when that is less. A thread with a small stack, such
+    /// as the 128 KiB default stack of musl, can then translate usual
+    /// statements.
+    fn check_stack_depth(&self) -> Result<(), ParseError> {
+        // stacker reads the bounds of the thread's own stack. Code that runs
+        // on a different stack, such as a shuttle task, reads 0 because
+        // stacker clips a stack pointer below these bounds to 0. On the
+        // thread's own stack the reading cannot be 0, because the guard page
+        // stops the thread first. Thus a reading of 0 means that the stack is
+        // not known, and the check passes.
+        let Some(left) = stacker::remaining_stack() else {
+            return Ok(());
+        };
+        let reserve = match self.stack_reserve.get() {
+            Some(reserve) => reserve,
+            None => {
+                let reserve = STACK_RESERVE.min(left / 4);
+                self.stack_reserve.set(Some(reserve));
+                reserve
+            }
+        };
+        if (1..reserve).contains(&left) {
+            return Err(crate::stack_depth_limit_exceeded());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
