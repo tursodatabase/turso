@@ -19533,6 +19533,13 @@ fn op_journal_mode_inner(
                     )
                     .into());
                 }
+                // The MVCC bootstrap creates its metadata table with
+                // `Pager::btree_create`. The switch writes MVCC to page 1 before
+                // that step, so a failure there leaves a database that no open
+                // can bootstrap. Refuse here, before anything is written.
+                if matches!(new_mode, journal_mode::JournalMode::Mvcc) {
+                    pager.root_page_auto_vacuum_mode()?;
+                }
 
                 state.active_op_state.journal_mode().new_mode = Some(new_mode);
                 state.active_op_state.journal_mode().sub_state = OpJournalModeSubState::Checkpoint;

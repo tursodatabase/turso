@@ -3142,8 +3142,7 @@ impl Pager {
         //  If autovacuum is enabled, we need to allocate a new page number that is greater than the largest root page number
         #[cfg(feature = "autovacuum")]
         {
-            let auto_vacuum_mode =
-                AutoVacuumMode::from(self.auto_vacuum_mode.load(Ordering::SeqCst));
+            let auto_vacuum_mode = self.root_page_auto_vacuum_mode()?;
             match auto_vacuum_mode {
                 AutoVacuumMode::None => {
                     let page =
@@ -3231,13 +3230,23 @@ impl Pager {
                     }
                 }
                 AutoVacuumMode::Incremental => {
-                    return Err(LimboError::InternalError(
-                        "Incremental auto-vacuum is not supported".to_string(),
-                    )
-                    .into());
+                    unreachable!("root_page_auto_vacuum_mode refuses INCREMENTAL mode");
                 }
             }
         }
+    }
+
+    /// Returns the auto-vacuum mode that `btree_create` uses, or the error that
+    /// `btree_create` gives because it cannot create a root page in that mode.
+    pub fn root_page_auto_vacuum_mode(&self) -> Result<AutoVacuumMode> {
+        let auto_vacuum_mode = self.get_auto_vacuum_mode();
+        #[cfg(feature = "autovacuum")]
+        if auto_vacuum_mode == AutoVacuumMode::Incremental {
+            return Err(LimboError::InternalError(
+                "Incremental auto-vacuum is not supported".to_string(),
+            ));
+        }
+        Ok(auto_vacuum_mode)
     }
 
     /// Allocate a new overflow page.
