@@ -1355,7 +1355,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         index,
                         btree_cursor,
-                        None,
+                        program.fk_reads.get(*cursor_id),
                     )?,
                     None => MvCursor::new(
                         mv_store,
@@ -1364,7 +1364,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         MvccCursorType::Table,
                         btree_cursor,
-                        None,
+                        program.fk_reads.get(*cursor_id),
                     )?,
                 };
                 Ok(OpenedBTree::Mvcc(Box::new(
@@ -13171,7 +13171,7 @@ pub(super) fn op_open_write(
                             root_page,
                             index,
                             btree_cursor,
-                            None,
+                            program.fk_reads.get(*cursor_id),
                         )?,
                         None => MvCursor::new(
                             mv_store,
@@ -13180,7 +13180,7 @@ pub(super) fn op_open_write(
                             root_page,
                             MvccCursorType::Table,
                             btree_cursor,
-                            None,
+                            program.fk_reads.get(*cursor_id),
                         )?,
                     };
                     Ok(OpenedBTree::Mvcc(Box::new(
@@ -15961,7 +15961,9 @@ pub(super) fn op_open_dup(
                             root_page,
                             MvccCursorType::Table,
                             cursor,
-                            None,
+                            // The copy reads for the same purpose as the cursor
+                            // it copies.
+                            program.fk_reads.get(*original_cursor_id),
                         )?
                         .with_work_counters(state.cursor_work.clone()),
                     ))

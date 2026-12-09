@@ -5,6 +5,7 @@ use super::{
     build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::alloc::StatementAllocationSite;
+use crate::mvcc::database::read_set::FkRead;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
     delete::{
@@ -211,32 +212,53 @@ pub(super) fn affected_parent_fks_for_update(
     Ok(affected_fks)
 }
 
-/// Open a read cursor on an index and return its cursor id.
+/// Open a read cursor on an index and return its cursor id. `fk_read` is how
+/// the cursor reads for a foreign key check, or None when it does not read for
+/// one.
 #[inline]
-pub(super) fn open_read_index(program: &mut ProgramBuilder, idx: &Arc<Index>, db: usize) -> usize {
+pub(super) fn open_read_index(
+    program: &mut ProgramBuilder,
+    idx: &Arc<Index>,
+    db: usize,
+    fk_read: Option<FkRead>,
+) -> Result<usize> {
     let icur = program.alloc_cursor_id(CursorType::BTreeIndex(idx.clone()));
+
+    if let Some(read) = fk_read {
+        program.mark_fk_read(icur, read)?;
+    }
+
     program.emit_insn(Insn::OpenRead {
         cursor_id: icur,
         root_page: idx.root_page,
         db,
     });
-    icur
+
+    Ok(icur)
 }
 
-/// Open a read cursor on a table and return its cursor id.
+/// Open a read cursor on a table and return its cursor id. `fk_read` is how the
+/// cursor reads for a foreign key check, or None when it does not read for one.
 #[inline]
 pub(super) fn open_read_table(
     program: &mut ProgramBuilder,
     tbl: &Arc<BTreeTable>,
     db: usize,
-) -> usize {
+    fk_read: Option<FkRead>,
+) -> Result<usize> {
     let tcur = program.alloc_cursor_id(CursorType::BTreeTable(tbl.clone()));
+
+    if let Some(read) = fk_read {
+        program.mark_fk_read(tcur, read)?;
+    }
+
     program.emit_insn(Insn::OpenRead {
         cursor_id: tcur,
         root_page: tbl.root_page,
         db,
     });
-    tcur
+
+    Ok(tcur)
 }
 
 /// Copy the first `len` registers of the key starting at `src_start` to a
@@ -462,7 +484,7 @@ where
         .iter()
         .any(|column| child_tbl.columns()[column.child_pos].is_virtual_generated());
 
-    let ccur = open_read_table(program, child_tbl, database_id);
+    let ccur = open_read_table(program, child_tbl, database_id, Some(FkRead::Scan))?;
     let done = program.allocate_label();
     program.emit_insn(Insn::Rewind {
         cursor_id: ccur,
@@ -1564,12 +1586,11 @@ pub(super) fn emit_fk_child_new_key_check(
     }
 
     if fk_ref.parent_uses_rowid {
-        let pcur = open_read_table(program, parent_tbl, database_id);
-
         // The first child column holds the rowid, in the stored form of the
         // parent column. Copy it, so that MustBeInt does not change the value
         // that the row stores.
         let violation = program.allocate_label();
+        let missing_row = program.allocate_label();
         let val_reg = emit_child_value_in_parent_form(
             program,
             resolver,
@@ -1601,23 +1622,28 @@ pub(super) fn emit_fk_child_new_key_check(
             });
         }
 
+        // Opened after the comparison above, as in SQLite, so that each path
+        // that opens the cursor closes it. A cursor that records its reads and
+        // stays open makes COMMIT check the whole table.
+        let pcur = open_read_table(program, parent_tbl, database_id, Some(FkRead::Probe))?;
         program.emit_insn(Insn::NotExists {
             cursor: pcur,
             rowid_reg: tmp,
-            target_pc: violation,
+            target_pc: missing_row,
         });
         program.emit_insn(Insn::Close { cursor_id: pcur });
         program.emit_insn(Insn::Goto { target_pc: fk_ok });
 
-        program.preassign_label_to_next_insn(violation);
+        program.preassign_label_to_next_insn(missing_row);
         program.emit_insn(Insn::Close { cursor_id: pcur });
+        program.preassign_label_to_next_insn(violation);
         emit_missing_parent(program)?;
     } else {
         let idx = fk_ref
             .parent_unique_index
             .as_ref()
             .expect("parent unique index required");
-        let icur = open_read_index(program, idx, database_id);
+        let icur = open_read_index(program, idx, database_id, Some(FkRead::Probe))?;
 
         // The probe holds the NEW child key in the order of the parent index
         // columns, in the stored form of the parent columns, with the
@@ -2194,6 +2220,11 @@ fn child_namespace_name(
 /// Compile and emit the action of `fk_ref` as a sub-program: its ON DELETE
 /// action when `ctx` is for a deleted parent row, its ON UPDATE action when
 /// `ctx` is for an updated parent key.
+///
+/// The cursors of the action are not marked as foreign key reads. The statement
+/// checked the same key before it runs the action, and that check records the
+/// read. The action writes each child row that it finds, so the write set has
+/// these rows.
 fn fire_fk_action(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -2728,7 +2759,7 @@ where
         seek_columns,
     }) = child_index_for_fk(resolver, database_id, fk_ref, search)
     {
-        let icur = open_read_index(program, &index, database_id);
+        let icur = open_read_index(program, &index, database_id, Some(FkRead::Probe))?;
         index_scan_match_any(
             program,
             icur,

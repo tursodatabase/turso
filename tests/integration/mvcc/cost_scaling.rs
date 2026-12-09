@@ -95,7 +95,7 @@ use std::sync::{Arc, OnceLock};
 use turso_core::alloc::DynAllocator;
 use turso_core::io::MemoryIO;
 use turso_core::mvcc::cursor::CursorYieldPoint;
-use turso_core::mvcc::database::MvStore;
+use turso_core::mvcc::database::{MvStore, RangeCheck};
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
 use turso_core::mvcc::MvccClock;
@@ -2790,6 +2790,198 @@ fn test_cursor_work_counts_mvstore_iterators_exactly() {
             entries.contains(&work.mvcc_entries_examined),
             "`{sql}`: {work:?}"
         );
+    }
+}
+
+/// A database with `t(id INTEGER PRIMARY KEY, k INTEGER)`, an index on `k` and
+/// the rows `(i, i)` for `i` in `1..=n`.
+fn read_range_db(n: usize) -> (MvccTestDbNoConn, Arc<Connection>) {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(&conn, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER)");
+    run(&conn, "CREATE INDEX t_k ON t(k)");
+    run(
+        &conn,
+        &format!("INSERT INTO t SELECT value, value FROM generate_series(1, {n})"),
+    );
+
+    (db, conn)
+}
+
+/// The number of ranges with `check` that the closed cursors of the transaction
+/// of `conn` recorded.
+fn tx_read_range_count(db: &MvccTestDbNoConn, conn: &Arc<Connection>, check: RangeCheck) -> usize {
+    let (tx_id, _) = conn
+        .get_mv_tx()
+        .expect("the connection has an MVCC transaction");
+
+    db.get_mvcc_store()
+        .tx_read_range_count(tx_id, check)
+        .unwrap()
+}
+
+/// A statement that runs no foreign key check records no range: in a BEGIN
+/// CONCURRENT transaction, in a plain BEGIN and in autocommit. Read tracking
+/// costs such a statement one test of a field for each seek.
+#[test]
+fn test_statement_without_foreign_key_check_records_no_range() {
+    let (db, conn) = read_range_db(34);
+    let statements = [
+        "SELECT id FROM t",
+        "SELECT k FROM t ORDER BY k",
+        "SELECT * FROM t WHERE id = 5",
+        "SELECT * FROM t WHERE k BETWEEN 3 AND 9",
+        "UPDATE t SET k = k + 1 WHERE id = 7",
+    ];
+
+    for begin in ["BEGIN CONCURRENT", "BEGIN"] {
+        run(&conn, begin);
+
+        for sql in statements {
+            let (_, work) = run_measured(&conn, sql, &[]);
+            assert_eq!(work.read_ranges, 0, "`{begin}`, `{sql}`: {work:?}");
+        }
+
+        for check in [RangeCheck::Versions, RangeCheck::Existence] {
+            assert_eq!(
+                tx_read_range_count(&db, &conn, check),
+                0,
+                "`{begin}`, {check:?}"
+            );
+        }
+
+        run(&conn, "COMMIT");
+    }
+
+    let (_, work) = run_measured(&conn, "SELECT id FROM t", &[]);
+    assert_eq!(work.read_ranges, 0, "autocommit: {work:?}");
+}
+
+/// A BEGIN CONCURRENT transaction records the reads of its foreign key checks:
+/// each probe of a parent key records, the transaction keeps each probed key
+/// once, and the write of the child row records nothing.
+#[test]
+fn test_fk_check_records_each_probed_parent_key_once() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(&conn, "PRAGMA foreign_keys = ON");
+    run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY, name TEXT)");
+    run(
+        &conn,
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id))",
+    );
+    run(&conn, "CREATE INDEX c_pid ON c(pid)");
+    run(&conn, "INSERT INTO p VALUES (1, 'a'), (2, 'b')");
+    run(&conn, "BEGIN CONCURRENT");
+
+    for (sql, ranges) in [
+        ("INSERT INTO c VALUES (1, 1)", 1),
+        ("INSERT INTO c VALUES (2, 1), (3, 2)", 2),
+    ] {
+        let (_, work) = run_measured(&conn, sql, &[]);
+        assert_eq!(work.read_ranges, ranges, "`{sql}`: {work:?}");
+    }
+
+    // The check of each row opens and closes its own parent cursor. Two of the
+    // three probes read the key of parent 1.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 2);
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 0);
+    run(&conn, "COMMIT");
+
+    // Without foreign key checks, nothing records.
+    run(&conn, "PRAGMA foreign_keys = OFF");
+    run(&conn, "BEGIN CONCURRENT");
+    let (_, work) = run_measured(&conn, "INSERT INTO c VALUES (4, 1)", &[]);
+    assert_eq!(work.read_ranges, 0, "{work:?}");
+
+    for check in [RangeCheck::Versions, RangeCheck::Existence] {
+        assert_eq!(tx_read_range_count(&db, &conn, check), 0, "{check:?}");
+    }
+
+    run(&conn, "COMMIT");
+}
+
+/// A foreign key action records nothing itself. The check before it reads the
+/// child rows of the same key, and the action writes each row that it finds.
+#[test]
+fn test_fk_action_adds_no_read_to_its_checks() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(&conn, "PRAGMA foreign_keys = ON");
+    run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY)");
+    run(
+        &conn,
+        "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE CASCADE)",
+    );
+    run(&conn, "CREATE INDEX c_pid ON c(pid)");
+    run(&conn, "INSERT INTO p VALUES (1), (2)");
+    run(&conn, "INSERT INTO c VALUES (1, 1), (2, 1), (3, 1), (4, 2)");
+    run(&conn, "BEGIN CONCURRENT");
+    let (_, work) = run_measured(&conn, "DELETE FROM p WHERE id = 1", &[]);
+    // The probe for children before the delete (1), and for each of the 3
+    // deleted children the probe of its parent (1).
+    assert_eq!(work.read_ranges, 4, "{work:?}");
+    // The transaction keeps each probed key once: the key of parent 1 in
+    // `c_pid`, and the key of parent 1 in `p`, which each of the 3 children
+    // reads through its own cursor.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Existence), 2);
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 0);
+    run(&conn, "COMMIT");
+    let rows: Vec<Vec<Value>> = run_measured(&conn, "SELECT id FROM c", &[]).0;
+    assert_eq!(rows, vec![vec![int(4)]]);
+}
+
+/// A foreign key check that scans a child table without an index on its foreign
+/// key columns compares the values of those columns. An UPDATE of such a value
+/// keeps each rowid, so a check of the existence of keys cannot see it, and the
+/// scan records with `RangeCheck::Versions`. A probe of an index on the foreign
+/// key columns reads keys that hold the values, so it records with
+/// `RangeCheck::Existence`. PRAGMA foreign_key_check is not a check of a write,
+/// so it records nothing.
+#[test]
+fn test_fk_child_scan_records_versions_and_probe_records_existence() {
+    for (on_delete, child_index, sql, versions, existence) in [
+        ("NO ACTION", false, "DELETE FROM p WHERE id = 1", 1, 0),
+        ("NO ACTION", true, "DELETE FROM p WHERE id = 1", 0, 1),
+        ("CASCADE", false, "DELETE FROM p WHERE id = 1", 1, 0),
+        ("SET NULL", false, "DELETE FROM p WHERE id = 1", 1, 0),
+        ("NO ACTION", false, "PRAGMA foreign_key_check", 0, 0),
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+        run(&conn, "PRAGMA foreign_keys = ON");
+        run(&conn, "CREATE TABLE p(id INTEGER PRIMARY KEY)");
+        run(
+            &conn,
+            &format!(
+                "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE {on_delete})"
+            ),
+        );
+
+        if child_index {
+            run(&conn, "CREATE INDEX c_pid ON c(pid)");
+        }
+
+        run(&conn, "INSERT INTO p VALUES (1), (2)");
+        run(&conn, "INSERT INTO c VALUES (10, 2)");
+        run(&conn, "BEGIN CONCURRENT");
+        run_measured(&conn, sql, &[]);
+        let case = format!("ON DELETE {on_delete}, child index {child_index}, `{sql}`");
+        assert_eq!(
+            tx_read_range_count(&db, &conn, RangeCheck::Versions),
+            versions,
+            "{case}"
+        );
+        assert_eq!(
+            tx_read_range_count(&db, &conn, RangeCheck::Existence),
+            existence,
+            "{case}"
+        );
+        run(&conn, "COMMIT");
     }
 }
 

@@ -21,9 +21,9 @@ addr  opcode       p1  p2  p3  p4          p5  comment
    4  Affinity      3   1   0               0  r[3..4] = D
    5  MakeRecord    3   1   4               0  r[4]=mkrec(r[3..3])
    6  IsNull        3  15   0               0  if (r[3]==NULL) goto 15
-   7  OpenRead      1   2   0  k(2,B,B)     0  =p_rowid, root=2, iDb=0
-   8  Copy          3   5   0               0  r[5]=r[3]
-   9  MustBeInt     5  13   0               0
+   7  Copy          3   5   0               0  r[5]=r[3]
+   8  MustBeInt     5  14   0               0
+   9  OpenRead      1   2   0  k(2,B,B)     0  =p_rowid, root=2, iDb=0
   10  NotExists     1  13   5               0
   11  Close         1   0   0               0
   12  Goto          0  15   0               0

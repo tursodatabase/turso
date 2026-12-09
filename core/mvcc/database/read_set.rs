@@ -33,8 +33,7 @@ pub(super) const MAX_RANGES_PER_TABLE: usize = 1024;
 pub(crate) enum ReadTracking {
     /// No cursor records its reads.
     Off,
-    /// Only the cursors of foreign key checks and foreign key actions record
-    /// their reads.
+    /// Only the cursors of foreign key checks record their reads.
     FkOnly,
 }
 
@@ -53,7 +52,7 @@ impl ReadTracking {
 
     /// The check of the ranges that a cursor records, or None when the cursor
     /// records nothing. `fk_read` is how the cursor reads for a foreign key
-    /// check or action, or None when it does not read for one.
+    /// check, or None when it does not read for one.
     pub(in crate::mvcc) fn range_check(self, fk_read: Option<FkRead>) -> Option<RangeCheck> {
         match (self, fk_read) {
             (Self::Off, _) | (Self::FkOnly, None) => None,
@@ -63,7 +62,7 @@ impl ReadTracking {
     }
 }
 
-/// How a cursor reads for a foreign key check or a foreign key action.
+/// How a cursor reads for a foreign key check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FkRead {
     /// The cursor reads keys that hold the values of the foreign key columns:
@@ -357,6 +356,23 @@ impl TxReadSet {
         self.tables
             .get_mut(&(table_id, check))
             .expect("a cursor that records ranges counted itself when it opened")
+    }
+
+    /// The number of probed keys and ranges with `check` that closed cursors
+    /// recorded. A whole table counts as one.
+    #[cfg(any(test, debug_assertions))]
+    pub(super) fn range_count(&self, check: RangeCheck) -> usize {
+        self.tables
+            .iter()
+            .filter(|((_, table_check), _)| *table_check == check)
+            .map(|(_, table)| {
+                if table.whole_table {
+                    1
+                } else {
+                    table.probed_keys.len() + table.ranges.len()
+                }
+            })
+            .sum()
     }
 
     /// The probed keys of `table_id` as ranges of one key, in key order, and
