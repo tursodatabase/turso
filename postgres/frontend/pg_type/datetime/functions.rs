@@ -75,6 +75,12 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             |_, args| extract(Source::Timestamptz, args),
         ))
         .extension_function(pg_scalar_function(
+            "extract_interval",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| extract(Source::Interval, args),
+        ))
+        .extension_function(pg_scalar_function(
             "date_part_date",
             FunctionArity::Exact(2),
             true,
@@ -91,6 +97,12 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             FunctionArity::Exact(2),
             false,
             |_, args| date_part(Source::Timestamptz, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "interval_part",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| date_part(Source::Interval, args),
         ))
         .extension_function(pg_scalar_function(
             "make_timestamp",

@@ -1,4 +1,4 @@
-# extract() and date_part() of dates, timestamps and timestamptz,
+# extract() and date_part() of dates, timestamps, timestamptz and intervals,
 # for every field PostgreSQL has and for the names it accepts for a unit. The
 # expected rows are PostgreSQL 18's, with the session time zone at UTC. The
 # first column of each row is extract(), a numeric, and the second is
@@ -1521,6 +1521,448 @@ test extract-timezone-minute-of-date {
 @sqlstate 0A000
 expect error {}
 
+test extract-century-of-interval {
+    SELECT extract(century FROM v), date_part('century', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    1|1
+    0|0
+    0|0
+    0|0
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-day-of-interval {
+    SELECT extract(day FROM v), date_part('day', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    -3|-3
+    0|0
+    0|0
+    0|0
+    40|40
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-decade-of-interval {
+    SELECT extract(decade FROM v), date_part('decade', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    10|10
+    0|0
+    0|0
+    0|0
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-dow-of-interval {
+    SELECT extract(dow FROM v), date_part('dow', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-doy-of-interval {
+    SELECT extract(doy FROM v), date_part('doy', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-epoch-of-interval {
+    SELECT extract(epoch FROM v), date_part('epoch', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    37015506.789012|37015506.789012
+    -37015506.789012|-37015506.789012
+    3155760000.000000|3155760000
+    12960000.000000|12960000
+    0.000000|0
+    37965600.000000|37965600
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-hour-of-interval {
+    SELECT extract(hour FROM v), date_part('hour', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    4|4
+    -4|-4
+    0|0
+    0|0
+    0|0
+    100|100
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-isodow-of-interval {
+    SELECT extract(isodow FROM v), date_part('isodow', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-isoyear-of-interval {
+    SELECT extract(isoyear FROM v), date_part('isoyear', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-julian-of-interval {
+    SELECT extract(julian FROM v), date_part('julian', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-microseconds-of-interval {
+    SELECT extract(microseconds FROM v), date_part('microseconds', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    6789012|6789012
+    -6789012|-6789012
+    0|0
+    0|0
+    0|0
+    0|0
+    |
+    |
+}
+
+test extract-millennium-of-interval {
+    SELECT extract(millennium FROM v), date_part('millennium', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-milliseconds-of-interval {
+    SELECT extract(milliseconds FROM v), date_part('milliseconds', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    6789.012|6789.012
+    -6789.012|-6789.012
+    0.000|0
+    0.000|0
+    0.000|0
+    0.000|0
+    |
+    |
+}
+
+test extract-minute-of-interval {
+    SELECT extract(minute FROM v), date_part('minute', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    5|5
+    -5|-5
+    0|0
+    0|0
+    0|0
+    0|0
+    |
+    |
+}
+
+test extract-month-of-interval {
+    SELECT extract(month FROM v), date_part('month', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2|2
+    -2|-2
+    0|0
+    5|5
+    0|0
+    1|1
+    |
+    |
+}
+
+test extract-quarter-of-interval {
+    SELECT extract(quarter FROM v), date_part('quarter', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    1|1
+    -1|-1
+    1|1
+    2|2
+    1|1
+    1|1
+    |
+    |
+}
+
+test extract-second-of-interval {
+    SELECT extract(second FROM v), date_part('second', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    6.789012|6.789012
+    -6.789012|-6.789012
+    0.000000|0
+    0.000000|0
+    0.000000|0
+    0.000000|0
+    |
+    |
+}
+
+test extract-week-of-interval {
+    SELECT extract(week FROM v), date_part('week', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    5|5
+    |
+    |
+}
+
+test extract-year-of-interval {
+    SELECT extract(year FROM v), date_part('year', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    1|1
+    -1|-1
+    100|100
+    0|0
+    0|0
+    1|1
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-timezone-of-interval {
+    SELECT extract(timezone FROM v), date_part('timezone', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-timezone-hour-of-interval {
+    SELECT extract(timezone_hour FROM v), date_part('timezone_hour', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-timezone-minute-of-interval {
+    SELECT extract(timezone_minute FROM v), date_part('timezone_minute', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
 test extract-unit-year-of-timestamp {
     SELECT extract('YEAR' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('YEAR', timestamp '2026-08-19 13:45:56.789012');
 }
@@ -2092,6 +2534,204 @@ test extract-null-of-date {
 }
 @sqlstate 42601
 expect error {}
+
+test extract-unit-year-of-interval {
+    SELECT extract('YEAR' FROM interval '1 year 2 mons 3 days'), date_part('YEAR', interval '1 year 2 mons 3 days');
+}
+expect {
+    1|1
+}
+
+test extract-unit-month-of-interval {
+    SELECT extract('Month' FROM interval '1 year 2 mons 3 days'), date_part('Month', interval '1 year 2 mons 3 days');
+}
+expect {
+    2|2
+}
+
+test extract-unit-ms-of-interval {
+    SELECT extract('ms' FROM interval '1 year 2 mons 3 days'), date_part('ms', interval '1 year 2 mons 3 days');
+}
+expect {
+    0.000|0
+}
+
+test extract-unit-us-of-interval {
+    SELECT extract('us' FROM interval '1 year 2 mons 3 days'), date_part('us', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-dec-of-interval {
+    SELECT extract('dec' FROM interval '1 year 2 mons 3 days'), date_part('dec', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-mil-of-interval {
+    SELECT extract('mil' FROM interval '1 year 2 mons 3 days'), date_part('mil', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-cent-of-interval {
+    SELECT extract('cent' FROM interval '1 year 2 mons 3 days'), date_part('cent', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-h-of-interval {
+    SELECT extract('h' FROM interval '1 year 2 mons 3 days'), date_part('h', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-m-of-interval {
+    SELECT extract('m' FROM interval '1 year 2 mons 3 days'), date_part('m', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-s-of-interval {
+    SELECT extract('s' FROM interval '1 year 2 mons 3 days'), date_part('s', interval '1 year 2 mons 3 days');
+}
+expect {
+    0.000000|0
+}
+
+test extract-unit-mm-of-interval {
+    SELECT extract('mm' FROM interval '1 year 2 mons 3 days'), date_part('mm', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-y-of-interval {
+    SELECT extract('y' FROM interval '1 year 2 mons 3 days'), date_part('y', interval '1 year 2 mons 3 days');
+}
+expect {
+    1|1
+}
+
+test extract-unit-d-of-interval {
+    SELECT extract('d' FROM interval '1 year 2 mons 3 days'), date_part('d', interval '1 year 2 mons 3 days');
+}
+expect {
+    3|3
+}
+
+test extract-unit-j-of-interval {
+    SELECT extract('j' FROM interval '1 year 2 mons 3 days'), date_part('j', interval '1 year 2 mons 3 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-jd-of-interval {
+    SELECT extract('jd' FROM interval '1 year 2 mons 3 days'), date_part('jd', interval '1 year 2 mons 3 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-julian-of-interval {
+    SELECT extract('julian' FROM interval '1 year 2 mons 3 days'), date_part('julian', interval '1 year 2 mons 3 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-fortnight-of-interval {
+    SELECT extract('fortnight' FROM interval '1 year 2 mons 3 days'), date_part('fortnight', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-jan-of-interval {
+    SELECT extract('jan' FROM interval '1 year 2 mons 3 days'), date_part('jan', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-now-of-interval {
+    SELECT extract('now' FROM interval '1 year 2 mons 3 days'), date_part('now', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-infinity-of-interval {
+    SELECT extract('infinity' FROM interval '1 year 2 mons 3 days'), date_part('infinity', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-am-of-interval {
+    SELECT extract('am' FROM interval '1 year 2 mons 3 days'), date_part('am', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-mons-of-interval {
+    SELECT extract('mons' FROM interval '1 year 2 mons 3 days'), date_part('mons', interval '1 year 2 mons 3 days');
+}
+expect {
+    2|2
+}
+
+test extract-unit-ago-of-interval {
+    SELECT extract('ago' FROM interval '1 year 2 mons 3 days'), date_part('ago', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-empty-of-interval {
+    SELECT extract('' FROM interval '1 year 2 mons 3 days'), date_part('', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-timezone_h-of-interval {
+    SELECT extract('timezone_h' FROM interval '1 year 2 mons 3 days'), date_part('timezone_h', interval '1 year 2 mons 3 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-year-of-interval-2 {
+    SELECT extract('  year' FROM interval '1 year 2 mons 3 days'), date_part('  year', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-microsecondsxy-of-interval {
+    SELECT extract('microsecondsXY' FROM interval '1 year 2 mons 3 days'), date_part('microsecondsXY', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-millisecond-of-interval {
+    SELECT extract('millisecond' FROM interval '1 year 2 mons 3 days'), date_part('millisecond', interval '1 year 2 mons 3 days');
+}
+expect {
+    0.000|0
+}
+
+test extract-null-of-interval {
+    SELECT extract(year FROM NULL::interval), date_part('year', NULL::interval), extract(NULL FROM interval '1 year 2 mons 3 days') IS NULL;
+}
+@sqlstate 42601
+expect error {}
+
+
+test extract-quarter-of-the-smallest-interval-month {
+    SELECT extract(quarter FROM interval '-2147483648 months'), date_part('quarter', interval '-2147483648 months');
+}
+expect {
+    1|1
+}
 
 test extract-epoch-of-the-largest-timestamp-is-rounded-as-numeric {
     SELECT extract(epoch FROM timestamp '294276-12-31 23:59:59.999999'), date_part('epoch', timestamp '294276-12-31 23:59:59.999999'),

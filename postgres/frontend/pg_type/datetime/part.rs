@@ -1,6 +1,6 @@
-//! `extract` and `date_part` of dates, timestamps and timestamptz:
-//! `extract_date`, `timestamp_part_common` and `timestamptz_part_common`.
-//! `extract` gives a numeric and `date_part` a float8.
+//! `extract` and `date_part` of dates, timestamps, timestamptz and intervals:
+//! `extract_date`, `timestamp_part_common`, `timestamptz_part_common` and
+//! `interval_part_common`. `extract` gives a numeric and `date_part` a float8.
 //! The session time zone is UTC, so timestamptz has the fields of timestamp.
 
 use super::arithmetic::{date_to_timestamp, iso_week, iso_year, weekday};
@@ -8,6 +8,7 @@ use super::calendar::{
     date2j, days_to_tm, timestamp_to_tm, POSTGRES_EPOCH_JDATE, UNIX_EPOCH_JDATE, USECS_PER_DAY,
     USECS_PER_SEC,
 };
+use super::interval::{Fields, Interval};
 use super::stored_integer;
 use crate::error::sqlstate_error;
 use turso_core::{
@@ -135,9 +136,7 @@ pub(crate) fn part_of(source: Source, units: &str, value: &Value, numeric: bool)
     match source {
         Source::Date => context.date(stored_integer(value)?),
         Source::Timestamp | Source::Timestamptz => context.timestamp(stored_integer(value)?),
-        Source::Interval => {
-            unreachable!("the rows of interval are refused until the interval is read")
-        }
+        Source::Interval => context.interval(Interval::from_value(value)?),
     }
 }
 
@@ -403,6 +402,74 @@ impl Context<'_> {
             _ => return Err(self.not_supported()),
         };
         self.integer(result)
+    }
+
+    /// `interval_part_common`.
+    fn interval(&self, interval: Interval) -> Result<Part> {
+        if !interval.is_finite() {
+            return self.non_finite(interval.is_nobegin());
+        }
+        let fields = Fields::of(interval);
+        let seconds_micros = i64::from(fields.sec) * USECS_PER_SEC + i64::from(fields.usec);
+        let result = match self.unit {
+            Unit::Microsecond => seconds_micros,
+            Unit::Millisecond => {
+                return if self.numeric {
+                    numeric_text(i128::from(seconds_micros), 3)
+                } else {
+                    Ok(Part::Float(
+                        f64::from(fields.sec) * 1000.0 + f64::from(fields.usec) / 1000.0,
+                    ))
+                };
+            }
+            Unit::Second => {
+                return if self.numeric {
+                    numeric_text(i128::from(seconds_micros), 6)
+                } else {
+                    Ok(Part::Float(
+                        f64::from(fields.sec) + f64::from(fields.usec) / 1_000_000.0,
+                    ))
+                };
+            }
+            Unit::Minute => i64::from(fields.min),
+            Unit::Hour => fields.hour,
+            Unit::Day => i64::from(fields.mday),
+            Unit::Week => i64::from(fields.mday / 7),
+            Unit::Month => i64::from(fields.mon),
+            Unit::Quarter => {
+                if interval.month >= 0 {
+                    i64::from(fields.mon / 3 + 1)
+                } else {
+                    -i64::from((interval.month.wrapping_neg() % 12) / 3 + 1)
+                }
+            }
+            Unit::Year => i64::from(fields.year),
+            Unit::Decade => i64::from(fields.year / 10),
+            Unit::Century => i64::from(fields.year / 100),
+            Unit::Millennium => i64::from(fields.year / 1000),
+            Unit::Epoch => return self.interval_epoch(interval),
+            Unit::Reserved | Unit::Unknown => return Err(self.not_recognized()),
+            _ => return Err(self.not_supported()),
+        };
+        self.integer(result)
+    }
+
+    fn interval_epoch(&self, interval: Interval) -> Result<Part> {
+        let years = i64::from(interval.month / 12);
+        let months = i64::from(interval.month % 12);
+        let days = i64::from(interval.day);
+        if self.numeric {
+            let seconds = (4 * 365 + 1) * i128::from(years)
+                + 4 * 30 * i128::from(months)
+                + 4 * i128::from(days);
+            let seconds = seconds * i128::from(SECS_PER_DAY / 4);
+            return numeric_text(seconds * 1_000_000 + i128::from(interval.time), 6);
+        }
+        let mut result = interval.time as f64 / 1_000_000.0;
+        result += (365.25 * SECS_PER_DAY as f64) * years as f64;
+        result += (30.0 * SECS_PER_DAY as f64) * months as f64;
+        result += SECS_PER_DAY as f64 * days as f64;
+        Ok(Part::Float(result))
     }
 }
 

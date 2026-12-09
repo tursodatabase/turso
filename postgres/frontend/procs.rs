@@ -236,8 +236,6 @@ pub(crate) const UNIMPLEMENTED_SOURCES: &[&str] = &[
     "timetz_part",
     "extract_time",
     "extract_timetz",
-    "interval_part",
-    "extract_interval",
 ];
 
 /// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of
