@@ -77,12 +77,19 @@ pub(super) fn emit_in_seek_start(
         ephemeral_cursor_id: source_cursor_id,
         outer_loop_start,
         next_val_label: next_value,
+        reverse: false,
     })
 }
 
 /// Emit the start of the loop over the IN values of a seek key whose IN column
 /// is at `key_pos`. The loop ends at `loop_end` when there are no more values.
 /// The seek that follows reads the current value from the returned cursor.
+///
+/// The values are in ascending order, under the collation of the index column.
+/// With `reverse`, the loop reads them from the last to the first, so that the
+/// rows come in the order of the index scan when the scan goes backwards or
+/// the index column is DESC.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_values_loop_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -90,20 +97,29 @@ pub(super) fn emit_in_values_loop_start(
     index: Option<&Arc<Index>>,
     source: &InSeekSource,
     key_pos: usize,
+    reverse: bool,
     loop_end: BranchOffset,
 ) -> Result<InSeekMetadata> {
     let source_cursor_id =
         open_in_seek_source_cursor(program, table_references, resolver, index, source, key_pos)?;
-    program.emit_insn(Insn::Rewind {
-        cursor_id: source_cursor_id,
-        pc_if_empty: loop_end,
-    });
+    if reverse {
+        program.emit_insn(Insn::Last {
+            cursor_id: source_cursor_id,
+            pc_if_empty: loop_end,
+        });
+    } else {
+        program.emit_insn(Insn::Rewind {
+            cursor_id: source_cursor_id,
+            pc_if_empty: loop_end,
+        });
+    }
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
     Ok(InSeekMetadata {
         ephemeral_cursor_id: source_cursor_id,
         outer_loop_start,
         next_val_label: program.allocate_label(),
+        reverse,
     })
 }
 
@@ -281,10 +297,19 @@ pub(super) fn emit_in_seek_end(
         });
     }
     program.preassign_label_to_next_insn(meta.next_val_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: meta.ephemeral_cursor_id,
-        pc_if_next: meta.outer_loop_start,
-        fullscan: false,
-        is_index: false,
-    });
+    if meta.reverse {
+        program.emit_insn(Insn::Prev {
+            cursor_id: meta.ephemeral_cursor_id,
+            pc_if_prev: meta.outer_loop_start,
+            fullscan: false,
+            is_index: false,
+        });
+    } else {
+        program.emit_insn(Insn::Next {
+            cursor_id: meta.ephemeral_cursor_id,
+            pc_if_next: meta.outer_loop_start,
+            fullscan: false,
+            is_index: false,
+        });
+    }
 }
