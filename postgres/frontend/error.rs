@@ -514,7 +514,9 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
 /// example a table named "no such table". A role is not a relation, so a
 /// duplicate role has its own SQLSTATE.
 fn parse_error_sqlstate(msg: &str) -> &'static str {
-    if msg.starts_with("enum label \"") && msg.ends_with("\" already exists") {
+    if msg == turso_core::STACK_DEPTH_LIMIT_EXCEEDED {
+        ERRCODE_STATEMENT_TOO_COMPLEX
+    } else if msg.starts_with("enum label \"") && msg.ends_with("\" already exists") {
         ERRCODE_DUPLICATE_OBJECT
     } else if msg.starts_with('"') && msg.ends_with("\" is not an existing enum label") {
         ERRCODE_INVALID_PARAMETER_VALUE
@@ -854,6 +856,10 @@ mod tests {
             (
                 LimboError::Constraint("c".to_string()),
                 ERRCODE_INTEGRITY_CONSTRAINT_VIOLATION,
+            ),
+            (
+                LimboError::ParseError(turso_core::STACK_DEPTH_LIMIT_EXCEEDED.to_string()),
+                ERRCODE_STATEMENT_TOO_COMPLEX,
             ),
         ] {
             assert_eq!(
