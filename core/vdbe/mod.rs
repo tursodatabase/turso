@@ -1246,7 +1246,10 @@ pub struct ProgramState {
     /// Marker which tells about auto transaction cleanup necessary for that connection in case of reset
     /// This is used when statement in auto-commit mode reseted after previous uncomplete execution - in which case we may need to rollback transaction started on previous attempt
     pub(crate) auto_txn_cleanup: TxnCleanup,
-    pub explain_state: RwLock<ExplainState>,
+    /// The state of an EXPLAIN that also shows its subprograms. Only EXPLAIN uses it, and a
+    /// prepared statement keeps its program state for as long as it exists, so the first
+    /// EXPLAIN step makes it.
+    pub explain_state: RwLock<Option<Box<ExplainState>>>,
     /// Scratch buffer for [Insn::HashDistinct] to avoid per-row allocations.
     distinct_key_values: Vec<Value>,
     hash_tables: FxHashMap<usize, HashTable>,
@@ -1433,7 +1436,7 @@ impl ProgramState {
             attached_savepoint_pagers: Vec::new(),
             n_change: AtomicI64::new(0),
             n_total_change: AtomicI64::new(0),
-            explain_state: RwLock::new(ExplainState::default()),
+            explain_state: RwLock::new(None),
             pending_fail_error: None,
             halt_in_progress: false,
             pending_cdc_info: None,
@@ -1660,7 +1663,9 @@ impl ProgramState {
         *self.n_change.get_mut() = 0;
         *self.n_total_change.get_mut() = 0;
         // reset has exclusive access, so no lock or atomic store is needed.
-        self.explain_state.get_mut().clear();
+        if let Some(explain_state) = self.explain_state.get_mut() {
+            explain_state.clear();
+        }
         self.pending_fail_error = None;
         self.halt_in_progress = false;
         self.pending_cdc_info = None;
@@ -2721,6 +2726,7 @@ impl Program {
         state.metrics.vm_steps = state.metrics.vm_steps.wrapping_add(1);
 
         let mut explain_state = state.explain_state.write();
+        let explain_state = explain_state.get_or_insert_with(Box::default);
 
         // Advance to the next subprogram if the current one is finished
         loop {
