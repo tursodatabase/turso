@@ -2,7 +2,7 @@ use std::sync::Arc;
 use turso_sqlite::SqliteDialect;
 
 use turso_core::ast::MAX_QUERY_DEPTH;
-use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole, IO};
+use turso_core::{ConnectOpts, Database, MemoryIO, SessionRole, IO, STACK_DEPTH_LIMIT_EXCEEDED};
 use turso_parser::{MAX_COMPOUND_SELECT, MAX_EXPR_DEPTH, TOO_MANY_COMPOUND_TERMS_MESSAGE};
 
 struct GenExpr {
@@ -283,10 +283,6 @@ fn nested_scalar_subqueries_64_deep_run_on_a_2_mib_stack() {
     let sql = nest("(SELECT ", "1", ")", 64);
     run_with_stack(DEFAULT_THREAD_STACK, vec![sql]).unwrap();
 }
-
-/// The message of the error for a statement that is too deep for the stack
-/// that is left.
-const STACK_DEPTH_LIMIT_EXCEEDED: &str = "stack depth limit exceeded";
 
 /// A server worker has a 2 MiB stack. On such a stack, a statement within the
 /// depth limits gives a result or the stack depth error. It does not overflow
