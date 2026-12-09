@@ -9,7 +9,6 @@ use crate::dialect::{CastSource, Dialect, DialectChecks, DialectTyping, TypeRef}
 use crate::schema::{ForeignKeyTargetProblem, TypeDef};
 use crate::sync::Arc;
 use crate::{LimboError, Result};
-use std::ops::Range;
 
 pub(crate) struct DialectThatCannotParse;
 
@@ -55,10 +54,6 @@ impl Dialect for DialectThatCannotParse {
     }
 
     fn parse_internal_column_definition(&self, sql: &str) -> Result<ast::ColumnDefinition> {
-        Err(asked_to_parse(sql))
-    }
-
-    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<Range<usize>>> {
         Err(asked_to_parse(sql))
     }
 
