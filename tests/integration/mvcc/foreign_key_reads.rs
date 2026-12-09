@@ -10,10 +10,12 @@
 
 use super::checkpoint::FixedYieldInjector;
 use super::test_db::MvccTestDbNoConn;
+use crate::common::rng_from_time_or_env;
+use rand::Rng;
 use std::sync::Arc;
 use turso_core::mvcc::database::{CommitYieldPoint, TransactionState};
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
-use turso_core::{Connection, LimboError, StepResult};
+use turso_core::{Connection, ConstraintKind, LimboError, StepResult};
 
 /// The integer values of the single column of each row of `sql`.
 fn ints(conn: &Arc<Connection>, sql: &str) -> Vec<i64> {
@@ -378,4 +380,208 @@ fn fk_off_records_nothing() {
     let observer = db.connect();
     assert_eq!(ints(&observer, "SELECT count(*) FROM c"), vec![1]);
     assert_eq!(ints(&observer, "SELECT count(*) FROM p"), vec![0]);
+}
+
+/// What this test checks: Random interleavings of child and parent writes in
+/// concurrent `BEGIN CONCURRENT` transactions, with foreign keys on, never
+/// commit a child row whose parent does not exist. Each case picks the delete
+/// and update actions, whether the key is deferred, whether the parent key is
+/// the rowid or a UNIQUE column, and whether the child has an index on its key.
+/// Some writers are not concurrent, some statements are undone by a savepoint,
+/// and checkpoints move rows to the B-tree. Set `SEED` to replay a run. Why
+/// this matters: A foreign key check reads the snapshot, so without the COMMIT
+/// check two transactions can each pass their check and leave an orphan.
+#[test]
+fn fk_fuzz_concurrent_writes_leave_no_orphan() {
+    const CASES: usize = 20;
+    const STEPS: usize = 200;
+    const CONNECTIONS: usize = 3;
+    const PARENTS: i64 = 4;
+    const CHILDREN: i64 = 12;
+    const ACTIONS: [&str; 3] = ["NO ACTION", "CASCADE", "SET NULL"];
+
+    let (mut rng, seed) = rng_from_time_or_env();
+    println!("seed: {seed}");
+    let mut read_write_conflicts = 0;
+
+    for case in 0..CASES {
+        let on_delete = ACTIONS[rng.random_range(0..ACTIONS.len())];
+        let on_update = ACTIONS[rng.random_range(0..ACTIONS.len())];
+        let deferred = rng.random_bool(0.3);
+        let key = if rng.random_bool(0.5) { "id" } else { "k" };
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let setup = db.connect();
+        setup
+            .execute("CREATE TABLE p(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v INTEGER)")
+            .unwrap();
+        setup
+            .execute(format!(
+                "CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p({key}) \
+                 ON DELETE {on_delete} ON UPDATE {on_update} {})",
+                if deferred {
+                    "DEFERRABLE INITIALLY DEFERRED"
+                } else {
+                    ""
+                }
+            ))
+            .unwrap();
+
+        if rng.random_bool(0.5) {
+            setup.execute("CREATE INDEX c_pid ON c(pid)").unwrap();
+        }
+
+        for value in 1..=PARENTS {
+            setup
+                .execute(format!("INSERT INTO p({key}) VALUES ({value})"))
+                .unwrap();
+        }
+
+        // A later checkpoint is often busy, so half of the cases start in the
+        // B-tree.
+        if rng.random_bool(0.5) {
+            setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        }
+
+        let observer = db.connect();
+        let conns: Vec<_> = (0..CONNECTIONS).map(|_| fk_connect(&db, true)).collect();
+
+        for step in 0..STEPS {
+            let conn = &conns[rng.random_range(0..CONNECTIONS)];
+            let parent = rng.random_range(1..=PARENTS + 1);
+            let child = rng.random_range(1..=CHILDREN);
+            let write = match rng.random_range(0..11) {
+                0..=2 => format!("INSERT INTO c VALUES ({child}, {parent})"),
+                3 => format!("UPDATE c SET pid = {parent} WHERE id = {child}"),
+                4 => format!("DELETE FROM c WHERE id = {child}"),
+                5 | 6 => format!("DELETE FROM p WHERE {key} = {parent}"),
+                7 => {
+                    let new_value = rng.random_range(1..=PARENTS + 1);
+                    format!("UPDATE p SET {key} = {new_value} WHERE {key} = {parent}")
+                }
+                8 => format!("INSERT INTO p({key}) VALUES ({parent})"),
+                9 => format!("REPLACE INTO p({key}) VALUES ({parent})"),
+                _ => format!(
+                    "INSERT INTO p({key}) VALUES ({parent}) ON CONFLICT({key}) DO UPDATE SET v = 1"
+                ),
+            };
+            let statements: Vec<&str> = if conn.get_auto_commit() {
+                match rng.random_range(0..20) {
+                    0 => vec!["BEGIN IMMEDIATE"],
+                    1 => vec![&write],
+                    2 | 3 => vec!["PRAGMA wal_checkpoint(TRUNCATE)"],
+                    _ => vec!["BEGIN CONCURRENT"],
+                }
+            } else {
+                match rng.random_range(0..13) {
+                    0 | 1 => vec!["COMMIT"],
+                    2 => vec!["ROLLBACK"],
+                    3 => vec!["SAVEPOINT s", &write, "ROLLBACK TO s", "RELEASE s"],
+                    _ => vec![&write],
+                }
+            };
+            let is_open = !conn.get_auto_commit();
+
+            for sql in statements {
+                let conflict = run_fuzz_statement(conn, sql, deferred, seed, case, step);
+                read_write_conflicts += usize::from(conflict);
+
+                if is_open && conn.get_auto_commit() {
+                    break;
+                }
+            }
+
+            if conn.get_auto_commit() {
+                assert_no_orphans(&observer, key, seed, case, step);
+            }
+        }
+
+        for conn in &conns {
+            if !conn.get_auto_commit() {
+                run_fuzz_statement(conn, "COMMIT", deferred, seed, case, STEPS);
+
+                if !conn.get_auto_commit() {
+                    conn.execute("ROLLBACK").unwrap();
+                }
+            }
+        }
+
+        assert_no_orphans(&observer, key, seed, case, STEPS);
+    }
+
+    assert!(
+        read_write_conflicts > 0,
+        "seed {seed}: no COMMIT failed its check, so the run did not test it"
+    );
+}
+
+/// Runs `sql` and accepts the errors that a concurrent foreign key workload
+/// expects. A conflict rolls the transaction back. A statement can fail a
+/// constraint. COMMIT can fail a foreign key only when the key is `deferred`,
+/// and then the transaction stays open. A checkpoint or a writer that is not
+/// concurrent can be busy. Returns whether `sql` failed with a read-write
+/// conflict.
+fn run_fuzz_statement(
+    conn: &Arc<Connection>,
+    sql: &str,
+    deferred: bool,
+    seed: u64,
+    case: usize,
+    step: usize,
+) -> bool {
+    let at = format!("seed {seed} case {case} step {step}: {sql}");
+
+    match conn.execute(sql) {
+        Ok(_) => {}
+        Err(e @ (LimboError::ReadWriteConflict | LimboError::WriteWriteConflict)) => {
+            assert!(
+                conn.get_auto_commit(),
+                "{at}: a conflict must end the transaction"
+            );
+            return matches!(e, LimboError::ReadWriteConflict);
+        }
+        Err(LimboError::Busy) if conn.get_auto_commit() => {}
+        Err(e) if sql == "COMMIT" => {
+            assert!(
+                deferred && is_foreign_key_failure(&e),
+                "{at}: unexpected COMMIT error {e:?}"
+            );
+            assert!(
+                !conn.get_auto_commit(),
+                "{at}: a deferred key failure keeps the transaction"
+            );
+        }
+        Err(
+            LimboError::Constraint(_)
+            | LimboError::ForeignKeyConstraint(_)
+            | LimboError::ConstraintViolation(_),
+        ) => {}
+        Err(e) => panic!("{at}: {e:?}"),
+    }
+
+    false
+}
+
+/// Whether `e` is a failed foreign key.
+fn is_foreign_key_failure(e: &LimboError) -> bool {
+    match e {
+        LimboError::ForeignKeyConstraint(_) => true,
+        LimboError::ConstraintViolation(violation) => violation.kind == ConstraintKind::ForeignKey,
+        _ => false,
+    }
+}
+
+/// Asserts that each child row with a parent key has a parent with column `key`
+/// equal to it.
+fn assert_no_orphans(observer: &Arc<Connection>, key: &str, seed: u64, case: usize, step: usize) {
+    let orphans = ints(
+        observer,
+        &format!(
+            "SELECT id FROM c WHERE pid IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM p WHERE p.{key} = c.pid)"
+        ),
+    );
+    assert!(
+        orphans.is_empty(),
+        "seed {seed} case {case} step {step}: orphan children {orphans:?}"
+    );
 }
