@@ -318,6 +318,45 @@ expect {
     2200|i|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
 }
 
+# privtype is a "char" column of a stored catalog. A comparison with a
+# letter converts the letter to "char", so it must find the built-in rows.
+test pg-init-privs-privtype-is-a-char-that-compares-with-a-letter {
+    SELECT count(*) > 0 FROM pg_catalog.pg_init_privs WHERE privtype = 'i';
+    SELECT count(*) > 0 FROM pg_catalog.pg_init_privs WHERE privtype = 'i'::"char";
+    SELECT count(*) FROM pg_catalog.pg_init_privs WHERE privtype <> 'i';
+    SELECT privtype, privtype::text, privtype::int4
+    FROM pg_catalog.pg_init_privs
+    WHERE classoid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND objoid = 2200;
+}
+expect {
+    t
+    t
+    0
+    i|i|105
+}
+
+test pg-attribute-reports-char-for-the-char-column-of-a-stored-catalog {
+    SELECT a.attname, a.atttypid, a.atttypid::regtype
+    FROM pg_catalog.pg_attribute a
+    WHERE a.attrelid = 'pg_catalog.pg_init_privs'::pg_catalog.regclass
+      AND a.attname IN ('privtype', 'objsubid')
+    ORDER BY a.attnum;
+}
+expect {
+    objsubid|23|integer
+    privtype|18|"char"
+}
+
+# A "char" column of a catalog that is only a virtual table still compares
+# with a letter.
+test pg-class-relkind-of-a-stored-catalog-is-a-char {
+    SELECT relname, relkind, relkind::int4 FROM pg_catalog.pg_class
+    WHERE relkind = 'r' AND relname = 'pg_init_privs';
+}
+expect {
+    pg_init_privs|r|114
+}
+
 test pg-function-support-catalogs-are-empty {
     SET search_path TO '';
     SELECT * FROM pg_transform;
