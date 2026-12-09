@@ -858,7 +858,7 @@ pub trait CursorTrait: Any + Send + Sync {
     /// share a btree (e.g. OpenDup cursors) when the btree structure is
     /// modified by another cursor (e.g. clear_btree via ResetSorter).
     fn invalidate_btree_cache(&mut self) {}
-    /// Opt into the pager's cursor_registry. Default no-op so non-BTreeCursor
+    /// Opt into the cursor registry of the pager. Default no-op so non-BTreeCursor
     /// impls (MvccLazyCursor) stay out. Opt-in impls must unregister in Drop.
     fn register_with_pager(&self) {}
     /// Drops the cursor at statement reset. BTreeCursor keeps its heap
@@ -984,11 +984,11 @@ pub struct BTreeCursor {
     /// insert/delete. Carries iteration progress across IO re-entry
     /// (index records can yield via the overflow chain walk).
     pending_peer_save: Option<(
-        smallvec::SmallVec<[crate::storage::pager::RegisteredCursor; 4]>,
+        smallvec::SmallVec<[crate::storage::cursor_registry::RegisteredCursor; 4]>,
         usize,
     )>,
-    /// Mirrors SQLite's BTCF_Multiple. Toggled by Pager::register_cursor /
-    /// unregister_cursor when the bucket crosses the 1↔2 threshold; lets
+    /// Mirrors SQLite's BTCF_Multiple. Toggled by CursorRegistry::register /
+    /// unregister when the bucket crosses the 1↔2 threshold; lets
     /// drive_pending_peer_save skip the registry mutex in the common case.
     has_peers: crate::sync::atomic::AtomicBool,
     /// True if this cursor went through Cursor::new_btree (and thus pushed
@@ -1449,6 +1449,7 @@ impl BTreeCursor {
         index_info: Option<Arc<IndexInfo>>,
     ) -> Box<Self> {
         let allocation = pager
+            .cursors()
             .take_cursor_allocation()
             .unwrap_or_else(Box::new_uninit);
         Box::write(
@@ -6576,7 +6577,7 @@ impl BTreeCursor {
     #[cold]
     #[inline(never)]
     fn allocate_reusable_record(&mut self) -> Result<()> {
-        let record = match self.pager.take_record_buf() {
+        let record = match self.pager.cursors().take_record_buf() {
             Some(buf) => ImmutableRecord::from_buf(buf),
             None => {
                 let page_size = self.pager.get_page_size_unchecked().get();
@@ -6695,7 +6696,7 @@ impl BTreeCursor {
             // In this state, `drive_pending_peer_save` calls this function only
             // when the cursor has peers.
             let dyn_ref: &dyn CursorTrait = self;
-            let peers = self.pager.snapshot_peers_for_root(dyn_ref);
+            let peers = self.pager.cursors().snapshot_peers(dyn_ref);
             if peers.is_empty() {
                 return Ok(IOResult::Done(()));
             }
@@ -6942,7 +6943,7 @@ impl Drop for BTreeCursor {
     fn drop(&mut self) {
         self.clear_transient_overflow_cells();
         if let Some(record) = self.reusable_immutable_record.take() {
-            self.pager.recycle_record_buf(record.retire());
+            self.pager.cursors().recycle_record_buf(record.retire());
         }
         if !self
             .did_register
@@ -6951,7 +6952,7 @@ impl Drop for BTreeCursor {
             return;
         }
         let dyn_ref: &dyn CursorTrait = self;
-        self.pager.unregister_cursor(dyn_ref);
+        self.pager.cursors().unregister(dyn_ref);
     }
 }
 
@@ -7681,7 +7682,7 @@ impl CursorTrait for BTreeCursor {
         // positions that wouldn't outlive the clear (cf. sqlite3BtreeClearTable,
         // btree.c:10194).
         if matches!(self.state, CursorState::None) {
-            self.pager.invalidate_peer_cursors(self);
+            self.pager.cursors().invalidate_peers(self);
             self.invalidate_count_cache();
             // Every page in this btree is about to be freed, so our own cached
             // rightmost page id is meaningless too (the id may even be
@@ -7701,7 +7702,7 @@ impl CursorTrait for BTreeCursor {
     fn btree_destroy(&mut self) -> IOResultOr<Option<usize>> {
         // See clear_btree for the state==None gate rationale.
         if matches!(self.state, CursorState::None) {
-            self.pager.invalidate_peer_cursors(self);
+            self.pager.cursors().invalidate_peers(self);
         }
         let destroyed = self.destroy_btree_contents(false)?;
         //  TODO: For now, no-op the result return None always. This will change once [AUTO_VACUUM](https://www.sqlite.org/lang_vacuum.html) is introduced
@@ -7951,11 +7952,11 @@ impl CursorTrait for BTreeCursor {
     }
 
     fn register_with_pager(&self) {
-        // Store before the push so a panic inside register_cursor still
+        // Store before the push so a panic inside CursorRegistry::register still
         // triggers an (idempotent) unregister via Drop.
         self.did_register
             .store(true, crate::sync::atomic::Ordering::Relaxed);
-        self.pager.register_cursor(self);
+        self.pager.cursors().register(self);
     }
 
     fn recycle(self: Box<Self>) {
@@ -7969,7 +7970,7 @@ impl CursorTrait for BTreeCursor {
             std::ptr::drop_in_place(raw);
             Box::from_raw(raw.cast::<std::mem::MaybeUninit<BTreeCursor>>())
         };
-        pager.recycle_cursor_allocation(allocation);
+        pager.cursors().recycle_cursor_allocation(allocation);
     }
 
     fn set_has_peers_for_external_writes(&self, has_peers: bool) {
@@ -15277,7 +15278,7 @@ mod tests {
         use test_log::test;
 
         /// Boxed cursor pinned to its heap location for the duration of the
-        /// test — register_cursor stores raw pointers, so the cursor must
+        /// test — CursorRegistry::register stores raw pointers, so the cursor must
         /// not be moved after registration.
         fn make_registered_cursor(
             pager: &Arc<Pager>,
