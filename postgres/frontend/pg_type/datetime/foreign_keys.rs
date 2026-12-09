@@ -7,6 +7,7 @@
 
 use super::arithmetic::{date_to_timestamp, is_infinite_timestamp, timestamp_to_date};
 use super::calendar::USECS_PER_DAY;
+use super::{not_stored, DateTime};
 use std::sync::{Arc, LazyLock};
 use turso_core::dialect::{ForeignKeyConversion, ScalarFuncContext};
 use turso_core::native_ext::{FunctionArity, ScalarCall, ScalarFunction};
@@ -78,7 +79,9 @@ impl ScalarCall for KeyConversion {
         args: &[Register],
     ) -> IOResultOr<Option<i64>> {
         match args.first().map(Register::get_value) {
-            Some(Value::Numeric(Numeric::Integer(stored))) => Ok(IOResult::Done(self.run(*stored))),
+            Some(Value::Numeric(Numeric::Integer(stored))) => {
+                Ok(IOResult::Done(self.run(*stored)?))
+            }
             Some(Value::Null) => Ok(IOResult::Done(None)),
             other => Err(Box::new(LimboError::InternalError(format!(
                 "{} got {other:?}, which is not a stored key",
@@ -98,21 +101,22 @@ impl KeyConversion {
     }
 
     /// The stored value of the other type that is equal to `stored`, or None
-    /// when no value of the other type is equal to it.
-    fn run(self, stored: i64) -> Option<i64> {
+    /// when no value of the other type is equal to it. Fails when `stored` is
+    /// not a stored value of its type, as the date operators do.
+    fn run(self, stored: i64) -> turso_core::Result<Option<i64>> {
         match self {
             Self::DateToTimestamp => {
-                let days = i32::try_from(stored).expect("a stored date fits in an i32");
+                let days = i32::try_from(stored)
+                    .map_err(|_| not_stored(&Value::from_i64(stored), DateTime::Date))?;
                 // A date after the last timestamp is equal to no timestamp, as
                 // in PostgreSQL's date2timestamp_opt_overflow.
-                date_to_timestamp(days).ok()
+                Ok(date_to_timestamp(days).ok())
             }
             Self::TimestampToDate => {
                 if !is_infinite_timestamp(stored) && stored % USECS_PER_DAY != 0 {
-                    return None;
+                    return Ok(None);
                 }
-                let days = timestamp_to_date(stored).expect("the day of a timestamp is a date");
-                Some(i64::from(days))
+                Ok(Some(i64::from(timestamp_to_date(stored)?)))
             }
         }
     }
@@ -126,26 +130,30 @@ mod tests {
     };
     use super::*;
 
+    fn run(conversion: KeyConversion, stored: i64) -> Option<i64> {
+        conversion.run(stored).unwrap()
+    }
+
     #[test]
     fn a_date_and_the_timestamp_at_its_midnight_convert_to_each_other() {
         for days in [8766, 0, -8766] {
             let midnight = days * USECS_PER_DAY;
-            assert_eq!(KeyConversion::DateToTimestamp.run(days), Some(midnight));
-            assert_eq!(KeyConversion::TimestampToDate.run(midnight), Some(days));
+            assert_eq!(run(KeyConversion::DateToTimestamp, days), Some(midnight));
+            assert_eq!(run(KeyConversion::TimestampToDate, midnight), Some(days));
         }
     }
 
     #[test]
     fn a_timestamp_after_midnight_is_equal_to_no_date() {
         let noon = 8766 * USECS_PER_DAY + USECS_PER_DAY / 2;
-        assert_eq!(KeyConversion::TimestampToDate.run(noon), None);
-        assert_eq!(KeyConversion::TimestampToDate.run(-1), None);
+        assert_eq!(run(KeyConversion::TimestampToDate, noon), None);
+        assert_eq!(run(KeyConversion::TimestampToDate, -1), None);
     }
 
     #[test]
     fn a_date_after_the_last_timestamp_is_equal_to_no_timestamp() {
         let first_day_after = TIMESTAMP_END_JULIAN - i64::from(POSTGRES_EPOCH_JDATE);
-        assert_eq!(KeyConversion::DateToTimestamp.run(first_day_after), None);
+        assert_eq!(run(KeyConversion::DateToTimestamp, first_day_after), None);
     }
 
     #[test]
@@ -155,8 +163,14 @@ mod tests {
             (DATE_NOBEGIN, TIMESTAMP_NOBEGIN),
         ] {
             let date = i64::from(date);
-            assert_eq!(KeyConversion::DateToTimestamp.run(date), Some(timestamp));
-            assert_eq!(KeyConversion::TimestampToDate.run(timestamp), Some(date));
+            assert_eq!(run(KeyConversion::DateToTimestamp, date), Some(timestamp));
+            assert_eq!(run(KeyConversion::TimestampToDate, timestamp), Some(date));
         }
+    }
+
+    #[test]
+    fn a_number_that_is_not_a_stored_date_fails() {
+        let micros = 8766 * USECS_PER_DAY;
+        assert!(KeyConversion::DateToTimestamp.run(micros).is_err());
     }
 }
