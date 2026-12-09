@@ -3006,26 +3006,47 @@ fn test_first_rowid_allocation_with_foreign_writes_reads_hidden_rows_once() {
 /// the chain of the row gets one more version of the transaction for each write.
 #[test]
 fn test_mvcc_repeated_writes_in_one_transaction_cost_scaling() {
-    let cells: [(&str, &str, &str); 2] = [
+    // Each cell: name, the statements that make table `t`, the statement that runs N
+    // times, and the expected `count(*)` and `max(v)` of `t` after N runs.
+    type Cell = (
+        &'static str,
+        &'static [&'static str],
+        &'static str,
+        fn(i64) -> [i64; 2],
+    );
+    let cells: [Cell; 3] = [
         // An UPDATE is a delete and an insert. The insert reads the row after the
         // delete, when no version is visible.
         (
             "UpdateOneRow",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, v)",
+            &["CREATE TABLE t(id INTEGER PRIMARY KEY, v)"],
             "UPDATE t SET v = v + 1 WHERE id = 1",
+            |n| [1, n],
+        ),
+        // The same for an index entry. `v` changes between 0 and 1, so the two index
+        // keys (0, 1) and (1, 1) get one more version for each write.
+        (
+            "UpdateIndexedColumn",
+            &[
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, v)",
+                "CREATE INDEX t_v ON t(v)",
+            ],
+            "UPDATE t SET v = 1 - v WHERE id = 1",
+            |n| [1, n % 2],
         ),
         // Each insert writes the next id to the backing table of the sequence of the
         // table and to `sqlite_sequence`, and deletes the rows that these tables had
         // before. In MVCC a deleted row stays a hidden entry until the transaction ends.
         (
             "AutoincrementInsert",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v)",
+            &["CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v)"],
             "INSERT INTO t(v) VALUES (1)",
+            |n| [n + 1, 1],
         ),
     ];
     let mut failures = Vec::new();
-    for (name, create, sql) in cells {
-        let [small, large] = at_both_sizes(|n| measure_repeated_writes(create, sql, n));
+    for (name, create, sql, expected) in cells {
+        let [small, large] = at_both_sizes(|n| measure_repeated_writes(create, sql, n, expected));
         let bad = violations(Class::Linear, &small, &large);
         if !bad.is_empty() {
             failures.push(format!(
@@ -3037,22 +3058,26 @@ fn test_mvcc_repeated_writes_in_one_transaction_cost_scaling() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The cursor work of `n` runs of `sql` in one transaction, after `create` and one row
-/// with id 1 in table `t`.
-fn measure_repeated_writes(create: &str, sql: &str, n: usize) -> CursorWork {
+/// The cursor work of `n` runs of `sql` in one transaction, after the statements in
+/// `create` and one row with id 1 and v 0 in table `t`. It checks that `count(*)` and
+/// `max(v)` of `t` are then `expected(n)`.
+fn measure_repeated_writes(
+    create: &[&str],
+    sql: &str,
+    n: usize,
+    expected: fn(i64) -> [i64; 2],
+) -> CursorWork {
     let db = MvccTestDbNoConn::new_with_random_db();
     let conn = db.connect();
-    run(&conn, create);
+    for stmt in create {
+        run(&conn, stmt);
+    }
     run(&conn, "INSERT INTO t VALUES (1, 0)");
     run(&conn, "BEGIN");
     let (_, work) = run_measured(&conn, sql, &vec![Vec::new(); n]);
     let (rows, _) = run_measured(&conn, "SELECT count(*), max(v) FROM t", &[]);
-    let expected = if sql.starts_with("UPDATE") {
-        [1, n as i64]
-    } else {
-        [n as i64 + 1, 1]
-    };
-    assert_eq!(rows, vec![vec![int(expected[0]), int(expected[1])]]);
+    let [count, max] = expected(n as i64);
+    assert_eq!(rows, vec![vec![int(count), int(max)]]);
     run(&conn, "ROLLBACK");
     work
 }

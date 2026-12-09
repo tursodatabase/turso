@@ -6212,10 +6212,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 let row_versions_opt = rows.get(&IndexKeyProbe::new(&**sortable_key));
                 if let Some(ref row_versions) = row_versions_opt {
                     let row_versions = row_versions.value().read();
-                    if let Some(rv) = row_versions.iter().rev().find(|rv| {
-                        work.mvcc_version_examined();
-                        rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states)
-                    }) {
+                    if let Some(rv) = self.newest_version_visible_to(tx, &row_versions, work) {
                         return Ok(Some(rv.row(id)));
                     }
                 }
