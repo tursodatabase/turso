@@ -483,7 +483,7 @@ impl LogHeader {
         }
     }
 
-    fn encode(&self) -> [u8; LOG_HDR_SIZE] {
+    pub(crate) fn encode(&self) -> [u8; LOG_HDR_SIZE] {
         let mut buf = [0u8; LOG_HDR_SIZE];
         buf[0..4].copy_from_slice(&LOG_MAGIC.to_le_bytes());
         buf[4] = self.version;
@@ -1164,6 +1164,26 @@ impl LogicalLog {
             self.file.truncate(LOG_HDR_SIZE as u64, c)
         })?;
         Ok(group.build())
+    }
+
+    /// Returns the header and the end offset of the written frames. The header
+    /// is `None` only while the log holds no frame and no header was set yet.
+    /// Returns `Busy` while a header write or truncate is in flight, because
+    /// either can still change the header and the offset.
+    #[spec(ensures: |out| match out {
+        Ok((header, end)) => header.is_some() || *end == 0,
+        Err(_) => true,
+    })]
+    pub(crate) fn header_and_written_end(&mut self) -> Result<(Option<LogHeader>, u64)> {
+        self.publish_finished_header_change();
+        if self.pending_header_change.is_some() {
+            return Err(LimboError::Busy);
+        }
+        turso_assert!(
+            self.header.is_some() || self.offset == 0,
+            "logical log has frames but no header"
+        );
+        Ok((self.header.clone(), self.offset))
     }
 
     /// Publishes a finished header write or truncate and checks that none is
@@ -7247,6 +7267,46 @@ mod tests {
         assert_eq!(offset, inner.size().unwrap());
         assert_ne!(running_crc, before.1);
         assert_eq!(commit_timestamps(inner, &io), vec![20]);
+    }
+
+    /// What this test checks: while a truncate is in flight, the header and
+    /// end offset of the log are Busy, because the truncate can still change
+    /// both. After it succeeds they are the new header and offset 0.
+    #[test]
+    fn test_header_and_end_are_busy_while_truncate_is_in_flight() {
+        use crate::mvcc::persistent_storage::{DurableStorage, Storage};
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let inner = io
+            .open_file("held-truncate-copy.db-log", OpenFlags::Create, false)
+            .unwrap();
+        let file = Arc::new(HeldTruncateFile::new(inner));
+        let storage = Storage::new(file.clone(), io.clone(), None);
+        let tx = crate::mvcc::database::LogRecord::for_test(
+            10,
+            &[table_row_version((-2).into(), 10, 10, "row")],
+            None,
+        );
+        let (c, bytes) = storage.log_tx(tx, None).unwrap();
+        io.wait_for_completion(c).unwrap();
+        storage
+            .advance_logical_log_offset_after_success(bytes)
+            .unwrap();
+        let (header, end) = storage.logical_log_header_and_end().unwrap();
+        let old_salt = header.unwrap().salt;
+        assert_eq!(end, bytes);
+
+        let (truncate_c, _) = storage.truncate(u64::MAX).unwrap();
+        assert!(!truncate_c.finished());
+        assert!(matches!(
+            storage.logical_log_header_and_end(),
+            Err(crate::LimboError::Busy)
+        ));
+
+        file.finish_truncate(true);
+        let (header, end) = storage.logical_log_header_and_end().unwrap();
+        assert_ne!(header.unwrap().salt, old_salt);
+        assert_eq!(end, 0);
     }
 
     /// What this test checks: a truncate whose completion fails leaves the log

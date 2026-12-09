@@ -191,7 +191,7 @@ fn batched_records_survive_a_restart() {
     );
 }
 
-fn step_until_yield_or_done(stmt: &mut turso_core::Statement) -> StepResult {
+pub(super) fn step_until_yield_or_done(stmt: &mut turso_core::Statement) -> StepResult {
     for _ in 0..10_000 {
         match stmt.step().unwrap() {
             StepResult::IO => continue,
@@ -629,7 +629,7 @@ fn dropped_waiter_after_log_tx_still_commits() {
     );
 }
 
-fn step_until_done(stmt: &mut Statement) {
+pub(super) fn step_until_done(stmt: &mut Statement) {
     for _ in 0..10_000 {
         match stmt.step().unwrap() {
             StepResult::Done => return,

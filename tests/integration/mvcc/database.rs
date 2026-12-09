@@ -11292,6 +11292,9 @@ fn logical_log_offset_advances_only_after_on_log_write_complete() {
         fn logical_log_offset(&self) -> u64 {
             self.inner.logical_log_offset()
         }
+        fn logical_log_header_and_end(&self) -> Result<(Option<LogHeader>, u64)> {
+            self.inner.logical_log_header_and_end()
+        }
         fn should_checkpoint(&self) -> bool {
             self.inner.should_checkpoint()
         }

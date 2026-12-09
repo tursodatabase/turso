@@ -9,6 +9,7 @@ mod database;
 mod group_commit;
 mod hermitage;
 mod logical_log;
+mod logical_log_copy;
 mod persistence;
 mod store;
 mod test_db;
@@ -134,6 +135,15 @@ impl turso_core::mvcc::persistent_storage::DurableStorage for RecordingDurableSt
 
     fn logical_log_offset(&self) -> u64 {
         self.inner.logical_log_offset()
+    }
+
+    fn logical_log_header_and_end(
+        &self,
+    ) -> turso_core::Result<(
+        Option<turso_core::mvcc::persistent_storage::logical_log::LogHeader>,
+        u64,
+    )> {
+        self.inner.logical_log_header_and_end()
     }
 
     fn should_checkpoint(&self) -> bool {
