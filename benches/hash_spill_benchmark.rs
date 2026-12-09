@@ -559,29 +559,64 @@ fn text_payload(text_size: usize) -> [Value; 1] {
 
 /// Probe each key and read all of its matches, as a hash join does. Returns the
 /// number of matching build rows.
+///
+/// A spilled table is probed the way the VDBE does it: keys whose partition is
+/// in memory are probed at once, and the other keys wait until their partition
+/// is loaded, so each spilled partition is read from disk once. Loading a
+/// partition for each key would evict and reload partitions again and again,
+/// which a real join never does.
 fn probe_entries(ht: &mut HashTable, keys: &[Vec<Value>]) -> usize {
-    let mut found = 0;
-    for key in keys {
-        let matched = if ht.has_spilled() {
-            let hash = ht.hash_keys(key);
-            let partition_idx = ht.partition_index(hash);
-            if !ht.is_partition_loaded(partition_idx) {
-                while let IOResult::IO(_) = ht.load_spilled_partition(partition_idx, None).unwrap()
-                {
-                }
-            }
-            ht.probe_partition_with_hash(partition_idx, hash, key, None)
-                .unwrap()
-                .is_some()
-        } else {
-            ht.probe(key, None).unwrap().is_some()
-        };
-        if matched {
-            found += 1;
-            while ht.next_match().unwrap().is_some() {
-                found += 1;
+    if !ht.has_spilled() {
+        let mut found = 0;
+        for key in keys {
+            if ht.probe(key, None).unwrap().is_some() {
+                found += 1 + count_next_matches(ht);
             }
         }
+        return found;
+    }
+
+    let mut found = 0;
+    // (partition, hash, key) for each key whose partition is on disk
+    let mut deferred = Vec::new();
+    for key in keys {
+        let hash = ht.hash_keys(key);
+        let partition_idx = ht.partition_index(hash);
+        if !ht.is_partition_loaded(partition_idx) {
+            deferred.push((partition_idx, hash, key));
+        } else if ht
+            .probe_partition_with_hash(partition_idx, hash, key, None)
+            .unwrap()
+            .is_some()
+        {
+            found += 1 + count_next_matches(ht);
+        }
+    }
+
+    // Sort by partition so that each partition is loaded once, and probe all of
+    // its keys before the next load can evict it.
+    deferred.sort_by_key(|&(partition_idx, _, _)| partition_idx);
+    for group in deferred.chunk_by(|a, b| a.0 == b.0) {
+        let partition_idx = group[0].0;
+        while let IOResult::IO(_) = ht.load_spilled_partition(partition_idx, None).unwrap() {}
+        for &(_, hash, key) in group {
+            if ht
+                .probe_partition_with_hash(partition_idx, hash, key, None)
+                .unwrap()
+                .is_some()
+            {
+                found += 1 + count_next_matches(ht);
+            }
+        }
+    }
+    found
+}
+
+/// Read the rest of the matches of the last probe. Returns how many there were.
+fn count_next_matches(ht: &mut HashTable) -> usize {
+    let mut found = 0;
+    while ht.next_match().unwrap().is_some() {
+        found += 1;
     }
     found
 }
