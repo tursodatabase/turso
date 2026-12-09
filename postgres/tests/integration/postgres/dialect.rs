@@ -4535,29 +4535,35 @@ fn test_postgres_ne_all_bound_array_param(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
-fn test_postgres_catalog_conkey_any_matches_no_rows(db: TempDatabase) {
+fn test_postgres_catalog_conkey_any_matches_the_key_columns(db: TempDatabase) {
     let conn = db.connect_postgres();
-    conn.execute("CREATE TABLE pkt (a int, b int, PRIMARY KEY (a, b))")
+    conn.execute("CREATE TABLE pkt (a int, b int, c int, PRIMARY KEY (b, a))")
         .unwrap();
 
-    let mut stmt = conn.prepare("SELECT count(*) FROM pg_constraint").unwrap();
+    let mut stmt = conn
+        .prepare("SELECT conname, conkey FROM pg_constraint WHERE conrelid = 'pkt'::regclass")
+        .unwrap();
     let rows = stmt.run_collect_rows().unwrap();
     assert_eq!(
         rows,
-        vec![vec![Value::from_i64(1)]],
-        "pkey constraint row must be present"
+        vec![vec![
+            Value::build_text("pkt_pkey"),
+            Value::build_text("{2,1}")
+        ]],
     );
 
-    // conkey is space-separated TEXT, not a PG array; array_contains
-    // yields NULL over it, so attnum = ANY(conkey) matches no rows.
     let mut stmt = conn
         .prepare(
-            "SELECT count(*) FROM pg_attribute a, pg_constraint c \
-             WHERE a.attnum = ANY(c.conkey)",
+            "SELECT a.attname FROM pg_attribute a, pg_constraint c \
+             WHERE c.conrelid = 'pkt'::regclass AND a.attrelid = c.conrelid \
+             AND a.attnum = ANY(c.conkey) ORDER BY a.attnum",
         )
         .unwrap();
     let rows = stmt.run_collect_rows().unwrap();
-    assert_eq!(rows, vec![vec![Value::from_i64(0)]]);
+    assert_eq!(
+        rows,
+        vec![vec![Value::build_text("a")], vec![Value::build_text("b")]]
+    );
 }
 
 #[turso_macros::test(mvcc)]
@@ -4700,7 +4706,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_index', 'pg_init_privs', 'pg_class', 'pg_namespace', 'pg_policy') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_index', 'pg_init_privs', 'pg_class', 'pg_namespace', 'pg_policy', 'pg_constraint') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {
@@ -4716,7 +4722,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
             ),
             (
                 "__turso_ns16384_t4".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t4 (x int REFERENCES __turso_ns16384_t1 (x), y int REFERENCES __turso_ns2200_t2 (x))".to_string()
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t4 (x int CONSTRAINT t4_x_fkey REFERENCES __turso_ns16384_t1 (x), y int CONSTRAINT t4_y_fkey REFERENCES __turso_ns2200_t2 (x))".to_string()
             ),
             (
                 "__turso_ns2200_t2".to_string(),

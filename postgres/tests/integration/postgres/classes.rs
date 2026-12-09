@@ -218,12 +218,14 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
     assert_eq!(t_kind, "r");
     assert_eq!(t_owner, 0, "owned by the bootstrap superuser");
     assert_eq!(class_row(&conn, "t_pkey").unwrap().0, 16385);
-    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16386);
+    // As in PostgreSQL, the constraint of each index takes the oid after
+    // the index.
+    assert_eq!(class_row(&conn, "t_name_key").unwrap().0, 16387);
 
     pg.execute("CREATE INDEX t_name ON t (name)").unwrap();
     assert_eq!(
         class_row(&conn, "t_name").unwrap(),
-        (16387, "t_name".to_string(), 2200, "i".to_string(), 0)
+        (16389, "t_name".to_string(), 2200, "i".to_string(), 0)
     );
 
     pg.execute("CREATE VIEW v AS SELECT id FROM t").unwrap();
@@ -1871,7 +1873,7 @@ fn an_oid_that_a_rolled_back_statement_took_is_not_given_again() {
 }
 
 #[turso_macros::test(mvcc)]
-fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
+fn relations_policies_and_constraints_take_their_oids_from_one_counter(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE TABLE t (id int PRIMARY KEY)").unwrap();
     conn.execute("CREATE POLICY p ON t USING (true)").unwrap();
@@ -1880,9 +1882,10 @@ fn relations_and_policies_take_their_oids_from_one_counter(db: TempDatabase) {
     let oids = oids_of(
         &conn,
         "SELECT oid FROM pg_class WHERE relname IN ('t', 't_pkey', 'u') \
-         UNION ALL SELECT oid FROM pg_policy ORDER BY 1",
+         UNION ALL SELECT oid FROM pg_policy \
+         UNION ALL SELECT oid FROM pg_constraint WHERE conrelid = 't'::regclass ORDER BY 1",
     );
-    assert_eq!(oids, (16384..16384 + 4).collect::<Vec<i64>>());
+    assert_eq!(oids, (16384..16384 + 5).collect::<Vec<i64>>());
     assert_eq!(
         oids_of(
             &conn,
@@ -1952,6 +1955,63 @@ fn alter_type_changes_the_rows_of_pg_enum_and_keeps_their_oids(db: TempDatabase)
         [1, 2, 3]
     );
     assert_eq!(super::descriptions::integrity_check(&conn), ["ok"]);
+}
+
+#[test]
+fn the_rows_of_pg_constraint_and_their_oids_survive_a_reopen() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY, code int UNIQUE)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE c (id int CHECK (id > 0), p int REFERENCES p, code int REFERENCES p (code))",
+    )
+    .unwrap();
+    let query = "SELECT oid, conname, conkey, confkey, pg_get_constraintdef(oid) \
+                 FROM pg_constraint WHERE conrelid IN ('p'::regclass, 'c'::regclass) ORDER BY oid";
+    let constraints = |conn: &turso_pg::PgConnection| {
+        conn.inner()
+            .prepare(query)
+            .unwrap()
+            .run_collect_rows()
+            .unwrap()
+    };
+    let before = constraints(&conn);
+    assert_eq!(before.len(), 5, "{before:?}");
+    drop(conn);
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(constraints(&conn), before);
+    // The schema state of the reopened database has the rows: the foreign
+    // keys of c stop a DROP of p, and a new constraint takes a new oid.
+    let error = conn.execute("DROP TABLE p").unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("because other objects depend on it"),
+        "{error}"
+    );
+    conn.execute("ALTER TABLE c ADD CONSTRAINT c_p_check CHECK (p > 0)")
+        .unwrap();
+    let max_before = before.iter().map(|row| row[0].as_int().unwrap()).max();
+    assert!(
+        oids_of(
+            &conn,
+            "SELECT oid FROM pg_constraint WHERE conname = 'c_p_check'"
+        )
+        .into_iter()
+        .max()
+            > max_before
+    );
+    conn.execute("DROP TABLE c, p").unwrap();
+    assert_eq!(
+        oids_of(
+            &conn,
+            "SELECT count(*) FROM pg_constraint WHERE oid >= 16384"
+        ),
+        [0]
+    );
 }
 
 #[test]

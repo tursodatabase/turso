@@ -198,8 +198,10 @@ fn test_pg_settings_omits_unsupported_restrictions(db: TempDatabase) {
 fn test_pg_get_tabledef_names_tables_as_a_user_writes_them(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE SCHEMA app").unwrap();
-    conn.execute("CREATE TABLE \"T\"(x int PRIMARY KEY, y int REFERENCES \"T\"(x))")
-        .unwrap();
+    conn.execute(
+        "CREATE TABLE \"T\"(x int PRIMARY KEY, y int CONSTRAINT \"T_y_fkey\" REFERENCES \"T\"(x))",
+    )
+    .unwrap();
     conn.execute("CREATE TABLE app.\"U\"(a int REFERENCES \"T\"(x))")
         .unwrap();
     let mut stmt = conn
@@ -221,12 +223,12 @@ fn test_pg_get_tabledef_names_tables_as_a_user_writes_them(db: TempDatabase) {
             vec![
                 "app".to_string(),
                 "U".to_string(),
-                "CREATE TABLE \"U\"(a int REFERENCES public.\"T\"(x))".to_string()
+                "CREATE TABLE \"U\"(a int CONSTRAINT \"U_a_fkey\" REFERENCES public.\"T\"(x))".to_string()
             ],
             vec![
                 "public".to_string(),
                 "T".to_string(),
-                "CREATE TABLE \"T\"(x int PRIMARY KEY, y int REFERENCES \"T\"(x))".to_string()
+                "CREATE TABLE \"T\"(x int PRIMARY KEY, y int CONSTRAINT \"T_y_fkey\" REFERENCES \"T\"(x))".to_string()
             ],
         ]
     );

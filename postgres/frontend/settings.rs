@@ -14,9 +14,24 @@ pub(crate) enum SettingScope {
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
     prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
+    /// The class oids of the tables that the DROP of several tables that
+    /// runs now drops. Empty when no such DROP runs.
+    tables_being_dropped: Mutex<Arc<[i64]>>,
 }
 
 impl PgSessionState {
+    /// Records the class oids of the tables that the DROP of several tables
+    /// that runs now drops. An empty list ends the DROP.
+    pub(crate) fn set_tables_being_dropped(&self, tables: Arc<[i64]>) {
+        *self.tables_being_dropped.lock().unwrap() = tables;
+    }
+
+    /// Whether the DROP that runs now drops the table with the class oid
+    /// `oid`.
+    pub(crate) fn is_table_being_dropped(&self, oid: i64) -> bool {
+        self.tables_being_dropped.lock().unwrap().contains(&oid)
+    }
+
     /// Keeps a statement of `PREPARE`. Fails when the session has one with
     /// the name.
     pub(crate) fn prepare(

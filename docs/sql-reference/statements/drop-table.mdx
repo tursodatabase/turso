@@ -33,6 +33,7 @@ DROP TABLE [IF EXISTS] [schema-name.]table-name;
 - All triggers associated with the table are removed.
 - The table entry is removed from the `sqlite_schema` system table.
 - If foreign key constraints reference the dropped table, those references become invalid. Turso does not prevent dropping a table that is referenced by foreign keys in other tables.
+- In the PostgreSQL frontend, `DROP TABLE` of a table that a foreign key of another table references fails with SQLSTATE `2BP01`, as in PostgreSQL. A foreign key of a table that the same `DROP TABLE` or `DROP SCHEMA ... CASCADE` drops does not stop it. `DROP TABLE ... CASCADE`, which PostgreSQL runs by dropping the foreign key, is not supported in that case (SQLSTATE `0A000`).
 - `DROP TABLE` fails with `database table is locked` while any other statement on the same connection that reads the database is running, even one that reads a different table. Finish or reset that statement first. While `DROP TABLE` waits for I/O, a statement that starts reading the database on the same connection fails with the same error.
 
 ## Examples

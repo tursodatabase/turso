@@ -330,6 +330,8 @@ Foreign key enforcement is off by default. Enable it with `PRAGMA foreign_keys =
 
 The PostgreSQL frontend rejects a `CREATE TABLE` with a foreign key that references a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns that have no PRIMARY KEY or UNIQUE constraint, or a different number of columns than the foreign key has, as PostgreSQL does. It reports these errors in the same order as PostgreSQL, so a missing table is reported before a wrong number of columns.
 
+In the PostgreSQL frontend, a `FOREIGN KEY` or `CHECK` constraint without a name gets the name that PostgreSQL gives it: `<table>_<columns>_fkey`, `<table>_<column>_check` for a `CHECK` constraint of a column, and `<table>_check` for a `CHECK` constraint of the table. When the name is taken, a number is added, as in `t_check1`. Two constraints of the statement with the same explicit name fail with SQLSTATE `42710`. A foreign key keeps its name when its table gets a new name.
+
 #### Syntax
 
 ```sql

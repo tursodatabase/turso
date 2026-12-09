@@ -379,16 +379,11 @@ pub(crate) fn emit_new_table_checks(
     // order of the statement when the table constraints follow the
     // columns. Constraints with their place in the statement would replace
     // this order.
-    let checks = table
-        .check_constraints
+    let checks = table_checks(ctx.schema, table);
+    let checks = checks
         .iter()
         .filter(|check| check.column.is_some())
-        .chain(
-            table
-                .check_constraints
-                .iter()
-                .filter(|check| check.column.is_none()),
-        );
+        .chain(checks.iter().filter(|check| check.column.is_none()));
     for check in checks {
         let new = NewConstraint::of_source(
             ConstraintSource::Check(check),
@@ -407,7 +402,7 @@ pub(crate) fn emit_new_table_checks(
 /// Inserts the row of the PRIMARY KEY or UNIQUE constraint `source` of
 /// `table` of `namespace`. PostgreSQL gives the constraint the name of its
 /// index, which is `name` and has the oid in `index_oid_reg`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_new_key(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -469,7 +464,7 @@ pub(crate) fn emit_new_table_foreign_keys(
 /// row `table_oid`, 0 when the table has none. `table` is the table with
 /// the constraint. `index_oid_reg` has the oid of the index of a new UNIQUE
 /// constraint.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_added_constraint(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -518,9 +513,8 @@ pub(crate) fn emit_added_constraint(
             &[],
         );
     }
-    let check = table
-        .check_constraints
-        .iter()
+    let check = table_checks(ctx.schema, table)
+        .into_iter()
         .find(|check| check.name.as_deref() == Some(name))
         .ok_or_else(|| {
             LimboError::InternalError(format!(
@@ -543,7 +537,7 @@ pub(crate) fn emit_added_constraint(
 /// Inserts the row of the new foreign key `fk` of `table`, which the schema
 /// calls `name` in `namespace`. `new_indexes` are the indexes that the
 /// statement creates on `table`, after those that it has.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_new_foreign_key(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -618,9 +612,9 @@ fn emit_new_foreign_key(
 /// deletes the rows of the constraints of the table.
 ///
 /// PostgreSQL drops such a foreign key with CASCADE. The frontend runs each
-/// table of a DROP of several tables as its own statement, and drops the
-/// tables that reference another one first, so a foreign key between two of
-/// them does not stop it.
+/// table of a DROP of several tables, and of DROP SCHEMA, as its own
+/// statement. A foreign key of a table that the same DROP drops does not
+/// stop it.
 pub(crate) fn emit_drop_table(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -639,8 +633,13 @@ pub(crate) fn emit_drop_table(
         return Ok(());
     }
     let table_name = crate::catalog::class_name(ctx.connection, schema, class);
+    let session = crate::session::session_state(ctx.connection).ok();
+    // The statement drops the table of such a foreign key too.
+    let is_dropped =
+        |table_oid: i64| session.is_some_and(|session| session.is_table_being_dropped(table_oid));
     let dependents: Vec<String> = constraints
         .referencing(class.oid)
+        .filter(|fk| !is_dropped(fk.table_oid))
         .map(|fk| {
             let child = classes
                 .get_by_oid(fk.table_oid)
@@ -808,7 +807,7 @@ pub(crate) fn refuse_new_constraints(
         usize::from(table.get_rowid_alias_column().is_some())
             + table.unique_sets.len()
             + table.foreign_keys.len()
-            + table.check_constraints.len()
+            + table_checks(ctx.schema, table).len()
     };
     if count(table) != count(&old_table) {
         return Err(not_supported(
@@ -1229,9 +1228,8 @@ pub(crate) fn source_of<'t>(
 ) -> Option<ConstraintSource<'t>> {
     let named = |name: Option<&str>| name == Some(stored.name.as_str());
     match stored.kind {
-        ConstraintKind::Check => table
-            .check_constraints
-            .iter()
+        ConstraintKind::Check => table_checks(schema, table)
+            .into_iter()
             .find(|check| named(check.name.as_deref()))
             .map(ConstraintSource::Check),
         ConstraintKind::ForeignKey => table
@@ -1260,6 +1258,33 @@ pub(crate) fn source_of<'t>(
                 .map(ConstraintSource::Unique)
         }
     }
+}
+
+/// The CHECK constraints of `table` that belong to the table. The engine
+/// also gives a table the CHECK constraints of the domain of each of its
+/// columns, with the name of the domain constraint. In PostgreSQL those
+/// constraints belong to the domain, so the table has no row for them.
+fn table_checks<'t>(schema: &Schema, table: &'t BTreeTable) -> Vec<&'t CheckConstraint> {
+    let domain_checks: Vec<(String, String)> = table
+        .columns()
+        .iter()
+        .filter_map(|column| schema.column_domain_constraints(column).ok())
+        .flat_map(|(_, checks)| checks)
+        .filter_map(|check| Some((check.column?, check.name?)))
+        .collect();
+    table
+        .check_constraints
+        .iter()
+        .filter(|check| {
+            !domain_checks.iter().any(|(column, name)| {
+                check
+                    .column
+                    .as_deref()
+                    .is_some_and(|c| c.eq_ignore_ascii_case(column))
+                    && check.name.as_deref() == Some(name.as_str())
+            })
+        })
+        .collect()
 }
 
 /// The positions in `table` of the columns of `set`. None when `table` does

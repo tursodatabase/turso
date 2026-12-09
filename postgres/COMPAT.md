@@ -125,6 +125,25 @@ and the predicate in a form that only tursopg reads, and
 `pg_get_expr(indexprs, indrelid)` and `pg_get_expr(indpred, indrelid)` print
 them. `ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
 `pg_attribute`, and `indkey` follows them.
+`pg_constraint` is a stored table with one row for each PRIMARY KEY, UNIQUE,
+FOREIGN KEY and CHECK constraint of a table. It also shows the rows of the
+constraints of PostgreSQL's system catalogs and of the domains of
+`information_schema`, which come from the running binary. A constraint keeps
+its oid. A FOREIGN KEY or CHECK constraint that the statement does not name
+gets the name that PostgreSQL gives it (`t_a_check`, `t_check1`,
+`t_b_fkey`), and keeps the name when its table gets a new name. `conkey` and
+`confkey` hold the numbers of the columns as in PostgreSQL, but a subscript
+such as `conkey[1]` returns NULL. `conbin` holds the condition of a CHECK
+constraint in a form that only tursopg reads, and
+`pg_get_expr(conbin, conrelid)` prints it. `conpfeqop`, `conppeqop` and
+`conffeqop` are NULL. There are no rows for NOT NULL constraints of user tables
+and for CHECK constraints of user domains. The CHECK constraints of a new table
+take their oids before its indexes, the CHECK constraints of the columns first.
+`ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
+`pg_attribute`, and `conkey` and `confkey` follow them. As in PostgreSQL,
+`DROP TABLE` and `DROP INDEX` fail with SQLSTATE 2BP01 when a foreign key of
+another table depends on the table or the index. `ALTER TABLE ... ADD COLUMN`
+with a constraint is not supported.
 `pg_policy` is a stored table with one row for each row-level security
 policy. `polqual` and `polwithcheck` hold the conditions in a form that only
 tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.

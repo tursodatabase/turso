@@ -897,14 +897,22 @@ enum CommandContext {
     SchemaElement {
         schema: String,
     },
-    /// One statement of `DROP SCHEMA schema`.
+    /// One statement of `DROP SCHEMA schema`. `tables` are the class oids
+    /// of the tables of the schema.
     DropSchema {
         schema: String,
+        tables: Arc<[i64]>,
     },
-    /// One statement of a DROP of tables or views with CASCADE.
-    Cascade,
+    /// One statement of a DROP of tables or views with CASCADE. `tables` are
+    /// the class oids of the tables that the DROP drops.
+    Cascade {
+        tables: Arc<[i64]>,
+    },
     /// One statement of a DROP of several tables or views without CASCADE.
-    DropSeveral,
+    /// `tables` are the class oids of the tables that the DROP drops.
+    DropSeveral {
+        tables: Arc<[i64]>,
+    },
 }
 
 enum DeferredWork {
@@ -1023,8 +1031,9 @@ impl DeferredExecution {
                 set_search_path(&conn, setting.as_deref(), SettingScope::Session)?;
                 result
             }
-            CommandContext::DropSchema { schema } => {
+            CommandContext::DropSchema { schema, tables } => {
                 let schema = schema.clone();
+                let tables = Arc::clone(tables);
                 let foreign_keys_enabled = conn.foreign_keys_enabled();
                 if foreign_keys_enabled {
                     conn.set_foreign_keys_enabled(false);
@@ -1032,20 +1041,31 @@ impl DeferredExecution {
                 conn.set_namespace_being_dropped(
                     conn.qualifier(&schema).map(|namespace| namespace.target.id),
                 );
-                let result = self.run_phase_inner(inner);
+                let result = self.run_dropping(inner, tables);
                 conn.set_namespace_being_dropped(None);
                 if foreign_keys_enabled {
                     conn.set_foreign_keys_enabled(true);
                 }
                 result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
-            CommandContext::Cascade => self
-                .run_phase_inner(inner)
+            CommandContext::Cascade { tables } => self
+                .run_dropping(inner, Arc::clone(tables))
                 .map_err(unsupported_cascade_to_other_objects),
-            CommandContext::DropSeveral => self
-                .run_phase_inner(inner)
+            CommandContext::DropSeveral { tables } => self
+                .run_dropping(inner, Arc::clone(tables))
                 .map_err(crate::error::several_dropped_objects_have_dependents),
         }
+    }
+
+    /// Runs the phase of a statement of a DROP of the tables with the class
+    /// oids `tables`. A foreign key of one of them does not stop the DROP
+    /// of another one, because PostgreSQL drops them all in one step.
+    fn run_dropping(&mut self, inner: &mut Statement, tables: Arc<[i64]>) -> Result<IOResult<()>> {
+        let state = session_state(&self.pg_conn.conn)?;
+        state.set_tables_being_dropped(tables);
+        let result = self.run_phase_inner(inner);
+        session_state(&self.pg_conn.conn)?.set_tables_being_dropped(Arc::default());
+        result
     }
 
     fn run_phase_inner(&mut self, inner: &mut Statement) -> Result<IOResult<()>> {
@@ -2834,7 +2854,20 @@ fn drop_schema_commands(
         ));
     }
     reject_users_of_types_outside(conn, &name)?;
-    let objects = referencing_tables_first_in_schema(conn, &name, objects)?;
+    let objects = referencing_tables_first_in_schema(conn, &name, objects);
+    let tables = match conn.qualifier(&name) {
+        Some(namespace) => {
+            let relations: Vec<Relation> = objects
+                .iter()
+                .filter_map(|object| match object {
+                    SchemaObject::Table(table) => Some((namespace.target.id, table.clone())),
+                    _ => None,
+                })
+                .collect();
+            table_class_oids(&conn.current_schema(), &relations)
+        }
+        None => Arc::default(),
+    };
 
     let dropped_with_a_table = sequences_owned_by_tables(conn, &name, &objects);
     let mut commands: Vec<_> = views_of_other_schemas_that_read(conn, &name, &objects)
@@ -2843,6 +2876,7 @@ fn drop_schema_commands(
             command: DeferredCommand::Postgres(sql),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                tables: Arc::clone(&tables),
             },
         })
         .collect();
@@ -2855,6 +2889,7 @@ fn drop_schema_commands(
             command: object.drop_command(&name),
             context: CommandContext::DropSchema {
                 schema: name.clone(),
+                tables: Arc::clone(&tables),
             },
         }));
     if let Some(namespace) = conn.qualifier(&name) {
@@ -2868,7 +2903,10 @@ fn drop_schema_commands(
         command: DeferredCommand::Ast(ast::Stmt::DropSchema {
             name: ast::Name::exact(name.clone()),
         }),
-        context: CommandContext::DropSchema { schema: name },
+        context: CommandContext::DropSchema {
+            schema: name,
+            tables,
+        },
     });
     Ok(commands)
 }
@@ -2930,7 +2968,8 @@ fn drop_relations_commands(
     }
     let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
     let dropped =
-        referencing_tables_first(&schema, in_drop_order(&schema, &relations, stmt.cascade))?;
+        referencing_tables_first(&schema, in_drop_order(&schema, &relations, stmt.cascade));
+    let tables = table_class_oids(&schema, &dropped);
     if stmt.cascade {
         if let Some((table, referenced)) = foreign_key_from_outside(&schema, &dropped) {
             return Err(sqlstate_error(
@@ -2956,9 +2995,13 @@ fn drop_relations_commands(
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: if stmt.cascade {
-                CommandContext::Cascade
+                CommandContext::Cascade {
+                    tables: Arc::clone(&tables),
+                }
             } else {
-                CommandContext::DropSeveral
+                CommandContext::DropSeveral {
+                    tables: Arc::clone(&tables),
+                }
             },
         })
         .collect())
@@ -3027,19 +3070,16 @@ fn foreign_key_from_outside(schema: &Schema, dropped: &[Relation]) -> Option<(St
 
 /// `objects`, the objects of the schema `schema_name` that DROP SCHEMA ...
 /// CASCADE drops, with the tables in the order of
-/// [`referencing_tables_first`]. Fails with 0A000 when a foreign key of a
-/// table of another schema references one of the tables, because PostgreSQL
-/// drops that foreign key with CASCADE.
+/// [`referencing_tables_first`].
 fn referencing_tables_first_in_schema(
     conn: &Arc<Connection>,
     schema_name: &str,
     objects: Vec<SchemaObject>,
-) -> Result<Vec<SchemaObject>> {
+) -> Vec<SchemaObject> {
     let Some(namespace) = conn.qualifier(schema_name) else {
-        return Ok(objects);
+        return objects;
     };
     let namespace = namespace.target.id;
-    let schema = conn.current_schema();
     let tables: Vec<Relation> = objects
         .iter()
         .filter_map(|object| match object {
@@ -3047,21 +3087,8 @@ fn referencing_tables_first_in_schema(
             _ => None,
         })
         .collect();
-    let relations: Vec<Relation> = objects
-        .iter()
-        .filter_map(|object| match object {
-            SchemaObject::Table(name) | SchemaObject::View(name) => Some((namespace, name.clone())),
-            _ => None,
-        })
-        .collect();
-    if let Some((table, referenced)) = foreign_key_from_outside(&schema, &relations) {
-        return Err(not_supported(format!(
-            "DROP SCHEMA \"{schema_name}\" CASCADE when a foreign key of the table {table} \
-             of another schema references the table {referenced}"
-        )));
-    }
-    let mut tables = referencing_tables_first(&schema, tables)?.into_iter();
-    Ok(objects
+    let mut tables = referencing_tables_first(&conn.current_schema(), tables).into_iter();
+    objects
         .into_iter()
         .map(|object| match object {
             SchemaObject::Table(_) => SchemaObject::Table(
@@ -3072,15 +3099,16 @@ fn referencing_tables_first_in_schema(
             ),
             other => other,
         })
-        .collect())
+        .collect()
 }
 
 /// `order` with each table after the tables of `order` that have a foreign
-/// key that references it. DROP TABLE refuses a table that a foreign key of
-/// another table references, so the statement drops those tables first, as
-/// PostgreSQL drops all of them in one step. Fails with 0A000 when foreign
-/// keys of the tables reference each other in a cycle.
-fn referencing_tables_first(schema: &Schema, mut order: Vec<Relation>) -> Result<Vec<Relation>> {
+/// key that references it, when foreign keys of the tables do not reference
+/// each other in a cycle. With the foreign keys of the connection on, the
+/// engine refuses to drop a table that a row of another table references, so
+/// the statement drops the referencing tables first, as PostgreSQL drops all
+/// of them in one step. With a cycle, the order is the one of the last move.
+fn referencing_tables_first(schema: &Schema, mut order: Vec<Relation>) -> Vec<Relation> {
     let references = |child: &Relation, parent: &Relation| {
         child != parent
             && schema
@@ -3103,17 +3131,29 @@ fn referencing_tables_first(schema: &Schema, mut order: Vec<Relation>) -> Result
                 .map(|child| (parent, child))
         });
         let Some((parent, child)) = late_child else {
-            return Ok(order);
+            return order;
         };
         if moves_left == 0 {
-            return Err(not_supported(
-                "DROP of tables whose foreign keys reference each other",
-            ));
+            return order;
         }
         moves_left -= 1;
         let table = order.remove(parent);
         order.insert(child, table);
     }
+}
+
+/// The class oids of the tables among `relations`.
+fn table_class_oids(schema: &Schema, relations: &[Relation]) -> Arc<[i64]> {
+    let Some(classes) = crate::classes::class_catalog(schema) else {
+        return Arc::default();
+    };
+    relations
+        .iter()
+        .filter_map(|(namespace, name)| {
+            let table = schema.get_btree_table(*namespace, name)?;
+            Some(classes.get_by_name(*namespace, table.name.as_str())?.oid)
+        })
+        .collect()
 }
 
 /// `relations` in an order in which they can be dropped: each one after the

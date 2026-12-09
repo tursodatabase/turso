@@ -174,6 +174,10 @@ pub(crate) struct Catalog {
     /// table hold the text of a vector, and the overlay gives the value in
     /// the form of the type.
     vector_columns: Vec<(usize, Vector)>,
+    /// The columns whose type is `"char"`. The built-in rows and the stored
+    /// table hold the text of the character, and the overlay gives its
+    /// byte, as the engine holds a `"char"`.
+    char_columns: Vec<usize>,
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
@@ -212,6 +216,12 @@ impl Catalog {
             .iter()
             .enumerate()
             .filter_map(|(position, ty)| Some((position, vector_type(ty)?)))
+            .collect();
+        let char_columns = C::COLUMN_TYPES
+            .iter()
+            .enumerate()
+            .filter(|(_, ty)| **ty == "char")
+            .map(|(position, _)| position)
             .collect();
         let key = C::ROWS.key_columns();
         assert!(
@@ -253,6 +263,7 @@ impl Catalog {
             table,
             declared_types,
             vector_columns,
+            char_columns,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
             object,
@@ -459,12 +470,18 @@ impl Catalog {
         )
     }
 
-    /// Puts each vector of `row`, which the catalog holds as text, in the
-    /// form of its type.
-    fn read_vectors(&self, row: &mut [Value]) -> Result<()> {
+    /// Puts each vector and each `"char"` of `row`, which the catalog holds
+    /// as text, in the form of its type.
+    fn read_typed_columns(&self, row: &mut [Value]) -> Result<()> {
         for &(position, vector) in &self.vector_columns {
             if let Value::Text(text) = &row[position] {
                 row[position] = vector.read(text.as_str())?;
+            }
+        }
+        for &position in &self.char_columns {
+            if let Value::Text(text) = &row[position] {
+                row[position] =
+                    Value::from_i64(i64::from(crate::pg_type::char_input(text.as_str())));
             }
         }
         Ok(())
@@ -498,6 +515,7 @@ impl Catalog {
 fn declared_type(bki_type: &str) -> Option<&'static str> {
     match bki_type {
         "name" => Some("name"),
+        "char" => Some("char"),
         "_oid" => Some("INTEGER[]"),
         "_int2" => Some("SMALLINT[]"),
         "int2vector" => Some("int2vector"),
@@ -926,7 +944,7 @@ impl CatalogCursor {
         if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
             self.row.clear();
             self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
-            self.catalog.read_vectors(&mut self.row)?;
+            self.catalog.read_typed_columns(&mut self.row)?;
             self.current = Current::Builtin(index);
             return Ok(IOResult::Done(true));
         }
@@ -951,7 +969,7 @@ impl CatalogCursor {
                             self.catalog.name()
                         ))
                     })?;
-                self.catalog.read_vectors(&mut values)?;
+                self.catalog.read_typed_columns(&mut values)?;
                 self.row = values;
                 self.current = Current::Stored(rowid);
                 Ok(IOResult::Done(true))

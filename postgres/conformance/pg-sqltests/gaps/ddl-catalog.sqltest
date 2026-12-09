@@ -557,7 +557,6 @@ expect @tursopg {
 }
 
 # E-39: FK in pg_constraint confrelid/conkey/confkey
-@compat-gap "syntax:catalog"
 test fk-in-pg-constraint-confrelid-conkey-confkey {
     CREATE TABLE p (id int PRIMARY KEY);
     CREATE TABLE c (id int, pid int CONSTRAINT c_pid_fkey REFERENCES p(id));
@@ -566,12 +565,8 @@ test fk-in-pg-constraint-confrelid-conkey-confkey {
 expect {
     c_pid_fkey|t|{2}|{1}
 }
-expect @tursopg {
-    c_pid_fkey|t|2|1
-}
 
 # FK without parent columns: confkey holds the parent primary key columns
-@compat-gap "syntax:catalog"
 test fk-without-parent-columns-confkey-is-parent-primary-key {
     CREATE TABLE p1 (a int, id int PRIMARY KEY);
     CREATE TABLE c1 (r int REFERENCES p1);
@@ -583,13 +578,8 @@ expect {
     c1_r_fkey|{1}|{2}|FOREIGN KEY (r) REFERENCES p1(id)
     c2_r_s_fkey|{1,2}|{3,2}|FOREIGN KEY (r, s) REFERENCES p2(b, a)
 }
-expect @tursopg {
-    c1_r_fkey|1|2|FOREIGN KEY (r) REFERENCES p1(id)
-    c2_r_s_fkey|1 2|3 2|FOREIGN KEY (r, s) REFERENCES p2(b, a)
-}
 
 # CHECK conkey lists every column that the CHECK expression uses
-@compat-gap "syntax:catalog"
 test check-conkey-is-columns-of-expression {
     CREATE TABLE t (a int, b int CHECK (b > a), CHECK (a > 0 AND a < 10), c int CHECK (c > 0), CHECK (1 > 0), CONSTRAINT t_bc CHECK (t.c > b + a));
     SELECT conname, conkey::text FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY conname;
@@ -601,19 +591,11 @@ expect {
     t_check|{2,1}
     t_check1|
 }
-expect @tursopg {
-    t_a_check|1
-    t_bc|3 2 1
-    t_c_check|3
-    t_check|2 1
-    t_check1|
-}
 
 # PostgreSQL turns a row =, <>, IS [NOT] DISTINCT FROM and IN into one
 # comparison per pair of fields (make_row_comparison_op), so conkey lists
 # the columns pair by pair. A row < keeps the rows as written, and so does
 # a row inside a pair.
-@compat-gap "syntax:catalog"
 test check-conkey-of-row-comparison {
     CREATE TABLE r (a int, b int, c int, d int,
         CONSTRAINT eq CHECK ((a, b) = (c, d)),
@@ -637,17 +619,6 @@ expect {
     nest|{1,2,3,4}
     nin|{1,3,2,4}
     rowkw|{1,3,2,4}
-}
-expect @tursopg {
-    dis|1 3 2 4
-    eq|1 3 2 4
-    inn|1 3 2 4
-    lt|1 2 3 4
-    ndis|1 3 2 4
-    ne|1 3 2 4
-    nest|1 2 3 4
-    nin|1 3 2 4
-    rowkw|1 3 2 4
 }
 
 # E-40: COMMENT ON TABLE + obj_description
@@ -1180,8 +1151,6 @@ expect {
 }
 
 # E-101: conkey of a two-column UNIQUE constraint as text
-# Fails because tursopg returns int2vector columns as text, see E-39.
-@compat-gap "syntax:catalog"
 test conkey-of-a-two-column-unique-constraint-as-text {
     CREATE SCHEMA api;
     CREATE TABLE api.pairs (id int PRIMARY KEY, a int, b int, UNIQUE (a, b));
@@ -1190,12 +1159,10 @@ test conkey-of-a-two-column-unique-constraint-as-text {
 expect {
     {2,3}
 }
-expect @tursopg {
-    2 3
-}
 
 # E-102: conkey subscript and array_length
-# Fails because tursopg returns int2vector columns as text, see E-39.
+# Fails because a subscript of an array column of a stored catalog returns
+# NULL. The same is true of polroles of pg_policy.
 @setup p_a_b_c_x_y_fkey
 @compat-gap "syntax:catalog"
 test conkey-subscript-and-array-length {
@@ -1205,7 +1172,7 @@ expect {
     1|2
 }
 expect @tursopg {
-    |
+    |2
 }
 
 # E-103: indkey cast to int2[]

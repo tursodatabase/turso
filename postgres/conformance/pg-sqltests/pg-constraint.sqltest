@@ -1,0 +1,208 @@
+# pg_constraint is a stored catalog. A statement that makes or drops a
+# PRIMARY KEY, UNIQUE, FOREIGN KEY or CHECK constraint, or the table of one,
+# writes its row, and the row keeps its oid.
+#
+# The tests leave out the NOT NULL constraints (contype 'n'), which
+# PostgreSQL 18 also keeps in pg_constraint.
+
+@database :memory:
+
+test pg-constraint-has-a-row-for-each-constraint-of-a-new-table {
+    CREATE TABLE p (id int PRIMARY KEY, code int UNIQUE);
+    CREATE TABLE t (id int PRIMARY KEY, a int CHECK (a > 0), b int REFERENCES p, c int, UNIQUE (a, c), FOREIGN KEY (c) REFERENCES p (code) ON DELETE CASCADE);
+    SELECT conname, contype, conkey, confkey, confrelid::regclass, conindid::regclass, confupdtype, confdeltype, confmatchtype, condeferrable, convalidated, connoinherit
+    FROM pg_constraint WHERE conrelid = 't'::regclass AND contype <> 'n' ORDER BY conname;
+}
+expect {
+    t_a_c_key|u|{2,4}||-|t_a_c_key| | | |f|t|t
+    t_a_check|c|{2}||-|-| | | |f|t|f
+    t_b_fkey|f|{3}|{1}|p|p_pkey|a|a|s|f|t|t
+    t_c_fkey|f|{4}|{2}|p|p_code_key|a|c|s|f|t|t
+    t_pkey|p|{1}||-|t_pkey| | | |f|t|t
+}
+
+test pg-constraint-definitions-print-with-pg-get-constraintdef {
+    CREATE TABLE t (id int PRIMARY KEY, a int CHECK (a > 0), b int, CHECK (b > a), UNIQUE (b), FOREIGN KEY (b) REFERENCES t (b) ON UPDATE SET NULL);
+    SELECT conname, pg_get_constraintdef(oid), pg_get_expr(conbin, conrelid)
+    FROM pg_constraint WHERE conrelid = 't'::regclass AND contype <> 'n' ORDER BY conname;
+}
+expect {
+    t_a_check|CHECK ((a > 0))|(a > 0)
+    t_b_fkey|FOREIGN KEY (b) REFERENCES t(b) ON UPDATE SET NULL|
+    t_b_key|UNIQUE (b)|
+    t_check|CHECK ((b > a))|(b > a)
+    t_pkey|PRIMARY KEY (id)|
+}
+
+test pg-constraint-rows-of-added-constraints {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (id int, a int);
+    ALTER TABLE t ADD CONSTRAINT t_a_positive CHECK (a > 0);
+    ALTER TABLE t ADD UNIQUE (a);
+    ALTER TABLE t ADD FOREIGN KEY (id) REFERENCES p;
+    SELECT conname, contype, conkey, pg_get_constraintdef(oid)
+    FROM pg_constraint WHERE conrelid = 't'::regclass AND contype <> 'n' ORDER BY oid;
+}
+expect {
+    t_a_positive|c|{2}|CHECK ((a > 0))
+    t_a_key|u|{2}|UNIQUE (a)
+    t_id_fkey|f|{1}|FOREIGN KEY (id) REFERENCES p(id)
+}
+
+test pg-constraint-oids-stay-when-other-objects-change {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE t (id int PRIMARY KEY, a int CHECK (a > 0), b int REFERENCES p);
+    CREATE TABLE saved AS SELECT oid::int8 AS oid, conname::text AS conname
+    FROM pg_constraint WHERE conrelid = 't'::regclass AND contype <> 'n';
+    CREATE TABLE u (x int PRIMARY KEY CHECK (x > 0));
+    CREATE INDEX t_a_idx ON t (a);
+    ALTER TABLE t ADD CONSTRAINT t_b_check CHECK (b > 0);
+    DROP TABLE u;
+    SELECT s.conname, c.oid::int8 = s.oid
+    FROM saved s LEFT JOIN pg_constraint c ON c.conname = s.conname AND c.conrelid = 't'::regclass
+    ORDER BY s.conname;
+    SELECT count(*) FROM pg_constraint
+    WHERE conrelid = 't'::regclass AND contype <> 'n' AND oid::int8 > (SELECT max(oid) FROM saved);
+}
+expect {
+    t_a_check|t
+    t_b_fkey|t
+    t_pkey|t
+    1
+}
+
+# PostgreSQL gives the oids in the order of the statement. Turso gives them
+# to the CHECK constraints of the columns first.
+@compat-gap "syntax:create-table"
+test pg-constraint-oids-of-checks-follow-the-statement {
+    CREATE TABLE t (a int, CHECK (a > 0), b int CHECK (b > 0));
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass AND contype = 'c' ORDER BY oid;
+}
+expect {
+    t_a_check
+    t_b_check
+}
+expect @tursopg {
+    t_b_check
+    t_a_check
+}
+
+test pg-constraint-rows-go-with-drop-table {
+    CREATE TABLE keep (id int PRIMARY KEY CHECK (id > 0));
+    CREATE TABLE t (id int PRIMARY KEY, a int UNIQUE CHECK (a > 0), b int REFERENCES keep);
+    DROP TABLE t;
+    SELECT conname FROM pg_constraint
+    WHERE conrelid IN (SELECT oid FROM pg_class WHERE relnamespace = 2200) AND contype <> 'n'
+    ORDER BY conname;
+    SELECT count(*) FROM pg_constraint WHERE conname LIKE 't\_%';
+}
+expect {
+    keep_id_check
+    keep_pkey
+    0
+}
+
+test pg-constraint-drop-of-a-referenced-table-is-refused {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (p int REFERENCES p);
+    DROP TABLE p;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop table p because other objects depend on it
+}
+
+test pg-constraint-drop-of-tables-whose-foreign-keys-reference-each-other {
+    CREATE TABLE a (id int PRIMARY KEY, b int);
+    CREATE TABLE b (id int PRIMARY KEY, a int REFERENCES a);
+    ALTER TABLE a ADD CONSTRAINT a_b_fkey FOREIGN KEY (b) REFERENCES b;
+    INSERT INTO a VALUES (1, NULL);
+    INSERT INTO b VALUES (1, 1);
+    UPDATE a SET b = 1;
+    DROP TABLE a, b;
+    SELECT count(*) FROM pg_class WHERE relname IN ('a', 'b');
+    SELECT count(*) FROM pg_constraint WHERE conname IN ('a_pkey', 'b_pkey', 'a_b_fkey', 'b_a_fkey');
+}
+expect {
+    0
+    0
+}
+
+# PostgreSQL keeps the number of a column when an earlier column is dropped.
+# Turso gives the later columns new numbers in pg_attribute, and conkey
+# follows them.
+@compat-gap "syntax:alter-table"
+test pg-constraint-conkey-follows-a-dropped-column {
+    CREATE TABLE t (a int, b int CHECK (b > 0), c int, CHECK (c > a), UNIQUE (c));
+    ALTER TABLE t DROP COLUMN b;
+    SELECT conname, conkey FROM pg_constraint WHERE conrelid = 't'::regclass AND contype <> 'n' ORDER BY conname;
+}
+expect {
+    t_c_key|{3}
+    t_check|{3,1}
+}
+expect @tursopg {
+    t_c_key|{2}
+    t_check|{2,1}
+}
+
+test pg-constraint-row-is-gone-after-a-rolled-back-add-constraint {
+    CREATE TABLE t (a int);
+    BEGIN;
+    ALTER TABLE t ADD CONSTRAINT t_a_check CHECK (a > 0);
+    ALTER TABLE t ADD UNIQUE (a);
+    ROLLBACK;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass;
+    ALTER TABLE t ADD CONSTRAINT t_a_check CHECK (a > 0);
+    SELECT conname FROM pg_constraint WHERE conrelid = 't'::regclass;
+}
+expect {
+    0
+    t_a_check
+}
+
+# A CHECK constraint of a domain belongs to the domain, not to the tables
+# that use it.
+test pg-constraint-has-no-row-of-a-table-for-a-domain-check {
+    CREATE DOMAIN positive AS int CHECK (VALUE > 0);
+    CREATE TABLE t (id int, n positive);
+    ALTER TABLE t ADD COLUMN m positive;
+    SELECT count(*) FROM pg_constraint WHERE conrelid = 't'::regclass AND contype <> 'n';
+}
+expect {
+    0
+}
+
+test pg-constraint-foreign-key-keeps-its-name-and-follows-renames {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (id int, p int REFERENCES p);
+    ALTER TABLE c RENAME TO d;
+    ALTER TABLE p RENAME COLUMN id TO pid;
+    SELECT conname, conrelid::regclass, pg_get_constraintdef(oid)
+    FROM pg_constraint WHERE contype = 'f' AND conrelid = 'd'::regclass;
+}
+expect {
+    c_p_fkey|d|FOREIGN KEY (p) REFERENCES p(pid)
+}
+
+test pg-constraint-foreign-key-depends-on-a-unique-index {
+    CREATE TABLE p (id int, code int);
+    CREATE UNIQUE INDEX p_code_uq ON p (code);
+    CREATE TABLE c (code int REFERENCES p (code));
+    SELECT conname, conindid::regclass FROM pg_constraint WHERE conrelid = 'c'::regclass AND contype = 'f';
+}
+expect {
+    c_code_fkey|p_code_uq
+}
+
+test pg-constraint-lists-the-constraints-of-the-system-catalogs {
+    SELECT conname, contype, conkey FROM pg_constraint
+    WHERE conrelid = 'pg_class'::regclass AND contype IN ('p', 'u') ORDER BY conname;
+    SELECT conname, contype FROM pg_constraint WHERE contypid <> 0 ORDER BY conname;
+}
+expect {
+    pg_class_oid_index|p|{1}
+    pg_class_relname_nsp_index|u|{2,3}
+    cardinal_number_domain_check|c
+    yes_or_no_check|c
+}
