@@ -279,6 +279,35 @@ fn date_key_of_a_row_that_references_its_own_timestamp_key(db: TempDatabase) {
 }
 
 #[turso_macros::test]
+fn timestamp_assigned_to_a_date_domain_key_finds_the_parent_of_its_date(db: TempDatabase) {
+    // GIVEN: a child key of a domain over date that references a timestamp.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE DOMAIN dd AS date;
+         CREATE TABLE p (ts timestamp PRIMARY KEY);
+         CREATE TABLE c (d dd REFERENCES p (ts));
+         INSERT INTO p VALUES ('2024-01-01 00:00:00');",
+    )
+    .unwrap();
+
+    // WHEN: timestamps are inserted into the child key.
+    conn.execute("INSERT INTO c VALUES ('2024-01-01'::timestamp)")
+        .unwrap();
+    let error = conn
+        .execute("INSERT INTO c VALUES ('2024-01-02'::timestamp)")
+        .unwrap_err();
+
+    // THEN: as in PostgreSQL, the domain stores the date of the timestamp,
+    // which finds the parent row at its midnight, or fails without one.
+    assert_eq!(texts(&conn, "SELECT d::text FROM c"), ["2024-01-01"]);
+    assert_eq!(error.sqlstate, "23503");
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (d)=(2024-01-02) is not present in table "p"."#)
+    );
+}
+
+#[turso_macros::test]
 fn added_foreign_key_from_date_to_timestamp_checks_rows_at_midnight(db: TempDatabase) {
     // GIVEN: two date child tables. The row of `c1` has a parent key at its
     // midnight, and the row of `c2` has a parent key only at noon of its day.
