@@ -44,15 +44,22 @@ A release build takes several times longer than a debug build and doubles the si
   `docs/sql-reference/` in the same commit.
 - `bindings/rust` and `serverless/rust` have the same public API. When you change the API
   of one, make the same change to the other in the same commit.
-- When behavior differs between the SQLite frontend and the PostgreSQL frontend, add a
-  method to the `Dialect` trait in `core/dialect/`. A method that accepts or refuses a
-  statement goes in the `DialectChecks` trait instead and returns `Result<()>`, not a
-  `bool`. Methods of `Dialect` and `DialectChecks` have no default implementations and
-  no fallbacks: declare a new method without a body, and implement it explicitly in
-  every dialect, so that each dialect decides it. The defaults that `Dialect` still has
-  are older; do not copy them. `scripts/lint/run.sh` refuses a default in
-  `DialectChecks` and a `Dialect` default that only returns `Ok(())`. It cannot see a
-  check written as a `bool`.
+- When behavior differs between the SQLite frontend and the PostgreSQL frontend, and a
+  fixed value decides it, add a field to the rule struct of its topic in
+  `core/dialect/rules.rs`: `BindingRules`, `ValueRules`, `WriteRules` or `SchemaRules`.
+  Do not add a method without arguments for it. Set the field in every literal of the
+  struct, for example `SQLITE_RULES` and `POSTGRES_RULES`. The rule structs have no
+  `Default`, and `scripts/lint/run.sh` refuses `..` in their literals outside `tests/`,
+  so that each dialect decides each field.
+- When the decision needs input, add a method to the `Dialect` trait in
+  `core/dialect/`. A method that accepts or refuses a statement goes in the
+  `DialectChecks` trait instead and returns `Result<()>`, not a `bool`. Methods of
+  `Dialect` and `DialectChecks` have no default implementations and no fallbacks:
+  declare a new method without a body, and implement it explicitly in every dialect,
+  so that each dialect decides it. The defaults that `Dialect` still has are older; do
+  not copy them. `scripts/lint/run.sh` refuses a default in `DialectChecks` and a
+  `Dialect` default that only returns `Ok(())`. It cannot see a check written as a
+  `bool`.
 - Put PostgreSQL code in `postgres/`.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).

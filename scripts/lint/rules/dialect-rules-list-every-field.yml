@@ -1,0 +1,25 @@
+# Bans `..` in a literal of DialectRules or of one of the rule structs of its
+# topics (BindingRules, ValueRules, WriteRules, SchemaRules).
+# The structs have no Default, so that each dialect writes every field: a new
+# field breaks the build of each dialect until that dialect decides the value.
+# `..` would copy the fields that the literal leaves out from another dialect,
+# without a decision.
+# The test dialects of the integration tests may use `..`: each of them is
+# SQLite with one or two differences, and takes the new fields of SQLite.
+id: dialect-rules-list-every-field
+language: rust
+severity: error
+message: "Write every field of this dialect rule struct; do not copy the other fields with `..`."
+files:
+  - "**/*.rs"
+ignores:
+  - "tests/**"
+rule:
+  kind: base_field_initializer
+  inside:
+    kind: field_initializer_list
+    inside:
+      kind: struct_expression
+      has:
+        field: name
+        regex: ^(?:.*::)?(DialectRules|BindingRules|ValueRules|WriteRules|SchemaRules)$

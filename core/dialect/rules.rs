@@ -1,8 +1,9 @@
 //! The rules of a dialect that are fixed values.
 //!
 //! Each dialect returns one [DialectRules] from [Dialect::rules]. The structs
-//! have no `Default`. Thus a new field makes each dialect decide its value, as
-//! a new method without a default body does.
+//! have no `Default`, and `scripts/lint/run.sh` refuses `..` in a literal of
+//! one of them outside the integration tests. Thus a new field makes each
+//! dialect decide its value, as a new method without a default body does.
 //!
 //! [Dialect::rules]: super::Dialect::rules
 
