@@ -1565,7 +1565,7 @@ pub fn op_vcreate(
         &conn.syms.read(),
     )?;
     {
-        conn.syms.write().vtabs.insert(table_name, table);
+        Arc::make_mut(&mut conn.syms.write().vtabs).insert(table_name, table);
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -1785,7 +1785,7 @@ pub fn op_vdestroy(
     load_insn!(VDestroy { db: _, table_name }, insn);
     let conn = connection.clone();
     {
-        let Some(vtab) = conn.syms.write().vtabs.remove(table_name) else {
+        let Some(vtab) = Arc::make_mut(&mut conn.syms.write().vtabs).remove(table_name) else {
             mark_unlikely();
             return Err(crate::LimboError::InternalError(
                 "Could not find Virtual Table to Destroy".to_string(),

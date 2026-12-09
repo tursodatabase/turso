@@ -4544,7 +4544,7 @@ impl Connection {
         context_destructor: Option<crate::ContextDestructor>,
     ) {
         let normalized_name = crate::util::fold_ascii_case(&name);
-        self.syms.write().collations.insert(
+        Arc::make_mut(&mut self.syms.write().collations).insert(
             normalized_name.clone(),
             function::ExternalCollation::new(
                 normalized_name,
@@ -4557,10 +4557,7 @@ impl Connection {
     }
 
     pub fn unregister_external_collation(&self, name: &str) {
-        if self
-            .syms
-            .write()
-            .collations
+        if Arc::make_mut(&mut self.syms.write().collations)
             .remove(&crate::util::fold_ascii_case(name))
             .is_some()
         {
@@ -5335,21 +5332,26 @@ pub type Row = vdbe::Row;
 
 pub type StepResult = vdbe::StepResult;
 
-#[derive(Default)]
+/// The functions, collations and modules of a connection or of a database.
+///
+/// Each map is in an [Arc], so that a connection shares the maps of the
+/// built-in symbols of its database. A change to a map copies it first, with
+/// [Arc::make_mut], so that the change is visible only to its owner.
+#[derive(Default, Clone)]
 pub struct SymbolTable {
-    pub functions: HashMap<String, Arc<function::ExternalFunc>>,
+    pub functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
     /// The functions that typed calls run, by the id the dialect registered
     /// them with. A call by name does not find them.
-    pub functions_by_id: HashMap<ast::FunctionId, Arc<function::ExternalFunc>>,
+    pub functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
-    pub collations: HashMap<String, Arc<function::ExternalCollation>>,
-    pub vtabs: HashMap<String, Arc<VirtualTable>>,
-    pub vtab_modules: HashMap<String, Arc<crate::ext::VTabImpl>>,
-    pub index_methods: HashMap<String, Arc<dyn IndexMethod>>,
+    pub collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
+    pub vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
+    pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
+    pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
     /// database that has one, by the normalized name of the table. See
     /// [`crate::OpenOptions::table_overlay`].
-    pub table_overlays: HashMap<String, Arc<VirtualTable>>,
+    pub table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
 }
 
 impl std::fmt::Debug for SymbolTable {
@@ -5386,15 +5388,7 @@ pub fn resolve_ext_path(extpath: &str) -> Result<std::path::PathBuf> {
 
 impl SymbolTable {
     pub fn new() -> Self {
-        Self {
-            functions: HashMap::default(),
-            functions_by_id: HashMap::default(),
-            collations: HashMap::default(),
-            vtabs: HashMap::default(),
-            vtab_modules: HashMap::default(),
-            index_methods: HashMap::default(),
-            table_overlays: HashMap::default(),
-        }
+        Self::default()
     }
     pub fn resolve_function(
         &self,
@@ -5433,27 +5427,32 @@ impl SymbolTable {
     }
 
     pub fn extend(&mut self, other: &SymbolTable) {
-        for (name, func) in &other.functions {
-            self.functions.insert(name.clone(), func.clone());
-        }
-        for (id, func) in &other.functions_by_id {
-            self.functions_by_id.insert(*id, func.clone());
-        }
-        for (name, collation) in &other.collations {
-            self.collations.insert(name.clone(), collation.clone());
-        }
-        for (name, vtab) in &other.vtabs {
-            self.vtabs.insert(name.clone(), vtab.clone());
-        }
-        for (name, module) in &other.vtab_modules {
-            self.vtab_modules.insert(name.clone(), module.clone());
-        }
-        for (name, module) in &other.index_methods {
-            self.index_methods.insert(name.clone(), module.clone());
-        }
-        for (name, overlay) in &other.table_overlays {
-            self.table_overlays.insert(name.clone(), overlay.clone());
-        }
+        extend_symbol_map(&mut self.functions, &other.functions);
+        extend_symbol_map(&mut self.functions_by_id, &other.functions_by_id);
+        extend_symbol_map(&mut self.collations, &other.collations);
+        extend_symbol_map(&mut self.vtabs, &other.vtabs);
+        extend_symbol_map(&mut self.vtab_modules, &other.vtab_modules);
+        extend_symbol_map(&mut self.index_methods, &other.index_methods);
+        extend_symbol_map(&mut self.table_overlays, &other.table_overlays);
+    }
+}
+
+/// Adds the entries of `source` to `target`. An empty `target` shares the map
+/// of `source` instead of a copy of it.
+pub(crate) fn extend_symbol_map<K: Clone + Eq + std::hash::Hash, V: Clone>(
+    target: &mut Arc<HashMap<K, V>>,
+    source: &Arc<HashMap<K, V>>,
+) {
+    if source.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        *target = Arc::clone(source);
+        return;
+    }
+    let target = Arc::make_mut(target);
+    for (key, value) in source.iter() {
+        target.insert(key.clone(), value.clone());
     }
 }
 

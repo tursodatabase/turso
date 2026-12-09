@@ -81,7 +81,7 @@ pub(crate) unsafe extern "C" fn register_vtab_module(
 
     unsafe {
         let syms = &mut *ext_ctx.syms;
-        syms.vtab_modules.insert(name_str.clone(), vmodule.into());
+        Arc::make_mut(&mut syms.vtab_modules).insert(name_str.clone(), vmodule.into());
         if !ext_ctx.prepare_context_generation.is_null() {
             (*ext_ctx.prepare_context_generation).fetch_add(1, Ordering::Release);
         }
@@ -182,9 +182,7 @@ unsafe fn add_scalar_function(
     };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
     unsafe {
-        (*ext_ctx.syms)
-            .functions
-            .insert(name_str, Arc::new(function));
+        Arc::make_mut(&mut (*ext_ctx.syms).functions).insert(name_str, Arc::new(function));
         if !ext_ctx.prepare_context_generation.is_null() {
             (*ext_ctx.prepare_context_generation).fetch_add(1, Ordering::Release);
         }
@@ -206,7 +204,10 @@ pub(crate) unsafe extern "C" fn unregister_function(
     };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
     unsafe {
-        if (*ext_ctx.syms).functions.remove(&name_str).is_none() {
+        if Arc::make_mut(&mut (*ext_ctx.syms).functions)
+            .remove(&name_str)
+            .is_none()
+        {
             return ResultCode::NotFound;
         }
         if !ext_ctx.prepare_context_generation.is_null() {
@@ -250,9 +251,7 @@ pub(crate) unsafe extern "C" fn register_aggregate_function(
     };
     let ext_ctx = unsafe { &mut *(ctx as *mut ExtensionCtx) };
     unsafe {
-        (*ext_ctx.syms)
-            .functions
-            .insert(name_str, Arc::new(function));
+        Arc::make_mut(&mut (*ext_ctx.syms).functions).insert(name_str, Arc::new(function));
         if !ext_ctx.prepare_context_generation.is_null() {
             (*ext_ctx.prepare_context_generation).fetch_add(1, Ordering::Release);
         }
@@ -297,17 +296,17 @@ impl Database {
     pub fn register_global_builtin_extensions(&self) -> Result<(), String> {
         {
             let mut syms = self.builtin_syms.write();
-            syms.index_methods.insert(
+            let index_methods = Arc::make_mut(&mut syms.index_methods);
+            index_methods.insert(
                 TOY_VECTOR_SPARSE_IVF_INDEX_METHOD_NAME.to_string(),
                 Arc::new(VectorSparseInvertedIndexMethod),
             );
-            syms.index_methods.insert(
+            index_methods.insert(
                 BACKING_BTREE_INDEX_METHOD_NAME.to_string(),
                 Arc::new(BackingBtreeIndexMethod),
             );
             #[cfg(all(feature = "fts", not(target_family = "wasm")))]
-            syms.index_methods
-                .insert(FTS_INDEX_METHOD_NAME.to_string(), Arc::new(FtsIndexMethod));
+            index_methods.insert(FTS_INDEX_METHOD_NAME.to_string(), Arc::new(FtsIndexMethod));
         }
         let syms = self.builtin_syms.data_ptr();
         // Pass the mutex pointer and the appropriate handler

@@ -2980,6 +2980,9 @@ impl Database {
                 "connection pager has not completed authentication".into(),
             ));
         }
+        // The connection shares the maps of the built-in symbols until it
+        // changes one of them.
+        let syms = self.builtin_syms.read().clone();
         let conn = Arc::new(Connection {
             db: self.clone(),
             context: context.value,
@@ -2995,7 +2998,7 @@ impl Database {
             last_insert_rowid: AtomicI64::new(0),
             changes: AtomicI64::new(0),
             total_changes: AtomicI64::new(0),
-            syms: parking_lot::RwLock::new(SymbolTable::new()),
+            syms: parking_lot::RwLock::new(syms),
             _shared_cache: false,
             cache_size: AtomicI32::new(default_cache_size),
             next_page_size: AtomicU32::new(0),
@@ -3083,9 +3086,6 @@ impl Database {
         });
         self.n_connections
             .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
-        let builtin_syms = self.builtin_syms.read();
-        // add built-in extensions symbols to the connection to prevent having to load each time
-        conn.syms.write().extend(&builtin_syms);
         Ok(conn)
     }
 
