@@ -2315,6 +2315,155 @@ fn test_commit_stamp_is_bumped_at_preparing() {
     assert_eq!(stamp(written), end_ts);
 }
 
+/// The COMMIT check of read ranges sees a change of a key in the window of the checking
+/// transaction (begin_ts 10, end_ts 20): a commit or a Preparing writer with a timestamp
+/// in the window, or a writer with an unknown state. `Versions` sees each change.
+/// `Existence` sees only a change of the existence of the key, so a non-key update is no
+/// change.
+#[test]
+fn test_read_check_chain_changed() {
+    use super::read_set::RangeCheck::{Existence, Versions};
+    use TxTimestampOrID::{Timestamp, TxID};
+    const OWN: u64 = 1;
+    const PREPARING_IN_WINDOW: u64 = 2;
+    const PREPARING_AFTER: u64 = 3;
+    const ACTIVE: u64 = 4;
+    const ABORTED: u64 = 5;
+    const MISSING: u64 = 6;
+    let db = MvccTestDbNoConn::new();
+    let store = db.get_mvcc_store();
+    for (tx_id, state) in [
+        (OWN, TransactionState::Preparing(20)),
+        (PREPARING_IN_WINDOW, TransactionState::Preparing(17)),
+        (PREPARING_AFTER, TransactionState::Preparing(22)),
+        (ACTIVE, TransactionState::Active),
+        (ABORTED, TransactionState::Aborted),
+    ] {
+        store.txs.insert(tx_id, new_tx_in(tx_id, 10, state));
+    }
+    let checker = store.txs.get(&OWN).unwrap();
+    let checker = checker.value();
+    let version = |begin: Option<TxTimestampOrID>, end: Option<TxTimestampOrID>| RowVersion {
+        id: 1,
+        begin: crate::mvcc::database::PackedTs::pack(begin),
+        end: crate::mvcc::database::PackedTs::pack(end),
+        data: generate_simple_string_row((-2).into(), 1, "x").data,
+        btree_resident: false,
+        materialized_at: crate::mvcc::database::WalPos::ORIGIN,
+    };
+    /// The begin and the end of each version of a chain.
+    type Chain = [(Option<TxTimestampOrID>, Option<TxTimestampOrID>)];
+    let changed = |check, chain: &Chain| {
+        let chain: Vec<RowVersion> = chain
+            .iter()
+            .map(|(begin, end)| version(*begin, *end))
+            .collect();
+        store.chain_changed(checker, 20, check, &chain).unwrap()
+    };
+
+    let cases: &[(&str, &Chain, bool, bool)] = &[
+        // (what, chain, Versions sees a change, Existence sees a change)
+        (
+            "committed before",
+            &[(Some(Timestamp(5)), None)],
+            false,
+            false,
+        ),
+        (
+            "inserted in the window",
+            &[(Some(Timestamp(15)), None)],
+            true,
+            true,
+        ),
+        (
+            "committed after",
+            &[(Some(Timestamp(25)), None)],
+            false,
+            false,
+        ),
+        (
+            "deleted in the window",
+            &[(Some(Timestamp(5)), Some(Timestamp(15)))],
+            true,
+            true,
+        ),
+        (
+            "updated in the window",
+            &[
+                (Some(Timestamp(5)), Some(Timestamp(15))),
+                (Some(Timestamp(15)), None),
+            ],
+            true,
+            false,
+        ),
+        (
+            "B-tree row deleted in the window",
+            &[(None, Some(Timestamp(15)))],
+            true,
+            true,
+        ),
+        (
+            "B-tree row deleted before",
+            &[(None, Some(Timestamp(5)))],
+            false,
+            false,
+        ),
+        (
+            "inserted by a Preparing writer in the window",
+            &[(Some(TxID(PREPARING_IN_WINDOW)), None)],
+            true,
+            true,
+        ),
+        (
+            "inserted by a Preparing writer after",
+            &[(Some(TxID(PREPARING_AFTER)), None)],
+            false,
+            false,
+        ),
+        (
+            "deleted by a Preparing writer in the window",
+            &[(Some(Timestamp(5)), Some(TxID(PREPARING_IN_WINDOW)))],
+            true,
+            true,
+        ),
+        (
+            "inserted by an active writer",
+            &[(Some(TxID(ACTIVE)), None)],
+            false,
+            false,
+        ),
+        (
+            "inserted by an aborted writer",
+            &[(Some(TxID(ABORTED)), None)],
+            false,
+            false,
+        ),
+        (
+            "inserted by an unknown writer",
+            &[(Some(TxID(MISSING)), None)],
+            true,
+            true,
+        ),
+        (
+            "inserted by the checker",
+            &[(Some(TxID(OWN)), None)],
+            false,
+            false,
+        ),
+        (
+            "B-tree row deleted by the checker",
+            &[(None, Some(TxID(OWN)))],
+            false,
+            false,
+        ),
+        ("rollback garbage", &[(None, None)], false, false),
+    ];
+    for (what, chain, versions, existence) in cases {
+        assert_eq!(changed(Versions, chain), *versions, "Versions: {what}");
+        assert_eq!(changed(Existence, chain), *existence, "Existence: {what}");
+    }
+}
+
 /// Test Hekaton register-and-report: speculative read increments CommitDepCounter
 /// and adds to CommitDepSet.
 #[test]
