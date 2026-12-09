@@ -922,6 +922,7 @@ fn test_mvcc_cursor_next_yields_with_injected_yield() {
             -i64::from(table_id),
             1,
         )),
+        read_set::CursorReads::Ranges,
     )
     .unwrap();
 
@@ -982,6 +983,7 @@ fn test_lazy_scan_cursor_basic() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges,
     )
     .unwrap();
 
@@ -1037,6 +1039,7 @@ fn test_lazy_cursor_clear_position() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges,
     )
     .unwrap();
 
@@ -1076,6 +1079,7 @@ fn test_lazy_scan_cursor_with_gaps() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges,
     )
     .unwrap();
 
@@ -1136,6 +1140,7 @@ fn test_cursor_basic() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges,
     )
     .unwrap();
 
@@ -1194,6 +1199,7 @@ fn test_prev_after_failed_exists_does_not_panic() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges,
     )
     .unwrap();
 
@@ -1253,6 +1259,7 @@ fn recording_table_cursor(
             -i64::from(table_id),
             1,
         )),
+        read_set::CursorReads::Ranges,
     )
     .unwrap()
 }
@@ -1486,6 +1493,7 @@ fn test_seek_to_write_at_current_row_keeps_open_range() {
                 -i64::from(table_id),
                 1,
             )),
+            read_set::CursorReads::Ranges,
         )
         .unwrap()
         .with_work_counters(work.clone());
@@ -1620,6 +1628,7 @@ fn test_read_range_of_index_prefix_seek_is_the_prefix() {
         i64::from(index_id),
         MvccCursorType::Index(index_info.clone()),
         Box::new(BTreeCursor::new(pager, -i64::from(index_id), 2)),
+        read_set::CursorReads::Ranges,
     )
     .unwrap();
     let prefix = ImmutableRecord::from_values(&[Value::from_i64(3)], 1).unwrap();
@@ -1752,6 +1761,7 @@ fn test_cursor_with_empty_table() {
         table_id,
         MvccCursorType::Table,
         Box::new(BTreeCursor::new(db.conn.pager.load().clone(), -table_id, 1)),
+        read_set::CursorReads::Ranges,
     )
     .unwrap();
     assert!(cursor.is_empty());
@@ -1777,6 +1787,7 @@ fn test_cursor_modification_during_scan() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges,
     )
     .unwrap();
 

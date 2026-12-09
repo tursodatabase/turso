@@ -53,6 +53,20 @@ impl ReadTracking {
     }
 }
 
+/// What a transaction records of the reads of a cursor, if it records reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CursorReads {
+    /// The key ranges that the cursor reads.
+    Ranges,
+    /// All of the table of the cursor, recorded when the cursor opens. The cursor itself
+    /// records nothing. An index method opens its cursors so: it keeps them until the
+    /// transaction ends, so they could not move their ranges to the transaction when they
+    /// close. An index method also opens such cursors to write, so at SERIALIZABLE a
+    /// transaction that only inserts into a table with an index method index (such as FTS
+    /// or a vector index) conflicts with each concurrent write to it.
+    WholeTable,
+}
+
 /// What COMMIT checks in a recorded range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RangeCheck {
