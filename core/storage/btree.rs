@@ -20,14 +20,14 @@ use crate::{
     io_yield_one,
     schema::{BTreeTable, Index},
     storage::{
-        pager::{BtreePageAllocMode, Pager},
+        pager::{freelist_trunk_capacity, BtreePageAllocMode, Pager},
         sqlite3_ondisk::{
             payload_overflows, read_u32, read_varint, write_varint, BTreeCell, DatabaseHeader,
             PageContent, PageSize, PageType, TableInteriorCell, CELL_PTR_SIZE_BYTES,
-            FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_HEADER_SIZE,
-            FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR, FREELIST_TRUNK_OFFSET_LEAF_COUNT,
-            FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR, INTERIOR_PAGE_HEADER_SIZE_BYTES,
-            LEAF_PAGE_HEADER_SIZE_BYTES, LEFT_CHILD_PTR_SIZE_BYTES,
+            FREELIST_LEAF_PTR_SIZE, FREELIST_TRUNK_OFFSET_FIRST_LEAF_PTR,
+            FREELIST_TRUNK_OFFSET_LEAF_COUNT, FREELIST_TRUNK_OFFSET_NEXT_TRUNK_PTR,
+            INTERIOR_PAGE_HEADER_SIZE_BYTES, LEAF_PAGE_HEADER_SIZE_BYTES,
+            LEFT_CHILD_PTR_SIZE_BYTES,
         },
         state_machines::{
             AdvanceState, CountState, EmptyTableState, MoveToRightState, MoveToState, RewindState,
@@ -163,12 +163,46 @@ pub const MAX_SIBLING_PAGES_TO_BALANCE: usize = 3;
 /// We only need maximum 5 pages to balance 3 pages, because we can guarantee that cells from 3 pages will fit in 5 pages.
 pub const MAX_NEW_SIBLING_PAGES_AFTER_BALANCE: usize = 5;
 
-/// Validate cells in a page are in a valid state. Only in debug mode.
-macro_rules! debug_validate_cells {
+/// In debug builds, check a page before Turso changes it. The bytes of the page can come from a
+/// corrupt file, so a problem returns `LimboError::Corrupt`.
+macro_rules! debug_check_page {
     ($page_contents:expr, $usable_space:expr) => {
         #[cfg(debug_assertions)]
         {
-            debug_validate_cells_core($page_contents, $usable_space);
+            validate_page($page_contents, $usable_space)?;
+        }
+    };
+}
+
+/// In debug builds, check the cells of a page after Turso changed it. `$valid_before` tells if
+/// `validate_page` accepted the page before the change. If the page was valid before the change, a
+/// problem is a bug in Turso and the check panics. If not, the problem can come from a corrupt
+/// file and the check returns `LimboError::Corrupt`.
+macro_rules! debug_validate_cells {
+    ($page_contents:expr, $usable_space:expr, $valid_before:expr) => {
+        #[cfg(debug_assertions)]
+        {
+            validate_cells($page_contents, $usable_space).or_else(|err| {
+                turso_assert!(
+                    !$valid_before,
+                    "a change made a valid page invalid",
+                    { "error": err }
+                );
+                Err(err)
+            })?;
+        }
+    };
+}
+
+/// In debug builds, check the cells of a page after Turso changed it, when the caller already
+/// checked each page that the change reads. A problem is a bug in Turso, so the check panics.
+macro_rules! debug_assert_cells {
+    ($page_contents:expr, $usable_space:expr) => {
+        #[cfg(debug_assertions)]
+        {
+            if let Err(err) = validate_cells($page_contents, $usable_space) {
+                turso_assert!(false, "a change made a valid page invalid", { "error": err });
+            }
         }
     };
 }
@@ -557,6 +591,9 @@ enum OverflowState {
     Start,
     ProcessPage {
         next_page: PageRef,
+        /// The number of pages that the walk can still free after this one.
+        /// See [overflow_chain_step].
+        remaining: u32,
     },
     /// Transitional state used to make `OverflowState::ProcessPage`
     /// re-entry-safe across yields. Once `free_page` has returned `Done` for
@@ -565,6 +602,7 @@ enum OverflowState {
     /// that is already in the freelist.
     ReadNext {
         next: u32,
+        remaining: u32,
     },
     Done,
 }
@@ -918,6 +956,22 @@ pub struct BTreeCursor {
     noted_payload: NotedPayload,
     /// Information about the index key structure (sort order, collation, etc)
     pub index_info: Option<Arc<IndexInfo>>,
+    /// True when the cursor does not know if its b-tree is a table or an index b-tree, as for
+    /// the cursors that destroy, clear or dump a b-tree. Then [PageStack] checks each page
+    /// against the root page and not against the kind of the cursor. See
+    /// [Self::expected_kind_is_index].
+    any_kind: bool,
+    /// The rowid of the last cell of the table leaf that a forward scan left, until the scan
+    /// reaches the next leaf with cells. In a table b-tree the rowids increase from leaf to
+    /// leaf. A corrupt child pointer can put a subtree with smaller rowids after a leaf. A
+    /// write that balances the tree seeks its rowid again, and the seek can go back to an
+    /// earlier leaf, so a one-pass UPDATE can then scan the same rows again and again.
+    /// Only a cursor that wrote checks this. A read-only scan of such a tree ends, and
+    /// SQLite does not stop it: `integrity_check` must report the bad child pointer as a
+    /// row, not stop with an error.
+    next_scan_prev_rowid: Option<i64>,
+    /// Set by the first insert or delete through this cursor.
+    wrote: bool,
     /// Maintain count of the number of records in the btree. Used for the `Count` opcode
     count: usize,
     /// Stores the cursor context before rebalancing so that a seek can be done later
@@ -1293,6 +1347,16 @@ impl BTreeCursor {
         Self::new_with_index_info(pager, root_page, num_columns, None)
     }
 
+    /// Makes a cursor for a b-tree that can be a table or an index b-tree, for an operation
+    /// that does not use the keys, such as destroy, clear or dump. The cursor does not check
+    /// the kind of the root page, but each other page must be of the kind of the root page.
+    pub fn new_any_kind(pager: Arc<Pager>, root_page: i64, num_columns: usize) -> Self {
+        let mut cursor = Self::new(pager, root_page, num_columns);
+        cursor.any_kind = true;
+        cursor.stack.expected_kind_is_index = None;
+        cursor
+    }
+
     fn new_with_index_info(
         pager: Arc<Pager>,
         root_page: i64,
@@ -1317,6 +1381,8 @@ impl BTreeCursor {
             balance_state: BalanceState::default(),
             overflow_state: OverflowState::Start,
             stack: PageStack {
+                usable_space,
+                expected_kind_is_index: Some(index_info.is_some()),
                 current_page: -1,
                 node_states: [BTreeNodeState::default(); BTCURSOR_MAX_DEPTH + 1],
                 stack: std::mem::ManuallyDrop::new([const { None }; BTCURSOR_MAX_DEPTH + 1]),
@@ -1324,6 +1390,9 @@ impl BTreeCursor {
             reusable_immutable_record: None,
             noted_payload: NotedPayload::NONE,
             index_info,
+            any_kind: false,
+            next_scan_prev_rowid: None,
+            wrote: false,
             count: 0,
             context: None,
             valid_state,
@@ -1516,6 +1585,7 @@ impl BTreeCursor {
                     }
                     continue;
                 }
+                self.stack.check_top()?;
                 let (old_top_idx, page_type, is_index, is_leaf, cell_count) = {
                     let page = self.stack.top_ref();
                     let contents = page.get_contents();
@@ -1677,6 +1747,18 @@ impl BTreeCursor {
                                 "payload size is smaller than local payload bytes".to_string(),
                             )
                         })? as usize;
+                // The payload size comes from the cell. A chain has at most one page for each
+                // page of the database, so a larger size means that the cell is corrupt. Without
+                // this check, a chain that loops reads pages until the memory is used up.
+                let database_size =
+                    return_if_io!(self.pager.with_header(|header| header.database_size)).get();
+                let max_overflow_bytes =
+                    database_size as u64 * (self.pager.usable_space() as u64 - 4);
+                if unlikely(remaining_to_read as u64 > max_overflow_bytes) {
+                    crate::bail_corrupt_error!(
+                        "payload of {payload_size} bytes needs more overflow pages than the {database_size} pages of the database"
+                    );
+                }
                 // We must not populate `read_overflow_state` before the page
                 // is actually produced — otherwise an `IO(spill_c)` yield
                 // would leave `read_overflow_state` half-initialized on a
@@ -1850,6 +1932,7 @@ impl BTreeCursor {
                     }
                     continue;
                 }
+                self.stack.check_top()?;
                 let mem_page = self.stack.top_ref();
                 let contents = mem_page.get_contents();
                 let cell_idx = self.stack.current_cell_index();
@@ -1870,6 +1953,16 @@ impl BTreeCursor {
                 );
 
                 let is_index = mem_page.is_index()?;
+                if self.wrote
+                    && is_leaf
+                    && !is_index
+                    && cell_count > 0
+                    && cell_idx + 1 >= cell_count as i32
+                {
+                    // The scan leaves this leaf. The next leaf must start with a larger rowid.
+                    self.next_scan_prev_rowid =
+                        Some(contents.cell_table_leaf_read_rowid(cell_count - 1)?);
+                }
                 let should_skip_advance = is_index
                 && self.going_upwards // we are going upwards, this means we still need to visit divider cell in an index
                 && self.stack.current_cell_index() >= 0 && self.stack.current_cell_index() < cell_count as i32; // if we weren't on a
@@ -1926,6 +2019,7 @@ impl BTreeCursor {
                                 continue;
                             } else {
                                 // If none of the ancestor pages have more children to iterate, that means we are at the end of the btree and should stop iterating.
+                                self.next_scan_prev_rowid = None;
                                 return Ok(IOResult::Done(false));
                             }
                         }
@@ -1939,6 +2033,15 @@ impl BTreeCursor {
                 );
 
                 if is_leaf {
+                    if let Some(prev_rowid) = self.next_scan_prev_rowid.take() {
+                        let rowid = contents.cell_table_leaf_read_rowid(cell_idx)?;
+                        if unlikely(rowid <= prev_rowid) {
+                            crate::bail_corrupt_error!(
+                                "rowid {rowid} on table leaf page {} is not larger than rowid {prev_rowid} on the previous leaf",
+                                mem_page.get().id()
+                            );
+                        }
+                    }
                     return Ok(IOResult::Done(true));
                 }
                 if is_index && self.going_upwards {
@@ -2040,7 +2143,13 @@ impl BTreeCursor {
     fn move_to_root_nonblock(&mut self) -> IOResultOr<Option<Completion>> {
         self.seek_state = CursorSeekState::Start;
         self.going_upwards = false;
+        self.next_scan_prev_rowid = None;
         tracing::trace!(root_page = self.root_page);
+        // Like moveToRoot in SQLite, the root page must be of the kind of the cursor. A corrupt
+        // schema can give a table cursor the root page of an index, or the reverse. The stack
+        // checks the root when it is loaded, in push or in check_top. The kind is set here
+        // because a caller can set index_info after it makes the cursor.
+        self.stack.expected_kind_is_index = self.expected_kind_is_index();
         // The stack still holds the pinned root page from the last descent
         // unless the cursor was invalidated, which clears the stack. Keep it
         // and drop the pages below it, like SQLite's moveToRoot, instead of
@@ -2053,6 +2162,16 @@ impl BTreeCursor {
         self.stack.clear();
         self.stack.push(mem_page)?;
         Ok(IOResult::Done(c))
+    }
+
+    /// The kind of b-tree that the root page must have: `Some(true)` for an index b-tree,
+    /// `Some(false)` for a table b-tree and `None` when the cursor accepts both.
+    fn expected_kind_is_index(&self) -> Option<bool> {
+        if self.any_kind {
+            None
+        } else {
+            Some(self.index_info.is_some())
+        }
     }
 
     /// Move the cursor to the rightmost record in the btree.
@@ -2083,6 +2202,7 @@ impl BTreeCursor {
                     }
                 }
                 MoveToRightState::ProcessPage => {
+                    self.stack.check_top()?;
                     let mem_page = self.stack.top_ref();
                     let page_idx = mem_page.get().id();
                     let contents = mem_page.get_contents();
@@ -2122,6 +2242,7 @@ impl BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip(self), level = Level::DEBUG))]
     fn tablebtree_move_to(&mut self, rowid: i64, seek_op: SeekOp) -> IOResultOr<()> {
         loop {
+            self.stack.check_top()?;
             let (old_top_idx, is_leaf, cell_count) = {
                 let page = self.stack.top_ref();
                 let contents = page.get_contents();
@@ -2354,6 +2475,7 @@ impl BTreeCursor {
         let tie_breaker = get_tie_breaker_from_seek_op(cmp);
 
         loop {
+            self.stack.check_top()?;
             let (old_top_idx, is_leaf, cell_count) = {
                 let page = self.stack.top_ref();
                 let contents = page.get_contents();
@@ -2581,12 +2703,19 @@ impl BTreeCursor {
         // On `IO(spill_c)` we MUST NOT mutate `cell_idx` (set or
         // retreat) — see the Done branch.
         {
-            let page = self.stack.get_page_at_level(old_top_idx).unwrap();
-            turso_assert!(
-                page.get().id() != left_child_page as usize,
-                "corrupt: current page and left child page are the same",
-                { "cell": leftmost_matching_cell, "page_id": page.get().id() }
-            );
+            // A corrupt file can have a cell whose left child is the page itself. Check it
+            // before the cursor changes, as push would only see it after.
+            let page_id = self
+                .stack
+                .get_page_at_level(old_top_idx)
+                .unwrap()
+                .get()
+                .id();
+            if unlikely(page_id == left_child_page as usize) {
+                crate::bail_corrupt_error!(
+                    "cell {leftmost_matching_cell} of index page {page_id} has the page itself as its left child"
+                );
+            }
         }
 
         match self.read_page(left_child_page as i64)? {
@@ -3265,6 +3394,28 @@ impl BTreeCursor {
                 WriteState::Start => {
                     let page = self.stack.top();
 
+                    // The descent to this page does not check the page types of the children,
+                    // so a corrupt file can put a page of an index b-tree in a table b-tree,
+                    // or the reverse. SQLite checks this in getAndInitPage(). An index insert
+                    // can stop on an interior page to overwrite an equal interior cell.
+                    let page_type = page.get_contents().page_type()?;
+                    let page_type_fits_key = match bkey {
+                        BTreeKey::TableRowId(_) => page_type == PageType::TableLeaf,
+                        BTreeKey::IndexKey(_) => {
+                            matches!(page_type, PageType::IndexLeaf | PageType::IndexInterior)
+                        }
+                    };
+                    crate::assert_or_bail_corrupt!(
+                        page_type_fits_key,
+                        "insert of a {} key into page {} of type {page_type:?}",
+                        if bkey.maybe_rowid().is_some() {
+                            "table"
+                        } else {
+                            "index"
+                        },
+                        page.get().id()
+                    );
+
                     // get page and find cell
                     let cell_idx = {
                         self.pager.add_dirty(&page)?;
@@ -3700,6 +3851,8 @@ impl BTreeCursor {
             0,
             BtreePageAllocMode::Any
         ));
+        self.stack
+            .check_allocated_page_not_on_stack(&new_rightmost_leaf)?;
         self.pager.add_dirty(&new_rightmost_leaf)?;
 
         let usable_space = self.usable_space();
@@ -3788,6 +3941,10 @@ impl BTreeCursor {
                     panic!("balance_non_root: unexpected state {sub_state:?}")
                 }
                 BalanceSubState::NonRootPickSiblings => {
+                    // The page numbers of the siblings come from the file, so they are checked
+                    // against the database size before they are read.
+                    let database_size =
+                        return_if_io!(self.pager.with_header(|header| header.database_size)).get();
                     // Since we are going to change the btree structure, let's forget our cached knowledge of the rightmost page.
                     let _ = self.move_to_right_state.1.take();
 
@@ -3924,40 +4081,12 @@ impl BTreeCursor {
                         unsafe { buf.add(start_of_cell) }
                     };
 
-                    // load sibling pages
-                    // start loading right page first
+                    // Read the page numbers of the siblings from the parent, right to left.
+                    let mut sibling_pgnos = [0u32; MAX_SIBLING_PAGES_TO_BALANCE];
                     let mut pgno: u32 =
                         unsafe { right_pointer.cast::<u32>().read_unaligned().swap_bytes() };
-                    let current_sibling = sibling_pointer;
-                    let group =
-                        sibling_load_group.get_or_insert_with(|| CompletionGroup::new(|_| {}));
-                    for i in (0..=current_sibling).rev() {
-                        match self.pager.read_page_into(pgno as i64, Some(group)) {
-                            Err(e) => {
-                                mark_unlikely();
-                                tracing::error!("error reading page {}: {}", pgno, e);
-                                // Drain any in-flight reads we accumulated
-                                // across previous iterations / yields so the
-                                // IO scheduler can finalize them before we
-                                // bail out.
-                                self.pager.io.drain_completions(group.completions())?;
-                                *sibling_load_group = None;
-                                return Err(e);
-                            }
-                            Ok(IOResult::Done((page, _))) => {
-                                pages_to_balance[i].replace(PinGuard::new(page));
-                            }
-                            Ok(IOResult::IO(IOCompletions(spill_c))) => {
-                                // Spill yield. The loop is fully re-entrant:
-                                // on re-entry we re-execute from the top of
-                                // `NonRootPickSiblings`, the pager's
-                                // `pending_reads` returns the same PageRef
-                                // for the in-flight sibling (its read is
-                                // already in the group), and cache hits for
-                                // previously-loaded siblings need no read.
-                                io_yield_one!(spill_c);
-                            }
-                        }
+                    for i in (0..=sibling_pointer).rev() {
+                        sibling_pgnos[i] = pgno;
                         if i == 0 {
                             break;
                         }
@@ -4017,6 +4146,63 @@ impl BTreeCursor {
                         }
                     }
 
+                    // Like getAndInitPage() in SQLite, check the page numbers before the reads.
+                    // A page that is also an ancestor or that is two of the siblings would make
+                    // the balance write one page twice.
+                    for (i, &pgno) in sibling_pgnos[..sibling_count].iter().enumerate() {
+                        if unlikely(pgno < 2 || pgno > database_size) {
+                            crate::bail_corrupt_error!(
+                                "sibling page {pgno} of parent page {} is out of range, database size is {database_size}",
+                                parent_page.get().id()
+                            );
+                        }
+                        let is_ancestor = (0..=parent_page_idx).any(|level| {
+                            self.stack
+                                .get_page_at_level(level)
+                                .is_some_and(|page| page.get().id() == pgno as usize)
+                        });
+                        if unlikely(is_ancestor || sibling_pgnos[..i].contains(&pgno)) {
+                            crate::bail_corrupt_error!(
+                                "sibling page {pgno} of parent page {} is used twice in the b-tree",
+                                parent_page.get().id()
+                            );
+                        }
+                    }
+
+                    // load sibling pages
+                    // start loading right page first
+                    let group =
+                        sibling_load_group.get_or_insert_with(|| CompletionGroup::new(|_| {}));
+                    for i in (0..sibling_count).rev() {
+                        let pgno = sibling_pgnos[i];
+                        match self.pager.read_page_into(pgno as i64, Some(group)) {
+                            Err(e) => {
+                                mark_unlikely();
+                                tracing::error!("error reading page {}: {}", pgno, e);
+                                // Drain any in-flight reads we accumulated
+                                // across previous iterations / yields so the
+                                // IO scheduler can finalize them before we
+                                // bail out.
+                                self.pager.io.drain_completions(group.completions())?;
+                                *sibling_load_group = None;
+                                return Err(e);
+                            }
+                            Ok(IOResult::Done((page, _))) => {
+                                pages_to_balance[i].replace(PinGuard::new(page));
+                            }
+                            Ok(IOResult::IO(IOCompletions(spill_c))) => {
+                                // Spill yield. The loop is fully re-entrant:
+                                // on re-entry we re-execute from the top of
+                                // `NonRootPickSiblings`, the pager's
+                                // `pending_reads` returns the same PageRef
+                                // for the in-flight sibling (its read is
+                                // already in the group), and cache hits for
+                                // previously-loaded siblings need no read.
+                                io_yield_one!(spill_c);
+                            }
+                        }
+                    }
+
                     balance_info.replace(BalanceInfo {
                         pages_to_balance,
                         rightmost_pointer: right_pointer,
@@ -4039,6 +4225,44 @@ impl BTreeCursor {
                 BalanceSubState::NonRootDoBalancing => {
                     // Ensure all involved pages are in memory.
                     let balance_info = balance_info.as_mut().unwrap();
+                    // Like balance_nonroot() in SQLite, check the page types of the siblings
+                    // before any page changes. The siblings must all have the same type, and
+                    // they must be in the same kind of b-tree as the parent.
+                    let parent_is_index = matches!(
+                        self.stack.top_ref().get_contents().page_type()?,
+                        PageType::IndexInterior
+                    );
+                    let mut page_type_of_siblings = None;
+                    for page in balance_info
+                        .pages_to_balance
+                        .iter()
+                        .take(balance_info.sibling_count)
+                    {
+                        let page = page.as_ref().unwrap();
+                        // A read of a sibling can fail, for example for a page number after
+                        // the end of the file. The page then has no contents.
+                        if unlikely(!page.is_loaded()) {
+                            crate::bail_corrupt_error!(
+                                "sibling page {} of parent page {} could not be read",
+                                page.get().id(),
+                                self.stack.top_ref().get().id()
+                            );
+                        }
+                        // The balance reads the cells of each sibling with the page accessors,
+                        // which trust the header. A cursor did not check the siblings.
+                        check_btree_page(page, usable_space)?;
+                        let page_type = page.get_contents().page_type()?;
+                        let is_index =
+                            matches!(page_type, PageType::IndexLeaf | PageType::IndexInterior);
+                        let first_type = *page_type_of_siblings.get_or_insert(page_type);
+                        crate::assert_or_bail_corrupt!(
+                            page_type == first_type && is_index == parent_is_index,
+                            "sibling page {} has type {page_type:?}, expected {first_type:?} in a b-tree whose parent page {} is an {} page",
+                            page.get().id(),
+                            self.stack.top_ref().get().id(),
+                            if parent_is_index { "index" } else { "table" }
+                        );
+                    }
                     for page in balance_info
                         .pages_to_balance
                         .iter()
@@ -4047,24 +4271,15 @@ impl BTreeCursor {
                         let page = page.as_ref().unwrap();
                         self.pager.add_dirty(page)?;
 
-                        #[cfg(debug_assertions)]
-                        let page_type_of_siblings = balance_info.pages_to_balance[0]
-                            .as_ref()
-                            .unwrap()
-                            .get_contents()
-                            .page_type()
-                            .ok();
-
-                        #[cfg(debug_assertions)]
-                        {
-                            let contents = page.get_contents();
-                            debug_validate_cells!(&contents, usable_space);
-                            turso_assert_eq!(contents.page_type().ok(), page_type_of_siblings);
-                        }
+                        // The checks after the balance panic on a problem. Each page that the
+                        // balance reads must be valid before the balance starts, or a corrupt
+                        // file can make these checks panic.
+                        debug_check_page!(&page.get_contents(), usable_space);
                     }
                     // Start balancing.
                     let parent_page = PinGuard::new(self.stack.top_ref().clone());
                     let parent_contents = parent_page.get_contents();
+                    debug_check_page!(parent_contents, usable_space);
 
                     // Pre-compute parent page parameters for faster cell region lookups.
                     // Note: cell_count cannot be pre-computed as it changes during the loop via drop_cell.
@@ -4211,7 +4426,7 @@ impl BTreeCursor {
                         let cell_count = old_page_contents.cell_count();
                         let cell_pointer_array_offset =
                             old_page_contents.cell_pointer_array_offset();
-                        debug_validate_cells!(&old_page_contents, usable_space);
+                        debug_assert_cells!(&old_page_contents, usable_space);
                         for cell_idx in 0..cell_count {
                             let cell_pointer = old_page_contents.read_u16_no_offset(
                                 cell_pointer_array_offset + cell_idx * CELL_PTR_SIZE_BYTES,
@@ -4371,9 +4586,10 @@ impl BTreeCursor {
                             let needs_new_page = i + 1 >= sibling_count_new;
                             if needs_new_page {
                                 sibling_count_new = i + 2;
-                                turso_assert!(
-                                    sibling_count_new <= 5,
-                                    "it is corrupt to require more than 5 pages to balance 3 siblings"
+                                crate::assert_or_bail_corrupt!(
+                                    sibling_count_new <= MAX_NEW_SIBLING_PAGES_AFTER_BALANCE,
+                                    "balance needs more than {MAX_NEW_SIBLING_PAGES_AFTER_BALANCE} pages for {} siblings",
+                                    balance_info.sibling_count
                                 );
 
                                 new_page_sizes[sibling_count_new - 1] = 0;
@@ -4446,6 +4662,19 @@ impl BTreeCursor {
                             sibling_count_new = i + 1;
                             break;
                         }
+                        // Each new page except the last must get at least one cell. When it
+                        // gets none, the sizes that the siblings report are wrong. SQLite has
+                        // the same check.
+                        let previous_cumulative = if i > 0 {
+                            cell_array.cell_count_per_page_cumulative[i - 1]
+                        } else {
+                            0
+                        };
+                        crate::assert_or_bail_corrupt!(
+                            cell_array.cell_count_per_page_cumulative[i] > previous_cumulative,
+                            "balance gives no cells to new sibling {i} of parent page {}",
+                            self.stack.top_ref().get().id()
+                        );
                         i += 1;
                         if i >= sibling_count_new {
                             break;
@@ -4567,13 +4796,18 @@ impl BTreeCursor {
 
                         new_page_sizes[i] = size_right_page;
                         new_page_sizes[i - 1] = size_left_page;
-                        turso_assert_greater_than!(
-                            cell_array.cell_count_per_page_cumulative[i - 1],
-                            if i > 1 {
-                                cell_array.cell_count_per_page_cumulative[i - 2]
-                            } else {
-                                0
-                            }
+                        // A corrupt file can give the siblings sizes that leave a page
+                        // with no cells here. SQLite has the same check.
+                        let previous_cumulative = if i > 1 {
+                            cell_array.cell_count_per_page_cumulative[i - 2]
+                        } else {
+                            0
+                        };
+                        crate::assert_or_bail_corrupt!(
+                            cell_array.cell_count_per_page_cumulative[i - 1] > previous_cumulative,
+                            "balance gives no cells to new sibling {} of parent page {}",
+                            i - 1,
+                            self.stack.top_ref().get().id()
                         );
                     }
 
@@ -4615,6 +4849,17 @@ impl BTreeCursor {
                             0,
                             BtreePageAllocMode::Any
                         ));
+                        self.stack.check_allocated_page_not_on_stack(&page)?;
+                        let id = page.get().id();
+                        let is_sibling = pages_to_balance_new[..*i]
+                            .iter()
+                            .flatten()
+                            .any(|sibling| sibling.to_page().get().id() == id);
+                        if unlikely(is_sibling) {
+                            crate::bail_corrupt_error!(
+                                "the freelist gave page {id}, which is a sibling in the balance"
+                            );
+                        }
                         pages_to_balance_new[*i].replace(PinGuard::new(page));
                         // Since this page didn't exist before, we can set it to cells length as it
                         // marks them as empty since it is a prefix sum of cells.
@@ -4973,7 +5218,7 @@ impl BTreeCursor {
                                 cell_array,
                                 usable_space,
                             )?;
-                            debug_validate_cells!(page_contents, usable_space);
+                            debug_assert_cells!(page_contents, usable_space);
                             tracing::trace!(
                                 "edit_page page={} cells={}",
                                 page.get().id(),
@@ -5166,7 +5411,11 @@ impl BTreeCursor {
     ) {
         let mut valid = true;
         let mut current_index_cell = 0;
-        for cell_idx in 0..parent_contents.cell_count() {
+        // Check only the divider cells that the balance wrote. The other cells of the parent
+        // come from the file, and a corrupt file can have a cell that points to the parent.
+        let written_dividers = balance_info.first_divider_cell
+            ..balance_info.first_divider_cell + sibling_count_new.saturating_sub(1);
+        for cell_idx in written_dividers.take_while(|&idx| idx < parent_contents.cell_count()) {
             let cell = parent_contents.cell_get(cell_idx, usable_space).unwrap();
             match cell {
                 BTreeCell::TableInteriorCell(table_interior_cell) => {
@@ -5200,7 +5449,7 @@ impl BTreeCursor {
         {
             let page = page.as_ref().unwrap();
             let contents = page.get_contents();
-            debug_validate_cells!(contents, usable_space);
+            debug_assert_cells!(contents, usable_space);
             // Cells are distributed in order
             for cell_idx in 0..contents.cell_count() {
                 let (cell_start, cell_len) = contents
@@ -5217,54 +5466,9 @@ impl BTreeCursor {
                     valid = false;
                 }
 
-                let cell = crate::storage::sqlite3_ondisk::read_btree_cell(
-                    cell_buf,
-                    contents,
-                    0,
-                    usable_space,
-                )
-                .unwrap();
-                match &cell {
-                    BTreeCell::TableInteriorCell(table_interior_cell) => {
-                        let left_child_page = table_interior_cell.left_child_page;
-                        if left_child_page == page.get().id() as u32 {
-                            tracing::error!("balance_non_root(child_page_points_same_page, page_id={}, cell_left_child_page={}, page_idx={})",
-                                page.get().id(),
-                                left_child_page,
-                                page_idx
-                            );
-                            valid = false;
-                        }
-                        if left_child_page == parent_page.get().id() as u32 {
-                            tracing::error!("balance_non_root(child_page_points_parent_of_child, page_id={}, cell_left_child_page={}, page_idx={})",
-                                page.get().id(),
-                                left_child_page,
-                                page_idx
-                            );
-                            valid = false;
-                        }
-                    }
-                    BTreeCell::IndexInteriorCell(index_interior_cell) => {
-                        let left_child_page = index_interior_cell.left_child_page;
-                        if left_child_page == page.get().id() as u32 {
-                            tracing::error!("balance_non_root(child_page_points_same_page, page_id={}, cell_left_child_page={}, page_idx={})",
-                                page.get().id(),
-                                left_child_page,
-                                page_idx
-                            );
-                            valid = false;
-                        }
-                        if left_child_page == parent_page.get().id() as u32 {
-                            tracing::error!("balance_non_root(child_page_points_parent_of_child, page_id={}, cell_left_child_page={}, page_idx={})",
-                                page.get().id(),
-                                left_child_page,
-                                page_idx
-                            );
-                            valid = false;
-                        }
-                    }
-                    _ => {}
-                }
+                // The left child pointers of these cells come from the siblings, so they
+                // come from the file. A corrupt file can have a cell whose left child is the
+                // page that the balance puts it on, so they are not checked here.
                 current_index_cell += 1;
             }
             // Now check divider cells and their pointers.
@@ -5273,7 +5477,7 @@ impl BTreeCursor {
             if sibling_count_new == 0 {
                 // Balance-shallower case
                 // We need to check data in parent page
-                debug_validate_cells!(parent_contents, usable_space);
+                debug_assert_cells!(parent_contents, usable_space);
 
                 if pages_to_balance_new[0].is_none() {
                     tracing::error!(
@@ -5585,6 +5789,7 @@ impl BTreeCursor {
             0,
             BtreePageAllocMode::Any
         ));
+        self.stack.check_allocated_page_not_on_stack(&child)?;
 
         let is_page_1 = root.get().id() == 1;
         let offset = if is_page_1 { DatabaseHeader::SIZE } else { 0 };
@@ -5695,7 +5900,11 @@ impl BTreeCursor {
                         // No mutations precede this read in the Start branch,
                         // so a spill yield safely re-enters here.
                         let (page, c) = return_if_io!(self.read_page(next_page as i64));
-                        self.overflow_state = OverflowState::ProcessPage { next_page: page };
+                        // A chain holds at most every page except page 1.
+                        self.overflow_state = OverflowState::ProcessPage {
+                            next_page: page,
+                            remaining: database_size - 2,
+                        };
                         if let Some(c) = c {
                             io_yield_one!(c);
                         }
@@ -5703,7 +5912,10 @@ impl BTreeCursor {
                         self.overflow_state = OverflowState::Done;
                     }
                 }
-                OverflowState::ProcessPage { next_page: page } => {
+                OverflowState::ProcessPage {
+                    next_page: page,
+                    remaining,
+                } => {
                     turso_assert!(page.is_loaded(), "page should be loaded");
 
                     let contents = page.get_contents();
@@ -5715,13 +5927,21 @@ impl BTreeCursor {
                     // free_page returned `Done` — commit `next` to state
                     // BEFORE any fallible IO so re-entry cannot invoke
                     // `free_page` again on the now-freed page.
-                    if next != 0 {
-                        self.overflow_state = OverflowState::ReadNext { next };
-                    } else {
-                        self.overflow_state = OverflowState::Done;
+                    match overflow_chain_step(next, remaining) {
+                        OverflowStep::Next { remaining } => {
+                            self.overflow_state = OverflowState::ReadNext { next, remaining };
+                        }
+                        OverflowStep::End => self.overflow_state = OverflowState::Done,
+                        OverflowStep::TooLong => {
+                            self.overflow_state = OverflowState::Start;
+                            return Err(LimboError::Corrupt(
+                                "Overflow chain has more pages than the database".into(),
+                            )
+                            .into());
+                        }
                     }
                 }
-                OverflowState::ReadNext { next } => {
+                OverflowState::ReadNext { next, remaining } => {
                     let database_size =
                         return_if_io!(self.overflow_database_size(&mut database_size));
                     if unlikely(!Self::valid_overflow_page_id(next, database_size)) {
@@ -5731,7 +5951,10 @@ impl BTreeCursor {
                         );
                     }
                     let (page, c) = return_if_io!(self.pager.read_page(next as i64));
-                    self.overflow_state = OverflowState::ProcessPage { next_page: page };
+                    self.overflow_state = OverflowState::ProcessPage {
+                        next_page: page,
+                        remaining,
+                    };
                     if let Some(c) = c {
                         io_yield_one!(c);
                     }
@@ -5809,7 +6032,7 @@ impl BTreeCursor {
                     destroy_info.state = DestroyState::LoadPage;
                 }
                 DestroyState::LoadPage => {
-                    let _page = self.stack.top_ref();
+                    self.stack.check_top()?;
 
                     let destroy_info = self
                         .state
@@ -6855,6 +7078,39 @@ impl BTreeCursor {
     }
 }
 
+/// The result of [overflow_chain_step].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverflowStep {
+    /// The chain ends.
+    End,
+    /// Free the next page. Then the walk can free `remaining` more pages.
+    Next { remaining: u32 },
+    /// The chain has more pages than the database, so the file is corrupt.
+    TooLong,
+}
+
+/// Decides the next step of a walk that frees an overflow chain. `next` is the
+/// next pointer of the page that the walk freed last, and `remaining` is the
+/// number of pages that the walk can still free.
+///
+/// A corrupt file can have a chain with a cycle, and each free changes the
+/// freelist, so the walk cannot detect the cycle from the pages. The decrease
+/// of `remaining` is what makes the walk stop.
+#[spec(ensures: |out| match *out {
+    OverflowStep::End => next == 0,
+    OverflowStep::Next { remaining: r } => next != 0 && r < remaining,
+    OverflowStep::TooLong => next != 0 && remaining == 0,
+})]
+fn overflow_chain_step(next: u32, remaining: u32) -> OverflowStep {
+    if next == 0 {
+        return OverflowStep::End;
+    }
+    match remaining.checked_sub(1) {
+        Some(remaining) => OverflowStep::Next { remaining },
+        None => OverflowStep::TooLong,
+    }
+}
+
 #[cfg(any(test, injected_yields))]
 impl ProvidesYieldContext for BTreeCursor {
     fn yield_context(&self) -> YieldContext {
@@ -7229,6 +7485,7 @@ impl CursorTrait for BTreeCursor {
     #[cfg_attr(debug_assertions, instrument(skip_all, level = Level::DEBUG))]
     fn insert(&mut self, key: &BTreeKey) -> IOResultOr<()> {
         tracing::debug!(valid_state = ?self.valid_state, cursor_state = ?self.state, is_write_in_progress = self.is_write_in_progress());
+        self.wrote = true;
         self.noted_payload = NotedPayload::NONE;
         // invalidateOverflowCache in sqlite3BtreeInsert and sqlite3BtreeDelete:
         // the write may change the cells under the cursor.
@@ -7257,6 +7514,7 @@ impl CursorTrait for BTreeCursor {
     /// 9. SeekAfterBalancing -> adjust the cursor to a node that is closer to the deleted value. go to Finish
     /// 10. Finish -> Delete operation is done. Return CursorResult(Ok())
     fn delete(&mut self) -> IOResultOr<()> {
+        self.wrote = true;
         self.noted_payload = NotedPayload::NONE;
         self.blob_cache.reset();
         if let CursorState::None = &self.state {
@@ -7730,6 +7988,7 @@ impl CursorTrait for BTreeCursor {
                     }
                 }
                 CountState::Loop => {
+                    self.stack.check_top()?;
                     self.stack.advance();
                     mem_page = self.stack.top_ref();
                     contents = mem_page.get_contents();
@@ -8107,6 +8366,7 @@ impl CursorTrait for BTreeCursor {
                     }
                 }
                 SeekEndState::ProcessPage => {
+                    self.stack.check_top()?;
                     let mem_page = self.stack.top_ref();
                     let contents = mem_page.get_contents();
                     if contents.is_leaf() {
@@ -8154,8 +8414,16 @@ impl CursorTrait for BTreeCursor {
                 }
                 SeekToLastState::IsEmpty => {
                     let is_empty = return_if_io!(self.is_empty_table());
-                    turso_assert!(is_empty);
                     self.seek_to_last_state = SeekToLastState::Start;
+                    // The rightmost leaf has no cells. In a valid file that happens only
+                    // when the root is that leaf. A corrupt file can have an empty leaf
+                    // under a root with cells.
+                    if unlikely(!is_empty) {
+                        crate::bail_corrupt_error!(
+                            "the rightmost leaf of the b-tree with root page {} has no cells",
+                            self.root_page
+                        );
+                    }
                     return Ok(IOResult::Done(()));
                 }
             }
@@ -8232,6 +8500,18 @@ impl BTreeCursor {
         offset: usize,
         len: usize,
     ) -> IOResultOr<&[u8]> {
+        if len > self.usable_space() {
+            // The payload size comes from the cell. A read of more bytes than the database has
+            // means that the cell is corrupt. Without this check, the buffer for the read can
+            // use up the memory before the overflow chain ends.
+            let database_size =
+                return_if_io!(self.pager.with_header(|header| header.database_size)).get();
+            if unlikely(len as u64 > database_size as u64 * self.usable_space() as u64) {
+                crate::bail_corrupt_error!(
+                    "read of {len} payload bytes is larger than the {database_size} pages of the database"
+                );
+            }
+        }
         self.ensure_payload_layout()?;
         let mut kept = std::mem::take(self.blob_cache.kept_read_mut(which));
         if !(kept.valid && kept.offset == offset && kept.len == len) {
@@ -8435,6 +8715,8 @@ pub enum IntegrityCheckError {
         this_page_depth: usize,
         other_page_depth: usize,
     },
+    #[error("Page {page_id} has a corrupt b-tree page header: {detail}")]
+    CorruptPageHeader { page_id: i64, detail: String },
     #[error("Page {page_id} detected freeblock that extends page start={start} end={end}")]
     FreeBlockOutOfRange {
         page_id: i64,
@@ -8742,8 +9024,9 @@ pub fn integrity_check(
             }
             let page_pointers = contents.read_u32_no_offset(FREELIST_TRUNK_OFFSET_LEAF_COUNT);
             let page_size = contents.as_ptr().len();
-            let max_pointers =
-                page_size.saturating_sub(FREELIST_TRUNK_HEADER_SIZE) / FREELIST_LEAF_PTR_SIZE;
+            // As SQLite's checkList: the leaves must fit in the usable space, as for the
+            // freelist code of the pager.
+            let max_pointers = freelist_trunk_capacity(pager.usable_space());
             if unlikely(page_pointers as usize > max_pointers) {
                 tracing::error!(
                     "integrity_check: freelist trunk page {} has invalid leaf count {} (max {}). header_bytes={:02x?}",
@@ -8861,10 +9144,29 @@ pub fn integrity_check(
         // 4. We append pages to the stack to check later.
         // 5. In case of leaf page, check if the current level(depth) is equal to other leaf pages we
         //    have seen.
+        //
+        // The header values come from the file. Check them before any read that uses them,
+        // so that a corrupt page is reported and does not make the check panic. This is the
+        // check that cursors use, so the cell pointer array and the cell content area are
+        // inside the usable space after it.
+        if let Err(err) = check_btree_page(&page, usable_space) {
+            push_integrity_error(
+                errors,
+                IntegrityCheckError::CorruptPageHeader {
+                    page_id: page.get().id() as i64,
+                    detail: err.to_string(),
+                },
+            )?;
+            continue;
+        }
         let mut next_rowid = max_intkey;
         for cell_idx in (0..contents.cell_count()).rev() {
             let (cell_start, cell_length) = contents.cell_get_raw_region(cell_idx, usable_space)?;
-            if cell_start < contents.cell_content_area() as usize || cell_start > usable_space - 4 {
+            let mut cell_is_bad = false;
+            if cell_start < contents.cell_content_area() as usize
+                || cell_start > usable_space.saturating_sub(4)
+            {
+                cell_is_bad = true;
                 push_integrity_error(
                     errors,
                     IntegrityCheckError::CellOutOfRange {
@@ -8878,6 +9180,7 @@ pub fn integrity_check(
                 )?;
             }
             if cell_start + cell_length > usable_space {
+                cell_is_bad = true;
                 push_integrity_error(
                     errors,
                     IntegrityCheckError::CellOverflowsPage {
@@ -8889,6 +9192,10 @@ pub fn integrity_check(
                         usable_space,
                     },
                 )?;
+            }
+            if cell_is_bad {
+                // Parsing a cell that is not inside the page reads outside the page.
+                continue;
             }
             coverage_checker.add_cell(cell_start, cell_start + cell_length);
             let cell = contents.cell_get(cell_idx, usable_space)?;
@@ -9065,10 +9372,21 @@ pub fn integrity_check(
         if first_freeblock > 0 {
             let mut pc = first_freeblock;
             while pc > 0 {
+                // The 4-byte header of the freeblock must be inside the page before we read it.
+                if pc > usable_space.saturating_sub(4) {
+                    push_integrity_error(
+                        errors,
+                        IntegrityCheckError::FreeBlockOutOfRange {
+                            page_id: page.get().id() as i64,
+                            start: pc,
+                            end: pc + 4,
+                        },
+                    )?;
+                    break;
+                }
                 let next = contents.read_u16_no_offset(pc) as usize;
                 let size = contents.read_u16_no_offset(pc + 2) as usize;
-                // check it doesn't go out of range
-                if pc > usable_space - 4 {
+                if pc + size > usable_space {
                     push_integrity_error(
                         errors,
                         IntegrityCheckError::FreeBlockOutOfRange {
@@ -9245,6 +9563,13 @@ struct PageStack {
     ///  If node_states[current_page] = -1, it indicates that the current iteration has reached the start of the current_page
     ///  If node_states[current_page] = `cell_count`, it means that the current iteration has reached the end of the current_page
     node_states: [BTreeNodeState; BTCURSOR_MAX_DEPTH + 1],
+    /// The usable space of a page. [check_btree_page_header] checks that the
+    /// cell pointer array and the cell content area fit inside it.
+    usable_space: usize,
+    /// The kind of each page on the stack: `Some(true)` for an index b-tree and `Some(false)`
+    /// for a table b-tree. `None` means that the root page decides the kind. See
+    /// [Self::check_page].
+    expected_kind_is_index: Option<bool>,
 }
 
 impl PageStack {
@@ -9263,6 +9588,13 @@ impl PageStack {
             .any(|ancestor| ancestor.get().id() == page_id);
         if on_path {
             crate::bail_corrupt_error!("page {page_id} is its own ancestor in the b-tree");
+        }
+        // The page accessors trust the page header. Check it before the
+        // page goes on the stack, so that a corrupt header gives an error.
+        // A page whose read is still in flight has no header yet: check_top
+        // checks it when the cursor first reads it.
+        if page.is_loaded() {
+            self.check_page(&page, (self.current_page + 1) as usize)?;
         }
         self.populate_parent_cell_count();
         self.current_page += 1;
@@ -9319,6 +9651,48 @@ impl PageStack {
 
     fn push_backwards(&mut self, page: PageRef) -> Result<()> {
         self._push(page, i32::MAX)
+    }
+
+    /// Checks the page at the top of the stack with [Self::check_page]. [Self::_push] cannot
+    /// check a page whose read is in flight, so a state machine calls this where it first
+    /// reads the top page after it waited for that read. A check that fails sets no state,
+    /// so each later call fails again.
+    #[inline(always)]
+    fn check_top(&self) -> Result<()> {
+        let current = self.current();
+        self.check_page(self.stack[current].as_ref().unwrap(), current)
+    }
+
+    /// Checks a loaded page that is, or will be, at `level` of the stack: its header with
+    /// [check_btree_page], and its b-tree kind. Each page must be of the kind of the cursor,
+    /// or of the kind of the root page when the cursor accepts both kinds. A child of the
+    /// other kind than its parent is not possible in a valid file, and the cursor would read
+    /// its cells as the wrong cell type. The kind is not part of the bit that
+    /// [check_btree_page] sets, because a page can be on the stacks of cursors that expect
+    /// different kinds.
+    #[inline(always)]
+    fn check_page(&self, page: &PageRef, level: usize) -> Result<()> {
+        check_btree_page(page, self.usable_space)?;
+        let is_index = page.is_index()?;
+        let expected = match self.expected_kind_is_index {
+            Some(expected) => Some(expected),
+            None if level > 0 => match self.stack[0].as_ref() {
+                Some(root) => Some(root.is_index()?),
+                None => None,
+            },
+            None => None,
+        };
+        if let Some(expected) = expected {
+            if unlikely(is_index != expected) {
+                crate::bail_corrupt_error!(
+                    "page {} at depth {level} is a {} page in {} b-tree",
+                    page.get().id(),
+                    if is_index { "index" } else { "table" },
+                    if expected { "an index" } else { "a table" }
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Pop a page off the stack.
@@ -9430,6 +9804,24 @@ impl PageStack {
         }
     }
 
+    /// Returns a corruption error if `page`, which the pager allocated, is on the stack. The
+    /// pages on the stack are in use, so the freelist that gave the page is corrupt. SQLite
+    /// makes a similar check in btreeGetUnusedPage. The pager has already formatted the page,
+    /// so the caller must stop the write.
+    fn check_allocated_page_not_on_stack(&self, page: &PageRef) -> Result<()> {
+        let id = page.get().id();
+        let on_stack = self.stack[..=self.current()]
+            .iter()
+            .flatten()
+            .any(|p| p.get().id() == id);
+        if unlikely(on_stack) {
+            crate::bail_corrupt_error!(
+                "the freelist gave page {id}, which is in use by the b-tree"
+            );
+        }
+        Ok(())
+    }
+
     fn get_page_contents_at_level(&self, level: usize) -> Option<&mut PageContent> {
         self.get_page_at_level(level)
             .map(|page| page.get_contents())
@@ -9495,6 +9887,44 @@ impl Drop for PageStack {
     fn drop(&mut self) {
         self.unpin_all_and_clear_slots();
     }
+}
+
+/// Checks the header of a loaded b-tree page before Turso reads it as a b-tree page, once for
+/// each load of the page, like btreeInitPage and the `isInit` flag in SQLite. The result is
+/// kept in the page flags (see [Page::is_btree_header_checked]): a load of new contents and
+/// [Pager::add_dirty] clear it, so the check runs again after the contents change. A check
+/// that fails sets no flag, so each later call fails again.
+#[inline(always)]
+fn check_btree_page(page: &PageRef, usable_space: usize) -> Result<()> {
+    if page.is_btree_header_checked() {
+        return Ok(());
+    }
+    check_btree_page_header(page, usable_space)?;
+    page.set_btree_header_checked();
+    Ok(())
+}
+
+/// Checks the header of a b-tree page, as btreeInitPage in SQLite does. The
+/// page accessors trust the page type, the cell count and the start of the
+/// cell content area, so a corrupt file must give an error here and not make
+/// an accessor panic. The cells are not checked here, so that the check costs
+/// a few reads for each load of a page.
+fn check_btree_page_header(page: &PageRef, usable_space: usize) -> Result<()> {
+    let page_id = page.get().id();
+    let contents = page.get_contents();
+    contents.page_type()?;
+    let cell_pointer_array_end = contents.unallocated_region_start();
+    crate::assert_or_bail_corrupt!(
+        cell_pointer_array_end <= usable_space,
+        "page {page_id}: cell count {} is too large for usable space {usable_space}",
+        contents.cell_count()
+    );
+    let cell_content_area = contents.cell_content_area() as usize;
+    crate::assert_or_bail_corrupt!(
+        cell_pointer_array_end <= cell_content_area && cell_content_area <= usable_space,
+        "page {page_id}: cell content area starts at {cell_content_area}, outside {cell_pointer_array_end}..={usable_space}"
+    );
+    Ok(())
 }
 
 /// Used for redistributing cells during a balance operation.
@@ -9683,6 +10113,8 @@ pub fn btree_init_page(page: &PageRef, page_type: PageType, offset: usize, usabl
         // this is no op if usable_space == buffer_len
         buf[usable_space..buffer_len].fill(0);
     }
+    // Turso wrote a valid header, so a cursor does not have to check it.
+    page.set_btree_header_checked();
 }
 
 fn to_static_buf(buf: &mut [u8]) -> &'static mut [u8] {
@@ -9710,6 +10142,8 @@ fn edit_page(
     cell_array: &CellArray,
     usable_space: usize,
 ) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let valid_before = page_was_valid(page, usable_space);
     tracing::debug!(
         "edit_page start_old_cells={} start_new_cells={} number_new_cells={} cell_array={}",
         start_old_cells,
@@ -9721,7 +10155,7 @@ fn edit_page(
     let end_new_cells = start_new_cells + number_new_cells;
     let mut count_cells = page.cell_count();
     if start_old_cells < start_new_cells {
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
         let number_to_shift = page_free_array(
             page,
             start_old_cells,
@@ -9732,10 +10166,10 @@ fn edit_page(
         // shift pointers left
         shift_cells_left(page, count_cells, number_to_shift);
         count_cells -= number_to_shift;
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
     }
     if end_new_cells < end_old_cells {
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
         let number_tail_removed = page_free_array(
             page,
             end_new_cells,
@@ -9745,7 +10179,7 @@ fn edit_page(
         )?;
         turso_assert_greater_than_or_equal!(count_cells, number_tail_removed);
         count_cells -= number_tail_removed;
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
     }
     // TODO: make page_free_array defragment, for now I'm lazy so this will work for now.
     let mut defragmented_page = defragment_page_for_insert(page, usable_space, 0)?;
@@ -9763,7 +10197,7 @@ fn edit_page(
         count_cells += count;
     }
     // TODO: overflow cells
-    debug_validate_cells!(defragmented_page.0, usable_space);
+    debug_validate_cells!(defragmented_page.0, usable_space, valid_before);
     for i in 0..defragmented_page.0.overflow_cells.len() {
         let overflow_cell = &defragmented_page.0.overflow_cells[i];
         // cell index in context of new list of cells that should be in the page
@@ -9782,7 +10216,7 @@ fn edit_page(
             }
         }
     }
-    debug_validate_cells!(defragmented_page.0, usable_space);
+    debug_validate_cells!(defragmented_page.0, usable_space, valid_before);
     // TODO: append cells to end
     page_insert_array(
         &mut defragmented_page,
@@ -9792,7 +10226,7 @@ fn edit_page(
         count_cells,
         usable_space,
     )?;
-    debug_validate_cells!(defragmented_page.0, usable_space);
+    debug_validate_cells!(defragmented_page.0, usable_space, valid_before);
     // TODO: noverflow
     page.write_cell_count(number_new_cells as u16);
     Ok(())
@@ -9958,6 +10392,8 @@ fn page_insert_array(
     if count == 0 {
         return Ok(());
     }
+    #[cfg(debug_assertions)]
+    let valid_before = page_was_valid(page, _usable_space);
 
     tracing::debug!(
         "page_insert_array(first={}, count={}, start_insert={}, cell_count={}, page_type={:?})",
@@ -10019,11 +10455,16 @@ fn page_insert_array(
             LimboError::Corrupt("page_insert_array: payload underflow".to_string())
         })?;
 
-    turso_assert!(
-        new_unallocated_start <= new_cell_content_area,
-        "page_insert_array: not enough space for pointers and payloads in unallocated region",
-        { "total_ptr_space": total_ptr_space, "total_payload_size": total_payload_size, "unallocated_start": unallocated_start, "cell_content_area": cell_content_area, "unallocated_region_size": cell_content_area - unallocated_start }
-    );
+    // The balance decides which cells go to a page from the free space of the page, and the
+    // free space counts the fragmented bytes of the page header. A corrupt fragmented byte
+    // count makes the balance put more cells on a page than fit. SQLite's editPage then falls
+    // back to rebuildPage, which returns SQLITE_CORRUPT when the cells do not fit.
+    if unlikely(new_unallocated_start > new_cell_content_area) {
+        crate::bail_corrupt_error!(
+            "page_insert_array: {count} cells of {total_payload_size} bytes do not fit in the {} free bytes of the page",
+            cell_content_area.saturating_sub(unallocated_start)
+        );
+    }
 
     let buf = page.as_ptr();
     let (cell_pointer_array_start, _) = page.cell_pointer_array_offset_and_size();
@@ -10067,7 +10508,7 @@ fn page_insert_array(
     page.write_cell_content_area(cell_content_area);
     page.write_cell_count((current_cell_count + count) as u16);
 
-    debug_validate_cells!(page, _usable_space);
+    debug_validate_cells!(page, _usable_space, valid_before);
     Ok(())
 }
 
@@ -10263,6 +10704,8 @@ fn defragment_page_fast(
     freeblock_1st: usize,
     freeblock_2nd: usize,
 ) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let valid_before = page_was_valid(page, usable_space);
     if unlikely(freeblock_1st == 0) {
         return_corrupt!("defragment_page_fast: expected at least one freeblock");
     }
@@ -10377,7 +10820,7 @@ fn defragment_page_fast(
     page.write_cell_content_area(new_cell_content_area);
     page.write_first_freeblock(0);
 
-    debug_validate_cells!(page, usable_space);
+    debug_validate_cells!(page, usable_space, valid_before);
 
     Ok(())
 }
@@ -10421,7 +10864,8 @@ fn defragment_page_for_insert(
     ],
 )]
 fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isize) -> Result<()> {
-    debug_validate_cells!(page, usable_space);
+    #[cfg(debug_assertions)]
+    let valid_before = page_was_valid(page, usable_space);
     tracing::debug!("defragment_page (optimized in-place)");
 
     let cell_count = page.cell_count();
@@ -10429,7 +10873,7 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
         page.write_cell_content_area(usable_space);
         page.write_first_freeblock(0);
         page.write_fragmented_bytes_count(0);
-        debug_validate_cells!(page, usable_space);
+        debug_validate_cells!(page, usable_space, valid_before);
         return Ok(());
     }
 
@@ -10596,45 +11040,8 @@ fn defragment_page(page: &PageContent, usable_space: usize, max_frag_bytes: isiz
     }
 
     process_cells(page, usable_space, &cells)?;
-    debug_validate_cells!(page, usable_space);
+    debug_validate_cells!(page, usable_space, valid_before);
     Ok(())
-}
-
-#[cfg(debug_assertions)]
-/// Only enabled in debug mode, where we ensure that all cells are valid.
-fn debug_validate_cells_core(page: &PageContent, usable_space: usize) {
-    let pointer_array_end = page.offset() + page.header_size() + 2 * page.cell_count();
-    turso_assert_greater_than_or_equal!(
-        page.cell_content_area() as usize,
-        pointer_array_end,
-        "cell content area overlaps cell pointer array"
-    );
-    for i in 0..page.cell_count() {
-        let (offset, size) = page.cell_get_raw_region(i, usable_space).unwrap();
-        turso_assert_greater_than_or_equal!(
-            offset,
-            pointer_array_end,
-            "cell overlaps cell pointer array",
-            { "idx": i }
-        );
-        let _buf = &page.as_ptr()[offset..offset + size];
-        // E.g. the following table btree cell may just have two bytes:
-        // Payload size 0 (stored as SerialTypeKind::ConstInt0)
-        // Rowid 1 (stored as SerialTypeKind::ConstInt1)
-        turso_assert_greater_than_or_equal!(
-            size, 2,
-            "cell size should be at least 2 bytes",
-            { "idx": i, "offset": offset, "buf": _buf }
-        );
-        if page.is_leaf() {
-            turso_assert!(page.as_ptr()[offset] != 0);
-        }
-        turso_assert_less_than_or_equal!(
-            offset + size,
-            usable_space,
-            "cell spans out of usable space"
-        );
-    }
 }
 
 /// Insert a record into a cell.
@@ -10671,6 +11078,8 @@ fn _insert_into_cell(
     usable_space: usize,
     allow_regular_insert_despite_overflow: bool, // used during balancing to allow regular insert despite overflow cells
 ) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let valid_before = page_was_valid(page, usable_space);
     turso_assert_less_than_or_equal!(
         cell_idx, page.cell_count() + page.overflow_cells.len(),
         "attempting to add cell to incorrect place",
@@ -10748,7 +11157,7 @@ fn _insert_into_cell(
     // update cell count
     let new_n_cells = (page.cell_count() + 1) as u16;
     page.write_cell_count(new_n_cells);
-    debug_validate_cells!(page, usable_space);
+    debug_validate_cells!(page, usable_space, valid_before);
     Ok(())
 }
 
@@ -11229,6 +11638,16 @@ fn delete_may_need_balancing(
     ],
 )]
 fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Result<()> {
+    #[cfg(debug_assertions)]
+    let valid_before = page_was_valid(page, usable_space);
+    // The cell count comes from the file. If the cell pointer array does not fit in the page,
+    // shifting the pointers would copy past the end of the page. Check this before we change
+    // the page, as SQLite does when it decodes the page header.
+    let array_end = page.unallocated_region_start();
+    crate::assert_or_bail_corrupt!(
+        array_end <= usable_space,
+        "drop_cell: cell pointer array ends at {array_end}, after usable space {usable_space}"
+    );
     let (cell_start, cell_len) = page.cell_get_raw_region(cell_idx, usable_space)?;
     free_cell_range(page, cell_start, cell_len, usable_space)?;
     if page.cell_count() > 1 {
@@ -11248,14 +11667,98 @@ fn drop_cell(page: &mut PageContent, cell_idx: usize, usable_space: usize) -> Re
         );
     }
 
-    debug_validate_cells!(page, usable_space);
+    debug_validate_cells!(page, usable_space, valid_before);
+    Ok(())
+}
+
+/// Returns true when `validate_page` accepts the page. A page that it accepted once since the
+/// last load is not checked again: a change by Turso keeps it valid, or the debug check after
+/// the change panics. Without this, each change would check the whole page twice.
+#[cfg(debug_assertions)]
+fn page_was_valid(page: &PageContent, usable_space: usize) -> bool {
+    if page.is_debug_valid() {
+        return true;
+    }
+    let valid = validate_page(page, usable_space).is_ok();
+    if valid {
+        page.set_debug_valid();
+    }
+    valid
+}
+
+/// Checks the cells of the page with `validate_cells`, and checks that the cells, the freeblocks
+/// and the fragmented bytes cover the cell content area exactly once. The debug checks use this
+/// function to decide if a page was valid before a change.
+#[cfg(debug_assertions)]
+fn validate_page(page: &PageContent, usable_space: usize) -> Result<()> {
+    validate_cells(page, usable_space)?;
+    crate::assert_or_bail_corrupt!(
+        page_layout_consistent(page, usable_space, None),
+        "page {}: the cells, the freeblocks and the fragmented bytes do not cover the cell content area exactly once",
+        page.id()
+    );
+    Ok(())
+}
+
+/// Checks that each cell of the page is inside the cell content area and the usable space, and
+/// that the payload size of each cell with a payload is not 0. Returns `LimboError::Corrupt` for
+/// the first problem. Only the debug checks use this function.
+#[cfg(debug_assertions)]
+fn validate_cells(page: &PageContent, usable_space: usize) -> Result<()> {
+    let pointer_array_end = page.offset() + page.header_size() + 2 * page.cell_count();
+    let content_area = page.cell_content_area() as usize;
+    if content_area < pointer_array_end {
+        return_corrupt!(
+            "page {}: cell content area {content_area} overlaps the cell pointer array, which ends at {pointer_array_end}",
+            page.id()
+        );
+    }
+    // A record has a header of at least one byte, so a payload size of 0 is not possible. A
+    // balance copies the payload of an index interior cell into a leaf, so check it here too.
+    let payload_size_offset = match page.page_type()? {
+        PageType::TableLeaf | PageType::IndexLeaf => Some(0),
+        PageType::IndexInterior => Some(4),
+        PageType::TableInterior => None,
+    };
+    let buf = page.as_ptr();
+    for i in 0..page.cell_count() {
+        let (offset, size) = page.cell_get_raw_region(i, usable_space)?;
+        if offset < pointer_array_end {
+            return_corrupt!(
+                "page {}: cell {i} at offset {offset} overlaps the cell pointer array, which ends at {pointer_array_end}",
+                page.id()
+            );
+        }
+        if offset + size > usable_space {
+            return_corrupt!(
+                "page {}: cell {i} at offset {offset} with size {size} ends after usable space {usable_space}",
+                page.id()
+            );
+        }
+        // Each cell has at least a one-byte varint and one more byte.
+        if size < 2 {
+            return_corrupt!(
+                "page {}: cell {i} at offset {offset} has size {size}, less than 2",
+                page.id()
+            );
+        }
+        if let Some(payload_size_offset) = payload_size_offset {
+            if buf.get(offset + payload_size_offset) == Some(&0) {
+                return_corrupt!(
+                    "page {}: cell {i} at offset {offset} has payload size 0",
+                    page.id()
+                );
+            }
+        }
+    }
     Ok(())
 }
 
 /// Returns true when the cells, the freeblocks, the fragmented bytes and `extra_cell` (a region
 /// that a caller allocated but did not yet add to the cell pointer array) cover each byte from
-/// the cell content area to `usable_space` exactly once. Only the specs use this function.
-#[cfg(anodized_panic)]
+/// the cell content area to `usable_space` exactly once. The specs and `validate_page` use this
+/// function.
+#[cfg(any(debug_assertions, anodized_panic))]
 fn page_layout_consistent(
     page: &PageContent,
     usable_space: usize,
@@ -11294,7 +11797,7 @@ fn page_layout_consistent(
         checker.add_free_block(pc, pc + size);
         pc = next;
     }
-    let mut errors = crate::alloc::Vec::new();
+    let mut errors = crate::alloc::vec![];
     checker
         .analyze(
             usable_space,
@@ -11758,7 +12261,7 @@ mod tests {
         let mut previous_key = None;
         let mut valid = true;
         let mut depth = None;
-        debug_validate_cells!(contents, pager.usable_space());
+        debug_assert_cells!(contents, pager.usable_space());
         let mut child_pages = Vec::new();
         for cell_idx in 0..contents.cell_count() {
             let cell = contents.cell_get(cell_idx, cursor.usable_space()).unwrap();
@@ -15192,7 +15695,7 @@ mod tests {
                 cells_cloned.push(buf[start..start + len].to_vec());
             }
 
-            debug_validate_cells!(contents, pager.usable_space());
+            debug_assert_cells!(contents, pager.usable_space());
 
             // now free a prefix or suffix of cells added
             let cells_before_free = contents.cell_count();
@@ -15212,8 +15715,7 @@ mod tests {
 
             assert_eq!(removed, size);
             assert_eq!(contents.cell_count(), cells_before_free - size);
-            #[cfg(debug_assertions)]
-            debug_validate_cells_core(contents, pager.usable_space());
+            debug_assert_cells!(contents, pager.usable_space());
             // check cells are correct
             let mut cell_idx_cloned = if prefix { size } else { 0 };
             for cell_idx in 0..contents.cell_count() {

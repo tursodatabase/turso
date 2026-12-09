@@ -3412,7 +3412,14 @@ where
 
     let (header_size, mut header_pos) = read_varint(left_packed)?;
     let header_end = header_size as usize;
-    turso_debug_assert!(header_end <= left_packed.len());
+    // The record comes from the file. As vdbeRecordCompareWithSkip in SQLite, a header that is
+    // longer than the record means that the database is corrupt.
+    if header_end > left_packed.len() {
+        crate::bail_corrupt_error!(
+            "record header of {header_end} bytes is longer than the record of {} bytes",
+            left_packed.len()
+        );
+    }
 
     let mut data_pos = header_size as usize;
 
@@ -3453,7 +3460,10 @@ where
             SerialTypeKind::ConstInt1 => ValueRef::Numeric(Numeric::Integer(1)),
             SerialTypeKind::Null => ValueRef::Null,
             _ => {
-                let (value, field_size) = read_value(&left_packed[data_pos..], serial_type)?;
+                // A corrupt header can give fields that end after the record. read_value
+                // returns a corruption error for a buffer that is too short.
+                let field = left_packed.get(data_pos..).unwrap_or_default();
+                let (value, field_size) = read_value(field, serial_type)?;
                 data_pos += field_size;
                 value
             }
