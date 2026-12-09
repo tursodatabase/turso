@@ -1,6 +1,7 @@
 use turso_ast as ast;
 use turso_pg_catalog::{
-    PgCast, PgProc, PgType, PG_AMOP, PG_CAST, PG_NAMESPACE, PG_OPERATOR, PG_OPFAMILY, PG_TYPE,
+    PgCast, PgOperator, PgProc, PgType, PG_AMOP, PG_CAST, PG_NAMESPACE, PG_OPERATOR, PG_OPFAMILY,
+    PG_TYPE,
 };
 
 use crate::catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
@@ -62,21 +63,32 @@ impl Catalog for Builtins {
     // float_ops orders NaN above every number. An index that records its
     // operator classes (pg_index.indclass) replaces this.
     fn comparison(&self, operator: u32) -> Option<ast::Operator> {
-        let family = integer_ops();
-        let row = PG_AMOP.iter().find(|row| {
-            row.amopopr == operator && row.amopfamily == family && row.amoppurpose == 's'
-        })?;
         // The btree strategy numbers (BTLessStrategyNumber and the others
         // in stratnum.h).
-        Some(match row.amopstrategy {
-            1 => ast::Operator::Less,
-            2 => ast::Operator::LessEquals,
-            3 => ast::Operator::Equals,
-            4 => ast::Operator::GreaterEquals,
-            5 => ast::Operator::Greater,
-            other => unreachable!("a btree strategy is 1 to 5, not {other}"),
-        })
+        match integer_ops_strategy(operator) {
+            Some(1) => return Some(ast::Operator::Less),
+            Some(2) => return Some(ast::Operator::LessEquals),
+            Some(3) => return Some(ast::Operator::Equals),
+            Some(4) => return Some(ast::Operator::GreaterEquals),
+            Some(5) => return Some(ast::Operator::Greater),
+            Some(other) => unreachable!("a btree strategy is 1 to 5, not {other}"),
+            None => {}
+        }
+        // `<>` has no btree strategy. Its negator (pg_operator.oprnegate) is
+        // `=`, and the engine's `!=` is the negation of its `=`.
+        let negator = PgOperator::by_oid(operator)?.oprnegate;
+        (integer_ops_strategy(negator)? == 3).then_some(ast::Operator::NotEquals)
     }
+}
+
+/// The btree strategy (pg_amop.amopstrategy) of pg_operator row `operator` in
+/// the family integer_ops, or None when the family doesn't have it.
+fn integer_ops_strategy(operator: u32) -> Option<i16> {
+    let family = integer_ops();
+    PG_AMOP
+        .iter()
+        .find(|row| row.amopopr == operator && row.amopfamily == family && row.amoppurpose == 's')
+        .map(|row| row.amopstrategy)
 }
 
 /// The oid of the btree operator family integer_ops.

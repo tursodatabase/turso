@@ -20,7 +20,8 @@ pub trait Catalog {
     fn function(&self, oid: u32) -> Option<FunctionRow>;
 
     /// The engine's comparison operator that gives the same result as
-    /// pg_operator row `operator`, from the row's btree strategy in pg_amop.
+    /// pg_operator row `operator`, from the btree strategy in pg_amop of the
+    /// row or, for `<>`, of its negator.
     /// None when the engine does not order values as the operator's btree
     /// operator family does, because the optimizer then seeks an index
     /// with the engine's order.
