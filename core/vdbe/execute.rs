@@ -8,6 +8,7 @@ use crate::error::{ErrorAction, SQLITE_CONSTRAINT_UNIQUE};
 use crate::function::{AccumulatorFunc, AlterTableFunc, WindowFunc};
 use crate::io::TempFile;
 use crate::mvcc::cursor::{MvccCursorType, NextRowidResult};
+use crate::mvcc::database::read_set::ReadTracking;
 use crate::mvcc::database::{
     BootstrapState, CheckpointReadLockState, CheckpointStateMachine, TxID,
 };
@@ -1354,6 +1355,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         index,
                         btree_cursor,
+                        None,
                     )?,
                     None => MvCursor::new(
                         mv_store,
@@ -1362,6 +1364,7 @@ pub(super) fn op_open_read(
                         *root_page,
                         MvccCursorType::Table,
                         btree_cursor,
+                        None,
                     )?,
                 };
                 Ok(OpenedBTree::Mvcc(Box::new(
@@ -3852,6 +3855,7 @@ fn begin_mvcc_tx(
                 expected_schema_generation,
                 checkpoint_read_guard,
                 connection.portable_logical_changes_enabled(),
+                ReadTracking::at_begin(*mode),
             ),
         TransactionMode::Write => mv_store.begin_exclusive_tx_with_checkpoint_read_guard(
             pager.clone(),
@@ -13167,6 +13171,7 @@ pub(super) fn op_open_write(
                             root_page,
                             index,
                             btree_cursor,
+                            None,
                         )?,
                         None => MvCursor::new(
                             mv_store,
@@ -13175,6 +13180,7 @@ pub(super) fn op_open_write(
                             root_page,
                             MvccCursorType::Table,
                             btree_cursor,
+                            None,
                         )?,
                     };
                     Ok(OpenedBTree::Mvcc(Box::new(
@@ -14275,6 +14281,8 @@ pub(super) fn op_sequence_begin_inner_tx(
         None,
         CheckpointReadLockState::NotHeld,
         conn.portable_logical_changes_enabled(),
+        // A separate internal transaction, not the user's.
+        ReadTracking::Off,
     )?;
     conn.set_mv_tx_for_db(
         *db,
@@ -15953,6 +15961,7 @@ pub(super) fn op_open_dup(
                             root_page,
                             MvccCursorType::Table,
                             cursor,
+                            None,
                         )?
                         .with_work_counters(state.cursor_work.clone()),
                     ))

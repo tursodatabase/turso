@@ -346,6 +346,8 @@ impl BackingStore {
             self.root_page,
             MvccCursorType::Index(Arc::clone(&self.index_info)),
             cursor,
+            // An index method does not read for a foreign key check.
+            None,
         )?))
     }
 
