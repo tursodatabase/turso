@@ -2623,6 +2623,70 @@ expect {
     2024-01-01
 }
 
+test bool-default-of-domain-over-int4-column {
+    CREATE DOMAIN posint AS int;
+    CREATE TABLE t (c posint DEFAULT true);
+}
+@sqlstate 42804
+expect error {}
+
+test timestamp-default-of-domain-over-date-column {
+    CREATE DOMAIN dd AS date;
+    CREATE TABLE t (k int, c dd DEFAULT '2024-01-01 12:00'::timestamp);
+    INSERT INTO t (k) VALUES (1);
+    SELECT c FROM t;
+}
+expect {
+    2024-01-01
+}
+
+test bool-default-of-domain-over-int4 {
+    CREATE DOMAIN posint AS int DEFAULT true;
+}
+@sqlstate 42804
+expect error {}
+
+test int-default-of-domain-over-date {
+    CREATE DOMAIN dd AS date DEFAULT 5;
+}
+@sqlstate 42804
+expect error {}
+
+test timestamp-default-of-domain-over-date {
+    CREATE DOMAIN dd AS date DEFAULT '2024-01-01 12:00'::timestamp;
+    CREATE TABLE t (k int, c dd);
+    INSERT INTO t (k) VALUES (1);
+    SELECT c FROM t;
+}
+expect {
+    2024-01-01
+}
+
+test assign-arrays-to-column-of-array-of-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    CREATE TABLE t (c dd[]);
+    INSERT INTO t VALUES ('{2024-01-01}');
+    UPDATE t SET c = c;
+    INSERT INTO t SELECT c FROM t;
+    INSERT INTO t VALUES (ARRAY['2024-01-02'::date]);
+    SELECT c FROM t ORDER BY c;
+}
+expect {
+    {2024-01-01}
+    {2024-01-01}
+    {2024-01-02}
+}
+
+test assign-array-to-column-of-array-of-domain-over-timestamp {
+    CREATE DOMAIN dts AS timestamp;
+    CREATE TABLE t (c dts[]);
+    INSERT INTO t VALUES (ARRAY['2024-01-01 10:00'::timestamp]);
+    SELECT c FROM t;
+}
+expect {
+    {"2024-01-01 10:00:00"}
+}
+
 test assign-domain-to-int4-column {
     CREATE DOMAIN posint AS int CHECK (VALUE > 0);
     CREATE TABLE t (c int);
