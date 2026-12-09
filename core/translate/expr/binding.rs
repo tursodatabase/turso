@@ -7,6 +7,7 @@ use crate::schema::{
 };
 use crate::translate::catalog::CatalogContext;
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
+use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
     alias_or_stored_name, is_schema_table, merge_columns, resolve_unqualified_column_except,
     unqualified_column_sources, ColumnLookup, ColumnUsedMask, NonFromClauseSubquery,
@@ -949,15 +950,7 @@ fn bind_window_call(
     if binding.error.is_some() {
         return Ok(());
     }
-    // The window lists a copy of the call, as the query lists an aggregate
-    // (see bind_aggregate_call), so the dialect types the call here.
-    resolver.catalog.dialect.typing().type_expr(
-        expr,
-        &BoundNames {
-            tables: binding.tables.as_deref(),
-            resolver,
-        },
-    )?;
+    settle_call_before_listing(binding, expr, resolver)?;
     let mut linked = query.windows.borrow_mut();
     let (windows, named_windows) = &mut *linked;
     if let Err(error) = link_window_function(Some(windows), named_windows, resolver, expr) {
@@ -1060,17 +1053,7 @@ fn bind_aggregate_call(
     }
     let reads = reads.into_inner();
     let owner = reads.column_depth.unwrap_or(0);
-    // The query lists the aggregate with a copy of the call, and translation
-    // finds the call by that copy. bind_names types the expression that holds
-    // the call only later, so the dialect types the call here, and the copy
-    // and the call stay the same.
-    resolver.catalog.dialect.typing().type_expr(
-        expr,
-        &BoundNames {
-            tables: binding.tables.as_deref(),
-            resolver,
-        },
-    )?;
+    settle_call_before_listing(binding, expr, resolver)?;
     // The aggregate is listed under the function the dialect chooses for it.
     choose_aggregate_function(expr, binding.tables.as_deref(), resolver)?;
     let owner_clause = match add_aggregate_of_query(expr, name, scope, owner, resolver) {
@@ -1120,6 +1103,29 @@ fn bind_aggregate_call(
         };
     }
     Ok(())
+}
+
+/// Applies to the call `expr` every choice of the dialect that
+/// `bind_names` would apply to the expression that holds it later. The query
+/// lists a copy of an aggregate or window call, and translation finds the call
+/// by that copy, so the call must not change after it is listed. The
+/// resolver's choices come first, because the typer then types the casts that
+/// they write.
+fn settle_call_before_listing(
+    binding: &NameBinding<'_, '_, '_>,
+    expr: &mut Expr,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    for_each_child_mut(expr, &mut |part| {
+        read_literal_operands(part, binding.tables.as_deref(), resolver)
+    })?;
+    resolver.catalog.dialect.typing().type_expr(
+        expr,
+        &BoundNames {
+            tables: binding.tables.as_deref(),
+            resolver,
+        },
+    )
 }
 
 /// Keeps `error` as the error of the binding. SQLite goes on and binds the
@@ -1897,7 +1903,7 @@ fn not_valid_in_schema(
 /// Whether the node `expr` is a call of a window function: a call with an
 /// OVER clause, or a call of a function that only runs over a window, such as
 /// row_number(). The expressions in the call are not checked.
-fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
+pub(crate) fn is_window_function_call(expr: &Expr, resolver: &Resolver<'_>) -> bool {
     match expr {
         Expr::FunctionCall {
             name,

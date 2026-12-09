@@ -235,7 +235,7 @@ where
 
 /// Calls `visit` on each direct sub-expression of `expr`, in the order that
 /// [walk_expr_mut] visits them.
-fn for_each_child_mut(
+pub(crate) fn for_each_child_mut(
     expr: &mut ast::Expr,
     visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
 ) -> Result<()> {
