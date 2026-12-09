@@ -966,7 +966,25 @@ impl Whopper {
     /// written. So the properties get `abort_fiber` and not `finish_op`.
     pub(crate) fn drop_suspended_statement(&mut self, fiber_idx: usize) -> anyhow::Result<()> {
         let fiber = &mut self.context.fibers[fiber_idx];
-        fiber.statement.borrow_mut().take().unwrap().reset()?;
+        debug!(
+            "drop suspended statement: fiber={fiber_idx} exec_id={:?} txn_id={:?} op={:?}",
+            fiber.execution_id, fiber.txn_id, fiber.current_op
+        );
+        // A write statement with RETURNING has done all its writes when it
+        // returns the first row, so reset() commits it in autocommit mode, as
+        // sqlite3_reset() does. That commit can fail like a COMMIT can, for
+        // example with WriteWriteConflict. Then reset() rolls back and returns
+        // the error, and the connection stays usable.
+        if let Err(error) = fiber.statement.borrow_mut().take().unwrap().reset() {
+            if matches!(
+                crate::error_handling::classify_op_error(&error, false),
+                crate::error_handling::ErrorAction::Respawn
+                    | crate::error_handling::ErrorAction::Fatal
+            ) {
+                return Err(error.into());
+            }
+            debug!("dropped statement failed to reset: {error}");
+        }
         for property in &self.properties {
             property
                 .lock()
