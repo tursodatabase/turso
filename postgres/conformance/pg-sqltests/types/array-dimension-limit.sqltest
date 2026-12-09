@@ -348,3 +348,82 @@ test a-seven-dimensional-text-in-a-key-list-of-jsonb-is-refused {
 }
 @sqlstate 54000
 expect error {}
+
+test a-six-dimensional-array-cast-to-text-array {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a::text[] FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-six-dimensional-array-cast-to-text {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a::text FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-six-dimensional-text-cast-to-an-array {
+    SELECT '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}'::int[];
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test seven-dimensions-in-a-text-cast-to-an-array-are-refused {
+    SELECT '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}'::int[];
+}
+@sqlstate 54000
+expect error {}
+
+test seven-dimensions-in-a-text-cast-to-a-text-array-are-refused {
+    SELECT '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}'::text[];
+}
+@sqlstate 54000
+expect error {}
+
+test seven-dimensions-in-a-text-cast-to-a-varchar-array-are-refused {
+    SELECT '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}'::varchar(3)[];
+}
+@sqlstate 54000
+expect error {}
+
+test seven-bounds-in-a-text-cast-to-an-array-are-refused {
+    SELECT '[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={{repeat:1:{}}1}'::int[];
+}
+@sqlstate 54000
+expect error {}
+
+test an-unbalanced-text-of-seven-dimensions-cast-to-an-array-is-refused {
+    SELECT (chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123))::int[];
+}
+@sqlstate 54000
+expect error {}
+
+test a-malformed-text-before-the-seventh-dimension-cast-to-an-array {
+    SELECT '{{repeat:1:{}}x,{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}}'::int[];
+}
+@sqlstate 22P02
+expect error {}
+
+test an-upper-bound-below-the-lower-bound-in-a-cast-is-refused {
+    SELECT '[5:3]={{repeat:1:{}}1}'::int[];
+}
+@sqlstate 2202E
+expect error {}
+
+test the-largest-upper-bound-in-a-cast-is-refused {
+    SELECT '[1:2147483647]={{repeat:1:{}}1}'::int[];
+}
+@sqlstate 54000
+expect error {}
+
+test a-dimension-longer-than-an-array-can-be-in-a-cast-is-refused {
+    SELECT '[-5:2147483646]={{repeat:1:{}}1}'::text[];
+}
+@sqlstate 54000
+expect error {}

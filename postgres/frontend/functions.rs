@@ -393,7 +393,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
             "bigint out of range", None,
         ))?,
-        "pg_cast"(FunctionArity::Exact(3), true) => crate::cast_planning::exec_pg_cast(connection, args)?,
+        "pg_cast"(FunctionArity::OneOf(&[3, 5]), true) => crate::cast_planning::exec_pg_cast(connection, args)?,
         "textlike"(FunctionArity::Exact(2), true) => exec_textlike(args, false)?,
         "~~*"(FunctionArity::Exact(2), true) => exec_textlike(args, true)?,
         "like_escape"(FunctionArity::Exact(2), true) => exec_like_escape(args)?,

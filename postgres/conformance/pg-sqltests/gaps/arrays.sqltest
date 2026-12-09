@@ -30,8 +30,6 @@ expect {
     7
 }
 
-# tursopg returns the bytes of the binary record as text.
-@compat-gap "cast:int[] -> text"
 @setup t_arr
 test array-column-cast-to-text {
     SELECT CASE WHEN a::text = '{5,6}' THEN '{5,6}' ELSE 'other text' END FROM t WHERE id = 1;
@@ -39,19 +37,12 @@ test array-column-cast-to-text {
 expect {
     {5,6}
 }
-expect @tursopg {
-    other text
-}
 
-@compat-gap "cast:int[] -> integer"
 test array-cast-to-int {
     SELECT CAST(ARRAY[1,2] AS int);
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    0
-}
 
 @setup t_arr
 test ctas-array-column-subscript {
@@ -130,15 +121,11 @@ expect {
     {t,f}|{t}
 }
 
-@compat-gap "type:_int4"
 test two-dimensional-array-text-output {
     SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]]::text = '{' || '{1,2},{3,4}' || '}';
 }
 expect {
     t
-}
-expect @tursopg {
-    f
 }
 
 @compat-gap "function:array_dims"
@@ -211,4 +198,26 @@ test equality-of-arrays-of-different-element-types {
 @sqlstate 42883
 expect error {
     operator does not exist: integer\[\] = text\[\]
+}
+
+@compat-gap "type:array of the elements of a FROM-clause unnest"
+test array-of-the-elements-of-a-from-clause-unnest-as-text {
+    SELECT (ARRAY(SELECT x FROM unnest(ARRAY[1.5::float8, 1e20::float8]) x))::text;
+}
+expect {
+    {1.5,1e+20}
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "type:array of the elements of a FROM-clause unnest"
+test array-of-the-elements-of-a-from-clause-unnest-as-a-result {
+    SELECT ARRAY(SELECT x FROM unnest(ARRAY[1.5::float8, 1e20::float8]) x);
+}
+expect {
+    {1.5,1e+20}
+}
+expect @tursopg {
+    {1.5,100000000000000000000.0}
 }

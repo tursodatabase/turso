@@ -321,9 +321,6 @@ pub(crate) fn assignment_cast(
     column: &Column,
     resolver: &Resolver,
 ) -> Result<Option<ast::Expr>> {
-    if column.is_array() {
-        return Ok(None);
-    }
     cast_on_assignment(value, source, column, column.array_dimensions(), resolver)
 }
 

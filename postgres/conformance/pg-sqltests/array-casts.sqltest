@@ -1,5 +1,60 @@
 @database :memory:
 
+test array-column-cast-to-text {
+    CREATE TABLE t (a smallint[], b boolean[], c text[]);
+    INSERT INTO t VALUES ('{2,3}', '{t,f}', '{a,"b c",NULL}');
+    SELECT a::text, b::text, c::text FROM t;
+}
+expect {
+    {2,3}|{t,f}|{a,"b c",NULL}
+}
+
+test array-cast-to-varchar-with-a-length {
+    CREATE TABLE t (a smallint[]);
+    INSERT INTO t VALUES ('{2,3}');
+    SELECT a::varchar, length(a::varchar(3)) FROM t;
+}
+expect {
+    {2,3}|3
+}
+
+test null-array-cast-to-text {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES (NULL);
+    SELECT a::text IS NULL FROM t;
+}
+expect {
+    t
+}
+
+test array-literal-cast-to-text {
+    SELECT (ARRAY[2,3])::text;
+}
+expect {
+    {2,3}
+}
+
+test newline-in-an-element-survives-a-cast-to-text-and-back {
+    SELECT (ARRAY[E'a\nb']::text::text[])[1] = E'a\nb';
+}
+expect {
+    t
+}
+
+test escapes-in-an-element-survive-a-cast-to-text-and-back {
+    SELECT (ARRAY[E'a\tb', 'x"y', E'p\\q', 'NULL', '']::text::text[]) = ARRAY[E'a\tb', 'x"y', E'p\\q', 'NULL', ''];
+}
+expect {
+    t
+}
+
+test nested-array-literal-cast-to-an-int-array {
+    SELECT ((chr(123) || chr(123) || '1,2' || chr(125) || ',' || chr(123) || '3,4' || chr(125) || chr(125))::int[])::text;
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
 test a-partly-quoted-element-is-malformed {
     SELECT ('{"a"b}')::int[];
 }
@@ -31,11 +86,48 @@ expect {
     {{repeat:1:{}}{1,2},{3,4}}
 }
 
+test an-array-literal-with-the-bounds-of-two-dimensions-is-printed-with-them {
+    CREATE TABLE t (a int[][]);
+    INSERT INTO t VALUES ('[1:2][0:1]={{repeat:1:{}}{1,2},{3,4}}');
+    SELECT a FROM t;
+}
+expect {
+    [1:2][0:1]={{repeat:1:{}}{1,2},{3,4}}
+}
+
 test a-cast-to-float8-array-prints-floats-as-float8 {
     SELECT ARRAY[1,2]::float8[], ARRAY[1,2]::float4[];
 }
 expect {
     {1,2}|{1,2}
+}
+
+test a-cast-to-float-array-reads-nan-and-infinity {
+    SELECT '{1,NaN,-Infinity}'::float8[];
+}
+expect {
+    {1,NaN,-Infinity}
+}
+
+test a-cast-of-float8-array-to-float4-array {
+    SELECT '{1.5,NaN,-Infinity}'::float8[]::float4[];
+}
+expect {
+    {1.5,NaN,-Infinity}
+}
+
+test a-cast-of-text-array-to-bytea-array {
+    SELECT ARRAY['a'::text]::bytea[], '{a}'::text[]::bytea[];
+}
+expect {
+    {"\\\\x61"}|{"\\\\x61"}
+}
+
+test a-text-read-as-bytea-array {
+    SELECT '{"\\\\x6162",a,NULL}'::bytea[];
+}
+expect {
+    {"\\\\x6162","\\\\x61",NULL}
 }
 
 test a-subscript-of-a-float8-array-has-the-type-of-its-elements {

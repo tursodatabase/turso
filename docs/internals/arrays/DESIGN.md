@@ -121,7 +121,7 @@ written.
 | `a[i]`, `a[i:j]`, `a[i] = x` | `ArrayElement`, the function `array_slice` and `ArraySetElement` count subscripts from the lower bound. A slice starts at 1. |
 | `array_length`, `array_lower`, `array_upper` | `ArrayLength`, and the scalar functions of the same names, read the bounds of one dimension from `ArrayValue::shape`. |
 | `a || b`, `array_append`, `array_cat` | `ArrayConcat` calls the functions in `core/vdbe/array.rs`. |
-| An element-wise cast such as `a::bigint[]` | A loop in `core/translate/expr/arrays.rs` converts each leaf, an element that is not an array, in the order the array is written, whatever its dimensions. `ArrayLeafCount` and `ArrayLeaf` read the leaves, and `ArraySetLeaves` puts the converted leaves back in the shape of the original array, with its dimensions and its lower bounds. |
+| An element-wise cast such as `a::bigint[]` | The PostgreSQL frontend plans it, see [Casts](#casts). In the engine a loop in `core/translate/expr/arrays.rs` converts each leaf, an element that is not an array, in the order the array is written, whatever its dimensions. `ArrayLeafCount` and `ArrayLeaf` read the leaves, and `ArraySetLeaves` puts the converted leaves back in the shape of the original array, with its dimensions and its lower bounds. |
 
 ## Lower bounds
 
@@ -176,6 +176,18 @@ bytes of its elements.
   are declared to be, as in PostgreSQL, whose array types have no dimensions. A
   column declared `integer[][]` that holds `{1,2}` gives an integer for `a[1]`.
 
+## Casts
+
+The PostgreSQL frontend casts an array as PostgreSQL does. `pg_cast` has no row
+for an array, so a cast follows the cast between the element types, in the same
+context, element by element, and keeps the dimensions, the lower bounds and the
+NULL elements. An array cast to a string type is written with `array_out`, a
+string cast to an array is read with `array_in` and the input of the element
+type, and any other pair has no cast: 42846, or 42804 in an assignment. The
+type modifier of the target, such as the length of `varchar(3)[]`, applies to
+each element. An array of an enum applies the OUTPUT of the enum to each element
+in an assignment, as in a CAST. The code is `postgres/frontend/cast_planning/`.
+
 ## Comparison, ordering and hashing
 
 Arrays compare their elements in every dimension, then the number of
@@ -211,6 +223,9 @@ frontend registers them in `postgres/frontend/pg_type/vector.rs`.
 
 ## Known gaps
 
+- A type name with more than 7 `[]` is refused with 0A000, where PostgreSQL ignores
+  the number of `[]` of a type. A column keeps its declared dimensions in three
+  bits.
 - `array_dims` is missing, and so are `cardinality` and `unnest` in a select
   list.
 - An array of vectors, such as `int2vector[]`, is refused. `ARRAY[v]` of a
