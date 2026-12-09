@@ -28,7 +28,7 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
     SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
     SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_UNDEFINED_COLUMN,
-    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_PARAMETER,
+    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
     parse_sql_function_definition, qualified_function_name, split_function_name,
@@ -295,10 +295,13 @@ pub(crate) fn create_statement(
             ));
         }
         if existing_definition.return_type != definition.return_type {
-            return Err(sqlstate_error(
+            return Err(crate::error::sqlstate_error_with_hint(
                 SQLSTATE_INVALID_FUNCTION_DEFINITION,
                 "cannot change return type of existing function",
-                None,
+                format!(
+                    "Use DROP FUNCTION {} first.",
+                    existing.signature(conn, &schema)?
+                ),
             ));
         }
         // PostgreSQL's ProcedureCreate refuses to rename a parameter that
@@ -315,7 +318,10 @@ pub(crate) fn create_statement(
                 return Err(crate::error::sqlstate_error_with_hint(
                     SQLSTATE_INVALID_FUNCTION_DEFINITION,
                     format!("cannot change name of input parameter \"{old_name}\""),
-                    format!("Use DROP FUNCTION {} first.", existing.signature()?),
+                    format!(
+                        "Use DROP FUNCTION {} first.",
+                        existing.signature(conn, &schema)?
+                    ),
                 ));
             }
         }
@@ -513,14 +519,14 @@ pub(crate) fn drop_statement(
                 dropped.push(function);
             }
             None if stmt.if_exists => {}
-            None => return Err(undefined_function(target)),
+            None => return Err(undefined_function(conn, target)),
         }
     }
     let mut functions = Vec::with_capacity(dropped.len());
     let mut dependents = Vec::new();
     for function in &dropped {
         let schema_name = function.schema_name(&schema)?;
-        let signature = function.signature()?;
+        let signature = function.signature(conn, &schema)?;
         for dependent in dependents_of(&schema, function, schema_name, None)? {
             // PostgreSQL drops the dependent object too, or the default of
             // a column, which tursopg cannot do.
@@ -546,7 +552,7 @@ pub(crate) fn drop_statement(
     if let [function] = dropped.as_slice() {
         if !dependents.is_empty() {
             return Err(LimboError::dependent_objects(
-                format!("function {}", function.signature()?),
+                format!("function {}", function.signature(conn, &schema)?),
                 dependents,
             ));
         }
@@ -697,17 +703,57 @@ fn dependents_of(
     Ok(dependents)
 }
 
-/// The error for `target`, a function that does not exist.
-pub(crate) fn undefined_function(target: &PgFunctionTarget) -> LimboError {
-    let message = match &target.argument_types {
-        Some(types) => format!(
-            "function {}({}) does not exist",
-            target.name,
-            types.join(", ")
-        ),
-        None => format!("could not find a function named \"{}\"", target.name),
+/// The error for `target`, a function that does not exist. PostgreSQL's
+/// LookupFuncWithArgs looks up each type that the statement lists before it
+/// looks for the function, so a type that does not exist is the error.
+pub(crate) fn undefined_function(conn: &Connection, target: &PgFunctionTarget) -> LimboError {
+    let name = match &target.schema {
+        Some(schema) => format!("{schema}.{}", target.name),
+        None => target.name.clone(),
     };
-    sqlstate_error(SQLSTATE_UNDEFINED_FUNCTION, message, None)
+    let Some(types) = &target.argument_types else {
+        return sqlstate_error(
+            SQLSTATE_UNDEFINED_FUNCTION,
+            format!("could not find a function named \"{name}\""),
+            None,
+        );
+    };
+    let unknown = types.iter().find(|written| {
+        let element = written.trim_end_matches("[]");
+        crate::catalog::pg_type_oid(element).is_none()
+            && !crate::pg_type::type_exists(conn, None, element)
+    });
+    if let Some(unknown) = unknown {
+        return sqlstate_error(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("type \"{unknown}\" does not exist"),
+            None,
+        );
+    }
+    let types: Vec<String> = types.iter().map(|name| shown_type_name(name)).collect();
+    sqlstate_error(
+        SQLSTATE_UNDEFINED_FUNCTION,
+        format!("function {name}({}) does not exist", types.join(", ")),
+        None,
+    )
+}
+
+/// The type that a statement writes as `written`, as PostgreSQL's
+/// format_type prints it in a message, such as `integer` for `int4` and
+/// `integer[]` for an array of it with any number of dimensions. A type
+/// that format_type does not know here, such as a domain, keeps the name it
+/// was written with.
+fn shown_type_name(written: &str) -> String {
+    let element = written.trim_end_matches("[]");
+    let shown = crate::catalog::pg_type_oid(element)
+        .map(|oid| crate::functions::format_type(oid, None))
+        .filter(|formatted| formatted != "unknown")
+        .unwrap_or_else(|| element.to_owned());
+    if element.len() < written.len() {
+        format!("{shown}[]")
+    } else {
+        shown
+    }
 }
 
 /// The function that `target` names, which DROP FUNCTION or COMMENT ON
@@ -783,7 +829,7 @@ pub(crate) fn dependent_on_schema_functions(
         {
             return Ok(Some(format!(
                 "{dependent} depends on function {}",
-                function.signature()?
+                function.signature(conn, &schema)?
             )));
         }
     }
@@ -883,26 +929,33 @@ impl SqlFunction {
         })
     }
 
-    /// The function as an error message names it: its name and the types of
-    /// its parameters, as its definition writes them.
-    fn signature(&self) -> turso_core::Result<String> {
-        // A message names the types as PostgreSQL's format_procedure does:
-        // as format_type prints each, such as `integer` for `int4`, with a
-        // comma and no space between them. A type that neither knows, such as a
-        // domain, keeps the name it was written with.
-        let types: Vec<String> = self
+    /// The function, which is in `schema`, as an error message for `conn`
+    /// names it, as PostgreSQL's format_procedure does: its name and the
+    /// types of its parameters with a comma and no space between them. The
+    /// name has the schema when a name without one does not find the
+    /// function on the search path of `conn`, so that a statement with the
+    /// name from the message finds the function.
+    fn signature(&self, conn: &Connection, schema: &Schema) -> turso_core::Result<String> {
+        let written: Vec<String> = self
             .definition()?
             .parameters
             .iter()
-            .map(|parameter| {
-                let name = &parameter.type_name;
-                crate::catalog::pg_type_oid(name)
-                    .map(|oid| crate::functions::format_type(oid, None))
-                    .filter(|formatted| formatted != "unknown")
-                    .unwrap_or_else(|| name.clone())
-            })
+            .map(|parameter| parameter.type_name.clone())
             .collect();
-        Ok(format!("{}({})", self.name, types.join(",")))
+        let types: Vec<String> = written.iter().map(|name| shown_type_name(name)).collect();
+        let without_schema = PgFunctionTarget {
+            schema: None,
+            name: self.name.clone(),
+            argument_types: Some(written),
+        };
+        let is_visible = find_named_function(conn, schema, &without_schema, true)?
+            .is_some_and(|found| found.oid == self.oid);
+        let name = if is_visible {
+            self.name.clone()
+        } else {
+            format!("{}.{}", self.schema_name(schema)?, self.name)
+        };
+        Ok(format!("{name}({})", types.join(",")))
     }
 
     /// Whether the parameters of the function have the types `types`, as

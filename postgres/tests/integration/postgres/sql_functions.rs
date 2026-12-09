@@ -442,6 +442,54 @@ fn functions_cannot_change_in_a_read_only_transaction() {
     assert_eq!(query(&conn, "SELECT answer()"), [[Value::from_i64(42)]]);
 }
 
+/// The HINT of CREATE OR REPLACE FUNCTION names the function so that the
+/// DROP FUNCTION statement that it suggests finds the function: with the
+/// schema when the function is not on the search path. A .sqltest file
+/// cannot read a HINT.
+#[test]
+fn the_hint_to_drop_a_function_names_a_schema_that_is_not_on_the_search_path() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA app").unwrap();
+    for name in ["app.f", "f"] {
+        conn.execute(format!(
+            "CREATE FUNCTION {name}(x int) RETURNS int LANGUAGE sql AS 'SELECT x'"
+        ))
+        .unwrap();
+        let hint = format!("Use DROP FUNCTION {name}(integer) first.");
+
+        let error = conn
+            .execute(format!(
+                "CREATE OR REPLACE FUNCTION {name}(y int) RETURNS int LANGUAGE sql AS 'SELECT y'"
+            ))
+            .unwrap_err();
+        assert_eq!(error.message, "cannot change name of input parameter \"x\"");
+        assert_eq!(error.hint.as_deref(), Some(hint.as_str()));
+
+        let error = conn
+            .execute(format!(
+                "CREATE OR REPLACE FUNCTION {name}(x int) RETURNS text LANGUAGE sql AS 'SELECT 1'"
+            ))
+            .unwrap_err();
+        assert_eq!(
+            error.message,
+            "cannot change return type of existing function"
+        );
+        assert_eq!(error.hint.as_deref(), Some(hint.as_str()));
+    }
+
+    // With the schema on the search path, the name alone finds the function.
+    conn.execute("SET search_path = app, public").unwrap();
+    conn.execute("DROP FUNCTION public.f(int)").unwrap();
+    let error = conn
+        .execute("CREATE OR REPLACE FUNCTION app.f(y int) RETURNS int LANGUAGE sql AS 'SELECT y'")
+        .unwrap_err();
+    assert_eq!(
+        error.hint.as_deref(),
+        Some("Use DROP FUNCTION f(integer) first.")
+    );
+}
+
 /// A read-only open creates no table. In a database without the functions
 /// table, CREATE FUNCTION fails as a statement that writes in a read-only
 /// database, as the statements of the other catalog tables do.
