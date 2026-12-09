@@ -2682,6 +2682,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     }); // TODO: schema_did_change??
                 }
                 self.lock_states.pager_write_tx = true;
+                // The write sets grow by doubling while the versions are collected, and they
+                // do not change from here. The writes and the GC after them keep the write
+                // sets, so free the room that they do not use.
+                self.write_set.shrink_to_fit();
+                self.index_write_set.shrink_to_fit();
                 // Each table row that the next states write or delete adds its rowid to this
                 // set, so the set gets the room for all of them now. A set that grows keeps its
                 // old and its new table at each growth, while the write set is also live.
