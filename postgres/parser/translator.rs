@@ -4639,10 +4639,10 @@ impl PostgreSQLTranslator {
                     .rexpr
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("DISTINCT FROM: missing rhs"))?;
-                Ok(ast::Expr::Binary(
-                    Box::new(self.translate_operand(lhs)?),
+                Ok(distinct_expr(
+                    self.translate_operand(lhs)?,
                     ast::Operator::IsNot,
-                    Box::new(self.translate_operand(rhs)?),
+                    self.translate_operand(rhs)?,
                 ))
             }
             AExprKind::AexprNotDistinct => {
@@ -4655,10 +4655,10 @@ impl PostgreSQLTranslator {
                     .rexpr
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("NOT DISTINCT FROM: missing rhs"))?;
-                Ok(ast::Expr::Binary(
-                    Box::new(self.translate_operand(lhs)?),
+                Ok(distinct_expr(
+                    self.translate_operand(lhs)?,
                     ast::Operator::Is,
-                    Box::new(self.translate_operand(rhs)?),
+                    self.translate_operand(rhs)?,
                 ))
             }
             AExprKind::AexprNullif => {
@@ -11742,6 +11742,26 @@ fn table_star(node: &pg_query::protobuf::Node) -> Option<String> {
 // (anyarray) and (anyarray, boolean). Function resolution in pg_proc, which
 // refuses an argument of the type unknown for a polymorphic parameter,
 // replaces this list.
+/// `lhs IS [NOT] DISTINCT FROM rhs`, where `op` is IS for NOT DISTINCT and
+/// IS NOT for DISTINCT. As in PostgreSQL (transformAExprDistinct), a bare
+/// NULL on either side gives a NullTest of the other side, which needs no
+/// `=` operator for its type.
+fn distinct_expr(lhs: ast::Expr, op: ast::Operator, rhs: ast::Expr) -> ast::Expr {
+    let is_null = |expr: &ast::Expr| matches!(expr, ast::Expr::Literal(ast::Literal::Null));
+    let operand = if is_null(&rhs) {
+        lhs
+    } else if is_null(&lhs) {
+        rhs
+    } else {
+        return ast::Expr::Binary(Box::new(lhs), op, Box::new(rhs));
+    };
+    match op {
+        ast::Operator::Is => ast::Expr::IsNull(Box::new(operand)),
+        ast::Operator::IsNot => ast::Expr::NotNull(Box::new(operand)),
+        other => unreachable!("{other:?} is not IS or IS NOT"),
+    }
+}
+
 fn polymorphic_argument_counts(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
     match name.to_ascii_lowercase().as_str() {
         "to_json" | "to_jsonb" => Some(1..=1),

@@ -14,7 +14,7 @@ use crate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
             as_binary_components, bound_to_table, expr_is_volatile, get_expr_affinity, null_test,
-            truth_test, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
+            truth_test, unwrap_parens, walk_expr_mut, WalkControl,
         },
         expression_index::index_expression_position,
         plan::{
@@ -870,16 +870,6 @@ pub fn table_constraints_from_where_clause(
 
         // Try to extract as binary expression first
         if let Some((lhs, operator, rhs)) = as_binary_components(&term.expr)? {
-            // `x IS TRUE` checks whether x is true; it does not compare x
-            // with 1. For example, `2 IS TRUE` is true, so an index lookup
-            // for 1 would miss that row. The same rule applies to FALSE,
-            // and it holds through parentheses and COLLATE: `x IS (TRUE)`
-            // is still a truth test (see [truth_test_rhs]).
-            if matches!(operator.as_ast_operator(), Some(ast::Operator::Is))
-                && truth_test_rhs(rhs).is_some()
-            {
-                continue;
-            }
             // The comparison affinity of the term, per SQLite's
             // `comparisonAffinity` (see `Constraint::comparison_affinity`).
             // Each constraint derived from this term gets it. It is found
@@ -2007,10 +1997,7 @@ fn estimate_bound_expr_selectivity(
             );
             (l + r - l * r).min(1.0)
         }
-        Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, _)
-        | Expr::BooleanTest { .. }
-        | Expr::IsNull(_)
-        | Expr::NotNull(_)
+        Expr::BooleanTest { .. } | Expr::IsNull(_) | Expr::NotNull(_)
             if null_test(expr).is_some() =>
         {
             let (_, is_null) = null_test(expr).expect("the guard found a null test");

@@ -1123,7 +1123,8 @@ impl WriteSql for Expr {
             }
             Self::IsNull(sub_expr) => {
                 sub_expr.write_sql(s, context)?;
-                s.keyword("ISNULL")
+                s.keyword("IS")?;
+                s.keyword("NULL")
             }
             Self::BooleanTest { expr, not, value } => {
                 expr.write_sql(s, context)?;
@@ -1168,7 +1169,9 @@ impl WriteSql for Expr {
             Self::Name(name) => name.write_sql(s, context),
             Self::NotNull(sub_expr) => {
                 sub_expr.write_sql(s, context)?;
-                s.keyword("NOTNULL")
+                s.keyword("IS")?;
+                s.keyword("NOT")?;
+                s.keyword("NULL")
             }
             Self::Parenthesized(exprs) => {
                 s.punct("(")?;

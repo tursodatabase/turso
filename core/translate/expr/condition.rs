@@ -631,27 +631,17 @@ fn translate_leaf_condition_expr(
         ast::Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _) => {
             unreachable!("AND and OR are translated by translate_condition_expr()")
         }
-        // Handle IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE in conditions
-        // Delegate to translate_expr which handles these correctly with IsTrue instruction
-        ast::Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, _)
-        | ast::Expr::BooleanTest { .. }
-            if truth_test(expr).is_some() =>
-        {
+        // IS [NOT] TRUE and IS [NOT] FALSE give a value, and the jump tests it.
+        ast::Expr::BooleanTest { .. } if truth_test(expr).is_some() => {
             let reg = program.alloc_register();
             translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
             emit_cond_jump(program, condition_metadata, reg);
         }
-        // Handle IS NULL/IS NOT NULL in conditions using IsNull/NotNull opcodes.
-        // "a IS NULL" is parsed as Binary(a, Is, Null), but we need to use the IsNull opcode
-        // (not Eq/Ne with null_eq flag) for correct NULL handling in WHERE clauses.
-        // `x IS UNKNOWN` is `x IS NULL`.
-        ast::Expr::Binary(_, ast::Operator::Is | ast::Operator::IsNot, _)
-        | ast::Expr::BooleanTest { .. }
-        | ast::Expr::IsNull(_)
-        | ast::Expr::NotNull(_)
-            if null_test(expr).is_some() =>
-        {
-            let (operand, is_null) = null_test(expr).expect("the guard found a null test");
+        // A null test jumps on IsNull or NotNull of its operand. `x IS
+        // UNKNOWN` is `x IS NULL`.
+        ast::Expr::BooleanTest { .. } | ast::Expr::IsNull(_) | ast::Expr::NotNull(_) => {
+            let (operand, is_null) =
+                null_test(expr).expect("a boolean test that is not a truth test is a null test");
             let cur_reg = program.alloc_register();
             translate_expr(program, Some(referenced_tables), operand, cur_reg, resolver)?;
             let (when_true, when_false) = if is_null {
@@ -683,14 +673,6 @@ fn translate_leaf_condition_expr(
                 when_false
             });
         }
-        ast::Expr::IsNull(_) | ast::Expr::NotNull(_) => {
-            unreachable!("null_test reads every IsNull and NotNull")
-        }
-        ast::Expr::BooleanTest {
-            expr: _operand,
-            not: _not,
-            value: _value,
-        } => unreachable!("a boolean test is a truth test or a null test"),
         ast::Expr::Binary(e1, op, e2) => {
             if let Some(result_reg) =
                 emit_custom_type_operator(program, Some(referenced_tables), expr, resolver)?

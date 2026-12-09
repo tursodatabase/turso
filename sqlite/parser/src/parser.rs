@@ -15,8 +15,8 @@ use turso_ast::{
     NullsOrder, OneSelect, Operator, Over, Parameter, PragmaBody, PragmaValue, QualifiedName,
     RefAct, RefArg, ResolveType, ResultColumn, Select, SelectBody, SelectDistinctness, SelectTable,
     Set, SortOrder, SortedColumn, Stmt, TableConstraint, TableOptions, TransactionType, TriggerCmd,
-    TriggerEvent, TriggerTime, Type, TypeField, TypeSize, UnaryOperator, Update, Upsert, UpsertDo,
-    UpsertIndex, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
+    TriggerEvent, TriggerTime, TruthValue, Type, TypeField, TypeSize, UnaryOperator, Update,
+    Upsert, UpsertDo, UpsertIndex, Window, WindowDef, With, MAX_ARRAY_DIMENSIONS,
 };
 use turso_ast::{query_nested_too_deeply_message, MAX_QUERY_DEPTH};
 use turso_macros::match_ignore_ascii_case;
@@ -2508,7 +2508,8 @@ impl<'a> Parser<'a> {
             }
         };
 
-        Ok(Box::new(Expr::Binary(lhs, op, self.parse_expr(pre + 1)?)))
+        let rhs = self.parse_expr(pre + 1)?;
+        Ok(Box::new(is_expr(lhs, op, rhs)))
     }
 
     #[inline(never)]
@@ -5669,6 +5670,45 @@ impl<'a> Parser<'a> {
             },
             _ => Ok(Stmt::Optimize { idx_name: None }),
         }
+    }
+}
+
+/// `lhs IS rhs` or `lhs IS NOT rhs`. As in SQLite, a test against NULL is
+/// ISNULL or NOTNULL (binaryToUnaryIfNull in parse.y), and a test against
+/// TRUE or FALSE is a truth test (TK_TRUTH in resolve.c). SQLite's grammar
+/// keeps no node for parentheses, so `x IS (NULL)` is ISNULL too, and its
+/// resolver finds TRUE and FALSE under COLLATE. A unary `+` keeps the
+/// comparison: `x IS +TRUE` compares x with 1.
+fn is_expr(lhs: Box<Expr>, op: Operator, rhs: Box<Expr>) -> Expr {
+    let not = op == Operator::IsNot;
+    let mut value = rhs.as_ref();
+    while let Expr::Parenthesized(exprs) = value {
+        let [inner] = exprs.as_slice() else { break };
+        value = inner;
+    }
+    if matches!(value, Expr::Literal(Literal::Null)) {
+        return if not {
+            Expr::NotNull(lhs)
+        } else {
+            Expr::IsNull(lhs)
+        };
+    }
+    loop {
+        match value {
+            Expr::Parenthesized(exprs) if exprs.len() == 1 => value = &exprs[0],
+            Expr::Collate(inner, _) => value = inner,
+            _ => break,
+        }
+    }
+    let truth = match value {
+        Expr::Literal(Literal::True) => TruthValue::True,
+        Expr::Literal(Literal::False) => TruthValue::False,
+        _ => return Expr::Binary(lhs, op, rhs),
+    };
+    Expr::BooleanTest {
+        expr: lhs,
+        not,
+        value: truth,
     }
 }
 
@@ -13910,27 +13950,27 @@ mod tests {
             ("CREATE DOMAIN n AS int DEFAULT -x NOT NULL", "- x", true),
             (
                 "CREATE DOMAIN n AS int DEFAULT coalesce(x NOT NULL, 1) NOT NULL",
-                "coalesce (x NOTNULL, 1)",
+                "coalesce (x IS NOT NULL, 1)",
                 true,
             ),
             (
                 "CREATE DOMAIN n AS int DEFAULT CASE WHEN x NOT NULL THEN 1 END NOT NULL",
-                "CASE WHEN x NOTNULL THEN 1 END",
+                "CASE WHEN x IS NOT NULL THEN 1 END",
                 true,
             ),
             (
                 "CREATE DOMAIN n AS int DEFAULT 1 IN (x NOT NULL) NOT NULL",
-                "1 IN (x NOTNULL)",
+                "1 IN (x IS NOT NULL)",
                 true,
             ),
             (
                 "CREATE DOMAIN n AS int DEFAULT (3 NOT NULL)",
-                "(3 NOTNULL)",
+                "(3 IS NOT NULL)",
                 false,
             ),
             (
                 "CREATE DOMAIN n AS int DEFAULT 3 NOTNULL",
-                "3 NOTNULL",
+                "3 IS NOT NULL",
                 false,
             ),
         ] {

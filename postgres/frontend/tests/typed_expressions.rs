@@ -327,6 +327,9 @@ fn strict_typing_runs_null_tests_and_bool_exprs() {
         "SELECT n FROM t WHERE NOT (n < 2)",
         "SELECT n FROM t WHERE n > 1 AND n < 5 OR n IS NULL",
         "SELECT n FROM t WHERE n IS DISTINCT FROM 2",
+        // DISTINCT FROM a bare NULL is a null test of the other side.
+        "SELECT n FROM t WHERE NULL IS NOT DISTINCT FROM n",
+        "SELECT n FROM t WHERE n IS DISTINCT FROM NULL",
     ] {
         strict
             .execute(sql)

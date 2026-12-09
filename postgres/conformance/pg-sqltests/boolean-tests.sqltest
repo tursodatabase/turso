@@ -45,6 +45,17 @@ expect {
     3|false
 }
 
+# PostgreSQL turns DISTINCT FROM a bare NULL on either side into a null test,
+# which needs no = operator for the type of the other side.
+test distinct-from-null-on-either-side-is-a-null-test {
+    SELECT (NULL IS NOT DISTINCT FROM 'x'::text)::text,
+        ('x'::text IS DISTINCT FROM NULL)::text,
+        (NULL IS DISTINCT FROM NULL::text)::text;
+}
+expect {
+    false|true|false
+}
+
 # IS [NOT] DISTINCT FROM of integers of different types, with NULL on one or
 # both sides.
 @setup tables

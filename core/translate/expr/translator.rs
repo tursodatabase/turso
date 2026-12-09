@@ -674,20 +674,6 @@ fn translate_binary_expr(
     let ast::Expr::Binary(e1, op, e2) = expr else {
         unreachable!("translate_binary_expr expects Expr::Binary");
     };
-    // Handle IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE specially.
-    // These use truth semantics (only non-zero numbers are truthy) rather than equality.
-    if let Some((operand, not, is_true_literal)) = truth_test(expr) {
-        return translate_truth_test_expr(
-            program,
-            referenced_tables,
-            operand,
-            not,
-            is_true_literal,
-            target_register,
-            resolver,
-        );
-    }
-
     if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
     {
         if result_reg != target_register {

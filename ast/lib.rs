@@ -704,11 +704,12 @@ pub enum Expr {
         /// table function arguments
         args: Vec<Box<Expr>>,
     },
-    /// `IS NULL`
+    /// `IS NULL`. The parsers also write `x IS NULL` and `x IS NOT DISTINCT
+    /// FROM NULL` as this node, so a null test has one form.
     IsNull(Box<Expr>),
     /// `expr IS [NOT] TRUE`, `IS [NOT] FALSE` or `IS [NOT] UNKNOWN`: a test of
-    /// a boolean value (a BooleanTest in PostgreSQL). Only the PostgreSQL
-    /// frontend writes it; SQLite parses `x IS TRUE` as a binary `IS`.
+    /// a boolean value (SQLite's TK_TRUTH, PostgreSQL's BooleanTest). Only
+    /// the PostgreSQL frontend writes UNKNOWN.
     BooleanTest {
         /// the value tested
         expr: Box<Expr>,
@@ -734,7 +735,8 @@ pub enum Expr {
     Literal(Literal),
     /// Name
     Name(Name),
-    /// `NOT NULL` or `NOTNULL`
+    /// `NOT NULL` or `NOTNULL`. The parsers also write `x IS NOT NULL` and
+    /// `x IS DISTINCT FROM NULL` as this node.
     NotNull(Box<Expr>),
     /// Parenthesized subexpression
     Parenthesized(Vec<Box<Expr>>),
