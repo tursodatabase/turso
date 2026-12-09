@@ -126,8 +126,12 @@ fn park_in_page1_write(conn: &Arc<Connection>, io: &MemoryYieldIO) -> Statement 
 fn second_writer_gets_busy_while_page1_write_is_in_flight() {
     let io = Arc::new(MemoryYieldIO::new());
     let db = open_test_database(io.clone(), "page1_in_flight.db");
-    let a = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
-    let b = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
+    let a = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let b = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     let mut stmt_a = park_in_page1_write(&a, &io);
 
     // B's first write gets Busy (B has no busy handler) every time it is
@@ -164,8 +168,12 @@ fn second_writer_gets_busy_while_page1_write_is_in_flight() {
 fn writer_that_loses_the_check_then_lock_gap_sees_initialized_database() {
     let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
     let db = open_test_database(io, "page1_gap.db");
-    let a = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
-    let b = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
+    let a = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let b = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
 
     // Inside B's check-then-lock gap, A allocates page 1 and commits.
     let a_in_gap = a.clone();
@@ -199,7 +207,9 @@ fn first_write_completes(b: &Arc<Connection>, io: &MemoryYieldIO, max_steps: usi
         }
         io.step().unwrap();
     }
-    panic!("B's first write did not complete within {max_steps} steps: init_lock was never released");
+    panic!(
+        "B's first write did not complete within {max_steps} steps: init_lock was never released"
+    );
 }
 
 /// A statement dropped while its pager is writing page 1 must release
@@ -210,8 +220,12 @@ fn first_write_completes(b: &Arc<Connection>, io: &MemoryYieldIO, max_steps: usi
 fn dropped_statement_releases_init_lock_mid_allocation() {
     let io = Arc::new(MemoryYieldIO::new());
     let db = open_test_database(io.clone(), "page1_dropped.db");
-    let a = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
-    let b = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
+    let a = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let b = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
 
     let stmt_a = park_in_page1_write(&a, &io);
     assert!(a.get_pager().is_init_locked());
@@ -230,8 +244,12 @@ fn dropped_statement_releases_init_lock_mid_allocation() {
 fn closed_connection_releases_init_lock_mid_allocation() {
     let io = Arc::new(MemoryYieldIO::new());
     let db = open_test_database(io.clone(), "page1_closed.db");
-    let a = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
-    let b = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
+    let a = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let b = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
 
     let stmt_a = park_in_page1_write(&a, &io);
     a.close().unwrap();
@@ -252,8 +270,12 @@ fn closed_connection_releases_init_lock_mid_allocation() {
 fn busy_timeout_applies_while_page1_write_is_in_flight() {
     let io = Arc::new(MemoryYieldIO::new());
     let db = open_test_database(io.clone(), "page1_busy_timeout.db");
-    let a = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
-    let b = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
+    let a = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let b = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
     b.set_busy_timeout(std::time::Duration::from_millis(200));
     let mut stmt_a = park_in_page1_write(&a, &io);
 
@@ -290,7 +312,9 @@ fn concurrent_first_writes_on_an_empty_database() {
         let barrier = Arc::new(std::sync::Barrier::new(CONNECTIONS));
         let threads: Vec<_> = (0..CONNECTIONS)
             .map(|i| {
-                let conn = db.connect(ConnectOpts::new(SessionRole::Superuser)).unwrap();
+                let conn = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
                 conn.set_busy_timeout(std::time::Duration::from_secs(10));
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
