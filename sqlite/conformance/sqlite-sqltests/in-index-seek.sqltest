@@ -1522,16 +1522,15 @@ expect {
     r|c2|d9
 }
 
-# The loop of an IN column cannot read its values in descending order yet.
-# Thus the seek stops before the IN column, and a backward scan of the index
-# gives the order without a sort.
+# The loop of the IN column reads the IN values in reverse order. Thus a
+# backward seek with the IN column gives the order without a sort.
 @setup in_key_pk4
 @skip-if sqlite "query plan explanation output is different in sqlite"
 test in-key-plan-order-by-in-column-desc-limit {
     EXPLAIN QUERY PLAN SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN ('r', 'p', 'z') ORDER BY b DESC, c DESC LIMIT 6;
 }
 expect {
-    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=?)
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
 }
 
 @setup in_key_pk4
@@ -1815,4 +1814,62 @@ expect {
     0
     0
     0
+}
+
+# The IN values are read in reverse order for ORDER BY ... DESC.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-order-by-in-column-desc {
+    EXPLAIN QUERY PLAN SELECT b, c FROM pk4 WHERE a = 'x' AND b IN ('r', 'p') AND c = 'c2' ORDER BY b DESC;
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)
+}
+
+# An IN on a DESC key column gives the order of that column.
+@setup in_key_desc
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-order-by-desc-in-column {
+    EXPLAIN QUERY PLAN SELECT id FROM ds WHERE a = 1 AND b IN (3, 1) ORDER BY b DESC, c;
+}
+expect {
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b=?)
+}
+
+# Rows come in the order of the IN values, in both directions and on a DESC key column.
+@setup in_key_desc
+test in-key-order-by-in-columns-on-desc-index {
+    SELECT id, b, c FROM ds WHERE a = 1 AND b IN (3, 1, 2) ORDER BY b DESC, c;
+    SELECT id, b, c FROM ds WHERE a = 1 AND b IN (3, 1, 2) ORDER BY b, c DESC;
+    SELECT id FROM ds WHERE a IN (2, 1) AND b IN (1, 2) ORDER BY a DESC, b DESC, c DESC;
+}
+expect {
+    3|3|30
+    2|2|20
+    4|2|21
+    1|1|10
+    7|1|11
+    7|1|11
+    1|1|10
+    4|2|21
+    2|2|20
+    3|3|30
+    5
+    4
+    2
+    7
+    1
+}
+
+# An IN subquery with a NULL value gives rows in reverse order.
+@setup in_key_pk4
+test in-key-order-by-in-subquery-desc {
+    SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN (SELECT 'r' UNION ALL SELECT 'p' UNION ALL SELECT NULL) ORDER BY b DESC, c DESC LIMIT 5;
+}
+expect {
+    r|c4|d11
+    r|c3|d10
+    r|c2|d9
+    r|c1|d8
+    p|c4|d3
 }
