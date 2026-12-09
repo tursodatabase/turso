@@ -270,6 +270,23 @@ impl TxReadSet {
             .read_whole();
     }
 
+    /// The number of ranges with `check` that closed cursors recorded. A whole table
+    /// counts as one.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn range_count(&self, check: RangeCheck) -> usize {
+        self.tables
+            .iter()
+            .filter(|((_, table_check), _)| *table_check == check)
+            .map(|(_, table)| {
+                if table.whole_table {
+                    1
+                } else {
+                    table.ranges.len()
+                }
+            })
+            .sum()
+    }
+
     /// The ranges of `table_id`, whether they are the whole table, and the count of the
     /// cursors that still record it.
     #[cfg(test)]
