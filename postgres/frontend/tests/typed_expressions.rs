@@ -316,6 +316,76 @@ fn exists_with_a_typed_comparison_becomes_a_semi_join() {
     );
 }
 
+/// The typer types IS NULL, IS NOT NULL, NOT, AND and OR, so strict typing
+/// runs them.
+#[test]
+fn strict_typing_runs_null_tests_and_bool_exprs() {
+    let strict = connect_with(TypingMode::Strict);
+    for sql in [
+        "SELECT n FROM t WHERE n IS NULL",
+        "SELECT n FROM t WHERE n + 1 IS NOT NULL",
+        "SELECT n FROM t WHERE NOT (n < 2)",
+        "SELECT n FROM t WHERE n > 1 AND n < 5 OR n IS NULL",
+        "SELECT n FROM t WHERE n IS DISTINCT FROM 2",
+        // DISTINCT FROM a bare NULL is a null test of the other side.
+        "SELECT n FROM t WHERE NULL IS NOT DISTINCT FROM n",
+        "SELECT n FROM t WHERE n IS DISTINCT FROM NULL",
+    ] {
+        strict
+            .execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    // NOT of an integer is not boolean, so the typer doesn't type it.
+    let error = strict.execute("SELECT NOT n FROM t").unwrap_err();
+    assert!(error.to_string().contains("NotBoolean"), "{error}");
+}
+
+/// IS TRUE, IS FALSE and IS UNKNOWN (BooleanTest) take a boolean argument,
+/// so both typing modes refuse them for an integer. IS NOT DISTINCT FROM
+/// NULL takes any argument.
+#[test]
+fn a_boolean_test_takes_a_boolean() {
+    let strict = connect_with(TypingMode::Strict);
+    let fallback = connect();
+    for conn in [&strict, &fallback] {
+        conn.execute("CREATE TABLE b (v boolean)").unwrap();
+        for sql in [
+            "SELECT v IS TRUE FROM b",
+            "SELECT v IS NOT FALSE FROM b",
+            "SELECT v IS UNKNOWN FROM b",
+            "SELECT v IS NOT UNKNOWN FROM b",
+        ] {
+            conn.execute(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        for sql in ["SELECT n IS UNKNOWN FROM t", "SELECT n IS NOT TRUE FROM t"] {
+            let error = conn.execute(sql).expect_err(sql);
+            assert_eq!(error.sqlstate, "0A000", "{sql}: {error:?}");
+        }
+    }
+    fallback
+        .execute("SELECT n IS NOT DISTINCT FROM NULL FROM t")
+        .unwrap();
+}
+
+/// A result column of IS NULL, NOT, AND or OR has the type the typer gives
+/// it: boolean (oid 16).
+#[test]
+fn null_tests_and_bool_exprs_give_a_boolean_column() {
+    let conn = connect_with(TypingMode::Strict);
+    for sql in [
+        "SELECT n IS NULL FROM t",
+        "SELECT NOT (n < 2) FROM t",
+        "SELECT n > 1 AND n + 1 IS NOT NULL FROM t",
+        "SELECT n IS NOT DISTINCT FROM 2 FROM t",
+    ] {
+        let statement = conn.prepare(sql).unwrap();
+        let info = statement.get_column_type_info(0).unwrap().unwrap();
+        let oid = info.dialect_type.map(|ty| ty.id.0);
+        assert_eq!(oid, Some(16), "{sql}");
+    }
+}
+
 /// The OR-to-IN rewrite reads a typed `=`, so `k = 1 OR k = 2` becomes
 /// `k IN (1, 2)`: one loop over an ephemeral table of the values, which
 /// seeks the index for each, and no RowSet of two seeks' rowids.
@@ -359,4 +429,92 @@ fn typed_comparison_proves_a_partial_index_is_not_null() {
         program.iter().any(|insn| insn.starts_with("SeekGE")),
         "{sql}: {program:#?}"
     );
+}
+
+/// The stored WHERE of a partial index is read back by the SQLite parser,
+/// which writes `v IS TRUE` and `v IS UNKNOWN` as the nodes that the query
+/// has, so the query proves the index WHERE and seeks the index.
+#[test]
+fn a_boolean_test_proves_a_partial_index_with_the_same_test() {
+    let conn = connect();
+    conn.execute("CREATE TABLE b (id int4, v boolean)").unwrap();
+    for (index, sql) in [
+        (
+            "CREATE INDEX b_t ON b (id) WHERE v IS TRUE",
+            "SELECT id FROM b WHERE v IS TRUE AND id = 3",
+        ),
+        (
+            "CREATE INDEX b_u ON b (id) WHERE v IS UNKNOWN",
+            "SELECT id FROM b WHERE v IS UNKNOWN AND id = 3",
+        ),
+    ] {
+        conn.execute(index).unwrap();
+        let program = program(&conn, sql);
+        assert!(
+            program.iter().any(|insn| insn.starts_with("SeekGE")),
+            "{sql}: {program:#?}"
+        );
+    }
+}
+
+/// An expression index on a boolean test serves a query with the same test.
+/// The index stores `v IS UNKNOWN` as `v IS NULL`, which reads back as a
+/// null test, so the two forms of IS UNKNOWN match.
+#[test]
+fn a_boolean_test_uses_an_expression_index_on_the_same_test() {
+    let conn = connect();
+    conn.execute("CREATE TABLE b (id int4, v boolean)").unwrap();
+    for (index, sql) in [
+        (
+            "CREATE INDEX b_u ON b ((v IS UNKNOWN))",
+            "SELECT id FROM b WHERE (v IS UNKNOWN) = true",
+        ),
+        (
+            "CREATE INDEX b_t ON b ((v IS TRUE))",
+            "SELECT id FROM b WHERE (v IS TRUE) = true",
+        ),
+    ] {
+        conn.execute(index).unwrap();
+        let program = program(&conn, sql);
+        assert!(
+            program.iter().any(|insn| insn.starts_with("SeekGE")),
+            "{sql}: {program:#?}"
+        );
+    }
+}
+
+/// `v IS UNKNOWN` is `v IS NULL`, so WHERE jumps on the NULL check of `v`
+/// instead of computing 1 or 0 first and jumping on that.
+#[test]
+fn is_unknown_in_where_jumps_on_the_null_check() {
+    let conn = connect();
+    conn.execute("CREATE TABLE b (v boolean)").unwrap();
+    let sql = "SELECT v FROM b WHERE v IS UNKNOWN";
+    let program = program(&conn, sql);
+    assert!(
+        program.iter().any(|insn| insn.starts_with("NotNull")),
+        "{sql}: {program:#?}"
+    );
+    assert!(
+        !program.iter().any(|insn| insn.starts_with("IfNot")),
+        "{sql}: {program:#?}"
+    );
+}
+
+/// A boolean test of `max(n)` still reads only the last entry of the index
+/// on n, as `max(n) IS NULL` does.
+#[test]
+fn a_boolean_test_of_max_reads_one_index_entry() {
+    let conn = connect();
+    conn.execute("CREATE INDEX t_n ON t (n)").unwrap();
+    for sql in [
+        "SELECT max(n) IS NULL FROM t",
+        "SELECT (max(n) > 0) IS TRUE FROM t",
+    ] {
+        let program = program(&conn, sql);
+        assert!(
+            !program.iter().any(|insn| insn.starts_with("Next")),
+            "{sql}: {program:#?}"
+        );
+    }
 }

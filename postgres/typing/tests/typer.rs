@@ -231,3 +231,68 @@ fn a_btree_comparison_records_the_comparison_it_makes() {
         "{expr:?}"
     );
 }
+
+fn not(operand: ast::Expr) -> ast::Expr {
+    ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(operand))
+}
+
+/// IS NULL takes an argument of any type; NOT, AND and OR take boolean
+/// arguments. Each keeps its node and gives boolean.
+#[test]
+fn a_null_test_and_a_bool_expr_keep_their_nodes() {
+    let less = compare(column(0), ast::Operator::Less, number("2"));
+    let (typed_less, _) = typed(less.clone(), &[INT8]).unwrap();
+    assert_eq!(
+        typed(ast::Expr::IsNull(Box::new(column(0))), &[INT8]),
+        Ok((ast::Expr::IsNull(Box::new(column(0))), ty(16)))
+    );
+    assert_eq!(
+        typed(not(less.clone()), &[INT8]),
+        Ok((not(typed_less.clone()), ty(16)))
+    );
+    let and = |left, right| ast::Expr::Binary(Box::new(left), ast::Operator::And, Box::new(right));
+    assert_eq!(
+        typed(and(less, ast::Expr::NotNull(Box::new(column(0)))), &[INT8]),
+        Ok((
+            and(typed_less, ast::Expr::NotNull(Box::new(column(0)))),
+            ty(16)
+        ))
+    );
+}
+
+/// PostgreSQL casts a non-boolean argument of NOT to boolean, or raises an
+/// error. The typer doesn't cast yet.
+#[test]
+fn a_bool_expr_of_a_non_boolean_argument_is_unsupported() {
+    assert_eq!(typed(not(column(0)), &[INT4]), Err(Unsupported::NotBoolean));
+}
+
+/// IS NOT DISTINCT FROM (the binary IS) of two integers runs the engine's
+/// IS, because the `=` of integer_ops is the engine's `=`. It gives boolean.
+#[test]
+fn is_distinct_from_of_integers_keeps_its_node() {
+    let (expr, ty_of) = typed(compare(column(0), ast::Operator::Is, number("2")), &[INT8]).unwrap();
+    assert_eq!(ty_of, ty(16));
+    assert_eq!(
+        expr,
+        compare(column(0), ast::Operator::Is, typed_const("2", INT4))
+    );
+}
+
+/// A boolean test (IS TRUE, IS UNKNOWN) takes a boolean argument.
+#[test]
+fn a_boolean_test_takes_a_boolean() {
+    let test = |value| ast::Expr::BooleanTest {
+        expr: Box::new(column(0)),
+        not: false,
+        value,
+    };
+    assert_eq!(
+        typed(test(ast::TruthValue::Unknown), &[16]),
+        Ok((test(ast::TruthValue::Unknown), ty(16)))
+    );
+    assert_eq!(
+        typed(test(ast::TruthValue::True), &[INT4]),
+        Err(Unsupported::NotBoolean)
+    );
+}

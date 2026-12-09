@@ -99,6 +99,10 @@ impl DialectTyping for SqliteDialect {
         Ok(())
     }
 
+    fn boolean(&self) -> Option<ast::DialectType> {
+        None
+    }
+
     fn function(&self, _function: ast::FunctionId) -> turso_core::dialect::FunctionInfo {
         unreachable!("SqliteDialect writes no typed calls")
     }

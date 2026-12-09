@@ -26,6 +26,10 @@ pub enum Unsupported {
     Cast,
     /// The engine can't run the function PostgreSQL picked.
     NotImplemented,
+    /// An argument of NOT, AND, OR or a boolean test (such as IS TRUE) whose
+    /// type is not boolean. PostgreSQL then tries an implicit cast to boolean
+    /// (coerce_to_boolean in parse_coerce.c); the typer doesn't yet.
+    NotBoolean,
 }
 
 /// Types the bound expression `expr` by the PostgreSQL 18 rules (transformExpr
@@ -112,6 +116,73 @@ impl Typer<'_> {
             }
             // PostgreSQL has no node for parentheses.
             ast::Expr::Parenthesized(items) if items.len() == 1 => self.typed(&items[0]),
+            // A NullTest (transformExprRecurse) takes an argument of any type.
+            // The engine's IS NULL gives the same result for a value that is
+            // not a row, and the typer types no row.
+            ast::Expr::IsNull(operand) => {
+                let (operand, _) = self.typed(operand)?;
+                Ok((ast::Expr::IsNull(Box::new(operand)), self.builtin("bool")?))
+            }
+            ast::Expr::NotNull(operand) => {
+                let (operand, _) = self.typed(operand)?;
+                Ok((ast::Expr::NotNull(Box::new(operand)), self.builtin("bool")?))
+            }
+            // A BooleanTest (transformBooleanTest) takes a boolean argument.
+            ast::Expr::BooleanTest {
+                expr: operand,
+                not,
+                value,
+            } => {
+                let operand = self.boolean(operand)?;
+                let expr = ast::Expr::BooleanTest {
+                    expr: Box::new(operand),
+                    not: *not,
+                    value: *value,
+                };
+                Ok((expr, self.builtin("bool")?))
+            }
+            // A BoolExpr (transformBoolExpr) takes boolean arguments. The
+            // engine's AND, OR and NOT give the same three-valued result for
+            // the values true (1), false (0) and NULL.
+            ast::Expr::Binary(left, op @ (ast::Operator::And | ast::Operator::Or), right) => {
+                let left = self.boolean(left)?;
+                let right = self.boolean(right)?;
+                let expr = ast::Expr::Binary(Box::new(left), *op, Box::new(right));
+                Ok((expr, self.builtin("bool")?))
+            }
+            ast::Expr::Unary(ast::UnaryOperator::Not, operand) => {
+                let operand = self.boolean(operand)?;
+                let expr = ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(operand));
+                Ok((expr, self.builtin("bool")?))
+            }
+            // A DistinctExpr (make_distinct_op in parse_oper.c) runs the `=`
+            // of the operand types, and is true when both operands are NULL.
+            // The engine's IS is its `=` with the same rule for NULL, so it
+            // gives the same result when that `=` is the engine's `=`.
+            ast::Expr::Binary(left, op @ (ast::Operator::Is | ast::Operator::IsNot), right) => {
+                let (left, left_type) = self.typed(left)?;
+                let (right, right_type) = self.typed(right)?;
+                let equals = self
+                    .catalog
+                    .operator("=", Some(left_type.id.0), right_type.id.0)
+                    .ok_or(Unsupported::NoExactOperator {
+                        name: "=",
+                        left: Some(left_type.id.0),
+                        right: right_type.id.0,
+                    })?;
+                // FIXME(pg-catalog): the engine's IS gives the result of
+                // DistinctExpr only when the `=` of the operand types is the
+                // engine's `=`, which holds for the integer types. Before
+                // the typer accepts a type whose `=` differs, such as text
+                // with a collation, replace the binary IS with a typed node
+                // that keeps the `=` function (DistinctExpr.opfuncid), and
+                // teach the optimizer to read that node as it reads IS.
+                if self.catalog.comparison(equals.oid) != Some(ast::Operator::Equals) {
+                    return Err(Unsupported::NotImplemented);
+                }
+                let expr = ast::Expr::Binary(Box::new(left), *op, Box::new(right));
+                Ok((expr, self.builtin("bool")?))
+            }
             ast::Expr::Binary(left, op, right) => {
                 let name = binary_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
                 let left = self.typed(left)?;
@@ -161,6 +232,16 @@ impl Typer<'_> {
             self.context,
         )?;
         Ok((call, type_of_oid(row.result)))
+    }
+
+    /// `expr` typed as an argument of a BoolExpr or a BooleanTest, which must
+    /// be boolean.
+    fn boolean(&self, expr: &ast::Expr) -> Result<ast::Expr, Unsupported> {
+        let (expr, ty) = self.typed(expr)?;
+        if ty.id != self.builtin("bool")?.id {
+            return Err(Unsupported::NotBoolean);
+        }
+        Ok(expr)
     }
 
     /// A CAST of `operand` to `target`.
