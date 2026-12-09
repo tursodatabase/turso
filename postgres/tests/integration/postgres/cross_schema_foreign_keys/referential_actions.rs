@@ -489,75 +489,39 @@ fn a_column_reference_before_a_table_foreign_key_applies_first(db: TempDatabase)
 }
 
 #[turso_macros::test]
-fn create_table_refuses_a_column_reference_after_a_table_foreign_key_to_the_same_table(
-    db: TempDatabase,
-) {
-    // GIVEN: a schema `auth` with a table of users.
+fn a_table_foreign_key_before_a_column_reference_applies_first(db: TempDatabase) {
+    // GIVEN: a profile of user 1 whose table writes
+    // `FOREIGN KEY (user_id) REFERENCES auth.users ON DELETE SET DEFAULT`
+    // before the column `user_id`, which has
+    // `REFERENCES auth.users ON DELETE SET NULL`. The database was closed and
+    // opened again, so the keys come from the stored SQL.
     let conn = connect_with_foreign_keys(&db);
     conn.execute(
         "CREATE SCHEMA auth;
-         CREATE TABLE auth.users (id int PRIMARY KEY);",
+         CREATE TABLE auth.users (id int PRIMARY KEY);
+         CREATE TABLE profiles (
+             id int PRIMARY KEY,
+             FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE SET DEFAULT,
+             user_id int DEFAULT 2 REFERENCES auth.users (id) ON DELETE SET NULL
+         );
+         INSERT INTO auth.users VALUES (1), (2);
+         INSERT INTO profiles VALUES (10, 1);",
     )
     .unwrap();
+    drop(conn);
+    let db = db.reopen();
+    let conn = connect_with_foreign_keys(&db);
 
-    // WHEN: a table writes `FOREIGN KEY ... REFERENCES auth.users` before a
-    // column with `REFERENCES auth.users` and the two keys have conflicting
-    // actions. PostgreSQL creates the table and applies the table constraint
-    // first, which tursopg cannot do.
-    let error = conn
-        .execute(
-            "CREATE TABLE profiles (
-                 id int PRIMARY KEY,
-                 FOREIGN KEY (user_id) REFERENCES auth.users (id) ON DELETE SET DEFAULT,
-                 user_id int DEFAULT 2 REFERENCES auth.users (id) ON DELETE SET NULL
-             )",
-        )
-        .unwrap_err();
+    // WHEN: user 1 is deleted.
+    conn.execute("DELETE FROM auth.users WHERE id = 1").unwrap();
 
-    // THEN: tursopg refuses the statement as not supported, naming the parent
-    // table as the user wrote it.
-    assert_eq!(error.sqlstate, "0A000");
-    assert!(
-        error.message.contains("\"users\""),
-        "unexpected message: {}",
-        error.message
-    );
-    assert!(
-        !error.message.contains("__turso_ns"),
-        "internal name leaked in message: {}",
-        error.message
-    );
-
-    // Same for CASCADE before RESTRICT on ON DELETE and ON UPDATE.
-    let restrict_error = conn
-        .execute(
-            "CREATE TABLE memberships (
-                 id int PRIMARY KEY,
-                 owner_id int,
-                 FOREIGN KEY (owner_id) REFERENCES auth.users (id) ON DELETE CASCADE,
-                 member_id int REFERENCES auth.users (id) ON DELETE RESTRICT
-             )",
-        )
-        .unwrap_err();
-    assert_eq!(restrict_error.sqlstate, "0A000");
-
-    let update_error = conn
-        .execute(
-            "CREATE TABLE posts (
-                 id int PRIMARY KEY,
-                 author_id int,
-                 FOREIGN KEY (author_id) REFERENCES auth.users (id) ON UPDATE CASCADE,
-                 editor_id int REFERENCES auth.users (id) ON UPDATE RESTRICT
-             )",
-        )
-        .unwrap_err();
-    assert_eq!(update_error.sqlstate, "0A000");
+    // THEN: the table constraint, which is older, sets the default first,
+    // and the key of the column finds no row of user 1.
+    assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|2");
 }
 
 #[turso_macros::test]
-fn create_table_accepts_a_column_reference_after_a_table_foreign_key_without_conflicting_actions(
-    db: TempDatabase,
-) {
+fn create_table_accepts_a_column_reference_after_a_table_foreign_key(db: TempDatabase) {
     // GIVEN: a schema `auth` with a table of users.
     let conn = connect_with_foreign_keys(&db);
     conn.execute(
@@ -568,8 +532,8 @@ fn create_table_accepts_a_column_reference_after_a_table_foreign_key_without_con
     .unwrap();
 
     // WHEN: a table writes `FOREIGN KEY ... REFERENCES auth.users` before a
-    // column with `REFERENCES auth.users`, and moving the column key ahead
-    // does not change the outcome (NO ACTION, or RESTRICT before CASCADE).
+    // column with `REFERENCES auth.users` (NO ACTION, CASCADE, or RESTRICT
+    // before CASCADE).
     conn.execute(
         "CREATE TABLE edges (
              src int,
@@ -609,6 +573,72 @@ fn create_table_accepts_a_column_reference_after_a_table_foreign_key_without_con
     conn.execute("DELETE FROM edges").unwrap();
     conn.execute("DELETE FROM auth.users WHERE id = 2").unwrap();
     assert_eq!(rows(&conn, "SELECT count(*) FROM messages"), "0");
+}
+
+#[turso_macros::test]
+fn create_table_refuses_a_column_restrict_after_a_table_foreign_key_action(db: TempDatabase) {
+    // GIVEN: users in schema `auth` and teams in `public`.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.users (id int PRIMARY KEY);
+         CREATE TABLE teams (id int PRIMARY KEY);",
+    )
+    .unwrap();
+
+    // WHEN: a table writes a `FOREIGN KEY` constraint with CASCADE before a
+    // column whose `REFERENCES` clause names the same table with RESTRICT for
+    // the same event. PostgreSQL applies the CASCADE first, and RESTRICT then
+    // finds no child row. tursopg checks RESTRICT before all actions. The
+    // last table names `teams` once with its schema and once without.
+    let delete_error = conn
+        .execute(
+            "CREATE TABLE memberships (
+                 id int PRIMARY KEY,
+                 owner_id int,
+                 FOREIGN KEY (owner_id) REFERENCES auth.users (id) ON DELETE CASCADE,
+                 member_id int REFERENCES auth.users (id) ON DELETE RESTRICT
+             )",
+        )
+        .unwrap_err();
+    let update_error = conn
+        .execute(
+            "CREATE TABLE posts (
+                 id int PRIMARY KEY,
+                 FOREIGN KEY (author_id) REFERENCES auth.users (id) ON UPDATE CASCADE,
+                 author_id int REFERENCES auth.users (id) ON UPDATE RESTRICT
+             )",
+        )
+        .unwrap_err();
+    let qualified_error = conn
+        .execute(
+            "CREATE TABLE players (
+                 id int PRIMARY KEY,
+                 FOREIGN KEY (team_id) REFERENCES public.teams (id) ON DELETE CASCADE,
+                 team_id int REFERENCES teams (id) ON DELETE RESTRICT
+             )",
+        )
+        .unwrap_err();
+
+    // THEN: tursopg refuses the statements as not supported, naming the
+    // parent table without the internal name of its schema, and does not
+    // create the tables.
+    assert_eq!(delete_error.sqlstate, "0A000");
+    assert!(
+        delete_error.message.contains("\"users\"") && !delete_error.message.contains("__turso_ns"),
+        "unexpected message: {}",
+        delete_error.message
+    );
+    assert_eq!(update_error.sqlstate, "0A000");
+    assert_eq!(qualified_error.sqlstate, "0A000");
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_class
+             WHERE relname IN ('memberships', 'posts', 'players')"
+        ),
+        "0"
+    );
 }
 
 // D-54: ON UPDATE RESTRICT after the ON UPDATE CASCADE of the same child row
