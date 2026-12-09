@@ -121,13 +121,21 @@ impl TriggerRow {
     }
 }
 
-/// The parameters of one NEW or OLD row.
-#[derive(Debug)]
-struct RowParams<'a> {
-    /// The parent registers of the row: one per column, then the rowid.
-    registers: &'a [usize],
-    /// For each register, the assigned 1-based parameter index, or None if unreferenced.
-    params: Vec<Option<NonZero<usize>>>,
+/// The value of the NEW or OLD row that a parameter of a trigger program reads.
+#[derive(Debug, Clone, Copy)]
+struct TriggerParam {
+    row: TriggerRow,
+    /// The column, or the number of columns for the rowid.
+    slot: usize,
+}
+
+impl TriggerParam {
+    /// The register that holds the value of the parameter at a firing with
+    /// `ctx`.
+    fn register(self, ctx: &TriggerContext) -> usize {
+        ctx.row_registers(self.row)
+            .expect("a parameter reads a row that the firing has")[self.slot]
+    }
 }
 
 /// Allocates parameter indices on demand for NEW/OLD column references.
@@ -135,25 +143,25 @@ struct RowParams<'a> {
 /// so `Insn::Program` maps K caller registers (referenced columns), not N (all
 /// columns).
 #[derive(Debug)]
-struct ParamAllocator<'a> {
-    new: Option<RowParams<'a>>,
-    old: Option<RowParams<'a>>,
-    /// The parent register that each parameter reads, in parameter order.
-    param_registers: Vec<usize>,
+struct ParamAllocator {
+    /// For each value of the NEW row (one per column, then the rowid), the
+    /// assigned 1-based parameter index, or None if unreferenced. None when
+    /// the trigger has no NEW row.
+    new: Option<Vec<Option<NonZero<usize>>>>,
+    /// The same for the OLD row.
+    old: Option<Vec<Option<NonZero<usize>>>>,
+    /// The value that each parameter reads, in parameter order.
+    params: Vec<TriggerParam>,
 }
 
-impl<'a> ParamAllocator<'a> {
-    fn new(ctx: &'a TriggerContext) -> Self {
-        let row_params = |registers: Option<&'a [usize]>| {
-            registers.map(|registers| RowParams {
-                registers,
-                params: vec![None; registers.len()],
-            })
-        };
+impl ParamAllocator {
+    fn new(ctx: &TriggerContext) -> Self {
+        let row_params =
+            |registers: Option<&[usize]>| registers.map(|registers| vec![None; registers.len()]);
         Self {
             new: row_params(ctx.row_registers(TriggerRow::New)),
             old: row_params(ctx.row_registers(TriggerRow::Old)),
-            param_registers: Vec::new(),
+            params: Vec::new(),
         }
     }
 
@@ -172,19 +180,19 @@ impl<'a> ParamAllocator<'a> {
             TriggerRow::Old => self.old.as_mut(),
         }
         .expect("trigger row parameters must be provided");
-        let slot = column.unwrap_or(row_params.registers.len() - 1);
-        *row_params.params[slot].get_or_insert_with(|| {
-            self.param_registers.push(row_params.registers[slot]);
-            NonZero::new(self.param_registers.len()).unwrap()
+        let slot = column.unwrap_or(row_params.len() - 1);
+        *row_params[slot].get_or_insert_with(|| {
+            self.params.push(TriggerParam { row, slot });
+            NonZero::new(self.params.len()).unwrap()
         })
     }
 }
 
 /// Context for compiling trigger subprograms - maps NEW/OLD to parameter indices
 #[derive(Debug)]
-struct TriggerSubprogramContext<'a> {
+struct TriggerSubprogramContext {
     /// Sparse parameter allocator (allocates on demand during AST rewrite)
-    param_alloc: RefCell<ParamAllocator<'a>>,
+    param_alloc: RefCell<ParamAllocator>,
     table: Arc<BTreeTable>,
     /// The custom type of each column. NEW and OLD parameters hold decoded
     /// values, so they say which custom type they hold.
@@ -557,37 +565,42 @@ fn execute_trigger_commands(
             name: trigger.name.clone(),
         });
         for command in trigger.commands.iter() {
-            if let Some((column, value)) =
-                trigger_assignment(command, resolver.catalog.dialect.as_ref())
-            {
-                // As for a SELECT, the builder records the function calls and
-                // RAISE(ABORT) expressions of the value that may abort.
-                subprogram_builder.set_may_abort(false);
-                emit_trigger_assignment(
-                    &column,
-                    value,
-                    &subprogram_ctx,
-                    &resolver,
-                    &mut subprogram_builder,
-                    connection,
-                )?;
-                body_may_abort |= subprogram_builder.may_abort();
-                continue;
-            }
-            let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
-            // The translation of an INSERT, UPDATE or DELETE sets the flag from
-            // its own analysis, or keeps this conservative value. A SELECT
-            // does not set it: it may abort only through the function calls
-            // and RAISE(ABORT) expressions that the builder records itself.
-            subprogram_builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
-            translate_inner(
-                stmt,
-                &mut resolver,
-                &mut subprogram_builder,
-                connection,
-                "trigger subprogram",
-                &BindScope::default(),
+            let rewritten = rewrite_trigger_command(
+                command,
+                &subprogram_ctx,
+                resolver.catalog.dialect.as_ref(),
             )?;
+            match rewritten {
+                SubprogramCommand::Statement(stmt) => {
+                    // The translation of an INSERT, UPDATE or DELETE sets the
+                    // flag from its own analysis, or keeps this conservative
+                    // value. A SELECT does not set it: it may abort only
+                    // through the function calls and RAISE(ABORT) expressions
+                    // that the builder records itself.
+                    subprogram_builder
+                        .set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
+                    translate_inner(
+                        stmt,
+                        &mut resolver,
+                        &mut subprogram_builder,
+                        connection,
+                        "trigger subprogram",
+                        &BindScope::default(),
+                    )?;
+                }
+                SubprogramCommand::Assignment(assignment) => {
+                    // As for a SELECT, the builder records the function calls
+                    // and RAISE(ABORT) expressions of the value that may abort.
+                    subprogram_builder.set_may_abort(false);
+                    emit_trigger_assignment(
+                        assignment,
+                        &subprogram_ctx.table,
+                        &resolver,
+                        &mut subprogram_builder,
+                        connection,
+                    )?;
+                }
+            }
             body_may_abort |= subprogram_builder.may_abort();
             if matches!(
                 command,
@@ -608,10 +621,25 @@ fn execute_trigger_commands(
     emit_trigger_program_call(
         program,
         &subprogram_ctx,
+        ctx,
         built_subprogram,
         ignore_jump_target,
     )?;
     Ok(true)
+}
+
+/// Rewrites `command` of a trigger body for the trigger program of `ctx`. It
+/// allocates the parameters that the command reads.
+fn rewrite_trigger_command(
+    command: &ast::TriggerCmd,
+    ctx: &TriggerSubprogramContext,
+    dialect: &dyn Dialect,
+) -> Result<SubprogramCommand> {
+    match trigger_assignment(command, dialect) {
+        Some((column, value)) => trigger_assignment_for_subprogram(&column, value, ctx)
+            .map(SubprogramCommand::Assignment),
+        None => trigger_cmd_to_stmt_for_subprogram(command, ctx).map(SubprogramCommand::Statement),
+    }
 }
 
 /// The columns of `table` that the commands of `triggers` assign to NEW.
@@ -672,20 +700,33 @@ pub(crate) fn trigger_assignment<'a>(
     Some((ast::Name::exact(sanitize_string(column)), value))
 }
 
-/// Emits `NEW.column := value` of a trigger body, for
-/// [execute_trigger_commands]. It computes `value` into a register of the
-/// program, as a SELECT computes a scalar subquery, so the value can have
-/// subqueries, and converts it to the type of the column. Then it copies the
-/// value into the register of the caller that holds the column. A later read
-/// of the column in the program reads that register, so it sees the new value.
-fn emit_trigger_assignment(
+/// A command of a trigger body, rewritten for the trigger program.
+enum SubprogramCommand {
+    /// An INSERT, UPDATE, DELETE or SELECT statement.
+    Statement(Box<ast::Stmt>),
+    /// An assignment to a column of NEW (see [trigger_assignment]).
+    Assignment(NewAssignment),
+}
+
+/// `NEW.column := value` of a trigger body, rewritten for the trigger
+/// program.
+struct NewAssignment {
+    /// The index of the column in the table of the trigger.
+    column: usize,
+    /// The parameter of the trigger program that holds the column.
+    parameter: NonZero<usize>,
+    /// `SELECT value`, which reads NEW and OLD through parameters.
+    select: Box<ast::Select>,
+}
+
+/// Rewrites `NEW.column := value` of a trigger body for the trigger program
+/// of `ctx`. It allocates the parameter of the column, and the parameters
+/// that `value` reads.
+fn trigger_assignment_for_subprogram(
     column: &ast::Name,
-    value: &ast::Expr,
+    value: &Expr,
     ctx: &TriggerSubprogramContext,
-    resolver: &Resolver,
-    program: &mut ProgramBuilder,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
+) -> Result<NewAssignment> {
     let (index, _) = assigned_column(&ctx.table, column)?;
     let parameter = {
         let mut param_alloc = ctx.param_alloc.borrow_mut();
@@ -694,7 +735,7 @@ fn emit_trigger_assignment(
         }
         param_alloc.param(TriggerRow::New, Some(index))
     };
-    let mut select = ast::Select {
+    let mut select = Box::new(ast::Select {
         with: None,
         body: ast::SelectBody {
             select: ast::OneSelect::Select {
@@ -709,14 +750,40 @@ fn emit_trigger_assignment(
         },
         order_by: vec![],
         limit: None,
-    };
+    });
     rewrite_expressions_in_select_for_subprogram(&mut select, ctx)?;
+    Ok(NewAssignment {
+        column: index,
+        parameter,
+        select,
+    })
+}
+
+/// Emits an assignment to NEW of a trigger body, for
+/// [execute_trigger_commands]. It computes the value into a
+/// register of the program, as a SELECT computes a scalar subquery, so the
+/// value can have subqueries, and converts it to the type of the column of
+/// `table`. Then it copies the value into the register of the caller that
+/// holds the column. A later read of the column in the program reads that
+/// register, so it sees the new value.
+fn emit_trigger_assignment(
+    assignment: NewAssignment,
+    table: &Arc<BTreeTable>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    let NewAssignment {
+        column,
+        parameter,
+        select,
+    } = assignment;
     // The statement converts the row that NEW reads to the column types
     // before the triggers run. PostgreSQL converts an assigned value at the
     // assignment, so NEW keeps values of the column types.
-    let value_reg = emit_converted_value(program, resolver, &ctx.table, index, |program, reg| {
+    let value_reg = emit_converted_value(program, resolver, table, column, |program, reg| {
         translate_select(
-            select,
+            *select,
             resolver,
             program,
             QueryDestination::RowValueSubqueryResult {
@@ -767,15 +834,20 @@ pub(crate) fn assigned_column<'a>(
 fn emit_trigger_program_call(
     program: &mut ProgramBuilder,
     subprogram_ctx: &TriggerSubprogramContext,
+    ctx: &TriggerContext,
     built_subprogram: crate::Program,
     ignore_jump_target: BranchOffset,
 ) -> Result<()> {
-    // Each parameter reads the parent register that the allocator recorded for it.
-    let param_registers =
-        std::mem::take(&mut subprogram_ctx.param_alloc.borrow_mut().param_registers);
-
+    // Each parameter reads the register of its value at this firing.
+    let param_registers = subprogram_ctx
+        .param_alloc
+        .borrow()
+        .params
+        .iter()
+        .map(|param| param.register(ctx))
+        .collect();
     program.emit_insn(Insn::Program {
-        param_registers: param_registers.into(),
+        param_registers,
         program: Subprogram::PreparedProgram(built_subprogram.prepared().clone()),
         ignore_jump_target,
     });
