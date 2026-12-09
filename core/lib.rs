@@ -299,7 +299,7 @@ pub enum TempStore {
 #[derive(Debug, AtomicEnum, Clone, Copy, PartialEq, Eq, Default)]
 pub enum IsolationLevel {
     /// Snapshot isolation (SI): reads see the snapshot at the begin timestamp, and
-    /// COMMIT checks only the write set.
+    /// COMMIT checks the write set and the reads of foreign key checks.
     #[default]
     Snapshot = 0,
     Serializable = 1,

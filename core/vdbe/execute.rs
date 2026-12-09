@@ -5385,7 +5385,8 @@ pub fn op_transaction_inner(
     }
 }
 
-/// A write in a SERIALIZABLE transaction needs the check at COMMIT, which a later change adds. Until then, refuse it.
+/// COMMIT checks the reads of a SERIALIZABLE transaction, but the tests of that check come in a
+/// later change. Until then, refuse a write in such a transaction.
 fn refuse_serializable_write(mv_store: &MvStore, connection: &Connection, db: usize) -> Result<()> {
     let Some((tx_id, TransactionMode::Concurrent)) = connection.get_mv_tx_for_db(db) else {
         return Ok(());

@@ -185,6 +185,7 @@ When COMMIT is issued, Turso checks whether any other transaction has modified t
 
 - If there is no conflict, the transaction commits successfully.
 - If a write-write conflict is detected, the COMMIT fails and the transaction must be rolled back and retried.
+- With `PRAGMA foreign_keys = ON`, COMMIT also checks the reads of foreign key checks. See [Foreign Keys](#foreign-keys).
 
 This provides **snapshot isolation**: each transaction sees a consistent view of the database as of its first statement, without blocking other writers.
 
@@ -222,6 +223,15 @@ COMMIT;  -- fails: write-write conflict detected
 ROLLBACK;
 -- Retry the transaction from BEGIN CONCURRENT
 ```
+
+### Foreign Keys
+
+With `PRAGMA foreign_keys = ON`, a foreign key check in a BEGIN CONCURRENT transaction reads the parent or the child rows in the snapshot of the transaction. COMMIT checks these reads again. If another transaction made a change after the snapshot that changes the result of a check, and that transaction started its COMMIT first, COMMIT fails with `could not serialize access due to read/write dependencies among transactions` and the transaction is rolled back. Retry it from BEGIN CONCURRENT. Through the SDKs the error code is `SQLITE_BUSY_SNAPSHOT`, and the PostgreSQL frontend returns SQLSTATE `40001`. This applies at each isolation level.
+
+For example, a child insert fails at COMMIT when another transaction deleted the parent after the snapshot, and a parent delete fails at COMMIT when another transaction inserted a child of the parent after the snapshot. Without this check, both transactions commit and the child row has no parent.
+
+- The check of a parent asks only whether the parent key exists. An update of other columns of the parent does not make a child insert fail, and two transactions that insert children of the same parent both commit.
+- A parent delete, or an update of a parent key, finds the children through an index on the foreign key columns of the child table. Without such an index, it reads the whole child table, and then each child insert, update or delete that another transaction commits during the transaction makes it fail. Create an index on the foreign key columns of the child table, as SQLite also advises.
 
 ## See Also
 

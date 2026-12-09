@@ -10,6 +10,7 @@ mod group_commit;
 mod hermitage;
 mod logical_log;
 mod persistence;
+mod serializable;
 mod store;
 mod test_db;
 mod transactions;
