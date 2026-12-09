@@ -7,6 +7,7 @@
 
 mod arithmetic;
 mod calendar;
+mod formatting;
 mod functions;
 mod input;
 pub(super) mod interval;
