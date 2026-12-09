@@ -1298,6 +1298,10 @@ impl BTreeCursor {
         Self::new_with_index_info(pager, root_page, num_columns, None)
     }
 
+    // Inlined, so that `new_boxed_with_index_info` writes the fields into its
+    // allocation. A call builds the cursor (1544 bytes) on the stack, and the
+    // cursor is then copied into the allocation.
+    #[inline(always)]
     fn new_with_index_info(
         pager: Arc<Pager>,
         root_page: i64,
