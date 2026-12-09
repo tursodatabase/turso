@@ -3,7 +3,7 @@ use crate::ext::VfsMod;
 use crate::io::clock::{Clock, DefaultClock, MonotonicInstant, WallClockInstant};
 use crate::io::CompletionInner;
 use crate::sync::Arc;
-use crate::{LimboError, Result};
+use crate::{CompletionError, LimboError, Result};
 use std::ffi::{c_void, CString};
 use std::ptr::NonNull;
 use turso_ext::{BufferRef, IOCallback, SendPtr, VfsFileImpl, VfsImpl};
@@ -27,7 +27,7 @@ impl IO for VfsMod {
         let vfs = unsafe { &*self.ctx };
         let file = unsafe { (vfs.open)(ctx, c_path.as_ptr(), flags.0, direct) };
         if file.is_null() {
-            return Err(LimboError::ExtensionError("File not found".to_string()));
+            return Err(CompletionError::IOError(std::io::ErrorKind::NotFound, "open").into());
         }
         Ok(Arc::new(turso_ext::VfsFileImpl::new(file, self.ctx)?))
     }
