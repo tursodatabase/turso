@@ -2351,6 +2351,12 @@ impl Pager {
         }
     }
 
+    /// Forget a read of the header page that a reset statement started and did
+    /// not finish. The next caller of `read_header_page` reads the page again.
+    pub(crate) fn reset_header_ref_state(&self) {
+        *self.header_ref_state.write() = HeaderRefState::Start;
+    }
+
     /// Set whether cache spilling is enabled.
     pub fn set_spill_enabled(&self, enabled: bool) {
         self.page_cache.write().set_spill_enabled(enabled);
