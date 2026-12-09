@@ -205,9 +205,9 @@ pub trait Dialect: Send + Sync + 'static {
     /// Returns the parsed command, if any, and the number of input bytes
     /// consumed. The engine uses the same method for initial preparation and
     /// re-preparation, so dialect-specific SQL remains valid after schema or
-    /// connection compilation state changes. Implementations must accept the
-    /// canonical SQLite text produced by the engine AST formatter because
-    /// engine-generated and AST-only statements use that representation.
+    /// connection compilation state changes. The text is in the syntax of
+    /// the dialect. The engine reads its own text, which is SQLite syntax in
+    /// every dialect, with [`Dialect::parse_internal`].
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)>;
 
     /// Parse the first statement in SQL that core keeps: the stored

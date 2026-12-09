@@ -1516,8 +1516,11 @@ mod tests {
                INSERT INTO other.items VALUES (19, 'São Paulo');"#,
         )
         .unwrap();
+        // The engine has triggers in the syntax of SQLite only.
         conn.inner()
-            .execute("CREATE TRIGGER items AFTER INSERT ON items BEGIN SELECT 1; END")
+            .prepare_sqlite("CREATE TRIGGER items AFTER INSERT ON items BEGIN SELECT 1; END")
+            .unwrap()
+            .run_ignore_rows()
             .unwrap();
         client
             .simple_query("SET search_path TO other, public")

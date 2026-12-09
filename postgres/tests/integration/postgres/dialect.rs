@@ -298,6 +298,34 @@ fn test_postgres_arithmetic_expression(db: TempDatabase) {
     assert_eq!(*result, 5);
 }
 
+/// The parser of PostgreSQL reads all the SQL text that the core API of a
+/// PostgreSQL database gets. Text that it refuses is an error: the parser of
+/// SQLite does not read it.
+#[turso_macros::test]
+fn core_api_refuses_sql_that_postgres_refuses(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a int PRIMARY KEY, b text)")
+        .unwrap();
+    for (sql, sqlstate) in [
+        // Not the syntax of PostgreSQL.
+        ("PRAGMA table_info(t)", "42601"),
+        ("SELECT 'a' GLOB 'a'", "42601"),
+        ("INSERT OR IGNORE INTO t VALUES (1, 'x')", "42601"),
+        // The second statement is not the syntax of PostgreSQL.
+        ("SELECT a FROM t; SELECT 'a' GLOB 'a'", "42601"),
+        // The syntax of PostgreSQL, but tursopg does not support it.
+        ("SELECT value FROM json_tree('[1]')", "0A000"),
+    ] {
+        let error = conn.inner().prepare(sql).unwrap_err();
+        assert_eq!(
+            turso_pg::ErrorReport::from(&error).sqlstate,
+            sqlstate,
+            "{sql}: {error}"
+        );
+    }
+    assert!(conn.inner().execute("PRAGMA table_info(t)").is_err());
+}
+
 /// Tests with the multi-process WAL. On Windows it needs an IO backend that
 /// these tests do not use.
 #[cfg(all(unix, target_pointer_width = "64"))]
@@ -878,7 +906,9 @@ fn checkpoint_keeps_the_table_index_and_sequence_of_a_schema(db: TempDatabase) {
     // The checkpoint moves the objects of the schema from the log into the
     // database file, which is where a reopened database reads them from.
     conn.inner()
-        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap()
+        .run_ignore_rows()
         .unwrap();
 
     let path = db.path.clone();
@@ -904,7 +934,10 @@ fn checkpoint_keeps_the_table_index_and_sequence_of_a_schema(db: TempDatabase) {
     );
     assert!(plan.contains("INDEX t_v"), "{plan}");
     assert_eq!(rows_of(&conn, "SELECT nextval('app.s')"), ["3"]);
-    let mut rows = conn.inner().prepare("PRAGMA integrity_check").unwrap();
+    let mut rows = conn
+        .inner()
+        .prepare_sqlite("PRAGMA integrity_check")
+        .unwrap();
     let StepResult::Row = rows.step().unwrap() else {
         panic!("expected a row");
     };

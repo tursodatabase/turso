@@ -165,7 +165,9 @@ fn roles_are_kept_after_checkpointing_and_reopening_an_mvcc_database() {
     let conn = db.connect_postgres();
     conn.execute("CREATE ROLE alice").unwrap();
     conn.inner()
-        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap()
+        .run_ignore_rows()
         .unwrap();
     conn.close().unwrap();
     drop(conn);
@@ -401,7 +403,9 @@ fn storage_stats_and_checkpoint_setting_work_after_set_role() {
     );
     superuser
         .inner()
-        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap()
+        .run_ignore_rows()
         .unwrap();
     let after_checkpoint = storage_stats(&db, &conn);
 
@@ -428,7 +432,7 @@ fn storage_stats_and_checkpoint_setting_work_after_set_role() {
         "PRAGMA freelist_count",
         "PRAGMA mvcc_checkpoint_threshold = -1",
     ] {
-        let error = conn.inner().prepare(sql).unwrap_err();
+        let error = conn.inner().prepare_sqlite(sql).unwrap_err();
         assert!(
             matches!(error, turso_core::LimboError::PermissionDenied(_)),
             "{sql}: {error}"

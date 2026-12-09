@@ -186,9 +186,12 @@ fn objects_of_a_namespace_survive_reopening_and_renaming(db: TempDatabase) {
     conn.execute("CREATE INDEX t_y ON app.t(y)").unwrap();
     conn.execute("CREATE VIEW app.v AS SELECT x FROM app.t")
         .unwrap();
-    conn.execute(
+    // The engine has triggers in the syntax of SQLite only.
+    conn.prepare_sqlite(
         "CREATE TRIGGER app.trg AFTER INSERT ON t BEGIN INSERT INTO t VALUES(new.x + 100, 'copy'); END",
     )
+    .unwrap()
+    .run_ignore_rows()
     .unwrap();
     conn.execute("INSERT INTO app.t VALUES(1, 'a')").unwrap();
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM app.t"), 2);
@@ -216,7 +219,10 @@ fn objects_of_a_namespace_survive_reopening_and_renaming(db: TempDatabase) {
         3
     );
     conn.execute("DROP INDEX app.t_y").unwrap();
-    conn.execute("DROP TRIGGER app.trg").unwrap();
+    conn.prepare_sqlite("DROP TRIGGER app.trg")
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
     conn.execute("DROP VIEW app.v").unwrap();
     conn.execute("DROP TABLE app.u").unwrap();
     assert_eq!(
@@ -262,7 +268,7 @@ fn pragma_table_info_finds_a_view_of_a_namespace_through_the_search_path(db: Tem
     conn.execute("CREATE TABLE t(x INTEGER, y TEXT); CREATE VIEW v AS SELECT x, y FROM t")
         .unwrap();
     let names = |sql: &str| -> Vec<String> {
-        let mut stmt = conn.prepare(sql).unwrap();
+        let mut stmt = conn.prepare_sqlite(sql).unwrap();
         stmt.run_collect_rows()
             .unwrap()
             .into_iter()
@@ -272,7 +278,7 @@ fn pragma_table_info_finds_a_view_of_a_namespace_through_the_search_path(db: Tem
     assert_eq!(names("PRAGMA table_info('v')"), ["x", "y"]);
     assert_eq!(names("PRAGMA table_info('t')"), ["x", "y"]);
     let mut stmt = conn
-        .prepare("SELECT name FROM pragma_table_info('v') ORDER BY cid")
+        .prepare_sqlite("SELECT name FROM pragma_table_info('v') ORDER BY cid")
         .unwrap();
     assert_eq!(
         stmt.run_collect_rows().unwrap(),

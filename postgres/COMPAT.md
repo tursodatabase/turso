@@ -44,9 +44,9 @@ The few remaining cases that are accepted without their full meaning are
 called out as "silently ignored" in the notes of the tables below.
 
 ATTACH and DETACH are statements of the SQLite frontend. PostgreSQL has no
-such statements: its schemas are in one database. A PostgreSQL connection
-rejects them with SQLSTATE 0A000, in SQL and in the connection API, also when
-the experimental attach option is on.
+such statements: its schemas are in one database. As SQL they are a syntax
+error with SQLSTATE 42601, as in PostgreSQL. The connection API rejects them
+with SQLSTATE 0A000, also when the experimental attach option is on.
 
 ## Core SQL baseline
 

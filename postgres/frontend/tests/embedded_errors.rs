@@ -1446,7 +1446,12 @@ fn a_foreign_key_error_undoes_the_statement_and_keeps_the_transaction() {
         conn.execute("INSERT INTO child VALUES (1, 1)").unwrap();
         conn.execute("BEGIN").unwrap();
         conn.execute("INSERT INTO parent VALUES (7)").unwrap();
-        let error = conn.execute(sql).unwrap_err();
+        // The conflict clauses are in the syntax of SQLite only.
+        let error = conn
+            .prepare_sqlite(sql)
+            .unwrap()
+            .run_ignore_rows()
+            .unwrap_err();
         assert_eq!(ErrorReport::from(&error).sqlstate, "23503", "{sql}");
         assert!(
             matches!(error, LimboError::ConstraintViolation(_)),
@@ -1828,7 +1833,9 @@ fn copy_text_encoding_returns_one_record_per_row() {
         .unwrap();
     update.run_ignore_rows().unwrap();
     conn.inner()
-        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .prepare_sqlite("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap()
+        .run_ignore_rows()
         .unwrap();
     conn.inner().get_pager().clear_page_cache(false);
     let mut stmt = conn.prepare("COPY t TO STDOUT").unwrap();
