@@ -315,3 +315,32 @@ fn exists_with_a_typed_comparison_becomes_a_semi_join() {
         "{program:#?}"
     );
 }
+
+/// The typer types IS NULL, IS NOT NULL, NOT, AND and OR, so strict typing
+/// runs them.
+#[test]
+fn strict_typing_runs_null_tests_and_bool_exprs() {
+    let strict = connect_with(TypingMode::Strict);
+    for sql in [
+        "SELECT n FROM t WHERE n IS NULL",
+        "SELECT n FROM t WHERE n + 1 IS NOT NULL",
+        "SELECT n FROM t WHERE NOT (n < 2)",
+        "SELECT n FROM t WHERE n > 1 AND n < 5 OR n IS NULL",
+    ] {
+        strict
+            .execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    // NOT of an integer is not boolean, so the typer doesn't type it.
+    let error = strict.execute("SELECT NOT n FROM t").unwrap_err();
+    assert!(error.to_string().contains("NotBoolean"), "{error}");
+}
+
+/// IS UNKNOWN (BooleanTest) takes a boolean argument. The typer has no rule
+/// for it, so strict typing refuses it for an integer.
+#[test]
+fn strict_typing_does_not_type_is_unknown_as_is_null() {
+    let strict = connect_with(TypingMode::Strict);
+    let error = strict.execute("SELECT n IS UNKNOWN FROM t").unwrap_err();
+    assert_eq!(error.sqlstate, "0A000", "{error:?}");
+}

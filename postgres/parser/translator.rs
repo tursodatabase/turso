@@ -4266,8 +4266,19 @@ impl PostgreSQLTranslator {
                         ast::Operator::IsNot,
                         Box::new(ast::Expr::Literal(ast::Literal::False)),
                     )),
-                    Ok(BoolTestType::IsUnknown) => Ok(ast::Expr::IsNull(Box::new(expr))),
-                    Ok(BoolTestType::IsNotUnknown) => Ok(ast::Expr::NotNull(Box::new(expr))),
+                    // IS UNKNOWN is a BooleanTest, which takes a boolean
+                    // argument, so it becomes `IS NULL` as IS TRUE becomes
+                    // `IS TRUE`, and not the NullTest node IsNull.
+                    Ok(BoolTestType::IsUnknown) => Ok(ast::Expr::Binary(
+                        Box::new(expr),
+                        ast::Operator::Is,
+                        Box::new(ast::Expr::Literal(ast::Literal::Null)),
+                    )),
+                    Ok(BoolTestType::IsNotUnknown) => Ok(ast::Expr::Binary(
+                        Box::new(expr),
+                        ast::Operator::IsNot,
+                        Box::new(ast::Expr::Literal(ast::Literal::Null)),
+                    )),
                     _ => Err(ParseError::internal_error(
                         "BooleanTest: unsupported test type",
                     )),
@@ -13539,8 +13550,8 @@ mod tests {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
                 assert!(
-                    matches!(&**w, ast::Expr::IsNull(_)),
-                    "IS UNKNOWN should map to IS NULL"
+                    matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)),
+                    "IS UNKNOWN is a boolean test, as IS TRUE is"
                 );
             }
         }
