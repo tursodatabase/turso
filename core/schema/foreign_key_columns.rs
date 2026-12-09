@@ -77,8 +77,10 @@ pub enum KeyColumnComparison {
     /// column compare.
     Converted {
         conversion: ForeignKeyConversion,
-        /// The collation of the child key column, which compares a value
-        /// converted to the child type.
+        /// The collation of the child key column. A value converted to the
+        /// child type compares with this collation, not with the collation of
+        /// the parent column: a PostgreSQL bpchar ignores the spaces at its
+        /// end, and the text that it references does not.
         child_collation: CollationSeq,
     },
 }
