@@ -218,8 +218,35 @@ fn parse_error(error: pg_query::Error) -> ParseError {
         pg_query::Error::Parse(message) if is_reserved_role_name_error(message) => {
             ParseError::sqlstate(sqlstate::SQLSTATE_RESERVED_NAME, message.clone())
         }
+        _ if is_stack_depth_error(&error) => stack_depth_limit_exceeded(),
         _ => ParseError::PgQuery(error.into()),
     }
+}
+
+/// Whether pg_query stopped because the parse tree is too deep for the stack
+/// that is left. libpg_query checks the stack when it writes the tree, and
+/// the vendored prost checks it when it reads the tree.
+pub(crate) fn is_stack_depth_error(error: &pg_query::Error) -> bool {
+    match error {
+        pg_query::Error::Parse(message) => message == "stack depth limit exceeded",
+        // The message of a prost error ends with the description of the error.
+        pg_query::Error::Decode(error) => {
+            let message = error.to_string();
+            message.ends_with("stack depth limit exceeded")
+                || message.ends_with("recursion limit reached")
+        }
+        _ => false,
+    }
+}
+
+/// PostgreSQL's error for a statement that is nested too deeply for the stack.
+/// PostgreSQL adds a hint to increase max_stack_depth, which Turso does not
+/// have, so the error has no hint.
+pub fn stack_depth_limit_exceeded() -> ParseError {
+    ParseError::sqlstate(
+        sqlstate::SQLSTATE_STATEMENT_TOO_COMPLEX,
+        "stack depth limit exceeded",
+    )
 }
 
 /// Whether the message is PostgreSQL's error for a role name that the

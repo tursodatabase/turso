@@ -335,6 +335,9 @@ fn function_body<'a>(
 
 fn parse_body(body: &str) -> Result<pg_query::ParseResult, ParseError> {
     pg_query::parse(body, pg_query::ParserOptions::DEFAULT).map_err(|error| {
+        if crate::is_stack_depth_error(&error) {
+            return crate::stack_depth_limit_exceeded();
+        }
         ParseError::sqlstate(
             SQLSTATE_SYNTAX_ERROR,
             match error {
