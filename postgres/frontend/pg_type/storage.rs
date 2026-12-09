@@ -47,13 +47,7 @@ pub(crate) fn create(
         Some(oid) => oid,
         None => crate::oids::emit_allocate_oid(program, ctx)?,
     };
-    let array = if ty.enum_oid_reg.is_some() {
-        crate::oids::emit_allocate_oid(program, ctx)?
-    } else {
-        let reg = program.alloc_register();
-        program.emit_int(0, reg);
-        reg
-    };
+    let array = crate::oids::emit_allocate_oid(program, ctx)?;
     let writer = writer(program, ctx)?;
     for (index, values) in user_type_rows(
         ctx.schema,
@@ -310,10 +304,7 @@ pub(crate) fn definitions(rows: &turso_core::schema::TypeCatalogRows) -> Result<
                     let ty = super::built_in_type(base).ok_or_else(|| {
                         LimboError::Corrupt(format!("domain {name} has unknown base type {base}"))
                     })?;
-                    turso_pg_parser::translator::map_pg_type(ty.row.typname, &[]).map_or_else(
-                        || ty.support.name().to_string(),
-                        |mapping| mapping.type_name,
-                    )
+                    ty.support.name().to_string()
                 };
                 let mut sql = format!("CREATE DOMAIN {name} AS {base}");
                 if let Some(default) = row.get(30).and_then(Value::to_text) {

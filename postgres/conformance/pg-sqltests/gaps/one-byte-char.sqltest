@@ -17,7 +17,6 @@ expect error {
     type "CHAR" does not exist
 }
 
-@compat-gap "type:char"
 test quoted-uppercase-char-is-not-a-column-type {
     CREATE TABLE t (c "CHAR");
     SELECT count(*) FROM t;
@@ -26,9 +25,7 @@ test quoted-uppercase-char-is-not-a-column-type {
 expect error {
     type "CHAR" does not exist
 }
-expect @tursopg {
-    0
-}
+
 
 @compat-gap "type:char"
 test char-regex {

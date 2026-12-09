@@ -72,7 +72,9 @@ from the PostgreSQL catalog data in the running binary. A type with no supported
 array has zero in `typarray`. A database stores its user-created types and
 domains in `pg_type`, enum labels in `pg_enum`, and domain checks in
 `pg_constraint`. Creating a type allocates its OID. Dropping and recreating
-a type with the same name gives it a new OID.
+a type with the same name gives it a new OID. Column declarations resolve
+type names through `pg_type` in search-path order. A schema-qualified type
+name must exist in that schema.
 
 `pg_catalog.pg_description` has the 3,675 built-in comments of PostgreSQL 18,
 which come from the running binary and are not stored in the database file,

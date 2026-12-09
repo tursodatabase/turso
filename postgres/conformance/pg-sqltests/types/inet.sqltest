@@ -497,9 +497,9 @@ test inet-array-column {
 expect {
     {10.0.0.1,::1}|::1/128
 }
-@sqlstate 42601
+@sqlstate 0A000
 expect @tursopg error {
-    arrays of type inet are not supported
+    type "inet\[\]" is not supported
 }
 
 @compat-gap "function:concat"

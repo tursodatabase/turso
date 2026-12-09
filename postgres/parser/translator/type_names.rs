@@ -25,10 +25,14 @@ pub enum TypeResolution {
 type TypeResolver =
     Box<dyn Fn(Option<&str>, &str, TypeResolution) -> Result<Option<String>, ParseError>>;
 
+type ColumnResolver =
+    Box<dyn Fn(Option<&str>, &str, u32, &[i64]) -> Result<super::PgTypeMapping, ParseError>>;
+
 /// What the translator keeps to name the types of a statement by key.
 #[derive(Default)]
 pub(super) struct TypeNaming {
     resolver: Option<TypeResolver>,
+    column_resolver: Option<ColumnResolver>,
     splices: RefCell<BTreeMap<usize, String>>,
     written_keys: RefCell<BTreeMap<usize, String>>,
     source: Option<String>,
@@ -113,15 +117,73 @@ impl PostgreSQLTranslator {
         })
     }
 
-    pub(super) fn column_type_name(
+    pub fn with_column_resolver(
+        mut self,
+        resolve: impl Fn(Option<&str>, &str, u32, &[i64]) -> Result<super::PgTypeMapping, ParseError>
+            + 'static,
+    ) -> Self {
+        self.type_naming.column_resolver = Some(Box::new(resolve));
+        self
+    }
+
+    pub(super) fn column_type(
         &self,
-        col_def: &pg_query::protobuf::ColumnDef,
-    ) -> Result<String, ParseError> {
-        let type_name = col_def
+        col: &pg_query::protobuf::ColumnDef,
+    ) -> Result<(String, super::PgTypeMapping), ParseError> {
+        let ty = col
             .type_name
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("column missing type"))?;
-        Ok(self.read_type_name(type_name)?.sql_name())
+        let params = super::extract_integer_typmods(col)?;
+        self.declared_type(ty, &params)
+    }
+
+    pub(super) fn declared_type(
+        &self,
+        ty: &pg_query::protobuf::TypeName,
+        params: &[i64],
+    ) -> Result<(String, super::PgTypeMapping), ParseError> {
+        let (written, mapping) = if let Some(resolve) = &self.type_naming.column_resolver {
+            let parts = extract_key_columns(&ty.names)?;
+            let (schema, name) = match parts.as_slice() {
+                [name] => (None, name),
+                [schema, name] => (Some(schema.as_str()), name),
+                _ => return Err(ParseError::not_supported("cross-database type names")),
+            };
+            let dims = ty.array_bounds.len() as u32;
+            let mapping = resolve(schema, name, dims, params)?;
+            let user_type = is_mangled_name(&mapping.type_name);
+            if user_type {
+                if let Ok(location) = usize::try_from(ty.location) {
+                    let mut replacement = crate::quote_identifier(&mapping.type_name);
+                    if mapping.array_dimensions > dims {
+                        replacement.push_str("[]");
+                    }
+                    self.type_naming
+                        .splices
+                        .borrow_mut()
+                        .insert(location, replacement);
+                }
+            }
+            let written = if user_type {
+                mapping.type_name.clone()
+            } else {
+                format!("{name}{}", "[]".repeat(dims as usize))
+            };
+            (written, mapping)
+        } else {
+            let written = self.read_type_name(ty)?.sql_name();
+            let mapping = super::bootstrap_column_type(&written, params);
+            (written, mapping)
+        };
+        if !params.is_empty() && mapping.type_params.is_empty() {
+            return Err(self.type_modifier_error(
+                &written,
+                ParseError::not_supported(format!("a type modifier on {written}")),
+            ));
+        }
+        check_array_dimensions(mapping.array_dimensions)?;
+        Ok((written, mapping))
     }
 
     /// The offset of the name of the type that CREATE TYPE, CREATE DOMAIN or
@@ -173,7 +235,7 @@ impl PostgreSQLTranslator {
             self.type_naming
                 .splices
                 .borrow_mut()
-                .insert(location, key.clone());
+                .insert(location, crate::quote_identifier(&key));
         }
         Ok(key)
     }
@@ -451,12 +513,12 @@ mod tests {
 
     #[test]
     fn a_key_is_not_read_as_an_array_name() {
-        let mapping = crate::translator::map_pg_type("__turso_ns2_color", &[]).unwrap();
+        let mapping = crate::translator::bootstrap_column_type("__turso_ns2_color", &[]);
         assert_eq!(mapping.type_name, "__turso_ns2_color");
         assert_eq!(mapping.array_dimensions, 0);
-        let array = crate::translator::map_pg_type("_int4", &[]).unwrap();
+        let array = crate::translator::bootstrap_column_type("_int4", &[]);
         assert_eq!(array.array_dimensions, 1);
-        let keys = crate::translator::map_pg_type("__turso_ns2_color[][]", &[]).unwrap();
+        let keys = crate::translator::bootstrap_column_type("__turso_ns2_color[][]", &[]);
         assert_eq!(keys.type_name, "__turso_ns2_color");
         assert_eq!(keys.array_dimensions, 2);
     }

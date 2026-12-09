@@ -641,7 +641,12 @@ fn translate_statement<'a>(
     // The translator can ask about several constraint names. pg_constraint does
     // not change during the translation, so the session reads it only once.
     let constraint_rows = std::cell::OnceCell::new();
+    let column_conn = Arc::clone(&pg_conn.conn);
+    let columns = crate::pg_type::column::ColumnTypes::default();
     let translator = PostgreSQLTranslator::new()
+        .with_column_resolver(move |schema, name, dims, params| {
+            columns.resolve(&column_conn, schema, name, dims, params)
+        })
         .with_source_text(&sql)
         .with_type_resolver(move |schema, name, resolution| {
             crate::pg_type::resolve_user_type(&conn_for_types, schema, name, resolution)
@@ -2042,7 +2047,7 @@ fn splice_type_keys<'a>(sql: Cow<'a, str>, splices: &[(usize, String)]) -> Resul
     }
     let mut sql = sql.into_owned();
     for (location, key) in splices {
-        sql = turso_pg_parser::name_at(&sql, *location, key).map_err(sql_parse_error)?;
+        sql = turso_pg_parser::replace_name_at(&sql, *location, key).map_err(sql_parse_error)?;
     }
     Ok(Cow::Owned(sql))
 }

@@ -3223,18 +3223,17 @@ pub(crate) fn user_type_rows(
         default,
         Value::Null,
     ];
-    let mut rows = vec![row];
-    if is_enum {
-        let mut array_row = make_type_row(
-            turso_pg_catalog::PgType::by_oid(1007).expect("int4[] has a catalog row"),
-        );
-        array_row[0] = Value::from_i64(array);
-        array_row[1] = Value::build_text(format!("_{}", key.name()));
-        array_row[2] = Value::from_i64(namespace);
-        array_row[13] = Value::from_i64(oid);
-        rows.push(array_row);
+    let mut array_row =
+        make_type_row(turso_pg_catalog::PgType::by_oid(1007).expect("int4[] has a catalog row"));
+    array_row[0] = Value::from_i64(array);
+    array_row[1] = Value::build_text(format!("_{}", key.name()));
+    array_row[2] = Value::from_i64(namespace);
+    array_row[13] = Value::from_i64(oid);
+    if row[22].to_text() == Some("d") {
+        array_row[22] = row[22].clone();
     }
-    rows
+    array_row[28] = row[28].clone();
+    vec![row, array_row]
 }
 
 pub(crate) fn type_oids(schema: &Schema, name: &str) -> (i64, i64) {
@@ -6377,6 +6376,8 @@ mod tests {
                 conn.execute("CREATE DOMAIN positive AS integer CHECK (VALUE > 0)")
                     .unwrap();
                 conn.execute("CREATE TABLE t (m mood, n positive)").unwrap();
+                conn.execute("CREATE TABLE arr (m public._mood, n public._positive)")
+                    .unwrap();
                 conn.execute("CREATE INDEX t_m ON t(m)").unwrap();
                 conn.execute("INSERT INTO t VALUES ('sad', 1)").unwrap();
                 conn.execute("ALTER TYPE mood RENAME VALUE 'sad' TO 'blue'")
@@ -6399,6 +6400,8 @@ mod tests {
                 .type_registry()
                 .values()
                 .find(|ty| ty.display_name() == "mood")
+                .unwrap();
+            conn.execute("INSERT INTO arr VALUES (ARRAY['happy'::mood], ARRAY[1::positive])")
                 .unwrap();
             let catalog_oid = core
                 .prepare_engine_schema_statement("SELECT oid FROM pg_type WHERE typname = 'mood'")
@@ -6424,7 +6427,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 stored,
-                ["_mood", "mood", "positive"].map(|name| vec![Value::from_text(name)])
+                ["_mood", "_positive", "mood", "positive"].map(|name| vec![Value::from_text(name)])
             );
             assert!(conn.execute("INSERT INTO t VALUES ('happy', -1)").is_err());
             let mut stmt = conn

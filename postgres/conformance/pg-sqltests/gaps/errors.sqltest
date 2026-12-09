@@ -512,7 +512,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    unsupported PostgreSQL type: money
+    type "money" is not supported
 }
 
 test table-named-regproc-does-not-hide-the-type {

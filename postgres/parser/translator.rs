@@ -206,23 +206,6 @@ impl PostgreSQLTranslator {
         otherwise
     }
 
-    fn map_column_type(&self, pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
-        let mapping = map_pg_type(pg_type, typmods).ok_or_else(|| {
-            ParseError::sqlstate(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!("unsupported PostgreSQL type: {pg_type}"),
-            )
-        })?;
-        if !typmods.is_empty() && mapping.type_params.is_empty() {
-            return Err(self.type_modifier_error(
-                pg_type,
-                ParseError::not_supported(format!("a type modifier on {pg_type}")),
-            ));
-        }
-        check_array_dimensions(mapping.array_dimensions)?;
-        Ok(mapping)
-    }
-
     /// Translate an `ALTER TABLE ... ADD COLUMN` or `ADD CONSTRAINT` of a
     /// table with these generated columns.
     pub fn with_existing_generated_columns(mut self, columns: Vec<String>) -> Self {
@@ -996,12 +979,9 @@ impl PostgreSQLTranslator {
 
         reject_column_def_clauses(col_def)?;
         let name = col_def.colname.clone();
-        let pg_type = self.column_type_name(col_def)?;
-        let typmods = extract_integer_typmods(col_def)?;
+        let (pg_type, mapping) = self.column_type(col_def)?;
 
         let is_serial = is_serial_type(&pg_type);
-
-        let mapping = self.map_column_type(&pg_type, &typmods)?;
 
         // Serial does NOT imply PRIMARY KEY in PostgreSQL
         let mut is_primary_key = false;
@@ -1955,7 +1935,7 @@ impl PostgreSQLTranslator {
         let col_name = exact_name(&col_def.colname);
         reject_column_def_clauses(col_def)?;
 
-        let pg_type = self.column_type_name(col_def)?;
+        let (pg_type, mapping) = self.column_type(col_def)?;
         if is_serial_type(&pg_type) {
             let integer_type = match pg_type.to_uppercase().as_str() {
                 "SERIAL2" | "SMALLSERIAL" => "smallint",
@@ -1968,8 +1948,6 @@ impl PostgreSQLTranslator {
                 )),
             );
         }
-        let typmods = extract_integer_typmods(col_def)?;
-        let mapping = self.map_column_type(&pg_type, &typmods)?;
         let size = match mapping.type_params.as_slice() {
             [p, s] => Some(ast::TypeSize::TypeSize(
                 Box::new(ast::Expr::Literal(ast::Literal::Numeric(p.to_string()))),
@@ -4181,9 +4159,7 @@ impl PostgreSQLTranslator {
                 }
                 let mut type_name = cast_target_type(&written)?;
                 let modifiers = type_name_integer_typmods(pg_type_name)?;
-                let params = map_pg_type(&written.sql_name(), &modifiers)
-                    .map(|mapping| mapping.type_params)
-                    .unwrap_or_default();
+                let params = bootstrap_column_type(&written.sql_name(), &modifiers).type_params;
                 type_name.size = type_size_of_modifiers(&params);
                 Ok(ast::Expr::Cast {
                     expr,
@@ -6649,8 +6625,8 @@ impl PostgreSQLTranslator {
             .type_name
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE DOMAIN missing base type"))?;
-        let pg_type = self.read_type_name(type_name_node)?.sql_name();
         if !type_name_node.typmods.is_empty() {
+            let pg_type = self.read_type_name(type_name_node)?.sql_name();
             let error =
                 ParseError::not_supported(format!("a type modifier on {pg_type} in CREATE DOMAIN"));
             let error = if pg_type == "varchar" {
@@ -6674,10 +6650,13 @@ impl PostgreSQLTranslator {
                 "a non-binary COLLATE in CREATE DOMAIN",
             ));
         }
-        let base_type = match map_pg_type(&pg_type, &[]) {
-            Some(mapping) => mapping.type_name,
-            None => pg_type, // custom type or domain — pass through
-        };
+        let (_, base) = self.declared_type(type_name_node, &[])?;
+        if base.array_dimensions != 0 {
+            return Err(ParseError::not_supported(
+                "CREATE DOMAIN over an array type",
+            ));
+        }
+        let base_type = base.type_name;
 
         // Process constraints
         let mut default = None;
@@ -8094,114 +8073,70 @@ impl PgTypeMapping {
     }
 }
 
-/// PostgreSQL to Turso type mapping.
-/// Returns Turso custom type names (e.g. "boolean", "varchar(100)") when a
-/// Returns true if the given PG type name is a serial variant (auto-incrementing integer).
-/// Covers all PostgreSQL serial aliases: serial, serial2, serial4, serial8,
-/// smallserial, bigserial.
+/// Whether the column declaration also creates a sequence.
 fn is_serial_type(pg_type: &str) -> bool {
-    matches!(
-        pg_type.to_uppercase().as_str(),
-        "SERIAL" | "SERIAL2" | "SERIAL4" | "SERIAL8" | "SMALLSERIAL" | "BIGSERIAL"
-    )
+    serial_element(&pg_type.to_ascii_lowercase()).is_some()
 }
 
-/// built-in Turso type exists, otherwise returns the base SQLite type.
-/// For array types (e.g. `INTEGER[]`, `_int4`), returns the base scalar type
-/// with `array_dimensions > 0` so native Turso arrays are used.
-// FIXME(pg-catalog): This maps PostgreSQL type names to Turso or SQLite type names by hand. A pg_type lookup replaces this.
-pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
-    // Check for array types first
-    if pg_type.ends_with("[]") || (pg_type.starts_with('_') && !is_mangled_name(pg_type)) {
-        let (base, dims) = if pg_type.ends_with("[]") {
-            // Count and strip all trailing [] (handles text[][] etc.)
-            let trimmed = pg_type.trim_end_matches("[]");
-            let dims = (pg_type.len() - trimmed.len()) / 2;
-            (trimmed, dims as u32)
-        } else {
-            // Strip leading _ (PG internal array notation) → 1 dimension
-            (&pg_type[1..], 1u32)
+/// Column metadata needed by the translator, with modifiers interpreted by
+/// the implementation of the type's typmodin function.
+impl PgTypeMapping {
+    pub fn builtin(oid: u32, name: &str, dims: u32, params: &[i64]) -> Self {
+        // These registered engine types have a different spelling from typname.
+        let type_name = match oid {
+            16 => "boolean",
+            20 => "bigint",
+            21 => "smallint",
+            25 => "TEXT",
+            _ => name,
         };
-        // Recursively map the base type as a scalar
-        let scalar = map_pg_type(base, params)?;
-        return Some(PgTypeMapping {
-            type_name: scalar.type_name,
-            array_dimensions: scalar.array_dimensions + dims,
-            type_params: scalar.type_params,
-        });
+        let type_params = match (oid, params) {
+            (1700, [p]) => vec![*p, 0],
+            (1700, [p, s]) => vec![*p, *s],
+            (1042 | 1043, params) => params.to_vec(),
+            _ => vec![],
+        };
+        Self {
+            type_name: type_name.to_string(),
+            array_dimensions: dims,
+            type_params,
+        }
     }
+}
 
-    let type_name = match pg_type.to_uppercase().as_str() {
-        // Types with Turso custom type equivalents
-        "BOOLEAN" | "BOOL" => "boolean".into(),
-        "SMALLINT" | "INT2" => "smallint".into(),
-        "BIGINT" | "INT8" => "bigint".into(),
-        "UUID" => "uuid".into(),
-        "CHAR" => "char".into(),
-        "DATE" => "date".into(),
-        "TIME" => "time".into(),
-        "TIMESTAMP" => "timestamp".into(),
-        "TIMESTAMPTZ" => "timestamptz".into(),
-        "BYTEA" => "bytea".into(),
-        "INET" => "inet".into(),
-        "JSON" => "json".into(),
-        "JSONB" => "jsonb".into(),
+/// SQL grammar aliases that do not have a separate catalog row.
+pub fn serial_element(name: &str) -> Option<&'static str> {
+    match name {
+        "serial" | "serial4" => Some("int4"),
+        "smallserial" | "serial2" => Some("int2"),
+        "bigserial" | "serial8" => Some("int8"),
+        _ => None,
+    }
+}
 
-        // Parametric types — return base name + params separately
-        "VARCHAR" | "BPCHAR" => {
-            let name = if pg_type.eq_ignore_ascii_case("varchar") {
-                "varchar"
-            } else {
-                "bpchar"
-            };
-            return match params.first() {
-                Some(_) => Some(PgTypeMapping::with_params(name, params.to_vec())),
-                None => Some(PgTypeMapping::scalar(name)),
-            };
+/// Resolve stored DDL without a connection. User types in stored SQL already
+/// have namespace-qualified engine keys. pg_query normalizes SQL type aliases.
+fn bootstrap_column_type(pg_type: &str, params: &[i64]) -> PgTypeMapping {
+    let base = pg_type.trim_end_matches("[]");
+    let dims = ((pg_type.len() - base.len()) / 2) as u32;
+    if is_mangled_name(base) {
+        return PgTypeMapping::array(base, dims);
+    }
+    let name = serial_element(base).unwrap_or(base);
+    if let Some(row) = turso_pg_catalog::PG_TYPE
+        .iter()
+        .find(|row| row.typnamespace == 11 && row.typname == name)
+    {
+        if row.typelem != 0 {
+            if let Some(element) =
+                turso_pg_catalog::PgType::by_oid(row.typelem).filter(|e| e.typarray == row.oid)
+            {
+                return PgTypeMapping::builtin(element.oid, element.typname, dims + 1, params);
+            }
         }
-        "NUMERIC" | "DECIMAL" => {
-            return match params {
-                [p, s] => Some(PgTypeMapping::with_params("numeric", vec![*p, *s])),
-                [p] => Some(PgTypeMapping::with_params("numeric", vec![*p, 0])),
-                _ => Some(PgTypeMapping::scalar("numeric")),
-            };
-        }
-
-        "INTEGER" | "INT" | "INT4" | "SERIAL" | "SERIAL4" => "int4".into(),
-        "BIGSERIAL" | "SERIAL8" => "bigint".into(),
-        "SMALLSERIAL" | "SERIAL2" => "smallint".into(),
-
-        // Base types (no Turso custom type needed)
-        "REAL" | "FLOAT4" => "float4".into(),
-        "DOUBLE PRECISION" | "FLOAT8" => "float8".into(),
-        "TEXT" => "TEXT".into(),
-        "BLOB" => "BLOB".into(),
-
-        // Network types → custom types for proper PG wire OIDs
-        "CIDR" => "cidr".into(),
-        "MACADDR" => "macaddr".into(),
-        "MACADDR8" => "macaddr8".into(),
-        // tursopg has no type of its own for these, and a column stored as
-        // another type would have the wrong type.
-        "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" | "XML" | "TSVECTOR"
-        | "TSQUERY" | "MONEY" | "BIT" | "VARBIT" => return None,
-        "OID" => "oid".into(),
-        "NAME" => "name".into(),
-        "REGCLASS" => "regclass".into(),
-        "REGTYPE" => "regtype".into(),
-        "REGPROC" | "REGPROCEDURE" | "REGOPER" | "REGOPERATOR" | "REGCONFIG" | "REGDICTIONARY"
-        | "REGNAMESPACE" | "REGROLE" => return None,
-
-        // Unknown types pass through as-is (e.g. user-defined enums).
-        // The custom type system will validate at CREATE TABLE time.
-        _ => pg_type.to_lowercase(),
-    };
-
-    Some(PgTypeMapping {
-        type_name,
-        array_dimensions: 0,
-        type_params: vec![],
-    })
+        return PgTypeMapping::builtin(row.oid, row.typname, dims, params);
+    }
+    PgTypeMapping::array(if name == "blob" { "BLOB" } else { base }, dims)
 }
 
 /// Internal DDL plan for FK constraints — used during CREATE TABLE translation.
@@ -12141,71 +12076,72 @@ mod tests {
         let a = PgTypeMapping::array;
 
         // Base types (no Turso custom type)
-        assert_eq!(map_pg_type("INTEGER", no_params), Some(s("int4")));
-        assert_eq!(map_pg_type("SERIAL", no_params), Some(s("int4")));
-        assert_eq!(map_pg_type("REAL", no_params), Some(s("float4")));
-        assert_eq!(map_pg_type("FLOAT4", no_params), Some(s("float4")));
-        assert_eq!(map_pg_type("FLOAT8", no_params), Some(s("float8")));
-        assert_eq!(
-            map_pg_type("DOUBLE PRECISION", no_params),
-            Some(s("float8"))
-        );
-        assert_eq!(map_pg_type("TEXT", no_params), Some(s("TEXT")));
-        assert_eq!(map_pg_type("BLOB", no_params), Some(s("BLOB")));
+        assert_eq!(bootstrap_column_type("int4", no_params), s("int4"));
+        assert_eq!(bootstrap_column_type("serial", no_params), s("int4"));
+        assert_eq!(bootstrap_column_type("float4", no_params), s("float4"));
+        assert_eq!(bootstrap_column_type("float8", no_params), s("float8"));
+        assert_eq!(bootstrap_column_type("text", no_params), s("TEXT"));
+        assert_eq!(bootstrap_column_type("blob", no_params), s("BLOB"));
 
         // Turso custom type equivalents
-        assert_eq!(map_pg_type("BOOLEAN", no_params), Some(s("boolean")));
-        assert_eq!(map_pg_type("SMALLINT", no_params), Some(s("smallint")));
-        assert_eq!(map_pg_type("BIGINT", no_params), Some(s("bigint")));
-        assert_eq!(map_pg_type("UUID", no_params), Some(s("uuid")));
-        assert_eq!(map_pg_type("DATE", no_params), Some(s("date")));
-        assert_eq!(map_pg_type("TIME", no_params), Some(s("time")));
-        assert_eq!(map_pg_type("TIMESTAMP", no_params), Some(s("timestamp")));
+        assert_eq!(bootstrap_column_type("bool", no_params), s("boolean"));
+        assert_eq!(bootstrap_column_type("int2", no_params), s("smallint"));
+        assert_eq!(bootstrap_column_type("int8", no_params), s("bigint"));
+        assert_eq!(bootstrap_column_type("uuid", no_params), s("uuid"));
+        assert_eq!(bootstrap_column_type("date", no_params), s("date"));
+        assert_eq!(bootstrap_column_type("time", no_params), s("time"));
         assert_eq!(
-            map_pg_type("TIMESTAMPTZ", no_params),
-            Some(s("timestamptz"))
+            bootstrap_column_type("timestamp", no_params),
+            s("timestamp")
         );
-        assert_eq!(map_pg_type("BYTEA", no_params), Some(s("bytea")));
-        assert_eq!(map_pg_type("INET", no_params), Some(s("inet")));
-        assert_eq!(map_pg_type("JSON", no_params), Some(s("json")));
-        assert_eq!(map_pg_type("JSONB", no_params), Some(s("jsonb")));
+        assert_eq!(
+            bootstrap_column_type("timestamptz", no_params),
+            s("timestamptz")
+        );
+        assert_eq!(bootstrap_column_type("bytea", no_params), s("bytea"));
+        assert_eq!(bootstrap_column_type("inet", no_params), s("inet"));
+        assert_eq!(bootstrap_column_type("json", no_params), s("json"));
+        assert_eq!(bootstrap_column_type("jsonb", no_params), s("jsonb"));
 
         // Parametric types — base name + params separated
         assert_eq!(
-            map_pg_type("VARCHAR", &[100]),
-            Some(PgTypeMapping::with_params("varchar", vec![100]))
+            bootstrap_column_type("varchar", &[100]),
+            PgTypeMapping::with_params("varchar", vec![100])
         );
-        assert_eq!(map_pg_type("VARCHAR", no_params), Some(s("varchar")));
+        assert_eq!(bootstrap_column_type("varchar", no_params), s("varchar"));
         assert_eq!(
-            map_pg_type("NUMERIC", &[10, 2]),
-            Some(PgTypeMapping::with_params("numeric", vec![10, 2]))
+            bootstrap_column_type("numeric", &[10, 2]),
+            PgTypeMapping::with_params("numeric", vec![10, 2])
         );
         assert_eq!(
-            map_pg_type("NUMERIC", &[10]),
-            Some(PgTypeMapping::with_params("numeric", vec![10, 0]))
+            bootstrap_column_type("numeric", &[10]),
+            PgTypeMapping::with_params("numeric", vec![10, 0])
         );
-        assert_eq!(map_pg_type("NUMERIC", no_params), Some(s("numeric")));
+        assert_eq!(bootstrap_column_type("numeric", no_params), s("numeric"));
 
         // Network types → custom types
-        assert_eq!(map_pg_type("CIDR", no_params), Some(s("cidr")));
-        assert_eq!(map_pg_type("MACADDR", no_params), Some(s("macaddr")));
-        assert_eq!(map_pg_type("MACADDR8", no_params), Some(s("macaddr8")));
+        assert_eq!(bootstrap_column_type("cidr", no_params), s("cidr"));
+        assert_eq!(bootstrap_column_type("macaddr", no_params), s("macaddr"));
+        assert_eq!(bootstrap_column_type("macaddr8", no_params), s("macaddr8"));
 
         // Array types → base type + dimensions
-        assert_eq!(map_pg_type("INTEGER[]", no_params), Some(a("int4", 1)));
-        assert_eq!(map_pg_type("TEXT[]", no_params), Some(a("TEXT", 1)));
-        assert_eq!(map_pg_type("TEXT[][]", no_params), Some(a("TEXT", 2)));
-        assert_eq!(map_pg_type("BOOLEAN[]", no_params), Some(a("boolean", 1)));
-        assert_eq!(map_pg_type("BIGINT[]", no_params), Some(a("bigint", 1)));
-        assert_eq!(map_pg_type("VARCHAR[]", no_params), Some(a("varchar", 1)));
+        assert_eq!(bootstrap_column_type("int4[]", no_params), a("int4", 1));
+        assert_eq!(bootstrap_column_type("text[]", no_params), a("TEXT", 1));
+        assert_eq!(bootstrap_column_type("text[][]", no_params), a("TEXT", 2));
+        assert_eq!(bootstrap_column_type("bool[]", no_params), a("boolean", 1));
+        assert_eq!(bootstrap_column_type("int8[]", no_params), a("bigint", 1));
+        assert_eq!(
+            bootstrap_column_type("varchar[]", no_params),
+            a("varchar", 1)
+        );
         // PG internal array notation
-        assert_eq!(map_pg_type("_int4", no_params), Some(a("int4", 1)));
-        assert_eq!(map_pg_type("_text", no_params), Some(a("TEXT", 1)));
+        assert_eq!(bootstrap_column_type("_int4", no_params), a("int4", 1));
+        assert_eq!(bootstrap_column_type("_text", no_params), a("TEXT", 1));
 
         // Unknown types pass through as-is (for user-defined enums etc.)
         assert_eq!(
-            map_pg_type("SOMECUSTOMTYPE", no_params),
-            Some(s("somecustomtype"))
+            bootstrap_column_type("SOMECUSTOMTYPE", no_params),
+            s("SOMECUSTOMTYPE")
         );
     }
 

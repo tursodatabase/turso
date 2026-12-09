@@ -98,7 +98,7 @@ impl ParseError {
     }
 
     /// PostgreSQL's `feature_not_supported` error, reading "`what` is not supported".
-    pub(crate) fn not_supported(what: impl std::fmt::Display) -> Self {
+    pub fn not_supported(what: impl std::fmt::Display) -> Self {
         Self::sqlstate(
             sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
             format!("{what} is not supported"),
@@ -785,11 +785,20 @@ pub fn replace_string_constant(
 /// `sql` with the name that starts at byte offset `location`, which may
 /// have a schema in front of it, replaced by `name` alone.
 pub fn name_at(sql: &str, location: usize, name: &str) -> Result<String, ParseError> {
+    replace_name_at(sql, location, &quote_identifier(name))
+}
+
+/// Replaces a qualified name with an already quoted SQL type reference.
+pub fn replace_name_at(
+    sql: &str,
+    location: usize,
+    replacement: &str,
+) -> Result<String, ParseError> {
     let end = qualified_name_end(sql, location)?;
     Ok(format!(
         "{}{}{}",
         &sql[..location],
-        quote_identifier(name),
+        replacement,
         &sql[end..]
     ))
 }

@@ -24,6 +24,7 @@ mod bpchar;
 mod byte_char;
 mod bytea;
 mod bytea_functions;
+pub(crate) mod column;
 mod datetime;
 mod float;
 mod float_operators;
@@ -592,7 +593,8 @@ pub fn type_input(oid: i64) -> Option<TextInput> {
     built_in_type(oid)?.support.input()
 }
 
-// FIXME(pg-catalog): `lookup_type_name` is the one place that says what a type name written as text is. The names written in a statement do not come here yet: the translator of turso_pg_parser maps them by its own lists (`map_pg_type`, `cast_target_type`, and `BASE_TYPES`, `PSEUDO_TYPES` and `POLYMORPHIC_TYPES` in create_function.rs) and passes a name it does not know on. A cast is the exception: the translator asks `resolve_user_type` what the name of its type means, which refuses `1::nosuchtype`. `pg_type_oid` of catalog.rs is not a lookup of a written name: it reads the type of a stored column, and knows names of SQLite such as `tinyint`. When casts, column types and function signatures resolve their type names here, those lists go away.
+// FIXME(pg-catalog): Casts and function signatures still have parser-side
+// type lists. Column declarations already resolve against pg_type.
 
 /// A type that a name written in SQL stands for.
 #[derive(Debug)]

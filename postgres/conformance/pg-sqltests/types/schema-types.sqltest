@@ -414,3 +414,22 @@ test a-message-about-a-type-of-a-schema-shows-the-name-that-the-user-wrote {
 expect error {
     collations are not supported by type (s\.)?color
 }
+
+test column-type-looks-up-builtins-in-their-namespace {
+    CREATE TABLE t (n public.int4);
+}
+@sqlstate 42704
+expect error {
+    type "public.int4" does not exist
+}
+
+test column-type-uses-enum-array-catalog-row {
+    CREATE SCHEMA s;
+    CREATE TYPE s."Paint" AS ENUM ('red', 'green');
+    CREATE TABLE t (colors s."_Paint");
+    SELECT a.atttypid = t.typarray FROM pg_attribute a, pg_type t
+      WHERE a.attrelid = 't'::regclass AND a.attname = 'colors' AND t.typname = 'Paint';
+}
+expect {
+    t
+}
