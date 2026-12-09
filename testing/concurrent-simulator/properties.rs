@@ -2066,6 +2066,17 @@ impl Property for SequenceCorrectnessProperty {
         }
         self.in_flight_setvals
             .retain(|(fid, _), _| *fid != fiber_id);
+        // A dropped NextVal can still advance the sequence (its inner
+        // commit is autonomous), but the tracker never sees the value.
+        // Several unseen advances can wrap a CYCLE sequence, and
+        // `is_cycle_wrap` cannot detect a wrap from the old watermark.
+        // Forget the watermark so that the next observed value is the
+        // new anchor.
+        for (fid, seq_name) in self.in_flight_nextval_baselines.keys() {
+            if *fid == fiber_id && self.params.get(seq_name).is_some_and(|p| p.cycle) {
+                self.watermark.remove(seq_name);
+            }
+        }
         self.in_flight_nextval_baselines
             .retain(|(fid, _), _| *fid != fiber_id);
         Ok(())
