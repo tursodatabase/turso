@@ -1,9 +1,11 @@
 use crate::common::{compute_dbhash, do_flush, maybe_setup_tracing, TempDatabase};
+use crate::unreliable_io::UnreliableIo;
 use asserting::prelude::*;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
 use turso_core::storage::sqlite3_ondisk::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
-use turso_core::{ConnectOpts, Connection, LimboError, Result, SessionRole};
+use turso_core::{ConnectOpts, Connection, Database, LimboError, Result, SessionRole};
+use turso_sqlite::SqliteDialect;
 
 #[allow(clippy::arc_with_non_send_sync)]
 #[turso_macros::test]
@@ -638,6 +640,69 @@ fn test_raw_commit_frame_after_spills_overwrote_frames() -> anyhow::Result<()> {
     assert_eq!(
         count, 5_000,
         "WAL recovery must accept the raw commit frame"
+    );
+    Ok(())
+}
+
+/// Power loss during the commit fsync of a transaction whose spills wrote over
+/// frames, with only part of the unsynced WAL writes on disk, must recover the
+/// state before or after the transaction, and keep the transaction committed
+/// before it. Once the commit returns, power loss must keep the transaction:
+/// the rewritten checksums are covered by the commit fsync.
+#[test]
+fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Result<()> {
+    let db_path = "power-loss-spill-overwrite.db";
+    let wal_path = format!("{db_path}-wal");
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file(io.clone(), db_path, Arc::new(SqliteDialect))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    conn.execute("PRAGMA synchronous=FULL")?;
+    create_table_for_repeated_spills(&conn, 10_000)?;
+    conn.execute("INSERT INTO t VALUES (20000, 'committed before')")?;
+    io.mark_all_durable();
+
+    io.arm_crash_on_sync(&wal_path);
+    conn.execute("DELETE FROM t WHERE id % 2 = 0")?;
+    let snapshot = io
+        .take_crash_snapshot()
+        .expect("the commit must fsync the WAL");
+    assert!(
+        snapshot.writes_persisted >= 1 && snapshot.writes_dropped >= 1,
+        "the crash must keep only part of the unsynced writes"
+    );
+
+    let dir = tempfile::TempDir::new()?;
+    let recovered_path = dir.path().join("recovered.db");
+    std::fs::write(&recovered_path, &snapshot.files[db_path])?;
+    std::fs::write(
+        dir.path().join("recovered.db-wal"),
+        &snapshot.files[&wal_path],
+    )?;
+    let recovered_db = Database::open_file(
+        Arc::new(turso_core::PlatformIO::new()?),
+        recovered_path.to_str().unwrap(),
+        Arc::new(SqliteDialect),
+    )?;
+    let recovered = recovered_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    assert_eq!(
+        execute_and_get_strings(&recovered, "PRAGMA integrity_check")?,
+        vec!["ok"]
+    );
+    let count = execute_and_get_ints(&recovered, "SELECT count(*) FROM t")?[0];
+    assert!(
+        count == 10_001 || count == 5_000,
+        "recovery must give the state before or after the transaction, got {count} rows"
+    );
+
+    let (_dir, recovered) = io.crash_now_and_recover(db_path)?;
+    assert_eq!(
+        execute_and_get_strings(&recovered, "PRAGMA integrity_check")?,
+        vec!["ok"]
+    );
+    assert_eq!(
+        execute_and_get_ints(&recovered, "SELECT count(*) FROM t")?,
+        vec![5_000],
+        "an acknowledged commit must survive power loss"
     );
     Ok(())
 }
