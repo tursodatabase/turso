@@ -1,8 +1,8 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
-//! relation catalog of [`crate::classes`], and the roles of [`crate::roles`]
-//! with their memberships of [`crate::auth_members`], each loaded from its
-//! own table.
+//! relation catalog of [`crate::classes`] with the policies of
+//! [`crate::policies`], and the roles of [`crate::roles`] with their
+//! memberships of [`crate::auth_members`], each loaded from its own table.
 
 use std::sync::Arc;
 
@@ -14,6 +14,7 @@ use turso_core::{
 
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
+use crate::policies;
 use crate::roles::{self, RoleCatalog};
 
 #[derive(Debug, Clone, Default)]
@@ -37,8 +38,8 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
     ]
 }
 
-/// Loads the frontend's schema state. It reads three tables in order:
-/// classes, roles, memberships. `reading` is the table being read now, None
+/// Loads the frontend's schema state. It reads four tables in order:
+/// classes, policies, roles, memberships. `reading` is the table being read now, None
 /// before the first one. When a table ends, its rows go into `classes` or
 /// `roles`. The step stores the result only after the last table, because
 /// a statement must never see classes without their roles.
@@ -57,6 +58,7 @@ struct TableRows {
 #[derive(Clone, Copy)]
 enum Table {
     Classes,
+    Policies,
     Roles,
     Memberships,
 }
@@ -66,7 +68,12 @@ impl LoadStep for SchemaStateRows {
         let schema = load.schema();
         let next = match self.reading.as_ref().map(|reading| reading.table) {
             None => classes::schema_state_query(schema)?.map(|sql| (Table::Classes, sql)),
-            Some(Table::Classes) => {
+            // A database that the frontend never opened writable has no
+            // pg_policy table, and then no policies.
+            Some(Table::Classes) => policies::schema_state_query(schema)
+                .map(|sql| (Table::Policies, sql))
+                .or_else(|| roles::schema_state_query(schema).map(|sql| (Table::Roles, sql))),
+            Some(Table::Policies) => {
                 roles::schema_state_query(schema).map(|sql| (Table::Roles, sql))
             }
             Some(Table::Roles) => {
@@ -102,6 +109,7 @@ impl LoadStep for SchemaStateRows {
             Table::Classes => {
                 self.classes = ClassCatalog::build(load.schema(), rows)?;
             }
+            Table::Policies => self.classes.set_policies(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
         }
