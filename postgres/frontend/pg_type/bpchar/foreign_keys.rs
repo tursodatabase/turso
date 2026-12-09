@@ -13,9 +13,11 @@ use turso_core::{ExternalFunc, Func, IOResult, LimboError, Register, Value};
 
 /// The conversion of a foreign key whose child key column has the type
 /// `child` and whose parent key column has the type `parent`, or None when
-/// the two types store equal values alike.
+/// the comparison of the parent column already finds the rows on both sides.
+/// That is so for a text or varchar child key with a bpchar parent key: the
+/// parent column compares as a bpchar, which ignores the spaces at the end.
 ///
-/// FIXME(pg-catalog): This hand-codes how ATAddForeignKeyConstraint compares a bpchar child key with a text or varchar parent key. The default btree operator class of text (and of varchar, which has none of its own) is `text_ops`, whose operator family has no operator for bpchar, so PostgreSQL casts the child key to text with the implicit cast of pg_cast (`text(bpchar)`, which is `rtrim1`) and compares with `texteq`. The engine compares only values of one stored form when it searches an index, so it converts the key first. An expression tree that carries PostgreSQL types, with the casts of pg_cast in the key comparison, replaces this.
+/// FIXME(pg-catalog): This hand-codes how ATAddForeignKeyConstraint compares a bpchar child key with a text or varchar parent key. The default btree operator class of text is `text_ops`, and varchar uses it too, because varchar has no operator class with varchar as its input type. The operator family `text_ops` has no operator for bpchar, so PostgreSQL casts the child key to text with the implicit cast of pg_cast (`text(bpchar)`, which is `rtrim1`) and compares with `texteq`. The engine compares only values of one type when it searches an index, so it converts the key first. An expression tree that carries PostgreSQL types, with the casts of pg_cast in the key comparison, replaces this.
 pub(crate) fn foreign_key_conversion(child: &str, parent: &str) -> Option<ForeignKeyConversion> {
     match (child, parent) {
         ("bpchar", "text" | "varchar") => {
@@ -46,7 +48,7 @@ static CONVERSION_FUNCTIONS: LazyLock<[Func; 2]> = LazyLock::new(|| {
 });
 
 /// A conversion of a stored key value between a bpchar and a text.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 enum KeyConversion {
     BpCharToText,
     TextToBpChar,
@@ -96,9 +98,9 @@ impl KeyConversion {
             Self::BpCharToText => Some(stored.trim_end_matches(' ').to_string()),
             // A bpchar cast to text has no space at the end, so a text with
             // one is equal to no bpchar. Any other text is equal to each
-            // bpchar that it is with spaces at the end. The child key
-            // compares as a bpchar, which ignores those spaces, so the text
-            // finds all of them.
+            // bpchar that is the same text with spaces added at the end. The
+            // child key compares as a bpchar, which ignores those spaces, so
+            // the text finds all of them.
             Self::TextToBpChar if stored.ends_with(' ') => None,
             Self::TextToBpChar => Some(stored.to_string()),
         }
