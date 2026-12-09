@@ -66,6 +66,9 @@ pub use float_out::{float4_text, float8_text, float_numeric_text, printf_g};
 pub use generated::*;
 pub use pinned::PinRule;
 
+/// The oid of the schema pg_catalog in `pg_namespace`.
+pub const PG_CATALOG_NAMESPACE: Oid = 11;
+
 /// Whether the object with the oid `oid` in the catalog with the oid
 /// `catalog` is pinned: PostgreSQL refuses to drop it, because the system
 /// needs it. This is `IsPinnedObject` of PostgreSQL.

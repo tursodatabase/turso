@@ -265,8 +265,7 @@ pub(crate) fn is_native(name: &str) -> bool {
         .any(|proc| proc.name.eq_ignore_ascii_case(name) && NATIVE_SOURCES.contains(&proc.source))
 }
 
-/// The oid of the schema pg_catalog in `pg_namespace`.
-pub(crate) const PG_CATALOG: turso_pg_catalog::Oid = 11;
+pub(crate) const PG_CATALOG: turso_pg_catalog::Oid = turso_pg_catalog::PG_CATALOG_NAMESPACE;
 
 /// Whether PostgreSQL has a built-in function `name` and declares each
 /// function of that name STABLE or IMMUTABLE (pg_proc.provolatile), like
