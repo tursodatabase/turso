@@ -8,17 +8,36 @@ use crate::{Numeric, Value};
 
 /// Registers visible to SQL instructions. Setters and decoders apply the
 /// dialect rule; general mutation uses a guard before another instruction reads it.
-#[derive(Debug)]
 pub(crate) struct Registers {
     values: Box<[Register]>,
     nan_policy: NanPolicy,
+    /// Text buffers of registers cleared by [Self::clear_keeping_buffers], for
+    /// [Self::copy_value] on the next run (SQLite's lookaside plays this part).
+    spare_text: Vec<String>,
+    /// Record buffers kept the same way, for [Self::take_record_buf].
+    spare_records: Vec<RecordBuf>,
 }
+
+impl std::fmt::Debug for Registers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registers")
+            .field("values", &self.values)
+            .field("nan_policy", &self.nan_policy)
+            .finish_non_exhaustive()
+    }
+}
+
+/// How many spare buffers of each kind a register file keeps, and their largest capacity.
+const SPARE_BUFFERS: usize = 4;
+const SPARE_BUFFER_MAX: usize = 8192;
 
 impl Registers {
     pub(crate) fn new(count: usize, nan_policy: NanPolicy) -> Self {
         Self {
             values: (0..count).map(|_| Register::Value(Value::Null)).collect(),
             nan_policy,
+            spare_text: Vec::new(),
+            spare_records: Vec::new(),
         }
     }
 
@@ -348,7 +367,70 @@ impl Registers {
     /// write needs no guard.
     #[inline]
     pub(crate) fn take_record_buf(&mut self, index: usize) -> RecordBuf {
+        if !matches!(self.values[index], Register::Record(_)) {
+            if let Some(buf) = self.spare_records.pop() {
+                self.values[index].set_null();
+                return buf;
+            }
+        }
         self.values[index].take_buf()
+    }
+
+    /// Sets register `index` to a copy of `value`, putting text into a spare buffer
+    /// when there is one instead of allocating.
+    #[inline]
+    pub(crate) fn copy_value(&mut self, index: usize, value: &Value) {
+        if let Value::Text(text) = value {
+            if let Some(mut buf) = self.spare_text.pop() {
+                buf.clear();
+                buf.push_str(text.as_str());
+                self.set_value(
+                    index,
+                    Value::Text(Text {
+                        value: std::borrow::Cow::Owned(buf),
+                        subtype: text.subtype,
+                    }),
+                );
+                return;
+            }
+        }
+        self.set_value(index, value.clone());
+    }
+
+    /// Sets every register to NULL, as [Self::clear] does, but keeps a few of the
+    /// text and record buffers the registers owned for the next run of the program.
+    pub(crate) fn clear_keeping_buffers(&mut self) {
+        for register in self.values.iter_mut() {
+            match register {
+                Register::Value(Value::Text(text)) => {
+                    if let std::borrow::Cow::Owned(buf) = &mut text.value {
+                        if self.spare_text.len() < SPARE_BUFFERS
+                            && buf.capacity() > 0
+                            && buf.capacity() <= SPARE_BUFFER_MAX
+                        {
+                            self.spare_text.push(std::mem::take(buf));
+                        }
+                    }
+                }
+                Register::Record(record)
+                    if self.spare_records.len() < SPARE_BUFFERS
+                        && record.get_payload().len() <= SPARE_BUFFER_MAX =>
+                {
+                    if let Register::Record(record) =
+                        std::mem::replace(register, Register::Value(Value::Null))
+                    {
+                        let buf = record.retire();
+                        if buf.capacity() > 0 && buf.capacity() <= SPARE_BUFFER_MAX {
+                            self.spare_records.push(buf);
+                        } else {
+                            drop(buf);
+                        }
+                    }
+                }
+                _ => {}
+            }
+            register.set_null();
+        }
     }
 
     /// Puts `record` into register `index`, which must hold NULL. See
@@ -666,5 +748,35 @@ mod tests {
         assert!(payload[0].is_nan());
         registers.set_value(1, payload[0].clone());
         assert!(registers[1].is_null());
+    }
+
+    #[test]
+    fn clear_keeping_buffers_sets_null_and_keeps_buffers_for_reuse() {
+        let mut registers = Registers::new(3, NanPolicy::Null);
+        registers.set_value(0, Value::from_text("first text".to_string()));
+        let record = crate::types::ImmutableRecord::from_values(&[Value::from_i64(1)], 1).unwrap();
+        registers.put_record(1, record);
+        let Value::Text(text) = registers[0].get_value() else {
+            panic!("register 0 holds text");
+        };
+        let text_ptr = text.as_str().as_ptr();
+
+        registers.clear_keeping_buffers();
+        for index in 0..3 {
+            assert!(registers[index].is_null());
+        }
+
+        // The next text copy goes into the kept buffer.
+        registers.copy_value(2, &Value::from_text("second"));
+        assert_eq!(registers[2].get_value(), &Value::from_text("second"));
+        let Value::Text(text) = registers[2].get_value() else {
+            panic!("register 2 holds text");
+        };
+        assert_eq!(text.as_str().as_ptr(), text_ptr);
+
+        // A record built in a NULL register takes the kept record buffer.
+        let buf = registers.take_record_buf(0);
+        assert!(buf.capacity() > 0);
+        drop(buf);
     }
 }

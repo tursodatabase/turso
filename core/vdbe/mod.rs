@@ -1470,6 +1470,15 @@ impl ProgramState {
         matches!(self.execution_state, ProgramExecutionState::Interrupting)
     }
 
+    /// Binds a copy of `text`, written into the parameter's own buffer when it has one.
+    pub fn bind_text_copy(&mut self, index: NonZero<usize>, text: &str) -> Result<()> {
+        let i = index.get() - 1;
+        if let Some(Value::Text(existing)) = self.parameters.get_mut(i) {
+            return existing.do_extend(&text);
+        }
+        self.bind_at(index, Value::from_text(text.to_owned()))
+    }
+
     pub fn bind_at(&mut self, index: NonZero<usize>, mut value: Value) -> Result<()> {
         self.registers.nan_policy().normalize(&mut value);
         let i = index.get() - 1;
@@ -1593,7 +1602,7 @@ impl ProgramState {
         self.index_method_finalize_subprogram_keys = None;
         self.index_method_finalize_subprogram = 0;
         self.index_methods_finalized = false;
-        self.registers.clear(..);
+        self.registers.clear_keeping_buffers();
         self.last_compare = None;
         self.deferred_seeks.iter_mut().for_each(|s| *s = None);
         self.ended_coroutine.clear();
@@ -1856,6 +1865,16 @@ impl ProgramState {
             metrics.merge(&statement.metrics());
         }
         metrics
+    }
+
+    /// `metrics().search_count` without building the whole metrics struct (the C
+    /// binding reads it after every step).
+    pub(crate) fn search_count(&self) -> i64 {
+        let mut n = self.metrics.search_count;
+        if let Some(OpProgramState::Step { statement, .. }) = self.active_op_state.program_ref() {
+            n = n.wrapping_add(statement.search_count());
+        }
+        n
     }
 
     pub(crate) fn reset_metrics(&mut self) {

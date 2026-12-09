@@ -515,6 +515,11 @@ impl Statement {
         self.state.metrics()
     }
 
+    /// The `search_count` of [Self::metrics], without building the rest.
+    pub fn search_count(&self) -> i64 {
+        self.state.search_count()
+    }
+
     pub fn reset_metrics(&mut self) {
         self.state.reset_metrics();
     }
@@ -1616,6 +1621,11 @@ impl Statement {
 
     pub fn parameter_index(&self, name: &str) -> Option<NonZero<usize>> {
         self.program.parameters.index(name)
+    }
+
+    /// Binds a copy of `text`, reusing the parameter's buffer when it has one.
+    pub fn bind_text_copy(&mut self, index: NonZero<usize>, text: &str) -> Result<()> {
+        self.state.bind_text_copy(index, text)
     }
 
     pub fn bind_at(&mut self, index: NonZero<usize>, value: Value) -> Result<()> {
