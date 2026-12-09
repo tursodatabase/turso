@@ -6,7 +6,7 @@
 //! other column before it looks for the rows of that column.
 
 use super::arithmetic::{date_to_timestamp, is_infinite_timestamp, timestamp_to_date};
-use super::calendar::USECS_PER_DAY;
+use super::calendar::{is_valid_date, DATE_NOBEGIN, DATE_NOEND, USECS_PER_DAY};
 use super::{not_stored, DateTime};
 use std::sync::{Arc, LazyLock};
 use turso_core::dialect::{ForeignKeyConversion, ScalarFuncContext};
@@ -107,7 +107,11 @@ impl KeyConversion {
         match self {
             Self::DateToTimestamp => {
                 let days = i32::try_from(stored)
-                    .map_err(|_| not_stored(&Value::from_i64(stored), DateTime::Date))?;
+                    .ok()
+                    .filter(|&days| {
+                        matches!(days, DATE_NOBEGIN | DATE_NOEND) || is_valid_date(days)
+                    })
+                    .ok_or_else(|| not_stored(&Value::from_i64(stored), DateTime::Date))?;
                 // A date after the last timestamp is equal to no timestamp, as
                 // in PostgreSQL's date2timestamp_opt_overflow.
                 Ok(date_to_timestamp(days).ok())
@@ -125,8 +129,7 @@ impl KeyConversion {
 #[cfg(test)]
 mod tests {
     use super::super::calendar::{
-        DATE_NOBEGIN, DATE_NOEND, POSTGRES_EPOCH_JDATE, TIMESTAMP_END_JULIAN, TIMESTAMP_NOBEGIN,
-        TIMESTAMP_NOEND,
+        POSTGRES_EPOCH_JDATE, TIMESTAMP_END_JULIAN, TIMESTAMP_NOBEGIN, TIMESTAMP_NOEND,
     };
     use super::*;
 
@@ -172,5 +175,8 @@ mod tests {
     fn a_number_that_is_not_a_stored_date_fails() {
         let micros = 8766 * USECS_PER_DAY;
         assert!(KeyConversion::DateToTimestamp.run(micros).is_err());
+        // Fits in 32 bits, but is before the first date, so its timestamp
+        // would overflow.
+        assert!(KeyConversion::DateToTimestamp.run(-1_800_000_000).is_err());
     }
 }
