@@ -2977,8 +2977,6 @@ impl Database {
             default_cache_size,
             context,
         );
-        self.n_connections
-            .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
         Ok(conn)
     }
 

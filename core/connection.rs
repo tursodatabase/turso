@@ -777,9 +777,10 @@ impl Drop for Connection {
 }
 
 impl Connection {
-    /// Builds a connection to `db` that uses `pager`. The connection starts in
-    /// autocommit mode, with the default settings, a copy of the schema of the
-    /// database and the built-in symbols of the database.
+    /// Builds a connection to `db` that uses `pager`, and counts it in the
+    /// connections of `db`. The connection starts in autocommit mode, with the
+    /// default settings, a copy of the schema of the database and the built-in
+    /// symbols of the database.
     pub(crate) fn new(
         db: &Arc<Database>,
         role: RoleId,
@@ -893,6 +894,8 @@ impl Connection {
             current_role: RwLock::new(role),
             sequence_currvals: RwLock::new(HashMap::default()),
         });
+        // Close and drop of the connection lower this count.
+        db.n_connections.fetch_add(1, Ordering::SeqCst);
         conn
     }
 
