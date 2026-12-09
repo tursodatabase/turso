@@ -32,9 +32,7 @@ use turso_core::security::roles::RoleId;
 use turso_core::{CmdContext, Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
 use turso_parser::parser::Parser;
 use turso_pg_catalog::{CatalogTable, PgPolicy};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_READ_ONLY_SQL_TRANSACTION,
-};
+use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog::{role_id_from_oid, role_oid};
 use crate::catalog_table::catalog;
