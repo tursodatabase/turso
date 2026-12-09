@@ -619,8 +619,7 @@ struct BoundNames<'a, 'r> {
 impl ast::TypingContext for BoundNames<'_, '_> {
     /// The type the dialect assigns to this column.
     fn column_type(&self, table: ast::TableInternalId, column: usize) -> Option<ast::DialectType> {
-        let (_, table) = self.tables?.find_table_by_internal_id(table)?;
-        table_column_dialect_type(table, column, self.resolver)
+        bound_column_dialect_type(table, column, self.tables, self.resolver)
     }
 
     fn has_function(&self, function: ast::FunctionId, arg_count: usize) -> bool {
@@ -661,10 +660,7 @@ pub(crate) fn expr_dialect_type(
             table,
             column,
             is_rowid_alias: _is_rowid_alias,
-        } => {
-            let (_, table) = tables?.find_table_by_internal_id(*table)?;
-            table_column_dialect_type(table, *column, resolver)
-        }
+        } => bound_column_dialect_type(*table, *column, tables, resolver),
         // The other nodes store no type, and the dialect decides it.
         _ => resolver
             .catalog
@@ -672,6 +668,27 @@ pub(crate) fn expr_dialect_type(
             .typing()
             .expr_type(expr, &typing_context(tables, resolver)),
     }
+}
+
+/// The type the dialect assigns to column `column` of the table whose
+/// internal id is `table`. A schema expression, such as a generated column,
+/// names its own table with the placeholder SELF_TABLE. When `tables` does
+/// not hold it, as while a write computes the expression, it is found as the
+/// compiler finds it (translate_self_table_column_expr).
+fn bound_column_dialect_type(
+    table: ast::TableInternalId,
+    column: usize,
+    tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Option<ast::DialectType> {
+    if let Some((_, table)) = tables.and_then(|tables| tables.find_table_by_internal_id(table)) {
+        return table_column_dialect_type(table, column, resolver);
+    }
+    if !table.is_self_table() {
+        return None;
+    }
+    let table = resolver.self_table()?;
+    btree_column_dialect_type(&table, column, resolver)
 }
 
 /// The type the dialect assigns to column `column` of `table`.
@@ -689,6 +706,16 @@ fn table_column_dialect_type(
         // recursive CTE get no type.
         Table::Virtual(_) | Table::RecursiveCteInput(_) => return None,
     };
+    btree_column_dialect_type(table, column, resolver)
+}
+
+/// The type the dialect assigns to column `column` of the B-tree table
+/// `table`.
+fn btree_column_dialect_type(
+    table: &BTreeTable,
+    column: usize,
+    resolver: &Resolver,
+) -> Option<ast::DialectType> {
     // FIXME(pg-ctas-strict): CREATE TABLE AS makes a non-STRICT table, whose
     // columns can hold values of any type. Remove this check when those
     // tables are STRICT.

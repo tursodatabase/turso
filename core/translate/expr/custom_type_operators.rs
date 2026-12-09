@@ -101,7 +101,18 @@ pub(crate) fn read_literal_operands(
     let context = ExprContext::new(tables, resolver);
     let dialect = resolver.catalog.dialect.as_ref();
     walk_expr_mut_post(expr, &mut |expr: &mut ast::Expr| -> Result<()> {
-        let cast_to = if let ast::Expr::FunctionCall {
+        // A call that the dialect gives a type to, such as a COALESCE that the
+        // dialect typed, already has its arguments converted. The dialect's
+        // choice of a call is for calls that have no type.
+        // FIXME(pg-catalog): this finds the calls that the typer wrote by
+        // their type, so it also skips an untyped COALESCE whose arguments
+        // have one type. A COALESCE node that stores its type, as
+        // PostgreSQL's CoalesceExpr does, would keep the two apart.
+        let typed_call = matches!(expr, ast::Expr::FunctionCall { .. })
+            && expr_dialect_type(expr, tables, resolver).is_some();
+        let cast_to = if typed_call {
+            None
+        } else if let ast::Expr::FunctionCall {
             name,
             args,
             filter_over,

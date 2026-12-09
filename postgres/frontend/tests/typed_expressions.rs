@@ -518,3 +518,42 @@ fn a_boolean_test_of_max_reads_one_index_entry() {
         );
     }
 }
+
+/// COALESCE converts each argument to the common type of the arguments
+/// (transformCoalesceExpr), and that type is its column type.
+#[test]
+fn coalesce_has_the_common_type_of_its_arguments() {
+    let strict = connect_with(TypingMode::Strict);
+    let fallback = connect();
+    for conn in [&strict, &fallback] {
+        for (sql, oid) in [
+            ("SELECT coalesce(n, 1) FROM t", 23),
+            ("SELECT coalesce(n, 2147483648) FROM t", 20),
+            ("SELECT coalesce(n, n + 1, 1) IS NULL FROM t", 16),
+        ] {
+            let statement = conn.prepare(sql).unwrap();
+            let info = statement.get_column_type_info(0).unwrap().unwrap();
+            assert_eq!(info.dialect_type.map(|ty| ty.id.0), Some(oid), "{sql}");
+            conn.execute(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+    }
+    // The engine's rules for calls do not choose a typed COALESCE again.
+    for conn in [&strict, &fallback] {
+        conn.execute("CREATE TABLE f (d float8, r float4)").unwrap();
+        for (sql, oid) in [
+            ("SELECT coalesce(d, d) FROM f", 701),
+            ("SELECT coalesce(r, r) FROM f", 700),
+        ] {
+            let statement = conn.prepare(sql).unwrap();
+            let info = statement.get_column_type_info(0).unwrap().unwrap();
+            assert_eq!(info.dialect_type.map(|ty| ty.id.0), Some(oid), "{sql}");
+        }
+    }
+    // n is converted to int8 with its pg_cast function.
+    let program = program(&strict, "SELECT coalesce(n, 2147483648) FROM t");
+    assert!(
+        program.iter().any(|insn| insn.contains("int48")),
+        "{program:#?}"
+    );
+}

@@ -20,7 +20,9 @@ pub trait DialectTyping {
     /// The type of the bound expression `expr`, a node that stores no type
     /// (not a typed constant, a typed call or a column), or None to leave it
     /// to the engine's rules (exprType in PostgreSQL). `context` gives the
-    /// types of the columns in `expr`.
+    /// types of the columns in `expr`. A call that gets a type must already
+    /// have its arguments converted, because the engine then adds no casts
+    /// to them.
     fn expr_type(
         &self,
         expr: &ast::Expr,

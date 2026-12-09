@@ -257,6 +257,9 @@ pub(crate) fn choose_function(
         "array" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" => aggregate_of_floats(args, None),
+        // FIXME(pg-catalog): the typer also has the COALESCE rule
+        // (transformCoalesceExpr). This one decides a COALESCE that the typer
+        // can't type. When the typer types each COALESCE, this rule goes.
         "coalesce" | "ifnull" | "greatest" | "least" => common_type_choice(&name, args)?,
         _ => FunctionChoice::LeftToTheEngine,
     })
