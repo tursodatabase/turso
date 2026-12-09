@@ -3513,20 +3513,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             }
 
             CheckpointState::Finalize => {
-                if self.lock_states.blocking_checkpoint_lock_held {
-                    // Truncate: under the blocking lock, drop last SkipMap copies and empty slots.
-                    // That lock waits out open MVCC txs, so no old reader can see a later rewrite.
-                    self.mvstore
-                        .drop_unused_row_versions_unlink_empty_at(WalPos::STAGED);
-                } else {
-                    // Passive: drop superseded history and empty slots. Rule 3 also
-                    // drops last currents when idle (`lwm == MAX`); with open
-                    // snapshots those stay in the SkipMap. Use the pager reader
-                    // mark so we don't GC versions a brand-new reader still needs
-                    // before its MVCC tx is registered.
-                    self.mvstore
-                        .drop_unused_row_versions_unlink_empty_at(self.gc_floor_reader_mark());
-                }
+                self.mvstore.drop_unused_row_versions_unlink_empty();
                 // Locks stay held until `step()` runs `on_checkpoint_end`, then
                 // `release_checkpoint_locks_if_needed`.
                 self.finalize(&())?;

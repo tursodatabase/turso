@@ -8481,14 +8481,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Covers both table rows (`self.rows`) and index rows (`self.index_rows`).
     /// Returns the number of removed versions.
     pub fn drop_unused_row_versions(&self) -> usize {
-        self.drop_unused_row_versions_inner(false, WalPos::STAGED)
+        self.drop_unused_row_versions_inner(false)
     }
 
     /// Drop old versions and empty SkipMap slots, including the latest copy of each
-    /// row once the B-tree has it (Rule 3). Passive Finalize uses this.
-    /// `reader_mark_floor` should include pager-held readers, not only `txs`.
-    pub fn drop_unused_row_versions_unlink_empty_at(&self, reader_mark_floor: WalPos) -> usize {
-        self.drop_unused_row_versions_inner(true, reader_mark_floor)
+    /// row once the B-tree has it (Rule 3).
+    pub fn drop_unused_row_versions_unlink_empty(&self) -> usize {
+        self.drop_unused_row_versions_inner(true)
     }
 
     /// Incremental GC on the commit path: reclaim up to `max_chains` table chains
@@ -8686,28 +8685,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         dropped
     }
 
-    fn drop_unused_row_versions_inner(
-        &self,
-        remove_empty_slots: bool,
-        reader_mark_floor: WalPos,
-    ) -> usize {
+    fn drop_unused_row_versions_inner(&self, remove_empty_slots: bool) -> usize {
         let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
         let lwm = self.sample_gc_lwm();
         let mut referenced_tx_ids = HashSet::default();
 
-        let dropped = self.gc_table_row_versions(
-            lwm,
-            ckpt_max,
-            &mut referenced_tx_ids,
-            remove_empty_slots,
-            reader_mark_floor,
-        ) + self.gc_index_row_versions(
-            lwm,
-            ckpt_max,
-            &mut referenced_tx_ids,
-            remove_empty_slots,
-            reader_mark_floor,
-        );
+        let dropped =
+            self.gc_table_row_versions(lwm, ckpt_max, &mut referenced_tx_ids, remove_empty_slots)
+                + self.gc_index_row_versions(
+                    lwm,
+                    ckpt_max,
+                    &mut referenced_tx_ids,
+                    remove_empty_slots,
+                );
         self.dec_live_version_count_approx(dropped);
         let pruned_finalized = self.prune_finalized_tx_states(&referenced_tx_ids);
 
@@ -8726,17 +8716,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         ckpt_max: u64,
         referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
-        reader_mark_floor: WalPos,
     ) -> usize {
         let mut dropped = 0;
         // Bound by the backfill boundary: never reclaim a version materialized in un-backfilled
         // WAL frames — a db-file reader (present or future) needs the version-store copy.
-        // `reader_mark_floor` additionally covers pager-pinned readers not yet published as
-        // MVCC transactions (see `drop_unused_row_versions_unlink_empty_at`).
         let min_reader_mark = self
             .compute_min_reader_mark()
-            .min(*self.backfill_floor.read())
-            .min(reader_mark_floor);
+            .min(*self.backfill_floor.read());
 
         let mut next_entry = self.rows.front();
         while let Some(entry) = next_entry {
@@ -8764,17 +8750,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         ckpt_max: u64,
         referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
-        reader_mark_floor: WalPos,
     ) -> usize {
         let mut dropped = 0;
         // Bound by the backfill boundary: never reclaim a version materialized in un-backfilled
         // WAL frames — a db-file reader (present or future) needs the version-store copy.
-        // `reader_mark_floor` additionally covers pager-pinned readers not yet published as
-        // MVCC transactions (see `drop_unused_row_versions_unlink_empty_at`).
         let min_reader_mark = self
             .compute_min_reader_mark()
-            .min(*self.backfill_floor.read())
-            .min(reader_mark_floor);
+            .min(*self.backfill_floor.read());
 
         for outer_entry in self.index_rows.iter() {
             // GC floor: retain a freshly-materialized index not yet visible to all readers.
