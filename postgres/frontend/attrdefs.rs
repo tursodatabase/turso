@@ -551,3 +551,112 @@ impl CatalogApply for DefaultsChange {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(oid: i64, table_oid: i64, column_number: i64, adbin: &str) -> Vec<Value> {
+        vec![
+            Value::from_i64(oid),
+            Value::from_i64(table_oid),
+            Value::from_i64(column_number),
+            Value::build_text(adbin.to_string()),
+        ]
+    }
+
+    #[test]
+    fn a_stored_default_names_its_oid() {
+        assert_eq!(default_reference(r#"{"adbin":16390}"#), Some(16390));
+        for other in [
+            "7",
+            "{}",
+            r#"{"adbin":"x"}"#,
+            r#"{"adbin":1,"sql":"x"}"#,
+            r#"{"indexprs":16390}"#,
+            r#"{"indpred":16390}"#,
+            r#"{"expr":"1","sql":"1"}"#,
+        ] {
+            assert_eq!(default_reference(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn rows_read_back_as_the_defaults_of_their_columns() {
+        let defaults = ColumnDefaults::from_rows(&[
+            row(16392, 16384, 3, r#"{"adbin":16392}"#),
+            row(16390, 16384, 1, r#"{"adbin":16390}"#),
+        ])
+        .unwrap();
+        assert_eq!(
+            defaults.iter().map(|d| d.oid).collect::<Vec<_>>(),
+            [16390, 16392]
+        );
+        assert_eq!(
+            defaults.get(16392),
+            Some(ColumnDefault {
+                oid: 16392,
+                table_oid: 16384,
+                column_number: 3
+            })
+        );
+    }
+
+    #[test]
+    fn an_invalid_row_is_corruption() {
+        for invalid in [
+            vec![row(16390, 16384, 1, r#"{"adbin":16391}"#)],
+            vec![row(16390, 16384, 0, r#"{"adbin":16390}"#)],
+            vec![row(0, 16384, 1, r#"{"adbin":0}"#)],
+            vec![row(16390, 16384, 1, "7")],
+            vec![
+                row(16390, 16384, 1, r#"{"adbin":16390}"#),
+                row(16391, 16384, 1, r#"{"adbin":16391}"#),
+            ],
+            vec![vec![Value::from_i64(16390)]],
+        ] {
+            assert!(
+                matches!(
+                    ColumnDefaults::from_rows(&invalid),
+                    Err(LimboError::Corrupt(_))
+                ),
+                "{invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dropped_column_moves_the_later_defaults() {
+        let mut defaults = ColumnDefaults::default();
+        for (oid, column_number) in [(16390, 1), (16391, 2), (16392, 4)] {
+            assert!(defaults.add(ColumnDefault {
+                oid,
+                table_oid: 16384,
+                column_number,
+            }));
+        }
+        assert!(defaults.add(ColumnDefault {
+            oid: 16400,
+            table_oid: 16395,
+            column_number: 3,
+        }));
+        DefaultsChange::ColumnDropped {
+            table_oid: 16384,
+            column_number: 2,
+        }
+        .apply_to(&mut defaults, &[])
+        .unwrap();
+        let columns: Vec<(i64, i64, i64)> = defaults
+            .iter()
+            .map(|d| (d.oid, d.table_oid, d.column_number))
+            .collect();
+        assert_eq!(
+            columns,
+            [(16390, 16384, 1), (16392, 16384, 3), (16400, 16395, 3)]
+        );
+        DefaultsChange::TableDropped { table_oid: 16384 }
+            .apply_to(&mut defaults, &[])
+            .unwrap();
+        assert_eq!(defaults.iter().map(|d| d.oid).collect::<Vec<_>>(), [16400]);
+    }
+}
