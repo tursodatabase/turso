@@ -125,9 +125,9 @@ pub struct PostgreSQLTranslator {
     type_naming: type_names::TypeNaming,
     /// None when nothing is known about the schema, as in tests.
     constraint_name_use: Option<ConstraintNameCheck>,
-    /// Whether the translator refuses a UNIQUE constraint that names a column
-    /// twice.
-    refuses_repeated_unique_column: bool,
+    /// Whether the translator refuses a PRIMARY KEY or UNIQUE constraint that
+    /// names a column twice.
+    refuses_repeated_key_column: bool,
 }
 
 impl PostgreSQLTranslator {
@@ -240,14 +240,14 @@ impl PostgreSQLTranslator {
         self
     }
 
-    /// A translator that refuses a UNIQUE constraint that names a column twice,
-    /// as PostgreSQL does.
+    /// A translator that refuses a PRIMARY KEY or UNIQUE constraint that names
+    /// a column twice, as PostgreSQL does.
     ///
     /// Only the translator of the statements that a client sends makes this
     /// check. A table that an older version stored can have such a constraint.
     /// The schema load translates that table again, and the load must not fail.
-    pub fn with_repeated_unique_column_check(mut self) -> Self {
-        self.refuses_repeated_unique_column = true;
+    pub fn with_repeated_key_column_check(mut self) -> Self {
+        self.refuses_repeated_key_column = true;
         self
     }
 
@@ -717,20 +717,6 @@ impl PostgreSQLTranslator {
             }
         }
 
-        // Check for table-level PK (to suppress column-level PK emission)
-        let mut has_table_pk = false;
-        for elt in &create.table_elts {
-            let Some(ref inner) = elt.node else { continue };
-            if let Node::Constraint(constraint) = inner {
-                let contype =
-                    ConstrType::try_from(constraint.contype).unwrap_or(ConstrType::Undefined);
-                if contype == ConstrType::ConstrPrimary {
-                    has_table_pk = true;
-                    break;
-                }
-            }
-        }
-
         validate_generated_columns(
             &create.table_elts,
             relation,
@@ -746,7 +732,6 @@ impl PostgreSQLTranslator {
                 Node::ColumnDef(col_def) => {
                     let (col, foreign_key) = self.translate_create_table_column(
                         col_def,
-                        has_table_pk,
                         &tbl_name,
                         &mut serial_sequences,
                         &mut check_names,
@@ -771,6 +756,7 @@ impl PostgreSQLTranslator {
                     match contype {
                         ConstrType::ConstrPrimary => {
                             let pk_cols = extract_key_columns(&constraint.keys)?;
+                            self.refuse_repeated_key_column(&pk_cols, "primary key constraint")?;
                             table_constraints.push(ast::NamedTableConstraint {
                                 name: if constraint.conname.is_empty() {
                                     None
@@ -985,7 +971,6 @@ impl PostgreSQLTranslator {
     fn translate_create_table_column(
         &self,
         col_def: &pg_query::protobuf::ColumnDef,
-        has_table_pk: bool,
         tbl_name: &ast::QualifiedName,
         serial_sequences: &mut Vec<SerialSequence>,
         check_names: &mut std::collections::HashSet<String>,
@@ -1004,6 +989,7 @@ impl PostgreSQLTranslator {
 
         // Serial does NOT imply PRIMARY KEY in PostgreSQL
         let mut is_primary_key = false;
+        let mut primary_key_clauses = 0;
         let mut pk_conname: Option<ast::Name> = None;
         let mut is_not_null = col_def.is_not_null || is_serial;
         let mut is_unique = false;
@@ -1028,6 +1014,7 @@ impl PostgreSQLTranslator {
             match contype {
                 ConstrType::ConstrPrimary => {
                     is_primary_key = true;
+                    primary_key_clauses += 1;
                     if !constraint.conname.is_empty() {
                         pk_conname = Some(exact_name(constraint.conname.clone()));
                     }
@@ -1173,10 +1160,11 @@ impl PostgreSQLTranslator {
             ));
         }
 
-        // PRIMARY KEY (only on column level if there's no table-level PK)
-        if is_primary_key && !has_table_pk {
+        // PRIMARY KEY, one per clause: a second clause, like a table-level
+        // PRIMARY KEY next to this one, is for the engine to refuse.
+        for _ in 0..primary_key_clauses {
             constraints.push(ast::NamedColumnConstraint {
-                name: pk_conname,
+                name: pk_conname.clone(),
                 constraint: ast::ColumnConstraint::PrimaryKey {
                     order: None,
                     conflict_clause: None,
@@ -1783,19 +1771,10 @@ impl PostgreSQLTranslator {
     }
 
     /// The engine's UNIQUE table constraint on `columns`. With
-    /// `with_repeated_unique_column_check`, a column that `columns` names twice
-    /// is an error, as in PostgreSQL.
+    /// `with_repeated_key_column_check`, a column that `columns` names twice is
+    /// an error, as in PostgreSQL.
     fn unique_constraint(&self, columns: &[String]) -> Result<ast::TableConstraint, ParseError> {
-        if self.refuses_repeated_unique_column {
-            for (position, column) in columns.iter().enumerate() {
-                if columns[..position].iter().any(|earlier| earlier == column) {
-                    return Err(ParseError::sqlstate(
-                        SQLSTATE_DUPLICATE_COLUMN,
-                        format!("column \"{column}\" appears twice in unique constraint"),
-                    ));
-                }
-            }
-        }
+        self.refuse_repeated_key_column(columns, "unique constraint")?;
         Ok(ast::TableConstraint::Unique {
             columns: columns
                 .iter()
@@ -1807,6 +1786,23 @@ impl PostgreSQLTranslator {
                 .collect(),
             conflict_clause: None,
         })
+    }
+
+    /// With `with_repeated_key_column_check`, refuses the key `columns` of a
+    /// `what` ("primary key constraint" or "unique constraint") when it names a
+    /// column twice, with PostgreSQL's error.
+    fn refuse_repeated_key_column(&self, columns: &[String], what: &str) -> Result<(), ParseError> {
+        if self.refuses_repeated_key_column {
+            for (position, column) in columns.iter().enumerate() {
+                if columns[..position].iter().any(|earlier| earlier == column) {
+                    return Err(ParseError::sqlstate(
+                        SQLSTATE_DUPLICATE_COLUMN,
+                        format!("column \"{column}\" appears twice in {what}"),
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The name of the constraint of type `contype` that ALTER TABLE ADD

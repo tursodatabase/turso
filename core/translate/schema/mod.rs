@@ -667,9 +667,13 @@ fn can_compare(lty: &CheckExprType, rty: &CheckExprType, resolver: &CatalogConte
     lty.is_compatible_with(rty) || is_input_for(rty, lty) || is_input_for(lty, rty)
 }
 
+/// Checks the body of a CREATE TABLE. `table_name` is the normalized name and
+/// `table_name_as_written` the name as the statement wrote it, for messages of
+/// a dialect that keeps the case of a quoted name.
 fn validate(
     body: &ast::CreateTableBody,
     table_name: &str,
+    table_name_as_written: &str,
     namespace: NamespaceRef,
     binder: &Resolver,
     is_nested: bool,
@@ -716,6 +720,16 @@ fn validate(
 
         for c in columns {
             check_column_type(c, table_name, is_strict, resolver)?;
+        }
+
+        // A rule for new tables only, like the checks below: VACUUM recreates
+        // the tables the database already has as nested statements.
+        if !is_nested {
+            resolver.dialect.checks().check_table_keys(
+                table_name_as_written,
+                columns,
+                constraints,
+            )?;
         }
 
         let mut table = create_table(
@@ -1653,6 +1667,7 @@ pub fn translate_create_table(
     validate(
         &body,
         &normalized_tbl_name,
+        tbl_name.name.as_str(),
         namespace,
         resolver,
         connection.is_nested_stmt(),

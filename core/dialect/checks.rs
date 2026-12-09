@@ -110,4 +110,22 @@ pub trait DialectChecks {
     ///
     /// SQLite indexes values of any type.
     fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
+
+    /// Checks the PRIMARY KEY and UNIQUE constraints of the new table `table`
+    /// before the engine builds it from `columns` and `constraints`, the body
+    /// of the CREATE TABLE as written. The engine calls it only for a table
+    /// that is really created: not when IF NOT EXISTS finds the table, and not
+    /// for the nested statements of VACUUM, which recreate tables that an
+    /// older version accepted.
+    ///
+    /// SQLite accepts a key that names a column twice, and the engine gives
+    /// SQLite's errors for a column the table does not have and for a second
+    /// PRIMARY KEY. PostgreSQL refuses each of these with its own SQLSTATE
+    /// and message.
+    fn check_table_keys(
+        &self,
+        table: &str,
+        columns: &[ast::ColumnDefinition],
+        constraints: &[ast::NamedTableConstraint],
+    ) -> Result<()>;
 }

@@ -171,6 +171,15 @@ impl DialectChecks for DialectThatCannotParse {
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
         Ok(())
     }
+
+    fn check_table_keys(
+        &self,
+        _table: &str,
+        _columns: &[ast::ColumnDefinition],
+        _constraints: &[ast::NamedTableConstraint],
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn asked_to_parse(sql: &str) -> LimboError {

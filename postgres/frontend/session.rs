@@ -656,7 +656,7 @@ fn translate_statement<'a>(
         .with_constraint_name_check(move |schema, table, name| {
             constraint_name_use(&conn_for_constraints, &constraint_rows, schema, table, name)
         })
-        .with_repeated_unique_column_check();
+        .with_repeated_key_column_check();
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;

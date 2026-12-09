@@ -1312,6 +1312,129 @@ expect error {
     WITHOUT OVERLAPS is not supported
 }
 
+test primary-key-names-a-column-twice {
+    CREATE TABLE pk_twice (a int, b int, PRIMARY KEY (a, a));
+}
+@sqlstate 42701
+expect error {
+    column "a" appears twice in primary key constraint
+}
+
+test unique-constraint-names-a-column-the-table-does-not-have {
+    CREATE TABLE unique_unknown (a int, UNIQUE (nosuch));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" named in key does not exist
+}
+
+test unique-constraint-names-a-column-the-table-does-not-have-after-one-it-has {
+    CREATE TABLE unique_unknown_second (a int, UNIQUE (a, nosuch));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" named in key does not exist
+}
+
+# PostgreSQL checks that each key column exists before it looks for a repeat.
+# tursopg refuses the repeat first, when it reads the statement, so that a table
+# an older version stored with such a constraint still loads.
+@compat-gap "syntax:create-table"
+test unique-constraint-missing-column-is-reported-before-a-later-repeat {
+    CREATE TABLE unique_missing_then_twice (a int, b int, UNIQUE (b, nosuch, b));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" named in key does not exist
+}
+@sqlstate 42701
+expect @tursopg error {
+    column "b" appears twice in unique constraint
+}
+
+test unique-constraint-on-quoted-columns-that-differ-only-in-case {
+    CREATE TABLE unique_case_cols ("É" int, "é" int, UNIQUE ("É", "é"));
+    INSERT INTO unique_case_cols VALUES (1, 1);
+    INSERT INTO unique_case_cols VALUES (1, 1);
+}
+@sqlstate 23505
+expect error {}
+
+test unique-constraint-on-a-system-column {
+    CREATE TABLE unique_system_col (a int, UNIQUE (ctid));
+}
+@sqlstate 0A000
+expect error {
+    index creation on system columns is not supported
+}
+
+test if-not-exists-on-an-existing-table-skips-the-key-checks {
+    CREATE TABLE ine_keys (a int);
+    CREATE TABLE IF NOT EXISTS ine_keys (a int, UNIQUE (nosuch), UNIQUE (ctid));
+    SELECT count(*) FROM ine_keys;
+}
+expect {
+    0
+}
+
+# PostgreSQL skips the statement before it looks at the constraints. tursopg
+# refuses a repeated key column when it reads the statement, before it knows
+# whether the table exists.
+@compat-gap "syntax:create-table"
+test if-not-exists-on-an-existing-table-does-not-skip-the-repeat-check {
+    CREATE TABLE ine_twice (a int);
+    CREATE TABLE IF NOT EXISTS ine_twice (a int, UNIQUE (a, a));
+    SELECT count(*) FROM ine_twice;
+}
+expect {
+    0
+}
+@sqlstate 42701
+expect @tursopg error {
+    column "a" appears twice in unique constraint
+}
+
+test if-not-exists-on-a-new-table-checks-its-keys {
+    CREATE TABLE IF NOT EXISTS ine_new (a int, UNIQUE (nosuch));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" named in key does not exist
+}
+
+test second-table-level-primary-key-is-refused-before-its-columns-are-checked {
+    CREATE TABLE two_pks (a int, b int, PRIMARY KEY (a), PRIMARY KEY (b, nosuch));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks" are not allowed
+}
+
+test column-level-and-table-level-primary-key-are-refused {
+    CREATE TABLE two_pks_mixed (a int PRIMARY KEY, b int, PRIMARY KEY (b));
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks_mixed" are not allowed
+}
+
+test two-primary-key-constraints-on-one-column-are-refused {
+    CREATE TABLE two_pks_one_col (a int PRIMARY KEY PRIMARY KEY);
+}
+@sqlstate 42P16
+expect error {
+    multiple primary keys for table "two_pks_one_col" are not allowed
+}
+
+test if-not-exists-on-an-existing-table-skips-the-primary-key-check {
+    CREATE TABLE ine_pks (a int);
+    CREATE TABLE IF NOT EXISTS ine_pks (a int PRIMARY KEY, b int, PRIMARY KEY (b));
+    SELECT count(*) FROM ine_pks;
+}
+expect {
+    0
+}
+
 @skip-if postgres "PostgreSQL needs range columns for PERIOD"
 test foreign-key-period {
     CREATE TABLE fk_period_parent (a int, b int, PRIMARY KEY (a, b));

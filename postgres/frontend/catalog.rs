@@ -34,12 +34,13 @@ use turso_core::{
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum};
+use turso_pg_parser::functions::is_system_column;
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
     SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_INVALID_TABLE_DEFINITION, SQLSTATE_UNDEFINED_COLUMN,
+    SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -1052,6 +1053,81 @@ impl DialectChecks for PostgresDialect {
             None,
         ))
     }
+
+    fn check_table_keys(
+        &self,
+        table: &str,
+        columns: &[ast::ColumnDefinition],
+        constraints: &[ast::NamedTableConstraint],
+    ) -> Result<()> {
+        // PostgreSQL refuses the second PRIMARY KEY of the statement before it
+        // checks that key's columns. The AST holds the column-level keys apart
+        // from the table-level ones, so they count first.
+        let column_primary_keys = columns
+            .iter()
+            .flat_map(|c| &c.constraints)
+            .filter(|c| matches!(c.constraint, ast::ColumnConstraint::PrimaryKey { .. }))
+            .count();
+        if column_primary_keys > 1 {
+            return Err(multiple_primary_keys(table));
+        }
+        let mut primary_key_seen = column_primary_keys == 1;
+        let column_names: Vec<&str> = columns.iter().map(|c| c.col_name.as_str()).collect();
+        for constraint in constraints {
+            let keys = match &constraint.constraint {
+                ast::TableConstraint::PrimaryKey { columns, .. } => {
+                    if primary_key_seen {
+                        return Err(multiple_primary_keys(table));
+                    }
+                    primary_key_seen = true;
+                    columns
+                }
+                ast::TableConstraint::Unique { columns, .. } => columns,
+                _ => continue,
+            };
+            check_key_columns(keys, &column_names)?;
+        }
+        Ok(())
+    }
+}
+
+/// The error PostgreSQL gives for a second PRIMARY KEY in a CREATE TABLE.
+fn multiple_primary_keys(table: &str) -> LimboError {
+    sqlstate_error(
+        SQLSTATE_INVALID_TABLE_DEFINITION,
+        format!("multiple primary keys for table \"{table}\" are not allowed"),
+        None,
+    )
+}
+
+/// Refuses a PRIMARY KEY or UNIQUE table constraint that names a column the table
+/// does not have, or names a system column. PostgreSQL (transformIndexConstraint)
+/// checks that each key column exists, in order. A system column such as ctid
+/// passes that check there and is refused later, when the index is built, so it
+/// is refused here after the loop. A column named twice is refused earlier, by the
+/// translator of the session, so that a table an older version stored still loads.
+fn check_key_columns(keys: &[ast::SortedColumn], column_names: &[&str]) -> Result<()> {
+    let names = keys.iter().filter_map(|key| match key.expr.as_ref() {
+        ast::Expr::Id(name) => Some(name.as_str()),
+        _ => None,
+    });
+    for name in names.clone() {
+        if !column_names.contains(&name) && !is_system_column(name) {
+            return Err(sqlstate_error(
+                SQLSTATE_UNDEFINED_COLUMN,
+                format!("column \"{name}\" named in key does not exist"),
+                None,
+            ));
+        }
+    }
+    if names.clone().any(is_system_column) {
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "index creation on system columns is not supported",
+            None,
+        ));
+    }
+    Ok(())
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {
