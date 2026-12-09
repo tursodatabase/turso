@@ -390,3 +390,19 @@ fn exists_with_a_typed_not_equals_becomes_a_semi_join() {
         "{sql}: {program:#?}"
     );
 }
+
+/// A typed `k = 5` is NULL for a NULL k, so it proves `k IS NOT NULL`, the
+/// WHERE of a partial index, and the query seeks that index.
+#[test]
+fn typed_comparison_proves_a_partial_index_is_not_null() {
+    let conn = connect();
+    conn.execute("CREATE TABLE u (k bigint)").unwrap();
+    conn.execute("CREATE INDEX u_k ON u (k) WHERE k IS NOT NULL")
+        .unwrap();
+    let sql = "SELECT k FROM u WHERE k = 5";
+    let program = program(&conn, sql);
+    assert!(
+        program.iter().any(|insn| insn.starts_with("SeekGE")),
+        "{sql}: {program:#?}"
+    );
+}
