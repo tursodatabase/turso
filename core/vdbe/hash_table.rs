@@ -476,12 +476,17 @@ impl MatchedBits {
 
 /// Rows in chunks of bytes, so that adding a row never moves the rows before
 /// it. A growing `Vec` copies all rows when it grows, and for a moment holds the
-/// old and the new copy. A row longer than a chunk gets a chunk of its own.
+/// old and the new copy. Rows go to the open chunk while they fit in its free
+/// end. A row longer than [ROW_LONG_BYTES] that does not fit gets a chunk of
+/// exactly its size, and the open chunk stays open for the next rows, so a
+/// long row leaves no empty end behind.
 struct RowArena {
     chunks: Vec<Vec<u8>>,
     spans: Vec<RowSpan>,
     /// The sum of the capacities of `chunks`.
     chunk_bytes: usize,
+    /// The index of the chunk that the next rows go to, if any.
+    open_chunk: Option<usize>,
 }
 
 impl Default for RowArena {
@@ -490,6 +495,7 @@ impl Default for RowArena {
             chunks: vec![],
             spans: vec![],
             chunk_bytes: 0,
+            open_chunk: None,
         }
     }
 }
@@ -515,6 +521,11 @@ const ROW_INITIAL_SPANS_CAP: usize = 128;
 /// rows are short, the empty end of a full chunk, which the budget counts, is a
 /// small part of it.
 const ROW_CHUNK_BYTES: usize = 64 * 1024;
+/// A row longer than this that does not fit in the open chunk gets a chunk of
+/// its own size. A shorter row starts a new open chunk, so a full chunk has an
+/// empty end of less than a quarter of it. A row that is only a bit longer than
+/// half a chunk would leave almost half of a chunk empty.
+const ROW_LONG_BYTES: usize = ROW_CHUNK_BYTES / 4;
 
 /// The values of a row to add, with the sizes of their records. The sizes are
 /// known before the row is added, so the memory budget can be checked first.
@@ -553,15 +564,18 @@ impl RowArena {
     fn with_capacity_hint(num_entries: usize, total_bytes: usize) -> Result<Self> {
         let mut chunks = vec![];
         let mut chunk_bytes = 0;
+        let mut open_chunk = None;
         if total_bytes > 0 {
             let chunk: Vec<u8> = Vec::try_with_capacity_ext(total_bytes.min(ROW_CHUNK_BYTES))?;
             chunk_bytes = chunk.capacity();
             chunks.try_push(chunk)?;
+            open_chunk = Some(0);
         }
         Ok(Self {
             chunks,
             spans: Vec::try_with_capacity_ext(num_entries)?,
             chunk_bytes,
+            open_chunk,
         })
     }
 
@@ -598,10 +612,10 @@ impl RowArena {
     #[inline(always)]
     fn write_row(&mut self, len: usize, write: impl FnOnce(&mut RowWriter)) -> Result<usize> {
         let mem_before = self.mem_used();
-        if unlikely(!self.fits(len)) {
-            self.grow_for_row(len)?;
-        }
-        let chunk_index = self.chunks.len() - 1;
+        let chunk_index = match self.open_chunk {
+            Some(open_chunk) if self.fits(len) => open_chunk,
+            _ => self.grow_for_row(len)?,
+        };
         let too_big = |_| LimboError::TooBig;
         let start = self.chunks[chunk_index].len();
         let span = RowSpan {
@@ -618,17 +632,18 @@ impl RowArena {
     }
 
     /// The memory that adding a row of `len` bytes adds to [Self::mem_used]: a
-    /// chunk if the row does not fit in the last chunk, and more spans if they
+    /// chunk if the row does not fit in the open chunk, and more spans if they
     /// are full. The table checks it against its budget before it adds the row.
     #[inline]
     fn push_mem(&self, len: usize) -> usize {
         let mut mem = 0;
         if unlikely(!self.fits(len)) {
-            mem += if self.first_chunk_grows(len) {
-                ROW_CHUNK_BYTES - self.chunks[0].capacity()
-            } else {
-                self.new_chunk_capacity(len)
-                    + self.chunk_list_growth() * std::mem::size_of::<Vec<u8>>()
+            mem += match self.open_chunk_to_grow(len) {
+                Some(open_chunk) => ROW_CHUNK_BYTES - self.chunks[open_chunk].capacity(),
+                None => {
+                    self.new_chunk_capacity(len)
+                        + self.chunk_list_growth() * std::mem::size_of::<Vec<u8>>()
+                }
             };
         }
         if unlikely(self.spans.len() == self.spans.capacity()) {
@@ -637,11 +652,13 @@ impl RowArena {
         mem
     }
 
+    /// Whether a row of `len` bytes fits in the free end of the open chunk.
     #[inline(always)]
     fn fits(&self, len: usize) -> bool {
-        self.chunks
-            .last()
-            .is_some_and(|chunk| chunk.capacity() - chunk.len() >= len)
+        self.open_chunk.is_some_and(|open_chunk| {
+            let chunk = &self.chunks[open_chunk];
+            chunk.capacity() - chunk.len() >= len
+        })
     }
 
     /// The number of spans that full spans grow by: the first capacity, then
@@ -665,47 +682,56 @@ impl RowArena {
         }
     }
 
-    /// Makes room for a row of `len` bytes that does not fit in the last chunk.
-    /// Chunk 0 is allocated at 4 KiB so tiny tables stay small, and grows
-    /// straight to 64 KiB once exceeded (at most one 4 KiB copy). Later chunks
-    /// are allocated at 64 KiB so larger tables never waste a third chunk.
+    /// Makes room for a row of `len` bytes that does not fit in the open chunk,
+    /// and returns the index of the chunk that the row goes to. The first open
+    /// chunk is allocated at 4 KiB so tiny tables stay small, and grows straight
+    /// to 64 KiB once exceeded (at most one 4 KiB copy). Later open chunks are
+    /// allocated at 64 KiB so larger tables never waste a third chunk. A long
+    /// row gets a chunk of its own size, and the open chunk stays open.
     #[cold]
     #[inline(never)]
-    fn grow_for_row(&mut self, len: usize) -> Result<()> {
-        if self.first_chunk_grows(len) {
-            let chunk = &mut self.chunks[0];
+    fn grow_for_row(&mut self, len: usize) -> Result<usize> {
+        if let Some(open_chunk) = self.open_chunk_to_grow(len) {
+            let chunk = &mut self.chunks[open_chunk];
             let capacity = chunk.capacity();
             chunk.try_reserve_exact(ROW_CHUNK_BYTES - chunk.len())?;
             self.chunk_bytes += chunk.capacity() - capacity;
-            return Ok(());
+            return Ok(open_chunk);
         }
         let chunk: Vec<u8> = Vec::try_with_capacity_ext(self.new_chunk_capacity(len))?;
         let capacity = chunk.capacity();
         self.chunks.try_reserve_exact(self.chunk_list_growth())?;
         self.chunks.push(chunk);
         self.chunk_bytes += capacity;
-        Ok(())
+        let chunk_index = self.chunks.len() - 1;
+        if len <= ROW_LONG_BYTES {
+            self.open_chunk = Some(chunk_index);
+        }
+        Ok(chunk_index)
     }
 
-    /// Whether [Self::grow_for_row] grows chunk 0 for a row of `len` bytes,
-    /// instead of adding a chunk.
-    fn first_chunk_grows(&self, len: usize) -> bool {
-        match self.chunks.as_slice() {
-            [chunk] => {
-                chunk.len().saturating_add(len) <= ROW_CHUNK_BYTES
-                    && chunk.capacity() < ROW_CHUNK_BYTES
-            }
-            _ => false,
-        }
+    /// The open chunk if [Self::grow_for_row] grows it for a row of `len`
+    /// bytes, instead of adding a chunk. Only an open chunk smaller than
+    /// [ROW_CHUNK_BYTES] grows, and only for a row that is not long, which would
+    /// leave the rest of the grown chunk empty if no short rows follow.
+    fn open_chunk_to_grow(&self, len: usize) -> Option<usize> {
+        self.open_chunk.filter(|&open_chunk| {
+            let chunk = &self.chunks[open_chunk];
+            len <= ROW_LONG_BYTES
+                && chunk.len() + len <= ROW_CHUNK_BYTES
+                && chunk.capacity() < ROW_CHUNK_BYTES
+        })
     }
 
     /// The capacity of the chunk that [Self::grow_for_row] adds for a row of
     /// `len` bytes.
     fn new_chunk_capacity(&self, len: usize) -> usize {
-        if self.chunks.is_empty() && len <= ROW_INITIAL_CHUNK_BYTES {
+        if len > ROW_LONG_BYTES {
+            len
+        } else if self.open_chunk.is_none() && len <= ROW_INITIAL_CHUNK_BYTES {
             ROW_INITIAL_CHUNK_BYTES
         } else {
-            len.max(ROW_CHUNK_BYTES)
+            ROW_CHUNK_BYTES
         }
     }
 
@@ -728,8 +754,9 @@ impl RowArena {
     }
 
     /// Whether the rows take at least `min_bytes` bytes, for a `min_bytes` of
-    /// at most [ROW_INITIAL_CHUNK_BYTES]. A second chunk is added only for rows
-    /// that do not fit in a first chunk, so the rows of two chunks do.
+    /// at most [ROW_INITIAL_CHUNK_BYTES]. A second chunk is added only for a
+    /// long row or for rows that do not fit in a first chunk, so the rows of two
+    /// chunks do.
     fn holds_at_least(&self, min_bytes: usize) -> bool {
         turso_debug_assert!(min_bytes <= ROW_INITIAL_CHUNK_BYTES);
         match self.chunks.as_slice() {
@@ -759,18 +786,22 @@ impl RowArena {
         read_row_hash(&self.chunks[span.chunk as usize][start..])
     }
 
-    /// Removes all rows. The first chunk is kept for the next rows, so that a
+    /// Removes all rows. The open chunk is kept for the next rows, so that a
     /// DISTINCT that runs again, for example in a correlated subquery, does not
-    /// allocate it again. A first chunk made larger for one long row is freed,
-    /// and so are spans much larger than their last use.
+    /// allocate it again. The chunks of long rows are freed, and so are spans
+    /// much larger than their last use.
     fn clear(&mut self) {
-        self.chunks.truncate(1);
-        if let Some(chunk) = self.chunks.first_mut() {
-            if chunk.capacity() > ROW_CHUNK_BYTES {
-                self.chunks.clear();
-            } else {
-                chunk.clear();
-            }
+        let open_chunk = self
+            .open_chunk
+            .map(|open_chunk| self.chunks.swap_remove(open_chunk));
+        // The list had the open chunk, so it has room to take it back.
+        self.chunks.clear();
+        self.open_chunk = None;
+        if let Some(mut chunk) = open_chunk {
+            turso_debug_assert!(chunk.capacity() <= ROW_CHUNK_BYTES);
+            chunk.clear();
+            self.chunks.push(chunk);
+            self.open_chunk = Some(0);
         }
         self.chunk_bytes = self.chunks.first().map_or(0, Vec::capacity);
         if self.spans.capacity() > 4 * self.spans.len().max(ROW_INITIAL_SPANS_CAP) {
@@ -787,17 +818,18 @@ impl RowArena {
         let Self {
             mut chunks, spans, ..
         } = self;
-        let mut first_live_chunk = 0;
         for span in spans {
-            let chunk_index = span.chunk as usize;
-            // Rows fill the chunks in order, so no later row is in an earlier chunk.
-            for chunk in &mut chunks[first_live_chunk..chunk_index] {
+            let chunk = &mut chunks[span.chunk as usize];
+            let start = span.start as usize;
+            let end = start + span.len as usize;
+            let bytes = &chunk[start..end];
+            f(read_row_hash(bytes), bytes)?;
+            // Rows are appended to a chunk in insertion order, so the row that
+            // ends the chunk is its last row. Rows of the open chunk and of long
+            // rows can come in any order, so this is checked for each row.
+            if end == chunk.len() {
                 *chunk = vec![];
             }
-            first_live_chunk = chunk_index;
-            let start = span.start as usize;
-            let bytes = &chunks[chunk_index][start..start + span.len as usize];
-            f(read_row_hash(bytes), bytes)?;
         }
         Ok(())
     }
@@ -6176,6 +6208,48 @@ mod hashtests {
         }
     }
 
+    /// A long row gets a chunk of its own size, and the short rows after it go
+    /// to one open chunk, so the chunks hold about the bytes of the rows.
+    #[test]
+    fn test_row_arena_long_rows_leave_no_empty_chunk_ends() {
+        for long_len in [25_000, 34_000, 70_000] {
+            // Given an arena and long rows that alternate with short rows
+            let mut arena = RowArena::default();
+            let long = [Value::from_blob(vec![7; long_len])];
+            let short = [Value::from_i64(1)];
+            let mut row_bytes = 0;
+
+            // When the rows are added
+            for i in 0..40i64 {
+                let keys = [Value::from_i64(i)];
+                let payload = if i % 2 == 0 { &long } else { &short };
+                let row = NewRow::new(i as u64, i, &keys, payload).unwrap();
+                row_bytes += row.len();
+                let push_mem = arena.push_mem(row.len());
+                assert_eq!(arena.push_new(&row).unwrap(), push_mem);
+            }
+
+            // Then the chunks hold the long rows and one first chunk of short rows
+            let capacity = chunk_capacity(&arena);
+            assert!(
+                capacity <= row_bytes + ROW_INITIAL_CHUNK_BYTES,
+                "rows of {long_len} bytes: {row_bytes} bytes of rows take {capacity} bytes"
+            );
+
+            // And drain gives every row back in insertion order
+            let mut rowids = vec![];
+            arena
+                .drain(|hash, bytes| {
+                    let row = HashRow::parse(bytes).unwrap();
+                    assert_eq!(row.hash, hash);
+                    rowids.push(row.rowid());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(rowids, (0..40).collect::<std::vec::Vec<_>>());
+        }
+    }
+
     #[test]
     fn test_single_payload_varint_boundaries_and_spilling() {
         // Given a 1,000-row table with wide single payloads (>32 KiB total) and edge payload lengths
@@ -7676,6 +7750,27 @@ mod hashtests {
             arena_heap_mem(&ht.rows) + bucket_index_heap_mem(&ht.index),
             mem
         );
+    }
+
+    /// Rows just over half a chunk long take about their bytes, so a join build
+    /// of them does not spill when its rows fit in the budget.
+    #[test]
+    fn test_join_build_of_long_rows_within_its_budget_does_not_spill() {
+        const ROWS: i64 = 1500;
+        const PAYLOAD_BYTES: usize = 34_000;
+        let mut ht = table_with_budget(ROWS as usize * PAYLOAD_BYTES * 11 / 10);
+        let payload = [Value::from_blob(vec![7; PAYLOAD_BYTES])];
+        for row in 0..ROWS {
+            let _ = ht
+                .insert(&[Value::from_i64(row)], row, &payload, None)
+                .unwrap();
+            assert!(
+                !ht.has_spilled(),
+                "spilled at row {row}, when the rows took {} bytes",
+                join_build_heap_mem(&ht)
+            );
+        }
+        assert_eq!(ht.mem_used, join_build_heap_mem(&ht));
     }
 
     /// A spilled DISTINCT counts the maps that find its keys. So it writes its
