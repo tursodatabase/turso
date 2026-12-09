@@ -1477,6 +1477,14 @@ pub fn translate_drop_index(
             ));
         }
     }
+    if let Some(idx) = &maybe_index {
+        resolver.with_schema(database_id, |schema| {
+            connection
+                .dialect()
+                .checks()
+                .check_index_removal(connection, schema, namespace.id, idx)
+        })?;
+    }
 
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(

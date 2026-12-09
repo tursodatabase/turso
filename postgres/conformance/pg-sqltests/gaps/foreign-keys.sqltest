@@ -156,7 +156,6 @@ expect @tursopg {
 
 # Schema dependency protection for objects that a foreign key depends on.
 
-@compat-gap "syntax:drop-index"
 test fk-drop-unique-index-referenced-by-fk {
     CREATE TABLE p (id int, code int);
     CREATE UNIQUE INDEX p_code_uq ON p (code);
@@ -167,10 +166,7 @@ test fk-drop-unique-index-referenced-by-fk {
 expect error {
     cannot drop index p_code_uq because other objects depend on it
 }
-expect @tursopg {
-}
 
-@compat-gap "syntax:alter-table"
 test fk-drop-referenced-parent-column {
     CREATE TABLE p (id int PRIMARY KEY, code int UNIQUE);
     CREATE TABLE c (code int REFERENCES p (code));
@@ -179,10 +175,6 @@ test fk-drop-referenced-parent-column {
 @sqlstate 2BP01
 expect error {
     cannot drop column code of table p because other objects depend on it
-}
-@sqlstate 42601
-expect @tursopg error {
-    cannot drop column "code": UNIQUE
 }
 
 @compat-gap "syntax:truncate"

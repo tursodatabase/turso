@@ -654,6 +654,16 @@ pub fn translate_alter_table(
                 LimboError::ParseError(format!("no such column: \"{column_name}\""))
             })?;
 
+            resolver.with_schema(database_id, |schema| {
+                connection.dialect().checks().check_column_removal(
+                    connection,
+                    schema,
+                    namespace.id,
+                    &btree,
+                    dropped_index,
+                )
+            })?;
+
             // Column cannot be dropped if:
             // The column is a PRIMARY KEY or part of one.
             // The column has a UNIQUE constraint.

@@ -15,7 +15,7 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, SchemaBuilder, TypeDef};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::vdbe::Register;
@@ -581,6 +581,27 @@ impl DialectChecks for DialectThatCannotParse {
         _schema: &Schema,
         _namespace: NamespaceId,
         _table: &str,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_index_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _index: &Index,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_column_removal(
+        &self,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &BTreeTable,
+        _column: usize,
     ) -> Result<()> {
         Ok(())
     }

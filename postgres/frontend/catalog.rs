@@ -24,8 +24,8 @@ use turso_core::{
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        BTreeTable, CheckConstraint, ForeignKey, GeneratedType, IndexColumn, Schema, Sequence,
-        Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, CheckConstraint, ForeignKey, GeneratedType, Index, IndexColumn, Schema,
+        Sequence, Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
@@ -1094,76 +1094,36 @@ impl DialectChecks for PostgresDialect {
         let removed_together = connection
             .context::<crate::settings::PgSessionState>()
             .and_then(crate::settings::PgSessionState::removed_together);
-        let mut referencing = Vec::new();
-        for child_namespace in schema.namespace_ids() {
-            if dropped_namespace == Some(child_namespace) {
-                continue;
-            }
-            for child in schema.tables(child_namespace) {
-                let Table::BTree(btree) = child.as_ref() else {
-                    continue;
-                };
-                if child_namespace == namespace && btree.name.is(table) {
-                    continue;
-                }
-                if removed_together.as_deref().is_some_and(|tables| {
-                    tables
-                        .iter()
-                        .any(|(ns, name)| *ns == child_namespace && btree.name.is(name))
-                }) {
-                    continue;
-                }
-                for fk in &btree.foreign_keys {
-                    if fk.parent_namespace == namespace && fk.parent_table.is(table) {
-                        referencing.push((child_namespace, btree.as_ref(), fk.as_ref()));
-                    }
-                }
-            }
-        }
+        let referencing =
+            foreign_keys_referencing(schema, namespace, table, |child_ns, child, _| {
+                let removed = dropped_namespace == Some(child_ns)
+                    || (child_ns == namespace && child.name.is(table))
+                    || removed_together.as_deref().is_some_and(|tables| {
+                        tables
+                            .iter()
+                            .any(|(ns, name)| *ns == child_ns && child.name.is(name))
+                    });
+                Ok(!removed)
+            })?;
         if referencing.is_empty() {
             return Ok(());
         }
-        let classes = crate::classes::class_catalog(schema);
-        let class_oid = |ns: NamespaceId, name: &str| {
-            classes
-                .and_then(|catalog| catalog.get_by_name(ns, name))
-                .map_or(i64::MAX, |class| class.oid)
-        };
-        referencing.sort_by(|(a_ns, a_tbl, a_fk), (b_ns, b_tbl, b_fk)| {
-            class_oid(*a_ns, a_tbl.name.as_str())
-                .cmp(&class_oid(*b_ns, b_tbl.name.as_str()))
-                .then_with(|| a_ns.cmp(b_ns))
-                .then_with(|| a_tbl.name.as_str().cmp(b_tbl.name.as_str()))
-                .then_with(|| a_fk.decl_order.cmp(&b_fk.decl_order))
-        });
         match removal {
             TableRemoval::DropTable => {
-                let target = relation_name(connection, schema, namespace, table);
-                let dependents = referencing
-                    .into_iter()
-                    .map(|(child_namespace, child_table, fk)| {
-                        let child_name = child_table.name.as_str();
-                        let constraint = fk.constraint_name.clone().unwrap_or_else(|| {
-                            crate::error::default_fk_constraint_name(
-                                &declared_relation_name(schema, child_namespace, child_name),
-                                &fk.child_columns,
-                            )
-                        });
-                        let child = relation_name(connection, schema, child_namespace, child_name);
-                        format!(
-                            "constraint {constraint} on table {child} depends on table {target}"
-                        )
-                    })
-                    .collect();
-                Err(LimboError::dependent_objects(
-                    format!("table {target}"),
-                    dependents,
-                ))
+                let target = format!(
+                    "table {}",
+                    relation_name(connection, schema, namespace, table)
+                );
+                let dependents = foreign_key_dependents(connection, schema, &referencing, &target);
+                Err(LimboError::dependent_objects(target, dependents))
             }
             TableRemoval::Truncate => {
-                let (child_namespace, child_table, _) = referencing[0];
-                let child =
-                    declared_relation_name(schema, child_namespace, child_table.name.as_str());
+                let first = &referencing[0];
+                let child = declared_relation_name(
+                    schema,
+                    first.child_namespace,
+                    first.child.name.as_str(),
+                );
                 let target = declared_relation_name(schema, namespace, table);
                 Err(LimboError::Dialect(Box::new(DialectError {
                     code: SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -1177,6 +1137,167 @@ impl DialectChecks for PostgresDialect {
             }
         }
     }
+
+    fn check_index_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        index: &Index,
+    ) -> Result<()> {
+        let referencing = foreign_keys_referencing(
+            schema,
+            namespace,
+            &index.table_name,
+            |child_ns, child, fk| {
+                let resolved = match schema.resolve_child_fk(child_ns, fk, child) {
+                    Ok(Some((resolved, _))) if !resolved.parent_uses_rowid => resolved,
+                    // A key on the rowid, or whose parent key no index
+                    // enforces, uses no index.
+                    Ok(_) | Err(LimboError::ForeignKeyConstraint(_)) => return Ok(false),
+                    Err(err) => return Err(err),
+                };
+                // FIXME(pg-catalog): PostgreSQL keeps the index that a foreign
+                // key uses in pg_constraint.conindid. When it creates the key,
+                // it takes the first index in OID order that is unique, has no
+                // WHERE clause and is on the key columns. An index made later
+                // has a higher OID, so that index is the one with the lowest
+                // OID. A conindid stored with the key would replace this.
+                let used = schema
+                    .get_indices(namespace, &index.table_name)
+                    .filter(|candidate| {
+                        schema.index_enforces_parent_key(
+                            candidate,
+                            &resolved.parent_cols,
+                            &resolved.parent_collations,
+                        )
+                    })
+                    .min_by_key(|candidate| {
+                        stored_relation_oid(schema, namespace, candidate.name.as_str())
+                            .unwrap_or(i64::MAX)
+                    });
+                Ok(used.is_some_and(|used| used.name.as_str() == index.name.as_str()))
+            },
+        )?;
+        if referencing.is_empty() {
+            return Ok(());
+        }
+        let target = format!(
+            "index {}",
+            relation_name(connection, schema, namespace, index.name.as_str())
+        );
+        let dependents = foreign_key_dependents(connection, schema, &referencing, &target);
+        Err(LimboError::dependent_objects(target, dependents))
+    }
+
+    fn check_column_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        column: usize,
+    ) -> Result<()> {
+        let is_dropped_column =
+            |name: &String| table.get_column(name).is_some_and(|(pos, _)| pos == column);
+        let referencing =
+            foreign_keys_referencing(schema, namespace, table.name.as_str(), |_, _, fk| {
+                Ok(if fk.parent_columns.is_empty() {
+                    table
+                        .primary_key_columns
+                        .iter()
+                        .any(|(name, _)| is_dropped_column(name))
+                } else {
+                    fk.parent_columns.iter().any(is_dropped_column)
+                })
+            })?;
+        if referencing.is_empty() {
+            return Ok(());
+        }
+        let column_name = table.columns()[column]
+            .name
+            .as_deref()
+            .expect("a column that DROP COLUMN names has a name");
+        let target = format!(
+            "column {column_name} of table {}",
+            relation_name(connection, schema, namespace, table.name.as_str())
+        );
+        let dependents = foreign_key_dependents(connection, schema, &referencing, &target);
+        Err(LimboError::dependent_objects(target, dependents))
+    }
+}
+
+/// A foreign key that references a table, with the table that declares it.
+struct ReferencingKey<'a> {
+    child_namespace: NamespaceId,
+    child: &'a BTreeTable,
+    fk: &'a ForeignKey,
+}
+
+/// The foreign keys that reference the table `table` of `namespace` and that
+/// `keep` selects, in the order in which PostgreSQL reports them: by the
+/// creation order of the child table (`pg_class.oid`), then by the place of
+/// the key in the child table.
+fn foreign_keys_referencing<'a>(
+    schema: &'a Schema,
+    namespace: NamespaceId,
+    table: &str,
+    mut keep: impl FnMut(NamespaceId, &Arc<BTreeTable>, &Arc<ForeignKey>) -> Result<bool>,
+) -> Result<Vec<ReferencingKey<'a>>> {
+    let mut referencing = Vec::new();
+    for child_namespace in schema.namespace_ids() {
+        for child in schema.tables(child_namespace) {
+            let Table::BTree(btree) = child.as_ref() else {
+                continue;
+            };
+            for fk in &btree.foreign_keys {
+                if fk.parent_namespace == namespace
+                    && fk.parent_table.is(table)
+                    && keep(child_namespace, btree, fk)?
+                {
+                    referencing.push(ReferencingKey {
+                        child_namespace,
+                        child: btree,
+                        fk,
+                    });
+                }
+            }
+        }
+    }
+    let class_oid =
+        |ns: NamespaceId, name: &str| stored_relation_oid(schema, ns, name).unwrap_or(i64::MAX);
+    referencing.sort_by(|a, b| {
+        class_oid(a.child_namespace, a.child.name.as_str())
+            .cmp(&class_oid(b.child_namespace, b.child.name.as_str()))
+            .then_with(|| a.child_namespace.cmp(&b.child_namespace))
+            .then_with(|| a.child.name.as_str().cmp(b.child.name.as_str()))
+            .then_with(|| a.fk.decl_order.cmp(&b.fk.decl_order))
+    });
+    Ok(referencing)
+}
+
+/// The DETAIL lines of a refusal to drop `target`, such as `index p_uq`,
+/// that the foreign keys `referencing` depend on.
+fn foreign_key_dependents(
+    connection: &Connection,
+    schema: &Schema,
+    referencing: &[ReferencingKey],
+    target: &str,
+) -> Vec<String> {
+    referencing
+        .iter()
+        .map(|key| {
+            let child_name = key.child.name.as_str();
+            let constraint = key.fk.constraint_name.clone().unwrap_or_else(|| {
+                crate::error::default_fk_constraint_name(
+                    &declared_relation_name(schema, key.child_namespace, child_name),
+                    &key.fk.child_columns,
+                )
+            });
+            let child = relation_name(connection, schema, key.child_namespace, child_name);
+            format!("constraint {constraint} on table {child} depends on {target}")
+        })
+        .collect()
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {

@@ -1158,3 +1158,72 @@ test fk-truncate-several-fails-when-one-table-is-missing {
 }
 @sqlstate 42P01
 expect error {}
+
+test fk-drop-unique-index-that-no-fk-uses {
+    CREATE TABLE p (id int, code int);
+    CREATE UNIQUE INDEX p_code_uq ON p (code);
+    CREATE UNIQUE INDEX p_code_uq2 ON p (code);
+    CREATE TABLE c (code int REFERENCES p (code));
+    DROP INDEX p_code_uq2;
+    DROP INDEX p_code_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index p_code_uq because other objects depend on it
+}
+
+test fk-drop-partial-unique-index-that-fk-cannot-use {
+    CREATE TABLE p (a int);
+    CREATE UNIQUE INDEX p_a_partial ON p (a) WHERE a > 0;
+    CREATE UNIQUE INDEX p_a_uq ON p (a);
+    CREATE TABLE c (a int REFERENCES p (a));
+    DROP INDEX p_a_partial;
+    DROP INDEX p_a_uq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index p_a_uq because other objects depend on it
+}
+
+test fk-drop-unique-index-after-child-is-dropped {
+    CREATE TABLE p (id int, code int);
+    CREATE UNIQUE INDEX p_code_uq ON p (code);
+    CREATE TABLE c (code int REFERENCES p (code));
+    DROP TABLE c;
+    DROP INDEX p_code_uq;
+    SELECT count(*) FROM pg_indexes WHERE indexname = 'p_code_uq';
+}
+expect {
+    0
+}
+
+test fk-drop-implicitly-referenced-primary-key-column {
+    CREATE TABLE p (id int PRIMARY KEY, x int);
+    CREATE TABLE c (pid int REFERENCES p);
+    ALTER TABLE p DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table p because other objects depend on it
+}
+
+test fk-drop-self-referenced-column {
+    CREATE TABLE s (id int PRIMARY KEY, parent int REFERENCES s (id));
+    ALTER TABLE s DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table s because other objects depend on it
+}
+
+test fk-drop-unreferenced-column-of-parent {
+    CREATE TABLE p (id int PRIMARY KEY, x int);
+    CREATE TABLE c (pid int REFERENCES p (id));
+    ALTER TABLE p DROP COLUMN x;
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1);
+    SELECT pid FROM c;
+}
+expect {
+    1
+}
