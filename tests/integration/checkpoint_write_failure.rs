@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use turso_core::{
     io::FileSyncType, Buffer, Clock, Completion, CompletionError, ConnectOpts, Connection,
-    Database, DatabaseOpts, File, MonotonicInstant, OpenFlags, SessionRole, WallClockInstant, IO,
+    Database, DatabaseOpts, File, OpenFlags, SessionRole, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -32,14 +32,8 @@ struct CapacityIo {
     short_write: bool,
 }
 
-impl Clock for CapacityIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl Clock for CapacityIo {}
 
 impl IO for CapacityIo {
     fn open_file(
