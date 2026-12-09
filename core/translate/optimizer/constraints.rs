@@ -1644,14 +1644,6 @@ pub fn fill_usable_constraints_for_lhs_mask(
             break;
         }
         let operator = constraints[cref.constraint_vec_pos].operator;
-        if !is_equality_operator(operator)
-            && !matches!(operator, ConstraintOperator::In { not: false, .. })
-            && usable.iter().any(RangeConstraintRef::is_in_key)
-        {
-            // FIXME: SQLite also uses a range after an IN column. The seek
-            // key stops before it until the seek code supports it.
-            break;
-        }
         let table_col_pos = constraints[cref.constraint_vec_pos].table_col_pos;
         if is_equality_operator(operator)
             && usable
