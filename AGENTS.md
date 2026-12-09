@@ -91,6 +91,12 @@ A release build takes several times longer than a debug build and doubles the si
   instead of a rule in this file. Put shared matchers in `scripts/lint/utils/`. Use dylint only
   when the rule needs type information. Run the rules with `scripts/lint/run.sh`.
 - In a file, place each function below the functions that call it.
+- Give each item and field that you add, or whose declaration you change, the lowest
+  visibility that its uses need: private, `pub(super)`, `pub(crate)` or `pub`. A module
+  needs the visibility that its items need. If an item needs more visibility, for example
+  because it is public API, write `#[turso_macros::keep_visibility("reason")]` on it. For a
+  field, write `#[keep_visibility("reason")]` on the field and
+  `#[derive(turso_macros::KeepVisibility)]` on its struct.
 - Before you open a pull request, run `scripts/new-definitions.sh`. For each new
   definition, search for an existing function or type that does the same job, and use it
   instead. Inline a new function that has one caller if its name does not make the
