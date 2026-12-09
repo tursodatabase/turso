@@ -11735,13 +11735,6 @@ fn table_star(node: &pg_query::protobuf::Node) -> Option<String> {
     }
 }
 
-/// The numbers of arguments that the function `name` takes, when its first
-/// parameter is polymorphic: PostgreSQL takes its type from the argument.
-// FIXME(pg-catalog): This hand-codes the proargtypes of to_json and to_jsonb
-// in pg_proc, which are (anyelement), and of array_to_json, which are
-// (anyarray) and (anyarray, boolean). Function resolution in pg_proc, which
-// refuses an argument of the type unknown for a polymorphic parameter,
-// replaces this list.
 /// `lhs IS [NOT] DISTINCT FROM rhs`, where `op` is IS for NOT DISTINCT and
 /// IS NOT for DISTINCT. As in PostgreSQL (transformAExprDistinct), a bare
 /// NULL on either side gives a NullTest of the other side, which needs no
@@ -11762,6 +11755,13 @@ fn distinct_expr(lhs: ast::Expr, op: ast::Operator, rhs: ast::Expr) -> ast::Expr
     }
 }
 
+/// The numbers of arguments that the function `name` takes, when its first
+/// parameter is polymorphic: PostgreSQL takes its type from the argument.
+// FIXME(pg-catalog): This hand-codes the proargtypes of to_json and to_jsonb
+// in pg_proc, which are (anyelement), and of array_to_json, which are
+// (anyarray) and (anyarray, boolean). Function resolution in pg_proc, which
+// refuses an argument of the type unknown for a polymorphic parameter,
+// replaces this list.
 fn polymorphic_argument_counts(name: &str) -> Option<std::ops::RangeInclusive<usize>> {
     match name.to_ascii_lowercase().as_str() {
         "to_json" | "to_jsonb" => Some(1..=1),
