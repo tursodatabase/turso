@@ -338,6 +338,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// word that the dialect does not know is an error in an expression.
     fn is_value_keyword(&self, word: &str) -> bool;
 
+    /// Whether `expr` is a constant that cannot fail: it reads no row,
+    /// gives the same value each time, and raises no error. The engine
+    /// asks about an expression that it cannot decide itself, such as a
+    /// cast of a literal, where the dialect knows which text the type
+    /// accepts. The engine can leave such an expression out of a statement
+    /// when nothing reads its value.
+    fn is_constant_that_cannot_fail(&self, expr: &ast::Expr) -> bool;
+
     /// Run built-in scalar function `func` on the registers that hold its
     /// arguments.
     ///

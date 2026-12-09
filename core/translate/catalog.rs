@@ -357,10 +357,13 @@ impl<'a> CatalogContext<'a> {
         for (position, arg) in args.iter().enumerate() {
             let is_literal = match &**arg {
                 ast::Expr::Literal(_) | ast::Expr::Parameter(_) => true,
-                ast::Expr::Unary(ast::UnaryOperator::Negative, operand) => {
-                    matches!(**operand, ast::Expr::Literal(ast::Literal::Numeric(_)))
-                }
-                _ => false,
+                ast::Expr::Unary(
+                    ast::UnaryOperator::Negative | ast::UnaryOperator::Positive,
+                    operand,
+                ) if matches!(**operand, ast::Expr::Literal(ast::Literal::Numeric(_))) => true,
+                // A dialect can write a literal of its SQL as another
+                // expression, such as a cast.
+                _ => self.dialect.is_constant_that_cannot_fail(arg),
             };
             // An argument for a parameter that the body does not read is
             // left out, so it is never compiled: an error in it is not

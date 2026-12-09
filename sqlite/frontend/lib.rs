@@ -39,6 +39,10 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn is_constant_that_cannot_fail(&self, _expr: &ast::Expr) -> bool {
+        false
+    }
+
     fn stored_function_name(
         &self,
         _scope: &turso_core::FunctionScope<'_>,

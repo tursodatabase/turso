@@ -4630,6 +4630,46 @@ impl PostgreSQLTranslator {
         }
     }
 
+    /// Whether `expr` is a number or a boolean as [Self::translate_const]
+    /// writes it, with or without a sign. The text of such a constant gives
+    /// its value, so the expression cannot fail. A cast that a user writes,
+    /// such as `'1.5'::numeric`, is the same expression. A cast of other
+    /// text, such as `'abc'::numeric` or `date '2020-01-01'`, is not such a
+    /// constant: only the type knows if it accepts the text.
+    pub fn is_constant_that_cannot_fail(expr: &ast::Expr) -> bool {
+        let is_number = |expr: &ast::Expr| match expr {
+            ast::Expr::Literal(ast::Literal::Numeric(_)) => true,
+            ast::Expr::Cast {
+                expr,
+                type_name: Some(type_name),
+            } if type_name.name == "numeric"
+                && type_name.size.is_none()
+                && type_name.array_dimensions == 0 =>
+            {
+                matches!(&**expr, ast::Expr::Literal(ast::Literal::String(quoted))
+                    if is_decimal_number(quoted.trim_matches('\'')))
+            }
+            _ => false,
+        };
+        match expr {
+            ast::Expr::Unary(
+                ast::UnaryOperator::Positive | ast::UnaryOperator::Negative,
+                operand,
+            ) => is_number(operand),
+            ast::Expr::Cast {
+                expr,
+                type_name: Some(type_name),
+            } if type_name.name == "boolean"
+                && type_name.size.is_none()
+                && type_name.array_dimensions == 0 =>
+            {
+                matches!(&**expr, ast::Expr::Literal(ast::Literal::Numeric(value))
+                    if value == "0" || value == "1")
+            }
+            _ => is_number(expr),
+        }
+    }
+
     fn translate_a_expr(
         &self,
         a_expr: &pg_query::protobuf::AExpr,
@@ -8786,6 +8826,25 @@ fn numeric_literal_exceeds_int8(literal: &str) -> bool {
         magnitude += 1;
     }
     magnitude > limit
+}
+
+/// Whether `text` is digits with at most one decimal point, with or
+/// without a sign before them, and then at most an exponent of three
+/// digits. The type numeric accepts each such number: its largest value has
+/// more than 100000 digits. The PostgreSQL parser puts the minus sign of a
+/// negative number into the text of the constant.
+fn is_decimal_number(text: &str) -> bool {
+    let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (text, None),
+    };
+    let digits = mantissa.replacen('.', "", 1);
+    let exponent_fits = exponent.is_none_or(|exponent| {
+        let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        (1..=3).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) && exponent_fits
 }
 
 /// Writes a hex (`0x`), octal (`0o`) or binary (`0b`) integer literal in

@@ -124,6 +124,20 @@ impl Dialect for TestDialect {
         word == TEST_KEYWORD
     }
 
+    /// A cast of a number to INTEGER.
+    fn is_constant_that_cannot_fail(&self, expr: &turso_core::ast::Expr) -> bool {
+        use turso_core::ast::Literal;
+        let Expr::Cast {
+            expr,
+            type_name: Some(type_name),
+        } = expr
+        else {
+            return false;
+        };
+        type_name.name.eq_ignore_ascii_case("INTEGER")
+            && matches!(&**expr, Expr::Literal(Literal::Numeric(_)))
+    }
+
     fn stored_function_name(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -480,6 +494,10 @@ impl Dialect for StrictTestDialect {
     }
 
     fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
         false
     }
 
@@ -920,6 +938,10 @@ impl Dialect for NoFunctionsDialect {
         false
     }
 
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
+        false
+    }
+
     fn stored_function_name(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -1033,6 +1055,10 @@ impl Dialect for ShoutingUpperDialect {
     }
 
     fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
         false
     }
 
@@ -1183,6 +1209,10 @@ impl Dialect for NoMinusForTextDialect {
     }
 
     fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
         false
     }
 
@@ -1873,14 +1903,22 @@ fn call_of_an_sql_function_is_inlined() {
     );
 
     // The body of test_two does not read its parameter, so the argument is
-    // never compiled. Only a literal is accepted for it.
+    // never compiled. Only a literal is accepted for it, or what the
+    // dialect says is a constant that cannot fail.
     assert_eq!(
-        query("SELECT test_two(5), test_two(-5), test_two(NULL)"),
-        vec![vec![
-            Value::from_i64(2),
-            Value::from_i64(2),
-            Value::from_i64(2)
-        ]]
+        query(
+            "SELECT test_two(5), test_two(-5), test_two(+5), test_two(NULL), \
+             test_two(CAST(5 AS INTEGER))"
+        ),
+        vec![vec![Value::from_i64(2); 5]]
+    );
+    let err = conn
+        .prepare("SELECT test_two(CAST('x' AS INTEGER))")
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("for parameter 1, which its body does not read"),
+        "{err}"
     );
     let err = conn.prepare("SELECT test_two(a) FROM t").unwrap_err();
     assert!(
@@ -2450,6 +2488,10 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         false
     }
 
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
+        false
+    }
+
     fn stored_function_name(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -2677,6 +2719,10 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
     }
 
     fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
         false
     }
 
@@ -3133,6 +3179,10 @@ impl Dialect for DialectThatKeepsNan {
         false
     }
 
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
+        false
+    }
+
     fn stored_function_name(
         &self,
         _scope: &turso_core::FunctionScope<'_>,
@@ -3365,6 +3415,10 @@ impl Dialect for LabelledDialect {
     }
 
     fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
         false
     }
 

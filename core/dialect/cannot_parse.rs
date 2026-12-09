@@ -29,6 +29,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn is_constant_that_cannot_fail(&self, _expr: &ast::Expr) -> bool {
+        false
+    }
+
     fn stored_function_name(
         &self,
         _scope: &crate::dialect::FunctionScope<'_>,
