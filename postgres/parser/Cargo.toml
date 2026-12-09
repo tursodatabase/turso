@@ -19,6 +19,7 @@ pg_query = { workspace = true }
 phf = { workspace = true }
 thiserror = { workspace = true }
 turso_ast = { workspace = true }
+turso_pg_catalog = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
