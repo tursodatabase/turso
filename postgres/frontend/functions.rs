@@ -571,7 +571,7 @@ impl ScalarReturn for Json {
 
 /// A `jsonb` value in its text form. Returning one gives the function the
 /// type `jsonb`, as in PostgreSQL, instead of text.
-struct Jsonb(String);
+pub(crate) struct Jsonb(pub(crate) String);
 
 impl ScalarReturn for Jsonb {
     const TYPE: Option<ReturnType> = Some(ReturnType::Custom("jsonb"));
