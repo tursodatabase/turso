@@ -1230,7 +1230,9 @@ pub enum ForeignKeyOrder {
 /// [Dialect::foreign_key_conversion]). Each function takes one stored value
 /// of one type and gives the stored value of the other type that is equal to
 /// it, or NULL when no value of the other type is equal to it. A dialect
-/// gives the functions themselves, so SQL cannot call them by name.
+/// gives the functions themselves, so SQL cannot call them by name. Both key
+/// column types must read their stored values unchanged (see
+/// [Dialect::foreign_key_conversion]).
 #[derive(Debug, Clone)]
 pub struct ForeignKeyConversion {
     /// From the type of the child key column to that of the parent key column.
