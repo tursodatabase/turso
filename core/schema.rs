@@ -5259,7 +5259,11 @@ impl Schema {
                 continue;
             };
             let parent = match resolved.parent_unique_index {
-                Some(index) => FkCheckParent::Index { parent_tbl, index },
+                Some(index) => FkCheckParent::Index {
+                    parent_tbl,
+                    index,
+                    parent_pos: resolved.parent_pos,
+                },
                 None => FkCheckParent::Rowid { parent_tbl },
             };
             out.try_push(FkCheckItem {
@@ -8733,6 +8737,9 @@ pub enum FkCheckParent {
     Index {
         parent_tbl: Arc<BTreeTable>,
         index: Arc<Index>,
+        /// The positions of the parent key columns in `parent_tbl`, in the
+        /// order of the child key columns.
+        parent_pos: BoxedSlice<usize>,
     },
 }
 

@@ -1,9 +1,9 @@
-use crate::alloc::{vec, Arc, TursoIteratorExt, Vec};
+use crate::alloc::{vec, Arc, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt, Vec};
 use crate::namespace::NamespaceId;
 use crate::schema::{BTreeTable, FkCheckItem, FkCheckParent, Index, Schema, Table};
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
 use crate::translate::fkeys::{
-    copy_context_columns_with_affinity, open_read_index, open_read_table,
+    copy_context_columns_with_affinity, open_read_index, open_read_table, KeyConversions, KeySide,
 };
 use crate::vdbe::{
     builder::{DmlColumnContext, ProgramBuilder},
@@ -115,6 +115,7 @@ enum OpenParent {
         cursor_id: usize,
         parent_tbl: Arc<BTreeTable>,
         index: Arc<Index>,
+        conversions: KeyConversions,
     },
 }
 
@@ -137,20 +138,30 @@ pub(crate) fn emit_check_of_child(
     ) -> Result<()>,
 ) -> Result<()> {
     let child_cursor_id = open_read_table(program, table, database_id);
-    let parents: Vec<OpenParent> = items
-        .iter()
-        .map(|item| match &item.parent {
+    let mut parents: Vec<OpenParent> = Vec::try_with_capacity_ext(items.len())?;
+    for item in items {
+        parents.try_push(match &item.parent {
             FkCheckParent::Missing => OpenParent::Missing,
             FkCheckParent::Rowid { parent_tbl } => OpenParent::Rowid {
                 cursor_id: open_read_table(program, parent_tbl, database_id),
             },
-            FkCheckParent::Index { parent_tbl, index } => OpenParent::Index {
+            FkCheckParent::Index {
+                parent_tbl,
+                index,
+                parent_pos,
+            } => OpenParent::Index {
                 cursor_id: open_read_index(program, index, database_id),
                 parent_tbl: parent_tbl.clone(),
                 index: index.clone(),
+                conversions: KeyConversions::new(
+                    resolver,
+                    database_id,
+                    (table, &item.child_pos),
+                    (parent_tbl, parent_pos),
+                )?,
             },
-        })
-        .try_collect()?;
+        })?;
+    }
 
     let rowid_reg = program.alloc_register();
     let loop_end = program.allocate_label();
@@ -210,6 +221,7 @@ pub(crate) fn emit_check_of_child(
                 cursor_id,
                 parent_tbl,
                 index,
+                conversions,
             } => {
                 let key_len = item.child_pos.len();
                 let key_start = copy_context_columns_with_affinity(
@@ -219,12 +231,15 @@ pub(crate) fn emit_check_of_child(
                     index,
                     parent_tbl,
                 );
+                let violation = program.allocate_label();
+                conversions.emit_in_place(program, KeySide::Parent, key_start, violation);
                 program.emit_insn(Insn::Found {
                     cursor_id: *cursor_id,
                     target_pc: next_fk,
                     record_reg: key_start,
                     num_regs: key_len,
                 });
+                program.preassign_label_to_next_insn(violation);
             }
         }
 

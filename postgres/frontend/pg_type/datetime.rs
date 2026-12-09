@@ -7,6 +7,7 @@
 
 mod arithmetic;
 mod calendar;
+mod foreign_keys;
 mod formatting;
 mod functions;
 mod input;
@@ -30,6 +31,7 @@ use calendar::{
     POSTGRES_EPOCH_JDATE, TIMESTAMP_NOBEGIN, TIMESTAMP_NOEND, UNIX_EPOCH_JDATE, USECS_PER_DAY,
     USECS_PER_SEC,
 };
+pub(crate) use foreign_keys::foreign_key_conversion;
 pub(crate) use functions::{
     date_finite, interval_finite, register_datetime_functions, timestamp_finite,
 };
