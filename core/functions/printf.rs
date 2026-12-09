@@ -132,8 +132,8 @@ fn parse_format_spec(
         None
     };
 
-    // Skip length modifiers (l, ll, h, hh) - ignored in SQL context
-    while matches!(chars.peek(), Some(&'l') | Some(&'h')) {
+    // Skip long length modifiers, which do not affect SQL values.
+    while chars.peek() == Some(&'l') {
         chars.next();
     }
 
@@ -911,10 +911,8 @@ pub fn printf_c_arg_plan(format: &str) -> Vec<PrintfCArg> {
             }
         }
         let mut longs = 0;
-        while matches!(chars.peek(), Some(&'l') | Some(&'h')) {
-            if chars.peek() == Some(&'l') {
-                longs += 1;
-            }
+        while chars.peek() == Some(&'l') {
+            longs += 1;
             chars.next();
         }
         match chars.next() {
@@ -1737,6 +1735,21 @@ mod tests {
         assert_eq!(
             exec_printf(&[text("%n%b"), integer(42)]).unwrap(),
             *text("").get_value(),
+        );
+    }
+
+    #[test]
+    fn test_c_arg_plan_stops_at_short_length_modifier() {
+        for format in ["%hd", "%hhd", "%lhd", "%hd%s"] {
+            assert!(printf_c_arg_plan(format).is_empty(), "{format}");
+        }
+        assert_eq!(
+            printf_c_arg_plan("%d%*.*hd%s"),
+            vec![PrintfCArg::Int32, PrintfCArg::Int32, PrintfCArg::Int32],
+        );
+        assert_eq!(
+            printf_c_arg_plan("%ld%lld"),
+            vec![PrintfCArg::Int64, PrintfCArg::Int64],
         );
     }
 
