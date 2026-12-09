@@ -183,31 +183,6 @@ impl Dialect for PostgresDialect {
         Arc::new(turso_sqlite::SqliteDialect)
     }
 
-    fn format_view_sql(&self, _input: &str, stmt: &ast::Stmt) -> Result<String> {
-        turso_core::dialect::format_view_sql(stmt)
-    }
-
-    fn parse_view_sql(&self, sql: &str) -> Result<ast::Stmt> {
-        turso_core::dialect::parse_view_sql(self, sql)
-    }
-
-    fn format_index_sql(&self, _input: &str, stmt: &ast::Stmt) -> Result<String> {
-        Ok(stmt.to_string())
-    }
-
-    fn parse_index_sql(&self, sql: &str) -> Result<ast::Stmt> {
-        turso_core::dialect::parse_index_sql(self, sql)
-    }
-
-    fn altered_table_sql(
-        &self,
-        _stored_sql: &str,
-        _statement: &str,
-        rebuilt_sql: &str,
-    ) -> Result<String> {
-        Ok(rebuilt_sql.to_string())
-    }
-
     fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
         // Schema rows written by internal SQLite paths (e.g. sqlite_sequence)
         // carry no frontend marker and are plain SQLite SQL.
@@ -237,14 +212,7 @@ impl Dialect for PostgresDialect {
             return Ok(table);
         };
 
-        let parse_result =
-            turso_pg_parser::parse_stored_definition(raw_sql).map_err(sql_parse_error)?;
-        let translator =
-            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
-        let stmt = translator
-            .translate(&parse_result)
-            .map_err(sql_parse_error)?;
-        match stmt {
+        match translate_stored_sql(raw_sql)? {
             turso_core::ast::Stmt::CreateTable { tbl_name, body, .. } => {
                 let table = BTreeTable::from_create_table_ast(
                     &tbl_name,
@@ -270,14 +238,7 @@ impl Dialect for PostgresDialect {
             return canonical_table_sql_ast(self, sql);
         };
 
-        let parse_result =
-            turso_pg_parser::parse_stored_definition(raw_sql).map_err(sql_parse_error)?;
-        let translator =
-            turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
-        let stmt = translator
-            .translate(&parse_result)
-            .map_err(sql_parse_error)?;
-        match stmt {
+        match translate_stored_sql(raw_sql)? {
             stmt @ turso_core::ast::Stmt::CreateTable { .. } => Ok(stmt),
             _ => Err(sqlstate_error(
                 SQLSTATE_INTERNAL_ERROR,
@@ -346,6 +307,166 @@ impl Dialect for PostgresDialect {
                 .filter_map(|(position, column)| Some((position, column.identity_kind()?))),
         );
         Ok(format!("{identity_marker}{sql}"))
+    }
+
+    /// The statement as the user wrote it, with the engine name of the view
+    /// and with the schema that CREATE VIEW found each table in, as
+    /// PostgreSQL keeps the tables of a view. `stmt` has the tables that the
+    /// engine bound, and the text must give the same statement. When it does
+    /// not, or when the statement is SQLite text because the PostgreSQL
+    /// parser or translator refused it (see `parse`), the text is the SQLite
+    /// text of `stmt`.
+    fn format_view_sql(&self, input: &str, stmt: &ast::Stmt) -> Result<String> {
+        let (ast::Stmt::CreateView {
+            view_name,
+            columns,
+            select,
+            ..
+        }
+        | ast::Stmt::CreateMaterializedView {
+            view_name,
+            columns,
+            select,
+            ..
+        }) = stmt
+        else {
+            return Err(LimboError::InternalError(
+                "format_view_sql requires CREATE VIEW".to_string(),
+            ));
+        };
+        let rules = self.ident_rules();
+        let tables = turso_core::schema::view::referenced_tables(rules, select);
+        let schema_of = |table: &str| {
+            let table = rules.key(table);
+            match tables
+                .iter()
+                .filter(|(_, name)| *name == table)
+                .collect::<Vec<_>>()[..]
+            {
+                [(schema, _)] => schema.clone(),
+                _ => None,
+            }
+        };
+        // FIXME(pg-stored-sql): The engine also binds the sequence that
+        // nextval('name') and the other sequence functions name, and a view
+        // that calls one gets SQLite text, which has no IS UNKNOWN. Writing
+        // the bound sequence names into the text would keep PostgreSQL text.
+        let sql = turso_pg_parser::name_create_view(input, view_name.name.as_str())
+            .and_then(|sql| turso_pg_parser::qualify_view_tables(&sql, schema_of))
+            .ok()
+            .filter(|sql| match translate_stored_sql(sql) {
+                Ok(
+                    ast::Stmt::CreateView {
+                        columns: text_columns,
+                        select: text_select,
+                        ..
+                    }
+                    | ast::Stmt::CreateMaterializedView {
+                        columns: text_columns,
+                        select: text_select,
+                        ..
+                    },
+                ) => text_columns == *columns && text_select == *select,
+                _ => false,
+            });
+        match sql {
+            Some(sql) => Ok(encode_pg_schema_sql(&sql)),
+            None => turso_core::dialect::format_view_sql(stmt),
+        }
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> Result<ast::Stmt> {
+        // A view that the engine rewrote, as ALTER TABLE RENAME does, is
+        // SQLite text.
+        // FIXME(pg-stored-sql): RENAME rewrites views and indexes from the
+        // engine AST, and SQLite text has no IS UNKNOWN: the engine prints it
+        // as IS NULL. A RENAME that changes the PostgreSQL parse tree would
+        // keep PostgreSQL text.
+        let Some(raw_sql) = decode_stored_pg_schema_sql(sql) else {
+            return turso_core::dialect::parse_view_sql(self, sql);
+        };
+        match translate_stored_sql(raw_sql)? {
+            stmt @ (ast::Stmt::CreateView { .. } | ast::Stmt::CreateMaterializedView { .. }) => {
+                Ok(stmt)
+            }
+            _ => Err(sqlstate_error(
+                SQLSTATE_INTERNAL_ERROR,
+                "expected CREATE VIEW statement",
+                None,
+            )),
+        }
+    }
+
+    fn format_index_sql(&self, input: &str, stmt: &ast::Stmt) -> Result<String> {
+        let ast::Stmt::CreateIndex {
+            idx_name, tbl_name, ..
+        } = stmt
+        else {
+            return Err(LimboError::InternalError(
+                "format_index_sql requires CREATE INDEX".to_string(),
+            ));
+        };
+        // The statement is SQLite text when the PostgreSQL parser or
+        // translator refused it (see `parse`), and the text must give the
+        // same index when the schema is read again.
+        let sql = turso_pg_parser::name_create_index_and_table(
+            input,
+            idx_name.name.as_str(),
+            tbl_name.as_str(),
+        )
+        .ok()
+        .filter(|sql| translate_stored_sql(sql).is_ok_and(|from_text| from_text == *stmt));
+        match sql {
+            Some(sql) => Ok(encode_pg_schema_sql(&sql)),
+            None => Ok(stmt.to_string()),
+        }
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> Result<ast::Stmt> {
+        // The indexes of the engine's own tables, and an index that the
+        // engine rewrote, as ALTER TABLE RENAME does, are SQLite text.
+        let Some(raw_sql) = decode_stored_pg_schema_sql(sql) else {
+            return turso_core::dialect::parse_index_sql(self, sql);
+        };
+        match translate_stored_sql(raw_sql)? {
+            stmt @ ast::Stmt::CreateIndex { .. } => Ok(stmt),
+            _ => Err(sqlstate_error(
+                SQLSTATE_INTERNAL_ERROR,
+                "expected CREATE INDEX statement",
+                None,
+            )),
+        }
+    }
+
+    /// The PostgreSQL text of a table changes as the statement changes the
+    /// table. A table that has SQLite text, because the engine rewrote it,
+    /// and a statement that is not PostgreSQL text give the SQLite text of
+    /// the engine.
+    fn altered_table_sql(
+        &self,
+        stored_sql: &str,
+        statement: &str,
+        rebuilt_sql: &str,
+    ) -> Result<String> {
+        let Some(raw_sql) = decode_stored_pg_schema_sql(stored_sql) else {
+            return Ok(rebuilt_sql.to_string());
+        };
+        // The statement is SQLite text when the PostgreSQL parser or
+        // translator refused it (see `parse`).
+        let Ok(altered) = turso_pg_parser::alter_stored_table(raw_sql, statement) else {
+            return Ok(rebuilt_sql.to_string());
+        };
+        let altered = encode_pg_schema_sql(&altered);
+        // The engine changed its schema as the statement says, and the text
+        // must give the same table when the schema is read again.
+        let from_text = self.parse_table_sql(&altered, 0)?;
+        let from_engine = self.parse_table_sql(rebuilt_sql, 0)?;
+        turso_core::turso_assert!(
+            same_definition(&from_text, &from_engine),
+            "the PostgreSQL text of an altered table describes the table that the engine has",
+            { "text": altered, "engine": rebuilt_sql }
+        );
+        Ok(altered)
     }
 
     fn schema_builder(
@@ -1092,6 +1213,40 @@ impl DialectChecks for PostgresDialect {
             None,
         ))
     }
+}
+
+/// Whether two tables have the same columns, with the same types, and the
+/// same constraints.
+fn same_definition(a: &BTreeTable, b: &BTreeTable) -> bool {
+    let columns = |table: &BTreeTable| -> Vec<(Option<String>, String)> {
+        table
+            .columns()
+            .iter()
+            .map(|column| (column.name.clone(), column.ty_str.clone()))
+            .collect()
+    };
+    let checks = |table: &BTreeTable| -> Vec<Option<String>> {
+        table
+            .check_constraints
+            .iter()
+            .map(|check| check.name.clone())
+            .collect()
+    };
+    columns(a) == columns(b)
+        && checks(a) == checks(b)
+        && a.foreign_keys.len() == b.foreign_keys.len()
+        && a.unique_sets.len() == b.unique_sets.len()
+        && a.primary_key_columns == b.primary_key_columns
+}
+
+/// Parses and translates `sql`, the PostgreSQL text of a stored table, view or
+/// index without its marker.
+fn translate_stored_sql(sql: &str) -> Result<ast::Stmt> {
+    let parse_result = turso_pg_parser::parse_stored_definition(sql).map_err(sql_parse_error)?;
+    turso_pg_parser::translator::PostgreSQLTranslator::new()
+        .with_source_text(sql)
+        .translate(&parse_result)
+        .map_err(sql_parse_error)
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {
