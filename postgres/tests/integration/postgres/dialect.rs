@@ -994,17 +994,19 @@ fn a_schema_keeps_its_oid_and_id_while_others_come_and_go(db: TempDatabase) {
         };
         rows.row().unwrap().get_value(0).to_string()
     };
-    assert_eq!(oid_of("b"), "16386");
-    assert_eq!(oid_of("a"), "16387");
+    assert_eq!(oid_of("public"), "2200");
+    assert_eq!(oid_of("b"), "16384");
+    assert_eq!(oid_of("a"), "16385");
     conn.execute("DROP SCHEMA b").unwrap();
-    assert_eq!(oid_of("a"), "16387");
+    assert_eq!(oid_of("a"), "16385");
     conn.execute("CREATE SCHEMA c").unwrap();
-    assert_eq!(oid_of("c"), "16388");
+    assert_eq!(oid_of("c"), "16386");
+    // The id of the namespace is the oid of the schema.
     assert_eq!(
         conn.inner().qualifier("c"),
         Some(turso_core::Qualifier::in_main(
             "c",
-            turso_core::NamespaceId::new(4)
+            turso_core::NamespaceId::new(16386)
         ))
     );
 }
@@ -4698,7 +4700,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_init_privs', 'pg_class') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_init_privs', 'pg_class', 'pg_namespace') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {
@@ -4709,16 +4711,16 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
         stored,
         [
             (
-                "__turso_ns1_t2".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns1_t2 (x int UNIQUE)".to_string()
+                "__turso_ns16384_t1".to_string(),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t1 (x int UNIQUE)".to_string()
             ),
             (
-                "__turso_ns2_t1".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t1 (x int UNIQUE)".to_string()
+                "__turso_ns16384_t4".to_string(),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t4 (x int REFERENCES __turso_ns16384_t1 (x), y int REFERENCES __turso_ns2200_t2 (x))".to_string()
             ),
             (
-                "__turso_ns2_t4".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t4 (x int REFERENCES __turso_ns2_t1 (x), y int REFERENCES __turso_ns1_t2 (x))".to_string()
+                "__turso_ns2200_t2".to_string(),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t2 (x int UNIQUE)".to_string()
             ),
         ]
     );

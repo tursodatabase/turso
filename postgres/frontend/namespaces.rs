@@ -1,51 +1,73 @@
-//! The schemas of a database, which core calls namespaces.
+//! The rows of `pg_namespace`: the schemas of a database.
 //!
-//! The frontend keeps them in a table of its own in the root namespace,
-//! `__turso_internal_namespaces`. A row has the id of the namespace, which
-//! is the rowid, and its name. `CREATE SCHEMA` inserts a row, `DROP SCHEMA`
-//! deletes it, and a step of the schema loader gives the rows to the schema
-//! of core, which names the namespaces from them.
+//! `pg_namespace` is a catalog of [`crate::catalog_table`]. Its stored table
+//! is where the database keeps the schemas that statements create:
+//! `CREATE SCHEMA` inserts a row, `DROP SCHEMA` deletes it, and the schema
+//! loader of core reads the rows to know the namespaces. As in PostgreSQL,
+//! the oid of the row is the only identity of the schema, so it is also the
+//! id of the namespace in core. A new schema takes its oid from the oid
+//! counter of [`crate::oids`].
 //!
-//! The open functions of the frontend create the table with a row for
-//! `public`, which has the id 1. A new schema takes the id after the largest
-//! one that a namespace or a stored object has.
+//! The built-in rows are those of a database that `initdb` of PostgreSQL
+//! made: `pg_catalog`, `pg_toast`, `public` and `information_schema`.
+//! `public` is the default namespace of the dialect, so a new database has
+//! it and stores no row for it. `DROP SCHEMA public` writes a tombstone for
+//! its built-in row, and the schema loader then gives core no namespace
+//! for it. A later `CREATE SCHEMA public` makes a stored row with a new
+//! oid, as in PostgreSQL.
+//!
+//! `pg_catalog` is the root namespace of core, which has the id 0, and its
+//! oid is 11. It is the one namespace whose id is not its oid.
 
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::{
-    CmdContext, CreateSchema, DropSchema, Insn, LoadQuery, LoadStep, ProgramBuilder, Result, Row,
-    SchemaLoad,
+    CmdContext, CreateSchema, DropSchema, Insn, LimboError, LoadQuery, LoadStep, ProgramBuilder,
+    Result, Row, SchemaLoad, Value,
 };
+use turso_pg_catalog::{CatalogTable, PgInitPrivs, PgNamespace};
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog::PostgresDialect;
+use crate::catalog_table::{catalog, TOMBSTONE_TABLE_NAME};
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
-use crate::schema_init::TableInit;
 
-const NAMESPACES_TABLE_NAME: &str = "__turso_internal_namespaces";
+/// The oid that initdb gives the schema `public`.
+pub(crate) const PUBLIC_NAMESPACE_OID: i64 = turso_pg_catalog::PG_PUBLIC_NAMESPACE as i64;
 
-/// The namespace of the schema `public` of a database that still has the
-/// one that it was created with.
-pub(crate) const PUBLIC_NAMESPACE: NamespaceId = NamespaceId::new(1);
+/// The namespace of the schema `public`.
+pub(crate) const PUBLIC_NAMESPACE: NamespaceId = NamespaceId::new(PUBLIC_NAMESPACE_OID as u32);
 
 const NAME_COLUMN: usize = 1;
+const OWNER_COLUMN: usize = 2;
 
-pub(crate) const TABLE_INIT: TableInit = TableInit {
-    table: NAMESPACES_TABLE_NAME,
-    statements: &[
-        "CREATE TABLE __turso_internal_namespaces (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
-        "INSERT INTO __turso_internal_namespaces (id, name) VALUES (1, 'public')",
-    ],
-};
+/// The oid of the schema of `namespace`.
+pub(crate) fn namespace_oid(namespace: NamespaceId) -> i64 {
+    if namespace.is_root() {
+        return i64::from(crate::procs::PG_CATALOG);
+    }
+    i64::from(namespace.as_u32())
+}
 
-/// The query that reads the `(id, name)` of each schema. None while the
-/// database has no namespaces table, which is until the open functions of
-/// the frontend create it.
+/// The query that reads the `(id, name)` of each schema that a statement
+/// created from the stored table of `pg_namespace`, and then the oid of
+/// each built-in schema that a statement dropped, with NULL as its name.
+/// None while the database has no stored table, which is until the open
+/// functions of the frontend create it. The query is a statement of the
+/// engine, so it reads the stored table and not the built-in rows: `public`
+/// is the default namespace of the dialect, and the other built-in schemas
+/// are not namespaces of core.
 fn namespace_rows_query(schema: &Schema) -> Option<String> {
-    schema
-        .has_table(NamespaceId::ROOT, NAMESPACES_TABLE_NAME)
-        .then(|| format!("SELECT id, name FROM {NAMESPACES_TABLE_NAME}"))
+    if !schema.has_table(NamespaceId::ROOT, PgNamespace::NAME) {
+        return None;
+    }
+    let mut query = format!("SELECT oid, nspname FROM {}", PgNamespace::NAME);
+    if schema.has_table(NamespaceId::ROOT, TOMBSTONE_TABLE_NAME) {
+        let tombstones = catalog::<PgNamespace>().select_tombstones_sql();
+        query.push_str(&format!(" UNION ALL SELECT key1, NULL FROM ({tombstones})"));
+    }
+    Some(query)
 }
 
 /// The step that gives the schemas of the database to the schema of core:
@@ -56,6 +78,8 @@ fn namespace_rows_query(schema: &Schema) -> Option<String> {
 pub(crate) struct NamespaceRows {
     queried: bool,
     rows: Vec<(i64, String)>,
+    /// The built-in schemas that a statement dropped.
+    dropped: Vec<NamespaceId>,
 }
 
 impl LoadStep for NamespaceRows {
@@ -69,26 +93,38 @@ impl LoadStep for NamespaceRows {
         if let Some(query) = namespace_rows_query(load.schema()) {
             return Ok(Some(LoadQuery::engine_metadata_read(query)));
         }
-        // Without the table, the database has the default namespaces of
-        // the dialect.
         load.schema_mut()?
-            .load_namespace_names(&PostgresDialect::default(), None)?;
+            .load_namespace_names(&PostgresDialect::default(), &[], &[])?;
         Ok(None)
     }
 
     fn row(&mut self, _load: &mut SchemaLoad, row: &Row) -> Result<()> {
-        self.rows
-            .push((row.get::<i64>(0)?, row.get::<&str>(1)?.to_string()));
+        let oid = row.get::<i64>(0)?;
+        match row.get::<&Value>(1)?.to_text() {
+            Some(name) => self.rows.push((oid, name.to_string())),
+            None => {
+                let id = u32::try_from(oid).map_err(|_| {
+                    LimboError::Corrupt(format!(
+                        "a tombstone of {} has the oid {oid}",
+                        PgNamespace::NAME
+                    ))
+                })?;
+                self.dropped.push(NamespaceId::new(id));
+            }
+        }
         Ok(())
     }
 
     fn end_of_rows(&mut self, load: &mut SchemaLoad) -> Result<()> {
-        load.schema_mut()?
-            .load_namespace_names(&PostgresDialect::default(), Some(&self.rows))
+        load.schema_mut()?.load_namespace_names(
+            &PostgresDialect::default(),
+            &self.dropped,
+            &self.rows,
+        )
     }
 }
 
-/// Emits the insert of the row of a new schema, and puts its id into the
+/// Emits the insert of the row of a new schema, and puts its oid into the
 /// register that core reads the id of the namespace from.
 pub(crate) fn emit_create_schema(
     program: &mut ProgramBuilder,
@@ -96,16 +132,13 @@ pub(crate) fn emit_create_schema(
     schema: &CreateSchema<'_>,
 ) -> Result<()> {
     let writer = open_writer(program, ctx.schema)?;
-    let row = writer.alloc_row(program);
-    // The id is chosen when the statement is prepared, from the schema in
-    // memory, so that the id of a namespace whose objects are still stored
-    // is not given again.
-    let id = ctx.schema.next_namespace_id();
-    program.emit_int(i64::from(id.as_u32()), row.rowid);
+    let row = writer.alloc_row_with_oid(program, ctx)?;
     program.emit_insn(Insn::String8 {
         value: schema.name.to_string(),
         dest: row.column(NAME_COLUMN),
     });
+    // The bootstrap superuser owns a new schema.
+    program.emit_int(crate::catalog::SUPERUSER_OID, row.column(OWNER_COLUMN));
     writer.insert(program, &row);
     program.emit_insn(Insn::Copy {
         src_reg: row.rowid,
@@ -116,19 +149,36 @@ pub(crate) fn emit_create_schema(
 }
 
 /// Emits the deletion of the row of the schema that the statement drops.
+/// A schema that a statement created has a stored row. A built-in schema
+/// has none, so its built-in row gets a tombstone, and so does the row of
+/// its initial privileges.
 pub(crate) fn emit_drop_schema(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     schema: &DropSchema<'_>,
 ) -> Result<()> {
+    let oid = namespace_oid(schema.id);
+    let is_builtin = u32::try_from(oid).is_ok_and(|oid| PgNamespace::by_oid(oid).is_some());
+    if is_builtin {
+        catalog::<PgNamespace>().emit_tombstone(program, ctx.schema, &[oid])?;
+        // PostgreSQL deletes the initial privileges of an object with the
+        // object. `public` is the one built-in schema that a statement
+        // drops, and `initdb` granted privileges on it.
+        return catalog::<PgInitPrivs>().emit_tombstone(
+            program,
+            ctx.schema,
+            &[oid, i64::from(PgNamespace::OID), 0],
+        );
+    }
     let writer = open_writer(program, ctx.schema)?;
-    let id_reg = program.alloc_register();
-    program.emit_int(i64::from(schema.id.as_u32()), id_reg);
+    let oid_reg = program.alloc_register();
+    program.emit_int(oid, oid_reg);
     let row = writer.seek_row(
         program,
-        id_reg,
+        oid_reg,
         format!(
-            "{NAMESPACES_TABLE_NAME} has no row for schema {}",
+            "{} has no row for schema {}",
+            PgNamespace::NAME,
             schema.name
         ),
     );
@@ -136,14 +186,14 @@ pub(crate) fn emit_drop_schema(
     Ok(())
 }
 
-/// Opens the namespaces table for writing. A database has no such table
-/// when the open functions of the frontend did not create it, as in a
-/// read-only open of a database without it.
+/// Opens the stored table of `pg_namespace` for writing. A database has no
+/// such table when the open functions of the frontend did not create it, as
+/// in a read-only open of a database without it.
 fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
-    CatalogWriter::open_table(program, schema, NAMESPACES_TABLE_NAME, 0)?.ok_or_else(|| {
+    CatalogWriter::open(program, schema, catalog::<PgNamespace>())?.ok_or_else(|| {
         sqlstate_error(
             SQLSTATE_READ_ONLY_SQL_TRANSACTION,
-            "the database has no namespaces table",
+            format!("the database has no {} table", PgNamespace::NAME),
             None,
         )
     })

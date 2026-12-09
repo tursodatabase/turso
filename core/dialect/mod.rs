@@ -596,8 +596,10 @@ pub trait Dialect: Send + Sync + 'static {
         &[]
     }
 
-    /// The namespaces of a database whose catalog stores no namespaces,
-    /// with their ids.
+    /// The namespaces that a new database has. The catalog stores no row
+    /// for them. When DROP SCHEMA drops one, the catalog records that, and
+    /// gives its id to [`Schema::load_namespace_names`] when the schema is
+    /// loaded.
     ///
     /// PostgreSQL has the schema public. SQLite has no namespaces.
     fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {

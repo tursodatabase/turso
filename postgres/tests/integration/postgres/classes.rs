@@ -214,7 +214,7 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
     assert_eq!(rows.len(), 3, "{rows:?}");
     let (t_oid, _, t_namespace, t_kind, t_owner) = class_row(&conn, "t").unwrap();
     assert_eq!(t_oid, 16384);
-    assert_eq!(t_namespace, 1, "public is namespace 1");
+    assert_eq!(t_namespace, 2200, "public is namespace 2200");
     assert_eq!(t_kind, "r");
     assert_eq!(t_owner, 0, "owned by the bootstrap superuser");
     assert_eq!(class_row(&conn, "t_pkey").unwrap().0, 16385);
@@ -223,7 +223,7 @@ fn a_new_database_has_the_classes_table_and_ddl_maintains_it() {
     pg.execute("CREATE INDEX t_name ON t (name)").unwrap();
     assert_eq!(
         class_row(&conn, "t_name").unwrap(),
-        (16387, "t_name".to_string(), 1, "i".to_string(), 0)
+        (16387, "t_name".to_string(), 2200, "i".to_string(), 0)
     );
 
     pg.execute("CREATE VIEW v AS SELECT id FROM t").unwrap();

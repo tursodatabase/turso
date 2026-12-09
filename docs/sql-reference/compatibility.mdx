@@ -112,6 +112,14 @@ as one operation, including its schema elements or cascading drops.
 An error or cancellation before commit rolls back the whole operation.
 Cancellation after commit does not undo the changes.
 
+A schema is a row of `pg_namespace`, and the oid of the row identifies the schema.
+A new database has `public` with oid 2200. `DROP SCHEMA public` drops it like any
+other schema, and `CREATE SCHEMA public` then creates a schema with a new oid, as
+in PostgreSQL. `CREATE SCHEMA` with the name of a built-in schema fails with
+SQLSTATE 42P06. `DROP SCHEMA pg_catalog` and `DROP SCHEMA pg_toast` fail with
+SQLSTATE 2BP01, as in PostgreSQL. `DROP SCHEMA information_schema` fails with
+SQLSTATE 0A000, where PostgreSQL drops the schema.
+
 ## See Also
 
 - [Experimental Features](/docs/sql-reference/experimental-features) for how to enable experimental features

@@ -15,8 +15,8 @@
 //! deletes its comments in its own bytecode, and one that drops a schema is
 //! followed by an engine statement that does.
 //!
-//! A statement does not change a built-in comment: `COMMENT ON` a built-in
-//! object, such as the schema `public`, is refused. Objects that users
+//! A statement changes the built-in comment of the schema `public` alone:
+//! `COMMENT ON` another built-in object is refused. Objects that users
 //! create have oids from `FirstNormalObjectId` on, so their comments never
 //! have the key of a built-in comment.
 
@@ -35,11 +35,11 @@ use turso_pg_parser::translator::{
     is_catalog_table_name, PgCommentObject, PgCommentOnStmt, PG_CLASS_OID, PG_NAMESPACE_OID,
 };
 
-use crate::catalog::namespace_oid;
 use crate::catalog_table::Catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
 use crate::classes::{class_catalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
+use crate::namespaces::namespace_oid;
 use crate::roles::schema_roles;
 use crate::session::relation_lookup_namespaces;
 
@@ -97,7 +97,7 @@ pub(crate) fn delete_schema_comment_statements(
         return Ok(Vec::new());
     }
     let comment = DescribedObject {
-        objoid: namespace_oid(schema, namespace),
+        objoid: namespace_oid(namespace),
         classoid: PG_NAMESPACE_OID,
         objsubid: 0,
     };
@@ -193,7 +193,7 @@ fn described_object(conn: &Arc<Connection>, object: &PgCommentObject) -> Result<
                 ));
             }
             Ok(DescribedObject {
-                objoid: namespace_oid(&schema, namespace.target.id),
+                objoid: namespace_oid(namespace.target.id),
                 classoid: PG_NAMESPACE_OID,
                 objsubid: 0,
             })

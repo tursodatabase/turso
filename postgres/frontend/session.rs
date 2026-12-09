@@ -2744,15 +2744,18 @@ fn create_schema_commands(
     stmt: &PgCreateSchemaStmt,
 ) -> Result<Vec<DeferredStatement>> {
     let name = stmt.name.clone();
-    if conn.qualifier(&name).is_some() {
+    let already_exists = || {
         if stmt.if_not_exists {
             return Ok(Vec::new());
         }
-        return Err(sqlstate_error(
+        Err(sqlstate_error(
             SQLSTATE_DUPLICATE_SCHEMA,
             format!("schema \"{name}\" already exists"),
             None,
-        ));
+        ))
+    };
+    if conn.qualifier(&name).is_some() {
+        return already_exists();
     }
     if name.starts_with("pg_") {
         return Err(sqlstate_error(
@@ -2761,6 +2764,11 @@ fn create_schema_commands(
                 "unacceptable schema name \"{name}\": the prefix \"pg_\" is reserved for system schemas"
             ), None,
         ));
+    }
+    // A built-in schema that is not a namespace of core, which is
+    // `information_schema`: the connection has no qualifier for it.
+    if catalog::namespace_exists(conn, &name) {
+        return already_exists();
     }
 
     if !stmt.elements.is_empty() && !conn.get_auto_commit() {
@@ -2791,13 +2799,28 @@ fn drop_schema_commands(
     stmt: &PgDropSchemaStmt,
 ) -> Result<Vec<DeferredStatement>> {
     let name = stmt.name.clone();
+    // These schemas are rows of `pg_namespace` and not namespaces of core.
+    if let Some((oid, _)) = crate::catalog::builtin_schemas().find(|(_, builtin)| *builtin == name)
+    {
+        if turso_pg_catalog::is_pinned_object(
+            <turso_pg_catalog::PgNamespace as turso_pg_catalog::CatalogTable>::OID,
+            oid,
+        ) {
+            return Err(sqlstate_error(
+                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!("cannot drop schema {name} because it is required by the database system"),
+                None,
+            ));
+        }
+        // PostgreSQL drops information_schema with its views.
+        return Err(not_supported(format!("DROP SCHEMA {name}")));
+    }
     if !schema_exists(conn, &name) {
         if stmt.if_exists {
             return Ok(Vec::new());
         }
         return Err(undefined_schema(&name));
     }
-
     let objects = schema_objects(conn, &name)?;
     if !stmt.cascade && !objects.is_empty() {
         return Err(sqlstate_error(
@@ -3417,6 +3440,7 @@ mod tests {
             };
             assert_eq!(
                 *rows.row().unwrap().get_value(0),
+                // pg_catalog, pg_toast, information_schema, public and app.
                 turso_core::Value::from_i64(5),
                 "{view}"
             );

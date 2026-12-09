@@ -47,24 +47,27 @@ use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModul
 use turso_core::schema::{BTreeTable, Schema};
 use turso_core::types::{IOCompletions, IOResultOr};
 use turso_core::{
-    Completion, Connection, IOResult, LimboError, NamespaceId, Numeric, OpenOptions, Result,
-    Statement, StepResult, Value,
+    Completion, Connection, IOResult, Insn, LimboError, NamespaceId, Numeric, OpenOptions,
+    ProgramBuilder, Result, Statement, StepResult, Value,
 };
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
 use turso_pg_catalog::{
     is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum,
-    PgInitPrivs, RowObject, RowSink,
+    PgInitPrivs, PgNamespace, RowObject, RowSink,
 };
+use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 use turso_sqlite::SqliteDialect;
 
+use crate::catalog_writer::CatalogWriter;
+use crate::error::sqlstate_error;
 use crate::schema_init::TableInit;
 
 /// The table of the tombstones of every catalog. A row has the oid of the
 /// catalog and the key of the built-in row that a statement deleted. A key
 /// with fewer columns than the table has 0 in the other ones.
-const TOMBSTONE_TABLE_NAME: &str = "__turso_internal_pg_tombstones";
+pub(crate) const TOMBSTONE_TABLE_NAME: &str = "__turso_internal_pg_tombstones";
 
 /// The number of key columns of [`TOMBSTONE_TABLE_NAME`].
 const TOMBSTONE_KEY_COLUMNS: usize = 3;
@@ -78,8 +81,11 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 3]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 4]> = LazyLock::new(|| {
     [
+        // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
+        // reads it.
+        Catalog::of::<PgNamespace>(),
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
@@ -358,18 +364,9 @@ impl Catalog {
     /// with the key `key`, or nothing when no built-in row has that key.
     /// Fails when a statement cannot write the row with that key.
     fn tombstone_statements(&self, key: &[i64]) -> Result<Vec<String>> {
-        if !self.is_writable(key) {
-            return Err(LimboError::InternalError(format!(
-                "a statement would write the row {key:?} of {}, which cannot be written",
-                self.name()
-            )));
-        }
-        if self.rows.key_range(key).is_empty() {
+        let Some(values) = self.tombstone_row(key)? else {
             return Ok(Vec::new());
-        }
-        let mut values = vec![self.table_oid];
-        values.extend(key);
-        values.resize(1 + TOMBSTONE_KEY_COLUMNS, 0);
+        };
         let values: Vec<String> = values.iter().map(i64::to_string).collect();
         // The built-in row can have a tombstone already.
         Ok(vec![format!(
@@ -378,8 +375,64 @@ impl Catalog {
         )])
     }
 
+    /// Emits the bytecode that writes the tombstone of the built-in row
+    /// with the key `key`, for a statement that writes the catalog with
+    /// bytecode. The statement fails when the row has a tombstone already,
+    /// and when a statement cannot write the row.
+    pub(crate) fn emit_tombstone(
+        &self,
+        program: &mut ProgramBuilder,
+        schema: &Schema,
+        key: &[i64],
+    ) -> Result<()> {
+        let values = self.tombstone_row(key)?.ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "a statement would delete the row {key:?} of {}, which is not a built-in row",
+                self.name()
+            ))
+        })?;
+        let writer = CatalogWriter::open_table(program, schema, TOMBSTONE_TABLE_NAME, 1)?
+            .ok_or_else(|| {
+                sqlstate_error(
+                    SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                    format!("the database has no {TOMBSTONE_TABLE_NAME} table"),
+                    None,
+                )
+            })?;
+        let row = writer.alloc_row(program);
+        program.emit_insn(Insn::NewRowid {
+            cursor: writer.table_cursor(),
+            rowid_reg: row.rowid,
+            prev_largest_reg: 0,
+        });
+        for (position, value) in values.into_iter().enumerate() {
+            program.emit_int(value, row.column(position));
+        }
+        writer.insert(program, &row);
+        Ok(())
+    }
+
+    /// The values of the columns of the tombstone of the built-in row with
+    /// the key `key`, or `None` when no built-in row has that key. Fails
+    /// when a statement cannot write the row with that key.
+    fn tombstone_row(&self, key: &[i64]) -> Result<Option<Vec<i64>>> {
+        if !self.is_writable(key) {
+            return Err(LimboError::InternalError(format!(
+                "a statement would write the row {key:?} of {}, which cannot be written",
+                self.name()
+            )));
+        }
+        if self.rows.key_range(key).is_empty() {
+            return Ok(None);
+        }
+        let mut values = vec![self.table_oid];
+        values.extend(key);
+        values.resize(1 + TOMBSTONE_KEY_COLUMNS, 0);
+        Ok(Some(values))
+    }
+
     /// The query that reads the keys of the tombstones of the catalog.
-    fn select_tombstones_sql(&self) -> String {
+    pub(crate) fn select_tombstones_sql(&self) -> String {
         format!(
             "SELECT key1, key2, key3 FROM {TOMBSTONE_TABLE_NAME} WHERE catalog = {}",
             self.table_oid

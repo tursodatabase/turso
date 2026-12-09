@@ -540,7 +540,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
         // itself is built with NULLs first, as that version built it.
         conn.inner()
             .prepare_engine_schema_statement(
-                "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)' WHERE name = '__turso_ns1_i'",
+                "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns2200_i ON __turso_ns2200_t (a)' WHERE name = '__turso_ns2200_i'",
             )
             .unwrap()
             .run_ignore_rows()
@@ -552,7 +552,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     let rows = conn
         .inner()
         .prepare_engine_schema_statement(
-            "SELECT sql FROM sqlite_schema WHERE name = '__turso_ns1_i'",
+            "SELECT sql FROM sqlite_schema WHERE name = '__turso_ns2200_i'",
         )
         .unwrap()
         .run_collect_rows()
@@ -560,7 +560,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     assert_eq!(
         rows,
         vec![vec![Value::build_text(
-            "CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)"
+            "CREATE INDEX __turso_ns2200_i ON __turso_ns2200_t (a)"
         )]]
     );
 
