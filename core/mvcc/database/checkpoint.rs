@@ -2682,6 +2682,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     }); // TODO: schema_did_change??
                 }
                 self.lock_states.pager_write_tx = true;
+                // Each table row that the next states write or delete adds its rowid to this
+                // set, so the set gets the room for all of them now. A set that grows keeps its
+                // old and its new table at each growth, while the write set is also live.
+                self.written_table_rowids
+                    .try_reserve(self.write_set.len())?;
                 self.state = CheckpointState::WriteRow {
                     write_set_index: 0,
                     requires_seek: true,
