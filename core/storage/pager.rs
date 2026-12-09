@@ -5,6 +5,7 @@ use crate::io::AtomicFileSyncType;
 use crate::io::FileSyncType;
 use crate::io::WriteBatch;
 use crate::storage::btree::PinGuard;
+use crate::storage::cursor_registry::CursorRegistry;
 use crate::storage::subjournal::Subjournal;
 use crate::storage::wal::{CheckpointLockSource, PreparedFrames};
 use crate::storage::{
@@ -1825,65 +1826,10 @@ pub struct Pager {
     /// Only stored on Apple platforms; on others, always returns Fsync.
     #[cfg(target_vendor = "apple")]
     sync_type: AtomicFileSyncType,
-    /// Live BTreeCursors on this pager, bucketed by btree root page.
-    /// Counterpart of SQLite's BtShared.pCursor list; bucketing per root
-    /// supplies the BTCF_Multiple fast path (btree.c:9348).
-    pub(crate) cursor_registry: Mutex<rustc_hash::FxHashMap<i64, Vec<RegisteredCursor>>>,
-    /// Record buffers retired by closed cursors, kept for the next cursor so
-    /// each statement execution does not allocate and free a page-sized
-    /// buffer per cursor.
-    record_pool: Mutex<Vec<crate::types::RecordBuf>>,
-    /// Heap allocations of closed b-tree cursors, kept for the next cursor so
-    /// each statement execution does not allocate and free one per cursor.
-    /// The boxes are the point: each one is a cursor-sized allocation.
-    #[allow(clippy::vec_box)]
-    cursor_allocations: Mutex<Vec<Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>>>,
+    /// The b-tree cursors that are open on this pager, and the allocations
+    /// that closed cursors leave for later cursors.
+    cursors: CursorRegistry,
 }
-
-/// Retired record buffers kept per pager. Each holds a page-sized allocation.
-const RECORD_POOL_SIZE: usize = 8;
-
-/// Retired cursor allocations kept per pager.
-const CURSOR_POOL_SIZE: usize = 8;
-
-/// Raw fat pointer to a registered cursor.
-///
-/// # Safety
-/// Dereferencing requires that no other reference to the referent cursor
-/// is live at the same time. The registry Mutex serializes registry
-/// mutation but not access to the cursors themselves; that exclusion comes
-/// from the execution model — a Connection runs one statement at a time,
-/// and a statement's cursors are touched only by its executor thread.
-///
-/// Identity compares the data half of the pointer only: codegen may emit
-/// multiple vtable pointers for the same trait/type pair across
-/// translation units, so vtable comparison can spuriously fail.
-#[derive(Clone, Copy)]
-pub(crate) struct RegisteredCursor(std::ptr::NonNull<dyn crate::storage::btree::CursorTrait>);
-
-impl RegisteredCursor {
-    pub(crate) fn for_cursor(cursor: &dyn crate::storage::btree::CursorTrait) -> Self {
-        Self(std::ptr::NonNull::from(cursor))
-    }
-
-    /// # Safety
-    /// See the type-level doc.
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) unsafe fn as_mut(&self) -> &mut dyn crate::storage::btree::CursorTrait {
-        unsafe { self.0.as_ptr().as_mut().unwrap() }
-    }
-}
-
-impl PartialEq for RegisteredCursor {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.as_ptr() as *const () == other.0.as_ptr() as *const ()
-    }
-}
-
-impl Eq for RegisteredCursor {}
-
-unsafe impl Send for RegisteredCursor {}
-unsafe impl Sync for RegisteredCursor {}
 
 assert_send_sync!(Pager);
 
@@ -2132,143 +2078,21 @@ impl Pager {
             shared,
             #[cfg(target_vendor = "apple")]
             sync_type: AtomicFileSyncType::new(FileSyncType::Fsync),
-            cursor_registry: Mutex::new(rustc_hash::FxHashMap::default()),
-            record_pool: Mutex::new(Vec::new()),
-            cursor_allocations: Mutex::new(Vec::new()),
+            cursors: CursorRegistry::new(),
         })
     }
 
-    /// An allocation retired by an earlier b-tree cursor on this pager, if any.
-    pub(crate) fn take_cursor_allocation(
-        &self,
-    ) -> Option<Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>> {
-        self.cursor_allocations.lock().pop()
-    }
-
-    /// Keep the allocation of a closed b-tree cursor for the next cursor on
-    /// this pager. Extra allocations beyond the pool size are freed.
-    pub(crate) fn recycle_cursor_allocation(
-        &self,
-        allocation: Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>,
-    ) {
-        let mut pool = self.cursor_allocations.lock();
-        if pool.len() < CURSOR_POOL_SIZE {
-            pool.push(allocation);
-        }
-    }
-
-    /// A record buffer retired by an earlier cursor on this pager, if any.
-    pub(crate) fn take_record_buf(&self) -> Option<crate::types::RecordBuf> {
-        self.record_pool.lock().pop()
+    /// The b-tree cursors that are open on this pager, and the allocations
+    /// that closed cursors leave for later cursors.
+    pub(crate) fn cursors(&self) -> &CursorRegistry {
+        &self.cursors
     }
 
     /// Capacities of the record buffers that later cursors on this pager can
     /// reuse.
     #[cfg(feature = "test_helper")]
     pub fn record_pool_capacities(&self) -> Vec<usize> {
-        self.record_pool
-            .lock()
-            .iter()
-            .map(|buf| buf.capacity())
-            .collect()
-    }
-
-    /// Keep a retired record buffer for the next cursor on this pager. Extra
-    /// buffers beyond the pool size or larger than the largest page are freed.
-    pub(crate) fn recycle_record_buf(&self, buf: crate::types::RecordBuf) {
-        if buf.capacity() > PageSize::MAX as usize {
-            return;
-        }
-        let mut pool = self.record_pool.lock();
-        if pool.len() < RECORD_POOL_SIZE {
-            pool.push(buf);
-        }
-    }
-
-    /// Add a cursor to the registry. Called from Cursor::new_btree once the
-    /// cursor lives in its final heap location; BTreeCursor::drop unregisters.
-    pub(crate) fn register_cursor(&self, cursor: &dyn crate::storage::btree::CursorTrait) {
-        let root = cursor.root_page();
-        let mut registry = self.cursor_registry.lock();
-        let bucket = registry.entry(root).or_default();
-        bucket.push(RegisteredCursor::for_cursor(cursor));
-        // Set BTCF_Multiple on every cursor in the bucket. Idempotent for
-        // existing peers; we don't bother branching on the 1→2 transition.
-        if bucket.len() >= 2 {
-            for &peer in bucket.iter() {
-                // SAFETY: see RegisteredCursor's invariant.
-                unsafe { peer.as_mut().set_has_peers_for_external_writes(true) };
-            }
-        }
-    }
-
-    pub(crate) fn unregister_cursor(&self, cursor: &dyn crate::storage::btree::CursorTrait) {
-        let target = RegisteredCursor::for_cursor(cursor);
-        let root = cursor.root_page();
-        let mut registry = self.cursor_registry.lock();
-        if let Some(bucket) = registry.get_mut(&root) {
-            if let Some(idx) = bucket.iter().position(|c| *c == target) {
-                bucket.swap_remove(idx);
-            }
-            // 2→1: clear BTCF_Multiple on the survivor.
-            if bucket.len() == 1 {
-                let surviving = bucket[0];
-                // SAFETY: see RegisteredCursor's invariant.
-                unsafe { surviving.as_mut().set_has_peers_for_external_writes(false) };
-            }
-            // An empty bucket stays in the map with its capacity: the next
-            // cursor on this root reuses it instead of inserting a new map
-            // entry and growing a new Vec. Roots are few and bounded by the
-            // schema of the pager, so the map does not grow without limit.
-        }
-    }
-
-    /// Snapshot all peers of `except` on the same btree root. Snapshotting
-    /// under the lock lets the caller iterate (and yield IO) without
-    /// blocking concurrent cursor open/close on the registry.
-    pub(crate) fn snapshot_peers_for_root(
-        &self,
-        except: &dyn crate::storage::btree::CursorTrait,
-    ) -> smallvec::SmallVec<[RegisteredCursor; 4]> {
-        let except_handle = RegisteredCursor::for_cursor(except);
-        let except_root = except.root_page();
-        let registry = self.cursor_registry.lock();
-        let Some(bucket) = registry.get(&except_root) else {
-            return smallvec::SmallVec::new();
-        };
-        if bucket.len() <= 1 {
-            return smallvec::SmallVec::new();
-        }
-        bucket
-            .iter()
-            .copied()
-            .filter(|c| *c != except_handle)
-            .collect()
-    }
-
-    /// Invalidate every cursor's page stack. Called from rollback — pinned
-    /// pages may now hold pre-rollback bytes (cf. saveAllCursors in
-    /// sqlite3BtreeRollback, btree.c:4485).
-    pub(crate) fn invalidate_all_cursors(&self) {
-        let snapshot: smallvec::SmallVec<[RegisteredCursor; 8]> = {
-            let registry = self.cursor_registry.lock();
-            registry.values().flat_map(|b| b.iter().copied()).collect()
-        };
-        for peer in snapshot {
-            // SAFETY: see RegisteredCursor's invariant.
-            unsafe { peer.as_mut().invalidate_btree_cache() };
-        }
-    }
-
-    /// Invalidate the page stacks of every peer on `except`'s btree. Used
-    /// by clear_btree / btree_destroy where every page is freed; saving
-    /// positions would just stash keys that no longer exist.
-    pub(crate) fn invalidate_peer_cursors(&self, except: &dyn crate::storage::btree::CursorTrait) {
-        let peers = self.snapshot_peers_for_root(except);
-        for peer in peers {
-            // SAFETY: see RegisteredCursor's invariant.
-            unsafe { peer.as_mut().invalidate_btree_cache() };
-        }
+        self.cursors.record_pool_capacities()
     }
 
     /// Get the sync type setting.
@@ -2784,7 +2608,7 @@ impl Pager {
         );
 
         // saveAllCursors at sqlite3BtreeSavepoint (btree.c:4580).
-        self.invalidate_all_cursors();
+        self.cursors.invalidate_all();
 
         // Discard all dirty pages allocated after the savepoint. These pages
         // are never subjournaled (see subjournal_page_if_required), so the loop
@@ -5714,7 +5538,7 @@ impl Pager {
 
                     // Clear page cache only if requested (explicit checkpoints do this, auto-checkpoint does not)
                     if clear_page_cache {
-                        self.invalidate_all_cursors();
+                        self.cursors.invalidate_all();
                         self.page_cache.write().clear(false).map_err(|e| {
                             res.release_guard();
                             LimboError::InternalError(format!("Failed to clear page cache: {e:?}"))
@@ -5771,7 +5595,7 @@ impl Pager {
     }
 
     pub fn clear_page_cache(&self, clear_dirty: bool) {
-        self.invalidate_all_cursors();
+        self.cursors.invalidate_all();
         let dirty_pages = self.dirty_pages.write();
         let mut cache = self.page_cache.write();
         for page_id in dirty_pages.iter() {
@@ -6490,7 +6314,7 @@ impl Pager {
             self.wal.as_ref().is_none_or(|wal| wal.holds_write_lock()),
             "rollback must discard pages while holding the WAL write lock"
         );
-        self.invalidate_all_cursors();
+        self.cursors.invalidate_all();
         let committed_max_frame = self.wal.as_ref().map_or(0, |wal| wal.get_max_frame());
         let mut dirty_pages = self.dirty_pages.write();
         self.page_cache
