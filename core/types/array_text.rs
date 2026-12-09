@@ -15,7 +15,7 @@ pub(crate) fn parse_text_array(text: &str) -> Option<Vec<Value>> {
 }
 
 /// [parse_text_array] with the lower bound that the text gives.
-pub(crate) fn parse_text_array_value(text: &str) -> Option<ArrayValue> {
+pub fn parse_text_array_value(text: &str) -> Option<ArrayValue> {
     parse_text_array_as(text, UnquotedElements::Numbers)
 }
 
@@ -26,7 +26,7 @@ pub fn parse_text_array_of_texts(text: &str) -> Option<Vec<Value>> {
 }
 
 /// [parse_text_array_of_texts] with the lower bound that the text gives.
-pub(crate) fn parse_text_array_of_texts_value(text: &str) -> Option<ArrayValue> {
+pub fn parse_text_array_of_texts_value(text: &str) -> Option<ArrayValue> {
     parse_text_array_as(text, UnquotedElements::Texts)
 }
 

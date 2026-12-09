@@ -342,3 +342,9 @@ test a-values-column-of-six-dimensions-takes-six-subscripts {
 expect {
     2
 }
+
+test a-seven-dimensional-text-in-a-key-list-of-jsonb-is-refused {
+    SELECT '{{repeat:1:{}}"a":1}'::jsonb ?| '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}a}}}}}}}';
+}
+@sqlstate 54000
+expect error {}

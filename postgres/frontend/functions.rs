@@ -1481,16 +1481,10 @@ fn text_array_elements(func: &str, value: &Value) -> Result<Option<Vec<Option<St
     let elements = match value {
         Value::Null => return Ok(None),
         // FIXME(pg-catalog): This reads each text value as a text array literal, because a value does not carry its PostgreSQL type. PostgreSQL reads only a string literal or a parameter without a type so: pg_operator has `?|`, `?&`, `#>` and `#>>` only with a text[] right operand, so `j ?| '{a}'::text` fails with 42883. An expression tree that carries PostgreSQL types replaces this.
-        Value::Text(text) => {
-            turso_core::parse_text_array_of_texts(text.as_str()).ok_or_else(|| {
-                sqlstate_error(
-                    SQLSTATE_INVALID_TEXT_REPRESENTATION,
-                    format!("malformed array literal: \"{}\"", text.as_str()),
-                    None,
-                )
-            })?
-        }
-        Value::Blob(_) => turso_core::array_values_from_any(value)
+        Value::Text(text) => turso_core::read_text_array_of_texts(text.as_str())
+            .map_err(|error| error.into_error(text.as_str()))?
+            .leaves()?,
+        Value::Blob(_) => turso_core::array_leaves(value)
             .ok_or_else(|| undefined_function(func, &["jsonb", "bytea"]))?,
         Value::Numeric(_) => return Err(undefined_function(func, &["jsonb", pg_type_name(value)])),
     };
