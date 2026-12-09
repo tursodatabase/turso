@@ -1,7 +1,8 @@
 #[cfg(feature = "conn_raw_api")]
 use crate::alloc::TryClone;
-use crate::connection_hooks::{ConnectionHooks, SavepointMemo};
+use crate::connection_hooks::{ConnectionContext, ConnectionHooks, SavepointMemo};
 use crate::error::io_error;
+use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
 use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
@@ -457,8 +458,8 @@ pub(crate) enum CompiledSetting {
 /// statements know they need to be reprepared.
 pub struct Connection {
     pub db: Arc<Database>,
-    pub(super) context: Option<Arc<dyn Any + Send + Sync>>,
-    pub(super) hooks: Option<Arc<dyn ConnectionHooks>>,
+    context: Option<Arc<dyn Any + Send + Sync>>,
+    hooks: Option<Arc<dyn ConnectionHooks>>,
     pub(crate) pager: ArcSwap<Pager>,
     pub(crate) schema: RwLock<Arc<Schema>>,
     /// Per-database schema cache (database_index -> schema)
@@ -468,21 +469,21 @@ pub struct Connection {
     pub(crate) auto_commit: AtomicBool,
     /// When the explicit transaction started. Valid only while autocommit is
     /// off; see `start_explicit_transaction`.
-    pub(super) explicit_transaction_start: RwLock<Option<WallClockInstant>>,
+    explicit_transaction_start: RwLock<Option<WallClockInstant>>,
     /// The times of the client command being executed, set by a server that
     /// receives commands. See `Connection::set_command_times`.
-    pub(super) command_times: RwLock<Option<crate::dialect::StatementTimes>>,
+    command_times: RwLock<Option<crate::dialect::StatementTimes>>,
     pub(super) transaction_state: AtomicTransactionState,
     /// True when an unfinished write statement inside an explicit transaction
     /// was reset or dropped and there was no statement savepoint to undo only
     /// that statement. COMMIT must roll back the whole transaction.
-    pub(crate) poisoned_tx: AtomicBool,
-    pub(super) last_insert_rowid: AtomicI64,
+    poisoned_tx: AtomicBool,
+    last_insert_rowid: AtomicI64,
     pub(crate) changes: AtomicI64,
     pub(crate) total_changes: AtomicI64,
     pub syms: parking_lot::RwLock<SymbolTable>,
-    pub(super) _shared_cache: bool,
-    pub(super) cache_size: AtomicI32,
+    _shared_cache: bool,
+    cache_size: AtomicI32,
     /// Page size from the last `PRAGMA page_size` on any database of this connection, or 0.
     /// Like SQLite's `db->nextPagesize`, `VACUUM INTO` uses it for the output database.
     pub(super) next_page_size: AtomicU32,
@@ -493,22 +494,22 @@ pub struct Connection {
     /// restart — sync-engine consumers rely on the latter staying disabled
     /// because rotating the WAL header invalidates their published
     /// watermarks.
-    pub(super) wal_auto_actions: AtomicU8,
-    pub(super) wal_autocheckpoint: AtomicU32,
+    wal_auto_actions: AtomicU8,
+    wal_autocheckpoint: AtomicU32,
     /// Whether MVCC commits should include portable logical-change metadata in
     /// the logical log.
     ///
     /// This is off by default because the metadata is only useful for raw-log
     /// consumers such as sync clients.
     #[cfg(feature = "conn_raw_api")]
-    pub(super) portable_logical_changes_enabled: AtomicBool,
+    portable_logical_changes_enabled: AtomicBool,
     #[cfg(feature = "conn_raw_api")]
-    pub(super) mvcc_log_metadata: RwLock<HashMap<String, String>>,
-    pub(super) capture_data_changes: RwLock<Option<CaptureDataChangesInfo>>,
+    mvcc_log_metadata: RwLock<HashMap<String, String>>,
+    capture_data_changes: RwLock<Option<CaptureDataChangesInfo>>,
     /// CDC v2: transaction ID for grouping CDC records by transaction.
     /// -1 means unset (will be assigned on first CDC write in the transaction).
-    pub(crate) cdc_transaction_id: AtomicI64,
-    pub(super) closed: AtomicBool,
+    cdc_transaction_id: AtomicI64,
+    closed: AtomicBool,
     /// Per-connection state for the `TEMP` schema (pager, last-committed
     /// snapshot, dirty-schema flag). See `TempDbContext`.
     pub(crate) temp: TempDbContext,
@@ -519,39 +520,39 @@ pub struct Connection {
     pub(super) qualifiers: Qualifiers,
     /// The namespace names that a name without a namespace is looked up
     /// through, in order. None means main, then the other databases by id.
-    pub(super) search_path: RwLock<Option<Vec<String>>>,
+    search_path: RwLock<Option<Vec<String>>>,
     /// Set before the first temp or attached database is installed and
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
-    pub(super) query_only: CompiledFlag,
+    query_only: CompiledFlag,
     /// True while a READ ONLY transaction is active. Cleared when the
     /// transaction ends (COMMIT, ROLLBACK, or any implicit rollback).
     /// Unlike query_only, this is per-transaction: it resets automatically
     /// when the transaction ends, so it is safe to use for BEGIN READ ONLY.
-    pub(super) tx_read_only: CompiledFlag,
-    pub(super) vdbe_trace: AtomicBool,
+    tx_read_only: CompiledFlag,
+    vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
-    pub(super) dml_require_where: CompiledFlag,
+    dml_require_where: CompiledFlag,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
-    pub(super) count_changes: CompiledFlag,
+    count_changes: CompiledFlag,
     /// PRAGMA fts_merge_threshold: number of visible FTS index segments a
     /// statement flush may leave behind before the write path merges them.
     /// 0 disables write-path merging.
-    pub(super) fts_merge_threshold: AtomicI64,
+    fts_merge_threshold: AtomicI64,
     /// SQLite DQS misfeature: when ON (default), unresolved double-quoted identifiers
     /// in DML statements fall back to string literals instead of raising an error.
-    pub(super) dqs_dml: CompiledFlag,
+    dqs_dml: CompiledFlag,
     /// Deprecated pragma: when ON, column names include table prefix (TABLE.COLUMN)
-    pub(super) full_column_names: CompiledFlag,
+    full_column_names: CompiledFlag,
     /// Deprecated pragma: when ON (default), column refs use just the column name
-    pub(super) short_column_names: CompiledFlag,
+    short_column_names: CompiledFlag,
     /// Simulator-only planner control used by the differential fuzzer.
     #[cfg(feature = "simulator")]
-    pub(super) subquery_unnesting_mode: AtomicSubqueryUnnestingMode,
+    subquery_unnesting_mode: AtomicSubqueryUnnestingMode,
     /// Per-connection runtime extension loading flag.
-    pub(super) enable_load_extension: AtomicBool,
+    enable_load_extension: AtomicBool,
     /// Cumulative count of autonomous sequence inner-tx retries (each
     /// `WriteWriteConflict` / `BusySnapshot` / `Conflict` that
     /// `op_sequence_commit_inner_tx` absorbs via its retry budget bumps
@@ -566,17 +567,16 @@ pub struct Connection {
     /// Next value returned by the test-only `test_nondet_counter()` function.
     #[cfg(feature = "test_helper")]
     pub(crate) test_nondet_counter: AtomicI64,
-    pub(crate) mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
+    mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
     /// Per-attached-database MVCC transactions.
     /// Main DB uses `mv_tx` above for zero-cost hot path access.
-    pub(crate) attached_mv_txs:
-        RwLock<HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>>,
+    attached_mv_txs: RwLock<HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>>,
     #[cfg(any(test, injected_yields))]
-    pub(super) yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
+    yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
     #[cfg(any(test, injected_yields))]
-    pub(super) failure_injector: RwLock<Option<Arc<dyn FailureInjector>>>,
+    failure_injector: RwLock<Option<Arc<dyn FailureInjector>>>,
     #[cfg(any(test, injected_yields))]
-    pub(super) yield_instance_id_counter: AtomicU64,
+    yield_instance_id_counter: AtomicU64,
 
     /// Ordered row changes captured once per connection transaction, with
     /// consumer indexes for materialized-view maintenance.
@@ -592,35 +592,35 @@ pub struct Connection {
     ///
     /// The state is integer as we may want to spawn deep nested programs (e.g. Root -[run]-> S1 -[run]-> S2 -[run]-> ...)
     /// and we need to track current nestedness depth in order to properly understand when we will reach the root back again
-    pub(super) nestedness: AtomicI32,
+    nestedness: AtomicI32,
     /// Stack of currently compiling triggers to prevent recursive trigger subprogram compilation
     pub(super) compiling_triggers: TriggerStack,
     /// Stack of currently executing triggers to prevent recursive trigger execution
     /// Only prevents the same trigger from firing again, allowing different triggers on the same table to fire
     pub executing_triggers: TriggerStack,
     pub(crate) encryption_key: Option<EncryptionKey>,
-    pub(super) sync_mode: AtomicSyncMode,
-    pub(super) temp_store: AtomicTempStore,
-    pub(super) data_sync_retry: AtomicBool,
+    sync_mode: AtomicSyncMode,
+    temp_store: AtomicTempStore,
+    data_sync_retry: AtomicBool,
     /// Busy handler for lock contention
     /// Default is BusyHandler::None (return SQLITE_BUSY immediately)
-    pub(super) busy_handler: RwLock<BusyHandler>,
+    busy_handler: RwLock<BusyHandler>,
     /// Step-based progress callback for SQLite-compatible cancellation hooks.
-    pub(super) progress_handler: ProgressHandler,
+    progress_handler: ProgressHandler,
     /// Maximum execution time for a single statement on this connection.
     /// `Duration::ZERO` means disabled.
-    pub(super) query_timeout_ms: AtomicU64,
+    query_timeout_ms: AtomicU64,
     /// True when sqlite3_interrupt()-style cancellation is pending for active root statements.
-    pub(super) interrupt_requested: AtomicBool,
+    interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
-    pub(super) is_mvcc_bootstrap_connection: AtomicBool,
+    is_mvcc_bootstrap_connection: AtomicBool,
     /// Whether pragma foreign_keys=ON for this connection
-    pub(super) fk_pragma: CompiledFlag,
+    fk_pragma: CompiledFlag,
     /// The namespace whose objects this connection is dropping one statement
     /// at a time.
-    pub(super) namespace_being_dropped: RwLock<Option<NamespaceId>>,
+    namespace_being_dropped: RwLock<Option<NamespaceId>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
-    pub(super) defer_fk_pragma: CompiledFlag,
+    defer_fk_pragma: CompiledFlag,
     pub(crate) fk_deferred_violations: AtomicIsize,
     /// Whether non-TEMP triggers fire for statements prepared on this
     /// connection. TEMP triggers always fire, matching SQLite's
@@ -628,12 +628,12 @@ pub struct Connection {
     /// client must not be able to turn off triggers a database relies on
     /// for its own rules. Only a Rust API caller (the sync engine's row
     /// replay) can set it.
-    pub(super) triggers_enabled: CompiledFlag,
+    triggers_enabled: CompiledFlag,
     /// Whether INSERT and UPDATE statements prepared on this connection write
     /// the values they are given to custom-type columns as stored values,
     /// without ENCODE. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
-    pub(super) writes_stored_values: CompiledFlag,
+    writes_stored_values: CompiledFlag,
     /// Number of active top-level write statements on this connection.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
@@ -664,28 +664,27 @@ pub struct Connection {
     /// only the statement stepping the commit may step (see `Statement::_step`).
     pub(crate) n_active_mvcc_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
-    pub(crate) statement_activity: Arc<Mutex<StatementActivity>>,
+    statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
-    pub(super) check_constraints_pragma: CompiledFlag,
-    pub(super) automatic_index_pragma: CompiledFlag,
+    check_constraints_pragma: CompiledFlag,
+    automatic_index_pragma: CompiledFlag,
     /// Track when each virtual table instance is currently in transaction.
     pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
-    pub(crate) index_method_tx_cursors:
-        Mutex<Vec<crate::index_method::TransactionIndexMethodCursor>>,
+    index_method_tx_cursors: Mutex<Vec<crate::index_method::TransactionIndexMethodCursor>>,
     /// True while `index_method_tx_cursors` may be non-empty. Lets every
     /// commit/rollback skip the mutex and sort when no index method was ever
     /// touched — the overwhelmingly common case.
-    pub(crate) has_index_method_tx_cursors: crate::sync::atomic::AtomicBool,
+    has_index_method_tx_cursors: crate::sync::atomic::AtomicBool,
     /// Connection-level named savepoint stack used to mirror savepoint state
     /// onto temp/attached databases that start participating after SAVEPOINT.
-    pub(crate) named_savepoints: RwLock<Vec<NamedSavepointFrame>>,
+    named_savepoints: RwLock<Vec<NamedSavepointFrame>>,
     /// True while this connection is rebuilding its schema from sqlite_schema.
     /// Internal helper statements used during reload must not recursively
     /// trigger another schema reparse on the same connection.
-    pub(crate) schema_reparse_in_progress: AtomicBool,
+    schema_reparse_in_progress: AtomicBool,
     /// Generation counter bumped whenever any setting that affects PrepareContext
     /// changes. Allows prepared statements to cheaply detect when they need to be
     /// reprepared (single u64 comparison instead of rebuilding the full context).
@@ -694,11 +693,11 @@ pub struct Connection {
     pub(crate) prepare_context_generation: AtomicU64,
     /// Per-connection last-returned value for each sequence (for currval()),
     /// by the database and normalized name of the sequence.
-    pub(crate) sequence_currvals: RwLock<HashMap<(usize, String), i64>>,
+    sequence_currvals: RwLock<HashMap<(usize, String), i64>>,
     /// The role the session logged in as. `SET ROLE` checks against it.
-    pub(crate) session_role: RoleId,
+    session_role: RoleId,
     /// The role whose privileges statements are checked against.
-    pub(crate) current_role: RwLock<RoleId>,
+    current_role: RwLock<RoleId>,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -778,6 +777,128 @@ impl Drop for Connection {
 }
 
 impl Connection {
+    /// Builds a connection to `db` that uses `pager`, and counts it in the
+    /// connections of `db`. The connection starts in autocommit mode, with the
+    /// default settings, a copy of the schema of the database and the built-in
+    /// symbols of the database.
+    pub(crate) fn new(
+        db: &Arc<Database>,
+        role: RoleId,
+        is_mvcc_bootstrap_connection: bool,
+        pager: Arc<Pager>,
+        encryption_key: Option<EncryptionKey>,
+        default_cache_size: i32,
+        context: ConnectionContext,
+    ) -> Arc<Connection> {
+        // The connection shares the maps of the built-in symbols until it
+        // changes one of them.
+        let syms = db.builtin_syms.read().clone();
+        let conn = Arc::new(Connection {
+            db: db.clone(),
+            context: context.value,
+            hooks: context.hooks,
+            pager: ArcSwap::new(pager),
+            schema: RwLock::new(db.schema.lock().clone()),
+            database_schemas: RwLock::new(HashMap::default()),
+            auto_commit: AtomicBool::new(true),
+            explicit_transaction_start: RwLock::new(None),
+            command_times: RwLock::new(None),
+            transaction_state: AtomicTransactionState::new(TransactionState::None),
+            poisoned_tx: AtomicBool::new(false),
+            last_insert_rowid: AtomicI64::new(0),
+            changes: AtomicI64::new(0),
+            total_changes: AtomicI64::new(0),
+            syms: parking_lot::RwLock::new(syms),
+            _shared_cache: false,
+            cache_size: AtomicI32::new(default_cache_size),
+            next_page_size: AtomicU32::new(0),
+            wal_auto_actions: AtomicU8::new(WalAutoActions::all_enabled().bits()),
+            wal_autocheckpoint: AtomicU32::new(1000),
+            #[cfg(feature = "conn_raw_api")]
+            portable_logical_changes_enabled: AtomicBool::new(false),
+            #[cfg(feature = "conn_raw_api")]
+            mvcc_log_metadata: RwLock::new(HashMap::default()),
+            capture_data_changes: RwLock::new(None),
+            cdc_transaction_id: AtomicI64::new(-1),
+            closed: AtomicBool::new(false),
+            temp: crate::connection::TempDbContext::new(),
+            attached_databases: RwLock::new(DatabaseCatalog::new()),
+            qualifiers: crate::Qualifiers::default(),
+            search_path: RwLock::new(None),
+            has_non_main_pagers: AtomicBool::new(false),
+            query_only: CompiledFlag::new(false),
+            tx_read_only: CompiledFlag::new(false),
+            vdbe_trace: AtomicBool::new(false),
+            dml_require_where: CompiledFlag::new(false),
+            count_changes: CompiledFlag::new(false),
+            fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
+            dqs_dml: CompiledFlag::new(true),
+            sequence_inner_retries: AtomicU64::new(0),
+            #[cfg(feature = "test_helper")]
+            test_nondet_counter: AtomicI64::new(0),
+            mv_tx: RwLock::new(None),
+            attached_mv_txs: RwLock::new(HashMap::default()),
+            #[cfg(any(test, injected_yields))]
+            yield_injector: RwLock::new(None),
+            #[cfg(any(test, injected_yields))]
+            failure_injector: RwLock::new(None),
+            #[cfg(any(test, injected_yields))]
+            yield_instance_id_counter: AtomicU64::new(1),
+            transaction_changes: TransactionChanges::with_io(db.io.clone()),
+            maintenance_program_cache:
+                crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
+            metrics: RwLock::new(ConnectionMetrics::new()),
+            nestedness: AtomicI32::new(0),
+            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
+            executing_triggers: crate::connection::TriggerStack::new("execution"),
+            encryption_key,
+            sync_mode: AtomicSyncMode::new(SyncMode::Full),
+            temp_store: AtomicTempStore::new(crate::TempStore::Default),
+            data_sync_retry: AtomicBool::new(false),
+            busy_handler: RwLock::new(BusyHandler::None),
+            progress_handler: ProgressHandler::new(),
+            query_timeout_ms: AtomicU64::new(0),
+            interrupt_requested: AtomicBool::new(false),
+            is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
+            full_column_names: CompiledFlag::new(false),
+            short_column_names: CompiledFlag::new(true),
+            #[cfg(feature = "simulator")]
+            subquery_unnesting_mode: crate::connection::AtomicSubqueryUnnestingMode::new(
+                crate::connection::SubqueryUnnestingMode::Auto,
+            ),
+            enable_load_extension: AtomicBool::new(db.can_load_extensions()),
+            fk_pragma: CompiledFlag::new(false),
+            namespace_being_dropped: RwLock::new(None),
+            defer_fk_pragma: CompiledFlag::new(false),
+            fk_deferred_violations: AtomicIsize::new(0),
+            triggers_enabled: CompiledFlag::new(true),
+            writes_stored_values: CompiledFlag::new(false),
+            n_active_writes: AtomicI32::new(0),
+            n_active_root_statements: AtomicI32::new(0),
+            n_active_blob_statements: AtomicI32::new(0),
+            n_active_read_statements: AtomicI32::new(0),
+            n_active_destroy_statements: AtomicI32::new(0),
+            n_active_mvcc_commits: AtomicI32::new(0),
+            statement_activity: Arc::new(Mutex::new(
+                crate::connection::StatementActivity::default(),
+            )),
+            check_constraints_pragma: CompiledFlag::new(false),
+            automatic_index_pragma: CompiledFlag::new(true),
+            vtab_txn_states: RwLock::new(HashSet::default()),
+            index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
+            has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
+            named_savepoints: RwLock::new(Vec::new()),
+            schema_reparse_in_progress: AtomicBool::new(false),
+            prepare_context_generation: AtomicU64::new(0),
+            session_role: role,
+            current_role: RwLock::new(role),
+            sequence_currvals: RwLock::new(HashMap::default()),
+        });
+        // Close and drop of the connection lower this count.
+        db.n_connections.fetch_add(1, Ordering::SeqCst);
+        conn
+    }
+
     pub fn context<C: Any>(&self) -> Option<&C> {
         self.context.as_deref()?.downcast_ref()
     }

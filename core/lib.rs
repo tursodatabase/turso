@@ -132,11 +132,11 @@ pub use cdc::{
 };
 #[cfg(feature = "simulator")]
 pub use connection::SubqueryUnnestingMode;
+pub(crate) use connection::TransactionState;
 pub use connection::{
     resolve_ext_path, Connection, ReparseSchemaState, Row, StepResult, StorageStats,
     StorageStatsRead, SymbolTable,
 };
-pub(crate) use connection::{AtomicTransactionState, TransactionState};
 pub use connection_hooks::{ConnectionHooks, SavepointMemo};
 pub use database::is_memory_like;
 #[cfg(feature = "simulator")]
