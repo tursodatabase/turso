@@ -13675,7 +13675,7 @@ pub fn op_open_write(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
+    pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         OpenWrite {
@@ -13689,8 +13689,10 @@ pub fn op_open_write(
     if connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
-    let pager = connection.get_pager_from_database_index(db)?;
-    let mv_store = connection.mv_store_for_db(*db);
+    // A multi-row INSERT runs OpenWrite on its indexes for each row, so the
+    // main database takes the fast paths that op_open_read also uses.
+    let pager = pager_for_db(connection, pager, *db)?;
+    let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
 
     if let (_, CursorType::IndexMethod(module)) = &program.cursor_ref[*cursor_id] {
