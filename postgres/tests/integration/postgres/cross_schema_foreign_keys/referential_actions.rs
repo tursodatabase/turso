@@ -648,3 +648,72 @@ fn gap_d_54_tursopg_returns_wrong_result_on_update_restrict_after_a_cascade_of_t
     assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "1");
     assert_eq!(rows(&conn, "SELECT id, author_id FROM posts"), "10|1");
 }
+
+// D-55: ON DELETE CASCADE after a NO ACTION key of the same child row
+// tursopg: the delete succeeds, and the CASCADE of the second key deletes
+// the membership.
+// PostgreSQL: SQLSTATE 23503. The NO ACTION key is older, so its check runs
+// first and finds the membership. The user and the membership stay.
+#[turso_macros::test]
+fn gap_d_55_tursopg_returns_wrong_result_on_delete_cascade_after_a_no_action_key_of_the_same_row(
+    db: TempDatabase,
+) {
+    // GIVEN: a membership in `public` that references user 1 in `auth`
+    // through two foreign keys. The first key has no action, and the second
+    // key has `ON DELETE CASCADE`.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.users (id int PRIMARY KEY);
+         CREATE TABLE memberships (
+             id int PRIMARY KEY,
+             owner_id int REFERENCES auth.users (id),
+             member_id int REFERENCES auth.users (id) ON DELETE CASCADE
+         );
+         INSERT INTO auth.users VALUES (1);
+         INSERT INTO memberships VALUES (10, 1, 1);",
+    )
+    .unwrap();
+
+    // WHEN: user 1 is deleted.
+    conn.execute("DELETE FROM auth.users WHERE id = 1").unwrap();
+
+    // THEN: the user and the membership are gone.
+    assert_eq!(rows(&conn, "SELECT count(*) FROM auth.users"), "0");
+    assert_eq!(rows(&conn, "SELECT count(*) FROM memberships"), "0");
+}
+
+// D-56: ON UPDATE CASCADE after a NO ACTION key of the same child row
+// tursopg: the update succeeds, and the CASCADE of the second key gives the
+// post the new key.
+// PostgreSQL: SQLSTATE 23503. The NO ACTION key is older, so its check runs
+// first and finds the post. The user and the post keep key 1.
+#[turso_macros::test]
+fn gap_d_56_tursopg_returns_wrong_result_on_update_cascade_after_a_no_action_key_of_the_same_row(
+    db: TempDatabase,
+) {
+    // GIVEN: a post in `public` whose `author_id` references user 1 in `auth`
+    // through two foreign keys. The first key has no action, and the second
+    // key has `ON UPDATE CASCADE`.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.users (id int PRIMARY KEY);
+         CREATE TABLE posts (
+             id int PRIMARY KEY,
+             author_id int REFERENCES auth.users (id),
+             FOREIGN KEY (author_id) REFERENCES auth.users (id) ON UPDATE CASCADE
+         );
+         INSERT INTO auth.users VALUES (1);
+         INSERT INTO posts VALUES (10, 1);",
+    )
+    .unwrap();
+
+    // WHEN: user 1 gets the key 2.
+    conn.execute("UPDATE auth.users SET id = 2 WHERE id = 1")
+        .unwrap();
+
+    // THEN: the user and the post have key 2.
+    assert_eq!(rows(&conn, "SELECT id FROM auth.users"), "2");
+    assert_eq!(rows(&conn, "SELECT id, author_id FROM posts"), "10|2");
+}
