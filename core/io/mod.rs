@@ -1655,19 +1655,18 @@ mod shuttle_tests {
                 let c = file.pread(0, c).unwrap();
                 wait_completion_ok(io.as_ref(), &c);
 
-                // Data should be either initial (0x11) or from pwritev (0x22)
-                // depending on race ordering
-                let first_byte = buf.as_slice()[0];
-                assert!(
-                    first_byte == 0x11 || first_byte == 0x22,
-                    "first byte should be 0x11 or 0x22, got {:#x}",
-                    first_byte
-                );
-                // All 100 bytes should be consistent
-                assert!(
-                    buf.as_slice().iter().all(|&b| b == first_byte),
-                    "all bytes should be the same value"
-                );
+                // Each byte is either initial (0x11) or from pwritev (0x22).
+                // The read can contain bytes of both: io_uring can do the write
+                // in a kernel worker at the same time as the read, and the
+                // kernel does not make a buffered read atomic with a write.
+                // Shuttle does not control that worker, thus a schedule cannot
+                // prevent it.
+                for (i, &b) in buf.as_slice().iter().enumerate() {
+                    assert!(
+                        b == 0x11 || b == 0x22,
+                        "byte {i} should be 0x11 or 0x22, got {b:#x}"
+                    );
+                }
             }));
         }
 
