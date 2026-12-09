@@ -105,7 +105,8 @@ fn boolean_tests_keep_their_form_after_reopen() {
     assert!(conn.execute("INSERT INTO b VALUES (2, NULL)").is_err());
 }
 
-/// The `sql` column of each object in schema `s`, as sqlite_schema keeps it.
+/// The name and the `sql` column of each object of a namespace other than
+/// the root one, as sqlite_schema keeps them.
 fn stored_sql(conn: &Connection) -> Vec<(String, String)> {
     let rows = conn
         .inner()
@@ -120,8 +121,8 @@ fn stored_sql(conn: &Connection) -> Vec<(String, String)> {
 
 /// ALTER TABLE ADD COLUMN, ADD CONSTRAINT and DROP COLUMN rebuild the stored
 /// PostgreSQL text of a table in a schema other than `public`, and the
-/// table, its view and its indexes open again. RENAME still works on the
-/// objects that the PostgreSQL text defines.
+/// table, its view and its indexes open again. RENAME works on the objects
+/// that the PostgreSQL text defines.
 #[test]
 fn altered_tables_keep_postgres_text_after_reopen() {
     let dir = tempfile::tempdir().unwrap();

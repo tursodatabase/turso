@@ -610,8 +610,8 @@ pub fn name_create_index_and_table(
 ///
 /// The result is `stored` with the text of the new column or constraint
 /// added to its list of columns and constraints, or with the dropped
-/// elements removed. The text is changed and not deparsed from the parse
-/// tree, because the parse tree has the engine names cut to 63 bytes.
+/// elements removed. The result is made from the text because pg_query cuts
+/// the names in a parse tree to 63 bytes, and an engine name can be longer.
 pub fn alter_stored_table(stored: &str, alter: &str) -> Result<String, ParseError> {
     use pg_query::protobuf::{node::Node, AlterTableType, ConstrType};
 

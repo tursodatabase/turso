@@ -496,9 +496,10 @@ pub struct AddColumn<'a> {
     pub table: &'a BTreeTable,
     pub statement: &'a str,
     /// Whether the engine bound a name in the statement, such as the
-    /// sequence of `nextval('name')`, to the object it means now. `statement`
-    /// then does not say what the table stores, and the table gets the SQLite
-    /// text of the engine, as a table with [TableText::Rewritten] does.
+    /// sequence of `nextval('name')`, to the object that it names when the
+    /// statement runs. `statement` then does not say what the table stores,
+    /// and the table gets the SQLite text of the engine, as a table with
+    /// [TableText::Rewritten] does.
     pub bound_names: bool,
 }
 
@@ -517,9 +518,10 @@ pub struct AddConstraint<'a> {
     pub automatic_index: Option<&'a AutomaticIndex>,
     pub statement: &'a str,
     /// Whether the engine bound a name in the statement, such as the
-    /// sequence of `nextval('name')`, to the object it means now. `statement`
-    /// then does not say what the table stores, and the table gets the SQLite
-    /// text of the engine, as a table with [TableText::Rewritten] does.
+    /// sequence of `nextval('name')`, to the object that it names when the
+    /// statement runs. `statement` then does not say what the table stores,
+    /// and the table gets the SQLite text of the engine, as a table with
+    /// [TableText::Rewritten] does.
     pub bound_names: bool,
 }
 
