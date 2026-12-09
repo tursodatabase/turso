@@ -21,6 +21,14 @@ pub fn query_nested_too_deeply_message() -> String {
     format!("Query is nested too deeply (maximum depth {MAX_QUERY_DEPTH})")
 }
 
+/// Maximum nesting depth of expressions, our equivalent of SQLite's
+/// `SQLITE_MAX_EXPR_DEPTH` (default 1000). Kept lower because our recursive
+/// translator/optimizer uses larger stack frames per nesting level, so a
+/// 1000-deep tree still overflows a default 8 MiB thread stack in debug builds.
+/// The planner, the optimizer and the code generator recurse over expressions
+/// without a check, so each frontend refuses an expression that is deeper.
+pub const MAX_EXPR_DEPTH: usize = 100;
+
 /// `?` or `$` Prepared statement arg placeholder(s)
 #[derive(Default)]
 pub struct ParameterInfo {
