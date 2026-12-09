@@ -2182,33 +2182,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         Ok(())
     }
 
-    /// The version-store GC floor mark for the passive checkpoint: the lowest of the published
-    /// MVCC readers' marks AND any reader pinned at the pager/WAL level (via `begin_read_tx`) that
-    /// has not yet published an MVCC transaction. The latter closes the begin-tx publish window —
-    /// without it, a reader that pinned an old WAL frame but is not yet in `txs` is invisible to
-    /// `compute_min_reader_mark`, so its still-needed versions get reclaimed and it then reads a
-    /// stale btree (the delete/index desync). The WAL read lock is held from `begin_read_tx`, so
-    /// this catches it.
-    fn gc_floor_reader_mark(&self) -> WalPos {
-        let mvcc = self.mvstore.compute_min_reader_mark();
-        let readers = match self.pager.min_pinned_read_frame() {
-            Some(frame) => {
-                let (seq, _) = self.pager.wal_pos();
-                mvcc.min(WalPos::from_pair((seq, frame)))
-            }
-            None => mvcc,
-        };
-        // Bound by the backfill boundary: a version still materialized in un-backfilled WAL
-        // frames is unreachable by a db-file reader (present or future), so never reclaim it
-        // until backfilled. This is the true floor and subsumes the live-reader marks.
-        readers.min(*self.mvstore.backfill_floor.read())
-    }
-
     fn gc_checkpointed_table_versions(&mut self) -> Option<IOCompletions> {
         // Keep empty SkipMap slots; Finalize unlinks them later.
         let ckpt_max = self.durable_txid_max_new;
-        // Includes pager/WAL-pinned readers not yet in `txs` (begin-tx publish window).
-        let min_reader_mark = self.gc_floor_reader_mark();
+        let min_reader_mark = self.mvstore.gc_reader_floor();
         // WAL pos this checkpoint made durable; stamp just-materialized versions with it
         // (unchanged since CommitPagerTxn — single orchestrator).
         let materialized_frame = WalPos::from_pair(self.pager.wal_pos());
@@ -2288,7 +2265,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn gc_checkpointed_index_versions(&mut self) -> Option<IOCompletions> {
         // Same as table GC: keep empty SkipMap slots; Finalize unlinks them later.
         let ckpt_max = self.durable_txid_max_new;
-        let min_reader_mark = self.gc_floor_reader_mark();
+        let min_reader_mark = self.mvstore.gc_reader_floor();
         let materialized_frame = WalPos::from_pair(self.pager.wal_pos());
         let snapshot_ts = self.snapshot_ts;
         let CheckpointState::GcIndexRows { next_index, lwm } = self.state else {
