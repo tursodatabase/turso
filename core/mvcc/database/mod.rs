@@ -74,6 +74,8 @@ pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointSt
 
 mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
+pub(crate) mod read_set;
+use read_set::{ReadTracking, TxReadSet};
 
 #[cfg(feature = "conn_raw_api")]
 use super::persistent_storage::logical_log::{
@@ -1338,13 +1340,22 @@ pub(crate) struct TxSharedState {
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
     /// It only goes from false to true.
     pub(crate) abort_now: AtomicBool,
+    /// Which reads the cursors of this transaction record. It is fixed when the
+    /// transaction begins.
+    pub(super) read_tracking: ReadTracking,
+    /// The key ranges that the closed cursors of this transaction read. `ROLLBACK TO` and
+    /// a statement rollback keep them, because the reads before the savepoint can still
+    /// have decided the writes that the transaction keeps.
+    pub(super) read_set: Mutex<TxReadSet>,
 }
 
 impl TxSharedState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(read_tracking: ReadTracking) -> Self {
         Self {
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
+            read_tracking,
+            read_set: Mutex::new(TxReadSet::default()),
         }
     }
 }
@@ -1357,6 +1368,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         read_mark: WalPos,
         portable_logical_changes: bool,
         isolation: IsolationLevel,
+        read_tracking: ReadTracking,
     ) -> Transaction<A> {
         Transaction {
             state: TransactionState::Active.into(),
@@ -1374,7 +1386,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
             holds_blocking_checkpoint_read: AtomicBool::new(false),
-            shared: Arc::new(TxSharedState::new()),
+            shared: Arc::new(TxSharedState::new(read_tracking)),
             created_table_ids: Mutex::new(Vec::new()),
         }
     }
@@ -6785,6 +6797,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         portable_logical_changes,
                         // The exclusive transaction is the only writer.
                         IsolationLevel::Serializable,
+                        // An exclusive transaction is serial, so no check reads its reads.
+                        ReadTracking::Off,
                     )
                 });
             });
@@ -6941,6 +6955,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             CheckpointReadLockState::NotHeld,
             false,
             IsolationLevel::Snapshot,
+            ReadTracking::Off,
         )
     }
 
@@ -6961,6 +6976,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         checkpoint_read_guard: CheckpointReadLockState,
         portable_logical_changes: bool,
         isolation: IsolationLevel,
+        read_tracking: ReadTracking,
     ) -> Result<TxID> {
         turso_assert!(
             !checkpoint_read_guard.is_held() || !self.experimental_mvcc_passive_checkpoint,
@@ -7033,6 +7049,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     read_mark,
                     portable_logical_changes,
                     isolation,
+                    read_tracking,
                 )
             });
         });
