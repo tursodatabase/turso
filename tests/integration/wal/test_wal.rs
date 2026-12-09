@@ -2,6 +2,7 @@ use crate::common::{compute_dbhash, do_flush, maybe_setup_tracing, TempDatabase}
 use asserting::prelude::*;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex};
+use turso_core::storage::sqlite3_ondisk::{WAL_FRAME_HEADER_SIZE, WAL_HEADER_SIZE};
 use turso_core::{ConnectOpts, Connection, LimboError, Result, SessionRole};
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -493,50 +494,6 @@ fn test_wal_with_bad_header_checksum_is_ignored() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Number of frames in the WAL file of `tmp_db`.
-fn wal_frame_count(tmp_db: &TempDatabase, page_size: u64) -> u64 {
-    let wal_path = format!("{}-wal", tmp_db.path.display());
-    let wal_len = std::fs::metadata(wal_path).unwrap().len();
-    wal_len.saturating_sub(32) / (page_size + 24)
-}
-
-/// Copies the database file and the WAL of `tmp_db` into a new directory and
-/// opens the copy with SQLite, which recovers the WAL from disk: it accepts a
-/// transaction only if the checksum chain of its frames is valid.
-fn open_copy_with_sqlite(tmp_db: &TempDatabase) -> (tempfile::TempDir, rusqlite::Connection) {
-    let dir = tempfile::TempDir::new().unwrap();
-    let db_path = dir.path().join("copy.db");
-    std::fs::copy(&tmp_db.path, &db_path).unwrap();
-    std::fs::copy(
-        format!("{}-wal", tmp_db.path.display()),
-        dir.path().join("copy.db-wal"),
-    )
-    .unwrap();
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
-    (dir, conn)
-}
-
-const SPILL_TEST_PAGE_SIZE: u64 = 512;
-
-/// Fills `t` with rows whose index keys are in a different order than their
-/// rowids, so that a change in rowid order changes index pages at random. The
-/// pages are small and the cache has its minimum size, so that a large write
-/// transaction spills the same pages many times. Automatic checkpoints are off,
-/// so that the committed pages stay in the WAL for the recovery checks.
-fn create_table_for_repeated_spills(conn: &Arc<Connection>, rows: u64) -> Result<()> {
-    conn.execute(format!("PRAGMA page_size={SPILL_TEST_PAGE_SIZE}"))?;
-    conn.execute("PRAGMA cache_size=200")?;
-    conn.execute("PRAGMA wal_autocheckpoint=0")?;
-    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
-    conn.execute("CREATE INDEX t_v ON t(v)")?;
-    conn.execute(format!(
-        "INSERT INTO t SELECT value, printf('%08d', (value * 7919) % {rows})
-         FROM generate_series(1, {rows})"
-    ))?;
-    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
-    Ok(())
-}
-
 /// A write transaction that spills the same pages many times must reuse the
 /// frame of each page, as SQLite does, instead of appending a new frame on
 /// each spill. Before the commit, the overwritten frames must not damage the
@@ -551,7 +508,7 @@ fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     conn.execute("BEGIN")?;
     conn.execute("DELETE FROM t WHERE id % 2 = 0")?;
     {
-        let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db);
+        let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db)?;
         let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
         assert_eq!(quick_check, "ok");
         let count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
@@ -563,14 +520,14 @@ fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     // again, so the WAL holds about 2 frames per page. Without the overwrite,
     // each spill of a page appends a frame: about 9 frames per page here. The
     // bound leaves room for changes in B-tree balancing.
-    let frames = wal_frame_count(&tmp_db, SPILL_TEST_PAGE_SIZE);
+    let frames = wal_frame_count(&tmp_db, SPILL_TEST_PAGE_SIZE)?;
     assert!(
         frames <= 3 * page_count,
         "WAL has {frames} frames for a database of {page_count} pages: \
          a spill must write over the frame of a page that spilled before"
     );
 
-    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db);
+    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db)?;
     let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
     assert_eq!(quick_check, "ok");
     let count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
@@ -607,10 +564,124 @@ fn test_savepoint_rollback_restores_pages_with_overwritten_frames() -> anyhow::R
         execute_and_get_strings(&conn, "PRAGMA integrity_check")?,
         vec!["ok"]
     );
-    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db);
+    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db)?;
     let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
     assert_eq!(quick_check, "ok");
     let count: i64 = sqlite.query_row(check, (), |r| r.get(0))?;
     assert_eq!(count, 10_000);
     Ok(())
+}
+
+/// A spill must not write over a frame that `wal_insert_frame` wrote in the
+/// same WAL session: the sync engine reads such frames later at a frame
+/// watermark, and expects their original content.
+#[test]
+fn test_spill_keeps_raw_frames_of_the_wal_session() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::new_empty();
+    let conn = tmp_db.connect_limbo();
+    create_table_for_repeated_spills(&conn, 10_000)?;
+    let page_size = SPILL_TEST_PAGE_SIZE as usize;
+    let db_file = std::fs::read(&tmp_db.path)?;
+    let raw_pages = 2..=50;
+
+    conn.wal_insert_begin()?;
+    for (frame_no, page_no) in (1..).zip(raw_pages.clone()) {
+        let page = &db_file[(page_no - 1) * page_size..page_no * page_size];
+        let mut frame = vec![0u8; WAL_FRAME_HEADER_SIZE];
+        frame[0..4].copy_from_slice(&(page_no as u32).to_be_bytes());
+        frame.extend_from_slice(page);
+        conn.wal_insert_frame(frame_no, &frame)?;
+    }
+    // The pages of the raw frames are pages of `t`, so the UPDATE changes and
+    // spills them.
+    conn.execute("UPDATE t SET v = 'x' || v")?;
+
+    let mut frame = vec![0u8; WAL_FRAME_HEADER_SIZE + page_size];
+    for (frame_no, page_no) in (1..).zip(raw_pages) {
+        conn.wal_get_frame(frame_no, &mut frame)?;
+        assert_eq!(
+            &frame[WAL_FRAME_HEADER_SIZE..],
+            &db_file[(page_no - 1) * page_size..page_no * page_size],
+            "raw frame {frame_no} must keep its content"
+        );
+    }
+    Ok(())
+}
+
+/// A raw commit frame continues the checksum chain, so `wal_insert_frame` must
+/// make the chain valid after spills wrote over frames of the session.
+#[test]
+fn test_raw_commit_frame_after_spills_overwrote_frames() -> anyhow::Result<()> {
+    let tmp_db = TempDatabase::new_empty();
+    let conn = tmp_db.connect_limbo();
+    create_table_for_repeated_spills(&conn, 10_000)?;
+
+    conn.wal_insert_begin()?;
+    conn.execute("DELETE FROM t WHERE id % 2 = 0")?;
+    for c in conn.cacheflush()? {
+        tmp_db.io.wait_for_completion(c)?;
+    }
+    let page_count = execute_and_get_ints(&conn, "PRAGMA page_count")?[0] as u32;
+    // Commit with a copy of the last frame, so that every page of the
+    // transaction is in the WAL.
+    let last_frame = conn.wal_state()?.max_frame;
+    let mut frame = vec![0u8; WAL_FRAME_HEADER_SIZE + SPILL_TEST_PAGE_SIZE as usize];
+    conn.wal_get_frame(last_frame, &mut frame)?;
+    frame[4..8].copy_from_slice(&page_count.to_be_bytes());
+    conn.wal_insert_frame(last_frame + 1, &frame)?;
+    conn.wal_insert_end(false)?;
+
+    let (_dir, sqlite) = open_copy_with_sqlite(&tmp_db)?;
+    let quick_check: String = sqlite.query_row("PRAGMA quick_check", (), |r| r.get(0))?;
+    assert_eq!(quick_check, "ok");
+    let count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
+    assert_eq!(
+        count, 5_000,
+        "WAL recovery must accept the raw commit frame"
+    );
+    Ok(())
+}
+
+const SPILL_TEST_PAGE_SIZE: u64 = 512;
+
+/// Fills `t` with rows whose index keys are in a different order than their
+/// rowids, so that a change in rowid order changes index pages at random. The
+/// pages are small and the cache has its minimum size, so that a large write
+/// transaction spills the same pages many times. Automatic checkpoints are off,
+/// so that the committed pages stay in the WAL for the recovery checks.
+fn create_table_for_repeated_spills(conn: &Arc<Connection>, rows: u64) -> Result<()> {
+    conn.execute(format!("PRAGMA page_size={SPILL_TEST_PAGE_SIZE}"))?;
+    conn.execute("PRAGMA cache_size=200")?;
+    conn.execute("PRAGMA wal_autocheckpoint=0")?;
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")?;
+    conn.execute("CREATE INDEX t_v ON t(v)")?;
+    conn.execute(format!(
+        "INSERT INTO t SELECT value, printf('%08d', (value * 7919) % {rows})
+         FROM generate_series(1, {rows})"
+    ))?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    Ok(())
+}
+
+/// Copies the database file and the WAL of `tmp_db` into a new directory and
+/// opens the copy with SQLite, which recovers the WAL from disk: it accepts a
+/// transaction only if the checksum chain of its frames is valid.
+fn open_copy_with_sqlite(
+    tmp_db: &TempDatabase,
+) -> anyhow::Result<(tempfile::TempDir, rusqlite::Connection)> {
+    let dir = tempfile::TempDir::new()?;
+    let db_path = dir.path().join("copy.db");
+    std::fs::copy(&tmp_db.path, &db_path)?;
+    std::fs::copy(
+        format!("{}-wal", tmp_db.path.display()),
+        dir.path().join("copy.db-wal"),
+    )?;
+    let conn = rusqlite::Connection::open(&db_path)?;
+    Ok((dir, conn))
+}
+
+/// Number of frames in the WAL file of `tmp_db`.
+fn wal_frame_count(tmp_db: &TempDatabase, page_size: u64) -> anyhow::Result<u64> {
+    let wal_len = std::fs::metadata(format!("{}-wal", tmp_db.path.display()))?.len();
+    Ok(wal_len.saturating_sub(WAL_HEADER_SIZE as u64) / (page_size + WAL_FRAME_HEADER_SIZE as u64))
 }
