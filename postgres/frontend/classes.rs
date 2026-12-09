@@ -1812,8 +1812,7 @@ pub(crate) fn translate_access_statement(
                     // Public catalogs already grant SELECT to every role,
                     // whether their rows are stored or virtual.
                     if namespace.is_root()
-                        && (name.eq_ignore_ascii_case("pg_description")
-                            || name.eq_ignore_ascii_case("pg_enum")
+                        && (crate::catalog_table::is_catalog_table(name)
                             || name.eq_ignore_ascii_case("pg_class"))
                     {
                         if !revoke && privileges.iter().all(|p| *p == ast::Privilege::Select) {

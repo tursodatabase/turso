@@ -113,6 +113,10 @@ relations report initial estimates; collected PostgreSQL planner statistics are
 not implemented.
 Catalog indexes are not implemented, so built-in catalogs report
 `relhasindex = false`; PostgreSQL reports true for its indexed catalogs.
+`pg_init_privs` has the 229 rows of a new PostgreSQL 18 database: the
+privileges that `initdb` granted on its relations, functions and schemas. The
+rows come from the running binary, as the built-in rows of `pg_description` do.
+No statement writes the catalog.
 `pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the
 comments that `COMMENT ON` stored. The built-in comments come from the running
 binary and are not stored in the database file, so a newer binary shows its own

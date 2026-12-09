@@ -54,8 +54,8 @@ use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum, RowObject,
-    RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum,
+    PgInitPrivs, RowObject, RowSink,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -78,13 +78,16 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 2]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 3]> = LazyLock::new(|| {
     [
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
         // CREATE TYPE ... AS ENUM and DROP TYPE write it.
         Catalog::of::<PgEnum>(),
+        // No statement writes it yet. pg_dump compares the ACL of an object
+        // with its row here.
+        Catalog::of::<PgInitPrivs>(),
     ]
 });
 
