@@ -95,7 +95,7 @@ use std::sync::{Arc, OnceLock};
 use turso_core::alloc::DynAllocator;
 use turso_core::io::MemoryIO;
 use turso_core::mvcc::cursor::CursorYieldPoint;
-use turso_core::mvcc::database::MvStore;
+use turso_core::mvcc::database::{MvStore, RangeCheck};
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::mvcc::yield_points::{YieldInjector, YieldPoint};
 use turso_core::mvcc::MvccClock;
@@ -2791,6 +2791,145 @@ fn test_cursor_work_counts_mvstore_iterators_exactly() {
             "`{sql}`: {work:?}"
         );
     }
+}
+
+/// A database with `t(id INTEGER PRIMARY KEY, k INTEGER)`, an index on `k` and the rows
+/// `(i, i)` for `i` in `1..=n`.
+fn read_range_db(n: usize) -> (MvccTestDbNoConn, Arc<Connection>) {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    run(&conn, "PRAGMA mvcc_checkpoint_threshold = -1");
+    run(&conn, "CREATE TABLE t(id INTEGER PRIMARY KEY, k INTEGER)");
+    run(&conn, "CREATE INDEX t_k ON t(k)");
+    run(
+        &conn,
+        &format!("INSERT INTO t SELECT value, value FROM generate_series(1, {n})"),
+    );
+    (db, conn)
+}
+
+/// The number of ranges with `check` that the closed cursors of the transaction of `conn`
+/// recorded.
+fn tx_read_range_count(db: &MvccTestDbNoConn, conn: &Arc<Connection>, check: RangeCheck) -> usize {
+    let (tx_id, _) = conn
+        .get_mv_tx()
+        .expect("the connection has an MVCC transaction");
+    db.get_mvcc_store()
+        .tx_read_range_count(tx_id, check)
+        .unwrap()
+}
+
+/// Only a SERIALIZABLE BEGIN CONCURRENT transaction records the ranges that it reads,
+/// also when it is READ ONLY, because the PostgreSQL frontend can make it READ WRITE
+/// later. A SNAPSHOT transaction without foreign keys, an autocommit statement and a
+/// plain BEGIN record none.
+#[test]
+fn test_only_serializable_concurrent_records_ranges() {
+    let (db, conn) = read_range_db(34);
+    let statements = [
+        "SELECT id FROM t",
+        "SELECT k FROM t ORDER BY k",
+        "SELECT * FROM t WHERE id = 5",
+        "SELECT * FROM t WHERE k BETWEEN 3 AND 9",
+        "UPDATE t SET k = k + 1 WHERE id = 7",
+    ];
+    run(&conn, "BEGIN CONCURRENT");
+    for sql in statements {
+        let (_, work) = run_measured(&conn, sql, &[]);
+        assert_eq!(work.read_ranges, 0, "`{sql}`: {work:?}");
+    }
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 0);
+    run(&conn, "COMMIT");
+
+    run(
+        &conn,
+        "PRAGMA default_transaction_isolation = 'serializable'",
+    );
+    let (_, work) = run_measured(&conn, "SELECT id FROM t", &[]);
+    assert_eq!(work.read_ranges, 0, "autocommit: {work:?}");
+    // One rewind records one range.
+    for (begin, ranges) in [("BEGIN", 0), ("BEGIN CONCURRENT", 1)] {
+        run(&conn, begin);
+        // As `BEGIN READ ONLY` of the PostgreSQL frontend does.
+        conn.set_tx_read_only(true);
+        let (_, work) = run_measured(&conn, "SELECT id FROM t", &[]);
+        assert_eq!(work.read_ranges, ranges, "`{begin}` READ ONLY: {work:?}");
+        run(&conn, "COMMIT");
+    }
+    run(&conn, "BEGIN");
+    let (_, work) = run_measured(&conn, "SELECT id FROM t", &[]);
+    assert_eq!(work.read_ranges, 0, "`BEGIN`: {work:?}");
+    run(&conn, "COMMIT");
+}
+
+/// A SERIALIZABLE transaction records one range for each seek or rewind, whatever the
+/// number of rows that the walk after it returns.
+#[test]
+fn test_serializable_records_one_range_per_seek() {
+    let (db, conn) = read_range_db(34);
+    run(&conn, "BEGIN CONCURRENT");
+    run(&conn, "PRAGMA transaction_isolation = 'serializable'");
+    for (sql, rows, ranges) in [
+        ("SELECT id FROM t", 34, 1),
+        ("SELECT * FROM t WHERE id = 5", 1, 1),
+        ("SELECT * FROM t WHERE k BETWEEN 3 AND 9", 7, 1),
+        ("SELECT * FROM t WHERE id IN (1, 2, 3, 4)", 4, 4),
+    ] {
+        let (result, work) = run_measured(&conn, sql, &[]);
+        assert_eq!(result.len(), rows, "`{sql}`");
+        assert_eq!(work.read_ranges, ranges, "`{sql}`: {work:?}");
+    }
+    // The point seeks of the IN list join into one range, so the four statements keep
+    // four ranges.
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 4);
+    run(&conn, "COMMIT");
+}
+
+/// The ranges of a SERIALIZABLE transaction grow with its seeks, not with the rows of the
+/// table: a scan records one range at N and at 4N rows, and a loop of 16 probes records
+/// 16.
+#[test]
+fn test_serializable_ranges_grow_with_seeks_not_rows() {
+    let probes = (1..=PROBES as i64)
+        .map(|i| (i * 10).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let probe_sql = format!("SELECT * FROM t WHERE id IN ({probes})");
+    for n in [N, 4 * N] {
+        let (_db, conn) = read_range_db(n);
+        run(&conn, "BEGIN CONCURRENT");
+        run(&conn, "PRAGMA transaction_isolation = 'serializable'");
+        for (sql, rows, ranges) in [
+            ("SELECT id FROM t", n, 1),
+            (probe_sql.as_str(), PROBES, PROBES as u64),
+        ] {
+            let (result, work) = run_measured(&conn, sql, &[]);
+            assert_eq!(result.len(), rows, "`{sql}` at {n} rows");
+            assert_eq!(work.read_ranges, ranges, "`{sql}` at {n} rows: {work:?}");
+        }
+        run(&conn, "COMMIT");
+    }
+}
+
+/// A cursor that read more ranges than it keeps records the whole table as one range and
+/// stops recording.
+#[test]
+fn test_serializable_cap_widens_to_whole_table() {
+    let (db, conn) = read_range_db(34);
+    // 200 point seeks at keys that do not follow each other, so no two ranges join.
+    let keys = (1..=200)
+        .map(|i| (i * 2).to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sql = format!("SELECT id FROM t WHERE id IN ({keys})");
+    run(&conn, "BEGIN CONCURRENT");
+    run(&conn, "PRAGMA transaction_isolation = 'serializable'");
+    let (rows, work) = run_measured(&conn, &sql, &[]);
+    assert_eq!(rows.len(), 17);
+    // The cursor stops recording after its 129th range.
+    assert_eq!(work.read_ranges, 129, "{work:?}");
+    assert_eq!(tx_read_range_count(&db, &conn, RangeCheck::Versions), 1);
+    run(&conn, "COMMIT");
 }
 
 /// Runs `sql` at state size N and 4N with `build`, and returns the work of each run.
