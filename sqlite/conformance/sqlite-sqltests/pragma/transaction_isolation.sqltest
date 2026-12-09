@@ -73,3 +73,20 @@ test pragma-default-transaction-isolation-rejects-read-committed {
 expect error {
     must be 'repeatable read' or 'serializable'
 }
+
+test pragma-serializable-concurrent-write-commits {
+    PRAGMA journal_mode = 'MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+    INSERT INTO t VALUES (1, 10);
+    BEGIN CONCURRENT;
+    PRAGMA transaction_isolation = 'serializable';
+    SELECT x FROM t WHERE id = 1;
+    UPDATE t SET x = 11 WHERE id = 1;
+    COMMIT;
+    SELECT x FROM t;
+}
+expect {
+    mvcc
+    10
+    11
+}

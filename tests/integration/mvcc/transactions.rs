@@ -2261,10 +2261,10 @@ fn test_explain_isolation_pragma_does_not_set() {
     );
 }
 
-/// What this test checks: A write in a SERIALIZABLE BEGIN CONCURRENT transaction fails with a clear error until validation exists.
-/// Why this matters: Accepting the write without validation would claim SERIALIZABLE and give snapshot isolation.
+/// What this test checks: A SERIALIZABLE BEGIN CONCURRENT transaction that reads and writes commits when no other transaction changed what it read.
+/// Why this matters: SERIALIZABLE checks the reads at COMMIT, so a transaction alone must still commit.
 #[test]
-fn test_serializable_concurrent_write_is_refused() {
+fn test_serializable_concurrent_write_commits() {
     let db = MvccTestDbNoConn::new_with_random_db();
     let conn = db.connect();
     conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
@@ -2274,20 +2274,11 @@ fn test_serializable_concurrent_write_is_refused() {
     conn.execute("PRAGMA transaction_isolation = 'serializable'")
         .unwrap();
     conn.execute("SELECT * FROM t").unwrap();
-    match conn.execute("INSERT INTO t VALUES (1)") {
-        Err(LimboError::TxError(message)) => {
-            assert_eq!(
-                message,
-                "SERIALIZABLE transactions that write are not supported yet"
-            );
-        }
-        other => panic!("expected the SERIALIZABLE write refusal, got {other:?}"),
-    }
-    conn.execute("ROLLBACK").unwrap();
-
-    conn.execute("BEGIN CONCURRENT").unwrap();
     conn.execute("INSERT INTO t VALUES (1)").unwrap();
     conn.execute("COMMIT").unwrap();
+
+    let rows = get_rows(&conn, "SELECT id FROM t");
+    assert_eq!(rows, vec![vec![Value::from_i64(1)]]);
 }
 
 /// What this test checks: A write in a plain BEGIN transaction works at SERIALIZABLE.

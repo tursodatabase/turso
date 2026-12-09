@@ -5,9 +5,12 @@
 //! transaction changed a range after the snapshot and before the end_ts of the checking
 //! transaction, COMMIT fails with `ReadWriteConflict` and rolls the transaction back.
 
+use super::checkpoint::FixedYieldInjector;
 use super::test_db::MvccTestDbNoConn;
 use std::sync::Arc;
-use turso_core::{Connection, LimboError};
+use turso_core::mvcc::database::{CommitYieldPoint, TransactionState};
+use turso_core::mvcc::yield_hooks::YieldPointMarker;
+use turso_core::{Connection, LimboError, StepResult};
 
 /// The integer values of the single column of each row of `sql`.
 fn ints(conn: &Arc<Connection>, sql: &str) -> Vec<i64> {
@@ -27,6 +30,630 @@ fn assert_read_write_conflict(conn: &Arc<Connection>, sql: &str) {
         Err(LimboError::ReadWriteConflict) => {}
         other => panic!("{sql}: expected ReadWriteConflict, got {other:?}"),
     }
+}
+
+/// The table of the Hermitage tests, `test(id, value)` with rows (1, 10) and (2, 20).
+fn setup() -> MvccTestDbNoConn {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE test (id INTEGER PRIMARY KEY, value INT)")
+        .unwrap();
+    conn.execute("INSERT INTO test VALUES (1, 10), (2, 20)")
+        .unwrap();
+    db
+}
+
+/// A connection whose BEGIN CONCURRENT transactions are SERIALIZABLE.
+fn serializable_connect(db: &MvccTestDbNoConn) -> Arc<Connection> {
+    let conn = db.connect();
+    conn.execute("PRAGMA default_transaction_isolation = 'serializable'")
+        .unwrap();
+    conn
+}
+
+/// The rows of `test`, as (id, value).
+fn rows(db: &MvccTestDbNoConn) -> Vec<(i64, i64)> {
+    let conn = db.connect();
+    let mut stmt = conn
+        .prepare("SELECT id, value FROM test ORDER BY id")
+        .unwrap();
+    let mut rows = Vec::new();
+    stmt.run_with_row_callback(|row| {
+        let mut values = row.get_values().map(|value| value.as_int().unwrap());
+        rows.push((values.next().unwrap(), values.next().unwrap()));
+        Ok(())
+    })
+    .unwrap();
+    rows
+}
+
+/// Runs the write skew of Hermitage G2-item: each connection reads both rows and then
+/// updates one. Returns the result of the second COMMIT.
+fn write_skew(first: &Arc<Connection>, second: &Arc<Connection>) -> turso_core::Result<()> {
+    first.execute("BEGIN CONCURRENT").unwrap();
+    second.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(first, "SELECT value FROM test ORDER BY id"),
+        vec![10, 20]
+    );
+    assert_eq!(
+        ints(second, "SELECT value FROM test ORDER BY id"),
+        vec![10, 20]
+    );
+    first
+        .execute("UPDATE test SET value = 11 WHERE id = 1")
+        .unwrap();
+    second
+        .execute("UPDATE test SET value = 21 WHERE id = 2")
+        .unwrap();
+    first.execute("COMMIT").unwrap();
+    second.execute("COMMIT")
+}
+
+fn step_until_done(stmt: &mut turso_core::Statement) -> turso_core::Result<()> {
+    loop {
+        match stmt.step()? {
+            StepResult::Done => return Ok(()),
+            StepResult::IO => stmt._io().step()?,
+            _ => {}
+        }
+    }
+}
+
+/// What this test checks: Write skew (Hermitage G2-item) fails at the second COMMIT at
+/// SERIALIZABLE.
+/// Why this matters: Write skew is the anomaly that snapshot isolation allows and
+/// SERIALIZABLE must prevent.
+#[test]
+fn write_skew_aborts_second_committer() {
+    let db = setup();
+    let first = serializable_connect(&db);
+    let second = serializable_connect(&db);
+
+    match write_skew(&first, &second) {
+        Err(LimboError::ReadWriteConflict) => {}
+        other => panic!("expected ReadWriteConflict, got {other:?}"),
+    }
+    assert_eq!(rows(&db), vec![(1, 11), (2, 20)]);
+    // The failed COMMIT rolled the transaction back.
+    assert!(second.get_auto_commit());
+}
+
+/// What this test checks: Write skew still commits at REPEATABLE READ.
+/// Why this matters: The check runs only at SERIALIZABLE; the default level keeps the
+/// behavior of snapshot isolation.
+#[test]
+fn write_skew_still_allowed_at_repeatable_read() {
+    let db = setup();
+    let first = db.connect();
+    let second = db.connect();
+
+    write_skew(&first, &second).unwrap();
+    assert_eq!(rows(&db), vec![(1, 11), (2, 21)]);
+}
+
+/// What this test checks: An insert into a key range that a SERIALIZABLE transaction
+/// scanned fails that transaction at COMMIT.
+/// Why this matters: The check covers phantoms, not only the rows that were read.
+#[test]
+fn phantom_insert_into_scanned_range_aborts() {
+    let db = setup();
+    let scanner = serializable_connect(&db);
+    let inserter = serializable_connect(&db);
+
+    scanner.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(
+            &scanner,
+            "SELECT count(*) FROM test WHERE id BETWEEN 1 AND 10"
+        ),
+        vec![2]
+    );
+    scanner.execute("INSERT INTO test VALUES (100, 0)").unwrap();
+    inserter.execute("BEGIN CONCURRENT").unwrap();
+    inserter.execute("INSERT INTO test VALUES (5, 50)").unwrap();
+    inserter.execute("COMMIT").unwrap();
+    assert_read_write_conflict(&scanner, "COMMIT");
+
+    assert_eq!(rows(&db), vec![(1, 10), (2, 20), (5, 50)]);
+}
+
+/// What this test checks: An insert outside the key range that a SERIALIZABLE transaction
+/// scanned does not fail it. The scan of ids 1 to 10 stops at the next row, 30, so its
+/// range ends there.
+/// Why this matters: The check must not abort a transaction for a change that it did not
+/// read.
+#[test]
+fn insert_outside_scanned_range_commits() {
+    let db = setup();
+    db.connect()
+        .execute("INSERT INTO test VALUES (30, 300)")
+        .unwrap();
+    let scanner = serializable_connect(&db);
+    let inserter = serializable_connect(&db);
+
+    scanner.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(
+            &scanner,
+            "SELECT count(*) FROM test WHERE id BETWEEN 1 AND 10"
+        ),
+        vec![2]
+    );
+    scanner.execute("INSERT INTO test VALUES (100, 0)").unwrap();
+    inserter.execute("BEGIN CONCURRENT").unwrap();
+    inserter.execute("INSERT INTO test VALUES (50, 0)").unwrap();
+    inserter.execute("COMMIT").unwrap();
+    scanner.execute("COMMIT").unwrap();
+
+    assert_eq!(
+        rows(&db),
+        vec![(1, 10), (2, 20), (30, 300), (50, 0), (100, 0)]
+    );
+}
+
+/// What this test checks: An insert of an index key equal to the key of an index lookup
+/// fails the SERIALIZABLE transaction that made the lookup.
+/// Why this matters: The range of an equality lookup on an index is a prefix of the index
+/// key, and it must cover each key that starts with it.
+#[test]
+fn index_prefix_phantom_aborts() {
+    let db = setup();
+    db.connect()
+        .execute("CREATE INDEX test_v ON test(value)")
+        .unwrap();
+    let reader = serializable_connect(&db);
+    let inserter = serializable_connect(&db);
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(&reader, "SELECT id FROM test WHERE value = 10"),
+        vec![1]
+    );
+    reader.execute("INSERT INTO test VALUES (3, 0)").unwrap();
+    inserter.execute("BEGIN CONCURRENT").unwrap();
+    inserter.execute("INSERT INTO test VALUES (4, 10)").unwrap();
+    inserter.execute("COMMIT").unwrap();
+    assert_read_write_conflict(&reader, "COMMIT");
+
+    assert_eq!(rows(&db), vec![(1, 10), (2, 20), (4, 10)]);
+}
+
+/// What this test checks: A SERIALIZABLE transaction that only reads commits, even when
+/// another transaction changed what it read.
+/// Why this matters: A read-only transaction is serialized at its snapshot, so it never
+/// needs to fail.
+#[test]
+fn read_only_never_aborts() {
+    let db = setup();
+    let reader = serializable_connect(&db);
+    let writer = serializable_connect(&db);
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(&reader, "SELECT value FROM test ORDER BY id"),
+        vec![10, 20]
+    );
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute("UPDATE test SET value = value + 1").unwrap();
+    writer.execute("COMMIT").unwrap();
+    reader.execute("COMMIT").unwrap();
+
+    assert_eq!(rows(&db), vec![(1, 11), (2, 21)]);
+}
+
+/// What this test checks: A writer that is Preparing with a lower end timestamp, and has
+/// not committed yet, fails a SERIALIZABLE transaction that read what it wrote.
+/// Why this matters: The writer can still commit before the checking transaction. A check
+/// that saw only committed writers would let both commit (config ignorePreparing of the
+/// MvccSerializable model).
+#[test]
+fn lower_preparing_writer_counts() {
+    let db = setup();
+    let checker = serializable_connect(&db);
+    let writer = serializable_connect(&db);
+
+    checker.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(&checker, "SELECT value FROM test WHERE id = 2"),
+        vec![20]
+    );
+    checker
+        .execute("UPDATE test SET value = 11 WHERE id = 1")
+        .unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer
+        .execute("UPDATE test SET value = 21 WHERE id = 2")
+        .unwrap();
+    let writer_tx = writer.get_mv_tx().unwrap().0;
+    writer.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::CommitValidation.point(),
+    ])));
+    let mut writer_commit = writer.prepare("COMMIT").unwrap();
+    assert!(matches!(writer_commit.step().unwrap(), StepResult::Yield));
+    let mvcc_store = db.get_mvcc_store();
+    assert!(matches!(
+        mvcc_store.tx_snapshot(writer_tx).unwrap().state,
+        TransactionState::Preparing(_)
+    ));
+
+    assert_read_write_conflict(&checker, "COMMIT");
+    step_until_done(&mut writer_commit).unwrap();
+
+    assert_eq!(rows(&db), vec![(1, 10), (2, 21)]);
+}
+
+/// What this test checks: A checkpoint and a GC run while a SERIALIZABLE transaction is
+/// open do not hide from its COMMIT check a change of what it read.
+/// Why this matters: The check reads only the versions in memory, so GC must keep each
+/// version that committed after the oldest open snapshot (config eagerGc of the model).
+#[test]
+fn checkpoint_and_gc_during_transaction() {
+    let db = MvccTestDbNoConn::new_with_random_db_passive();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE test (id INTEGER PRIMARY KEY, value INT)")
+        .unwrap();
+    conn.execute("INSERT INTO test VALUES (1, 10), (2, 20)")
+        .unwrap();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let reader = serializable_connect(&db);
+    let writer = serializable_connect(&db);
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(&reader, "SELECT value FROM test WHERE id = 1"),
+        vec![10]
+    );
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer
+        .execute("UPDATE test SET value = 11 WHERE id = 1")
+        .unwrap();
+    writer.execute("COMMIT").unwrap();
+
+    conn.execute("PRAGMA wal_checkpoint(PASSIVE)").unwrap();
+    db.get_mvcc_store().drop_unused_row_versions();
+    // A blocking checkpoint waits for the open transaction, so it fails at once.
+    assert!(matches!(
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)"),
+        Err(LimboError::Busy)
+    ));
+
+    reader
+        .execute("UPDATE test SET value = 21 WHERE id = 2")
+        .unwrap();
+    assert_read_write_conflict(&reader, "COMMIT");
+
+    assert_eq!(rows(&db), vec![(1, 11), (2, 20)]);
+}
+
+/// What this test checks: `ROLLBACK TO` keeps the ranges that the transaction read
+/// before it.
+/// Why this matters: A read before the savepoint can still decide the writes that the
+/// transaction keeps.
+#[test]
+fn rollback_to_keeps_ranges() {
+    let db = setup();
+    let reader = serializable_connect(&db);
+    let writer = serializable_connect(&db);
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    reader.execute("SAVEPOINT s").unwrap();
+    assert_eq!(
+        ints(&reader, "SELECT value FROM test WHERE id = 2"),
+        vec![20]
+    );
+    reader.execute("ROLLBACK TO s").unwrap();
+    reader
+        .execute("UPDATE test SET value = 11 WHERE id = 1")
+        .unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer
+        .execute("UPDATE test SET value = 21 WHERE id = 2")
+        .unwrap();
+    writer.execute("COMMIT").unwrap();
+    assert_read_write_conflict(&reader, "COMMIT");
+
+    assert_eq!(rows(&db), vec![(1, 10), (2, 21)]);
+}
+
+/// What this test checks: A read statement that is still open at COMMIT makes the check
+/// cover the whole table that it reads.
+/// Why this matters: The cursor of the open statement has not given its ranges to the
+/// transaction yet, so COMMIT cannot know which keys it read.
+#[test]
+fn open_statement_at_commit_validates_whole_table() {
+    let db = setup();
+    let reader = serializable_connect(&db);
+    let writer = serializable_connect(&db);
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    let mut scan = reader.prepare("SELECT id FROM test").unwrap();
+    loop {
+        match scan.step().unwrap() {
+            StepResult::Row => break,
+            StepResult::IO => scan._io().step().unwrap(),
+            other => panic!("expected a row, got {other:?}"),
+        }
+    }
+    reader
+        .execute("UPDATE test SET value = 11 WHERE id = 1")
+        .unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute("INSERT INTO test VALUES (9, 9)").unwrap();
+    writer.execute("COMMIT").unwrap();
+    assert_read_write_conflict(&reader, "COMMIT");
+    drop(scan);
+
+    assert_eq!(rows(&db), vec![(1, 10), (2, 20), (9, 9)]);
+}
+
+/// What this test checks: One prepared statement records its reads in a SERIALIZABLE
+/// transaction and not in a REPEATABLE READ one.
+/// Why this matters: Each transaction decides what its cursors record, not the statement
+/// when it is prepared.
+#[test]
+fn prepared_statement_at_both_levels() {
+    let db = setup();
+    let reader = db.connect();
+    let writer = db.connect();
+    let mut read = reader
+        .prepare("SELECT value FROM test WHERE id = 2")
+        .unwrap();
+    let mut read_value = || {
+        let mut values = Vec::new();
+        read.run_with_row_callback(|row| {
+            values.push(row.get_values().next().unwrap().as_int().unwrap());
+            Ok(())
+        })
+        .unwrap();
+        read.reset().unwrap();
+        values
+    };
+
+    for (level, read_back, value, commit_fails) in [
+        ("repeatable read", 20, 21, false),
+        ("serializable", 21, 22, true),
+    ] {
+        reader.execute("BEGIN CONCURRENT").unwrap();
+        reader
+            .execute(format!("PRAGMA transaction_isolation = '{level}'"))
+            .unwrap();
+        assert_eq!(read_value(), vec![read_back]);
+        reader
+            .execute(format!(
+                "UPDATE test SET value = {} WHERE id = 1",
+                value - 10
+            ))
+            .unwrap();
+        writer.execute("BEGIN CONCURRENT").unwrap();
+        writer
+            .execute(format!("UPDATE test SET value = {value} WHERE id = 2"))
+            .unwrap();
+        writer.execute("COMMIT").unwrap();
+        if commit_fails {
+            assert_read_write_conflict(&reader, "COMMIT");
+        } else {
+            reader.execute("COMMIT").unwrap();
+        }
+    }
+
+    assert_eq!(rows(&db), vec![(1, 11), (2, 22)]);
+}
+
+/// What this test checks: After a COMMIT that the connection abandoned, the next
+/// SERIALIZABLE transaction of the connection commits.
+/// Why this matters: The reads of the abandoned transaction must not leak into the next
+/// one.
+#[test]
+fn abandoned_commit() {
+    let db = setup();
+    let reader = serializable_connect(&db);
+    let writer = serializable_connect(&db);
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(&reader, "SELECT value FROM test WHERE id = 2"),
+        vec![20]
+    );
+    reader
+        .execute("UPDATE test SET value = 11 WHERE id = 1")
+        .unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer
+        .execute("UPDATE test SET value = 21 WHERE id = 2")
+        .unwrap();
+    writer.execute("COMMIT").unwrap();
+    reader.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::CommitValidation.point(),
+    ])));
+    let mut commit = reader.prepare("COMMIT").unwrap();
+    assert!(matches!(commit.step().unwrap(), StepResult::Yield));
+    drop(commit);
+    assert_eq!(rows(&db), vec![(1, 10), (2, 21)]);
+
+    // Dropping the COMMIT statement rolled the transaction back.
+    assert!(reader.get_auto_commit());
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(&reader, "SELECT value FROM test WHERE id = 2"),
+        vec![21]
+    );
+    reader
+        .execute("UPDATE test SET value = 12 WHERE id = 1")
+        .unwrap();
+    reader.execute("COMMIT").unwrap();
+
+    assert_eq!(rows(&db), vec![(1, 12), (2, 21)]);
+}
+
+/// What this test checks: The COMMIT check walks no version of a table that no other
+/// transaction changed, however many rows other tables got, and walks only the keys of
+/// its ranges in a table that changed.
+/// Why this matters: The common case, reads that did not change, must cost one atomic
+/// load per table.
+#[cfg(debug_assertions)]
+#[test]
+fn untouched_table_skips_validation() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    for table in ["a", "b", "c"] {
+        conn.execute(format!(
+            "CREATE TABLE {table} (id INTEGER PRIMARY KEY, x INT)"
+        ))
+        .unwrap();
+    }
+    conn.execute("INSERT INTO a VALUES (1, 1), (2, 2), (3, 3)")
+        .unwrap();
+    let checker = serializable_connect(&db);
+    let writer = serializable_connect(&db);
+    let mvcc_store = db.get_mvcc_store();
+
+    checker.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(ints(&checker, "SELECT x FROM a WHERE id = 1"), vec![1]);
+    checker.execute("INSERT INTO b VALUES (1, 1)").unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    for id in 1..=1000 {
+        writer
+            .execute(format!("INSERT INTO c VALUES ({id}, {id})"))
+            .unwrap();
+    }
+    writer.execute("COMMIT").unwrap();
+    let before = mvcc_store.read_check_chains();
+    checker.execute("COMMIT").unwrap();
+    assert_eq!(mvcc_store.read_check_chains() - before, 0);
+
+    // A change to another key of the table that it read makes the check walk the one
+    // key of its range, and the check passes.
+    checker.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(ints(&checker, "SELECT x FROM a WHERE id = 1"), vec![1]);
+    checker.execute("INSERT INTO b VALUES (2, 2)").unwrap();
+    writer.execute("BEGIN CONCURRENT").unwrap();
+    writer.execute("UPDATE a SET x = 30 WHERE id = 3").unwrap();
+    writer.execute("COMMIT").unwrap();
+    let before = mvcc_store.read_check_chains();
+    checker.execute("COMMIT").unwrap();
+    assert_eq!(mvcc_store.read_check_chains() - before, 1);
+}
+
+/// What this test checks: Write skew in which one side is an autocommit statement, or a
+/// plain BEGIN transaction, fails the SERIALIZABLE transaction at COMMIT.
+/// Why this matters: Each writer bumps the commit stamps of what it writes, not only a
+/// BEGIN CONCURRENT writer, so the check sees a change by any kind of writer.
+#[test]
+fn autocommit_and_exclusive_writers_fail_reader() {
+    for exclusive in [false, true] {
+        let db = setup();
+        let reader = serializable_connect(&db);
+        let writer = db.connect();
+
+        reader.execute("BEGIN CONCURRENT").unwrap();
+        assert_eq!(
+            ints(&reader, "SELECT value FROM test ORDER BY id"),
+            vec![10, 20]
+        );
+        reader
+            .execute("UPDATE test SET value = 11 WHERE id = 1")
+            .unwrap();
+        if exclusive {
+            writer.execute("BEGIN").unwrap();
+        }
+        writer
+            .execute("UPDATE test SET value = 21 WHERE id = 2")
+            .unwrap();
+        if exclusive {
+            writer.execute("COMMIT").unwrap();
+        }
+        assert_read_write_conflict(&reader, "COMMIT");
+
+        assert_eq!(rows(&db), vec![(1, 10), (2, 21)], "exclusive: {exclusive}");
+    }
+}
+
+/// What this test checks: An insert into a range where `count(*)` found no row fails the
+/// SERIALIZABLE transaction that counted.
+/// Why this matters: An empty range has no row version to check, so only the range of the
+/// scan shows the phantom.
+#[test]
+fn phantom_in_empty_counted_range_aborts() {
+    let db = setup();
+    let reader = serializable_connect(&db);
+    let inserter = serializable_connect(&db);
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(
+            &reader,
+            "SELECT count(*) FROM test WHERE id BETWEEN 5 AND 9"
+        ),
+        vec![0]
+    );
+    reader.execute("INSERT INTO test VALUES (100, 0)").unwrap();
+    inserter.execute("BEGIN CONCURRENT").unwrap();
+    inserter.execute("INSERT INTO test VALUES (7, 70)").unwrap();
+    inserter.execute("COMMIT").unwrap();
+    assert_read_write_conflict(&reader, "COMMIT");
+
+    assert_eq!(rows(&db), vec![(1, 10), (2, 20), (7, 70)]);
+}
+
+/// What this test checks: An insert into a range that a SERIALIZABLE transaction scanned
+/// through a DESC index fails that transaction.
+/// Why this matters: In a DESC index the keys of a range are in reverse order, so the
+/// recorded range must still cover them.
+#[test]
+fn phantom_in_desc_index_range_aborts() {
+    let db = setup();
+    db.connect()
+        .execute("CREATE INDEX test_v_desc ON test(value DESC)")
+        .unwrap();
+    let reader = serializable_connect(&db);
+    let inserter = serializable_connect(&db);
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(&reader, "SELECT id FROM test WHERE value BETWEEN 5 AND 15"),
+        vec![1]
+    );
+    reader.execute("INSERT INTO test VALUES (100, 0)").unwrap();
+    inserter.execute("BEGIN CONCURRENT").unwrap();
+    inserter.execute("INSERT INTO test VALUES (9, 12)").unwrap();
+    inserter.execute("COMMIT").unwrap();
+    assert_read_write_conflict(&reader, "COMMIT");
+
+    assert_eq!(rows(&db), vec![(1, 10), (2, 20), (9, 12)]);
+}
+
+/// What this test checks: An insert into a range of the second column of a two-column
+/// index, under an equal first column, fails the SERIALIZABLE transaction that scanned it.
+/// Why this matters: The range is a prefix of the index key plus a range of the next
+/// column, and it must cover each key that the scan could return.
+#[test]
+fn phantom_in_two_column_index_range_aborts() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE m (id INTEGER PRIMARY KEY, a INT, b INT)")
+        .unwrap();
+    conn.execute("CREATE INDEX m_ab ON m(a, b)").unwrap();
+    conn.execute("INSERT INTO m VALUES (1, 1, 1), (2, 1, 9), (3, 2, 5)")
+        .unwrap();
+    let reader = serializable_connect(&db);
+    let inserter = serializable_connect(&db);
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(
+        ints(&reader, "SELECT id FROM m WHERE a = 1 AND b > 5"),
+        vec![2]
+    );
+    reader.execute("INSERT INTO m VALUES (100, 9, 9)").unwrap();
+    inserter.execute("BEGIN CONCURRENT").unwrap();
+    inserter.execute("INSERT INTO m VALUES (4, 1, 7)").unwrap();
+    inserter.execute("COMMIT").unwrap();
+    assert_read_write_conflict(&reader, "COMMIT");
+
+    assert_eq!(
+        ints(&conn, "SELECT id FROM m ORDER BY id"),
+        vec![1, 2, 3, 4]
+    );
 }
 
 // Foreign keys. A foreign key check reads the parent or the child at statement time, so

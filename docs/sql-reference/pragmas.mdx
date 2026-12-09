@@ -727,11 +727,7 @@ Sets the isolation level of the `BEGIN CONCURRENT` transactions that start on th
 PRAGMA default_transaction_isolation = 'serializable';
 ```
 
-The setting applies only to `BEGIN CONCURRENT`. Other transactions run one writer at a time and are already serializable. In WAL mode the pragma is accepted and has no effect.
-
-<Warning>
-A `SERIALIZABLE` `BEGIN CONCURRENT` transaction that writes fails with `SERIALIZABLE transactions that write are not supported yet`. A `SERIALIZABLE` transaction that only reads works.
-</Warning>
+The setting applies only to `BEGIN CONCURRENT`. Other transactions run one writer at a time and are already serializable. In WAL mode the pragma is accepted and has no effect. For what `'serializable'` does, see [Serializable transactions](/docs/sql-reference/statements/transactions#serializable-transactions).
 
 ### transaction_isolation
 
