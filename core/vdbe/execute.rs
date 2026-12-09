@@ -4588,6 +4588,7 @@ fn begin_fresh_mvcc_tx(
     connection: &Connection,
     expected_schema_generation: Option<u64>,
 ) -> Result<u64> {
+    refuse_second_serializable_database(mode, connection)?;
     let checkpoint_read_guard =
         mv_store.try_acquire_checkpoint_read_guard_for_fresh_mvcc_begin()?;
     let opened_pager_read_tx = !pager.holds_read_lock();
@@ -4616,6 +4617,26 @@ fn begin_fresh_mvcc_tx(
             Err(err)
         }
     }
+}
+
+/// Refuses to begin the MVCC transaction of a second database for a SERIALIZABLE BEGIN
+/// CONCURRENT transaction. The caller begins a fresh MVCC transaction, so each MVCC
+/// transaction that the connection has is of another database. COMMIT checks the part of
+/// a transaction in each database alone, and the part in a database that the transaction
+/// only read does not check its reads, so write skew across two databases would commit.
+fn refuse_second_serializable_database(
+    mode: &TransactionMode,
+    connection: &Connection,
+) -> Result<()> {
+    if *mode == TransactionMode::Concurrent
+        && (connection.get_mv_tx().is_some() || connection.next_attached_mv_tx().is_some())
+        && connection.transaction_isolation() == IsolationLevel::Serializable
+    {
+        return Err(LimboError::TxError(
+            "a SERIALIZABLE transaction cannot use more than one MVCC database".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn pager_db_size_for_named_savepoint(pager: &Arc<Pager>) -> IOResultOr<u32> {

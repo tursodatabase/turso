@@ -13,7 +13,7 @@ use rand::Rng;
 use std::sync::Arc;
 use turso_core::mvcc::database::{CommitYieldPoint, TransactionState};
 use turso_core::mvcc::yield_hooks::YieldPointMarker;
-use turso_core::{Connection, ConstraintKind, LimboError, StepResult};
+use turso_core::{Connection, ConstraintKind, DatabaseOpts, LimboError, StepResult};
 
 /// The integer values of the single column of each row of `sql`.
 fn ints(conn: &Arc<Connection>, sql: &str) -> Vec<i64> {
@@ -670,6 +670,106 @@ fn phantom_in_two_column_index_range_aborts() {
         ints(&conn, "SELECT id FROM m ORDER BY id"),
         vec![1, 2, 3, 4]
     );
+}
+
+/// Opens a database with ATTACH on, and a second MVCC database at `aux.path()`. Each has a
+/// table with row (1, 1): `a` in the main database and `b` in the other one.
+fn attach_setup() -> (MvccTestDbNoConn, MvccTestDbNoConn) {
+    let main =
+        MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_attach(true));
+    let aux = MvccTestDbNoConn::new_with_random_db();
+    let conn = aux.connect();
+    conn.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, v INT)")
+        .unwrap();
+    conn.execute("INSERT INTO b VALUES (1, 1)").unwrap();
+    let conn = main.connect();
+    conn.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, v INT)")
+        .unwrap();
+    conn.execute("INSERT INTO a VALUES (1, 1)").unwrap();
+    (main, aux)
+}
+
+/// A connection to `main` with `aux` attached as `aux`.
+fn attach_connect(main: &MvccTestDbNoConn, aux: &MvccTestDbNoConn) -> Arc<Connection> {
+    let conn = main.connect();
+    conn.execute(format!("ATTACH '{}' AS aux", aux.path()))
+        .unwrap();
+    conn
+}
+
+/// The sum of `a.v` and `aux.b.v`, the invariant of the write skew across databases.
+const ATTACH_SUM: &str =
+    "SELECT (SELECT v FROM a WHERE id = 1) + (SELECT v FROM aux.b WHERE id = 1)";
+
+/// What this test checks: A SERIALIZABLE BEGIN CONCURRENT transaction fails when it starts
+/// to use a second MVCC database, the attached one beside main or main beside the attached
+/// one, and the transaction can then roll back. Autocommit statements are not refused.
+/// Why this matters: Each database checks its part of the transaction alone at COMMIT. The
+/// part in a database that the transaction only read never checks its reads, so write skew
+/// across two databases would commit.
+#[test]
+fn serializable_refuses_second_mvcc_database() {
+    let (main, aux) = attach_setup();
+    let t1 = attach_connect(&main, &aux);
+    let t2 = attach_connect(&main, &aux);
+    for conn in [&t1, &t2] {
+        conn.execute("PRAGMA default_transaction_isolation = 'serializable'")
+            .unwrap();
+    }
+    let assert_refused = |conn: &Arc<Connection>, sql: &str| match conn.execute(sql) {
+        Err(LimboError::TxError(message)) => assert_eq!(
+            message, "a SERIALIZABLE transaction cannot use more than one MVCC database",
+            "{sql}"
+        ),
+        other => panic!("{sql}: expected TxError, got {other:?}"),
+    };
+
+    // The write skew of the review: both read a and b, t1 writes b and t2 writes a.
+    t1.execute("BEGIN CONCURRENT").unwrap();
+    assert_refused(&t1, ATTACH_SUM);
+    t1.execute("ROLLBACK").unwrap();
+
+    // Main first, then the attached database in a later statement.
+    t1.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(ints(&t1, "SELECT v FROM a"), vec![1]);
+    assert_refused(&t1, "UPDATE aux.b SET v = 0 WHERE id = 1");
+    t1.execute("ROLLBACK").unwrap();
+
+    // Each statement also reads main, after the databases that it writes. So a statement
+    // that writes only the attached database begins it first, and then main is refused.
+    t2.execute("BEGIN CONCURRENT").unwrap();
+    assert_refused(&t2, "UPDATE aux.b SET v = 0 WHERE id = 1");
+    t2.execute("ROLLBACK").unwrap();
+
+    // A SERIALIZABLE transaction in main alone works, and so do autocommit statements
+    // over both databases.
+    t1.execute("BEGIN CONCURRENT").unwrap();
+    t1.execute("UPDATE a SET v = 2 WHERE id = 1").unwrap();
+    t1.execute("COMMIT").unwrap();
+    t2.execute("UPDATE aux.b SET v = 3 WHERE id = 1").unwrap();
+    assert_eq!(ints(&t1, ATTACH_SUM), vec![5]);
+}
+
+/// What this test checks: The write skew across two MVCC databases still commits at
+/// the snapshot level.
+/// Why this matters: Only SERIALIZABLE refuses a second database; the default level keeps
+/// the behavior of snapshot isolation across ATTACH.
+#[test]
+fn snapshot_write_skew_across_attach_commits() {
+    let (main, aux) = attach_setup();
+    let t1 = attach_connect(&main, &aux);
+    let t2 = attach_connect(&main, &aux);
+
+    t1.execute("BEGIN CONCURRENT").unwrap();
+    t2.execute("BEGIN CONCURRENT").unwrap();
+    assert_eq!(ints(&t1, ATTACH_SUM), vec![2]);
+    assert_eq!(ints(&t2, ATTACH_SUM), vec![2]);
+    t1.execute("UPDATE aux.b SET v = 0 WHERE id = 1").unwrap();
+    t2.execute("UPDATE a SET v = 0 WHERE id = 1").unwrap();
+    t1.execute("COMMIT").unwrap();
+    t2.execute("COMMIT").unwrap();
+
+    assert_eq!(ints(&attach_connect(&main, &aux), ATTACH_SUM), vec![0]);
 }
 
 // Foreign keys. A foreign key check reads the parent or the child at statement time, so
