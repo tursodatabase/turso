@@ -109,16 +109,14 @@ pub(crate) fn register_catalog_tables(mut options: OpenOptions) -> OpenOptions {
     options
 }
 
-/// The type that the overlay of the catalog `name` of [`CATALOG_TABLES`]
-/// declares for its column `column`, in place of the SQLite type of the
-/// stored table. None when the overlay keeps the SQLite type, and for a name
-/// that is not one of the catalogs.
-pub(crate) fn declared_column_type(name: &str, column: &str) -> Option<&'static str> {
+/// The `CREATE TABLE` statement of the overlay of the catalog `name` of
+/// [`CATALOG_TABLES`], which has the type that a query sees for each column.
+/// None for a name that is not one of the catalogs.
+pub(crate) fn overlay_sql(name: &str) -> Option<String> {
     let catalog = CATALOG_TABLES
         .iter()
         .find(|catalog| catalog.name() == name)?;
-    let position = catalog.columns().iter().position(|c| *c == column)?;
-    catalog.declared_types[position]
+    Some(catalog.overlay_sql())
 }
 
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
@@ -183,6 +181,30 @@ pub(crate) struct Catalog {
 }
 
 impl Catalog {
+    /// The `CREATE TABLE` statement of the overlay: the columns of the
+    /// catalog with their declared types, and the column `tableoid` after
+    /// them. A catalog with a declared type is STRICT, so that its columns
+    /// have these types.
+    fn overlay_sql(&self) -> String {
+        let mut table = self.table.clone();
+        let mut columns = table.columns_mut();
+        for (column, declared) in columns.iter_mut().zip(&self.declared_types) {
+            if let Some(ty) = declared {
+                column.ty_str = ty.to_string();
+                column.written_ty_str = None;
+            }
+        }
+        drop(columns);
+        let mut create_sql = table.to_sql();
+        create_sql.truncate(create_sql.len() - 1);
+        let strict = if self.declared_types.iter().all(Option::is_none) {
+            ""
+        } else {
+            " STRICT"
+        };
+        format!("{create_sql}, tableoid INTEGER HIDDEN){strict}")
+    }
+
     fn of<C: CatalogTable>() -> Self {
         // FIXME(registered-types): see parse_catalog_sql.
         let table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
@@ -533,28 +555,8 @@ impl std::fmt::Debug for CatalogVTab {
 impl VirtualTableModule for CatalogVTab {
     type Table = Self;
 
-    /// The `CREATE TABLE` statement of the catalog, with the declared type
-    /// of each column and the column `tableoid` after its columns. A
-    /// catalog with a declared type is STRICT, so that its columns have
-    /// these types.
     fn schema(&self, _args: &[Value]) -> Result<String> {
-        let mut table = self.0.table.clone();
-        let mut columns = table.columns_mut();
-        for (column, declared) in columns.iter_mut().zip(&self.0.declared_types) {
-            if let Some(ty) = declared {
-                column.ty_str = ty.to_string();
-                column.written_ty_str = None;
-            }
-        }
-        drop(columns);
-        let mut create_sql = table.to_sql();
-        create_sql.truncate(create_sql.len() - 1);
-        let strict = if self.0.declared_types.iter().all(Option::is_none) {
-            ""
-        } else {
-            " STRICT"
-        };
-        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN){strict}"))
+        Ok(self.0.overlay_sql())
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -1033,9 +1035,7 @@ mod tests {
              classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, \
              description TEXT NOT NULL, tableoid INTEGER HIDDEN)"
         );
-        assert_eq!(declared_column_type("pg_enum", "enumlabel"), Some("name"));
-        assert_eq!(declared_column_type("pg_enum", "enumtypid"), None);
-        assert_eq!(declared_column_type("pg_type", "typname"), None);
+        assert_eq!(overlay_sql("pg_type"), None);
     }
 
     #[test]

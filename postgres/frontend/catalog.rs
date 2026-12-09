@@ -1396,49 +1396,30 @@ pub(crate) fn builtin_catalog_columns(
     schema: &Schema,
     name: &str,
 ) -> Vec<turso_core::schema::Column> {
+    let parse = |sql: &str| {
+        PostgresDialect::default()
+            .parse_table_sql(sql, 0)
+            .expect("catalog DDL is valid")
+    };
     let table = schema.get_table(NamespaceId::ROOT, name);
-    let fallback;
-    let columns = if let Some(table) = table.as_ref() {
+    let parsed;
+    // The stored table of a catalog has SQLite types, and it does not exist
+    // when bootstrap statements are built. Its overlay declares the types
+    // that a query sees, so the columns come from the overlay.
+    let columns = if let Some(sql) = crate::catalog_table::overlay_sql(name) {
+        parsed = parse(&sql);
+        parsed.columns()
+    } else if let Some(table) = table.as_ref() {
         table.columns()
     } else {
-        // Stored catalogs do not exist when bootstrap statements are built.
-        let sql = match name {
-            PgDescription::NAME => PgDescription::CREATE_SQL,
-            PgEnum::NAME => PgEnum::CREATE_SQL,
-            PgInitPrivs::NAME => PgInitPrivs::CREATE_SQL,
-            PgNamespace::NAME => PgNamespace::CREATE_SQL,
-            PgPolicy::NAME => PgPolicy::CREATE_SQL,
-            "pg_class" => PgClassTable::SCHEMA,
-            _ => panic!("a registered catalog has a schema: {name}"),
-        };
-        fallback = PostgresDialect::default()
-            .parse_table_sql(sql, 0)
-            .expect("catalog DDL is valid");
-        fallback.columns()
+        assert_eq!(name, "pg_class", "a registered catalog has a schema");
+        parsed = parse(PgClassTable::SCHEMA);
+        parsed.columns()
     };
     columns
         .iter()
         .filter(|column| !column.hidden())
         .cloned()
-        .map(|mut column| {
-            let declared = column
-                .name
-                .as_deref()
-                .and_then(|c| crate::catalog_table::declared_column_type(name, c));
-            if let Some(ty) = declared {
-                // The dialect reads the declared type as it reads the type
-                // of a column of a table, so `"char"` and `INTEGER[]` get
-                // the type name and the array dimensions of such a column.
-                let typed = PostgresDialect::default()
-                    .parse_table_sql(&format!("CREATE TABLE t (c {ty})"), 0)
-                    .expect("a declared type of a catalog column is valid");
-                let typed = &typed.columns()[0];
-                column.ty_str.clone_from(&typed.ty_str);
-                column.written_ty_str.clone_from(&typed.written_ty_str);
-                column.set_array_dimensions(typed.array_dimensions());
-            }
-            column
-        })
         .collect()
 }
 
