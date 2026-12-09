@@ -1637,8 +1637,8 @@ mod tests {
             where_clause: None,
         };
 
-        let canonical_sql = stored_create_index(&stmt, name("idx1"), name("t1")).to_string();
-        assert_eq!(canonical_sql, "CREATE INDEX idx1 ON t1 (name)");
+        let stored_sql = stored_create_index(&stmt, name("idx1"), name("t1")).to_string();
+        assert_eq!(stored_sql, "CREATE INDEX idx1 ON t1 (name)");
         let stored_sql = stored_create_index(
             &stmt,
             ast::Name::exact("__turso_ns3_idx1".to_string()),
