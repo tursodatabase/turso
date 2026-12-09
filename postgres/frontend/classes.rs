@@ -31,8 +31,8 @@ use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
 use turso_core::{
     AccessStatement, Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CmpInsFlags,
-    CollationSeq, Connection, CreateTable, DropColumn, Insn, LimboError, LoadStep, NewOwner,
-    Numeric, OwnerColumn, ProgramBuilder, RelationName, SqliteCatalog, Value,
+    CollationSeq, Connection, CreateIndex, CreateTable, DropColumn, Insn, LimboError, LoadStep,
+    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName, SqliteCatalog, Value,
 };
 
 use turso_core::MAIN_DB_ID;
@@ -48,6 +48,7 @@ use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
+use crate::indexes::{NewIndex, NewIndexColumn};
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, PolicyDetails, TablePolicies};
 use crate::roles::schema_roles;
@@ -69,10 +70,9 @@ pub(crate) const CREATE_CLASSES_TABLE_SQL: &str = "CREATE TABLE __turso_internal
     relprivileges TEXT, \
     relrowsecurity BOOLEAN NOT NULL, \
     relownedbycolumn TEXT, \
-    relenginename TEXT, \
-    relindrelid INTEGER NOT NULL)";
+    relenginename TEXT)";
 
-const CLASS_COLUMNS: [&str; 11] = [
+const CLASS_COLUMNS: [&str; 10] = [
     "oid",
     "relname",
     "relenginenamespace",
@@ -83,7 +83,6 @@ const CLASS_COLUMNS: [&str; 11] = [
     "relrowsecurity",
     "relownedbycolumn",
     "relenginename",
-    "relindrelid",
 ];
 
 const CLASS_COLUMN_COUNT: usize = CLASS_COLUMNS.len();
@@ -96,7 +95,6 @@ const COLUMN_RELROWSECURITY: usize = column_position("relrowsecurity");
 const COLUMN_RELOWNEDBY: usize = column_position("relownedby");
 const COLUMN_RELOWNEDBYCOLUMN: usize = column_position("relownedbycolumn");
 const COLUMN_RELENGINENAME: usize = column_position("relenginename");
-const COLUMN_RELINDRELID: usize = column_position("relindrelid");
 
 const fn column_position(name: &str) -> usize {
     let mut position = 0;
@@ -193,7 +191,8 @@ pub(crate) struct RelationClass {
     /// The name the engine's schema gives the relation, None for the primary
     /// key index of a rowid table, which the schema does not have.
     pub(crate) engine_name: Option<String>,
-    /// The oid of the table of an index, 0 for any other relation.
+    /// The oid of the table of an index, 0 for any other relation. It is
+    /// `indrelid` of the row of the index in `pg_index`.
     pub(crate) relindrelid: i64,
     /// The privileges `GRANT` gave, None before the first `GRANT`.
     pub(crate) relacl: Option<Acl>,
@@ -222,11 +221,12 @@ pub(crate) struct ClassCatalog {
 }
 
 impl ClassCatalog {
-    /// Returns the catalog of the rows read from the classes table for
-    /// `schema`, after checking that every user relation of `schema` has a
-    /// row.
-    pub(crate) fn build(schema: &Schema, rows: &[Vec<Value>]) -> turso_core::Result<Self> {
-        let mut catalog = Self::new(rows)?;
+    /// Completes a catalog that has the rows of the classes table, and the
+    /// table of each index from `pg_index`: checks that every user relation
+    /// of `schema` has a row and that every row agrees with `schema`, and
+    /// adds the built-in catalogs.
+    pub(crate) fn complete(self, schema: &Schema) -> turso_core::Result<Self> {
+        let mut catalog = self;
         let relations = RelationSchemas::new(schema);
         for (namespace, name) in relations.kinds.keys() {
             if catalog.get_by_name(*namespace, name).is_none() {
@@ -356,8 +356,10 @@ impl ClassCatalog {
         Ok((natts, has_index, checks))
     }
 
-    /// Returns a catalog of the rows read from the classes table.
-    fn new(rows: &[Vec<Value>]) -> turso_core::Result<Self> {
+    /// Returns a catalog of the rows read from the classes table. An index
+    /// has no table until [`Self::set_index_tables`] gives it one, and
+    /// [`Self::complete`] checks the rows.
+    pub(crate) fn from_rows(rows: &[Vec<Value>]) -> turso_core::Result<Self> {
         let mut catalog = Self::default();
         for row in rows {
             if row.len() != CLASS_COLUMN_COUNT {
@@ -419,6 +421,27 @@ impl ClassCatalog {
                 public_class_row(schema, class, natts, has_index, checks, shared)
             })
             .collect()
+    }
+
+    /// Gives each index its table from `rows`, the rows that
+    /// [`crate::indexes::schema_state_query`] read.
+    pub(crate) fn set_index_tables(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
+        for row in rows {
+            let (index_oid, table_oid) = crate::indexes::index_and_table(row)?;
+            let index = self
+                .remove_by_oid(index_oid)
+                .filter(|class| class.relkind == RelationKind::Index && class.relindrelid == 0)
+                .ok_or_else(|| {
+                    LimboError::Corrupt(format!(
+                        "pg_index has a row for {index_oid}, which is not an index or has two rows"
+                    ))
+                })?;
+            self.add(RelationClass {
+                relindrelid: table_oid,
+                ..index
+            });
+        }
+        Ok(())
     }
 
     /// Gives the tables their policies from `rows`, the rows that
@@ -689,7 +712,6 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
     let relrowsecurity = &row[column_position("relrowsecurity")];
     let relownedbycolumn = &row[column_position("relownedbycolumn")];
     let relenginename = &row[column_position("relenginename")];
-    let relindrelid = &row[column_position("relindrelid")];
     match (
         oid,
         relname,
@@ -698,7 +720,6 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
         relowner,
         relownedby,
         relrowsecurity,
-        relindrelid,
     ) {
         (
             Value::Numeric(Numeric::Integer(oid)),
@@ -708,12 +729,10 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
             Value::Numeric(Numeric::Integer(relowner)),
             Value::Numeric(Numeric::Integer(relownedby)),
             Value::Numeric(Numeric::Integer(relrowsecurity @ (0 | 1))),
-            Value::Numeric(Numeric::Integer(relindrelid)),
         ) if *oid > 0
             && u32::try_from(*relnamespace).is_ok()
             && *relowner >= 0
-            && *relownedby >= 0
-            && *relindrelid >= 0 =>
+            && *relownedby >= 0 =>
         {
             let Some(relkind) = relation_kind_of_letter(relkind.as_str()) else {
                 return Err(corrupt_row(row));
@@ -739,7 +758,8 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
                 oid: *oid,
                 relname: relname.as_str().to_string(),
                 engine_name,
-                relindrelid: *relindrelid,
+                // The rows of pg_index have the table of each index.
+                relindrelid: 0,
                 relnamespace: if *oid < FIRST_NORMAL_OBJECT_ID {
                     NamespaceId::ROOT
                 } else {
@@ -927,6 +947,7 @@ impl Catalog for PostgresCatalog {
                             kind: RelationKind::Index,
                             table: Some(index.table),
                             indexed_table: IndexedTable::Oid(table_oid),
+                            index: Some(new_index_of_statement(ctx.schema, index)?),
                         },
                     )?;
                 }
@@ -1051,6 +1072,13 @@ impl Catalog for PostgresCatalog {
                 if let Some(index) = constraint.automatic_index {
                     if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                         let table_oid = rows.oid_of(constraint.namespace, constraint.name);
+                        // The table has the set of the new constraint after
+                        // the sets that it had.
+                        let set = constraint
+                            .table
+                            .unique_sets
+                            .last()
+                            .expect("a table with a new UNIQUE constraint has its set");
                         rows.new_relation(
                             program,
                             NewRelation {
@@ -1060,6 +1088,7 @@ impl Catalog for PostgresCatalog {
                                 kind: RelationKind::Index,
                                 table: Some(constraint.name),
                                 indexed_table: IndexedTable::Oid(table_oid),
+                                index: Some(new_index_of_unique_set(constraint.table, set)?),
                             },
                         )?;
                     }
@@ -1089,6 +1118,7 @@ impl Catalog for PostgresCatalog {
                 if ctx.origin != CmdOrigin::Engine && ctx.database_id == MAIN_DB_ID {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
+                emit_indkey_after_dropped_column(program, ctx, column)?;
             }
             CatalogCmd::DropType(ty) => {
                 let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
@@ -1270,6 +1300,9 @@ struct NewRelation<'a> {
     /// The table whose owner owns the relation, for an index.
     table: Option<&'a str>,
     indexed_table: IndexedTable,
+    /// What the row of an index in `pg_index` says. None for a relation
+    /// that is not an index.
+    index: Option<NewIndex>,
 }
 
 impl<'a> NewRelation<'a> {
@@ -1283,6 +1316,7 @@ impl<'a> NewRelation<'a> {
             kind,
             table: None,
             indexed_table: IndexedTable::None,
+            index: None,
         }
     }
 }
@@ -1321,7 +1355,8 @@ fn emit_new_table_rows(
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
     let mut new_index = |program: &mut ProgramBuilder,
                          key: ConstraintKey<'_>,
-                         engine_name: Option<&str>|
+                         engine_name: Option<&str>,
+                         index: NewIndex|
      -> turso_core::Result<()> {
         let name = constraint_index_name(rows.schema, table, key, &chosen_names)?;
         chosen_names.push(name.clone());
@@ -1334,13 +1369,26 @@ fn emit_new_table_rows(
                 kind: RelationKind::Index,
                 table: Some(table.name),
                 indexed_table: IndexedTable::Register(table_oid_reg),
+                index: Some(index),
             },
         )?;
         Ok(())
     };
-    let mut keys: Vec<(ConstraintKey<'_>, Option<&str>)> = Vec::new();
-    if btree.get_rowid_alias_column().is_some() {
-        keys.push((ConstraintKey::PrimaryKey, None));
+    let mut keys: Vec<(ConstraintKey<'_>, Option<&str>, NewIndex)> = Vec::new();
+    if let Some((position, _)) = btree.get_rowid_alias_column() {
+        // The index of the primary key of a rowid table is the table
+        // itself, in the order of the rowid.
+        let index = NewIndex {
+            unique: true,
+            primary: true,
+            columns: vec![NewIndexColumn {
+                position: Some(position),
+                descending: false,
+                nulls_first: false,
+            }],
+            partial: false,
+        };
+        keys.push((ConstraintKey::PrimaryKey, None, index));
     }
     for set in &btree.unique_sets {
         if btree.get_rowid_alias_column().is_some() && set.is_primary_key {
@@ -1354,17 +1402,113 @@ fn emit_new_table_rows(
         } else {
             ConstraintKey::Unique(set)
         };
-        keys.push((key, Some(index.name.as_str())));
+        keys.push((
+            key,
+            Some(index.name.as_str()),
+            new_index_of_unique_set(btree, set)?,
+        ));
     }
     // PostgreSQL makes the primary key index first and then the other
     // indexes in the order of their constraints (transformIndexConstraints).
     // So the primary key index has the lowest oid and gets its name first.
     // A foreign key uses the index with the lowest oid that matches.
-    keys.sort_by_key(|(key, _)| !matches!(key, ConstraintKey::PrimaryKey));
-    for (key, engine_name) in keys {
-        new_index(program, key, engine_name)?;
+    keys.sort_by_key(|(key, _, _)| !matches!(key, ConstraintKey::PrimaryKey));
+    for (key, engine_name, index) in keys {
+        new_index(program, key, engine_name, index)?;
     }
     Ok(())
+}
+
+/// What `pg_index` says about the index of the constraint `set` of `table`.
+fn new_index_of_unique_set(table: &BTreeTable, set: &UniqueSet) -> turso_core::Result<NewIndex> {
+    let columns = set
+        .columns
+        .iter()
+        .map(|column| {
+            let (position, _) = table.get_column(&column.name).ok_or_else(|| {
+                LimboError::InternalError(format!(
+                    "the constraint column \"{}\" is not a column of \"{}\"",
+                    column.name,
+                    table.name.as_str()
+                ))
+            })?;
+            Ok(new_index_column(
+                Some(position),
+                Some(column.sort_order),
+                column.nulls_order,
+            ))
+        })
+        .collect::<turso_core::Result<_>>()?;
+    Ok(NewIndex {
+        unique: true,
+        primary: crate::catalog::unique_set_is_primary_key(table, set),
+        columns,
+        partial: false,
+    })
+}
+
+/// What `pg_index` says about the index that the `CREATE INDEX` statement
+/// of `index` creates.
+fn new_index_of_statement(
+    schema: &Schema,
+    index: &CreateIndex<'_>,
+) -> turso_core::Result<NewIndex> {
+    let ast::Stmt::CreateIndex {
+        unique,
+        columns,
+        where_clause,
+        ..
+    } = index.statement
+    else {
+        return Err(LimboError::InternalError(format!(
+            "the statement of the index \"{}\" is not CREATE INDEX",
+            index.name
+        )));
+    };
+    let table = schema
+        .get_btree_table(index.namespace, index.table)
+        .ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "the table \"{}\" of the index \"{}\" is not in the schema",
+                index.table, index.name
+            ))
+        })?;
+    let columns = columns
+        .iter()
+        .map(|column| {
+            // A key that is the name of a column is that column. Any other
+            // key is an expression.
+            let position = match column.expr.as_ref() {
+                ast::Expr::Id(name) | ast::Expr::Name(name) => table
+                    .get_column(name.as_str())
+                    .map(|(position, _)| position),
+                _ => None,
+            };
+            new_index_column(position, column.order, column.nulls)
+        })
+        .collect();
+    Ok(NewIndex {
+        unique: *unique,
+        primary: false,
+        columns,
+        partial: where_clause.is_some(),
+    })
+}
+
+/// A key column of a new index with the order that the statement wrote.
+/// PostgreSQL puts NULLs last in ascending order and first in descending
+/// order when the statement does not say where they go.
+fn new_index_column(
+    position: Option<usize>,
+    order: Option<ast::SortOrder>,
+    nulls: Option<ast::NullsOrder>,
+) -> NewIndexColumn {
+    let descending = order == Some(ast::SortOrder::Desc);
+    NewIndexColumn {
+        position,
+        descending,
+        nulls_first: nulls.map_or(descending, |nulls| nulls == ast::NullsOrder::First),
+    }
 }
 
 /// A PRIMARY KEY or UNIQUE constraint of a table.
@@ -1429,6 +1573,76 @@ fn constraint_index_name(
     available_object_name(table_name, columns.as_deref(), label, |name| {
         Ok(is_taken(name))
     })
+}
+
+/// Writes the new `indkey` of each index of the table that loses a column.
+/// The number of a column is its position in the table, so the columns
+/// after the dropped one get new numbers.
+fn emit_indkey_after_dropped_column(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    column: &DropColumn<'_>,
+) -> turso_core::Result<()> {
+    let schema = ctx.schema;
+    let Some(classes) = class_catalog(schema) else {
+        return Ok(());
+    };
+    let (Some(table_class), Some(old_table)) = (
+        classes.get_by_name(column.namespace, column.name),
+        schema.get_btree_table(column.namespace, column.name),
+    ) else {
+        return Ok(());
+    };
+    let new_table = column.table;
+    // The position in the new table of the column at `position` in the old
+    // one. The statement drops each index on the dropped column.
+    let new_position = |position: usize| {
+        let name = old_table.columns()[position].name.as_deref()?;
+        new_table.get_column(name).map(|(position, _)| position)
+    };
+    for index_class in classes.indexes_of(table_class.oid) {
+        let old_positions: Vec<Option<usize>> = match &index_class.engine_name {
+            None => vec![old_table
+                .get_rowid_alias_column()
+                .map(|(position, _)| position)],
+            Some(engine_name) => {
+                let Some(index) = schema
+                    .get_indices(column.namespace, column.name)
+                    .find(|index| index.name.is(engine_name))
+                else {
+                    continue;
+                };
+                index
+                    .columns
+                    .iter()
+                    .map(|key| key.expr.is_none().then_some(key.pos_in_table))
+                    .collect()
+            }
+        };
+        let new_positions: Vec<Option<usize>> = old_positions
+            .iter()
+            .map(|position| position.and_then(new_position))
+            .collect();
+        // An index with a key on the dropped column goes away in this
+        // statement, with its row.
+        let lost_a_column = old_positions
+            .iter()
+            .zip(&new_positions)
+            .any(|(old, new)| old.is_some() && new.is_none());
+        if lost_a_column || new_positions == old_positions {
+            continue;
+        }
+        let columns: Vec<NewIndexColumn> = new_positions
+            .into_iter()
+            .map(|position| NewIndexColumn {
+                position,
+                descending: false,
+                nulls_first: false,
+            })
+            .collect();
+        crate::indexes::emit_set_indkey(program, schema, index_class.oid, &columns)?;
+    }
+    Ok(())
 }
 
 /// Deletes the comment of the column that `column.table` no longer has, and
@@ -1569,6 +1783,9 @@ impl<'a> ClassRowWriter<'a> {
         for (policy, _) in class.relpolicies.iter() {
             policies::emit_drop_policy(program, self.schema, policy.oid)?;
         }
+        if class.relkind == RelationKind::Index {
+            crate::indexes::emit_drop_index(program, self.schema, class.oid)?;
+        }
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
     }
@@ -1588,7 +1805,8 @@ impl<'a> ClassRowWriter<'a> {
             return Ok(());
         };
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
-        emit_class_row_delete_rowid_primary_key_index(program, &self.cursors, table_oid);
+        crate::indexes::emit_drop_index(program, self.schema, class.oid)?;
+        emit_class_row_delete_rowid_primary_key_index(program, &self.cursors, table_oid, class.oid);
         Ok(())
     }
 
@@ -2135,6 +2353,27 @@ fn emit_class_row_insert(
     }
     cursors.writer.insert(program, &row);
 
+    let indexed_table_reg = match new.indexed_table {
+        IndexedTable::Register(register) => register,
+        IndexedTable::None | IndexedTable::Oid(_) => {
+            let register = program.alloc_register();
+            let oid = match new.indexed_table {
+                IndexedTable::Oid(oid) => oid,
+                _ => 0,
+            };
+            program.emit_int(oid, register);
+            register
+        }
+    };
+    assert_eq!(
+        new.index.is_some(),
+        new.kind == RelationKind::Index,
+        "an index, and only an index, has a row in pg_index"
+    );
+    if let Some(index) = &new.index {
+        crate::indexes::emit_new_index(program, ctx.schema, oid_reg, indexed_table_reg, index)?;
+    }
+
     let engine_owner_reg = program.alloc_register();
     program.emit_insn(Insn::Integer {
         value: owner.get(),
@@ -2146,12 +2385,7 @@ fn emit_class_row_insert(
         engine_name: new.engine_name.map(str::to_string),
         kind: new.kind,
     }
-    .emit(
-        program,
-        oid_reg,
-        engine_owner_reg,
-        row.column(COLUMN_RELINDRELID),
-    );
+    .emit(program, oid_reg, engine_owner_reg, indexed_table_reg);
     Ok(Some(oid_reg))
 }
 
@@ -2187,14 +2421,6 @@ fn new_class_values(new: &NewRelation<'_>, owner: RoleId) -> Vec<ClassValue> {
         "relenginename",
         new.engine_name
             .map_or(ClassValue::Null, |name| ClassValue::Text(name.to_string())),
-    );
-    set(
-        "relindrelid",
-        match new.indexed_table {
-            IndexedTable::None => ClassValue::Int(0),
-            IndexedTable::Oid(oid) => ClassValue::Int(oid),
-            IndexedTable::Register(register) => ClassValue::Register(register),
-        },
     );
     values
 }
@@ -2264,17 +2490,18 @@ fn emit_class_row_delete(
     .emit(program);
 }
 
-/// Deletes the class row of the primary key index of the rowid table with
-/// oid `table_oid`.
+/// Deletes the class row with the oid `index_oid`, that of the primary key
+/// index of the rowid table with oid `table_oid`.
 fn emit_class_row_delete_rowid_primary_key_index(
     program: &mut ProgramBuilder,
     cursors: &ClassTableCursors,
     table_oid: i64,
+    index_oid: i64,
 ) {
     emit_find_class_row_by(
         program,
         cursors,
-        ClassKey::RowidPrimaryKeyIndexOf(table_oid),
+        ClassKey::Oid(index_oid),
         |program, row| cursors.writer.delete(program, row),
     );
     ClassDropped::RowidPrimaryKeyIndexOf { table_oid }.emit(program);
@@ -2824,9 +3051,6 @@ enum ClassKey<'a> {
     Oid(i64),
     /// The relation that the schema calls this in the namespace.
     EngineName(NamespaceId, &'a str),
-    /// The primary key index of the rowid table with this oid, which has no
-    /// name in the schema.
-    RowidPrimaryKeyIndexOf(i64),
 }
 
 fn emit_find_class_row_by(
@@ -2888,39 +3112,6 @@ fn emit_find_class_row_by(
                 target_pc: next,
                 flags: CmpInsFlags::default().jump_if_null(),
                 collation: cursors.name_collation.clone(),
-            });
-        }
-        ClassKey::RowidPrimaryKeyIndexOf(table_oid) => {
-            let table_oid_reg = program.alloc_register();
-            program.emit_insn(Insn::Integer {
-                value: table_oid,
-                dest: table_oid_reg,
-            });
-            program.emit_insn(Insn::Rewind {
-                cursor_id: cursors.writer.table_cursor(),
-                pc_if_empty: loop_end,
-            });
-            program.preassign_label_to_next_insn(loop_start);
-            program.emit_column_or_rowid(
-                cursors.writer.table_cursor(),
-                COLUMN_RELINDRELID,
-                column_reg,
-            );
-            program.emit_insn(Insn::Ne {
-                lhs: column_reg,
-                rhs: table_oid_reg,
-                target_pc: next,
-                flags: CmpInsFlags::default().jump_if_null(),
-                collation: CollationSeq::for_internal_values(),
-            });
-            program.emit_column_or_rowid(
-                cursors.writer.table_cursor(),
-                COLUMN_RELENGINENAME,
-                column_reg,
-            );
-            program.emit_insn(Insn::NotNull {
-                reg: column_reg,
-                target_pc: next,
             });
         }
     }

@@ -1,0 +1,358 @@
+//! The rows of `pg_index`: one for each index of a database.
+//!
+//! `pg_index` is a catalog of [`crate::catalog_table`]. A statement that
+//! creates an index inserts a row in its stored table next to the class row
+//! of the index, and a statement that drops an index deletes the row. The
+//! load of the schema state reads `indexrelid` and `indrelid` of each row,
+//! which say which table an index is on.
+//!
+//! `pg_index` has no `oid` column. Its key is `indexrelid`, the oid of the
+//! index, and the rowid of a stored row is that oid, so a statement finds
+//! the row of an index without a scan.
+//!
+//! `indkey` has the number of each key column, and 0 for an expression. The
+//! number of a column is its position in the table, so a statement that
+//! drops a column of a table writes the new `indkey` of each index of the
+//! table.
+//!
+//! `indexprs` and `indpred` are of the type `pg_node_tree` in PostgreSQL: a
+//! form that only the server reads, and that `pg_get_expr` prints. The
+//! engine keeps the expressions and the predicate of an index in the SQL of
+//! the index, and changes that SQL when a column gets a new name. So the
+//! stored form here only names the index: `{"indexprs":<oid>}` and
+//! `{"indpred":<oid>}`. `pg_get_expr` reads the form with
+//! [`index_expression`] and prints the expressions or the predicate that
+//! the index has now.
+
+use serde::{Deserialize, Serialize};
+use turso_core::schema::Schema;
+use turso_core::{Insn, LimboError, Numeric, ProgramBuilder, Result, Value};
+use turso_pg_catalog::{CatalogTable, PgIndex};
+use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
+
+use crate::catalog_table::catalog;
+use crate::catalog_writer::{CatalogWriter, Duplicates};
+use crate::error::sqlstate_error;
+
+const INDEXRELID_COLUMN: usize = 0;
+const INDRELID_COLUMN: usize = 1;
+const INDNATTS_COLUMN: usize = 2;
+const INDNKEYATTS_COLUMN: usize = 3;
+const INDISUNIQUE_COLUMN: usize = 4;
+const INDNULLSNOTDISTINCT_COLUMN: usize = 5;
+const INDISPRIMARY_COLUMN: usize = 6;
+const INDISEXCLUSION_COLUMN: usize = 7;
+const INDIMMEDIATE_COLUMN: usize = 8;
+const INDISCLUSTERED_COLUMN: usize = 9;
+const INDISVALID_COLUMN: usize = 10;
+const INDCHECKXMIN_COLUMN: usize = 11;
+const INDISREADY_COLUMN: usize = 12;
+const INDISLIVE_COLUMN: usize = 13;
+const INDISREPLIDENT_COLUMN: usize = 14;
+const INDKEY_COLUMN: usize = 15;
+const INDCOLLATION_COLUMN: usize = 16;
+const INDCLASS_COLUMN: usize = 17;
+const INDOPTION_COLUMN: usize = 18;
+const INDEXPRS_COLUMN: usize = 19;
+const INDPRED_COLUMN: usize = 20;
+
+/// `INDOPTION_DESC` of PostgreSQL: the column is in descending order.
+const INDOPTION_DESC: i64 = 1;
+/// `INDOPTION_NULLS_FIRST` of PostgreSQL: NULLs are first.
+const INDOPTION_NULLS_FIRST: i64 = 2;
+
+/// What a statement that creates an index says about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NewIndex {
+    pub(crate) unique: bool,
+    pub(crate) primary: bool,
+    pub(crate) columns: Vec<NewIndexColumn>,
+    /// Whether the index has a `WHERE` clause.
+    pub(crate) partial: bool,
+}
+
+/// A key column of a new index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct NewIndexColumn {
+    /// The position of the column in the table, None for an expression.
+    pub(crate) position: Option<usize>,
+    pub(crate) descending: bool,
+    pub(crate) nulls_first: bool,
+}
+
+/// The stored form of `indexprs` or `indpred`: the oid of the index that
+/// has the expressions or the predicate.
+#[derive(Serialize, Deserialize)]
+enum StoredExpression {
+    #[serde(rename = "indexprs")]
+    Expressions(i64),
+    #[serde(rename = "indpred")]
+    Predicate(i64),
+}
+
+/// What a value of `indexprs` or `indpred` stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IndexExpression {
+    /// The expressions of the index with this oid.
+    Expressions(i64),
+    /// The predicate of the index with this oid.
+    Predicate(i64),
+}
+
+/// What `stored`, a value of `indexprs` or `indpred`, stands for. None when
+/// `stored` is not the stored form of one of them.
+pub(crate) fn index_expression(stored: &str) -> Option<IndexExpression> {
+    Some(match serde_json::from_str(stored).ok()? {
+        StoredExpression::Expressions(oid) => IndexExpression::Expressions(oid),
+        StoredExpression::Predicate(oid) => IndexExpression::Predicate(oid),
+    })
+}
+
+/// The query that reads the index and the table of each row of the stored
+/// table of `pg_index`, or None when the database has no such table.
+pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
+    schema
+        .has_table(turso_core::NamespaceId::ROOT, PgIndex::NAME)
+        .then(|| format!("SELECT indexrelid, indrelid FROM {}", PgIndex::NAME))
+}
+
+/// The oid of the index and the oid of its table of `row`, a row that
+/// [`schema_state_query`] read. Stored rows are input from disk, so an
+/// invalid row is corruption.
+pub(crate) fn index_and_table(row: &[Value]) -> Result<(i64, i64)> {
+    match row {
+        [Value::Numeric(Numeric::Integer(index)), Value::Numeric(Numeric::Integer(table))]
+            if *index > 0 && *table > 0 =>
+        {
+            Ok((*index, *table))
+        }
+        _ => Err(LimboError::Corrupt(format!(
+            "{} has an invalid row: {row:?}",
+            PgIndex::NAME
+        ))),
+    }
+}
+
+/// Emits the insert of the row of the index `index`. `oid_reg` holds the
+/// oid of the index and `table_oid_reg` the oid of its table.
+pub(crate) fn emit_new_index(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oid_reg: usize,
+    table_oid_reg: usize,
+    index: &NewIndex,
+) -> Result<()> {
+    let writer = open_writer(program, schema)?;
+    let row = writer.alloc_row(program);
+    let copy = |program: &mut ProgramBuilder, src_reg: usize, dst_reg: usize| {
+        program.emit_insn(Insn::Copy {
+            src_reg,
+            dst_reg,
+            extra_amount: 0,
+        });
+    };
+    copy(program, oid_reg, row.rowid);
+    copy(program, oid_reg, row.column(INDEXRELID_COLUMN));
+    copy(program, table_oid_reg, row.column(INDRELID_COLUMN));
+    let key_count = index.columns.len() as i64;
+    // FIXME(pg-catalog): The collation and the operator class of each key
+    // column are those of the type of the column in pg_collation and
+    // pg_opclass. The frontend does not give the columns of a table the
+    // types of pg_type yet, so both vectors hold 0 for each column.
+    let no_oids = vector_text(index.columns.iter().map(|_| 0));
+    let integers = [
+        (INDNATTS_COLUMN, key_count),
+        (INDNKEYATTS_COLUMN, key_count),
+        (INDISUNIQUE_COLUMN, i64::from(index.unique)),
+        (INDNULLSNOTDISTINCT_COLUMN, 0),
+        (INDISPRIMARY_COLUMN, i64::from(index.primary)),
+        (INDISEXCLUSION_COLUMN, 0),
+        (INDIMMEDIATE_COLUMN, 1),
+        (INDISCLUSTERED_COLUMN, 0),
+        (INDISVALID_COLUMN, 1),
+        (INDCHECKXMIN_COLUMN, 0),
+        (INDISREADY_COLUMN, 1),
+        (INDISLIVE_COLUMN, 1),
+        (INDISREPLIDENT_COLUMN, 0),
+    ];
+    for (column, value) in integers {
+        program.emit_int(value, row.column(column));
+    }
+    let options = index.columns.iter().map(|column| {
+        i64::from(column.descending) * INDOPTION_DESC
+            + i64::from(column.nulls_first) * INDOPTION_NULLS_FIRST
+    });
+    let texts = [
+        (INDKEY_COLUMN, indkey_text(&index.columns)),
+        (INDCOLLATION_COLUMN, no_oids.clone()),
+        (INDCLASS_COLUMN, no_oids),
+        (INDOPTION_COLUMN, vector_text(options)),
+    ];
+    for (column, value) in texts {
+        program.emit_insn(Insn::String8 {
+            value,
+            dest: row.column(column),
+        });
+    }
+    let has_expressions = index.columns.iter().any(|column| column.position.is_none());
+    let expressions = [
+        (INDEXPRS_COLUMN, has_expressions, "indexprs"),
+        (INDPRED_COLUMN, index.partial, "indpred"),
+    ];
+    for (column, present, key) in expressions {
+        if !present {
+            continue;
+        }
+        // The text is the JSON of a `StoredExpression` with the oid of the
+        // index, which the statement only has in a register.
+        let dest = row.column(column);
+        program.emit_insn(Insn::String8 {
+            value: format!("{{\"{key}\":"),
+            dest,
+        });
+        program.emit_insn(Insn::Concat {
+            lhs: dest,
+            rhs: oid_reg,
+            dest,
+        });
+        let end_reg = program.emit_string8_new_reg("}".to_string());
+        program.emit_insn(Insn::Concat {
+            lhs: dest,
+            rhs: end_reg,
+            dest,
+        });
+    }
+    writer.insert(program, &row);
+    Ok(())
+}
+
+/// Emits the deletion of the row of the index with the oid `oid`.
+pub(crate) fn emit_drop_index(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oid: i64,
+) -> Result<()> {
+    let writer = open_writer(program, schema)?;
+    let oid_reg = program.alloc_register();
+    program.emit_int(oid, oid_reg);
+    let row = writer.seek_row(program, oid_reg, missing_row(oid));
+    writer.delete(program, &row);
+    Ok(())
+}
+
+/// Emits the change of `indkey` of the index with the oid `oid` to the
+/// numbers of `columns`.
+pub(crate) fn emit_set_indkey(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    oid: i64,
+    columns: &[NewIndexColumn],
+) -> Result<()> {
+    let writer = open_writer(program, schema)?;
+    let oid_reg = program.alloc_register();
+    program.emit_int(oid, oid_reg);
+    let row = writer.seek_row(program, oid_reg, missing_row(oid));
+    let indkey = indkey_text(columns);
+    writer.update(
+        program,
+        &row,
+        &[INDKEY_COLUMN],
+        Duplicates::Refuse,
+        |program| {
+            program.emit_insn(Insn::String8 {
+                value: indkey,
+                dest: row.column(INDKEY_COLUMN),
+            });
+        },
+    );
+    Ok(())
+}
+
+fn missing_row(oid: i64) -> String {
+    format!("{} has no row for the index {oid}", PgIndex::NAME)
+}
+
+/// `indkey`: the number of each column of `columns`, and 0 for an
+/// expression.
+fn indkey_text(columns: &[NewIndexColumn]) -> String {
+    vector_text(
+        columns
+            .iter()
+            .map(|column| column.position.map_or(0, |position| position as i64 + 1)),
+    )
+}
+
+/// The text of a vector of `elements`, as `int2vectorout` prints it.
+fn vector_text(elements: impl Iterator<Item = i64>) -> String {
+    let elements: Vec<String> = elements.map(|element| element.to_string()).collect();
+    elements.join(" ")
+}
+
+/// Opens the stored table of `pg_index` for writing.
+fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
+    CatalogWriter::open(program, schema, catalog::<PgIndex>())?.ok_or_else(|| {
+        sqlstate_error(
+            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+            format!("the database has no {} table", PgIndex::NAME),
+            None,
+        )
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(position: Option<usize>) -> NewIndexColumn {
+        NewIndexColumn {
+            position,
+            descending: false,
+            nulls_first: false,
+        }
+    }
+
+    #[test]
+    fn indkey_has_the_number_of_each_column_and_0_for_an_expression() {
+        assert_eq!(
+            indkey_text(&[column(Some(2)), column(None), column(Some(0))]),
+            "3 0 1"
+        );
+        assert_eq!(indkey_text(&[]), "");
+    }
+
+    #[test]
+    fn a_stored_expression_names_its_index() {
+        assert_eq!(
+            index_expression(r#"{"indexprs":16390}"#),
+            Some(IndexExpression::Expressions(16390))
+        );
+        assert_eq!(
+            index_expression(r#"{"indpred":16391}"#),
+            Some(IndexExpression::Predicate(16391))
+        );
+        for other in [
+            "lower(name)",
+            "{}",
+            r#"{"indexprs":"x"}"#,
+            r#"{"expr":"1","sql":"1"}"#,
+        ] {
+            assert_eq!(index_expression(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_row_is_corruption() {
+        let valid = [Value::from_i64(16390), Value::from_i64(16384)];
+        assert_eq!(index_and_table(&valid).unwrap(), (16390, 16384));
+        for invalid in [
+            vec![Value::from_i64(0), Value::from_i64(16384)],
+            vec![Value::from_i64(16390), Value::Null],
+            vec![Value::from_i64(16390)],
+        ] {
+            assert!(matches!(
+                index_and_table(&invalid),
+                Err(LimboError::Corrupt(_))
+            ));
+        }
+    }
+}

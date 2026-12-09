@@ -116,6 +116,15 @@ Catalog indexes are not implemented, so built-in catalogs report
 privileges that `initdb` granted on its relations, functions and schemas. The
 rows come from the running binary, as the built-in rows of `pg_description` do.
 No statement writes the catalog.
+`pg_index` is a stored table with one row for each index. It also shows the
+rows of the indexes of PostgreSQL's system catalogs, which come from the
+running binary. `indkey` and `indoption` hold the columns of the index and
+their sort order as in PostgreSQL. `indcollation` and `indclass` of a user
+index hold 0 for each column. `indexprs` and `indpred` hold the expressions
+and the predicate in a form that only tursopg reads, and
+`pg_get_expr(indexprs, indrelid)` and `pg_get_expr(indpred, indrelid)` print
+them. `ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
+`pg_attribute`, and `indkey` follows them.
 `pg_policy` is a stored table with one row for each row-level security
 policy. `polqual` and `polwithcheck` hold the conditions in a form that only
 tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.

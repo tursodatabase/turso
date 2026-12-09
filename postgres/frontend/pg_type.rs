@@ -78,7 +78,7 @@ pub(crate) use resolve::{
 pub use text::Text;
 pub(crate) use uuid::{random_uuid, uuid_bytes, uuid_output};
 pub use varchar::Varchar;
-pub(crate) use vector::{int2vector_value, oidvector_value, vector_text};
+pub(crate) use vector::{oidvector_value, vector_text, Vector};
 
 /// Whether `byte` is white space as C's `isspace` says in the C locale.
 fn is_c_space(byte: u8) -> bool {

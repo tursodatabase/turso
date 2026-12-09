@@ -2850,6 +2850,11 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
             {
                 return Ok(Some(text));
             }
+            // The expressions and the predicate of an index are stored as
+            // the oid of the index.
+            if let Some(stored) = crate::indexes::index_expression(expression.as_str()) {
+                return Ok(crate::catalog::index_expression_text(conn, stored));
+            }
 
             // TursoPG stores adbin and conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
             Ok(Some(expression.as_str().to_string()))

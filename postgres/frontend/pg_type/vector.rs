@@ -36,7 +36,7 @@ impl Vector {
     }
 
     /// The vector that `text` is, as `int2vectorin` and `oidvectorin` read it.
-    fn read(self, text: &str) -> Result<Value> {
+    pub(crate) fn read(self, text: &str) -> Result<Value> {
         let mut elements = Vec::new();
         let mut rest = text.trim_start_matches(' ');
         while !rest.is_empty() {
@@ -121,11 +121,6 @@ fn encode(elements: Vec<Value>) -> Result<Value> {
         elements,
     }
     .encode()
-}
-
-/// The int2vector of `elements`, for a row of a catalog.
-pub(crate) fn int2vector_value(elements: &[i64]) -> Value {
-    vector_value(elements)
 }
 
 /// The oidvector of `elements`, for a row of a catalog.
