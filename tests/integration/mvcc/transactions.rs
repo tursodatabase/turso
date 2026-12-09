@@ -2248,3 +2248,48 @@ fn test_explain_isolation_pragma_does_not_set() {
         "snapshot"
     );
 }
+
+/// What this test checks: A write in a SERIALIZABLE BEGIN CONCURRENT transaction fails with a clear error until validation exists.
+/// Why this matters: Accepting the write without validation would claim SERIALIZABLE and give snapshot isolation.
+#[test]
+fn test_serializable_concurrent_write_is_refused() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("PRAGMA transaction_isolation = 'serializable'")
+        .unwrap();
+    conn.execute("SELECT * FROM t").unwrap();
+    match conn.execute("INSERT INTO t VALUES (1)") {
+        Err(LimboError::TxError(message)) => {
+            assert_eq!(
+                message,
+                "SERIALIZABLE transactions that write are not supported yet"
+            );
+        }
+        other => panic!("expected the SERIALIZABLE write refusal, got {other:?}"),
+    }
+    conn.execute("ROLLBACK").unwrap();
+
+    conn.execute("BEGIN CONCURRENT").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("COMMIT").unwrap();
+}
+
+/// What this test checks: A write in a plain BEGIN transaction works at SERIALIZABLE.
+/// Why this matters: Plain BEGIN takes the exclusive transaction, which is already serial.
+#[test]
+fn test_serializable_plain_begin_write_succeeds() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    conn.execute("PRAGMA default_transaction_isolation = 'serializable'")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO t VALUES (1)").unwrap();
+    conn.execute("COMMIT").unwrap();
+}
