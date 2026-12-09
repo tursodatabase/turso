@@ -18,8 +18,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, TableRemoval, Visibility,
-        Volatility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyConversion, ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext,
+        TableRemoval, Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -622,6 +622,10 @@ impl Dialect for PostgresDialect {
 
     fn table_removal_runs_foreign_key_actions(&self) -> bool {
         false
+    }
+
+    fn foreign_key_conversion(&self, child: &str, parent: &str) -> Option<ForeignKeyConversion> {
+        crate::pg_type::foreign_key_conversion(child, parent)
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
