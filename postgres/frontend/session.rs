@@ -25,7 +25,7 @@ use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::{
     Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
 };
-use turso_core::{DependentObject, NamespaceId};
+use turso_core::{DependentObject, IsolationLevel, NamespaceId};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
 use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
@@ -38,12 +38,12 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
-    check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview,
-    is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode, unnamed_index_name,
-    unqualified_create_table_name_location, unsupported_alter_enum, FrontendStmt, NameUse,
-    PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
-    PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator,
-    SerialSequence, TranslateResult,
+    begin_isolation_level, check_enum_labels, execution_takes_snapshot, frontend_stmt,
+    is_drop_matview, is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode,
+    set_transaction_isolation_level, unnamed_index_name, unqualified_create_table_name_location,
+    unsupported_alter_enum, FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt,
+    PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt,
+    PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -172,14 +172,12 @@ impl PgConnection {
         db: &Arc<turso_core::Database>,
         opts: turso_core::ConnectOpts,
     ) -> crate::Result<Self> {
-        let conn = db.connect_with_hooks(opts, Arc::new(PgSessionState::default()))?;
+        let tx = Arc::new(PgTxState::default());
+        let conn = db.connect_with_hooks(opts, Arc::new(PgSessionState::new(Arc::clone(&tx))))?;
         refuse_tables_in_no_schema(&conn)?;
         set_search_path(&conn, None, SettingScope::Session)?;
         Ok(Self {
-            inner: Arc::new(PgConnectionInner {
-                conn,
-                tx: Arc::new(PgTxState::default()),
-            }),
+            inner: Arc::new(PgConnectionInner { conn, tx }),
         })
     }
 
@@ -416,6 +414,7 @@ fn prepare_statement_inner(
         result_kind,
         marks_query_start,
         enum_labels,
+        isolation,
     } = match translate_statement(pg_conn, sql)? {
         Translation::Prepared(stmt) => return Ok(*stmt),
         Translation::Translated(translated) => *translated,
@@ -423,7 +422,7 @@ fn prepare_statement_inner(
     let conn = Arc::clone(&pg_conn.conn);
     let tx = Arc::clone(&pg_conn.tx);
     let role = tx_role(translated.cmd.stmt());
-    let post_run = tx_state_post_run(pg_conn, translated.cmd.stmt(), role);
+    let post_run = tx_state_post_run(pg_conn, translated.cmd.stmt(), role, isolation);
 
     if translated.prereqs.is_empty() && translated.postreqs.is_empty() {
         let labels_checked_first = enum_labels.is_err()
@@ -502,6 +501,8 @@ struct TranslatedStatement<'a> {
     marks_query_start: bool,
     /// The result of checking the labels of `CREATE TYPE ... AS ENUM`.
     enum_labels: std::result::Result<(), ParseError>,
+    /// The isolation level that a BEGIN statement names.
+    isolation: Option<IsolationLevel>,
 }
 
 /// Parses `sql` and translates it, or prepares it when the frontend runs it
@@ -693,6 +694,9 @@ fn translate_statement<'a>(
         result_kind,
         marks_query_start,
         enum_labels: check_enum_labels(&parse_result),
+        isolation: begin_isolation_level(&parse_result)
+            .as_deref()
+            .map(parsed_isolation_level),
     })))
 }
 
@@ -748,9 +752,10 @@ fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Resu
 /// Connection and session state changes that must follow a statement's
 /// execute-time outcome, and error replacements that depend on it.
 ///
-/// A non-nested BEGIN applies its access mode in the VDBE, so its post_run
-/// only handles the nested case: PostgreSQL warns, keeps the transaction,
-/// and still applies the access mode, which replaces the core error. A
+/// A non-nested BEGIN applies its access mode in the VDBE, and its post_run
+/// applies its isolation level. A nested BEGIN fails in core, but PostgreSQL
+/// warns, keeps the transaction, and still applies the isolation level and
+/// the access mode, so its post_run applies them and replaces the error. A
 /// COMMIT or ROLLBACK outside a transaction block warns and succeeds in
 /// PostgreSQL, so the core error is dropped. Savepoint statements maintain
 /// the per-savepoint access modes, which PostgreSQL restores when the
@@ -759,6 +764,7 @@ fn tx_state_post_run(
     pg_conn: &Arc<PgConnectionInner>,
     stmt: &ast::Stmt,
     role: TxRole,
+    isolation: Option<IsolationLevel>,
 ) -> PostRunFn {
     let conn = Arc::clone(&pg_conn.conn);
     let tx = Arc::clone(&pg_conn.tx);
@@ -771,9 +777,15 @@ fn tx_state_post_run(
             Arc::new(move |result: crate::Result<()>| match result {
                 Ok(()) => {
                     tx.transaction_began();
+                    if let Some(level) = isolation {
+                        apply_tx_isolation(&conn, &tx, level)?;
+                    }
                     Ok(())
                 }
                 Err(ref e) if is_nested_begin_error(e) => {
+                    if let Some(level) = isolation {
+                        apply_tx_isolation(&conn, &tx, level)?;
+                    }
                     if let Some(mode) = access_mode {
                         apply_tx_access_mode(&conn, &tx, mode == ast::AccessMode::ReadOnly)?;
                     }
@@ -2326,6 +2338,9 @@ fn prepare_set_transaction(
     parse_result: &turso_pg_parser::ParseResult,
 ) -> Result<crate::Statement> {
     let access_mode = set_transaction_access_mode(parse_result);
+    let isolation = set_transaction_isolation_level(parse_result)
+        .as_deref()
+        .map(parsed_isolation_level);
     let inner = noop_statement(&pg_conn.conn)?;
     let conn = pg_conn.conn.clone();
     let tx = Arc::clone(&pg_conn.tx);
@@ -2334,12 +2349,54 @@ fn prepare_set_transaction(
         if conn.get_auto_commit() {
             return Ok(());
         }
+        if let Some(level) = isolation {
+            apply_tx_isolation(&conn, &tx, level)?;
+        }
         if let Some(read_only) = access_mode {
             apply_tx_access_mode(&conn, &tx, read_only)?;
         }
         Ok(())
     });
     Ok(crate::Statement::new_with_post_run(inner, post_run))
+}
+
+/// Sets the isolation level of the current transaction block, as `SET TRANSACTION
+/// ISOLATION LEVEL`, `BEGIN ISOLATION LEVEL` and `SET transaction_isolation` do.
+pub(crate) fn apply_tx_isolation(
+    conn: &Connection,
+    tx: &PgTxState,
+    level: IsolationLevel,
+) -> Result<()> {
+    // FIXME(pg-guc): hand-codes the check hook of transaction_isolation
+    // (check_transaction_isolation in PostgreSQL): a change of the level fails with
+    // 25001 after the first query of the transaction or inside a subtransaction, and
+    // setting the current level is always accepted. A GUC facility with check hooks
+    // would replace this.
+    if level == conn.transaction_isolation() {
+        return Ok(());
+    }
+    if tx.query_started() {
+        return Err(sqlstate_error(
+            SQLSTATE_ACTIVE_SQL_TRANSACTION,
+            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+            None,
+        ));
+    }
+    if tx.inside_savepoint() {
+        return Err(sqlstate_error(
+            SQLSTATE_ACTIVE_SQL_TRANSACTION,
+            "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction",
+            None,
+        ));
+    }
+    conn.set_transaction_isolation(level)?;
+    Ok(())
+}
+
+/// The level that `level`, a level that the parser accepted, names.
+fn parsed_isolation_level(level: &str) -> IsolationLevel {
+    IsolationLevel::parse(level.as_bytes())
+        .unwrap_or_else(|| panic!("the parser accepts only levels that Turso has: {level}"))
 }
 
 /// Checks that the current role may run a statement that the frontend runs

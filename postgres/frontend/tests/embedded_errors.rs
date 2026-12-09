@@ -2909,8 +2909,7 @@ fn transaction_isolation_parameters() {
     for sql in [
         "SET default_transaction_isolation = 'read committed'",
         "SET default_transaction_isolation = 'read uncommitted'",
-        "SET default_transaction_isolation = 'serializable'",
-        "SET transaction_isolation = 'serializable'",
+        "SET transaction_isolation = 'read committed'",
     ] {
         conn.execute("BEGIN").unwrap();
         let e = exec_err(&conn, sql);
@@ -2940,15 +2939,13 @@ fn transaction_isolation_parameters() {
         assert_eq!(e.sqlstate, "0A000", "{sql}: {e:?}");
     }
 
-    // The only level that SET accepts is the default, so move the core default by hand to see
-    // that RESET and DEFAULT put it back.
     for reset in [
         "RESET default_transaction_isolation",
         "SET default_transaction_isolation TO DEFAULT",
         "RESET ALL",
     ] {
-        conn.inner()
-            .set_default_transaction_isolation(turso_core::IsolationLevel::Serializable);
+        conn.execute("SET default_transaction_isolation = 'SERIALIZABLE'")
+            .unwrap();
         assert_eq!(show("SHOW default_transaction_isolation"), "serializable");
         conn.execute(reset).unwrap();
         assert_eq!(
@@ -2968,4 +2965,163 @@ fn transaction_isolation_parameters() {
         show("SHOW default_transaction_isolation"),
         "repeatable read"
     );
+}
+
+fn show(conn: &Connection, sql: &str) -> String {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let rows = stmt.run_collect_rows().unwrap();
+    assert_eq!(rows.len(), 1, "{sql}");
+    rows[0][0].to_text().unwrap().to_string()
+}
+
+/// Two connections to one new in-memory database, with table `t` holding (1, 10) and
+/// (2, 20).
+fn two_pg_connections() -> (Arc<dyn turso_core::IO>, Connection, Connection) {
+    let (io, db) =
+        turso_pg::open_database(":memory:", None, OpenFlags::default(), DatabaseOpts::new())
+            .unwrap();
+    let first = Connection::connect(&db).unwrap();
+    let second = Connection::connect(&db).unwrap();
+    first
+        .execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    first
+        .execute("INSERT INTO t VALUES (1, 10), (2, 20)")
+        .unwrap();
+    (io, first, second)
+}
+
+#[test]
+fn serializable_write_skew_is_40001() {
+    let (_io, first, second) = two_pg_connections();
+    for conn in [&first, &second] {
+        conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+        let mut stmt = conn.prepare("SELECT sum(v) FROM t").unwrap();
+        assert_eq!(stmt.run_collect_rows().unwrap()[0][0], Value::from_i64(30));
+    }
+    first.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+    second.execute("UPDATE t SET v = 21 WHERE id = 2").unwrap();
+    first.execute("COMMIT").unwrap();
+    let e = exec_err(&second, "COMMIT");
+    assert_eq!(e.sqlstate, "40001", "{e:?}");
+    assert_eq!(
+        e.message,
+        "could not serialize access due to read/write dependencies among transactions"
+    );
+    assert_eq!(second.transaction_state(), TransactionState::Idle);
+
+    let mut stmt = second.prepare("SELECT v FROM t ORDER BY id").unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![vec![Value::from_i64(11)], vec![Value::from_i64(20)]]
+    );
+}
+
+#[test]
+fn write_skew_commits_at_repeatable_read() {
+    let (_io, first, second) = two_pg_connections();
+    for conn in [&first, &second] {
+        conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            .unwrap();
+        let mut stmt = conn.prepare("SELECT sum(v) FROM t").unwrap();
+        assert_eq!(stmt.run_collect_rows().unwrap()[0][0], Value::from_i64(30));
+    }
+    first.execute("UPDATE t SET v = 11 WHERE id = 1").unwrap();
+    second.execute("UPDATE t SET v = 21 WHERE id = 2").unwrap();
+    first.execute("COMMIT").unwrap();
+    second.execute("COMMIT").unwrap();
+}
+
+#[test]
+fn set_transaction_isolation_after_query_is_25001() {
+    let (_io, conn) = pg_connection();
+    for (setup, sql, message) in [
+        (
+            &["BEGIN", "SELECT 1"][..],
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+        ),
+        (
+            &["BEGIN", "SELECT 1"][..],
+            "SET transaction_isolation = 'serializable'",
+            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+        ),
+        (
+            &["BEGIN", "SELECT 1"][..],
+            "BEGIN ISOLATION LEVEL SERIALIZABLE",
+            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+        ),
+        (
+            &["BEGIN"][..],
+            "SELECT set_config('transaction_isolation', 'serializable', false)",
+            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+        ),
+        (
+            &["BEGIN", "SAVEPOINT s"][..],
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "SET TRANSACTION ISOLATION LEVEL must not be called in a subtransaction",
+        ),
+    ] {
+        for statement in setup {
+            conn.execute(statement).unwrap();
+        }
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "25001", "{sql}: {e:?}");
+        assert_eq!(e.message, message, "{sql}");
+        assert_eq!(conn.transaction_state(), TransactionState::Aborted, "{sql}");
+        conn.execute("ROLLBACK").unwrap();
+    }
+
+    // Setting the level that the transaction already has is accepted after a query.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("SELECT 1").unwrap();
+    conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .unwrap();
+    conn.execute("COMMIT").unwrap();
+}
+
+#[test]
+fn read_committed_is_0a000() {
+    let (_io, conn) = pg_connection();
+    for sql in [
+        "BEGIN ISOLATION LEVEL READ COMMITTED",
+        "START TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "0A000", "{sql}: {e:?}");
+    }
+    conn.execute("BEGIN").unwrap();
+    let e = exec_err(&conn, "SET TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    assert_eq!(e.sqlstate, "0A000", "{e:?}");
+    conn.execute("ROLLBACK").unwrap();
+}
+
+#[test]
+fn show_transaction_isolation() {
+    let (_io, conn) = pg_connection();
+    conn.execute("BEGIN ISOLATION LEVEL SERIALIZABLE").unwrap();
+    assert_eq!(show(&conn, "SHOW transaction_isolation"), "serializable");
+    assert_eq!(
+        show(&conn, "SHOW default_transaction_isolation"),
+        "repeatable read"
+    );
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(show(&conn, "SHOW transaction_isolation"), "repeatable read");
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+        .unwrap();
+    assert_eq!(show(&conn, "SHOW transaction_isolation"), "serializable");
+    conn.execute("ROLLBACK").unwrap();
+
+    // Outside a transaction block, the level ends with the statement that sets it.
+    conn.execute("SET transaction_isolation = 'serializable'")
+        .unwrap();
+    assert_eq!(show(&conn, "SHOW transaction_isolation"), "repeatable read");
+
+    conn.execute("SET default_transaction_isolation = 'serializable'")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    assert_eq!(show(&conn, "SHOW transaction_isolation"), "serializable");
+    conn.execute("COMMIT").unwrap();
 }

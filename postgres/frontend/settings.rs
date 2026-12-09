@@ -10,13 +10,22 @@ pub(crate) enum SettingScope {
     Transaction,
 }
 
-#[derive(Default)]
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
     prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
+    /// The transaction state of the session. A SET of `transaction_isolation` needs it.
+    tx: Arc<crate::statement::PgTxState>,
 }
 
 impl PgSessionState {
+    pub(crate) fn new(tx: Arc<crate::statement::PgTxState>) -> Self {
+        Self {
+            settings: Mutex::default(),
+            prepared: Mutex::default(),
+            tx,
+        }
+    }
+
     /// Keeps a statement of `PREPARE`. Fails when the session has one with
     /// the name.
     pub(crate) fn prepare(
@@ -433,9 +442,13 @@ impl ConfigParameter {
                         None,
                     ));
                 }
-                // Only REPEATABLE READ passes, and that is the level of every transaction
-                // in PostgreSQL mode, so there is nothing to tell core.
                 let level = isolation_level(self.name(), value)?;
+                // Outside a transaction block the statement is its own transaction, and
+                // the level ends with it.
+                if !conn.get_auto_commit() {
+                    let tx = &crate::session::session_state(conn)?.tx;
+                    crate::session::apply_tx_isolation(conn, tx, level)?;
+                }
                 Ok(level.as_str().to_owned())
             }
             Self::Fixed(parameter) => {
@@ -490,7 +503,7 @@ impl ConfigParameter {
 }
 
 /// The level `value` names. `None` (RESET, DEFAULT) selects REPEATABLE READ,
-/// the level Turso runs every transaction at today.
+/// the default level of Turso.
 fn isolation_level(
     name: &str,
     value: Option<&str>,
@@ -500,20 +513,20 @@ fn isolation_level(
     };
     // PostgreSQL compares the value with the enum names ignoring case, but keeps every
     // space, so ' repeatable read' is an invalid value.
-    if IsolationLevel::parse(value.as_bytes()) == Some(IsolationLevel::RepeatableRead) {
-        return Ok(IsolationLevel::RepeatableRead);
+    if let Some(level) = IsolationLevel::parse(value.as_bytes()) {
+        return Ok(level);
     }
     // FIXME(pg-guc): hand-codes the enum values of the isolation level parameters
     // (serializable, repeatable read, read committed, read uncommitted). A lookup in
     // pg_settings.enumvals would replace this list.
     if matches!(
         value.to_ascii_lowercase().as_str(),
-        "serializable" | "read committed" | "read uncommitted"
+        "read committed" | "read uncommitted"
     ) {
         return Err(crate::error::sqlstate_error_with_hint(
             turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
             format!("{name} '{value}' is not supported"),
-            "Turso transactions are snapshot isolation, i.e. REPEATABLE READ.",
+            "Turso supports REPEATABLE READ and SERIALIZABLE.",
         ));
     }
     Err(crate::error::sqlstate_error(

@@ -60,10 +60,20 @@ expect {
     0
 }
 
-@skip-if postgres "Turso transactions are snapshot isolation, so only REPEATABLE READ is accepted"
-test txn-set-transaction-serializable-rejected {
+test txn-set-transaction-serializable {
     BEGIN;
     SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, NOT DEFERRABLE;
+    SHOW transaction_isolation;
+    ROLLBACK;
+}
+expect {
+    serializable
+}
+
+@skip-if postgres "Turso supports only REPEATABLE READ and SERIALIZABLE"
+test txn-set-transaction-read-committed-rejected {
+    BEGIN;
+    SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
 }
 expect error {
 }

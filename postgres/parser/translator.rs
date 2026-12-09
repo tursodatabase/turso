@@ -9644,10 +9644,9 @@ fn check_transaction_options(
                         ))
                     }
                 };
-                if level != "repeatable read" {
+                if level != "repeatable read" && level != "serializable" {
                     return Err(ParseError::not_supported(format!(
-                        "ISOLATION LEVEL {} (Turso transactions are snapshot isolation, \
-                         i.e. REPEATABLE READ)",
+                        "ISOLATION LEVEL {} (Turso supports REPEATABLE READ and SERIALIZABLE)",
                         level.to_uppercase()
                     )));
                 }
@@ -9758,6 +9757,65 @@ pub fn set_transaction_access_mode(parse_result: &ParseResult) -> Option<bool> {
         return None;
     }
     last_access_mode_option(&stmt.args)
+}
+
+/// The isolation level that a BEGIN or START TRANSACTION statement names, in
+/// lowercase, or None when the statement is not one or names no level.
+pub fn begin_isolation_level(parse_result: &ParseResult) -> Option<String> {
+    use pg_query::{protobuf::TransactionStmtKind, NodeRef};
+
+    let nodes = parse_result.protobuf.nodes();
+    let Some(NodeRef::TransactionStmt(txn)) = nodes.first().map(|n| &n.0) else {
+        return None;
+    };
+    match TransactionStmtKind::try_from(txn.kind) {
+        Ok(TransactionStmtKind::TransStmtBegin | TransactionStmtKind::TransStmtStart) => {
+            last_isolation_option(&txn.options)
+        }
+        _ => None,
+    }
+}
+
+/// The isolation level that a SET TRANSACTION statement names, in lowercase,
+/// or None when the statement is not SET TRANSACTION or names no level.
+pub fn set_transaction_isolation_level(parse_result: &ParseResult) -> Option<String> {
+    use pg_query::{protobuf::VariableSetKind, NodeRef};
+
+    let nodes = parse_result.protobuf.nodes();
+    let Some(NodeRef::VariableSetStmt(stmt)) = nodes.first().map(|n| &n.0) else {
+        return None;
+    };
+    if stmt.kind != VariableSetKind::VarSetMulti as i32
+        || !stmt.name.eq_ignore_ascii_case("transaction")
+    {
+        return None;
+    }
+    last_isolation_option(&stmt.args)
+}
+
+/// The isolation level that a list of transaction options names, in
+/// lowercase. PostgreSQL applies the options in order, so the last level wins.
+fn last_isolation_option(options: &[pg_query::protobuf::Node]) -> Option<String> {
+    use pg_query::protobuf::node::Node;
+
+    options
+        .iter()
+        .filter_map(|opt| {
+            let Node::DefElem(def) = opt.node.as_ref()? else {
+                return None;
+            };
+            if def.defname != "transaction_isolation" {
+                return None;
+            }
+            match def.arg.as_ref().and_then(|n| n.node.as_ref()) {
+                Some(Node::AConst(pg_query::protobuf::AConst {
+                    val: Some(pg_query::protobuf::a_const::Val::Sval(s)),
+                    ..
+                })) => Some(s.sval.to_lowercase()),
+                _ => None,
+            }
+        })
+        .next_back()
 }
 
 /// The access mode set by a list of transaction options: Some(true) for READ
@@ -16341,10 +16399,6 @@ mod tests {
     fn fail_closed_transaction_isolation_levels() {
         for (sql, needle) in [
             (
-                "BEGIN ISOLATION LEVEL SERIALIZABLE",
-                "ISOLATION LEVEL SERIALIZABLE",
-            ),
-            (
                 "BEGIN ISOLATION LEVEL READ COMMITTED",
                 "ISOLATION LEVEL READ COMMITTED",
             ),
@@ -16357,16 +16411,36 @@ mod tests {
             assert_not_supported(sql, needle);
         }
         assert_translates("BEGIN ISOLATION LEVEL REPEATABLE READ, READ WRITE, NOT DEFERRABLE");
+        assert_translates("BEGIN ISOLATION LEVEL SERIALIZABLE");
+        assert_translates("START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE");
         assert_translates("BEGIN");
+    }
+
+    #[test]
+    fn isolation_level_of_begin_and_set_transaction() {
+        let begin = |sql: &str| begin_isolation_level(&crate::parse(sql).unwrap());
+        let set = |sql: &str| set_transaction_isolation_level(&crate::parse(sql).unwrap());
+        assert_eq!(
+            begin("BEGIN ISOLATION LEVEL SERIALIZABLE").as_deref(),
+            Some("serializable")
+        );
+        assert_eq!(
+            begin("START TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY").as_deref(),
+            Some("repeatable read")
+        );
+        assert_eq!(begin("BEGIN READ ONLY"), None);
+        assert_eq!(begin("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"), None);
+        assert_eq!(
+            set("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY").as_deref(),
+            Some("serializable")
+        );
+        assert_eq!(set("SET TRANSACTION READ ONLY"), None);
+        assert_eq!(set("BEGIN ISOLATION LEVEL SERIALIZABLE"), None);
     }
 
     #[test]
     fn fail_closed_set_transaction_options() {
         for (sql, needle) in [
-            (
-                "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
-                "SERIALIZABLE",
-            ),
             (
                 "SET TRANSACTION ISOLATION LEVEL READ COMMITTED",
                 "READ COMMITTED",
@@ -16383,6 +16457,7 @@ mod tests {
         }
         for sql in [
             "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
             "SET TRANSACTION READ WRITE, NOT DEFERRABLE",
         ] {
             assert!(
