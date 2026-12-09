@@ -2531,9 +2531,12 @@ pub struct PreparedProgram {
     /// program keeps them alive because its `CollationSeq::Custom` values
     /// call their callbacks.
     pub custom_collations: Vec<Arc<crate::function::ExternalCollation>>,
-    /// Set of attached database indices that need write transactions.
+    /// Set of attached database indices that need write transactions. Empty
+    /// for a trigger or foreign key action program: the program of the
+    /// statement starts its transactions (see `StatementTransactions`).
     pub write_databases: BitSet,
-    /// Set of attached database indices that need read transactions.
+    /// Set of attached database indices that need read transactions. Empty
+    /// for a trigger or foreign key action program, as `write_databases`.
     pub read_databases: BitSet,
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.

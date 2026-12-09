@@ -1580,6 +1580,7 @@ fn emit_fk_action_subprogram(
                     FK_SUBPROGRAM_OPTS,
                     program.is_mvcc_enabled(),
                     depth,
+                    program.statement_transactions(),
                 )
             },
         )?;

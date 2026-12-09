@@ -20,6 +20,52 @@ use crate::{
 // Keep distinct hash-table ids far from table internal ids to avoid collisions.
 const HASH_TABLE_ID_BASE: usize = 1 << 30;
 
+/// The transactions that a statement starts: the databases that it writes and
+/// reads, with their schema cookies at prepare time, the transaction mode, and
+/// whether the statement needs a statement journal because it may abort.
+///
+/// Only the program of the statement starts transactions. Its trigger programs
+/// and foreign key action programs run in these transactions. Thus the builder
+/// of the statement and the builders of its nested programs record into one
+/// value, as SQLite records into the top-level parse (`pToplevel` in
+/// `sqlite3BeginWriteOperation()` and `sqlite3MayAbort()`). A nested program
+/// then gives nothing to the places that call it, and the statement can call
+/// one program from several places.
+#[derive(Clone)]
+pub(crate) struct StatementTransactions {
+    mode: TransactionMode,
+    /// True once a program of the statement has code that may raise an
+    /// ABORT. See [ProgramBuilder::mark_may_abort].
+    may_abort: bool,
+    /// The databases that need a write transaction.
+    write_databases: BitSet,
+    /// The databases that need a read transaction.
+    read_databases: BitSet,
+    /// The schema cookies of the databases in `write_databases`. The epilogue
+    /// does not read the cookie of the main database.
+    write_database_cookies: HashMap<usize, u32>,
+    /// The schema cookies of the databases in `read_databases`. The epilogue
+    /// does not read the cookie of the main database.
+    read_database_cookies: HashMap<usize, u32>,
+}
+
+impl Default for StatementTransactions {
+    fn default() -> Self {
+        Self {
+            mode: TransactionMode::None,
+            may_abort: false,
+            write_databases: BitSet::default(),
+            read_databases: BitSet::default(),
+            write_database_cookies: HashMap::default(),
+            read_database_cookies: HashMap::default(),
+        }
+    }
+}
+
+/// The [StatementTransactions] of one statement, which the builders of the
+/// statement and of its nested programs share.
+pub(crate) type SharedStatementTransactions = Rc<RefCell<StatementTransactions>>;
+
 #[derive(Default)]
 pub struct TableRefIdCounter {
     next_free: ast::TableInternalId,
@@ -47,7 +93,9 @@ use super::{
 };
 use crate::translate::eqp::{EqpCteMaterialization, EqpDetail};
 use crate::translate::plan::BitSet;
+use std::cell::RefCell;
 use std::num::NonZeroUsize;
+use std::rc::Rc;
 
 /// Identifies the table source that a cursor reads.
 /// A temporary cursor can share this key. A cursor override selects that cursor.
@@ -356,16 +404,8 @@ pub struct ProgramBuilder {
     mvcc_enabled: bool,
     /// The rules that compare the names of schema objects, columns and scopes in the statement.
     ident_rules: &'static dyn crate::schema::ident::IdentRules,
-    // TODO: when we support multiple dbs, this should be a write mask to track which DBs need to be written
-    txn_mode: TransactionMode,
-    /// Set of database IDs that need write transactions (for attached databases).
-    write_databases: BitSet,
-    /// Set of attached database IDs that need read transactions.
-    read_databases: BitSet,
-    /// Schema cookies for attached databases at prepare time.
-    write_database_cookies: HashMap<usize, u32>,
-    /// Schema cookies for attached databases opened for reading.
-    read_database_cookies: HashMap<usize, u32>,
+    /// The transactions of the statement that this program is part of.
+    transactions: SharedStatementTransactions,
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
     cursor_overrides: Vec<(CursorKey, CursorID)>,
@@ -386,9 +426,6 @@ pub struct ProgramBuilder {
     /// True once any `Insn::Function` or `Insn::TypeConversion` has been
     /// emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
-    /// True once code that may raise an ABORT was emitted. See
-    /// [`Self::mark_may_abort`].
-    emitted_abort: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -858,6 +895,7 @@ impl ProgramBuilder {
             false,
             false,
             0,
+            SharedStatementTransactions::default(),
         )
     }
     /// Create a ProgramBuilder for a trigger subprogram. `mvcc_enabled` must match the
@@ -867,7 +905,11 @@ impl ProgramBuilder {
     ///
     /// `subprogram_depth` is the nesting level of the trigger program: one more
     /// than the level of the program that fires the trigger.
-    pub fn new_for_trigger(
+    ///
+    /// `transactions` is the value of [Self::statement_transactions] of the
+    /// program that fires the trigger.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new_for_trigger(
         query_mode: QueryMode,
         ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
@@ -875,6 +917,7 @@ impl ProgramBuilder {
         trigger: Arc<Trigger>,
         mvcc_enabled: bool,
         subprogram_depth: usize,
+        transactions: SharedStatementTransactions,
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
@@ -885,6 +928,7 @@ impl ProgramBuilder {
             true,
             mvcc_enabled,
             subprogram_depth,
+            transactions,
         )
     }
     /// Create a ProgramBuilder for a subprogram (FK actions, etc.) that runs within
@@ -898,13 +942,18 @@ impl ProgramBuilder {
     /// `subprogram_depth` is the nesting level of the subprogram: one more than the
     /// level of the program that executes it, or 0 for a program that no other
     /// program executes.
-    pub fn new_for_subprogram(
+    ///
+    /// `transactions` is the value of [Self::statement_transactions] of the
+    /// program that executes the subprogram. A program that no other program
+    /// executes gets a new value.
+    pub(crate) fn new_for_subprogram(
         query_mode: QueryMode,
         ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         mvcc_enabled: bool,
         subprogram_depth: usize,
+        transactions: SharedStatementTransactions,
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
@@ -915,6 +964,7 @@ impl ProgramBuilder {
             true,
             mvcc_enabled,
             subprogram_depth,
+            transactions,
         )
     }
 
@@ -929,6 +979,7 @@ impl ProgramBuilder {
         is_subprogram: bool,
         mvcc_enabled: bool,
         subprogram_depth: usize,
+        transactions: SharedStatementTransactions,
     ) -> Self {
         Self {
             table_reference_counter: TableRefIdCounter::new(),
@@ -959,16 +1010,11 @@ impl ProgramBuilder {
             capture_data_changes_info,
             mvcc_enabled,
             ident_rules,
-            txn_mode: TransactionMode::None,
-            write_databases: BitSet::default(),
-            read_databases: BitSet::default(),
-            write_database_cookies: HashMap::default(),
-            read_database_cookies: HashMap::default(),
+            transactions,
             mode: BuilderQueryMode::new(query_mode),
             reg_result_cols_start: None,
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
-            emitted_abort: false,
             trigger,
             resolve_type: ResolveType::Abort,
             trigger_conflict_override: None,
@@ -1180,20 +1226,23 @@ impl ProgramBuilder {
     /// translate paths' constraint analysis with emission taint: any emitted
     /// function call can raise at runtime, like SQLite's
     /// sqlite3VdbeAddFunctionCall() → sqlite3MayAbort(), and so can the code
-    /// that [`Self::mark_may_abort`] records. The taint is a separate
-    /// monotonic bit (not folded into the flag) because the analysis assigns
-    /// the flag mid-translation and would clobber it.
-    pub const fn may_abort(&self) -> bool {
-        self.flags.may_abort() || self.emitted_function_call || self.emitted_abort
+    /// that [`Self::mark_may_abort`] records in any program of the statement.
+    /// The taint is a separate monotonic bit (not folded into the flag)
+    /// because the analysis assigns the flag mid-translation and would
+    /// clobber it.
+    pub fn may_abort(&self) -> bool {
+        self.flags.may_abort() || self.emitted_function_call || self.transactions.borrow().may_abort
     }
 
-    /// Record that code emitted into this program may raise an ABORT: a call
-    /// to a trigger subprogram whose body may abort. `emit_insn` records the
-    /// halts that raise an error by itself (see [`Self::halt_may_abort`]).
-    /// Mirrors the sqlite3MayAbort() calls that SQLite makes while it codes
-    /// these, which set the flag on the top-level statement.
-    pub const fn mark_may_abort(&mut self) {
-        self.emitted_abort = true;
+    /// Record that a program of the statement has code that may raise an
+    /// ABORT: a trigger body that may abort. `emit_insn` records the halts
+    /// that raise an error by itself (see [`Self::halt_may_abort`]). Mirrors
+    /// the sqlite3MayAbort() calls that SQLite makes while it codes these,
+    /// which set the flag on the top-level statement. The flag is in the
+    /// [StatementTransactions] of the statement, so a nested program sets it
+    /// for the statement.
+    pub fn mark_may_abort(&mut self) {
+        self.transactions.borrow_mut().may_abort = true;
     }
 
     pub const fn capture_data_changes_info(&self) -> &Option<CaptureDataChangesInfo> {
@@ -1637,10 +1686,10 @@ impl ProgramBuilder {
         } = &insn
         {
             if self.halt_may_abort(*err_code, *on_error) {
-                self.emitted_abort = true;
+                self.mark_may_abort();
             }
         } else if matches!(insn, Insn::FkRestrict { .. }) {
-            self.emitted_abort = true;
+            self.mark_may_abort();
         }
         if let Insn::Column {
             cursor_id,
@@ -2517,10 +2566,17 @@ impl ProgramBuilder {
         }
     }
 
+    /// The transactions of the statement that this program is part of. The
+    /// builder of a nested program records into the same value.
+    pub(crate) fn statement_transactions(&self) -> SharedStatementTransactions {
+        self.transactions.clone()
+    }
+
     /// Tries to mirror: <https://github.com/sqlite/sqlite/blob/e77e589a35862f6ac9c4141cfd1beb2844b84c61/src/build.c#L5379>
     pub fn begin_write_operation(&mut self) -> Result<(), alloc::TryReserveError> {
-        self.txn_mode = TransactionMode::Write;
-        self.write_databases.set(crate::MAIN_DB_ID)
+        let mut transactions = self.transactions.borrow_mut();
+        transactions.mode = TransactionMode::Write;
+        transactions.write_databases.set(crate::MAIN_DB_ID)
     }
 
     /// Starts a write on `database_id`. Returns the schema cookie of the database
@@ -2532,19 +2588,22 @@ impl ProgramBuilder {
         resolver: &Resolver,
     ) -> Result<u32, alloc::TryReserveError> {
         let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-        self.txn_mode = TransactionMode::Write;
-        self.write_databases.set(database_id)?;
-        self.write_database_cookies
+        let mut transactions = self.transactions.borrow_mut();
+        transactions.mode = TransactionMode::Write;
+        transactions.write_databases.set(database_id)?;
+        transactions
+            .write_database_cookies
             .insert(database_id, schema_cookie);
         Ok(schema_cookie)
     }
 
     pub fn begin_read_operation(&mut self) -> Result<(), alloc::TryReserveError> {
+        let mut transactions = self.transactions.borrow_mut();
         // Just override the transaction mode when it is None
-        if matches!(self.txn_mode, TransactionMode::None) {
-            self.txn_mode = TransactionMode::Read;
+        if matches!(transactions.mode, TransactionMode::None) {
+            transactions.mode = TransactionMode::Read;
         }
-        self.read_databases.set(crate::MAIN_DB_ID)
+        transactions.read_databases.set(crate::MAIN_DB_ID)
     }
 
     /// Starts a read on `database_id`. The epilogue then emits a `Transaction`
@@ -2557,17 +2616,19 @@ impl ProgramBuilder {
         resolver: &Resolver,
     ) -> Result<u32, alloc::TryReserveError> {
         let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-        if matches!(self.txn_mode, TransactionMode::None) {
-            self.txn_mode = TransactionMode::Read;
+        let mut transactions = self.transactions.borrow_mut();
+        if matches!(transactions.mode, TransactionMode::None) {
+            transactions.mode = TransactionMode::Read;
         }
-        self.read_databases.set(database_id)?;
-        self.read_database_cookies
+        transactions.read_databases.set(database_id)?;
+        transactions
+            .read_database_cookies
             .insert(database_id, schema_cookie);
         Ok(schema_cookie)
     }
 
-    pub const fn begin_concurrent_operation(&mut self) {
-        self.txn_mode = TransactionMode::Concurrent;
+    pub fn begin_concurrent_operation(&mut self) {
+        self.transactions.borrow_mut().mode = TransactionMode::Concurrent;
     }
 
     /// Indicates the rollback behvaiour for the halt instruction in epilogue
@@ -2601,32 +2662,40 @@ impl ProgramBuilder {
             self.emit_halt(self.flags.rollback());
             self.preassign_label_to_next_insn(self.init_label);
 
-            if !matches!(self.txn_mode, TransactionMode::None) {
-                let write_dbs = self.write_databases.clone();
-                for db_id in &write_dbs {
+            // The builders of the nested programs are finished, so the
+            // value has all the databases of the statement. It is copied,
+            // because emit_insn can borrow the shared value mutably (see
+            // Self::mark_may_abort).
+            let transactions = self.transactions.borrow().clone();
+            if !matches!(transactions.mode, TransactionMode::None) {
+                for db_id in &transactions.write_databases {
                     let schema_cookie = if db_id == crate::MAIN_DB_ID {
                         schema.schema_version
                     } else {
-                        self.write_database_cookies
+                        transactions
+                            .write_database_cookies
                             .get(&db_id)
                             .copied()
                             .unwrap_or(0)
                     };
                     self.emit_insn(Insn::Transaction {
                         db: db_id,
-                        tx_mode: self.txn_mode,
+                        tx_mode: transactions.mode,
                         schema_cookie,
                     });
                 }
                 // Emit Transaction for each non-main database that only needs a read
                 // (skip databases already covered by write_databases)
-                let read_dbs = self.read_databases.clone();
-                for db_id in &read_dbs {
-                    if !write_dbs.get(db_id) {
+                for db_id in &transactions.read_databases {
+                    if !transactions.write_databases.get(db_id) {
                         let schema_cookie = if db_id == crate::MAIN_DB_ID {
                             schema.schema_version
                         } else {
-                            self.read_database_cookies.get(&db_id).copied().unwrap_or(0)
+                            transactions
+                                .read_database_cookies
+                                .get(&db_id)
+                                .copied()
+                                .unwrap_or(0)
                         };
                         self.emit_insn(Insn::Transaction {
                             db: db_id,
@@ -2906,9 +2975,21 @@ impl ProgramBuilder {
         // abort midway (e.g. constraint violation). Single-row writes are atomic and don't
         // need statement-level rollback. Both flags default to true; specific translate paths
         // (e.g., single-row INSERT) set is_multi_write=false to opt out.
-        let needs_stmt_subtransactions = matches!(self.txn_mode, TransactionMode::Write)
+        let transactions = self.transactions.borrow();
+        let needs_stmt_subtransactions = matches!(transactions.mode, TransactionMode::Write)
             && self.flags.is_multi_write()
             && self.may_abort();
+        // Only the program of the statement starts transactions, also for its
+        // nested programs (see StatementTransactions).
+        let (write_databases, read_databases) = if self.flags.is_subprogram() {
+            (BitSet::default(), BitSet::default())
+        } else {
+            (
+                transactions.write_databases.clone(),
+                transactions.read_databases.clone(),
+            )
+        };
+        drop(transactions);
 
         let prepared = PreparedProgram {
             max_registers: self.next_free_register,
@@ -2941,8 +3022,8 @@ impl ProgramBuilder {
             resolve_type: self.resolve_type,
             prepare_context,
             custom_collations,
-            write_databases: self.write_databases,
-            read_databases: self.read_databases,
+            write_databases,
+            read_databases,
             destroys_btree,
         };
         Ok(prepared)

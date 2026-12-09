@@ -2295,3 +2295,70 @@ fn test_trigger_compile_error_does_not_poison_future_insert_compilation() {
         "expected missing-table error, got: {err}"
     );
 }
+
+/// A TEMP trigger that a foreign key action fires writes the TEMP database,
+/// which the DELETE itself does not write. When a later trigger aborts the
+/// DELETE, the rows of the TEMP trigger must go too (issue 13448).
+#[turso_macros::test(mvcc)]
+fn test_raise_abort_undoes_temp_trigger_fired_by_fk_action(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TEMP TABLE tlog(x)").unwrap();
+    conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute(
+        "CREATE TEMP TRIGGER tc AFTER DELETE ON c BEGIN INSERT INTO tlog VALUES (OLD.id); END",
+    )
+    .unwrap();
+    conn.execute("CREATE TRIGGER pa AFTER DELETE ON p BEGIN SELECT RAISE(ABORT, 'no'); END")
+        .unwrap();
+    conn.execute("INSERT INTO p VALUES (1), (2)").unwrap();
+    conn.execute("INSERT INTO c VALUES (10, 1), (11, 1), (12, 2)")
+        .unwrap();
+
+    assert_that!(conn.execute("DELETE FROM p WHERE id = 1"))
+        .err()
+        .display_string()
+        .contains("no");
+
+    let tlog: Vec<(i64,)> = conn.exec_rows("SELECT x FROM tlog");
+    assert_that!(tlog).is_empty();
+    let children: Vec<(i64,)> = conn.exec_rows("SELECT id FROM c ORDER BY id");
+    assert_that!(children).is_equal_to(vec![(10,), (11,), (12,)]);
+}
+
+/// In a transaction, a DELETE of two parent rows fails in the foreign key
+/// action of the second row, because ON DELETE SET NULL assigns NULL to a
+/// NOT NULL column. The error must undo the delete of the first row, and the
+/// transaction must stay open with the row that it inserted before.
+#[turso_macros::test(mvcc)]
+fn test_fk_action_abort_undoes_statement_and_keeps_transaction(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE c(id INTEGER PRIMARY KEY,
+         pid INTEGER NOT NULL REFERENCES p(id) ON DELETE SET NULL)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO p VALUES (1), (2), (3)").unwrap();
+    // Only row 2 of p has a child row.
+    conn.execute("INSERT INTO c VALUES (20, 2)").unwrap();
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO p VALUES (4)").unwrap();
+    assert_that!(conn.execute("DELETE FROM p WHERE id IN (1, 2)"))
+        .err()
+        .display_string()
+        .contains("NOT NULL constraint failed: c.pid");
+    assert_that!(conn.get_auto_commit()).is_false();
+    conn.execute("COMMIT").unwrap();
+
+    let parents: Vec<(i64,)> = conn.exec_rows("SELECT id FROM p ORDER BY id");
+    assert_that!(parents).is_equal_to(vec![(1,), (2,), (3,), (4,)]);
+    let children: Vec<(i64, i64)> = conn.exec_rows("SELECT id, pid FROM c");
+    assert_that!(children).is_equal_to(vec![(20, 2)]);
+}

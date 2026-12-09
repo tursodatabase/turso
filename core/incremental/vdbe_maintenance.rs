@@ -37,7 +37,7 @@ use crate::security::roles::RoleId;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
 use crate::translate::{build_program, new_program_builder};
-use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
+use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, SharedStatementTransactions};
 use crate::vdbe::{PreparedProgram, Program};
 use crate::{Connection, LimboError, QueryMode, Result, SymbolTable};
 
@@ -263,6 +263,7 @@ impl MaintenanceCompiler<'_> {
                     },
                     self.connection.mvcc_enabled(),
                     0,
+                    SharedStatementTransactions::default(),
                 )
             },
         )?;

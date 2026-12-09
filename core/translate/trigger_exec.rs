@@ -525,6 +525,7 @@ fn execute_trigger_commands(
                 trigger.clone(),
                 program.is_mvcc_enabled(),
                 depth,
+                program.statement_transactions(),
             )
         },
     )?;
@@ -605,7 +606,6 @@ fn execute_trigger_commands(
         build_program(subprogram_builder, connection, true, "trigger subprogram")?;
     emit_trigger_program_call(
         program,
-        resolver,
         &subprogram_ctx,
         built_subprogram,
         ignore_jump_target,
@@ -754,9 +754,10 @@ pub(crate) fn assigned_column<'a>(
 }
 
 /// Emits the Program instruction that runs a built trigger program, for
-/// [execute_trigger_commands]. It also starts the transactions that the
-/// trigger program needs, and gives the program the registers of the NEW and
-/// OLD columns that it reads.
+/// [execute_trigger_commands], and gives the program the registers of the NEW
+/// and OLD columns that it reads. The builder of the trigger program recorded
+/// its databases in the transactions of the statement (see
+/// [crate::vdbe::builder::StatementTransactions]).
 ///
 /// This function is not inlined, so that its values are not in the stack frame
 /// of [execute_trigger_commands], which is on the recursive path of nested
@@ -764,25 +765,10 @@ pub(crate) fn assigned_column<'a>(
 #[inline(never)]
 fn emit_trigger_program_call(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
     subprogram_ctx: &TriggerSubprogramContext,
     built_subprogram: crate::Program,
     ignore_jump_target: BranchOffset,
 ) -> Result<()> {
-    let subprogram_prepared = built_subprogram.prepared();
-
-    // Trigger subprograms do not emit Transaction opcodes, so the parent statement
-    // must acquire any attached/temp database transactions the trigger body needs
-    // before OP_Program enters the subprogram.
-    for db_id in &subprogram_prepared.write_databases {
-        program.begin_write_on_database(db_id, resolver)?;
-    }
-    for db_id in &subprogram_prepared.read_databases {
-        if !subprogram_prepared.write_databases.get(db_id) {
-            program.begin_read_on_database(db_id, resolver)?;
-        }
-    }
-
     // Each parameter reads the parent register that the allocator recorded for it.
     let param_registers =
         std::mem::take(&mut subprogram_ctx.param_alloc.borrow_mut().param_registers);

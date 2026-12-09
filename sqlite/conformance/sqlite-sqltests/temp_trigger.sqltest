@@ -216,3 +216,76 @@ expect {
     index|drop_b_idx
     table|drop_b
 }
+
+# A TEMP trigger that a foreign key action fires can write a database that
+# the DELETE itself does not write. The DELETE must also start a transaction
+# on that database, as it does for a trigger that it fires directly. Without
+# this transaction, ROLLBACK did not undo the rows of the trigger (issue
+# 13448), and a write to main crashed the next statement.
+@cross-check-integrity
+test temp-trigger-fired-by-fk-action-is-rolled-back {
+    PRAGMA foreign_keys = ON;
+    CREATE TEMP TABLE fk_tlog (x);
+    CREATE TABLE fk_p (id INTEGER PRIMARY KEY);
+    CREATE TABLE fk_c (id INTEGER PRIMARY KEY, pid REFERENCES fk_p (id) ON DELETE CASCADE);
+    CREATE TEMP TRIGGER fk_tc AFTER DELETE ON fk_c BEGIN
+        INSERT INTO fk_tlog VALUES (OLD.id);
+    END;
+    INSERT INTO fk_p VALUES (1), (2);
+    INSERT INTO fk_c VALUES (10, 1), (11, 1), (12, 2);
+    BEGIN;
+    DELETE FROM fk_p WHERE id = 1;
+    ROLLBACK;
+    SELECT 'tlog', x FROM fk_tlog;
+    SELECT 'c', id FROM fk_c;
+}
+expect {
+    c|10
+    c|11
+    c|12
+}
+
+@cross-check-integrity
+test temp-trigger-fired-by-fk-action-writes-main-in-a-transaction {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE fk_mlog (x);
+    CREATE TEMP TABLE fk_p (id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE fk_c (id INTEGER PRIMARY KEY, pid REFERENCES fk_p (id) ON DELETE CASCADE);
+    CREATE TEMP TRIGGER fk_tc AFTER DELETE ON fk_c BEGIN
+        INSERT INTO fk_mlog VALUES (OLD.id);
+    END;
+    INSERT INTO fk_p VALUES (1), (2);
+    INSERT INTO fk_c VALUES (10, 1), (11, 1), (12, 2);
+    BEGIN;
+    DELETE FROM fk_p WHERE id = 1;
+    ROLLBACK;
+    SELECT 'mlog', x FROM fk_mlog;
+    DELETE FROM fk_p WHERE id = 2;
+    SELECT 'mlog', x FROM fk_mlog;
+}
+expect {
+    mlog|12
+}
+
+@cross-check-integrity
+test temp-trigger-fired-by-fk-action-writes-attached-database-in-a-transaction {
+    PRAGMA foreign_keys = ON;
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.fk_alog (x);
+    CREATE TEMP TABLE fk_p (id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE fk_c (id INTEGER PRIMARY KEY, pid REFERENCES fk_p (id) ON DELETE CASCADE);
+    CREATE TEMP TRIGGER fk_tc AFTER DELETE ON fk_c BEGIN
+        INSERT INTO fk_alog VALUES (OLD.id);
+    END;
+    INSERT INTO fk_p VALUES (1), (2);
+    INSERT INTO fk_c VALUES (10, 1), (11, 1), (12, 2);
+    BEGIN;
+    DELETE FROM fk_p WHERE id = 1;
+    ROLLBACK;
+    SELECT 'alog', x FROM aux.fk_alog;
+    DELETE FROM fk_p WHERE id = 2;
+    SELECT 'alog', x FROM aux.fk_alog;
+}
+expect {
+    alog|12
+}

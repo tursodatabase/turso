@@ -205,7 +205,7 @@ pub(crate) fn set_insert_stmt_journal_flags(
     // expression error strikes mid-statement; the statement needs a savepoint
     // to undo the row. SQLite gets the same effect because it implements
     // RETURNING as an internal trigger.
-    // A trigger body that may abort marks the builder when it is compiled
+    // A trigger body that may abort marks the statement when it is compiled
     // (see ProgramBuilder::mark_may_abort), so triggers are not listed here.
     let may_abort = has_returning
         || has_materialized_views
@@ -320,8 +320,8 @@ pub(crate) fn set_update_stmt_journal_flags(
         || !btree_table.unique_sets.is_empty()
         || plan.indexes_to_update.iter().any(|idx| idx.unique);
 
-    // RETURNING evaluates after the row write, and triggers mark the builder
-    // themselves; see set_insert_stmt_journal_flags.
+    // RETURNING evaluates after the row write, and triggers mark the
+    // statement themselves; see set_insert_stmt_journal_flags.
     let may_abort = has_returning
         || has_materialized_views
         || has_index_method
@@ -411,7 +411,7 @@ pub(crate) fn set_delete_stmt_journal_flags(
     // DELETE has no ON CONFLICT clause, so NOT NULL/CHECK/UNIQUE don't apply —
     // only FK violations, a RETURNING expression, or materialized-view
     // maintenance (both evaluated after the row is deleted) can abort. A
-    // trigger body that may abort marks the builder itself.
+    // trigger body that may abort marks the statement itself.
     if !has_returning && !has_materialized_views && !has_index_method && !has_fks {
         program.set_may_abort(false);
     }

@@ -22,7 +22,7 @@ use crate::translate::planner::add_aggregate;
 use crate::translate::select::prepare_select_plan;
 use crate::util::walk_expr_with_subqueries;
 use crate::vdbe::affinity::Affinity;
-use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
+use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, SharedStatementTransactions};
 use crate::{Connection, LimboError, QueryMode, Result};
 
 /// Whether an aggregate's accumulator must see each distinct argument value
@@ -1002,6 +1002,7 @@ pub(crate) fn plan_view(
                 ProgramBuilderOpts::new(8, 32, 8),
                 connection.mvcc_enabled(),
                 0,
+                SharedStatementTransactions::default(),
             )
         })?;
     let mut relational_plan = prepare_select_plan(
