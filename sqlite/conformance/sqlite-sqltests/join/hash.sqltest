@@ -159,20 +159,24 @@ expect {
     450
 }
 
-# More than four join keys through the spilled probe path.
+# More than 8 join keys through the spilled probe path, which keeps only the
+# first 8 keys inline.
 @cross-check-integrity
-test grace-five-column-key {
-    CREATE TABLE t1(a INTEGER, b INTEGER, c TEXT, d INTEGER, e TEXT, payload TEXT);
-    CREATE TABLE t2(v INTEGER, w INTEGER, x TEXT, y INTEGER, z TEXT, data TEXT);
-    INSERT INTO t1 SELECT value / 30, value % 30, 'c' || (value % 7), value % 2, 'e' || value, 'L' || value
+test grace-nine-column-key {
+    CREATE TABLE t1(a INTEGER, b INTEGER, c TEXT, d INTEGER, e REAL, f TEXT, g INTEGER, h TEXT, i TEXT, payload TEXT);
+    CREATE TABLE t2(a INTEGER, b INTEGER, c TEXT, d INTEGER, e REAL, f TEXT, g INTEGER, h TEXT, i TEXT, data TEXT);
+    INSERT INTO t1 SELECT value / 30, value % 30, 'c' || (value % 7), value % 2, (value % 11) * 1.5,
+        'f' || (value % 13), value % 17, 'h' || (value % 4), 'i' || value, 'L' || value
         FROM generate_series(0, 899);
-    -- Every third t2 row differs only in its last key, so it must not match.
-    INSERT INTO t2 SELECT value / 30, value % 30, 'c' || (value % 7), value % 2,
-        CASE WHEN value % 3 = 0 THEN 'x' ELSE 'e' END || value, 'R' || value
+    -- Every third t2 row differs only in its ninth key, so it must not match.
+    INSERT INTO t2 SELECT value / 30, value % 30, 'c' || (value % 7), value % 2, (value % 11) * 1.5,
+        'f' || (value % 13), value % 17, 'h' || (value % 4),
+        CASE WHEN value % 3 = 0 THEN 'x' ELSE 'i' END || value, 'R' || value
         FROM generate_series(0, 899);
     SELECT count(*), sum(substr(t1.payload, 2) = substr(t2.data, 2)), sum(substr(t2.data, 2) % 3 = 0)
     FROM t1 JOIN t2
-        ON t1.a = t2.v AND t1.b = t2.w AND t1.c = t2.x AND t1.d = t2.y AND t1.e = t2.z;
+        ON t1.a = t2.a AND t1.b = t2.b AND t1.c = t2.c AND t1.d = t2.d AND t1.e = t2.e
+        AND t1.f = t2.f AND t1.g = t2.g AND t1.h = t2.h AND t1.i = t2.i;
 }
 expect {
     600|600|0
@@ -1212,6 +1216,8 @@ expect {
     [[3]]|
 }
 
+# JOIN and LEFT JOIN use a hash join. RIGHT JOIN and FULL OUTER JOIN use nested
+# loops, so they only check the results.
 @setup hash-join-json-generated-column
 @var join_type { JOIN | LEFT JOIN | RIGHT JOIN | FULL OUTER JOIN }
 matrix hash-join-json-generated-column-matrix {
@@ -1221,8 +1227,9 @@ matrix hash-join-json-generated-column-matrix {
 }
 
 # Enough rows to spill the hash table (32KB budget in debug builds), so the
-# payload also goes through the spill files and the grace loop. The setup does
-# not use generate_series, which the SQLite oracle of the matrix lacks.
+# payload of JOIN and LEFT JOIN also goes through the spill files and the grace
+# loop. The setup does not use generate_series, which the SQLite oracle of the
+# matrix lacks.
 setup hash-join-json-generated-column-spill {
     CREATE TABLE jl(k);
     CREATE TABLE jr(k, a, pad, b AS (json_array(a, pad)));
@@ -1235,6 +1242,28 @@ setup hash-join-json-generated-column-spill {
 }
 
 @setup hash-join-json-generated-column-spill
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-join-json-generated-column-spill-left-uses-a-hash-join {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), count(jl.k), count(jr.k), sum(json_array(jr.b) = '[' || jr.b || ']')
+    FROM jr LEFT JOIN jl ON jl.k = jr.k;
+}
+expect pattern {
+    HASH JOIN jl
+}
+
+@setup hash-join-json-generated-column-spill
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-join-json-generated-column-spill-left-has-a-grace-loop {
+    EXPLAIN
+    SELECT count(*), count(jl.k), count(jr.k), sum(json_array(jr.b) = '[' || jr.b || ']')
+    FROM jr LEFT JOIN jl ON jl.k = jr.k;
+}
+expect pattern {
+    HashGraceInit
+}
+
+@setup hash-join-json-generated-column-spill
 test hash-join-json-generated-column-spill-inner {
     SELECT count(*), sum(json_array(jr.b) = '[' || jr.b || ']')
     FROM jr JOIN jl ON jl.k = jr.k;
@@ -1243,6 +1272,8 @@ expect {
     1599|1599
 }
 
+# RIGHT JOIN and FULL OUTER JOIN use nested loops, so they only check the
+# results.
 @setup hash-join-json-generated-column-spill
 @var join_type { JOIN | LEFT JOIN | RIGHT JOIN | FULL OUTER JOIN }
 matrix hash-join-json-generated-column-spill-matrix {
@@ -1326,4 +1357,370 @@ test hash-join-json-generated-column-materialized-spill {
 }
 expect {
     2572|2572
+}
+
+# =============================================================================
+# Key equality under NOCASE, RTRIM, and numeric comparison
+# =============================================================================
+# The hash table compares stored key records with the probe keys. Keys that
+# differ in case (NOCASE), in trailing spaces (RTRIM), or in numeric type
+# (1, 1.0) must still match, also after the build side spills (32KB budget in
+# debug builds). The long t and r keys fill the budget quickly. The estimates in
+# sqlite_stat1 make Turso choose a hash join while the tables stay small.
+setup hash-key-collations {
+    CREATE TABLE a(id INTEGER PRIMARY KEY, t TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, n);
+    CREATE TABLE b(id INTEGER PRIMARY KEY, t TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, n);
+    WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1500)
+    INSERT INTO a SELECT i,
+        CASE i % 3
+            WHEN 0 THEN upper(printf('%.*c', 60, 'k')) || (i % 40)
+            WHEN 1 THEN printf('%.*c', 60, 'k') || (i % 40)
+            ELSE 'Key' || (i % 40)
+        END,
+        printf('%.*c', 70, 'r') || (i % 30) || substr('     ', 1, i % 5),
+        CASE i % 4
+            WHEN 0 THEN (i % 25)
+            WHEN 1 THEN (i % 25) * 1.0
+            WHEN 2 THEN (i % 25) + 0.5
+            ELSE CAST(i % 25 AS TEXT)
+        END
+    FROM s;
+    WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1200)
+    INSERT INTO b SELECT i,
+        CASE i % 2 WHEN 0 THEN printf('%.*c', 60, 'K') || (i % 45) ELSE 'KEY' || (i % 45) END,
+        printf('%.*c', 70, 'r') || (i % 33) || substr('  ', 1, i % 2),
+        CASE i % 3 WHEN 0 THEN (i % 25) * 1.0 WHEN 1 THEN (i % 25) ELSE (i % 25) + 0.5 END
+    FROM s;
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES ('a', NULL, '3000'), ('b', NULL, '3000');
+    ANALYZE sqlite_schema;
+}
+
+@setup hash-key-collations
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-key-collations-join-uses-a-hash-join {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), sum(a.id), sum(b.id) FROM a JOIN b ON a.t = b.t;
+}
+expect pattern {
+    (?s)HASH JOIN b.*SCAN a
+}
+
+@setup hash-key-collations
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-key-collations-not-exists-uses-a-hash-join {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), sum(a.id) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.t = b.t AND a.n = b.n);
+}
+expect pattern {
+    (?s)HASH JOIN b.*SCAN a
+}
+
+@setup hash-key-collations
+test hash-key-collations-nocase-join {
+    SELECT count(*), sum(a.id), sum(b.id) FROM a JOIN b ON a.t = b.t;
+}
+expect {
+    20066|15059465|12046965
+}
+
+@setup hash-key-collations
+test hash-key-collations-rtrim-join {
+    SELECT count(*), sum(a.id), sum(b.id) FROM a JOIN b ON a.r = b.r;
+}
+expect {
+    54600|40971900|32744100
+}
+
+@setup hash-key-collations
+test hash-key-collations-numeric-join {
+    SELECT count(*), sum(a.id), sum(b.id) FROM a JOIN b ON a.n = b.n;
+}
+expect {
+    30000|22512000|18015000
+}
+
+@setup hash-key-collations
+test hash-key-collations-three-key-join {
+    SELECT count(*), sum(a.id), sum(b.id) FROM a JOIN b ON a.t = b.t AND a.n = b.n AND a.r = b.r;
+}
+expect {
+    74|53769|43344
+}
+
+@setup hash-key-collations
+test hash-key-collations-left-join {
+    SELECT count(*), sum(a.id), sum(b.id), count(b.id) FROM a LEFT JOIN b ON a.t = b.t AND a.n = b.n;
+}
+expect {
+    2633|1969941|1083045|1807
+}
+
+@setup hash-key-collations
+test hash-key-collations-left-join-builds-a {
+    SELECT count(*), sum(b.id), count(a.id) FROM b LEFT JOIN a ON a.r = b.r AND a.n = b.n;
+}
+expect {
+    1996|1193800|995
+}
+
+@setup hash-key-collations
+test hash-key-collations-not-exists {
+    SELECT count(*), sum(a.id) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE a.t = b.t AND a.n = b.n);
+}
+expect {
+    826|620296
+}
+
+@setup hash-key-collations
+test hash-key-collations-not-exists-builds-a {
+    SELECT count(*), sum(b.id) FROM b WHERE NOT EXISTS (SELECT 1 FROM a WHERE a.r = b.r AND a.n = b.n);
+}
+expect {
+    1001|602300
+}
+
+@setup hash-key-collations
+test hash-key-collations-distinct-nocase-numeric {
+    SELECT count(*) FROM (SELECT DISTINCT t, n FROM a);
+}
+expect {
+    400
+}
+
+@setup hash-key-collations
+test hash-key-collations-distinct-rtrim-numeric {
+    SELECT count(*) FROM (SELECT DISTINCT r, n FROM a);
+}
+expect {
+    300
+}
+
+# 600 distinct rows of about 140 bytes do not fit the 32KB budget, so the
+# DISTINCT hash table spills. Each row keeps the spelling of its first
+# occurrence.
+@setup hash-key-collations
+test hash-key-collations-distinct-spills {
+    SELECT count(*), sum(length(t)), sum(length(r)), sum(typeof(n) = 'text')
+    FROM (SELECT DISTINCT t, r, n FROM a);
+}
+expect {
+    600|25650|44200|150
+}
+
+# =============================================================================
+# Key equality across value types
+# =============================================================================
+# 9007199254740993 is an integer that no REAL can hold: it must not equal
+# 9007199254740992.0, nor 9007199254740993.0, which rounds to
+# 9007199254740992.0. -0.0 equals 0. TEXT '5' does not equal 5 in a column
+# without affinity, and a BLOB never equals TEXT. NOCASE folds only ASCII, so
+# 'Ä' and 'ä' differ. Text keys hold a NUL byte: BINARY compares every byte,
+# but SQLite's NOCASE stops at the first NUL and then compares lengths, so
+# 'ab' || char(0) || '10' equals 'AB' || char(0) || 'yy'. The hash table must
+# match the same keys. The results show counts, sums and hex, because sqlite3
+# and Turso print large REALs and text after a NUL differently.
+setup hash-key-types {
+    CREATE TABLE a(id INTEGER PRIMARY KEY, k, t TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, p);
+    CREATE TABLE b(id INTEGER PRIMARY KEY, k, t TEXT COLLATE NOCASE, r TEXT COLLATE RTRIM, v);
+    WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 1000)
+    INSERT INTO a SELECT i,
+        CASE i % 10
+            WHEN 0 THEN NULL
+            WHEN 1 THEN (i % 300) * 1.0
+            WHEN 2 THEN CAST(i % 300 AS TEXT)
+            WHEN 3 THEN -0.0
+            WHEN 4 THEN 9007199254740993
+            WHEN 5 THEN 9007199254740992.0
+            WHEN 6 THEN X'00ff'
+            ELSE i % 300
+        END,
+        CASE i % 4
+            WHEN 0 THEN 'Ä' || (i % 200)
+            WHEN 1 THEN 'ä' || (i % 200)
+            WHEN 2 THEN 'ab' || char(0) || (i % 200)
+            ELSE 'AB' || char(0) || 'zz'
+        END,
+        'r' || (i % 70) || substr('    ', 1, i % 4),
+        'p' || i
+    FROM s;
+    WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 800)
+    INSERT INTO b SELECT i,
+        CASE i % 9
+            WHEN 0 THEN NULL
+            WHEN 1 THEN 0
+            WHEN 2 THEN X'00ff'
+            WHEN 3 THEN (i % 300) * 1.0
+            WHEN 4 THEN 9007199254740992
+            WHEN 5 THEN 9007199254740993.0
+            ELSE (i * 7) % 300
+        END,
+        CASE i % 3 WHEN 0 THEN 'Ä' || (i % 200) WHEN 1 THEN 'AB' || char(0) || 'yy' ELSE 'äB' || (i % 200) END,
+        'r' || (i % 70) || substr('   ', 1, i % 3),
+        i
+    FROM s;
+    ANALYZE;
+    DELETE FROM sqlite_stat1;
+    INSERT INTO sqlite_stat1(tbl, idx, stat) VALUES ('a', NULL, '3000'), ('b', NULL, '3000');
+    ANALYZE sqlite_schema;
+}
+
+@setup hash-key-types
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-key-types-join-uses-a-hash-join {
+    EXPLAIN QUERY PLAN
+    SELECT a.id % 10, count(*) FROM a JOIN b ON a.k = b.k GROUP BY 1;
+}
+expect pattern {
+    (?s)HASH JOIN b.*SCAN a
+}
+
+# Grouped by the type class of a.k: 2 (TEXT), 4 (2^53 + 1) and 0 (NULL) match
+# nothing.
+@setup hash-key-types
+test hash-key-types-join {
+    SELECT a.id % 10, count(*), sum(a.id), sum(b.v) FROM a JOIN b ON a.k = b.k GROUP BY 1 ORDER BY 1;
+}
+expect {
+    1|120|59360|46700
+    3|9100|4531800|3623300
+    5|17800|8900000|7128900
+    6|8900|4458900|3542200
+    7|119|59733|50259
+    8|121|60488|47564
+    9|117|58473|44301
+}
+
+@setup hash-key-types
+test hash-key-types-left-join-builds-a {
+    SELECT count(*), sum(a.id), sum(b.v) FROM b LEFT JOIN a ON a.k = b.k;
+}
+expect {
+    36576|18128754|14603437
+}
+
+@setup hash-key-types
+test hash-key-types-not-exists {
+    SELECT a.id % 10, count(*), sum(a.id) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.k = a.k)
+    GROUP BY 1 ORDER BY 1;
+}
+expect {
+    0|100|50500
+    1|7|3677
+    2|100|49700
+    4|100|49900
+    7|7|3589
+    8|6|3258
+    9|11|5679
+}
+
+# Grouped by the text class of a.t: the 'ä' keys find no match, nor do the keys
+# with a NUL byte whose length differs from 'AB' || char(0) || 'yy'.
+@setup hash-key-types
+test hash-key-types-not-exists-text {
+    SELECT a.id % 4, count(*), sum(a.id) FROM a WHERE NOT EXISTS (SELECT 1 FROM b WHERE b.t = a.t)
+    GROUP BY 1 ORDER BY 1;
+}
+expect {
+    1|250|124750
+    2|135|72790
+}
+
+@setup hash-key-types
+test hash-key-types-not-exists-two-keys {
+    SELECT count(*), sum(b.id) FROM b WHERE NOT EXISTS (SELECT 1 FROM a WHERE b.r = a.r AND a.k = b.k);
+}
+expect {
+    729|291829
+}
+
+@setup hash-key-types
+test hash-key-types-rtrim-join {
+    SELECT count(*), sum(a.id), sum(b.v) FROM a JOIN b ON a.r = b.r;
+}
+expect {
+    11440|5722920|4580520
+}
+
+@setup hash-key-types
+test hash-key-types-binary-join-on-nocase-column {
+    SELECT count(*), sum(a.id), sum(b.v) FROM a JOIN b ON a.t = b.t COLLATE BINARY;
+}
+expect {
+    330|165660|132660
+}
+
+@setup hash-key-types
+test hash-key-types-binary-join-on-rtrim-column {
+    SELECT count(*), sum(a.id), sum(b.v) FROM a JOIN b ON a.r = b.r COLLATE BINARY;
+}
+expect {
+    2867|1433450|1149600
+}
+
+@setup hash-key-types
+test hash-key-types-three-key-join {
+    SELECT count(*), sum(a.id), sum(b.v) FROM a JOIN b ON a.k = b.k AND a.t = b.t AND a.r = b.r;
+}
+expect {
+    128|63025|53295
+}
+
+# 9007199254740993.0 is the same REAL as 9007199254740992.0 and equals the
+# integer 9007199254740992 in b, so DISTINCT keeps only the integer.
+@setup hash-key-types
+test hash-key-types-distinct-by-type {
+    SELECT typeof(k), count(*) FROM (SELECT DISTINCT k FROM b) GROUP BY 1 ORDER BY 1;
+}
+expect {
+    blob|1
+    integer|229
+    null|1
+    real|49
+}
+
+@setup hash-key-types
+test hash-key-types-distinct-large-keys {
+    SELECT typeof(k), CASE typeof(k) WHEN 'blob' THEN hex(k) ELSE CAST(k AS INTEGER) END
+    FROM (SELECT DISTINCT k FROM a)
+    WHERE typeof(k) = 'blob' OR abs(k) > 1e15
+    ORDER BY 2;
+}
+expect {
+    real|9007199254740992
+    integer|9007199254740993
+    blob|00FF
+}
+
+@setup hash-key-types
+test hash-key-types-distinct-across-tables {
+    SELECT count(*) FROM (SELECT DISTINCT k FROM (SELECT k FROM a UNION ALL SELECT k FROM b));
+}
+expect {
+    320
+}
+
+@setup hash-key-types
+test hash-key-types-distinct-two-keys {
+    SELECT count(*) FROM (SELECT DISTINCT k, t FROM b);
+}
+expect {
+    623
+}
+
+@setup hash-key-types
+test hash-key-types-distinct-text-with-nul {
+    SELECT count(*), sum(length(hex(t))) FROM (SELECT DISTINCT t FROM a);
+}
+expect {
+    103|918
+}
+
+@setup hash-key-types
+test hash-key-types-count-distinct {
+    SELECT count(DISTINCT t), count(DISTINCT r), count(DISTINCT k) FROM a;
+}
+expect {
+    103|70|154
 }
