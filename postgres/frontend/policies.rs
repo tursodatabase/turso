@@ -168,11 +168,13 @@ pub(crate) fn policy_from_row(row: &[Value]) -> Result<(i64, PolicyDetails, RowP
 /// `table_oid`, and returns the register that holds the oid of the policy.
 /// Fails when a condition does not read back from its stored form, so that
 /// no statement leaves a database that cannot be opened.
+/// Each condition of `policy` becomes the condition that reads back from
+/// its stored form.
 pub(crate) fn emit_create_policy(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
     table_oid: i64,
-    policy: &RowPolicy,
+    policy: &mut RowPolicy,
     using_sql: Option<&str>,
     check_sql: Option<&str>,
 ) -> Result<usize> {
@@ -193,19 +195,16 @@ pub(crate) fn emit_create_policy(
         dest: row.column(ROLES_COLUMN),
     });
     let conditions = [
-        (USING_COLUMN, &policy.using_expr, using_sql),
-        (CHECK_COLUMN, &policy.check_expr, check_sql),
+        (USING_COLUMN, &mut policy.using_expr, using_sql),
+        (CHECK_COLUMN, &mut policy.check_expr, check_sql),
     ];
     for (column, expr, sql) in conditions {
         let (Some(expr), Some(sql)) = (expr, sql) else {
-            assert!(
-                expr.is_none() && sql.is_none(),
-                "a condition has its SQL text"
-            );
+            assert!(sql.is_none(), "a condition has its SQL text");
             continue;
         };
         let stored = stored_condition(expr, sql);
-        if parse_stored_condition(&stored).is_none() {
+        let Some((read_back, _)) = parse_stored_condition(&stored) else {
             return Err(sqlstate_error(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 format!(
@@ -214,7 +213,11 @@ pub(crate) fn emit_create_policy(
                 ),
                 None,
             ));
-        }
+        };
+        // The stored text can parse to a tree that is not the tree the
+        // statement compiled. The session uses the tree that a later load
+        // of the schema reads, so the policy does not change at a reopen.
+        *expr = read_back;
         program.emit_insn(Insn::String8 {
             value: stored,
             dest: row.column(column),
