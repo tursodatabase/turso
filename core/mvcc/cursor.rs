@@ -2463,6 +2463,17 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         todo!()
     }
 
+    fn clear_position(&mut self) {
+        // A seek and a rewind start from these values, as in a new cursor.
+        self.state = None;
+        self.count_state = None;
+        self.reset_dual_peek();
+        self.current_pos = CursorPosition::BeforeFirst;
+        self.set_null_flag(false);
+        self.invalidate_record();
+        self.btree_cursor.clear_position();
+    }
+
     fn index_info(&self) -> Option<&Arc<crate::types::IndexInfo>> {
         match &self.mv_cursor_type {
             MvccCursorType::Index(index_info) => Some(index_info),

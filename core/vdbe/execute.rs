@@ -1310,6 +1310,21 @@ pub fn op_open_read(
 
     invalidate_deferred_seeks_for_cursor(state, *cursor_id);
 
+    // A subquery that runs once for each row of the outer query opens its
+    // cursors again each time. As op_open_write does, the cursor that is
+    // still open on the same b-tree is used again. It forgets its position,
+    // as OP_ReopenIdx of SQLite does with sqlite3BtreeClearCursor, so that it
+    // gives no row until the next Rewind, Last or seek, as a new cursor.
+    if open_read_can_reuse_cursor(program, state, *cursor_id, *root_page, *db) {
+        match state.cursors[*cursor_id].as_mut() {
+            Some(Cursor::BTree(cursor, ..)) => cursor.clear_position(),
+            Some(Cursor::Dyn(cursor, ..)) => cursor.clear_position(),
+            _ => unreachable!("only a b-tree cursor is used again"),
+        }
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+
     let pager = pager_for_db(connection, pager, *db)?;
     let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
@@ -1492,6 +1507,29 @@ pub fn op_open_read(
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Whether the cursor in slot `cursor_id` is a b-tree cursor that is still
+/// open on `root_page` of database `db`, so that an OpenRead of this b-tree
+/// can use it again. The schema table is not reused: a new cursor on it reads
+/// whether the database is initialized, and a statement can initialize it.
+fn open_read_can_reuse_cursor(
+    program: &Program,
+    state: &ProgramState,
+    cursor_id: crate::vdbe::CursorID,
+    root_page: i64,
+    db: usize,
+) -> bool {
+    if root_page == 1 || state.cursor_databases[cursor_id] != Some(db) {
+        return false;
+    }
+    if !matches!(
+        program.cursor_ref[cursor_id].1,
+        CursorType::BTreeTable(_) | CursorType::BTreeIndex(_)
+    ) {
+        return false;
+    }
+    is_btree_cursor_on_root_page(state.cursors[cursor_id].as_ref(), root_page)
 }
 
 pub fn op_vopen(
@@ -13714,11 +13752,8 @@ pub fn op_open_write(
     };
 
     // Reuse the existing cursor if the root_page matches (same table/index)
-    let can_reuse_cursor = match cursors.get(*cursor_id) {
-        Some(Some(Cursor::BTree(btree_cursor, ..))) => btree_cursor.root_page() == root_page,
-        Some(Some(Cursor::Dyn(btree_cursor, ..))) => btree_cursor.root_page() == root_page,
-        _ => false,
-    };
+    let can_reuse_cursor =
+        is_btree_cursor_on_root_page(cursors.get(*cursor_id).and_then(Option::as_ref), root_page);
 
     if !can_reuse_cursor {
         let cursor_work = state.cursor_work.clone();
@@ -13818,6 +13853,17 @@ pub fn op_open_write(
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Whether `cursor` is a b-tree cursor on `root_page`: a [Cursor::BTree], or a cursor behind a
+/// trait object such as the MVCC cursor. An OpenRead or an OpenWrite of this b-tree can use the
+/// cursor again.
+fn is_btree_cursor_on_root_page(cursor: Option<&Cursor>, root_page: i64) -> bool {
+    match cursor {
+        Some(Cursor::BTree(cursor, ..)) => cursor.root_page() == root_page,
+        Some(Cursor::Dyn(cursor, ..)) => cursor.root_page() == root_page,
+        _ => false,
+    }
 }
 
 pub fn op_copy(

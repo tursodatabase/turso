@@ -839,6 +839,11 @@ pub trait CursorTrait: Any + Send + Sync {
     /// Check if cursor is poiting at a valid entry with a record.
     fn has_record(&self) -> bool;
     fn set_has_record(&mut self, has_record: bool);
+    /// Forgets the position of the cursor, as a new cursor has none: the cursor gives no row
+    /// until a seek or a rewind positions it again. It also drops what the cursor keeps from
+    /// that position: the record, the null row flag, a finished count, and a position that a
+    /// write through another cursor saved.
+    fn clear_position(&mut self);
     fn index_info(&self) -> Option<&Arc<IndexInfo>>;
 
     fn seek_end(&mut self) -> IOResultOr<()>;
@@ -8091,6 +8096,19 @@ impl CursorTrait for BTreeCursor {
         self.has_record = has_record
     }
 
+    fn clear_position(&mut self) {
+        // A write through another cursor on this b-tree saves the position of
+        // this cursor, and the next read seeks to that position again. Drop
+        // it, as SQLite's sqlite3BtreeClearCursor drops the saved key.
+        self.clear_saved_seek();
+        // A new cursor has no page stack. Without the pages of the old
+        // position, no operation can use that position before the next seek.
+        // This also drops the row and a finished count.
+        self.invalidate_btree_cache();
+        self.set_null_flag(false);
+        self.invalidate_record();
+    }
+
     #[inline]
     fn index_info(&self) -> Option<&Arc<IndexInfo>> {
         self.index_info.as_ref()
@@ -14615,6 +14633,118 @@ mod tests {
             let exists = run_until_done(|| cursor.exists(&key), pager.deref()).unwrap();
             assert!(exists, "key not found {key}");
         }
+    }
+
+    /// A cursor that forgets its position gives no row and no rowid, and its next count walks
+    /// the b-tree again. OpenRead uses an open cursor again, and a read before the next seek
+    /// must not see what the cursor kept from its last run.
+    #[test]
+    pub fn clear_position_forgets_the_row_and_the_count() {
+        let (pager, root_page) = empty_btree();
+        let num_columns = 1;
+        let insert = |rowid: i64| {
+            let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+            let regs = &[Register::Value(Value::from_i64(rowid))];
+            let value = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
+            run_until_done(
+                || cursor.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            run_until_done(
+                || cursor.insert(&BTreeKey::new_table_rowid(rowid, Some(&value))),
+                pager.deref(),
+            )
+            .unwrap();
+        };
+        for rowid in 1..=5 {
+            insert(rowid);
+        }
+
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+        assert_eq!(run_until_done(|| cursor.count(), pager.deref()).unwrap(), 5);
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(3), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            Some(3)
+        );
+
+        // Another cursor adds a row, so the count that the cursor keeps is old.
+        insert(6);
+        cursor.clear_position();
+
+        assert!(!cursor.has_record());
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            None
+        );
+        assert_eq!(run_until_done(|| cursor.count(), pager.deref()).unwrap(), 6);
+        run_until_done(|| cursor.rewind(), pager.deref()).unwrap();
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            Some(1)
+        );
+    }
+
+    /// A write through another cursor saves the position of the cursor, and the next read
+    /// seeks to that position again. A cursor that forgets its position also forgets this
+    /// saved position. Otherwise, after OpenRead uses the cursor again, a NullRow gives the
+    /// row of the last run, as in
+    /// `UPDATE t SET c = (SELECT t3.c FROM t t2 LEFT JOIN t t3 ON t3.a = t2.b WHERE t2.a = t.a)`
+    /// when `t2.b` is NULL.
+    #[test]
+    pub fn clear_position_forgets_a_saved_position() {
+        let (pager, root_page) = empty_btree();
+        let num_columns = 1;
+        let mut writer = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+        for rowid in 1..=3 {
+            let regs = &[Register::Value(Value::from_i64(rowid))];
+            let value = ImmutableRecord::from_registers(regs, regs.len()).unwrap();
+            run_until_done(
+                || writer.seek(SeekKey::TableRowId(rowid), SeekOp::GE { eq_only: true }),
+                pager.deref(),
+            )
+            .unwrap();
+            run_until_done(
+                || writer.insert(&BTreeKey::new_table_rowid(rowid, Some(&value))),
+                pager.deref(),
+            )
+            .unwrap();
+        }
+
+        let mut cursor = BTreeCursor::new_table(pager.clone(), root_page, num_columns);
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(2), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        // This is what the write of a peer cursor does to this cursor.
+        cursor.save_context(CursorContext {
+            key: CursorContextKey::TableRowId(2),
+            seek_op: SeekOp::GE { eq_only: true },
+        });
+        cursor.clear_position();
+
+        assert!(!cursor.needs_restore());
+        assert_eq!(cursor.stack.current_page, -1);
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            None
+        );
+        assert!(matches!(cursor.record().unwrap(), IOResult::Done(None)));
+        run_until_done(
+            || cursor.seek(SeekKey::TableRowId(3), SeekOp::GE { eq_only: true }),
+            pager.deref(),
+        )
+        .unwrap();
+        assert_eq!(
+            run_until_done(|| cursor.rowid(), pager.deref()).unwrap(),
+            Some(3)
+        );
     }
 
     #[test]
