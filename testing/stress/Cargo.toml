@@ -38,6 +38,11 @@ turso_macros = { workspace = true }
 rusqlite = { workspace = true }
 sql_generation = { workspace = true }
 
+[dev-dependencies]
+# The shuttle test of the logical log copy calls the raw connection API of core.
+turso_core = { workspace = true, features = ["fs", "conn_raw_api"] }
+turso_sqlite = { workspace = true }
+
 [target.'cfg(antithesis)'.dependencies]
 antithesis_sdk = { workspace = true, features = ["full", "rand_v0_9"] }
 serde_json = { workspace = true }
