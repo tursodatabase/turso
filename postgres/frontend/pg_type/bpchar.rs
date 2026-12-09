@@ -1,6 +1,9 @@
 //! PostgreSQL's bpchar, the type of `char(n)`.
 
+mod foreign_keys;
+
 use super::{type_param, FormatName, RegisteredType};
+pub(super) use foreign_keys::foreign_key_conversion;
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use turso_core::ast;
