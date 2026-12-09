@@ -1109,15 +1109,12 @@ expect @tursopg raw {
 }
 
 # to_timestamp(double precision)
-@compat-gap "function:to_timestamp"
 test to-timestamp-epoch {
     SELECT to_timestamp(0);
 }
 expect {
     1970-01-01 00:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-124: 64 nested scalar subqueries
 @compat-gap "syntax:nested-subquery"

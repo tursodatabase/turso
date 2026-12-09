@@ -4,7 +4,8 @@
 use super::arithmetic::is_infinite_timestamp;
 use super::calendar::{
     date2j, float_time_overflows, is_valid_julian, is_valid_timestamp, Tm, DATE_NOBEGIN,
-    DATE_NOEND, POSTGRES_EPOCH_JDATE, USECS_PER_DAY, USECS_PER_SEC,
+    DATE_NOEND, POSTGRES_EPOCH_JDATE, TIMESTAMP_END_JULIAN, UNIX_EPOCH_JDATE, USECS_PER_DAY,
+    USECS_PER_SEC,
 };
 use super::input::{validate_date, DATE_MASK};
 use super::interval::Interval;
@@ -94,6 +95,17 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             FunctionArity::Exact(2),
             true,
             |_, args| date_part(Source::Interval, args),
+        ))
+        .extension_function(resolved_function(
+            "to_timestamp",
+            FunctionArity::OneOf(&[1, 2]),
+            true,
+        ))
+        .extension_function(pg_scalar_function(
+            "float8_timestamptz",
+            FunctionArity::Exact(1),
+            true,
+            |_, args| float8_timestamptz(args).map(|micros| micros.map(Timestamptz)),
         ))
         .extension_function(pg_scalar_function(
             "make_timestamp",
@@ -250,4 +262,47 @@ fn part_of_arguments(source: Source, args: &[Register], numeric: bool) -> Result
             "extract got {other}, which is not text"
         ))),
     }
+}
+
+/// `float8_timestamptz`: the timestamptz of the seconds since 1970-01-01.
+fn float8_timestamptz(args: &[Register]) -> Result<Option<i64>> {
+    let seconds = match args[0].get_value() {
+        Value::Null => return Ok(None),
+        Value::Numeric(Numeric::Float(seconds)) => f64::from(*seconds),
+        other => {
+            return Err(LimboError::InternalError(format!(
+                "float8_timestamptz got {other}, which is not a float"
+            )))
+        }
+    };
+    let out_of_range = || {
+        sqlstate_error(
+            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            format!("timestamp out of range: \"{}\"", printf_g(seconds, 0)),
+            None,
+        )
+    };
+    if seconds.is_nan() {
+        return Err(sqlstate_error(
+            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            "timestamp cannot be NaN",
+            None,
+        ));
+    }
+    if seconds.is_infinite() {
+        return Ok(Some(if seconds < 0.0 { i64::MIN } else { i64::MAX }));
+    }
+    let seconds_per_day = (USECS_PER_DAY / USECS_PER_SEC) as f64;
+    if seconds < seconds_per_day * f64::from(-UNIX_EPOCH_JDATE)
+        || seconds >= seconds_per_day * (TIMESTAMP_END_JULIAN - i64::from(UNIX_EPOCH_JDATE)) as f64
+    {
+        return Err(out_of_range());
+    }
+    let postgres_seconds =
+        seconds - f64::from(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * seconds_per_day;
+    let micros = (postgres_seconds * USECS_PER_SEC as f64).round_ties_even() as i64;
+    if !is_valid_timestamp(micros) {
+        return Err(out_of_range());
+    }
+    Ok(Some(micros))
 }

@@ -449,25 +449,19 @@ expect @tursopg {
     [ 5]
 }
 
-@compat-gap "function:to_timestamp"
 test to-timestamp-epoch-integer {
     SELECT to_timestamp(1767261600);
 }
 expect {
     2026-01-01 10:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_timestamp"
 test to-timestamp-epoch-fraction {
     SELECT to_timestamp(1767261600.5);
 }
 expect {
     2026-01-01 10:00:00.5+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 @compat-gap "function:to_timestamp"
 test to-timestamp-with-format {
@@ -998,5 +992,3 @@ test interval-pl-by-name-bare-null-argument {
 expect {
     t
 }
-@sqlstate 42P18
-expect @tursopg error {}

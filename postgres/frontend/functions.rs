@@ -370,14 +370,6 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
                 exec_to_char(args[0].get_value(), &text_arg(args, 1))?
             }
         },
-        // Registered so that the core time extension's to_timestamp, which
-        // returns a blob, never answers a PostgreSQL query.
-        "to_timestamp"(FunctionArity::OneOf(&[1, 2]), true) => Err::<Timestamptz, _>(
-            sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "to_timestamp is not supported", None,
-            )
-        )?,
         // FIXME(pg-catalog): `to_char` writes numbers only. The function that function_choice.rs names for a date or a timestamp stands for PostgreSQL's `to_char(timestamp, text)`, which is not ported.
         "to_char_of_time_type"(FunctionArity::Exact(2), true) => {
             if args.iter().any(|arg| matches!(arg.get_value(), Value::Null)) {

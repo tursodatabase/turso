@@ -84,6 +84,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (929, "network_sup", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_sup"),
     (930, "network_supeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_supeq"),
     (1081, "format_type", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[26, 23], 25, "format_type"),
+    (1158, "to_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 1184, "float8_timestamptz"),
     (1168, "interval_um", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186], 1186, "interval_um"),
     (1169, "interval_pl", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1186], 1186, "interval_pl"),
     (1170, "interval_mi", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1186], 1186, "interval_mi"),
@@ -120,6 +121,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1705, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "numeric_abs"),
     (1713, "length", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[17, 19], 23, "length_in_encoding"),
     (1715, "cidr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "inet_to_cidr"),
+    (1778, "to_timestamp", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 25], 1184, "to_timestamp"),
     (2005, "bytealike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "bytealike"),
     (2006, "byteanlike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "byteanlike"),
     (2010, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23, "byteaoctetlen"),
@@ -272,6 +274,8 @@ const RESOLVED_SOURCES: &[&str] = &[
     "interval_pl_date",
     "interval_pl_timestamp",
     "interval_pl_timestamptz",
+    "float8_timestamptz",
+    "to_timestamp",
 ];
 
 /// The functions that are found by their name and not by a row of `pg_proc`.
@@ -378,7 +382,6 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "to_char_of_time_type",
     "to_json",
     "to_jsonb",
-    "to_timestamp",
     "transaction_timestamp",
     "varchar",
     "version",
@@ -398,6 +401,7 @@ pub(crate) const UNIMPLEMENTED_SOURCES: &[&str] = &[
     "timetz_part",
     "extract_time",
     "extract_timetz",
+    "to_timestamp",
 ];
 
 /// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of
