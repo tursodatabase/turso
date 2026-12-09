@@ -24,7 +24,7 @@ use crate::{
 use branches::{mark_unlikely, unlikely};
 use rapidhash::fast::RapidHasher;
 use row_writer::{append_row, RowWriter};
-use std::{cell::RefCell, hash::Hasher, ops::Range};
+use std::{cell::RefCell, collections::hash_map::Entry, hash::Hasher, ops::Range};
 use turso_macros::{turso_assert_eq, turso_debug_assert, AtomicEnum};
 
 const DEFAULT_SEED: u64 = 1337;
@@ -316,7 +316,25 @@ impl DistinctIndex {
         collations: &[CollationSeq],
         mem_remaining: usize,
     ) -> Result<DistinctInsertOutcome> {
-        let last = self.last_with_hash.get(&hash).copied();
+        let last = if self.last_with_hash.len() < self.last_with_hash.capacity() {
+            // A map with room does not allocate in `entry`, so a new hash is
+            // found and added with one lookup, and the map grows by nothing.
+            match self.last_with_hash.entry(hash) {
+                Entry::Vacant(slot) => {
+                    let row = NewRow::new(hash, 0, key_refs, &[] as &[ValueRef])?;
+                    if unlikely(rows.push_mem(row.len()) > mem_remaining) {
+                        return Ok(DistinctInsertOutcome::NeedsSpill(row.len()));
+                    }
+                    let position = entry_position(rows.len())?;
+                    let rows_mem = rows.push_new(&row)?;
+                    slot.insert(position);
+                    return Ok(DistinctInsertOutcome::Inserted(rows_mem));
+                }
+                Entry::Occupied(slot) => Some(*slot.get()),
+            }
+        } else {
+            self.last_with_hash.get(&hash).copied()
+        };
         if let Some(last) = last {
             if Self::chain_contains(&self.collisions, rows, last, key_refs, collations)? {
                 return Ok(DistinctInsertOutcome::Duplicate);
