@@ -125,6 +125,23 @@ expect @tursopg {
     pg_rewrite|t|0|n
 }
 
+# PostgreSQL stores the query tree of the view in ev_action. tursopg shows
+# the current SQL of the view, which follows a rename of the table it reads.
+@compat-gap "syntax:catalog"
+test pg-rewrite-ev-action-has-the-query-of-the-view {
+    CREATE TABLE t (a int);
+    CREATE VIEW v AS SELECT a FROM t;
+    ALTER TABLE t RENAME TO t2;
+    SELECT ev_action::text LIKE '(_QUERY %', position('t2' in ev_action::text) > 0 FROM pg_rewrite WHERE ev_class = 'v'::regclass;
+}
+expect {
+    t|f
+}
+expect @tursopg {
+    f|t
+}
+
+@compat-gap "syntax:catalog"
 test pg-rewrite-pg-get-expr-refuses-the-action {
     CREATE TABLE t (a int);
     CREATE VIEW v AS SELECT a FROM t;
@@ -132,6 +149,9 @@ test pg-rewrite-pg-get-expr-refuses-the-action {
 }
 @sqlstate 22023
 expect error {input is a query, not an expression}
+expect @tursopg {
+    SELECT a FROM public.t
+}
 
 # The built-in rows of pg_rewrite are the rules of the system views, which
 # tursopg leaves out.

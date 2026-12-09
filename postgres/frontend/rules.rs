@@ -15,25 +15,24 @@
 //! of the view, a form that only the server reads. The engine keeps the
 //! query of a view in the SQL of the view, and changes that SQL when a
 //! relation that the view reads gets a new name. So the stored form here
-//! only names the view: `{"view_query":<oid of the view>}`. As in
-//! PostgreSQL, `pg_get_expr` refuses it, because it is a query and not an
-//! expression.
+//! only names the view: `{"view_query":<oid of the view>}`. The overlay
+//! of the catalog shows the current SQL of the view in place of it, because
+//! no other catalog of the frontend gives that SQL: there is no `pg_views`
+//! and no `pg_get_viewdef`.
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use turso_core::schema::{RelationKind, Schema};
 use turso_core::{
-    CatalogApply, CmdContext, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
+    CatalogApply, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
 };
 use turso_pg_catalog::{CatalogTable, PgRewrite};
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_READ_ONLY_SQL_TRANSACTION,
-};
+use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 
 use crate::catalog_table::catalog;
 use crate::catalog_writer::CatalogWriter;
-use crate::classes::{read_back_integer, ClassCatalog};
+use crate::classes::{class_catalog, read_back_integer, ClassCatalog};
 use crate::error::sqlstate_error;
 use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
@@ -136,20 +135,47 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .then(|| format!("SELECT oid, ev_class FROM {}", PgRewrite::NAME))
 }
 
-/// Whether `stored`, a value of a `pg_node_tree` column, is the stored form
-/// of `ev_action`.
-pub(crate) fn is_stored_action(stored: &str) -> bool {
-    serde_json::from_str::<StoredAction>(stored).is_ok()
+/// Puts the current SQL of the view in place of the stored form of
+/// `ev_action` in `row`, a stored row of `pg_rewrite` that `conn` read.
+pub(crate) fn read_stored_row(conn: &Connection, row: &mut [Value]) -> Result<()> {
+    let Value::Text(stored) = &row[EV_ACTION_COLUMN] else {
+        return Err(LimboError::Corrupt(format!(
+            "a row of {} has an ev_action that is not text",
+            PgRewrite::NAME
+        )));
+    };
+    let view_oid = stored_action(stored.as_str()).ok_or_else(|| {
+        LimboError::Corrupt(format!(
+            "a row of {} has an invalid ev_action: {}",
+            PgRewrite::NAME,
+            stored.as_str()
+        ))
+    })?;
+    // FIXME(pg-rewrite): PostgreSQL shows the query tree of the view
+    // (pg_node_tree), and pg_get_expr refuses it with 22023 "input is a
+    // query, not an expression". Here the column shows the SQL of the view,
+    // which pg_get_expr prints. pg_get_viewdef and pg_views, which print the
+    // query of a view, would replace it.
+    let schema = conn.current_schema();
+    let view = class_catalog(&schema)
+        .and_then(|classes| classes.get_by_oid(view_oid))
+        .and_then(|class| schema.get_view(class.relnamespace, &class.relname))
+        .ok_or_else(|| {
+            LimboError::Corrupt(format!(
+                "{} has a rule for the relation {view_oid}, which is not a view",
+                PgRewrite::NAME
+            ))
+        })?;
+    row[EV_ACTION_COLUMN] = Value::build_text(view.select_stmt.to_string());
+    Ok(())
 }
 
-/// The error of `pg_get_expr` for the value of `ev_action`, as PostgreSQL
-/// gives it.
-pub(crate) fn query_is_not_an_expression() -> LimboError {
-    sqlstate_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
-        "input is a query, not an expression",
-        None,
-    )
+/// The oid of the view that `stored`, a value of a `pg_node_tree` column,
+/// names, when it is the stored form of `ev_action`.
+fn stored_action(stored: &str) -> Option<i64> {
+    serde_json::from_str::<StoredAction>(stored)
+        .ok()
+        .map(|action| action.view_query)
 }
 
 /// Emits the insert of the `_RETURN` rule of a new view. `view_oid_reg`
@@ -299,7 +325,7 @@ mod tests {
 
     #[test]
     fn a_stored_action_names_its_view() {
-        assert!(is_stored_action(r#"{"view_query":16390}"#));
+        assert_eq!(stored_action(r#"{"view_query":16390}"#), Some(16390));
         for other in [
             "SELECT a FROM t",
             "{}",
@@ -309,7 +335,7 @@ mod tests {
             r#"{"indpred":16390}"#,
             r#"{"expr":"1","sql":"1"}"#,
         ] {
-            assert!(!is_stored_action(other), "{other}");
+            assert_eq!(stored_action(other), None, "{other}");
         }
         // The other forms that pg_get_expr reads do not take this one.
         let stored = r#"{"view_query":16390}"#;

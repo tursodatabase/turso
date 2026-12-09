@@ -2848,12 +2848,6 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
             if let Some(stored) = crate::indexes::index_expression(expression.as_str()) {
                 return Ok(crate::catalog::index_expression_text(conn, stored));
             }
-            // The action of the rule of a view is stored as the oid of the
-            // view. It is a query, which pg_get_expr does not print.
-            if crate::rules::is_stored_action(expression.as_str()) {
-                return Err(crate::rules::query_is_not_an_expression());
-            }
-
             // TursoPG stores adbin and conbin as rendered SQL, so the relation OID and pretty flag do not change the output.
             Ok(Some(expression.as_str().to_string()))
         }

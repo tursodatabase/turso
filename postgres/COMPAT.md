@@ -134,9 +134,9 @@ condition that it cannot print in that form, it prints the text that
 `polroles = '{0}'`, as in PostgreSQL.
 `pg_rewrite` is a stored table with the `_RETURN` rule of each view.
 `CREATE VIEW` stores the rule with the next oid of the database, and the rule
-keeps that oid until the view is dropped. `ev_action` holds a form that only
-tursopg reads and that names the view, not the query tree of PostgreSQL, and
-`pg_get_expr` refuses it as PostgreSQL does. A materialized view has no rule,
+keeps that oid until the view is dropped. `ev_action` shows the current SQL
+of the view in place of the query tree of PostgreSQL, and `pg_get_expr` prints
+that SQL where PostgreSQL refuses a query tree. A materialized view has no rule,
 where PostgreSQL gives it one. The rules of PostgreSQL's system views are not
 in the catalog.
 `pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the

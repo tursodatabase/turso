@@ -103,7 +103,9 @@ static CATALOG_TABLES: LazyLock<[Catalog; 7]> = LazyLock::new(|| {
         Catalog::of::<PgIndex>(),
         // CREATE VIEW and the statements that drop a view write it, and the
         // load of the schema state reads the rule of each view.
-        Catalog::of::<PgRewrite>(),
+        // The overlay shows the SQL of the view in place of the stored
+        // form of ev_action.
+        Catalog::of::<PgRewrite>().with_read_stored_row(crate::rules::read_stored_row),
     ]
 });
 
@@ -161,6 +163,10 @@ pub(crate) fn create_missing_catalog_tables(
         .flat_map(|catalog| catalog.create_sql.iter().map(String::as_str))
 }
 
+/// Changes the values of a stored row of a catalog, read on the connection,
+/// to the values that the overlay shows.
+type ReadStoredRow = fn(&Connection, &mut [Value]) -> Result<()>;
+
 /// A catalog of [`CATALOG_TABLES`]: what its [`CatalogTable`] says, and the
 /// SQL of its stored table.
 pub(crate) struct Catalog {
@@ -174,6 +180,10 @@ pub(crate) struct Catalog {
     /// table hold the text of a vector, and the overlay gives the value in
     /// the form of the type.
     vector_columns: Vec<(usize, Vector)>,
+    /// Changes the values of a stored row, which the stored table holds in
+    /// a form that only the frontend reads, to the values that the overlay
+    /// shows. None shows the stored values.
+    read_stored_row: Option<ReadStoredRow>,
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
@@ -253,6 +263,7 @@ impl Catalog {
             table,
             declared_types,
             vector_columns,
+            read_stored_row: None,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
             object,
@@ -270,6 +281,13 @@ impl Catalog {
             })
             .collect();
         catalog
+    }
+
+    /// The catalog with `read` as the change of the values of its stored
+    /// rows.
+    fn with_read_stored_row(mut self, read: ReadStoredRow) -> Self {
+        self.read_stored_row = Some(read);
+        self
     }
 
     /// The name of the catalog, such as `pg_description`, which is also the
@@ -952,6 +970,9 @@ impl CatalogCursor {
                         ))
                     })?;
                 self.catalog.read_vectors(&mut values)?;
+                if let Some(read) = self.catalog.read_stored_row {
+                    read(&self.conn, &mut values)?;
+                }
                 self.row = values;
                 self.current = Current::Stored(rowid);
                 Ok(IOResult::Done(true))
