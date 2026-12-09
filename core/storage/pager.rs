@@ -3340,15 +3340,6 @@ impl Pager {
             .map_or((u32::MAX, u64::MAX), |wal| wal.connection_wal_pos())
     }
 
-    /// Lowest WAL frame any active reader is pinned at, or `None` if none / no WAL. Used as the
-    /// Passive-checkpoint version-store GC floor (includes readers pinned via `begin_read_tx`
-    /// before they publish an MVCC transaction). See `MvStore::rootpage_gc_protected`.
-    pub fn min_pinned_read_frame(&self) -> Option<u64> {
-        self.wal
-            .as_ref()
-            .and_then(|wal| wal.min_pinned_read_frame())
-    }
-
     /// The WAL backfill boundary (frames at or below this are durable in the DB file). The MVCC
     /// Version-store GC floor for passive checkpoints: a materialized version may be reclaimed only
     /// once its materialization frame is backfilled here, so every snapshot can read it from the btree.
