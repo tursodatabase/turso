@@ -330,6 +330,10 @@ impl DialectTyping for TestDialect {
         }
     }
 
+    fn untyped(&self, _part: Untyped) -> Result<()> {
+        Ok(())
+    }
+
     fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
         name.eq_ignore_ascii_case("INT")
             .then_some(TestDialect::TYPED)

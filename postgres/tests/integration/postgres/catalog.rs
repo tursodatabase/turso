@@ -451,13 +451,15 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
                     true,
                 )
                 .unwrap();
-            let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
-                .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
-                    file,
-                )))
-                .db_opts(
-                    turso_core::DatabaseOpts::new().with_mvcc(!matches!(stored_as, StoredAs::Wal)),
-                );
+            let options =
+                turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
+                    .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+                        file,
+                    )))
+                    .db_opts(
+                        turso_core::DatabaseOpts::new()
+                            .with_mvcc(!matches!(stored_as, StoredAs::Wal)),
+                    );
             let mut state = turso_pg::OpenDatabaseState::default();
             let db = loop {
                 match turso_pg::open_database_async(

@@ -5,7 +5,7 @@ use std::str;
 use std::sync::Arc;
 use std::task::Waker;
 
-use crate::catalog::{self, PostgresDialect};
+use crate::catalog::{self, PostgresDialect, TypingMode};
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
@@ -92,11 +92,23 @@ pub fn open_database(
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
 ) -> crate::Result<(Arc<dyn turso_core::IO>, Arc<turso_core::Database>)> {
+    open_database_with_typing(path, vfs, flags, opts, TypingMode::default())
+}
+
+/// Like [open_database], where `typing` says what statements do with the
+/// parts that the PostgreSQL typer can't type.
+pub fn open_database_with_typing(
+    path: &str,
+    vfs: Option<&str>,
+    flags: turso_core::OpenFlags,
+    opts: turso_core::DatabaseOpts,
+    typing: TypingMode,
+) -> crate::Result<(Arc<dyn turso_core::IO>, Arc<turso_core::Database>)> {
     let io = match vfs {
         Some(vfs) => turso_core::Database::io_for_vfs(vfs)?,
         None => turso_core::Database::io_for_path(path)?,
     };
-    let db = open_database_with_io(io.clone(), path, flags, opts)?;
+    let db = open_with_typing(io.clone(), path, flags, opts, typing)?;
     Ok((io, db))
 }
 
@@ -108,6 +120,16 @@ pub fn open_database_with_io(
     flags: turso_core::OpenFlags,
     opts: turso_core::DatabaseOpts,
 ) -> crate::Result<Arc<turso_core::Database>> {
+    open_with_typing(io, path, flags, opts, TypingMode::default())
+}
+
+fn open_with_typing(
+    io: Arc<dyn turso_core::IO>,
+    path: &str,
+    flags: turso_core::OpenFlags,
+    opts: turso_core::DatabaseOpts,
+    typing: TypingMode,
+) -> crate::Result<Arc<turso_core::Database>> {
     let is_empty =
         turso_core::is_memory_like(path) || io.open_file(path, flags, true)?.size()? == 0;
     if !is_empty {
@@ -115,7 +137,7 @@ pub fn open_database_with_io(
     }
     let file = io.open_file(path, flags, true)?;
     let db_file = Arc::new(turso_core::storage::database::DatabaseFile::new(file));
-    let options = turso_core::OpenOptions::new(Arc::new(PostgresDialect))
+    let options = turso_core::OpenOptions::new(Arc::new(PostgresDialect::with_typing(typing)))
         .storage(db_file)
         .flags(flags)
         .db_opts(opts.with_mvcc(true));
@@ -149,7 +171,7 @@ fn refuse_a_file_with_tables_in_no_schema(
     let db = turso_core::Database::open(
         io.clone(),
         path,
-        turso_core::OpenOptions::new(Arc::new(PostgresDialect))
+        turso_core::OpenOptions::new(Arc::new(PostgresDialect::default()))
             .flags(flags | turso_core::OpenFlags::ReadOnly)
             .db_opts(opts.with_mvcc(false)),
     )?;
@@ -1991,7 +2013,7 @@ fn class_name_is_taken(conn: &Arc<Connection>, namespace: &Qualifier, name: &str
 /// neither an aggregate nor a window function. The lookup order is core's:
 /// the dialect's functions, then the registered ones.
 fn is_scalar_function(conn: &Arc<Connection>, name: &str) -> bool {
-    match PostgresDialect.resolve_function(name, 0) {
+    match PostgresDialect::default().resolve_function(name, 0) {
         Ok(Some(Func::Agg(_) | Func::Window(_))) => false,
         Ok(Some(_)) => true,
         Ok(None) => {
@@ -3318,7 +3340,7 @@ mod tests {
         let file = io
             .open_file(":memory:", turso_core::OpenFlags::default(), true)
             .unwrap();
-        let options = OpenOptions::new(Arc::new(PostgresDialect))
+        let options = OpenOptions::new(Arc::new(PostgresDialect::default()))
             .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
                 file,
             )))
@@ -3406,7 +3428,7 @@ mod tests {
         let db = Database::open(
             Arc::new(MemoryIO::new()),
             ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect))
+            OpenOptions::new(Arc::new(PostgresDialect::default()))
                 .db_opts(DatabaseOpts::new().with_views(true)),
         )
         .unwrap();
@@ -3506,7 +3528,7 @@ mod tests {
         let db = Database::open(
             Arc::new(MemoryIO::new()),
             ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect)),
+            OpenOptions::new(Arc::new(PostgresDialect::default())),
         )
         .unwrap();
         db.connect(turso_core::ConnectOpts::new(SessionRole::Superuser))

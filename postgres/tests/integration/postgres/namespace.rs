@@ -289,7 +289,7 @@ fn open_without_mvcc(path: &Path) -> Arc<Connection> {
     let file = io
         .open_file(path, turso_core::OpenFlags::default(), true)
         .unwrap();
-    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
         .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
             file,
         )))
@@ -319,7 +319,7 @@ fn open_through_the_engine(path: &Path, mvcc: bool) -> Arc<Connection> {
     let db = turso_core::Database::open(
         Arc::new(turso_core::PlatformIO::new().unwrap()),
         path.to_str().unwrap(),
-        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .db_opts(turso_core::DatabaseOpts::new().with_mvcc(mvcc)),
     )
     .unwrap();

@@ -6,15 +6,21 @@ use crate::catalog::Catalog;
 /// never means PostgreSQL rejects the expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unsupported {
-    /// A node kind the typer has no rule for.
-    Node,
+    /// A node kind the typer has no rule for: the name of the kind of
+    /// expression, operator or constant.
+    Node(&'static str),
     /// A column the engine has no type for.
     ColumnType,
     /// A type name with no pg_type row, or with a modifier or array dimensions.
     TypeName,
-    /// No operator matches the operand types exactly. PostgreSQL then picks
-    /// among candidates (oper_select_candidate); the typer doesn't yet.
-    NoExactOperator,
+    /// No operator `name` matches the operand types `left` and `right` (pg_type
+    /// oids) exactly. PostgreSQL then picks among candidates
+    /// (oper_select_candidate); the typer doesn't yet.
+    NoExactOperator {
+        name: &'static str,
+        left: Option<u32>,
+        right: u32,
+    },
     /// A cast pg_cast doesn't list, or whose function takes more than one
     /// argument.
     Cast,
@@ -107,13 +113,13 @@ impl Typer<'_> {
             // PostgreSQL has no node for parentheses.
             ast::Expr::Parenthesized(items) if items.len() == 1 => self.typed(&items[0]),
             ast::Expr::Binary(left, op, right) => {
-                let name = binary_operator_name(op).ok_or(Unsupported::Node)?;
+                let name = binary_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
                 let left = self.typed(left)?;
                 let right = self.typed(right)?;
                 self.operator(name, Some(left), right)
             }
             ast::Expr::Unary(op, operand) => {
-                let name = prefix_operator_name(op).ok_or(Unsupported::Node)?;
+                let name = prefix_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
                 let operand = self.typed(operand)?;
                 self.operator(name, None, operand)
             }
@@ -125,7 +131,8 @@ impl Typer<'_> {
                 let operand = self.typed(operand)?;
                 self.cast(operand, target)
             }
-            _ => Err(Unsupported::Node),
+            ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into())),
+            _ => Err(Unsupported::Node(expr.into())),
         }
     }
 
@@ -133,14 +140,18 @@ impl Typer<'_> {
     /// and left_oper in parse_oper.c), as a call of its function (make_op).
     fn operator(
         &self,
-        name: &str,
+        name: &'static str,
         left: Option<(ast::Expr, DialectType)>,
         right: (ast::Expr, DialectType),
     ) -> Result<(ast::Expr, DialectType), Unsupported> {
-        let row = self
-            .catalog
-            .operator(name, left.as_ref().map(|(_, ty)| ty.id.0), right.1.id.0)
-            .ok_or(Unsupported::NoExactOperator)?;
+        let left_type = left.as_ref().map(|(_, ty)| ty.id.0);
+        let row = self.catalog.operator(name, left_type, right.1.id.0).ok_or(
+            Unsupported::NoExactOperator {
+                name,
+                left: left_type,
+                right: right.1.id.0,
+            },
+        )?;
         let args = left.into_iter().chain([right]).map(|(expr, _)| expr);
         self.call(row.function, args.collect(), row.result)
     }
@@ -270,7 +281,7 @@ fn integer_constant_type(text: &str) -> Result<&'static str, Unsupported> {
     match text.parse::<i64>() {
         Ok(value) if i32::try_from(value).is_ok() => Ok("int4"),
         Ok(_) => Ok("int8"),
-        Err(_) => Err(Unsupported::Node),
+        Err(_) => Err(Unsupported::Node("Numeric")),
     }
 }
 

@@ -9,7 +9,7 @@ mod run;
 use generator::Generator;
 use live_pg::LivePg;
 use run::{skip_where_the_parser_differs, Answer, Expected, Run};
-use turso_pg::{Connection, DatabaseOpts, OpenFlags};
+use turso_pg::{Connection, DatabaseOpts, OpenFlags, TypingMode};
 
 #[test]
 fn result_column_types_agree_with_postgres() {
@@ -21,9 +21,16 @@ fn result_column_types_agree_with_postgres() {
         .expect("the timeout is set");
     let mut run = Run::from_env("type_differential");
     let mut generator = Generator::new(run.seed, run.wrong_args, true);
-    let (_io, db) =
-        turso_pg::open_database(":memory:", None, OpenFlags::default(), DatabaseOpts::new())
-            .expect("the database opens");
+    // Strict typing refuses what the typer can't type, so every PostgreSQL
+    // type that tursopg gives comes from the typer.
+    let (_io, db) = turso_pg::open_database_with_typing(
+        ":memory:",
+        None,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        TypingMode::Strict,
+    )
+    .expect("the database opens");
     let tursopg = Connection::connect(&db).expect("the connection opens");
     // Both databases get the same table, so it has only the column types that
     // tursopg can create.
@@ -79,7 +86,7 @@ fn ask_postgres(pg: &LivePg, select: &str) -> Expected {
 fn ask_tursopg(tursopg: &Connection, pg: &LivePg, select: &str) -> Answer {
     let statement = match tursopg.prepare(select) {
         Ok(statement) => statement,
-        Err(error) => return Answer::Error(error.to_string()),
+        Err(error) => return answer_of_error(error.to_string()),
     };
     let info = match statement.get_column_type_info(0) {
         Ok(info) => info,
@@ -94,4 +101,16 @@ fn ask_tursopg(tursopg: &Connection, pg: &LivePg, select: &str) -> Answer {
         .format_type(oid)
         .expect("PostgreSQL names every pg_type oid");
     Answer::Type(format!("{oid} {name}"))
+}
+
+/// The answer for a statement that fails with `message`: a refusal of the
+/// typer, with its reason, or another error.
+fn answer_of_error(message: String) -> Answer {
+    let refusal = message
+        .split_once("that the PostgreSQL typer can't type (")
+        .and_then(|(_, rest)| rest.rsplit_once(") is not supported"));
+    match refusal {
+        Some((reason, _)) => Answer::Refused(reason.to_string()),
+        None => Answer::Error(message),
+    }
 }

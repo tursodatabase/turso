@@ -1,9 +1,18 @@
-use turso_pg::{Connection, DatabaseOpts, OpenFlags};
+use turso_pg::{Connection, DatabaseOpts, OpenFlags, TypingMode};
 
 fn connect() -> Connection {
-    let (_io, db) =
-        turso_pg::open_database(":memory:", None, OpenFlags::default(), DatabaseOpts::new())
-            .unwrap();
+    connect_with(TypingMode::Fallback)
+}
+
+fn connect_with(typing: TypingMode) -> Connection {
+    let (_io, db) = turso_pg::open_database_with_typing(
+        ":memory:",
+        None,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        typing,
+    )
+    .unwrap();
     let conn = Connection::connect(&db).unwrap();
     conn.execute("CREATE TABLE t (n int4)").unwrap();
     conn
@@ -226,4 +235,28 @@ fn typed_strict_call_turns_an_outer_join_into_an_inner_join() {
         !program.iter().any(|insn| insn.starts_with("NullRow")),
         "{program:#?}"
     );
+}
+
+/// Strict typing refuses a statement with a part that the typer can't type,
+/// and says which part. Fallback typing runs the same statement with the
+/// hand-written rules.
+#[test]
+fn strict_typing_refuses_a_part_that_the_typer_cant_type() {
+    let strict = connect_with(TypingMode::Strict);
+    let fallback = connect();
+    for conn in [&strict, &fallback] {
+        conn.execute("CREATE TABLE u (m numeric(10, 2))").unwrap();
+    }
+    assert_typed(&strict, "SELECT n::int4 * 2 FROM t");
+    for (sql, part) in [
+        // The typer has no rule for ||.
+        ("SELECT n || 'a' FROM t", "(Node(\"Concat\"))"),
+        // A column with a type modifier has no type.
+        ("INSERT INTO u VALUES (1)", "(Assignment)"),
+    ] {
+        let error = strict.execute(sql).expect_err(sql);
+        assert_eq!(error.sqlstate, "0A000", "{sql}: {error:?}");
+        assert!(error.to_string().contains(part), "{sql}: {error}");
+        fallback.execute(sql).unwrap();
+    }
 }

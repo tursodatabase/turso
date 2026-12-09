@@ -22,6 +22,11 @@ pub trait DialectTyping {
     /// dialect wrote.
     fn function(&self, function: ast::FunctionId) -> FunctionInfo;
 
+    /// Called where the engine's rules are about to type a part of a statement
+    /// that this dialect did not type. Returns an error to refuse the
+    /// statement, or Ok to let the engine's rules run.
+    fn untyped(&self, part: Untyped) -> Result<()>;
+
     /// The type the dialect assigns to the declared type `name` (written
     /// without parameters), or None.
     // FIXME(pg-catalog): exists only because columns store a type name.
@@ -66,4 +71,26 @@ pub enum Volatility {
     Stable,
     /// Not even for two calls in one statement.
     Volatile,
+}
+
+/// A part of a statement that the dialect did not type, which the engine's
+/// rules would type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Untyped {
+    /// A column of a compound SELECT or of a VALUES list that has an input
+    /// with no dialect type.
+    SetInput,
+    /// A VALUES list that is a part of a compound SELECT.
+    ValuesInCompound,
+    /// Inputs of these two types, which the dialect gives no common type.
+    CommonType(ast::DialectType, ast::DialectType),
+    /// A conversion that the dialect doesn't make.
+    Conversion {
+        from: ast::DialectType,
+        to: ast::DialectType,
+        context: CastContext,
+    },
+    /// A value stored in a column, when the value or the column has no
+    /// dialect type.
+    Assignment,
 }

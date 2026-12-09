@@ -103,6 +103,11 @@ impl DialectTyping for SqliteDialect {
         unreachable!("SqliteDialect writes no typed calls")
     }
 
+    // SQLite has no dialect types, so the engine's rules type every part.
+    fn untyped(&self, _part: turso_core::dialect::Untyped) -> Result<()> {
+        Ok(())
+    }
+
     fn declared_type(&self, _name: &str) -> Option<ast::DialectType> {
         None
     }
