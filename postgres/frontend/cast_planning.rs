@@ -598,7 +598,7 @@ fn cast_rule(ty: &TypeRef, place: NamePlace) -> Result<CastRule> {
         return Ok(CastRule::Engine);
     }
     let (cast_type, name) = match &ty.identity {
-        // FIXME(pg-catalog): The engine casts a type made by CREATE TYPE or CREATE DOMAIN by its own rules, where PostgreSQL casts an enum, in an assignment or implicit context, only to or from the same enum and the string types, and a domain as its base type. Core already gives a CAST and an assignment the type a domain is based on; the check of a column DEFAULT still gets the domain. pg_type rows for these types, with typtype and typbasetype, let this lookup decide them.
+        // FIXME(pg-catalog): The engine casts a type made by CREATE TYPE or CREATE DOMAIN by its own rules, where PostgreSQL casts an enum, in an assignment or implicit context, only to or from the same enum and the string types, and a domain as its base type. Core already gives a CAST, an assignment, a column DEFAULT and the DEFAULT of a domain the type a domain is based on. pg_type rows for these types, with typtype and typbasetype, let this lookup decide them.
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => return Ok(CastRule::Engine),
         TypeIdentity::Registered(type_def) => (
             registered_cast_type(type_def.stored_name()),

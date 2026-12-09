@@ -1284,26 +1284,6 @@ pub(crate) fn column_modifiers(column: &crate::schema::Column) -> Vec<ast::Expr>
         .collect()
 }
 
-/// The type written as `name`, with `array_dimensions` dimensions and the
-/// modifiers `modifiers`: the registered type of that name when the schema has
-/// one.
-pub(crate) fn type_ref_of_name(
-    name: &str,
-    array_dimensions: u32,
-    modifiers: Vec<ast::Expr>,
-    schema: &Schema,
-) -> TypeRef {
-    let identity = match schema.get_type_def_unchecked(name) {
-        Some(type_def) => TypeIdentity::Registered(Arc::clone(type_def)),
-        None => TypeIdentity::Name(name.to_string()),
-    };
-    TypeRef {
-        identity,
-        array_dimensions,
-        modifiers,
-    }
-}
-
 /// The type that a cast to the type written as `name` converts a value to: a
 /// domain casts as the type it is based on, as a domain is a value of that
 /// type in a cast source too (see [dialect_cast_source]). The checks of the
@@ -1335,6 +1315,26 @@ pub(crate) fn cast_target_of_name(
         None => TypeIdentity::Name(resolved.primitive.clone()),
     };
     Ok(TypeRef { identity, ..target })
+}
+
+/// The type written as `name`, with `array_dimensions` dimensions and the
+/// modifiers `modifiers`: the registered type of that name when the schema has
+/// one.
+pub(crate) fn type_ref_of_name(
+    name: &str,
+    array_dimensions: u32,
+    modifiers: Vec<ast::Expr>,
+    schema: &Schema,
+) -> TypeRef {
+    let identity = match schema.get_type_def_unchecked(name) {
+        Some(type_def) => TypeIdentity::Registered(Arc::clone(type_def)),
+        None => TypeIdentity::Name(name.to_string()),
+    };
+    TypeRef {
+        identity,
+        array_dimensions,
+        modifiers,
+    }
 }
 
 fn common_of_types(types: impl Iterator<Item = ExprType>, schema: &Schema) -> ExprType {

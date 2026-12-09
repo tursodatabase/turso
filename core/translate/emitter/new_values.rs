@@ -309,7 +309,14 @@ pub(crate) fn element_assignment_cast(
     column: &Column,
     resolver: &Resolver,
 ) -> Result<Option<ast::Expr>> {
-    cast_on_assignment(value, &|| CastSource::Untyped, column, 0, resolver)
+    cast_on_assignment(
+        value,
+        &|| CastSource::Untyped,
+        column,
+        0,
+        DomainTarget::Domain,
+        resolver,
+    )
 }
 
 /// `value` converted to the type of `column` as the dialect does a cast on
@@ -321,7 +328,26 @@ pub(crate) fn assignment_cast(
     column: &Column,
     resolver: &Resolver,
 ) -> Result<Option<ast::Expr>> {
-    cast_on_assignment(value, source, column, column.array_dimensions(), resolver)
+    cast_on_assignment(
+        value,
+        source,
+        column,
+        column.array_dimensions(),
+        DomainTarget::BaseType,
+        resolver,
+    )
+}
+
+/// The type that a cast on assignment to a column of a domain converts to.
+#[derive(Clone, Copy)]
+enum DomainTarget {
+    /// The type the domain is based on, as PostgreSQL casts a value that a
+    /// domain takes.
+    BaseType,
+    /// The domain itself, which leaves the value to the rules of the engine.
+    /// An element of an array value is already in the stored form of the base
+    /// type, which a cast from text to the base type cannot read.
+    Domain,
 }
 
 #[turso_macros::funnel(id = "input-conversion")]
@@ -330,6 +356,7 @@ fn cast_on_assignment(
     source: &dyn Fn() -> CastSource,
     column: &Column,
     array_dimensions: u32,
+    domain_target: DomainTarget,
     resolver: &Resolver,
 ) -> Result<Option<ast::Expr>> {
     if column.ty_str.is_empty() {
@@ -338,12 +365,21 @@ fn cast_on_assignment(
     if let Some(converted) = dialect_assignment_cast(value, source, column, resolver)? {
         return Ok(Some(converted));
     }
-    let target = crate::translate::expr::expr_type::cast_target_of_name(
-        &column.ty_str,
-        array_dimensions,
-        crate::translate::expr::expr_type::column_modifiers(column),
-        resolver.schema(),
-    )?;
+    let modifiers = crate::translate::expr::expr_type::column_modifiers(column);
+    let target = match domain_target {
+        DomainTarget::BaseType => crate::translate::expr::expr_type::cast_target_of_name(
+            &column.ty_str,
+            array_dimensions,
+            modifiers,
+            resolver.schema(),
+        )?,
+        DomainTarget::Domain => crate::translate::expr::expr_type::type_ref_of_name(
+            &column.ty_str,
+            array_dimensions,
+            modifiers,
+            resolver.schema(),
+        ),
+    };
     let applied =
         resolver
             .catalog
