@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
-use turso_core::{Connection, ConnectionHooks, SavepointMemo};
+use turso_core::{Connection, ConnectionHooks, IsolationLevel, SavepointMemo};
+use turso_pg_parser::translator::IsolationLevelError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
@@ -183,6 +184,8 @@ pub(crate) struct SettingValues {
     search_path: Setting<Option<Vec<String>>>,
     /// The role set with SET ROLE, or `None` for the session's login role.
     role: Setting<Option<SetRole>>,
+    /// The `default_transaction_isolation` parameter.
+    default_isolation: Setting<IsolationLevel>,
     /// Custom parameters, by ascii-lowercase name. Also contains the `search_path` as the user entered it.
     named: HashMap<String, Setting<Option<String>>>,
     /// whether this struct contains any LOCAL values
@@ -203,10 +206,12 @@ pub(crate) struct SetRole {
 struct CoreValues {
     search_path: Option<Vec<String>>,
     role: Option<RoleId>,
+    default_isolation: IsolationLevel,
 }
 
 impl CoreValues {
     fn apply(self, conn: &Connection) {
+        conn.set_default_transaction_isolation(self.default_isolation);
         conn.set_search_path(self.search_path);
         conn.set_current_role(self.role.unwrap_or_else(|| conn.session_role()));
     }
@@ -261,6 +266,11 @@ impl ConnectionSettings {
 
     pub(crate) fn set_role(&mut self, role: Option<SetRole>, scope: SettingScope) {
         self.current.role.set(role, scope);
+        self.current.has_transaction_values |= scope == SettingScope::Transaction;
+    }
+
+    pub(crate) fn set_default_isolation(&mut self, level: IsolationLevel, scope: SettingScope) {
+        self.current.default_isolation.set(level, scope);
         self.current.has_transaction_values |= scope == SettingScope::Transaction;
     }
 
@@ -336,12 +346,14 @@ impl SettingValues {
         CoreValues {
             search_path: self.search_path.current().clone(),
             role: self.role.current().as_ref().map(|role| role.id),
+            default_isolation: *self.default_isolation.current(),
         }
     }
 
     fn restore(&mut self, mut saved: SettingValues) {
         self.search_path = saved.search_path;
         self.role = saved.role;
+        self.default_isolation = saved.default_isolation;
         self.has_transaction_values = saved.has_transaction_values;
         for (name, setting) in &mut self.named {
             *setting = saved.named.remove(name).unwrap_or_default();
@@ -351,6 +363,7 @@ impl SettingValues {
     fn end_transaction(&mut self) {
         self.search_path.end_transaction();
         self.role.end_transaction();
+        self.default_isolation.end_transaction();
         for setting in self.named.values_mut() {
             setting.end_transaction();
         }
@@ -384,6 +397,8 @@ pub(crate) enum ConfigParameter {
     SearchPath,
     Role,
     ApplicationName,
+    DefaultTransactionIsolation,
+    TransactionIsolation,
     Fixed(&'static FixedParameter),
 }
 
@@ -399,6 +414,10 @@ pub(crate) fn find_parameter(name: &str) -> Option<Parameter<'_>> {
         ConfigParameter::Role
     } else if name.eq_ignore_ascii_case("application_name") {
         ConfigParameter::ApplicationName
+    } else if name.eq_ignore_ascii_case("default_transaction_isolation") {
+        ConfigParameter::DefaultTransactionIsolation
+    } else if name.eq_ignore_ascii_case("transaction_isolation") {
+        ConfigParameter::TransactionIsolation
     } else if let Some(parameter) = FIXED_PARAMETERS
         .iter()
         .find(|parameter| parameter.name.eq_ignore_ascii_case(name))
@@ -426,6 +445,28 @@ impl ConfigParameter {
                 });
                 Ok(value.unwrap_or_default().to_owned())
             }
+            Self::DefaultTransactionIsolation => {
+                let level = isolation_level(self.name(), value)?;
+                crate::session::session_state(conn)?.mutate(conn, |settings| {
+                    settings.set_default_isolation(level, scope)
+                });
+                conn.set_default_transaction_isolation(level);
+                Ok(pg_isolation_name(level).to_owned())
+            }
+            Self::TransactionIsolation => {
+                // PostgreSQL gives this parameter GUC_NO_RESET.
+                if value.is_none() {
+                    return Err(crate::error::sqlstate_error(
+                        turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
+                        format!("parameter \"{}\" cannot be reset", self.name()),
+                        None,
+                    ));
+                }
+                let level = isolation_level(self.name(), value)?;
+                // Only REPEATABLE READ passes, and that is the level of every transaction
+                // in PostgreSQL mode, so there is nothing to tell core.
+                Ok(pg_isolation_name(level).to_owned())
+            }
             Self::Fixed(parameter) => {
                 if let Some(value) = value {
                     parameter.validate(value)?;
@@ -447,6 +488,16 @@ impl ConfigParameter {
                 .context::<PgSessionState>()
                 .and_then(|state| state.setting(self.name()))
                 .unwrap_or_default(),
+            Self::DefaultTransactionIsolation => {
+                pg_isolation_name(conn.default_transaction_isolation()).to_owned()
+            }
+            // A PostgreSQL statement outside a transaction block runs at the default level.
+            Self::TransactionIsolation if conn.get_auto_commit() => {
+                pg_isolation_name(conn.default_transaction_isolation()).to_owned()
+            }
+            Self::TransactionIsolation => {
+                pg_isolation_name(conn.transaction_isolation()).to_owned()
+            }
             Self::Fixed(parameter) => parameter.value.to_owned(),
         }
     }
@@ -456,6 +507,8 @@ impl ConfigParameter {
             Self::SearchPath => "search_path",
             Self::Role => "role",
             Self::ApplicationName => "application_name",
+            Self::DefaultTransactionIsolation => "default_transaction_isolation",
+            Self::TransactionIsolation => "transaction_isolation",
             Self::Fixed(parameter) => parameter.name,
         }
     }
@@ -468,6 +521,38 @@ impl ConfigParameter {
                 ..
             })
         )
+    }
+}
+
+/// The level `value` names. `None` (RESET, DEFAULT) selects REPEATABLE READ,
+/// the level Turso runs every transaction at today.
+fn isolation_level(
+    name: &str,
+    value: Option<&str>,
+) -> turso_core::Result<turso_core::IsolationLevel> {
+    let Some(value) = value else {
+        return Ok(IsolationLevel::Snapshot);
+    };
+    match turso_pg_parser::translator::check_isolation_level(value) {
+        Ok(()) => Ok(IsolationLevel::Snapshot),
+        Err(IsolationLevelError::NotSupported) => Err(crate::error::sqlstate_error_with_hint(
+            turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("{name} '{value}' is not supported"),
+            "Turso transactions are snapshot isolation, i.e. REPEATABLE READ.",
+        )),
+        Err(IsolationLevelError::Invalid) => Err(crate::error::sqlstate_error(
+            turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("invalid value for parameter \"{name}\": \"{value}\""),
+            None,
+        )),
+    }
+}
+
+/// The PostgreSQL name of `level`. PostgreSQL implements REPEATABLE READ as snapshot isolation.
+fn pg_isolation_name(level: IsolationLevel) -> &'static str {
+    match level {
+        IsolationLevel::Snapshot => "repeatable read",
+        IsolationLevel::Serializable => "serializable",
     }
 }
 
