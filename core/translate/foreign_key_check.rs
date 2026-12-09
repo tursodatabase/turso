@@ -156,8 +156,10 @@ pub(crate) fn emit_check_of_child(
                 conversions: KeyConversions::new(
                     resolver,
                     database_id,
-                    (table, &item.child_pos),
-                    (parent_tbl, parent_pos),
+                    table,
+                    &item.child_pos,
+                    parent_tbl,
+                    parent_pos,
                 )?,
             },
         })?;
