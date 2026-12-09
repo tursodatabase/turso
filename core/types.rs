@@ -1929,18 +1929,20 @@ mod immutable_record {
             values(self.get_payload())
         }
 
-        /// Decodes all values, like `get_values`, without a heap allocation for
-        /// a record with at most 8 values.
+        /// Decodes all values into `values`, like `get_values`, without a heap
+        /// allocation for a record with at most 8 values. The caller gives the
+        /// vector because it has 200 bytes: a returned vector was copied out of
+        /// this function and then out of the `Result`.
         #[inline]
-        pub fn get_values_inline(&self) -> Result<InlineValues<'_>> {
-            let mut values = InlineValues::new();
+        pub fn get_values_inline<'b>(&'b self, values: &mut InlineValues<'b>) -> Result<()> {
+            values.clear();
             for value in iter(self.get_payload())? {
                 let value = value?;
                 // A failed allocation for a longer record is an error, as in `values`.
                 values.try_reserve(1).map_err(|_| LimboError::OutOfMemory)?;
                 values.push(value);
             }
-            Ok(values)
+            Ok(())
         }
 
         pub fn get_two_values(
@@ -4534,7 +4536,8 @@ mod tests {
                 .unwrap();
             let record = create_record(values);
             let record_ref = ImmutableRecordRef::from_bin_record(record.get_payload());
-            let inline = record_ref.get_values_inline().unwrap();
+            let mut inline = InlineValues::new();
+            record_ref.get_values_inline(&mut inline).unwrap();
             assert_eq!(
                 inline.as_slice(),
                 record_ref.get_values().unwrap().as_slice()
@@ -4546,7 +4549,9 @@ mod tests {
         let corrupt = [3u8, 1, 33, 7, b'a', b'b'];
         let record_ref = ImmutableRecordRef::from_bin_record(&corrupt);
         assert!(record_ref.get_values().is_err());
-        assert!(record_ref.get_values_inline().is_err());
+        assert!(record_ref
+            .get_values_inline(&mut InlineValues::new())
+            .is_err());
     }
 
     pub fn compare_immutable_for_testing(

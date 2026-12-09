@@ -17,8 +17,8 @@ use crate::sync::atomic::Ordering as AtomicOrdering;
 use crate::sync::Arc;
 use crate::translate::plan::IterationDirection;
 use crate::types::{
-    compare_immutable, IOCompletions, IOResult, ImmutableRecord, IndexInfo, SeekKey, SeekOp,
-    SeekResult, Value, ValueRef,
+    compare_immutable, IOCompletions, IOResult, ImmutableRecord, IndexInfo, InlineValues, SeekKey,
+    SeekOp, SeekResult, Value, ValueRef,
 };
 use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, CursorWorkRef};
 use crate::vdbe::Register;
@@ -144,14 +144,18 @@ fn current_pos_is_only_row_of_seek_key(
         (RowKey::Record(current), SeekKey::IndexKey(target), MvccCursorType::Index(index_info)) => {
             // This is the check of `seek_key_names_one_row`. The seek key is decoded once
             // for both checks, because each seek with an equality operator comes here.
-            let target_values = target.get_values_inline()?;
-            index_key_matches_at_most_one_row(&target_values, index_info)
-                && compare_immutable(
+            let mut target_values = InlineValues::new();
+            target.get_values_inline(&mut target_values)?;
+            index_key_matches_at_most_one_row(&target_values, index_info) && {
+                let mut current_values = InlineValues::new();
+                current.key.get_values_inline(&mut current_values)?;
+                compare_immutable(
                     target_values.iter(),
-                    current.key.get_values_inline()?.iter(),
+                    current_values.iter(),
                     &index_info.key_info[..target.column_count()],
                 )
                 .is_eq()
+            }
         }
         _ => false,
     })
@@ -162,7 +166,9 @@ fn seek_key_names_one_row(seek_key: &SeekKey<'_>, mv_cursor_type: &MvccCursorTyp
     Ok(match (seek_key, mv_cursor_type) {
         (SeekKey::TableRowId(_), MvccCursorType::Table) => true,
         (SeekKey::IndexKey(key), MvccCursorType::Index(index_info)) => {
-            index_key_matches_at_most_one_row(&key.get_values_inline()?, index_info)
+            let mut values = InlineValues::new();
+            key.get_values_inline(&mut values)?;
+            index_key_matches_at_most_one_row(&values, index_info)
         }
         _ => false,
     })
