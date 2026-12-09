@@ -21,14 +21,14 @@ use turso_core::{
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
     schema::{
-        BTreeTable, GeneratedType, IndexColumn, Schema, Sequence, Table, UniqueSet,
-        AUTOINCREMENT_SEQ_PREFIX,
+        BTreeTable, CheckConstraint, ForeignKey, GeneratedType, IndexColumn, Schema, Sequence,
+        Table, UniqueSet, AUTOINCREMENT_SEQ_PREFIX,
     },
     security::policy::RowPolicy,
     security::roles::RoleId,
-    text_array_literal, walk_expr_mut, Connection, Dialect, DialectChecks, DialectTyping, Func,
-    IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register, Result, ScalarFunc,
-    Statement, Value, WalkControl, MAIN_DB_ID,
+    text_array_literal, walk_expr, walk_expr_mut, Connection, Dialect, DialectChecks,
+    DialectTyping, Func, IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register,
+    Result, ScalarFunc, Statement, Value, WalkControl, MAIN_DB_ID,
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
@@ -3553,275 +3553,166 @@ impl SnapshotRows for PgConstraintTable {
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
         let schema = conn.current_schema();
-        let mut rows = Vec::new();
-
-        let tables = user_tables_sorted(&schema);
         let tbl_oid_map = table_oid_map(&schema);
         let indexes = catalog_indexes(conn, &schema);
-        let mut constraint_oid = CONSTRAINT_OID_START;
 
-        for (namespace, table_name, table) in &tables {
-            let btree = match table.as_ref() {
-                Table::BTree(bt) => bt,
-                _ => continue,
-            };
-            let table_oid = tbl_oid_map
-                .get(&(*namespace, (*table_name).to_string()))
-                .copied()
-                .unwrap_or(0);
-
-            let connamespace = namespace_oid(&schema, *namespace);
-            let table_name = btree.name.as_str();
-            if btree.get_rowid_alias_column().is_some() {
-                let index = indexes
-                    .iter()
-                    .find(|index| index.table_oid == table_oid && index.primary)
-                    .expect("rowid primary keys have a catalog index");
-                let conname = index.name.clone();
-                let conkey: String = btree
-                    .primary_key_columns
-                    .iter()
-                    .map(|(name, _)| {
-                        btree
-                            .get_column(name)
-                            .map(|(pos, _)| (pos + 1).to_string())
-                            .unwrap_or_else(|| "0".to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let contype: &'static str = ConstraintKind::PrimaryKey.into();
-                rows.push(vec![
-                    Value::from_i64(constraint_oid),
-                    Value::build_text(conname),
-                    Value::from_i64(connamespace),
-                    Value::build_text(contype),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::from_i64(1),
-                    Value::from_i64(table_oid),
-                    Value::from_i64(0),
-                    Value::from_i64(index.oid),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::from_i64(1),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::build_text(conkey),
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                    Value::Null,
-                ]);
-                constraint_oid += 1;
-            }
-
-            // PK / UNIQUE constraints from unique_sets
-            for us in &btree.unique_sets {
-                let primary = unique_set_is_primary_key(btree, us);
-                let contype = if primary {
-                    ConstraintKind::PrimaryKey
-                } else {
-                    ConstraintKind::Unique
-                };
-                let col_names: Vec<&str> = us.columns.iter().map(|c| c.name.as_str()).collect();
-
-                // Build conkey: space-separated 1-based attnums
-                let conkey: String = col_names
-                    .iter()
-                    .map(|name| {
-                        btree
-                            .get_column(name)
-                            .map(|(pos, _)| (pos + 1).to_string())
-                            .unwrap_or_else(|| "0".to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-
-                let positions: Vec<usize> = col_names
-                    .iter()
-                    .map(|name| btree.get_column(name).expect("constraint columns exist").0)
-                    .collect();
-                let index = indexes
-                    .iter()
-                    .find(|index| {
-                        index.table_oid == table_oid
-                            && index.unique
-                            && index.for_constraint
-                            && index.where_clause.is_none()
-                            && index
-                                .columns
-                                .iter()
-                                .all(|column| column.expression.is_none())
-                            && index.primary == primary
-                            && index
-                                .columns
-                                .iter()
-                                .map(|column| column.position)
-                                .eq(positions.iter().copied())
-                    })
-                    .expect("unique constraints have a catalog index");
-                let conindid = index.oid;
-                let conname = index.name.clone();
-
-                let contype: &'static str = contype.into();
-                rows.push(vec![
-                    Value::from_i64(constraint_oid), // oid
-                    Value::build_text(conname),      // conname
-                    Value::from_i64(connamespace),   // connamespace
-                    Value::build_text(contype),      // contype
-                    Value::from_i64(0),              // condeferrable
-                    Value::from_i64(0),              // condeferred
-                    Value::from_i64(1),              // convalidated
-                    Value::from_i64(table_oid),      // conrelid
-                    Value::from_i64(0),              // contypid
-                    Value::from_i64(conindid),       // conindid
-                    Value::from_i64(0),              // conparentid
-                    Value::from_i64(0),              // confrelid
-                    Value::Null,                     // confupdtype
-                    Value::Null,                     // confdeltype
-                    Value::Null,                     // confmatchtype
-                    Value::from_i64(1),              // conislocal
-                    Value::from_i64(0),              // coninhcount
-                    Value::from_i64(0),              // connoinherit
-                    Value::build_text(conkey),       // conkey
-                    Value::Null,                     // confkey
-                    Value::Null,                     // conpfeqop
-                    Value::Null,                     // conppeqop
-                    Value::Null,                     // conffeqop
-                    Value::Null,                     // conexclop
-                    Value::Null,                     // conbin
-                ]);
-                constraint_oid += 1;
-            }
-
-            // FK constraints from foreign_keys
-            for fk in &btree.foreign_keys {
-                let conname = fk.constraint_name.clone().unwrap_or_else(|| {
-                    crate::error::default_fk_constraint_name(table_name, &fk.child_columns)
-                });
-
-                let conkey: String = fk
-                    .child_columns
-                    .iter()
-                    .map(|name| {
-                        btree
-                            .get_column(name)
-                            .map(|(pos, _)| (pos + 1).to_string())
-                            .unwrap_or_else(|| "0".to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-
-                let confrelid = tbl_oid_map
-                    .get(&(fk.parent_namespace, fk.parent_table.key()))
+        catalog_constraints(&schema)
+            .map(|constraint| {
+                let table = constraint.table;
+                let table_name = table.name.as_str();
+                // table_oid_map has the names of the tables as
+                // Table::legacy_name gives them.
+                let table_oid = tbl_oid_map
+                    .get(&(constraint.namespace, table.name.key()))
                     .copied()
                     .unwrap_or(0);
-
-                let confkey: String = fk
-                    .parent_columns
-                    .iter()
-                    .map(|name| {
-                        schema
-                            .get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-                            .and_then(|parent_bt| {
-                                parent_bt
-                                    .get_column(name)
-                                    .map(|(pos, _)| (pos + 1).to_string())
+                let (conname, kind, conindid, conkey) = match constraint.source {
+                    ConstraintSource::RowidPrimaryKey => {
+                        let index = indexes
+                            .iter()
+                            .find(|index| index.table_oid == table_oid && index.primary)
+                            .expect("rowid primary keys have a catalog index");
+                        let conkey = column_numbers_text(
+                            Some(table),
+                            table
+                                .primary_key_columns
+                                .iter()
+                                .map(|(name, _)| name.as_str()),
+                        );
+                        (
+                            index.name.clone(),
+                            ConstraintKind::PrimaryKey,
+                            index.oid,
+                            Some(conkey),
+                        )
+                    }
+                    ConstraintSource::Unique(us) => {
+                        let primary = unique_set_is_primary_key(table, us);
+                        let conkey = column_numbers_text(
+                            Some(table),
+                            us.columns.iter().map(|c| c.name.as_str()),
+                        );
+                        let positions: Vec<usize> = us
+                            .columns
+                            .iter()
+                            .map(|c| {
+                                table
+                                    .get_column(&c.name)
+                                    .expect("constraint columns exist")
+                                    .0
                             })
-                            .unwrap_or_else(|| "0".to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-
-                let contype: &'static str = ConstraintKind::ForeignKey.into();
-                rows.push(vec![
-                    Value::from_i64(constraint_oid),                   // oid
-                    Value::build_text(conname),                        // conname
-                    Value::from_i64(connamespace),                     // connamespace
-                    Value::build_text(contype),                        // contype
-                    Value::from_i64(i64::from(fk.deferred)),           // condeferrable
-                    Value::from_i64(i64::from(fk.deferred)),           // condeferred
-                    Value::from_i64(1),                                // convalidated
-                    Value::from_i64(table_oid),                        // conrelid
-                    Value::from_i64(0),                                // contypid
-                    Value::from_i64(0),                                // conindid
-                    Value::from_i64(0),                                // conparentid
-                    Value::from_i64(confrelid),                        // confrelid
-                    Value::build_text(ref_act_to_char(&fk.on_update)), // confupdtype
-                    Value::build_text(ref_act_to_char(&fk.on_delete)), // confdeltype
-                    Value::build_text("s"),                            // confmatchtype (simple)
-                    Value::from_i64(1),                                // conislocal
-                    Value::from_i64(0),                                // coninhcount
-                    Value::from_i64(0),                                // connoinherit
-                    Value::build_text(conkey),                         // conkey
-                    Value::build_text(confkey),                        // confkey
-                    Value::Null,                                       // conpfeqop
-                    Value::Null,                                       // conppeqop
-                    Value::Null,                                       // conffeqop
-                    Value::Null,                                       // conexclop
-                    Value::Null,                                       // conbin
-                ]);
-                constraint_oid += 1;
-            }
-
-            // CHECK constraints from check_constraints
-            for chk in &btree.check_constraints {
-                let conname = chk
-                    .name
-                    .clone()
-                    .unwrap_or_else(|| format!("{table_name}_check"));
-
-                let conkey = chk
-                    .column
-                    .as_ref()
-                    .and_then(|col_name| {
-                        btree
-                            .get_column(col_name)
-                            .map(|(pos, _)| (pos + 1).to_string())
-                    })
-                    .unwrap_or_default();
-
-                let contype: &'static str = ConstraintKind::Check.into();
-                rows.push(vec![
-                    Value::from_i64(constraint_oid), // oid
-                    Value::build_text(conname),      // conname
-                    Value::from_i64(connamespace),   // connamespace
-                    Value::build_text(contype),      // contype
-                    Value::from_i64(0),              // condeferrable
-                    Value::from_i64(0),              // condeferred
-                    Value::from_i64(1),              // convalidated
-                    Value::from_i64(table_oid),      // conrelid
-                    Value::from_i64(0),              // contypid
-                    Value::from_i64(0),              // conindid
-                    Value::from_i64(0),              // conparentid
-                    Value::from_i64(0),              // confrelid
-                    Value::Null,                     // confupdtype
-                    Value::Null,                     // confdeltype
-                    Value::Null,                     // confmatchtype
-                    Value::from_i64(1),              // conislocal
-                    Value::from_i64(0),              // coninhcount
-                    Value::from_i64(0),              // connoinherit
-                    if conkey.is_empty() {
-                        Value::Null
-                    } else {
-                        Value::build_text(conkey)
-                    }, // conkey
-                    Value::Null,                     // confkey
-                    Value::Null,                     // conpfeqop
-                    Value::Null,                     // conppeqop
-                    Value::Null,                     // conffeqop
-                    Value::Null,                     // conexclop
-                    Value::build_text(check_condition_text(conn, &chk.expr, btree)), // conbin
-                ]);
-                constraint_oid += 1;
-            }
-        }
-        rows
+                            .collect();
+                        let index = indexes
+                            .iter()
+                            .find(|index| {
+                                index.table_oid == table_oid
+                                    && index.unique
+                                    && index.for_constraint
+                                    && index.where_clause.is_none()
+                                    && index
+                                        .columns
+                                        .iter()
+                                        .all(|column| column.expression.is_none())
+                                    && index.primary == primary
+                                    && index
+                                        .columns
+                                        .iter()
+                                        .map(|column| column.position)
+                                        .eq(positions.iter().copied())
+                            })
+                            .expect("unique constraints have a catalog index");
+                        let kind = if primary {
+                            ConstraintKind::PrimaryKey
+                        } else {
+                            ConstraintKind::Unique
+                        };
+                        (index.name.clone(), kind, index.oid, Some(conkey))
+                    }
+                    ConstraintSource::ForeignKey(fk) => {
+                        let conname = fk.constraint_name.clone().unwrap_or_else(|| {
+                            crate::error::default_fk_constraint_name(table_name, &fk.child_columns)
+                        });
+                        let conkey = column_numbers_text(
+                            Some(table),
+                            fk.child_columns.iter().map(String::as_str),
+                        );
+                        (conname, ConstraintKind::ForeignKey, 0, Some(conkey))
+                    }
+                    ConstraintSource::Check(chk) => {
+                        let conname = chk
+                            .name
+                            .clone()
+                            .unwrap_or_else(|| format!("{table_name}_check"));
+                        let conkey = check_column_numbers_text(&chk.expr, table);
+                        (conname, ConstraintKind::Check, 0, conkey)
+                    }
+                };
+                let foreign_key = match constraint.source {
+                    ConstraintSource::ForeignKey(fk) => Some(fk),
+                    _ => None,
+                };
+                let confrelid = foreign_key.map_or(0, |fk| {
+                    tbl_oid_map
+                        .get(&(fk.parent_namespace, fk.parent_table.key()))
+                        .copied()
+                        .unwrap_or(0)
+                });
+                let confkey = foreign_key.map(|fk| {
+                    let parent =
+                        schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
+                    column_numbers_text(
+                        parent.as_deref(),
+                        referenced_columns(fk, parent.as_deref()),
+                    )
+                });
+                let conbin = match constraint.source {
+                    ConstraintSource::Check(chk) => {
+                        Some(check_condition_text(conn, &chk.expr, table))
+                    }
+                    _ => None,
+                };
+                let deferred = i64::from(foreign_key.is_some_and(|fk| fk.deferred));
+                let (confupdtype, confdeltype, confmatchtype) = match foreign_key {
+                    Some(fk) => (
+                        Value::build_text(ref_act_to_char(&fk.on_update)),
+                        Value::build_text(ref_act_to_char(&fk.on_delete)),
+                        // MATCH SIMPLE
+                        Value::build_text("s"),
+                    ),
+                    None => (Value::Null, Value::Null, Value::Null),
+                };
+                let text_or_null =
+                    |text: Option<String>| text.map_or(Value::Null, Value::build_text);
+                let contype: &'static str = kind.into();
+                vec![
+                    Value::from_i64(constraint.oid),                               // oid
+                    Value::build_text(conname),                                    // conname
+                    Value::from_i64(namespace_oid(&schema, constraint.namespace)), // connamespace
+                    Value::build_text(contype),                                    // contype
+                    Value::from_i64(deferred),                                     // condeferrable
+                    Value::from_i64(deferred),                                     // condeferred
+                    Value::from_i64(1),                                            // convalidated
+                    Value::from_i64(table_oid),                                    // conrelid
+                    Value::from_i64(0),                                            // contypid
+                    Value::from_i64(conindid),                                     // conindid
+                    Value::from_i64(0),                                            // conparentid
+                    Value::from_i64(confrelid),                                    // confrelid
+                    confupdtype,                                                   // confupdtype
+                    confdeltype,                                                   // confdeltype
+                    confmatchtype,                                                 // confmatchtype
+                    Value::from_i64(1),                                            // conislocal
+                    Value::from_i64(0),                                            // coninhcount
+                    Value::from_i64(0),                                            // connoinherit
+                    text_or_null(conkey),                                          // conkey
+                    text_or_null(confkey),                                         // confkey
+                    Value::Null,                                                   // conpfeqop
+                    Value::Null,                                                   // conppeqop
+                    Value::Null,                                                   // conffeqop
+                    Value::Null,                                                   // conexclop
+                    text_or_null(conbin),                                          // conbin
+                ]
+            })
+            .collect()
     }
 }
 
@@ -3874,22 +3765,15 @@ impl SnapshotRows for PgAttrdefTable {
         let schema = conn.current_schema();
         let mut rows = Vec::new();
 
-        let tables = user_tables_sorted(&schema);
-        let tbl_oid_map = table_oid_map(&schema);
-
         // OID counter for pg_attrdef rows — start after constraint OIDs
         // Use a high base to avoid collisions
         let mut attrdef_oid: i64 = 50000;
 
-        for (namespace, table_name, table) in &tables {
+        for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
             let btree = match table.as_ref() {
                 Table::BTree(bt) => bt,
                 _ => continue,
             };
-            let table_oid = tbl_oid_map
-                .get(&(*namespace, (*table_name).to_string()))
-                .copied()
-                .unwrap_or(0);
 
             for (col_idx, col) in btree.columns().iter().enumerate() {
                 if col.identity.is_some() {
@@ -5689,121 +5573,243 @@ fn ref_act_to_sql(code: &str) -> &'static str {
 }
 
 /// Look up a constraint by OID and return its definition string.
-/// Uses the same OID assignment as [PgConstraintTable].
 pub(crate) fn pg_get_constraintdef(conn: &Connection, target_oid: i64) -> Option<String> {
     let schema = conn.current_schema();
-    let tables = user_tables_sorted(&schema);
-    let mut constraint_oid = CONSTRAINT_OID_START;
-
-    for (_, _, table) in &tables {
-        let btree = match table.as_ref() {
-            Table::BTree(bt) => bt,
-            _ => continue,
-        };
-
-        if btree.get_rowid_alias_column().is_some() {
-            if constraint_oid == target_oid {
-                let cols: Vec<String> = btree
+    let constraint =
+        catalog_constraints(&schema).find(|constraint| constraint.oid == target_oid)?;
+    let btree = constraint.table;
+    let declared_column_list = |names: &mut dyn Iterator<Item = &str>| {
+        names
+            .map(|name| {
+                let (_, column) = btree.get_column(name).expect("constraint columns exist");
+                quote_identifier(
+                    column
+                        .name
+                        .as_deref()
+                        .expect("constraint columns have names"),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let def = match constraint.source {
+        ConstraintSource::RowidPrimaryKey => format!(
+            "PRIMARY KEY ({})",
+            declared_column_list(
+                &mut btree
                     .primary_key_columns
                     .iter()
-                    .map(|(name, _)| {
-                        let (_, column) =
-                            btree.get_column(name).expect("primary key columns exist");
-                        quote_identifier(
-                            column
-                                .name
-                                .as_deref()
-                                .expect("primary key columns have names"),
-                        )
-                    })
-                    .collect();
-                return Some(format!("PRIMARY KEY ({})", cols.join(", ")));
-            }
-            constraint_oid += 1;
+                    .map(|(name, _)| name.as_str())
+            )
+        ),
+        ConstraintSource::Unique(us) => {
+            let kw = if unique_set_is_primary_key(btree, us) {
+                "PRIMARY KEY"
+            } else {
+                "UNIQUE"
+            };
+            let col_names =
+                declared_column_list(&mut us.columns.iter().map(|column| column.name.as_str()));
+            format!("{kw} ({col_names})")
         }
+        ConstraintSource::ForeignKey(fk) => {
+            let parent = schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
+            let child_cols =
+                constraint_column_list(Some(btree), fk.child_columns.iter().map(String::as_str));
+            let parent_cols = constraint_column_list(
+                parent.as_deref(),
+                referenced_columns(fk, parent.as_deref()),
+            );
+            let parent_name =
+                relation_name(conn, &schema, fk.parent_namespace, &fk.parent_table.key());
+            let mut def =
+                format!("FOREIGN KEY ({child_cols}) REFERENCES {parent_name}({parent_cols})");
+            let on_update = ref_act_to_char(&fk.on_update);
+            let on_delete = ref_act_to_char(&fk.on_delete);
+            if on_update != "a" {
+                def.push_str(&format!(" ON UPDATE {}", ref_act_to_sql(on_update)));
+            }
+            if on_delete != "a" {
+                def.push_str(&format!(" ON DELETE {}", ref_act_to_sql(on_delete)));
+            }
+            def
+        }
+        ConstraintSource::Check(chk) => {
+            format!("CHECK ({})", check_condition_text(conn, &chk.expr, btree))
+        }
+    };
+    Some(def)
+}
 
-        // PK / UNIQUE from unique_sets
-        for us in &btree.unique_sets {
-            if constraint_oid == target_oid {
-                let col_names: Vec<String> = us
-                    .columns
-                    .iter()
-                    .map(|column| {
-                        let (_, column) = btree
-                            .get_column(&column.name)
-                            .expect("constraint columns exist");
-                        quote_identifier(
-                            column
-                                .name
-                                .as_deref()
-                                .expect("constraint columns have names"),
-                        )
-                    })
-                    .collect();
-                let kw = if unique_set_is_primary_key(btree, us) {
-                    "PRIMARY KEY"
-                } else {
-                    "UNIQUE"
-                };
-                return Some(format!("{kw} ({})", col_names.join(", ")));
-            }
-            constraint_oid += 1;
-        }
+/// A constraint that pg_constraint lists.
+struct CatalogConstraint<'a> {
+    /// The oid of the constraint in pg_constraint, pg_depend and
+    /// pg_get_constraintdef.
+    oid: i64,
+    /// The namespace of the table of the constraint.
+    namespace: NamespaceId,
+    /// The table of the constraint.
+    table: &'a Arc<BTreeTable>,
+    source: ConstraintSource<'a>,
+}
 
-        // FK constraints
-        for fk in &btree.foreign_keys {
-            if constraint_oid == target_oid {
-                let parent = schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str());
-                let child_cols = constraint_column_list(
-                    Some(btree),
-                    fk.child_columns.iter().map(String::as_str),
-                );
-                let parent_cols = if fk.parent_columns.is_empty() {
-                    parent.as_ref().map_or_else(String::new, |parent| {
-                        constraint_column_list(
-                            Some(parent),
-                            parent
-                                .primary_key_columns
-                                .iter()
-                                .map(|(name, _)| name.as_str()),
-                        )
-                    })
-                } else {
-                    constraint_column_list(
-                        parent.as_deref(),
-                        fk.parent_columns.iter().map(String::as_str),
-                    )
-                };
-                let parent_name =
-                    relation_name(conn, &schema, fk.parent_namespace, &fk.parent_table.key());
-                let mut def =
-                    format!("FOREIGN KEY ({child_cols}) REFERENCES {parent_name}({parent_cols})");
-                let on_update = ref_act_to_char(&fk.on_update);
-                let on_delete = ref_act_to_char(&fk.on_delete);
-                if on_update != "a" {
-                    def.push_str(&format!(" ON UPDATE {}", ref_act_to_sql(on_update)));
-                }
-                if on_delete != "a" {
-                    def.push_str(&format!(" ON DELETE {}", ref_act_to_sql(on_delete)));
-                }
-                return Some(def);
-            }
-            constraint_oid += 1;
-        }
+/// The part of a table's schema that a constraint comes from.
+#[derive(Clone, Copy)]
+enum ConstraintSource<'a> {
+    /// The primary key of a table whose primary key is the rowid.
+    RowidPrimaryKey,
+    /// A PRIMARY KEY or UNIQUE constraint.
+    Unique(&'a UniqueSet),
+    ForeignKey(&'a ForeignKey),
+    Check(&'a CheckConstraint),
+}
 
-        // CHECK constraints
-        for chk in &btree.check_constraints {
-            if constraint_oid == target_oid {
-                return Some(format!(
-                    "CHECK ({})",
-                    check_condition_text(conn, &chk.expr, btree)
-                ));
-            }
-            constraint_oid += 1;
-        }
+/// The constraints of the user tables. The order gives each constraint its
+/// oid, from `CONSTRAINT_OID_START` up: the tables in the order of
+/// [`user_tables_sorted`], and for each table the primary key of a rowid
+/// table, then its unique sets, its foreign keys and its checks.
+fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstraint<'_>> {
+    user_tables_sorted(schema)
+        .into_iter()
+        .filter_map(|(namespace, _, table)| match table.as_ref() {
+            Table::BTree(btree) => Some((namespace, btree)),
+            _ => None,
+        })
+        .flat_map(|(namespace, table)| {
+            let rowid_primary_key = table
+                .get_rowid_alias_column()
+                .map(|_| ConstraintSource::RowidPrimaryKey);
+            rowid_primary_key
+                .into_iter()
+                .chain(table.unique_sets.iter().map(ConstraintSource::Unique))
+                .chain(
+                    table
+                        .foreign_keys
+                        .iter()
+                        .map(|fk| ConstraintSource::ForeignKey(fk)),
+                )
+                .chain(table.check_constraints.iter().map(ConstraintSource::Check))
+                .map(move |source| (namespace, table, source))
+        })
+        .zip(CONSTRAINT_OID_START..)
+        .map(|((namespace, table, source), oid)| CatalogConstraint {
+            oid,
+            namespace,
+            table,
+            source,
+        })
+}
+
+/// The names of the parent columns that foreign key `fk` references: the
+/// columns its REFERENCES clause names, or the primary key of `parent` when
+/// the clause names none. With no `parent` and no named columns, the list is
+/// empty.
+fn referenced_columns<'a>(fk: &'a ForeignKey, parent: Option<&'a BTreeTable>) -> Vec<&'a str> {
+    if fk.parent_columns.is_empty() {
+        parent.map_or_else(Vec::new, |parent| {
+            parent
+                .primary_key_columns
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect()
+        })
+    } else {
+        fk.parent_columns.iter().map(String::as_str).collect()
     }
+}
 
-    None
+/// The 1-based numbers of the columns `names` of `table`, separated by
+/// spaces, as pg_constraint's conkey and confkey show them. A column that
+/// `table` does not have, or any column when there is no `table`, is 0.
+fn column_numbers_text<'a>(
+    table: Option<&BTreeTable>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> String {
+    names
+        .into_iter()
+        .map(|name| {
+            table
+                .and_then(|table| table.get_column(name))
+                .map(|(pos, _)| (pos + 1).to_string())
+                .unwrap_or_else(|| "0".to_string())
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The conkey of a CHECK constraint with expression `expr` on `table`: the
+/// 1-based numbers of the columns that `expr` uses, each once, in the order
+/// that they first appear, separated by spaces. None when `expr` uses no
+/// column. PostgreSQL's StoreRelCheck sets conkey this way, so a CHECK
+/// written on one column but that uses others lists them all.
+/// `turso_core::schema::collect_column_dependencies_of_expr` does not fit:
+/// it returns a set, which loses the order of first use.
+fn check_column_numbers_text(expr: &ast::Expr, table: &BTreeTable) -> Option<String> {
+    let mut numbers = Vec::new();
+    push_check_column_numbers(expr, table, &mut numbers);
+    (!numbers.is_empty()).then(|| numbers.join(" "))
+}
+
+/// Adds to `numbers` the 1-based number of each column of `table` that
+/// `expr` uses and that `numbers` does not hold yet, in the order in which
+/// PostgreSQL's analyzed expression tree holds them.
+fn push_check_column_numbers(expr: &ast::Expr, table: &BTreeTable, numbers: &mut Vec<String>) {
+    // FIXME(pg-catalog): PostgreSQL's make_row_comparison_op turns a row =
+    // or <>, and make_row_distinct_op a row IS [NOT] DISTINCT FROM, into one
+    // comparison per pair of fields. transformAExprIn does the same for each
+    // row of an IN list. So the tree holds the columns pair by pair, and
+    // conkey follows that order. A row <, <=, > or >= stays a RowCompareExpr
+    // with the rows as written, and a row in a pair stays one record. An
+    // expression tree with PostgreSQL types would give this order directly.
+    let push_pairs = |lhs: &ast::Expr, rhs: &ast::Expr, numbers: &mut Vec<String>| {
+        let (ast::Expr::Parenthesized(lhs), ast::Expr::Parenthesized(rhs)) = (lhs, rhs) else {
+            return false;
+        };
+        if lhs.len() < 2 || lhs.len() != rhs.len() {
+            return false;
+        }
+        for (lhs, rhs) in lhs.iter().zip(rhs) {
+            push_check_column_numbers(lhs, table, numbers);
+            push_check_column_numbers(rhs, table, numbers);
+        }
+        true
+    };
+    walk_expr(expr, &mut |expr| {
+        match expr {
+            ast::Expr::Id(name)
+            | ast::Expr::Qualified(_, name)
+            | ast::Expr::DoublyQualified(_, _, name) => {
+                if let Some((pos, _)) = table.get_column(name.as_str()) {
+                    let number = (pos + 1).to_string();
+                    if !numbers.contains(&number) {
+                        numbers.push(number);
+                    }
+                }
+            }
+            ast::Expr::Binary(
+                lhs,
+                ast::Operator::Equals
+                | ast::Operator::NotEquals
+                | ast::Operator::Is
+                | ast::Operator::IsNot,
+                rhs,
+            ) if push_pairs(lhs, rhs, numbers) => return Ok(WalkControl::SkipChildren),
+            ast::Expr::InList { lhs, rhs, .. }
+                if matches!(&**lhs, ast::Expr::Parenthesized(fields) if fields.len() > 1) =>
+            {
+                for row in rhs {
+                    if !push_pairs(lhs, row, numbers) {
+                        push_check_column_numbers(lhs, table, numbers);
+                        push_check_column_numbers(row, table, numbers);
+                    }
+                }
+                return Ok(WalkControl::SkipChildren);
+            }
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("collecting the columns of a CHECK expression does not fail");
 }
 
 /// The name of relation `name` of `namespace` as PostgreSQL writes it in
