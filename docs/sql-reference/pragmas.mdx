@@ -341,7 +341,9 @@ Auto-vacuum is experimental: setting a mode other than `none` fails with
 unless the database was opened with the `--experimental-autovacuum` flag. Writing
 `none` is always allowed, and unrecognized names or numbers are treated as `none`.
 The `incremental` mode can be set but is not supported yet: the next write fails with
-`Incremental auto-vacuum is not supported`.
+`Incremental auto-vacuum is not supported`. `PRAGMA journal_mode = mvcc` on a database
+in `incremental` mode fails with the same error before it writes anything, and the
+database stays in WAL mode.
 
 Like SQLite, the mode is fixed once page 1 of the database file exists: setting the
 pragma after the database has been initialized is silently ignored. Opening a database
