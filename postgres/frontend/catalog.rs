@@ -1429,8 +1429,16 @@ pub(crate) fn builtin_catalog_columns(
                 .as_deref()
                 .and_then(|c| crate::catalog_table::declared_column_type(name, c));
             if let Some(ty) = declared {
-                column.ty_str = ty.to_string();
-                column.written_ty_str = None;
+                // The dialect reads the declared type as it reads the type
+                // of a column of a table, so `"char"` and `INTEGER[]` get
+                // the type name and the array dimensions of such a column.
+                let typed = PostgresDialect::default()
+                    .parse_table_sql(&format!("CREATE TABLE t (c {ty})"), 0)
+                    .expect("a declared type of a catalog column is valid");
+                let typed = &typed.columns()[0];
+                column.ty_str.clone_from(&typed.ty_str);
+                column.written_ty_str.clone_from(&typed.written_ty_str);
+                column.set_array_dimensions(typed.array_dimensions());
             }
             column
         })
@@ -2944,11 +2952,11 @@ fn catalog_policies<'a>(conn: &Connection, schema: &'a Schema) -> Vec<CatalogPol
         let Some(table) = schema.get_btree_table(class.relnamespace, &class.relname) else {
             continue;
         };
-        // A condition the printer cannot print as pg_get_expr does is shown
-        // as CREATE POLICY wrote it, which PostgreSQL also reads.
         let condition_text = |condition: &Option<ast::Expr>, written: &Option<String>| {
-            let condition = condition.as_ref()?;
-            crate::deparse::condition_text(conn, condition, &table).or_else(|| written.clone())
+            let (condition, written) = (condition.as_ref()?, written.as_ref()?);
+            Some(crate::policies::condition_text(
+                conn, condition, written, &table,
+            ))
         };
         for (details, policy) in class.relpolicies.iter() {
             policies.push(CatalogPolicy {

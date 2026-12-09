@@ -308,3 +308,36 @@ test pg-policies-follows-renamed-and-dropped-tables {
 expect {
     pp_renamed_8|kept|(id = 1)
 }
+
+test pg-policy-columns-have-the-types-of-postgres {
+    SELECT attname, atttypid::regtype FROM pg_attribute
+    WHERE attrelid = 'pg_policy'::regclass AND attname IN ('polname', 'polcmd', 'polpermissive')
+    ORDER BY attnum;
+}
+expect {
+    polname|name
+    polcmd|"char"
+    polpermissive|boolean
+}
+
+# PostgreSQL gives polroles the type oid[]. tursopg has no oid[] type.
+@compat-gap "type:oid[]"
+test pg-policy-polroles-is-an-array-of-oids {
+    SELECT atttypid::regtype FROM pg_attribute
+    WHERE attrelid = 'pg_policy'::regclass AND attname = 'polroles';
+}
+expect {
+    oid[]
+}
+expect @tursopg {
+    integer[]
+}
+
+test pg-get-expr-prints-a-policy-condition-without-its-relation {
+    CREATE TABLE rc_docs_types (a int);
+    CREATE POLICY q ON rc_docs_types USING (current_user = 'x');
+    SELECT pg_get_expr(polqual, 0), pg_get_expr(polqual, polrelid) FROM pg_policy WHERE polname = 'q';
+}
+expect {
+    (CURRENT_USER = 'x'::name)|(CURRENT_USER = 'x'::name)
+}
