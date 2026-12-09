@@ -196,7 +196,8 @@ fn compare(left: ast::Expr, op: ast::Operator, right: ast::Expr) -> ast::Expr {
 }
 
 /// A comparison of the btree family integer_ops records its btree strategy
-/// (pg_amop.amopstrategy). `<>` has no btree strategy.
+/// (pg_amop.amopstrategy). `<>` has none, and records the negation of its
+/// negator `=`.
 #[test]
 fn a_btree_comparison_records_the_comparison_it_makes() {
     let (expr, ty_of) = typed(
@@ -223,7 +224,7 @@ fn a_btree_comparison_records_the_comparison_it_makes() {
         matches!(
             expr,
             ast::Expr::TypedCall {
-                comparison: None,
+                comparison: Some(ast::Operator::NotEquals),
                 ..
             }
         ),

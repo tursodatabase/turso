@@ -104,14 +104,14 @@ pub(super) fn operator_arity(has_left: bool) -> FunctionArity {
 /// Runs an operator on its operands, which `read` takes from the arguments
 /// (`None` for a value that is not of the type `expected`, such as "an
 /// integer"). A NULL operand gives NULL. `run` gets the left operand, which a
-/// prefix operator does not have, and the right one.
-pub(super) fn evaluate<T: Copy>(
+/// prefix operator does not have, and the right one, and gives the result.
+pub(super) fn evaluate<T: Copy, R>(
     name: &str,
     args: &[Register],
     expected: &str,
     read: impl Fn(&Value) -> Option<T>,
-    run: impl FnOnce(Option<T>, T) -> Result<T>,
-) -> Result<Option<T>> {
+    run: impl FnOnce(Option<T>, T) -> Result<R>,
+) -> Result<Option<R>> {
     let mut operands = Vec::with_capacity(args.len());
     for arg in args {
         match arg.get_value() {

@@ -378,3 +378,15 @@ fn or_of_typed_equalities_becomes_an_in_list() {
         "{sql}: {program:#?}"
     );
 }
+
+/// A typed `<>` records `!=`, the negation of its negator `=`, so EXISTS with
+/// it becomes a semi-join: a nested loop with no subroutine for the subquery.
+#[test]
+fn exists_with_a_typed_not_equals_becomes_a_semi_join() {
+    let sql = "SELECT n FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.m <> t.n)";
+    let program = plan_with_indexes(sql);
+    assert!(
+        !program.iter().any(|insn| insn.starts_with("BeginSubrtn")),
+        "{sql}: {program:#?}"
+    );
+}
