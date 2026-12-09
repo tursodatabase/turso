@@ -8706,23 +8706,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> usize {
         let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
         let lwm = self.sample_gc_lwm();
-        let mut referenced_tx_ids = HashSet::default();
 
-        let dropped = self.gc_table_row_versions(
-            lwm,
-            ckpt_max,
-            &mut referenced_tx_ids,
-            remove_empty_slots,
-            reader_mark_floor,
-        ) + self.gc_index_row_versions(
-            lwm,
-            ckpt_max,
-            &mut referenced_tx_ids,
-            remove_empty_slots,
-            reader_mark_floor,
-        );
+        let dropped =
+            self.gc_table_row_versions(lwm, ckpt_max, remove_empty_slots, reader_mark_floor)
+                + self.gc_index_row_versions(lwm, ckpt_max, remove_empty_slots, reader_mark_floor);
         self.dec_live_version_count_approx(dropped);
-        let pruned_finalized = self.prune_finalized_tx_states(&referenced_tx_ids);
+        let pruned_finalized = self.prune_finalized_tx_states();
 
         tracing::trace!(
             "drop_unused_row_versions() -> dropped {dropped}, pruned_finalized={pruned_finalized}, txs: {}, finalized_tx_states: {}, rows: {}",
@@ -8737,7 +8726,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         &self,
         lwm: u64,
         ckpt_max: u64,
-        referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
         reader_mark_floor: WalPos,
     ) -> usize {
@@ -8763,7 +8751,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             let mut versions = entry.value().write();
             dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
-            Self::collect_referenced_txids(&versions, referenced_tx_ids);
             if remove_empty_slots && versions.is_empty() {
                 entry.remove();
             }
@@ -8775,7 +8762,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         &self,
         lwm: u64,
         ckpt_max: u64,
-        referenced_tx_ids: &mut HashSet<TxID>,
         remove_empty_slots: bool,
         reader_mark_floor: WalPos,
     ) -> usize {
@@ -8803,7 +8789,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 next_inner_entry = inner_entry.next();
                 let mut versions = inner_entry.value().write();
                 dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
-                Self::collect_referenced_txids(&versions, referenced_tx_ids);
                 if remove_empty_slots && versions.is_empty() {
                     self.bump_index_rows_epoch();
                     // Inner key only — the outer per-index map stays (bounded by index count).
@@ -8814,18 +8799,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         dropped
     }
 
-    fn collect_referenced_txids(versions: &[RowVersion], referenced_tx_ids: &mut HashSet<TxID>) {
-        for version in versions {
-            if let Some(TxTimestampOrID::TxID(tx_id)) = version.begin() {
-                referenced_tx_ids.insert(tx_id);
-            }
-            if let Some(TxTimestampOrID::TxID(tx_id)) = version.end() {
-                referenced_tx_ids.insert(tx_id);
-            }
-        }
-    }
-
-    fn prune_finalized_tx_states(&self, referenced_tx_ids: &HashSet<TxID>) -> usize {
+    fn prune_finalized_tx_states(&self) -> usize {
         if self.finalized_tx_states.is_empty() {
             return 0;
         }
@@ -8836,7 +8810,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .filter_map(|entry| {
                 let tx_id = *entry.key();
                 let still_retiring = self.txs.contains_key(&tx_id);
-                (!referenced_tx_ids.contains(&tx_id) && !still_retiring).then_some(tx_id)
+                (!still_retiring).then_some(tx_id)
             })
             .collect();
 
