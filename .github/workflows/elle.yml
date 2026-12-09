@@ -36,7 +36,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [default, mvcc, mvcc-passive]
+        mode: [default, mvcc, mvcc-passive, mvcc-serializable]
         elle_model: [list-append, rw-register]
     steps:
       - uses: actions/checkout@v4
@@ -89,6 +89,9 @@ jobs:
             # threshold so passive checkpoints actually fire during the run.
             MVCC_FLAG="$MVCC_FLAG --enable-experimental-mvcc-passive-checkpoint --mvcc-checkpoint-threshold 1024"
           fi
+          if [ "${{ matrix.mode }}" = "mvcc-serializable" ]; then
+            MVCC_FLAG="$MVCC_FLAG --transaction-isolation serializable"
+          fi
           ./target/debug/turso_whopper \
             --elle ${{ matrix.elle_model }} \
             --elle-output elle-history.edn \
@@ -129,10 +132,12 @@ jobs:
           echo "History file: $(pwd)/elle-history.edn"
           echo "History size: $(wc -l < elle-history.edn) events"
           echo ""
+          # MVCC gives snapshot isolation, except in mvcc-serializable mode, where the
+          # BEGIN CONCURRENT transactions are SERIALIZABLE.
           CONSISTENCY_FLAG="--consistency-models serializable"
-          if [ "${{ matrix.mode }}" != "default" ]; then
-            CONSISTENCY_FLAG="--consistency-models snapshot-isolation"
-          fi
+          case "${{ matrix.mode }}" in
+            mvcc | mvcc-passive) CONSISTENCY_FLAG="--consistency-models snapshot-isolation" ;;
+          esac
           java -jar "$ELLE_JAR" --model ${{ matrix.elle_model }} $CONSISTENCY_FLAG --verbose --directory elle-results elle-history.edn
 
       - name: Upload Elle results
