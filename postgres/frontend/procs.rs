@@ -155,6 +155,9 @@ pub(crate) const PROCS: &[Proc] = procs![
     (3058, "concat", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[2276], 25, "text_concat"),
     (3059, "concat_ws", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_concat_ws"),
     (3179, "cardinality", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[2277], 23, "array_cardinality"),
+    (3461, "make_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1114, "make_timestamp"),
+    (3462, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1184, "make_timestamptz"),
+    (3463, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701, 25], 1184, "make_timestamptz_at_timezone"),
     (3538, "string_agg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25, 25], 25, "aggregate_dummy"),
     (3539, "format", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_format"),
     (3540, "format", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[25], 25, "text_format_nv"),
@@ -193,7 +196,17 @@ const NATIVE_SOURCES: &[&str] = &[
 
 /// The `prosrc` of the functions that the frontend implements under that
 /// name, and that the resolver chooses the row of.
-const RESOLVED_SOURCES: &[&str] = &["date_finite", "timestamp_finite", "interval_finite"];
+const RESOLVED_SOURCES: &[&str] = &[
+    "date_finite",
+    "timestamp_finite",
+    "interval_finite",
+    "make_timestamp",
+    "make_timestamptz",
+    "make_timestamptz_at_timezone",
+];
+
+/// The `prosrc` of the resolved rows that the frontend does not implement.
+pub(crate) const UNIMPLEMENTED_SOURCES: &[&str] = &["make_timestamptz_at_timezone"];
 
 /// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of
 /// any row of `pg_proc`, so that PostgreSQL has no function of that name.
@@ -278,9 +291,16 @@ mod tests {
     }
 
     #[test]
-    fn the_sources_of_a_resolved_function_are_internal_names() {
+    fn the_source_of_a_resolved_function_is_an_internal_name_or_its_own_name() {
         for source in RESOLVED_SOURCES {
-            assert!(is_internal_name(source), "{source} is a name in pg_proc");
+            let row = PROCS
+                .iter()
+                .find(|proc| proc.source == *source)
+                .expect("a resolved source is the source of a row");
+            assert!(
+                is_internal_name(source) || row.name == *source,
+                "{source} is the name of another function in pg_proc"
+            );
         }
         assert!(!is_internal_name("isfinite"));
     }

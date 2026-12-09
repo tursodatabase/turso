@@ -11,10 +11,12 @@ use crate::dialect::{
 };
 use crate::function::Deterministic;
 use crate::schema::{OperatorArg, OperatorSignature, BINARY_OPERATORS, PREFIX_OPERATORS};
+use crate::translate::expr::binding::is_window_function_call;
 use crate::translate::expr::expr_type::{
     dialect_operand_type, same_type_def, sqlite_operand_type, type_of, without_wrappers,
     BuiltinType, ColumnCustomType, ExprType, TypeEnv,
 };
+use crate::translate::select::aggregate_call_name;
 
 /// The operators that only the dialect decides: the signatures of a custom type
 /// have none for them, so the engine runs them unless the dialect chooses a
@@ -100,7 +102,7 @@ pub(crate) fn read_literal_operands(
     }
     let context = ExprContext::new(tables, resolver);
     let dialect = resolver.catalog.dialect.as_ref();
-    walk_expr_mut_post(expr, &mut |expr: &mut ast::Expr| -> Result<()> {
+    walk_outside_aggregates(expr, resolver, &mut |expr: &mut ast::Expr| -> Result<()> {
         let cast_to = if let ast::Expr::FunctionCall {
             name,
             args,
@@ -154,6 +156,26 @@ pub(crate) fn read_literal_operands(
         Ok(())
     })?;
     Ok(())
+}
+
+/// Walks `expr` with each sub-expression before the expression that holds it,
+/// except the parts of an aggregate or window call, which the query listed with
+/// the dialect's choices already applied.
+#[turso_macros::trace_stack]
+fn walk_outside_aggregates<F>(
+    expr: &mut ast::Expr,
+    resolver: &Resolver<'_>,
+    func: &mut F,
+) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    if aggregate_call_name(expr, resolver).is_none() && !is_window_function_call(expr, resolver) {
+        for_each_child_mut(expr, &mut |child| {
+            walk_outside_aggregates(child, resolver, func)
+        })?;
+    }
+    func(expr)
 }
 
 /// Casts each result of a CASE to the type the dialect chose for the CASE.

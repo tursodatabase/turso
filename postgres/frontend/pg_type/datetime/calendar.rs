@@ -173,6 +173,20 @@ fn split_time(time: i64) -> (i32, i32, i32, i32) {
     (hour as i32, min as i32, sec as i32, fsec as i32)
 }
 
+/// `float_time_overflows`: the hour and minute are in range, the seconds are
+/// not NaN, and the whole time is at most 24:00:00.
+pub(super) fn float_time_overflows(hour: i32, min: i32, sec: f64) -> bool {
+    if !(0..=HOURS_PER_DAY).contains(&hour) || !(0..SECS_PER_MINUTE).contains(&min) || sec.is_nan()
+    {
+        return true;
+    }
+    let micros = (sec * USECS_PER_SEC as f64).round_ties_even();
+    if !(0.0..=(SECS_PER_MINUTE as i64 * USECS_PER_SEC) as f64).contains(&micros) {
+        return true;
+    }
+    ((i64::from(hour) * 60 + i64::from(min)) * 60 * USECS_PER_SEC) + micros as i64 > USECS_PER_DAY
+}
+
 /// `time_overflows`: every field is in range and the whole time is at most
 /// 24:00:00.
 pub(super) fn time_overflows(hour: i32, min: i32, sec: i32, fsec: i32) -> bool {

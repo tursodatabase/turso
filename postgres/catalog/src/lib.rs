@@ -62,7 +62,7 @@ mod text_out;
 pub use builtin_catalog::{
     BuiltinCatalog, BuiltinRows, CatalogTable, ObjectCatalog, RowObject, RowSink,
 };
-pub use float_out::{float4_text, float8_text, float_numeric_text};
+pub use float_out::{float4_text, float8_text, float_numeric_text, printf_g};
 pub use generated::*;
 pub use pinned::PinRule;
 

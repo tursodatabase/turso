@@ -176,6 +176,7 @@ static PG_FUNCS: phf::Map<&'static str, PgFunc> = phf_map! {
     "lower" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "lpad" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "ltrim" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
+    "make_timestamptz" => PgFunc { immutability: Immutability::Never, set_returning: false, aggregate: false },
     "md5" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "mod" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "nextval" => PgFunc { immutability: Immutability::Never, set_returning: false, aggregate: false },
