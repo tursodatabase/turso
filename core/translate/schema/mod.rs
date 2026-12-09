@@ -46,7 +46,7 @@ use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table
 use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
-use crate::translate::sequence::StoredNames;
+use crate::translate::stored_names::StoredNames;
 use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
 use crate::types::Conversion;
 use crate::util::{

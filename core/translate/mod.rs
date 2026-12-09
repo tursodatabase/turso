@@ -43,6 +43,7 @@ pub(crate) mod schema;
 pub(crate) mod select;
 pub(crate) mod sequence;
 pub(crate) mod stmt_journal;
+pub(crate) mod stored_names;
 pub(crate) mod subquery;
 pub(crate) mod transaction;
 pub(crate) mod trigger;
@@ -64,6 +65,7 @@ use crate::translate::delete::plan_delete;
 use crate::translate::emitter::emit_program;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{BindScope, WalkControl};
+use crate::translate::stored_names::{bind_names_in_stored_expressions, StoredNames};
 use crate::util::walk_stmt_expressions;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, QueryMode};
 use crate::vdbe::Program;
@@ -461,7 +463,7 @@ fn translate_statement(
         None
     };
 
-    let stored_names = sequence::bind_names_in_stored_expressions(&mut stmt, resolver)?;
+    let stored_names = bind_names_in_stored_expressions(&mut stmt, resolver)?;
     if resolver.catalog.dialect.binds_names_at_create() {
         if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
             view::bind_table_names(select, resolver);
@@ -741,7 +743,7 @@ fn translate_other_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
-    stored_names: sequence::StoredNames,
+    stored_names: StoredNames,
 ) -> Result<()> {
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
