@@ -100,8 +100,9 @@ impl Typer<'_> {
     fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), Unsupported> {
         match expr {
             // A node that the typer wrote keeps its type.
-            ast::Expr::TypedConst { ty, .. } => Ok((expr.clone(), *ty)),
-            ast::Expr::TypedCall { result, .. } => Ok((expr.clone(), type_of_oid(result.0))),
+            ast::Expr::TypedConst { .. } | ast::Expr::TypedCall { .. } => {
+                self.with_type(expr.clone())
+            }
             ast::Expr::Literal(ast::Literal::Numeric(text)) => {
                 let ty = self.builtin(integer_constant_type(text)?)?;
                 let value = ast::Literal::Numeric(text.clone());
@@ -121,11 +122,11 @@ impl Typer<'_> {
             // not a row, and the typer types no row.
             ast::Expr::IsNull(operand) => {
                 let (operand, _) = self.typed(operand)?;
-                Ok((ast::Expr::IsNull(Box::new(operand)), self.builtin("bool")?))
+                self.with_type(ast::Expr::IsNull(Box::new(operand)))
             }
             ast::Expr::NotNull(operand) => {
                 let (operand, _) = self.typed(operand)?;
-                Ok((ast::Expr::NotNull(Box::new(operand)), self.builtin("bool")?))
+                self.with_type(ast::Expr::NotNull(Box::new(operand)))
             }
             // A BooleanTest (transformBooleanTest) takes a boolean argument.
             ast::Expr::BooleanTest {
@@ -139,7 +140,7 @@ impl Typer<'_> {
                     not: *not,
                     value: *value,
                 };
-                Ok((expr, self.builtin("bool")?))
+                self.with_type(expr)
             }
             // A BoolExpr (transformBoolExpr) takes boolean arguments. The
             // engine's AND, OR and NOT give the same three-valued result for
@@ -148,12 +149,12 @@ impl Typer<'_> {
                 let left = self.boolean(left)?;
                 let right = self.boolean(right)?;
                 let expr = ast::Expr::Binary(Box::new(left), *op, Box::new(right));
-                Ok((expr, self.builtin("bool")?))
+                self.with_type(expr)
             }
             ast::Expr::Unary(ast::UnaryOperator::Not, operand) => {
                 let operand = self.boolean(operand)?;
                 let expr = ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(operand));
-                Ok((expr, self.builtin("bool")?))
+                self.with_type(expr)
             }
             // A DistinctExpr (make_distinct_op in parse_oper.c) runs the `=`
             // of the operand types, and is true when both operands are NULL.
@@ -181,7 +182,7 @@ impl Typer<'_> {
                     return Err(Unsupported::NotImplemented);
                 }
                 let expr = ast::Expr::Binary(Box::new(left), *op, Box::new(right));
-                Ok((expr, self.builtin("bool")?))
+                self.with_type(expr)
             }
             ast::Expr::Binary(left, op, right) => {
                 let name = binary_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
@@ -269,8 +270,54 @@ impl Typer<'_> {
         self.builtin(&type_name.name)
     }
 
+    /// `expr` with its type, which a typed node holds or its kind decides.
+    fn with_type(&self, expr: ast::Expr) -> Result<(ast::Expr, DialectType), Unsupported> {
+        let ty = expr_type(&expr, self.catalog, self.context).ok_or(Unsupported::TypeName)?;
+        Ok((expr, ty))
+    }
+
     fn builtin(&self, name: &str) -> Result<DialectType, Unsupported> {
         type_named(name, self.catalog).ok_or(Unsupported::TypeName)
+    }
+}
+
+/// The type of the bound expression `expr` (exprType in nodeFuncs.c), or None
+/// when it is not known. A typed constant and a typed call hold their type,
+/// and `context` knows the type of a column. A NullTest, a BooleanTest, a
+/// DistinctExpr (binary IS) and a BoolExpr (NOT, AND, OR) are boolean by
+/// their kind.
+pub fn expr_type(
+    expr: &ast::Expr,
+    catalog: &dyn Catalog,
+    context: &dyn TypingContext,
+) -> Option<DialectType> {
+    match expr {
+        ast::Expr::TypedConst { value: _value, ty } => Some(*ty),
+        ast::Expr::TypedCall {
+            function: _function,
+            args: _args,
+            result,
+            comparison: _comparison,
+        } => Some(type_of_oid(result.0)),
+        ast::Expr::Column {
+            database: _database,
+            table,
+            column,
+            is_rowid_alias: _is_rowid_alias,
+        } => context.column_type(*table, *column),
+        ast::Expr::Parenthesized(items) if items.len() == 1 => {
+            expr_type(&items[0], catalog, context)
+        }
+        ast::Expr::IsNull(_)
+        | ast::Expr::NotNull(_)
+        | ast::Expr::BooleanTest { .. }
+        | ast::Expr::Unary(ast::UnaryOperator::Not, _)
+        | ast::Expr::Binary(
+            _,
+            ast::Operator::And | ast::Operator::Or | ast::Operator::Is | ast::Operator::IsNot,
+            _,
+        ) => type_named("bool", catalog),
+        _ => None,
     }
 }
 

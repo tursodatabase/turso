@@ -781,8 +781,12 @@ impl DialectTyping for PostgresDialect {
         crate::typing_hook::type_expr(expr, context, self.typing)
     }
 
-    fn boolean(&self) -> Option<turso_core::ast::DialectType> {
-        crate::typing_hook::declared_type("bool")
+    fn expr_type(
+        &self,
+        expr: &turso_core::ast::Expr,
+        context: &dyn turso_core::ast::TypingContext,
+    ) -> Option<turso_core::ast::DialectType> {
+        crate::typing_hook::expr_type(expr, context)
     }
 
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
