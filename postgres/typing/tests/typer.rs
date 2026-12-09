@@ -296,3 +296,51 @@ fn a_boolean_test_takes_a_boolean() {
         Err(Unsupported::NotBoolean)
     );
 }
+
+/// exprTypmod gives a CoalesceExpr the modifier of its arguments only when
+/// they all have one modifier.
+#[test]
+fn coalesce_of_two_varchar_lengths_is_varchar_without_a_length() {
+    const VARCHAR: u32 = 1043;
+    // varchar(n) stores n + 4 (VARHDRSZ) as its modifier.
+    fn varchar(length: i32) -> DialectType {
+        DialectType {
+            id: TypeId(VARCHAR),
+            modifier: TypeMod(length + 4),
+        }
+    }
+    struct Varchars;
+    impl TypingContext for Varchars {
+        fn column_type(&self, _table: TableInternalId, column: usize) -> Option<DialectType> {
+            [varchar(5), varchar(10)].get(column).copied()
+        }
+
+        fn has_function(&self, _function: FunctionId, _arg_count: usize) -> bool {
+            false
+        }
+    }
+    let coalesce = |args: Vec<ast::Expr>| ast::Expr::FunctionCall {
+        name: ast::Name::exact("COALESCE".to_string()),
+        distinctness: None,
+        args: args.into_iter().map(Box::new).collect(),
+        order_by: vec![],
+        within_group: vec![],
+        filter_over: ast::FunctionTail {
+            filter_clause: None,
+            over_clause: None,
+        },
+        schema_expr: Default::default(),
+    };
+    let expr_type = |expr| turso_pg_typing::expr_type(&expr, &Builtins, &Varchars);
+    assert_eq!(
+        expr_type(coalesce(vec![column(0), column(0)])),
+        Some(varchar(5))
+    );
+    assert_eq!(
+        expr_type(coalesce(vec![column(0), column(1)])),
+        Some(DialectType {
+            id: TypeId(VARCHAR),
+            modifier: TypeMod::NONE,
+        })
+    );
+}
