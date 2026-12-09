@@ -4264,6 +4264,7 @@ impl Program {
                 Some(LimboError::SchemaUpdated) => {}
                 Some(
                     LimboError::WriteWriteConflict
+                    | LimboError::ReadWriteConflict
                     | LimboError::SchemaConflict
                     | LimboError::CommitDependencyAborted,
                 ) => {

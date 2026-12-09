@@ -470,6 +470,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
             SQLSTATE_INVALID_TRANSACTION_STATE
         }
         LimboError::WriteWriteConflict
+        | LimboError::ReadWriteConflict
         | LimboError::BusySnapshot
         | LimboError::CommitDependencyAborted
         | LimboError::SchemaConflict
@@ -790,6 +791,10 @@ mod tests {
             (LimboError::Interrupt, SQLSTATE_QUERY_CANCELED),
             (
                 LimboError::WriteWriteConflict,
+                SQLSTATE_SERIALIZATION_FAILURE,
+            ),
+            (
+                LimboError::ReadWriteConflict,
                 SQLSTATE_SERIALIZATION_FAILURE,
             ),
             (LimboError::BusySnapshot, SQLSTATE_SERIALIZATION_FAILURE),

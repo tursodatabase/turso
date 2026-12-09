@@ -54,6 +54,7 @@ pub fn classify_op_error(err: &LimboError, in_tx: bool) -> ErrorAction {
         | LimboError::Busy
         | LimboError::BusySnapshot
         | LimboError::WriteWriteConflict
+        | LimboError::ReadWriteConflict
         | LimboError::CommitDependencyAborted
         | LimboError::InvalidArgument(..)
         | LimboError::ParseError(..)
