@@ -1022,6 +1022,15 @@ impl Catalog for PostgresCatalog {
                 )?;
             }
             CatalogCmd::AlterColumn(column) => {
+                if writes_class_rows(ctx)? {
+                    crate::attrdefs::refuse_altered_default(
+                        ctx.schema,
+                        column.namespace,
+                        column.table,
+                        column.old_name,
+                        column.definition,
+                    )?;
+                }
                 rename_owner_column(
                     program,
                     ctx,
@@ -1057,13 +1066,25 @@ impl Catalog for PostgresCatalog {
                 // index name.
                 refuse_constraint_name_of_table(ctx, constraint.namespace, constraint.table, name)?;
             }
-            // Column metadata is derived from the schema by the virtual catalog.
+            // Column metadata is derived from the schema by the virtual
+            // catalog. A default of the new column gets its pg_attrdef row.
             CatalogCmd::AddColumn(column) => {
                 if ctx.database_id == MAIN_DB_ID {
                     refuse_changed_view_width(
                         ctx.schema,
                         column.namespace,
                         column.name,
+                        column.table,
+                    )?;
+                }
+                // An engine table has no row and no defaults.
+                let class = class_catalog(ctx.schema)
+                    .and_then(|classes| classes.get_by_name(column.namespace, column.name));
+                if let (true, Some(class)) = (writes_class_rows(ctx)?, class) {
+                    crate::attrdefs::emit_added_column_default(
+                        program,
+                        ctx,
+                        class.oid,
                         column.table,
                     )?;
                 }
@@ -1077,6 +1098,9 @@ impl Catalog for PostgresCatalog {
                 refuse_changed_view_width(ctx.schema, column.namespace, column.name, column.table)?;
                 if ctx.origin != CmdOrigin::Engine && ctx.database_id == MAIN_DB_ID {
                     emit_dropped_column_comments(program, ctx, column)?;
+                }
+                if writes_class_rows(ctx)? {
+                    crate::attrdefs::emit_dropped_column_defaults(program, ctx.schema, column)?;
                 }
             }
             CatalogCmd::DropType(ty) => {
@@ -1306,6 +1330,9 @@ fn emit_new_table_rows(
         return Ok(());
     };
     let btree = table.table;
+    // PostgreSQL stores the defaults with the table, before it makes the
+    // indexes of the constraints.
+    crate::attrdefs::emit_new_table_defaults(program, rows.ctx, table_oid_reg, btree)?;
     let mut automatic_indexes = table.automatic_indexes.iter();
     let mut chosen_names = vec![table.written_name.as_str().to_string()];
     let mut new_index = |program: &mut ProgramBuilder,
@@ -1554,6 +1581,7 @@ impl<'a> ClassRowWriter<'a> {
             return Ok(());
         };
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
+        crate::attrdefs::emit_drop_table_defaults(program, self.schema, class.oid)?;
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
     }
