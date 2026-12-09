@@ -315,3 +315,20 @@ fn exists_with_a_typed_comparison_becomes_a_semi_join() {
         "{program:#?}"
     );
 }
+
+/// The OR-to-IN rewrite reads a typed `=`, so `k = 1 OR k = 2` becomes
+/// `k IN (1, 2)`: one loop over an ephemeral table of the values, which
+/// seeks the index for each, and no RowSet of two seeks' rowids.
+#[test]
+fn or_of_typed_equalities_becomes_an_in_list() {
+    let sql = "SELECT k FROM u WHERE k = 1 OR k = 2";
+    let program = plan_with_indexes(sql);
+    assert!(
+        program.iter().any(|insn| insn.starts_with("OpenEphemeral")),
+        "{sql}: {program:#?}"
+    );
+    assert!(
+        !program.iter().any(|insn| insn.starts_with("RowSet")),
+        "{sql}: {program:#?}"
+    );
+}

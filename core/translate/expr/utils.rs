@@ -58,19 +58,40 @@ pub fn as_binary_components(
             ConstraintOperator::Like { not: *not },
             rhs.as_ref(),
         ))),
-        ast::Expr::TypedCall {
-            function: _function,
-            args,
-            result: _result,
-            comparison: Some(operator),
-        } => {
-            let [lhs, rhs] = args.as_slice() else {
-                unreachable!("a typed call with a comparison has two arguments");
-            };
-            Ok(Some((lhs.as_ref(), (*operator).into(), rhs.as_ref())))
+        other => {
+            Ok(typed_comparison(other).map(|(lhs, operator, rhs)| (lhs, operator.into(), rhs)))
         }
-        _ => Ok(None),
     }
+}
+
+/// The operands and the operator of the comparison `expr`: a binary
+/// comparison (`=`, `<>`, `<`, `<=`, `>`, `>=`, IS, IS NOT), or a typed call
+/// that gives the same result as one. Each optimizer pass that reads a
+/// comparison reads it here, so that it sees both forms.
+pub fn as_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
+    match expr {
+        ast::Expr::Binary(lhs, operator, rhs) if operator.is_comparison() => {
+            Some((lhs.as_ref(), *operator, rhs.as_ref()))
+        }
+        _ => typed_comparison(expr),
+    }
+}
+
+/// The arguments and the comparison of a typed call that records one.
+fn typed_comparison(expr: &ast::Expr) -> Option<(&ast::Expr, ast::Operator, &ast::Expr)> {
+    let ast::Expr::TypedCall {
+        function: _function,
+        args,
+        result: _result,
+        comparison: Some(operator),
+    } = expr
+    else {
+        return None;
+    };
+    let [lhs, rhs] = args.as_slice() else {
+        unreachable!("a typed call with a comparison has two arguments");
+    };
+    Some((lhs.as_ref(), *operator, rhs.as_ref()))
 }
 
 /// Recursively unwrap parentheses from an expression
