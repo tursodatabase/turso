@@ -11,7 +11,8 @@ const INT4: u32 = 23;
 const INT8: u32 = 20;
 
 /// One table with columns of these types. The engine runs only int4pl(int4,
-/// int4), int24pl(int2, int4) and int8(int4).
+/// int4), int24pl(int2, int4), int8(int4), int84lt(int8, int4) and
+/// int4ne(int4, int4).
 struct Engine(&'static [u32]);
 
 impl TypingContext for Engine {
@@ -24,6 +25,8 @@ impl TypingContext for Engine {
             proc("int4pl", &[INT4, INT4]),
             proc("int24pl", &[INT2, INT4]),
             proc("int8", &[INT4]),
+            proc("int84lt", &[INT8, INT4]),
+            proc("int4ne", &[INT4, INT4]),
         ]
         .contains(&function)
     }
@@ -185,5 +188,45 @@ fn a_typed_expression_keeps_its_nodes() {
     assert_eq!(
         typed(typed_once.clone(), &[INT4]),
         Ok((typed_once, ty_once))
+    );
+}
+
+fn compare(left: ast::Expr, op: ast::Operator, right: ast::Expr) -> ast::Expr {
+    ast::Expr::Binary(Box::new(left), op, Box::new(right))
+}
+
+/// A comparison of the btree family integer_ops records its btree strategy
+/// (pg_amop.amopstrategy). `<>` has no btree strategy.
+#[test]
+fn a_btree_comparison_records_the_comparison_it_makes() {
+    let (expr, ty_of) = typed(
+        compare(column(0), ast::Operator::Less, number("2")),
+        &[INT8],
+    )
+    .unwrap();
+    assert_eq!(ty_of, ty(16));
+    assert_eq!(
+        expr,
+        ast::Expr::TypedCall {
+            function: proc("int84lt", &[INT8, INT4]),
+            args: vec![Box::new(column(0)), Box::new(typed_const("2", INT4))],
+            result: TypeId(16),
+            comparison: Some(ast::Operator::Less),
+        }
+    );
+    let (expr, _) = typed(
+        compare(column(0), ast::Operator::NotEquals, number("2")),
+        &[INT4],
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            expr,
+            ast::Expr::TypedCall {
+                comparison: None,
+                ..
+            }
+        ),
+        "{expr:?}"
     );
 }

@@ -85,4 +85,8 @@ impl Catalog for RegisteredNames {
     fn function(&self, oid: u32) -> Option<FunctionRow> {
         Builtins.function(oid)
     }
+
+    fn comparison(&self, operator: u32) -> Option<ast::Operator> {
+        Builtins.comparison(operator)
+    }
 }

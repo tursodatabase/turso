@@ -153,7 +153,14 @@ impl Typer<'_> {
             },
         )?;
         let args = left.into_iter().chain([right]).map(|(expr, _)| expr);
-        self.call(row.function, args.collect(), row.result)
+        let call = call(
+            row.function,
+            args.collect(),
+            row.result,
+            self.catalog.comparison(row.oid),
+            self.context,
+        )?;
+        Ok((call, type_of_oid(row.result)))
     }
 
     /// A CAST of `operand` to `target`.
@@ -171,16 +178,6 @@ impl Typer<'_> {
             self.context,
         )?;
         Ok((expr, target))
-    }
-
-    fn call(
-        &self,
-        function: u32,
-        args: Vec<ast::Expr>,
-        result: u32,
-    ) -> Result<(ast::Expr, DialectType), Unsupported> {
-        let call = call(function, args, result, self.context)?;
-        Ok((call, type_of_oid(result)))
     }
 
     /// The type that a written type name stands for, as the catalog finds it.
@@ -253,14 +250,16 @@ pub fn coerce(
                 .is_some_and(|f| f.arg_count == 1 && f.result == to.id.0)
         })
         .ok_or(Unsupported::Cast)?;
-    call(row.function, vec![expr], to.id.0, engine)
+    call(row.function, vec![expr], to.id.0, None, engine)
 }
 
-/// A call of pg_proc row `function`, when the engine runs it.
+/// A call of pg_proc row `function`, when the engine runs it. `comparison`
+/// is the engine's comparison operator that gives the same result.
 fn call(
     function: u32,
     args: Vec<ast::Expr>,
     result: u32,
+    comparison: Option<ast::Operator>,
     engine: &dyn TypingContext,
 ) -> Result<ast::Expr, Unsupported> {
     let function = FunctionId(function);
@@ -271,7 +270,7 @@ fn call(
         function,
         args: args.into_iter().map(Box::new).collect(),
         result: TypeId(result),
-        comparison: None,
+        comparison,
     })
 }
 
