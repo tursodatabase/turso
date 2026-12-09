@@ -1933,7 +1933,7 @@ pub(crate) fn translate_access_statement(
                 .iter()
                 .map(|role| resolve_policy_role(schema, connection, role))
                 .collect::<turso_core::Result<Vec<_>>>()?;
-            let row_policy = RowPolicy {
+            let mut row_policy = RowPolicy {
                 name: policy_name.to_string(),
                 permissive: policy.permissive,
                 command: policy.command,
@@ -1945,7 +1945,7 @@ pub(crate) fn translate_access_statement(
                 program,
                 ctx,
                 class.oid,
-                &row_policy,
+                &mut row_policy,
                 policy.using_sql.as_deref(),
                 policy.check_sql.as_deref(),
             )?;
