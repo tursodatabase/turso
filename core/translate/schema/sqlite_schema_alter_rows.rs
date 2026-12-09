@@ -106,7 +106,7 @@ pub(super) fn emit_rename_table_rows(
                 object_type: "trigger",
                 name_for_errors: &trigger.name,
                 name: &trigger.name,
-                sql: &trigger.sql,
+                sql: sql_text_literal(&trigger.sql),
                 new_tbl_name: trigger.is_on_the_table.then_some(table.written_new_name),
                 statement: table.statement,
             },
@@ -155,7 +155,7 @@ pub(super) fn emit_rename_column_rows(
                 object_type: "trigger",
                 name_for_errors: &trigger.name,
                 name: &stored_name,
-                sql: &trigger.sql,
+                sql: sql_text_literal(&trigger.sql),
                 new_tbl_name: None,
                 statement: column.statement,
             },
@@ -171,7 +171,7 @@ pub(super) fn emit_rename_column_rows(
                 object_type: "view",
                 name_for_errors: &stored_name,
                 name: &stored_name,
-                sql: &view.sql,
+                sql: sql_text_literal(&view.sql),
                 new_tbl_name: None,
                 statement: column.statement,
             },
@@ -218,6 +218,7 @@ pub(super) fn emit_add_column_rows(
         column.name,
         column.table,
         column.statement,
+        column.bound_names,
     )?;
     Ok(())
 }
@@ -235,6 +236,7 @@ pub(super) fn emit_drop_column_rows(
         column.name,
         column.table,
         column.statement,
+        false,
     )?;
     Ok(())
 }
@@ -253,6 +255,7 @@ pub(super) fn emit_add_constraint_rows(
         constraint.name,
         constraint.table,
         constraint.statement,
+        constraint.bound_names,
     )?;
     let Some(index) = constraint.automatic_index else {
         return Ok(());
@@ -549,7 +552,9 @@ fn emit_rename_sqlite_sequence_entry(
 }
 
 /// Stores the `CREATE TABLE` text of `table`, which `ALTER TABLE` has
-/// changed the columns of, in the row of the table `name`.
+/// changed the columns of, in the row of the table `name`. When the engine
+/// bound names in `statement` (`bound_names`), the text is the SQLite text
+/// of the engine.
 fn emit_update_of_table_sql(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -557,6 +562,7 @@ fn emit_update_of_table_sql(
     name: &str,
     table: &BTreeTable,
     statement: &str,
+    bound_names: bool,
 ) -> Result<()> {
     let resolver = ctx.resolver;
     let namespace = NamespaceRef {
@@ -564,7 +570,7 @@ fn emit_update_of_table_sql(
         id: namespace,
     };
     let stored_name = resolver.mangle_name(namespace, name);
-    let sql = table.to_sql_as(&resolver.mangle_name(namespace, table.name.as_str()));
+    let rebuilt_sql = table.to_sql_as(&resolver.mangle_name(namespace, table.name.as_str()));
     emit_update_of_stored_sql(
         program,
         ctx,
@@ -573,11 +579,46 @@ fn emit_update_of_table_sql(
             object_type: "table",
             name_for_errors: name,
             name: &stored_name,
-            sql: &sql,
+            sql: if bound_names {
+                sql_text_literal(&rebuilt_sql)
+            } else {
+                altered_table_sql_call(&rebuilt_sql, statement)
+            },
             new_tbl_name: None,
             statement,
         },
     )
+}
+
+/// The call that gives the text to store for a table that `ALTER TABLE`
+/// changed: the dialect changes the text stored in the column `sql` as
+/// `statement` says, or stores `rebuilt_sql`, the SQLite text of the changed
+/// table.
+fn altered_table_sql_call(rebuilt_sql: &str, statement: &str) -> ast::Expr {
+    ast::Expr::FunctionCall {
+        name: ast::Name::exact(AlterTableFunc::AlteredTableSql.to_string()),
+        distinctness: None,
+        args: vec![
+            Box::new(ast::Expr::Id(ast::Name::exact("sql".to_string()))),
+            Box::new(sql_text_literal(statement)),
+            Box::new(sql_text_literal(rebuilt_sql)),
+        ],
+        order_by: vec![],
+        within_group: vec![],
+        filter_over: ast::FunctionTail {
+            filter_clause: None,
+            over_clause: None,
+        },
+        schema_expr: Default::default(),
+    }
+}
+
+/// The string literal of `sql`, the SQL text of a schema row.
+fn sql_text_literal(sql: &str) -> ast::Expr {
+    ast::Expr::Literal(ast::Literal::String(format!(
+        "'{}'",
+        escape_sql_string_literal(sql)
+    )))
 }
 
 /// Emits `UPDATE sqlite_schema SET sql = ...` for the row of one object.
@@ -593,7 +634,6 @@ fn emit_update_of_stored_sql(
     } = update;
     let escaped_name = escape_sql_string_literal(update.name);
     let schema_table = schema_table_name_for_db(ctx.resolver, update.database_id);
-    let escaped_sql = escape_sql_string_literal(update.sql);
     let tbl_name_update = match update.new_tbl_name {
         Some(tbl_name) => format!(", tbl_name = '{}'", escape_sql_string_literal(tbl_name)),
         None => String::new(),
@@ -602,7 +642,7 @@ fn emit_update_of_stored_sql(
     let update_stmt = format!(
         r#"
             UPDATE {schema_table}
-            SET sql = '{escaped_sql}'{tbl_name_update}
+            SET sql = NULL{tbl_name_update}
             WHERE name = '{escaped_name}' COLLATE {name_collation} AND type = '{object_type}'
         "#,
     );
@@ -613,19 +653,24 @@ fn emit_update_of_stored_sql(
                 "failed to parse {object_type} update SQL for {name_for_errors}: {e}"
             ))
         })?;
-    let Some(ast::Cmd::Stmt(ast::Stmt::Update(update_ast))) = cmd else {
+    let Some(ast::Cmd::Stmt(ast::Stmt::Update(mut update_ast))) = cmd else {
         return Err(LimboError::ParseError(format!(
             "failed to parse {object_type} update SQL for {name_for_errors}",
         )));
     };
+    // The first assignment is the one of `sql`, which the text leaves NULL.
+    *update_ast.sets[0].expr = update.sql.clone();
 
-    translate_update_for_schema_change(
-        update_ast,
-        ctx.resolver,
-        program,
-        ctx.connection,
-        update.statement,
-    )
+    // The new text of a table comes from an internal function.
+    ctx.resolver.catalog.with_internal_functions(|| {
+        translate_update_for_schema_change(
+            update_ast,
+            ctx.resolver,
+            program,
+            ctx.connection,
+            update.statement,
+        )
+    })
 }
 
 /// The row of `sqlite_schema` that gets new SQL text.
@@ -637,8 +682,8 @@ struct StoredSqlUpdate<'a> {
     name_for_errors: &'a str,
     /// The `name` column of the row.
     name: &'a str,
-    /// The new `sql` column.
-    sql: &'a str,
+    /// The expression of the new `sql` column.
+    sql: ast::Expr,
     /// The new `tbl_name` column, if it changes.
     new_tbl_name: Option<&'a str>,
     /// The text of the `ALTER TABLE` statement, for change data capture.

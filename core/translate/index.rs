@@ -47,17 +47,19 @@ use rustc_hash::FxHashMap as HashMap;
 
 use super::schema;
 
-pub(super) fn canonical_create_index_sql(
+/// `stmt`, a CREATE INDEX statement, with the names of its index and table as
+/// `sqlite_schema` stores them.
+pub(super) fn stored_create_index(
     stmt: &ast::Stmt,
     idx_name_in_sql: ast::Name,
     tbl_name_in_sql: ast::Name,
-) -> String {
-    let mut canonical_stmt = stmt.clone();
+) -> ast::Stmt {
+    let mut stored_stmt = stmt.clone();
     let ast::Stmt::CreateIndex {
         idx_name, tbl_name, ..
-    } = &mut canonical_stmt
+    } = &mut stored_stmt
     else {
-        unreachable!("canonical_create_index_sql requires a CREATE INDEX statement");
+        unreachable!("stored_create_index requires a CREATE INDEX statement");
     };
     // Attached db's index names may have a connection-local schema alias like `aux.idx1`.
     // Strip that qualifier before storing SQL in sqlite_schema so the schema text remains valid
@@ -66,7 +68,7 @@ pub(super) fn canonical_create_index_sql(
     idx_name.namespace = None;
     idx_name.name = idx_name_in_sql;
     *tbl_name = tbl_name_in_sql;
-    canonical_stmt.to_string()
+    stored_stmt
 }
 
 fn validate(
@@ -106,6 +108,7 @@ pub fn translate_create_index(
     connection: &Arc<crate::Connection>,
     resolver: &Resolver,
     stmt: ast::Stmt,
+    input: &str,
 ) -> crate::Result<()> {
     program.flags.set_checks_existing_rows(true);
     let written_stmt = stmt.clone();
@@ -375,6 +378,7 @@ pub fn translate_create_index(
             written_table: &original_tbl_name,
             declared_table: tbl.name.as_str(),
             statement: &written_stmt,
+            input,
             root_reg: root_page_reg,
         }),
     )?;
@@ -1607,11 +1611,11 @@ pub fn translate_optimize(
 
 #[cfg(test)]
 mod tests {
-    use super::canonical_create_index_sql;
+    use super::stored_create_index;
     use crate::ast;
 
     #[test]
-    fn canonical_create_index_sql_drops_schema_qualifier_from_index_name_only() {
+    fn stored_create_index_drops_schema_qualifier_from_index_name_only() {
         let name = |name: &str| ast::Name::exact(name.to_string());
         // CREATE INDEX aux.idx1 ON t1(name)
         let stmt = ast::Stmt::CreateIndex {
@@ -1633,13 +1637,14 @@ mod tests {
             where_clause: None,
         };
 
-        let canonical_sql = canonical_create_index_sql(&stmt, name("idx1"), name("t1"));
+        let canonical_sql = stored_create_index(&stmt, name("idx1"), name("t1")).to_string();
         assert_eq!(canonical_sql, "CREATE INDEX idx1 ON t1 (name)");
-        let stored_sql = canonical_create_index_sql(
+        let stored_sql = stored_create_index(
             &stmt,
             ast::Name::exact("__turso_ns3_idx1".to_string()),
             ast::Name::exact("__turso_ns3_t1".to_string()),
-        );
+        )
+        .to_string();
         assert_eq!(
             stored_sql,
             "CREATE INDEX __turso_ns3_idx1 ON __turso_ns3_t1 (name)"

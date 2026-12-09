@@ -3919,13 +3919,10 @@ impl Schema {
         let mut dependents: HashMap<String, Vec<String>> = HashMap::default();
 
         for (view_key, (namespace, sql, _)) in &view_info {
-            let cmd = crate::dialect::parse_statement(dialect, sql)?.ok_or_else(|| {
-                LimboError::Corrupt(format!("view {view_key} has an empty schema definition"))
-            })?;
-            let select = match cmd {
-                Cmd::Stmt(
-                    Stmt::CreateMaterializedView { select, .. } | Stmt::CreateView { select, .. },
-                ) => select,
+            let select = match dialect.parse_view_sql(sql)? {
+                Stmt::CreateMaterializedView { select, .. } | Stmt::CreateView { select, .. } => {
+                    select
+                }
                 _ => {
                     return Err(LimboError::Corrupt(format!(
                         "view {view_key} has a non-view schema definition"
@@ -3978,9 +3975,9 @@ impl Schema {
             self.order_persisted_views(dialect, view_info)?
         {
             let view_name = self.demangle_name(&view_key).1.to_string();
-            if let Some(Cmd::Stmt(Stmt::CreateView {
+            if let Stmt::CreateView {
                 columns, select, ..
-            })) = crate::dialect::parse_statement(dialect, &sql)?
+            } = dialect.parse_view_sql(&sql)?
             {
                 self.populate_view(namespace, view_name, sql, &columns, select)?;
                 continue;
@@ -4037,12 +4034,7 @@ impl Schema {
                 }
             }
 
-            let cmd = crate::dialect::parse_statement(dialect, &sql)?.ok_or_else(|| {
-                LimboError::Corrupt(format!(
-                    "materialized view {view_name} has an empty schema definition"
-                ))
-            })?;
-            let Cmd::Stmt(Stmt::CreateMaterializedView { select, .. }) = cmd else {
+            let Stmt::CreateMaterializedView { select, .. } = dialect.parse_view_sql(&sql)? else {
                 return Err(LimboError::Corrupt(format!(
                     "materialized view {view_name} has a non-view schema definition"
                 )));
@@ -4887,7 +4879,7 @@ impl Schema {
                 }
             }
             "view" => {
-                use crate::ast::{Cmd, Stmt};
+                use crate::ast::Stmt;
 
                 let sql = maybe_sql.expect("sql should be present for view");
                 let (namespace, view_name) = self.demangle_name(name);
@@ -4897,8 +4889,8 @@ impl Schema {
                 }
 
                 // Parse the SQL to determine if it's a regular or materialized view
-                let parsed = crate::dialect::parse_statement(dialect, sql);
-                if !matches!(&parsed, Ok(Some(Cmd::Stmt(_)))) {
+                let parsed = dialect.parse_view_sql(sql);
+                if parsed.is_err() {
                     // Tolerate view rows whose stored SQL no longer parses
                     // (e.g. older versions wrote view column lists without
                     // identifier quoting). The database stays usable; the
@@ -4908,7 +4900,7 @@ impl Schema {
                          it is unavailable but can be removed with DROP VIEW: {sql}"
                     );
                     self.namespace_mut(namespace).broken_views.insert(view_name);
-                } else if let Ok(Some(Cmd::Stmt(stmt))) = parsed {
+                } else if let Ok(stmt) = parsed {
                     match stmt {
                         Stmt::CreateMaterializedView { .. } => {
                             // The view is built in a later pass, when the
@@ -9590,9 +9582,8 @@ impl Index {
         table: &BTreeTable,
         schema: &Schema,
     ) -> Result<Index> {
-        let cmd = crate::dialect::parse_statement(dialect, sql)?;
-        match cmd {
-            Some(Cmd::Stmt(Stmt::CreateIndex {
+        match dialect.parse_index_sql(sql)? {
+            Stmt::CreateIndex {
                 idx_name,
                 tbl_name,
                 columns,
@@ -9601,7 +9592,7 @@ impl Index {
                 using,
                 with_clause,
                 ..
-            })) => {
+            } => {
                 let index_name = normalize_ident(schema.ident_rules(), idx_name.name.as_str());
                 let index_columns = resolve_sorted_columns(table, &columns, schema, syms, dialect)?;
                 if let Some(using) = using {
@@ -9661,7 +9652,7 @@ impl Index {
                     })
                 }
             }
-            _ => todo!("Expected create index statement"),
+            _ => unreachable!("parse_index_sql returns CREATE INDEX"),
         }
     }
 
@@ -10087,6 +10078,31 @@ mod tests {
 
         fn get_internal_dialect(&self) -> Arc<dyn crate::dialect::Dialect> {
             Arc::new(DialectThatCannotParse)
+        }
+
+        fn format_view_sql(&self, _input: &str, stmt: &crate::ast::Stmt) -> crate::Result<String> {
+            crate::dialect::format_view_sql(stmt)
+        }
+
+        fn parse_view_sql(&self, sql: &str) -> crate::Result<crate::ast::Stmt> {
+            crate::dialect::parse_view_sql(self, sql)
+        }
+
+        fn format_index_sql(&self, _input: &str, stmt: &crate::ast::Stmt) -> crate::Result<String> {
+            Ok(stmt.to_string())
+        }
+
+        fn parse_index_sql(&self, sql: &str) -> crate::Result<crate::ast::Stmt> {
+            crate::dialect::parse_index_sql(self, sql)
+        }
+
+        fn altered_table_sql(
+            &self,
+            _stored_sql: &str,
+            _statement: &str,
+            rebuilt_sql: &str,
+        ) -> crate::Result<String> {
+            Ok(rebuilt_sql.to_string())
         }
 
         fn checks(&self) -> &dyn crate::dialect::DialectChecks {

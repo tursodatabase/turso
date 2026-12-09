@@ -16,7 +16,7 @@ use turso_core::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
         ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, Visibility, Volatility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        POSTGRES_SCHEMA_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -181,6 +181,31 @@ impl Dialect for PostgresDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(turso_sqlite::SqliteDialect)
+    }
+
+    fn format_view_sql(&self, _input: &str, stmt: &ast::Stmt) -> Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> Result<ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(&self, _input: &str, stmt: &ast::Stmt) -> Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> Result<ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> Result<String> {
+        Ok(rebuilt_sql.to_string())
     }
 
     fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
@@ -1070,11 +1095,11 @@ impl DialectChecks for PostgresDialect {
 }
 
 pub fn encode_pg_schema_sql(sql: &str) -> String {
-    format!("{POSTGRES_TABLE_SQL_PREFIX}{sql}")
+    format!("{POSTGRES_SCHEMA_SQL_PREFIX}{sql}")
 }
 
 pub fn decode_stored_pg_schema_sql(sql: &str) -> Option<&str> {
-    sql.strip_prefix(POSTGRES_TABLE_SQL_PREFIX)
+    sql.strip_prefix(POSTGRES_SCHEMA_SQL_PREFIX)
 }
 
 /// The `CREATE TABLE` of stored table SQL that is SQLite text, with its

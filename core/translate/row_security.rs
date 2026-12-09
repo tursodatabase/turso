@@ -1021,6 +1021,31 @@ mod tests {
             Arc::new(DialectThatCannotParse)
         }
 
+        fn format_view_sql(&self, _input: &str, stmt: &crate::ast::Stmt) -> crate::Result<String> {
+            crate::dialect::format_view_sql(stmt)
+        }
+
+        fn parse_view_sql(&self, sql: &str) -> crate::Result<crate::ast::Stmt> {
+            crate::dialect::parse_view_sql(self, sql)
+        }
+
+        fn format_index_sql(&self, _input: &str, stmt: &crate::ast::Stmt) -> crate::Result<String> {
+            Ok(stmt.to_string())
+        }
+
+        fn parse_index_sql(&self, sql: &str) -> crate::Result<crate::ast::Stmt> {
+            crate::dialect::parse_index_sql(self, sql)
+        }
+
+        fn altered_table_sql(
+            &self,
+            _stored_sql: &str,
+            _statement: &str,
+            rebuilt_sql: &str,
+        ) -> crate::Result<String> {
+            Ok(rebuilt_sql.to_string())
+        }
+
         fn checks(&self) -> &dyn crate::dialect::DialectChecks {
             &DialectThatCannotParse
         }

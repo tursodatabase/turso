@@ -330,6 +330,8 @@ pub struct CreateIndex<'a> {
     /// the index stores it in tbl_name, as in SQLite.
     pub declared_table: &'a str,
     pub statement: &'a ast::Stmt,
+    /// The text of the statement, in the dialect it was parsed with.
+    pub input: &'a str,
     pub root_reg: usize,
 }
 
@@ -380,6 +382,8 @@ pub struct CreateView<'a> {
     pub written_name: &'a ast::Name,
     pub columns: &'a [ast::IndexedColumn],
     pub select: &'a ast::Select,
+    /// The text of the statement, in the dialect it was parsed with.
+    pub statement: &'a str,
 }
 
 /// A new materialized view. The statement writes the engine tables that
@@ -392,6 +396,8 @@ pub struct CreateMaterializedView<'a> {
     pub columns: &'a [ast::IndexedColumn],
     pub select: &'a ast::Select,
     pub root_reg: usize,
+    /// The text of the statement, in the dialect it was parsed with.
+    pub statement: &'a str,
 }
 
 /// A view or materialized view that the statement drops.
@@ -489,6 +495,11 @@ pub struct AddColumn<'a> {
     pub name: &'a str,
     pub table: &'a BTreeTable,
     pub statement: &'a str,
+    /// Whether the engine bound a name in the statement, such as the
+    /// sequence of `nextval('name')`, to the object it means now. `statement`
+    /// then does not say what the table stores, and the table gets the SQLite
+    /// text of the engine, as a table with [TableText::Rewritten] does.
+    pub bound_names: bool,
 }
 
 /// A table that gets a new constraint. `table` is the table with the new
@@ -505,6 +516,11 @@ pub struct AddConstraint<'a> {
     /// The automatic index of a new UNIQUE constraint.
     pub automatic_index: Option<&'a AutomaticIndex>,
     pub statement: &'a str,
+    /// Whether the engine bound a name in the statement, such as the
+    /// sequence of `nextval('name')`, to the object it means now. `statement`
+    /// then does not say what the table stores, and the table gets the SQLite
+    /// text of the engine, as a table with [TableText::Rewritten] does.
+    pub bound_names: bool,
 }
 
 /// A table that loses a column. `table` is the table without it.

@@ -501,6 +501,7 @@ pub fn translate_alter_table(
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
     input: &str,
+    bound_sequence_names: bool,
 ) -> Result<()> {
     let ast::AlterTable {
         name: qualified_name,
@@ -622,6 +623,7 @@ pub fn translate_alter_table(
                 &table_indexes,
                 constraint,
                 input,
+                bound_sequence_names,
                 schema_version,
             )?;
         }
@@ -1232,6 +1234,7 @@ pub fn translate_alter_table(
                     name: &normalize_ident(resolver.schema().ident_rules(), table_name),
                     table: &btree,
                     statement: input,
+                    bound_names: bound_sequence_names,
                 }),
             )?;
             program.emit_insn(Insn::SetCookie {
@@ -1977,6 +1980,7 @@ fn translate_add_constraint(
     table_indexes: &[Arc<Index>],
     constraint: ast::NamedTableConstraint,
     input: &str,
+    bound_sequence_names: bool,
     schema_version: u32,
 ) -> Result<()> {
     program.flags.set_checks_existing_rows(true);
@@ -2144,6 +2148,7 @@ fn translate_add_constraint(
             constraint_name: constraint.name.as_ref().map(|name| name.as_str()),
             automatic_index: automatic_index.as_ref(),
             statement: input,
+            bound_names: bound_sequence_names,
         }),
     )?;
     cmd_context.close_sqlite_schema_cursor(program);

@@ -13,8 +13,13 @@
 //! `btree_dump`, `sqlite_turso_types`) that
 //! [`crate::schema::builtin::schema_builder`] installs.
 //!
-//! The SQL text that core keeps, such as the definitions in
-//! `sqlite_schema`, is SQLite syntax in every database. Core parses it with
+//! A dialect can store the definitions of tables, views and indexes in
+//! `sqlite_schema` in its own syntax: core writes them with
+//! [`Dialect::format_table_sql`], [`Dialect::format_view_sql`] and
+//! [`Dialect::format_index_sql`], and reads them with the matching parse
+//! methods. The other SQL text that core keeps, such as the definitions of
+//! triggers and the text that the engine writes when it rewrites a
+//! definition, is SQLite syntax in every database. Core parses it with
 //! [`Dialect::parse_internal`] of the database's dialect.
 
 #[cfg(test)]
@@ -51,9 +56,9 @@ use crate::{
 };
 use std::{cell::Cell, ops::Range, sync::Arc};
 
-/// Prefix the PostgreSQL frontend puts before the `CREATE TABLE` text it
-/// stores in `sqlite_schema`.
-pub const POSTGRES_TABLE_SQL_PREFIX: &str = "/* turso_frontend:postgres */ ";
+/// Prefix the PostgreSQL frontend puts before the `CREATE TABLE`,
+/// `CREATE VIEW` and `CREATE INDEX` text it stores in `sqlite_schema`.
+pub const POSTGRES_SCHEMA_SQL_PREFIX: &str = "/* turso_frontend:postgres */ ";
 
 /// What a scalar function may read besides its arguments.
 pub struct ScalarFuncContext<'a> {
@@ -170,11 +175,12 @@ pub trait Dialect: Send + Sync + 'static {
     /// engine-generated and AST-only statements use that representation.
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)>;
 
-    /// Parse the first statement in SQL that core keeps: the stored
-    /// definitions of tables, indexes, views, triggers and virtual tables,
-    /// the statements that `ALTER TABLE` generates, the built-in
-    /// `CREATE TYPE` text, the patterns of index methods, and the schema
-    /// writes of the engine. The text is SQLite syntax in every dialect.
+    /// Parse the first statement in SQL that core keeps in SQLite syntax:
+    /// the stored definitions of triggers and virtual tables, the
+    /// definitions of tables, indexes and views that are SQLite text, the
+    /// statements that `ALTER TABLE` generates, the built-in `CREATE TYPE`
+    /// text, the patterns of index methods, and the schema writes of the
+    /// engine. The text is SQLite syntax in every dialect.
     ///
     /// Returns the parsed command, if any, and the number of input bytes
     /// consumed.
@@ -202,7 +208,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// marker, so every implementation must fall back to SQLite parsing
     /// for text it does not recognize as its own.
     fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        reject_postgres_table_sql(sql)?;
+        reject_postgres_schema_sql(sql)?;
         BTreeTable::from_stored_sql(self, sql, root_page, false)
     }
 
@@ -216,7 +222,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// plain SQLite text, so implementations must retain the same SQLite
     /// fallback required by [`Dialect::parse_table_sql`].
     fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
-        reject_postgres_table_sql(sql)?;
+        reject_postgres_schema_sql(sql)?;
         parse_table_sql_ast(self, sql)
     }
 
@@ -229,7 +235,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// internal engine tables must retain the SQLite fallback used by the
     /// schema parsing methods.
     fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
-        reject_postgres_table_sql(sql)?;
+        reject_postgres_schema_sql(sql)?;
         table_sql_for_replay(self, sql)
     }
 
@@ -264,6 +270,60 @@ pub trait Dialect: Send + Sync + 'static {
         };
         self.format_table_sql(&stmt.to_string(), tbl_name, body)
     }
+
+    /// Produce the SQL text to store in `sqlite_schema` for a `CREATE VIEW`
+    /// or `CREATE MATERIALIZED VIEW`.
+    ///
+    /// `input` is the statement as the user wrote it, in the frontend's
+    /// dialect. `stmt` is the translated statement, with the name of the view
+    /// as `sqlite_schema` stores it. [`Dialect::parse_view_sql`] must read the
+    /// text back into the same statement.
+    fn format_view_sql(&self, input: &str, stmt: &Stmt) -> Result<String>;
+
+    /// Parse a `sqlite_schema` `type='view'` row's SQL into its `CREATE VIEW`
+    /// or `CREATE MATERIALIZED VIEW` statement.
+    ///
+    /// The text is what [`Dialect::format_view_sql`] produced, or SQLite text
+    /// that the engine wrote when it rewrote the view, as `ALTER TABLE ...
+    /// RENAME` does. Every implementation must read SQLite text that it does
+    /// not recognize as its own.
+    fn parse_view_sql(&self, sql: &str) -> Result<Stmt>;
+
+    /// Produce the SQL text to store in `sqlite_schema` for a `CREATE INDEX`.
+    ///
+    /// `input` is the statement as the user wrote it, in the frontend's
+    /// dialect. `stmt` is the translated statement, with the names of the
+    /// index and of its table as `sqlite_schema` stores them.
+    /// [`Dialect::parse_index_sql`] must read the text back into the same
+    /// statement.
+    fn format_index_sql(&self, input: &str, stmt: &Stmt) -> Result<String>;
+
+    /// Parse a `sqlite_schema` `type='index'` row's SQL into its
+    /// `CREATE INDEX` statement.
+    ///
+    /// The text is what [`Dialect::format_index_sql`] produced, or SQLite
+    /// text that the engine wrote, for an index that it rewrote or for an
+    /// index of its own. Every implementation must read SQLite text that it
+    /// does not recognize as its own.
+    fn parse_index_sql(&self, sql: &str) -> Result<Stmt>;
+
+    /// The text that `ALTER TABLE` stores in the `sql` column of the row of
+    /// a table when it adds a column or a constraint to the table, or drops
+    /// a column. The engine calls this while it runs the statement, on the
+    /// row that the statement changes.
+    ///
+    /// `stored_sql` is the text that the row has before the change.
+    /// `statement` is the `ALTER TABLE` statement as the user wrote it, in
+    /// the frontend's dialect. `rebuilt_sql` is the SQLite text of the
+    /// changed table, which the engine renders from its schema. A dialect
+    /// that stores its own text for a table changes `stored_sql` as the
+    /// statement changes the table.
+    fn altered_table_sql(
+        &self,
+        stored_sql: &str,
+        statement: &str,
+        rebuilt_sql: &str,
+    ) -> Result<String>;
 
     /// Starts the schema a database of this dialect has before its objects
     /// are read from the file. The default has the catalog tables that
@@ -1334,16 +1394,73 @@ pub enum ForeignKeyColumnCountCheck {
     AfterTargetLookup,
 }
 
-/// Refuses table SQL stored by the PostgreSQL frontend. The SQL comment that
+/// Refuses schema SQL stored by the PostgreSQL frontend. The SQL comment that
 /// marks it is valid SQLite syntax, so without this check the SQLite parser
-/// would accept the PostgreSQL DDL with SQLite column semantics.
-pub fn reject_postgres_table_sql(sql: &str) -> Result<()> {
-    if sql.starts_with(POSTGRES_TABLE_SQL_PREFIX) {
+/// would accept the PostgreSQL DDL with SQLite semantics.
+pub fn reject_postgres_schema_sql(sql: &str) -> Result<()> {
+    if sql.starts_with(POSTGRES_SCHEMA_SQL_PREFIX) {
         return Err(LimboError::Corrupt(format!(
-            "malformed database schema: table was created by the postgres frontend: {sql}"
+            "malformed database schema: object was created by the postgres frontend: {sql}"
         )));
     }
     Ok(())
+}
+
+/// Formats canonical SQLite `CREATE VIEW` or `CREATE MATERIALIZED VIEW`
+/// text from its AST.
+pub fn format_view_sql(stmt: &Stmt) -> Result<String> {
+    let (kind, view_name, columns, select) = match stmt {
+        Stmt::CreateView {
+            view_name,
+            columns,
+            select,
+            ..
+        } => ("VIEW", view_name, columns, select),
+        Stmt::CreateMaterializedView {
+            view_name,
+            columns,
+            select,
+            ..
+        } => ("MATERIALIZED VIEW", view_name, columns, select),
+        _ => {
+            return Err(LimboError::InternalError(
+                "format_view_sql requires CREATE VIEW".to_string(),
+            ))
+        }
+    };
+    let view_name = view_name.name.as_ident();
+    let columns = columns
+        .iter()
+        .map(|column| column.col_name.as_ident())
+        .collect::<Vec<String>>()
+        .join(", ");
+    if columns.is_empty() {
+        return Ok(format!("CREATE {kind} {view_name} AS {select}"));
+    }
+    Ok(format!("CREATE {kind} {view_name} ({columns}) AS {select}"))
+}
+
+/// Parse persisted SQLite view SQL into a `CREATE VIEW` or
+/// `CREATE MATERIALIZED VIEW` statement.
+pub fn parse_view_sql(dialect: &(impl Dialect + ?Sized), sql: &str) -> Result<Stmt> {
+    match parse_statement(dialect, sql)? {
+        Some(Cmd::Stmt(stmt @ (Stmt::CreateView { .. } | Stmt::CreateMaterializedView { .. }))) => {
+            Ok(stmt)
+        }
+        other => Err(LimboError::Corrupt(format!(
+            "persisted view SQL is not CREATE VIEW: {other:?}"
+        ))),
+    }
+}
+
+/// Parse persisted SQLite index SQL into a `CREATE INDEX` statement.
+pub fn parse_index_sql(dialect: &(impl Dialect + ?Sized), sql: &str) -> Result<Stmt> {
+    match parse_statement(dialect, sql)? {
+        Some(Cmd::Stmt(stmt @ Stmt::CreateIndex { .. })) => Ok(stmt),
+        other => Err(LimboError::Corrupt(format!(
+            "persisted index SQL is not CREATE INDEX: {other:?}"
+        ))),
+    }
 }
 
 /// Formats canonical SQLite `CREATE TABLE` text from its AST.

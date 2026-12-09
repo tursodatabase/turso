@@ -2104,6 +2104,9 @@ fn translate_function_call_expr(
         Func::Fts(FtsFunc::Match) => {
             crate::bail_parse_error!("{} requires an FTS index query", name.as_str())
         }
+        Func::AlterTable(crate::function::AlterTableFunc::AlteredTableSql) => {
+            translate_call(program)
+        }
         Func::AlterTable(_) => unreachable!(),
     }
 }

@@ -10426,16 +10426,21 @@ fn parse_schema_sql_for_alter(
     root_page: i64,
     sql: &str,
 ) -> Result<Option<ast::Cmd>> {
-    if entry_type == "table" && root_page != 0 {
-        let stmt = dialect.parse_table_sql_ast(sql)?;
-        if !matches!(stmt, ast::Stmt::CreateTable { .. }) {
-            return Err(LimboError::Corrupt(
-                "storage-backed table schema is not CREATE TABLE".to_string(),
-            ));
+    let stmt = match entry_type {
+        "table" if root_page != 0 => {
+            let stmt = dialect.parse_table_sql_ast(sql)?;
+            if !matches!(stmt, ast::Stmt::CreateTable { .. }) {
+                return Err(LimboError::Corrupt(
+                    "storage-backed table schema is not CREATE TABLE".to_string(),
+                ));
+            }
+            stmt
         }
-        return Ok(Some(ast::Cmd::Stmt(stmt)));
-    }
-    dialect.parse_internal(sql).map(|(cmd, _)| cmd)
+        "view" => dialect.parse_view_sql(sql)?,
+        "index" => dialect.parse_index_sql(sql)?,
+        _ => return dialect.parse_internal(sql).map(|(cmd, _)| cmd),
+    };
+    Ok(Some(ast::Cmd::Stmt(stmt)))
 }
 
 pub fn op_function(
@@ -10933,6 +10938,26 @@ pub fn op_function(
                 .dialect()
                 .exec_scalar_function(connection, name, &args)?;
             state.registers.set_value(*dest, result);
+        }
+        crate::function::Func::AlterTable(AlterTableFunc::AlteredTableSql) => {
+            let texts: Vec<&str> = state.registers[*start_reg..*start_reg + arg_count]
+                .iter()
+                .map(|register| match register.get_value() {
+                    Value::Text(text) => text.as_str(),
+                    other => panic!("turso_altered_table_sql takes texts, not {other:?}"),
+                })
+                .collect();
+            let [stored_sql, statement, rebuilt_sql] = texts[..] else {
+                panic!(
+                    "turso_altered_table_sql takes three texts, not {}",
+                    texts.len()
+                )
+            };
+            let altered =
+                connection
+                    .dialect()
+                    .altered_table_sql(stored_sql, statement, rebuilt_sql)?;
+            state.registers.set_value(*dest, Value::build_text(altered));
         }
         crate::function::Func::AlterTable(alter_func) => {
             let r#type = &state.registers[*start_reg].get_value().clone();
@@ -11644,6 +11669,9 @@ pub fn op_function(
                     };
 
                     (name, tbl_name, new_sql)
+                }
+                AlterTableFunc::AlteredTableSql => {
+                    unreachable!("turso_altered_table_sql has its own arm")
                 }
             };
 
@@ -17220,9 +17248,7 @@ pub fn op_rename_table(
                 if !sql_might_reference_identifier(&view.sql, &normalized_from) {
                     continue;
                 }
-                let Some(ast::Cmd::Stmt(stmt)) = conn.dialect().parse_internal(&view.sql)?.0 else {
-                    continue;
-                };
+                let stmt = conn.dialect().parse_view_sql(&view.sql)?;
                 if let Some(rewrite) = rewrite_view_for_table_rename(
                     connection.ident_rules(),
                     stmt,

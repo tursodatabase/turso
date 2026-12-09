@@ -1,6 +1,6 @@
 use crate::alloc::{TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt};
 use crate::ast;
-use crate::ast::{Cmd, Stmt};
+use crate::ast::Stmt;
 use crate::io::{Buffer, Completion, File, TempFile, IO};
 use crate::namespace::NamespaceId;
 use crate::schema::ident::Ident;
@@ -701,15 +701,13 @@ impl IncrementalView {
         main_data_root: i64,
         namespace: NamespaceId,
     ) -> Result<Self> {
-        let cmd = crate::dialect::parse_statement(dialect, sql)?;
-        let cmd = cmd.expect("View is an empty statement");
-        match cmd {
-            Cmd::Stmt(Stmt::CreateMaterializedView {
+        match dialect.parse_view_sql(sql)? {
+            Stmt::CreateMaterializedView {
                 if_not_exists: _,
                 view_name,
                 columns,
                 select,
-            }) => {
+            } => {
                 let mut column_schema = extract_view_columns(namespace, &select, schema)?;
                 column_schema.rename_columns(&columns);
                 Ok(Self {

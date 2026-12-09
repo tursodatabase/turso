@@ -1,0 +1,12 @@
+@database :memory:
+
+# ALTER TABLE ADD COLUMN, ADD CONSTRAINT and DROP COLUMN store the new text
+# of a table with the internal function turso_altered_table_sql. As with the
+# internal functions of SQLite, a statement of a client cannot call it.
+
+test internal-function-not-callable {
+    SELECT turso_altered_table_sql('CREATE TABLE t(a)', 'ALTER TABLE t ADD COLUMN b', 'CREATE TABLE t(a, b)');
+}
+expect error {
+    no such function: turso_altered_table_sql
+}

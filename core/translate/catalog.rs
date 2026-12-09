@@ -1,10 +1,10 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoIteratorExt;
-use crate::function::Func;
+use crate::function::{AlterTableFunc, Func};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::Schema;
 use crate::sync::Arc;
@@ -44,6 +44,11 @@ pub(crate) struct CatalogContext<'a> {
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
     search_order: Vec<NamespaceRef>,
+    /// Whether a call can name the internal functions of the engine, as
+    /// SQLite's `DBFLAG_InternalFunc` allows. Only the statements that the
+    /// engine writes for itself turn it on; see
+    /// [CatalogContext::with_internal_functions].
+    internal_functions: Cell<bool>,
 }
 
 /// Context for restricting table resolution while compiling the body of a
@@ -93,6 +98,7 @@ impl<'a> CatalogContext<'a> {
             dialect,
             database_scope: RefCell::new(None),
             has_temp_schema,
+            internal_functions: Cell::new(false),
             search_order: qualifiers
                 .search_order(search_path)
                 .into_iter()
@@ -115,6 +121,7 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(self.database_scope.borrow().clone()),
             has_temp_schema: self.has_temp_schema,
             search_order: self.search_order.clone(),
+            internal_functions: self.internal_functions.clone(),
         }
     }
 
@@ -175,6 +182,12 @@ impl<'a> CatalogContext<'a> {
         func_name: &str,
         arg_count: usize,
     ) -> Result<Option<Func>, LimboError> {
+        if self.internal_functions.get()
+            && arg_count == 3
+            && func_name == AlterTableFunc::AlteredTableSql.to_string()
+        {
+            return Ok(Some(Func::AlterTable(AlterTableFunc::AlteredTableSql)));
+        }
         // The dialect owns the function name surface of user SQL; extension
         // functions resolve after it.
         match self.dialect.resolve_function(func_name, arg_count)? {
@@ -184,6 +197,16 @@ impl<'a> CatalogContext<'a> {
                 .resolve_function(func_name, arg_count)
                 .map(Func::External)),
         }
+    }
+
+    /// Runs `f` with the internal functions of the engine callable by name.
+    /// The engine translates the statements that it writes for itself in
+    /// `f`, and a statement of a client never runs in it.
+    pub(crate) fn with_internal_functions<T>(&self, f: impl FnOnce() -> T) -> T {
+        let before = self.internal_functions.replace(true);
+        let result = f();
+        self.internal_functions.set(before);
+        result
     }
 
     /// The function a typed call runs.
