@@ -5292,6 +5292,96 @@ fn dropping_passive_checkpoint_after_pager_commit_does_not_release_write_lock_tw
     assert_eq!(ids, vec![1, 2, 3]);
 }
 
+/// A dropped auto-checkpoint that parked after its pager commit must still publish the root
+/// pages that it wrote. Otherwise CREATE TABLE can get the table id `-root_page` of a root page
+/// in the database file, and recovery finds a sqlite_schema row with both signs of that root.
+#[test]
+fn dropping_checkpoint_after_pager_commit_publishes_root_pages() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let setup = db.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE a(id INTEGER PRIMARY KEY, v BLOB)")
+        .unwrap();
+    for id in 0..20 {
+        setup
+            .execute(format!("INSERT INTO a VALUES ({id}, randomblob(2000))"))
+            .unwrap();
+    }
+    // The data pages of `a` come after its root page, so the root page of the next table
+    // has a larger number than the next table ids.
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    setup
+        .execute("CREATE TABLE b(id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    let ckpt_conn = db.connect();
+    ckpt_conn
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let park = FixedYieldInjector::new([CheckpointYieldPoint::BeforePublishWindow.point()]);
+    ckpt_conn.set_yield_injector(Some(park.clone()));
+    let mut delayed = ckpt_conn.prepare("INSERT INTO b VALUES (1)").unwrap();
+    let io = ckpt_conn.get_pager().io.clone();
+    let mut parked = false;
+    for _ in 0..200_000 {
+        match delayed.step().unwrap() {
+            turso_core::StepResult::Yield | turso_core::StepResult::IO => {
+                if park.is_empty() {
+                    parked = true;
+                    break;
+                }
+                io.step().unwrap();
+            }
+            turso_core::StepResult::Done => break,
+            other => panic!("unexpected checkpoint step: {other:?}"),
+        }
+    }
+    ckpt_conn.set_yield_injector(None);
+    assert!(
+        parked,
+        "auto-checkpoint should park after pager commit and before publishing roots"
+    );
+    drop(delayed);
+
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    for i in 0..40 {
+        setup
+            .execute(format!("CREATE TABLE c{i}(id INTEGER PRIMARY KEY)"))
+            .unwrap();
+        setup
+            .execute(format!("INSERT INTO c{i} VALUES ({i})"))
+            .unwrap();
+    }
+    drop(ckpt_conn);
+    drop(setup);
+
+    db.restart();
+    let conn = db.connect();
+    assert_eq!(
+        get_rows(&conn, "SELECT count(*) FROM a"),
+        vec![vec![Value::from_i64(20)]]
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT id FROM b"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    for i in 0..40 {
+        assert_eq!(
+            get_rows(&conn, &format!("SELECT id FROM c{i}")),
+            vec![vec![Value::from_i64(i)]]
+        );
+    }
+    assert_eq!(
+        get_rows(&conn, "PRAGMA integrity_check"),
+        vec![vec![Value::build_text("ok")]]
+    );
+}
+
 #[test]
 fn commit_between_checkpoint_snapshot_and_collection_survives_restart() {
     use turso_core::StepResult;

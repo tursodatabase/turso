@@ -1064,13 +1064,41 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     /// of `step()`. This mirrors `step()` error handling and also resets pager/WAL
     /// checkpoint bookkeeping.
     pub fn cleanup_after_external_io_error(&mut self, err: LimboError) -> Result<()> {
+        // The pager commit made this checkpoint durable: the database file has its new root
+        // pages and its durable boundary. A checkpoint that stops before its publish window,
+        // for example because its statement is dropped at a yield point, must still publish
+        // them. Otherwise the root-page map does not know these root pages, CREATE TABLE can
+        // get the table id `-root_page` of one of them, and recovery finds a sqlite_schema row
+        // with that negative root page next to the same positive root page.
+        let publish_result =
+            if self.pager_commit_done && matches!(self.state, CheckpointState::CommitPagerTxn) {
+                let materialized_at = WalPos::from_pair(self.pager.wal_pos());
+                if matches!(self.mode, CheckpointMode::Passive { .. }) {
+                    // This checkpoint owns `checkpoint_in_progress`, so no other publish window
+                    // can be open.
+                    turso_assert!(
+                        self.mvstore.try_begin_passive_publish_window(),
+                        "passive publish window is busy while its only checkpoint cleans up"
+                    );
+                    self.apply_passive_publish_window_ordered(materialized_at)
+                } else {
+                    turso_assert!(
+                        self.lock_states.blocking_checkpoint_lock_held,
+                        "blocking checkpoint committed its pager txn without the checkpoint lock"
+                    );
+                    self.apply_checkpoint_publish_window(materialized_at, None)
+                }
+            } else {
+                Ok(())
+            };
+
         // run storage cleanup within proper checkpoint context (e.g. pager has pending read/write txn)
         let result = self.mvstore.storage.on_checkpoint_end(Err(err));
 
         // Drop this checkpoint's staged (not-yet-applied) root-map mutations. They were never
         // written to the shared map (deferred to the post-commit publish window), so a failed
         // checkpoint simply discards them — no revert, no divergence. A post-commit failure
-        // finds these already drained, so nothing is dropped.
+        // publishes them above, so nothing is dropped.
         self.pending_rootmap_ops.clear();
         self.pending_alloc_roots.clear();
 
@@ -1098,7 +1126,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
         self.release_checkpoint_locks_if_needed();
 
-        result
+        publish_result.and(result)
     }
 
     /// Returns all checkpointable [RowVersion]s for that `table_id`, and whether the row is in
