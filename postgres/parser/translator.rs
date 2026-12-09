@@ -136,6 +136,11 @@ pub struct PostgreSQLTranslator {
     /// Whether the translator refuses a UNIQUE constraint that names a column
     /// twice.
     refuses_repeated_unique_column: bool,
+    /// The number of expressions that enclose the expression being translated.
+    expr_depth: std::cell::Cell<usize>,
+    /// The stack reserve of the translation, which the first check of the
+    /// stack sets. See [`PostgreSQLTranslator::check_stack_depth`].
+    stack_reserve: std::cell::Cell<Option<usize>>,
 }
 
 impl PostgreSQLTranslator {
@@ -355,6 +360,7 @@ impl PostgreSQLTranslator {
         &self,
         parse_result: &ParseResult,
     ) -> Result<TranslateResult, ParseError> {
+        self.stack_reserve.set(None);
         let nodes = parse_result.protobuf.nodes();
         let Some(node) = nodes.first() else {
             return Err(ParseError::sqlstate(
@@ -2806,6 +2812,7 @@ impl PostgreSQLTranslator {
         &self,
         select: &pg_query::protobuf::SelectStmt,
     ) -> Result<ast::Select, ParseError> {
+        self.check_stack_depth()?;
         // Top-level SELECT INTO is intercepted (and its IntoClause stripped)
         // before translation, so an INTO seen here is in a nested position,
         // which PG rejects during parse analysis.
@@ -3960,6 +3967,15 @@ impl PostgreSQLTranslator {
     }
 
     fn translate_expr(&self, node: &pg_query::protobuf::Node) -> Result<ast::Expr, ParseError> {
+        let _depth = ExprDepthGuard::enter(&self.expr_depth)?;
+        self.check_stack_depth()?;
+        self.translate_expr_node(node)
+    }
+
+    fn translate_expr_node(
+        &self,
+        node: &pg_query::protobuf::Node,
+    ) -> Result<ast::Expr, ParseError> {
         match &node.node {
             Some(pg_query::protobuf::node::Node::ColumnRef(col_ref)) => {
                 self.translate_column_ref(col_ref)
@@ -12537,6 +12553,68 @@ fn is_default_collation(collname: &[pg_query::protobuf::Node]) -> bool {
         return false;
     };
     unqualified_name(&names, is_pg_catalog).is_some_and(|name| name.eq_ignore_ascii_case("default"))
+}
+
+/// Counts one more level of nested expression until it is dropped.
+struct ExprDepthGuard<'a> {
+    depth: &'a std::cell::Cell<usize>,
+}
+
+impl<'a> ExprDepthGuard<'a> {
+    /// Refuses an expression deeper than [`turso_ast::MAX_EXPR_DEPTH`], as
+    /// the SQLite parser does, because the planner recurses over expressions
+    /// without a check. PostgreSQL accepts deeper expressions and stops only
+    /// at its stack limit, with the same error.
+    fn enter(depth: &'a std::cell::Cell<usize>) -> Result<Self, ParseError> {
+        if depth.get() >= turso_ast::MAX_EXPR_DEPTH {
+            return Err(crate::stack_depth_limit_exceeded());
+        }
+        depth.set(depth.get() + 1);
+        Ok(Self { depth })
+    }
+}
+
+impl Drop for ExprDepthGuard<'_> {
+    fn drop(&mut self) {
+        self.depth.set(self.depth.get() - 1);
+    }
+}
+
+/// The translator stops when less stack than this is left. On a stack that
+/// is smaller than four times this value, a quarter of the stack that is left
+/// at the first check is the reserve.
+const STACK_RESERVE: usize = 256 * 1024;
+
+impl PostgreSQLTranslator {
+    /// Refuses to translate deeper when the stack is almost used, as
+    /// PostgreSQL does with `check_stack_depth()`. The first check of a
+    /// translation sets the reserve: `STACK_RESERVE`, or a quarter of the
+    /// stack that is left when that is less. A thread with a small stack, such
+    /// as the 128 KiB default stack of musl, can then translate usual
+    /// statements.
+    fn check_stack_depth(&self) -> Result<(), ParseError> {
+        // stacker reads the bounds of the thread's own stack. Code that runs
+        // on a different stack, such as a shuttle task, reads 0 because
+        // stacker clips a stack pointer below these bounds to 0. On the
+        // thread's own stack the reading cannot be 0, because the guard page
+        // stops the thread first. Thus a reading of 0 means that the stack is
+        // not known, and the check passes.
+        let Some(left) = stacker::remaining_stack() else {
+            return Ok(());
+        };
+        let reserve = match self.stack_reserve.get() {
+            Some(reserve) => reserve,
+            None => {
+                let reserve = STACK_RESERVE.min(left / 4);
+                self.stack_reserve.set(Some(reserve));
+                reserve
+            }
+        };
+        if (1..reserve).contains(&left) {
+            return Err(crate::stack_depth_limit_exceeded());
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
