@@ -94,8 +94,7 @@ The pg_catalog tables emulated (live, reflecting real schema): `pg_class`,
 `pg_namespace`, `pg_attribute`, `pg_type` (the built-in types that tursopg supports, with the values of PostgreSQL 18, the array of each, and the enum and domain types of the schema; a type without a row is not supported),
 `pg_enum`, `pg_index`, `pg_constraint`, `pg_attrdef`, `pg_tables`, `pg_sequence`, `pg_sequences`,
 `pg_database`, `pg_roles` (built-in `postgres` superuser and `pg_database_owner`, and roles from `CREATE ROLE`), `pg_auth_members` (memberships from `GRANT role TO role`), `pg_proc`, `pg_am`,
-`pg_policy` (row-level security policies, with `polqual` and `polwithcheck`
-as the text `pg_get_expr` prints), `pg_policies`, plus `pg_input_error_info`. Present but
+`pg_policy` (row-level security policies), `pg_policies`, plus `pg_input_error_info`. Present but
 always empty: `pg_trigger`, `pg_statistic_ext`, `pg_inherits`,
 `pg_foreign_table`, `pg_partitioned_table`, `pg_collation`,
 `pg_publication*`, `pg_seclabels` (security labels are not supported).
@@ -117,6 +116,22 @@ Catalog indexes are not implemented, so built-in catalogs report
 privileges that `initdb` granted on its relations, functions and schemas. The
 rows come from the running binary, as the built-in rows of `pg_description` do.
 No statement writes the catalog.
+`pg_index` is a stored table with one row for each index. It also shows the
+rows of the indexes of PostgreSQL's system catalogs, which come from the
+running binary. `indkey` and `indoption` hold the columns of the index and
+their sort order as in PostgreSQL. `indcollation` and `indclass` of a user
+index hold 0 for each column. `indexprs` and `indpred` hold the expressions
+and the predicate in a form that only tursopg reads, and
+`pg_get_expr(indexprs, indrelid)` and `pg_get_expr(indpred, indrelid)` print
+them. `ALTER TABLE ... DROP COLUMN` gives the later columns new numbers in
+`pg_attribute`, and `indkey` follows them.
+`pg_policy` is a stored table with one row for each row-level security
+policy. `polqual` and `polwithcheck` hold the conditions in a form that only
+tursopg reads, as a `pg_node_tree` is a form that only PostgreSQL reads.
+`pg_get_expr(polqual, polrelid)` prints the condition as PostgreSQL does. For a
+condition that it cannot print in that form, it prints the text that
+`CREATE POLICY` wrote. A policy that names `PUBLIC` and other roles has
+`polroles = '{0}'`, as in PostgreSQL.
 `pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the
 comments that `COMMENT ON` stored. The built-in comments come from the running
 binary and are not stored in the database file, so a newer binary shows its own

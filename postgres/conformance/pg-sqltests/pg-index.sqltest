@@ -1,0 +1,140 @@
+# pg_index is a stored catalog. A statement that makes, changes or drops an
+# index writes its row.
+
+@database :memory:
+
+test pg-index-has-a-row-for-each-index-of-a-new-table {
+    CREATE TABLE t (id int PRIMARY KEY, a text UNIQUE, b int);
+    CREATE INDEX t_b_idx ON t (b);
+    SELECT c.relname, t.relname, i.indnatts, i.indnkeyatts, i.indisunique, i.indisprimary, i.indkey
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_class t ON t.oid = i.indrelid
+    WHERE t.relname = 't'
+    ORDER BY c.relname;
+}
+expect {
+    t_a_key|t|1|1|t|f|2
+    t_b_idx|t|1|1|f|f|3
+    t_pkey|t|1|1|t|t|1
+}
+
+test pg-index-indoption-holds-the-order-of-each-column {
+    CREATE TABLE t (a int, b int, c int, d int);
+    CREATE INDEX t_idx ON t (a, b DESC, c NULLS FIRST, d DESC NULLS LAST);
+    SELECT indkey, indoption FROM pg_index WHERE indexrelid = 't_idx'::regclass;
+}
+expect {
+    1 2 3 4|0 3 2 1
+}
+
+test pg-index-vectors-have-subscripts-from-zero {
+    CREATE TABLE t (a int, b int);
+    CREATE INDEX t_idx ON t (b, a);
+    SELECT indkey[0], indkey[1], indoption[0] FROM pg_index WHERE indexrelid = 't_idx'::regclass;
+}
+expect {
+    2|1|0
+}
+
+test pg-index-prints-expressions-and-predicate-with-pg-get-expr {
+    CREATE TABLE t (a int, name text);
+    CREATE INDEX t_plain_idx ON t (a);
+    CREATE INDEX t_expr_idx ON t (lower(name), a) WHERE a > 0;
+    SELECT c.relname, i.indkey, pg_get_expr(i.indexprs, i.indrelid), pg_get_expr(i.indpred, i.indrelid)
+    FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE c.relname LIKE 't\_%' ORDER BY c.relname;
+}
+expect {
+    t_expr_idx|0 1|lower(name)|(a > 0)
+    t_plain_idx|1||
+}
+
+test pg-index-expression-follows-a-renamed-column {
+    CREATE TABLE t (a int, name text);
+    CREATE INDEX t_expr_idx ON t (lower(name)) WHERE a > 0;
+    ALTER TABLE t RENAME COLUMN name TO title;
+    ALTER TABLE t RENAME COLUMN a TO n;
+    SELECT pg_get_expr(indexprs, indrelid), pg_get_expr(indpred, indrelid)
+    FROM pg_index WHERE indexrelid = 't_expr_idx'::regclass;
+}
+expect {
+    lower(title)|(n > 0)
+}
+
+test pg-index-row-goes-with-drop-index {
+    CREATE TABLE t (a int);
+    CREATE INDEX t_idx ON t (a);
+    DROP INDEX t_idx;
+    SELECT count(*) FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    0
+}
+
+test pg-index-rows-go-with-drop-table {
+    CREATE TABLE keep (a int PRIMARY KEY);
+    CREATE TABLE t (id int PRIMARY KEY, a int UNIQUE);
+    CREATE INDEX t_idx ON t (a);
+    DROP TABLE t;
+    SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+    WHERE i.indexrelid >= 16384;
+}
+expect {
+    keep_pkey
+}
+
+# PostgreSQL keeps the number of a column when an earlier column is dropped.
+# Turso gives the later columns new numbers in pg_attribute, and indkey
+# follows them.
+@compat-gap "syntax:alter-table"
+test pg-index-indkey-follows-a-dropped-column {
+    CREATE TABLE t (a int, b int, c int);
+    CREATE INDEX t_c_idx ON t (c);
+    CREATE INDEX t_cb_idx ON t (c, lower(b::text), b);
+    ALTER TABLE t DROP COLUMN a;
+    SELECT c.relname, i.indkey, a.attname
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = i.indkey[0]
+    WHERE i.indrelid = 't'::regclass ORDER BY c.relname;
+}
+expect {
+    t_c_idx|3|c
+    t_cb_idx|3 0 2|c
+}
+expect @tursopg {
+    t_c_idx|2|c
+    t_cb_idx|2 0 1|c
+}
+
+test pg-index-row-of-an-added-constraint {
+    CREATE TABLE t (a int, b int);
+    ALTER TABLE t ADD CONSTRAINT t_ab_key UNIQUE (b, a);
+    SELECT indisunique, indisprimary, indkey FROM pg_index WHERE indexrelid = 't_ab_key'::regclass;
+}
+expect {
+    t|f|2 1
+}
+
+test pg-index-row-is-gone-after-a-rolled-back-create-index {
+    CREATE TABLE t (a int);
+    BEGIN;
+    CREATE INDEX t_idx ON t (a);
+    ROLLBACK;
+    SELECT count(*) FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    0
+}
+
+test pg-index-lists-the-indexes-of-the-system-catalogs {
+    SELECT indexrelid, indrelid, indisunique, indisprimary, indkey, indoption
+    FROM pg_index WHERE indexrelid IN (2662, 2663) ORDER BY indexrelid;
+    SELECT count(*) > 100 FROM pg_index WHERE indexrelid < 16384;
+}
+expect {
+    2662|1259|t|t|1|0
+    2663|1259|t|f|2 3|0 0
+    t
+}

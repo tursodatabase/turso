@@ -54,14 +54,15 @@ use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum,
-    PgInitPrivs, PgNamespace, RowObject, RowSink,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum, PgIndex,
+    PgInitPrivs, PgNamespace, PgPolicy, RowObject, RowSink,
 };
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 use turso_sqlite::SqliteDialect;
 
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
+use crate::pg_type::Vector;
 use crate::schema_init::TableInit;
 
 /// The table of the tombstones of every catalog. A row has the oid of the
@@ -81,7 +82,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 4]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 6]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -94,6 +95,12 @@ static CATALOG_TABLES: LazyLock<[Catalog; 4]> = LazyLock::new(|| {
         // No statement writes it yet. pg_dump compares the ACL of an object
         // with its row here.
         Catalog::of::<PgInitPrivs>(),
+        // CREATE POLICY, DROP POLICY and the statements that drop a table
+        // with policies write it, and the load of the schema state reads it.
+        Catalog::of::<PgPolicy>(),
+        // The statements that create and drop an index write it, and the
+        // load of the schema state reads the table of each index.
+        Catalog::of::<PgIndex>(),
     ]
 });
 
@@ -160,6 +167,10 @@ pub(crate) struct Catalog {
     /// For each column, the type that the overlay declares in place of the
     /// SQLite type of `table`, or None to keep the SQLite type.
     declared_types: Vec<Option<&'static str>>,
+    /// The columns whose type is a vector. The built-in rows and the stored
+    /// table hold the text of a vector, and the overlay gives the value in
+    /// the form of the type.
+    vector_columns: Vec<(usize, Vector)>,
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
@@ -194,6 +205,11 @@ impl Catalog {
             C::NAME
         );
         let declared_types = C::COLUMN_TYPES.iter().map(|ty| declared_type(ty)).collect();
+        let vector_columns = C::COLUMN_TYPES
+            .iter()
+            .enumerate()
+            .filter_map(|(position, ty)| Some((position, vector_type(ty)?)))
+            .collect();
         let key = C::ROWS.key_columns();
         assert!(
             (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
@@ -233,6 +249,7 @@ impl Catalog {
         let mut catalog = Self {
             table,
             declared_types,
+            vector_columns,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
             object,
@@ -439,6 +456,17 @@ impl Catalog {
         )
     }
 
+    /// Puts each vector of `row`, which the catalog holds as text, in the
+    /// form of its type.
+    fn read_vectors(&self, row: &mut [Value]) -> Result<()> {
+        for &(position, vector) in &self.vector_columns {
+            if let Value::Text(text) = &row[position] {
+                row[position] = vector.read(text.as_str())?;
+            }
+        }
+        Ok(())
+    }
+
     /// The values of the key columns of `row`.
     fn key_values(&self, row: &[Value]) -> Result<Vec<i64>> {
         self.key()
@@ -462,10 +490,24 @@ impl Catalog {
 ///
 /// A type is here when the overlay gives the values of its columns in the
 /// form of that type. A `name` is text, as the built-in rows and the stored
-/// table hold it, so its values need no change.
+/// table hold it, so its values need no change. An `oid[]` is the text of
+/// the array, which is how the engine holds an array.
 fn declared_type(bki_type: &str) -> Option<&'static str> {
     match bki_type {
         "name" => Some("name"),
+        "char" => Some("\"char\""),
+        "_oid" => Some("INTEGER[]"),
+        "int2vector" => Some("int2vector"),
+        "oidvector" => Some("oidvector"),
+        _ => None,
+    }
+}
+
+/// The vector type that the type `bki_type` of `postgres.bki` is.
+fn vector_type(bki_type: &str) -> Option<Vector> {
+    match bki_type {
+        "int2vector" => Some(Vector::Int2),
+        "oidvector" => Some(Vector::Oid),
         _ => None,
     }
 }
@@ -881,6 +923,7 @@ impl CatalogCursor {
         if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
             self.row.clear();
             self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
+            self.catalog.read_vectors(&mut self.row)?;
             self.current = Current::Builtin(index);
             return Ok(IOResult::Done(true));
         }
@@ -905,6 +948,7 @@ impl CatalogCursor {
                             self.catalog.name()
                         ))
                     })?;
+                self.catalog.read_vectors(&mut values)?;
                 self.row = values;
                 self.current = Current::Stored(rowid);
                 Ok(IOResult::Done(true))
