@@ -2596,6 +2596,7 @@ fn where_term_rejects_null_row(
             function,
             args,
             result: _result,
+            comparison: _comparison,
         } => typing.function(*function).strict && args.iter().any(|arg| rejects(arg)),
 
         // Both arms must reject on their own: `x OR y` can be TRUE through

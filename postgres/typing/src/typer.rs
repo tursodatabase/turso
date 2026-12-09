@@ -271,6 +271,7 @@ fn call(
         function,
         args: args.into_iter().map(Box::new).collect(),
         result: TypeId(result),
+        comparison: None,
     })
 }
 

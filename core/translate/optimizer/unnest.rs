@@ -131,9 +131,9 @@ use crate::sync::Arc;
 use crate::translate::{
     emitter::Resolver,
     expr::{
-        expr_is_nondeterministic, expr_references_any_subquery, expr_references_subquery_id,
-        expr_type::TypeEnv, expression_can_fail_on_input, get_expr_affinity, walk_expr,
-        walk_expr_mut, WalkControl,
+        as_binary_components, expr_is_nondeterministic, expr_references_any_subquery,
+        expr_references_subquery_id, expr_type::TypeEnv, expression_can_fail_on_input,
+        get_expr_affinity, walk_expr, walk_expr_mut, WalkControl,
     },
     plan::{
         plan_is_correlated, Distinctness, GroupBy, JoinInfo, JoinOrigin, JoinType, JoinedTable,
@@ -1090,10 +1090,11 @@ fn read_column_pair(
     outer_table_ids: &[TableInternalId],
     inner_table_ids: &[TableInternalId],
 ) -> Option<ColumnPair> {
-    let Expr::Binary(left, ast::Operator::Equals, right) = expr else {
+    let (left, operator, right) = as_binary_components(expr).ok().flatten()?;
+    if operator != ast::Operator::Equals.into() {
         return None;
-    };
-    match (left.as_ref(), right.as_ref()) {
+    }
+    match (left, right) {
         (
             inner @ Expr::Column {
                 table: inner_table,
@@ -1427,12 +1428,21 @@ fn is_inner_outer_comparison(
     outer_table_ids: &[TableInternalId],
     inner_table_ids: &[TableInternalId],
 ) -> bool {
-    let Expr::Binary(left, operator, right) = expr else {
-        return false;
+    let (left, right) = match expr {
+        Expr::Binary(left, operator, right) if operator.is_comparison() => (left, right),
+        Expr::TypedCall {
+            function: _function,
+            args,
+            result: _result,
+            comparison: Some(_comparison),
+        } => {
+            let [left, right] = args.as_slice() else {
+                unreachable!("a typed call with a comparison has two arguments");
+            };
+            (left, right)
+        }
+        _ => return false,
     };
-    if !operator.is_comparison() {
-        return false;
-    }
 
     let left_tables = collect_table_refs(left);
     let right_tables = collect_table_refs(right);

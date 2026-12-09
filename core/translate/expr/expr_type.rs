@@ -295,7 +295,7 @@ impl<'a> TypeEnv<'a> {
         }
     }
 
-    fn dialect(&self) -> &dyn Dialect {
+    pub(crate) fn dialect(&self) -> &dyn Dialect {
         match self {
             Self::Statement { resolver, .. } => resolver.catalog.dialect.as_ref(),
             Self::Table { dialect, .. } => *dialect,

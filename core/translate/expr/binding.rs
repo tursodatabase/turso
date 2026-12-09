@@ -651,6 +651,7 @@ pub(crate) fn expr_dialect_type(
             function: _function,
             args: _args,
             result,
+            comparison: _comparison,
         } => Some(ast::DialectType {
             id: *result,
             modifier: ast::TypeMod::NONE,

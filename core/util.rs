@@ -761,11 +761,13 @@ fn exprs_match(
                 function: function1,
                 args: args1,
                 result: result1,
+                comparison: _comparison1,
             },
             Expr::TypedCall {
                 function: function2,
                 args: args2,
                 result: result2,
+                comparison: _comparison2,
             },
         ) => {
             function1 == function2

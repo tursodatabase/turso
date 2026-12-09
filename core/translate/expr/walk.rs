@@ -464,14 +464,13 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         can_fail |= runs_custom_type_function(expr, env);
+        if let ast::Expr::TypedCall { function, .. } = expr {
+            can_fail |= !env.dialect().typing().function(*function).leakproof;
+        }
         if matches!(
             expr,
             ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
-                // FIXME(pg-catalog): every typed call is assumed to fail on
-                // some input. PostgreSQL marks functions that never do as
-                // leakproof (pg_proc.proleakproof): int4eq is, int4pl is not.
-                | ast::Expr::TypedCall { .. }
                 | ast::Expr::Like { .. }
                 | ast::Expr::Raise(_, _)
                 | ast::Expr::Binary(
@@ -580,6 +579,7 @@ pub(super) fn expr_contains_function(
                 function,
                 args,
                 result: _result,
+                comparison: _comparison,
             } => Some(resolver.resolve_function_id(*function, args.len())?),
             _ => None,
         };

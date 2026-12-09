@@ -58,10 +58,17 @@ pub fn as_binary_components(
             ConstraintOperator::Like { not: *not },
             rhs.as_ref(),
         ))),
-        // FIXME(pg-catalog): a typed comparison gives no index constraint,
-        // because the engine can't ask the dialect which comparison a function
-        // is. PostgreSQL looks it up in pg_amop (`<` on int4 is btree strategy
-        // 1).
+        ast::Expr::TypedCall {
+            function: _function,
+            args,
+            result: _result,
+            comparison: Some(operator),
+        } => {
+            let [lhs, rhs] = args.as_slice() else {
+                unreachable!("a typed call with a comparison has two arguments");
+            };
+            Ok(Some((lhs.as_ref(), (*operator).into(), rhs.as_ref())))
+        }
         _ => Ok(None),
     }
 }

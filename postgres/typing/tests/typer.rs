@@ -85,6 +85,7 @@ fn call(function: FunctionId, args: Vec<ast::Expr>, id: u32) -> ast::Expr {
         function,
         args: args.into_iter().map(Box::new).collect(),
         result: TypeId(id),
+        comparison: None,
     }
 }
 

@@ -59,6 +59,10 @@ pub struct FunctionInfo {
     /// (pg_proc.proisstrict in PostgreSQL).
     pub strict: bool,
     pub volatility: Volatility,
+    /// The function fails on no argument values (pg_proc.proleakproof in
+    /// PostgreSQL), so the engine may run it on rows that the original plan
+    /// does not read.
+    pub leakproof: bool,
 }
 
 /// For how long calls of a function with the same arguments return the same
