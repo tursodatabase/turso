@@ -3584,8 +3584,8 @@ fn column_default_text(
     schema: &Schema,
     default: crate::attrdefs::ColumnDefault,
 ) -> Option<String> {
-    let class = crate::classes::class_catalog(schema)?.get_by_oid(default.table_oid)?;
-    let table = schema.get_btree_table(class.relnamespace, class.engine_name.as_deref()?)?;
+    let classes = crate::classes::class_catalog(schema)?;
+    let table = crate::attrdefs::default_table(schema, classes, default.table_oid)?;
     let column = table
         .columns()
         .get(usize::try_from(default.column_number - 1).ok()?)?;

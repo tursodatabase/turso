@@ -196,7 +196,7 @@ impl ColumnDefaults {
 
 /// The table with the oid `table_oid` when it is a user table of `schema`
 /// that can have defaults.
-fn default_table(
+pub(crate) fn default_table(
     schema: &Schema,
     classes: &ClassCatalog,
     table_oid: i64,
