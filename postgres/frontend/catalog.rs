@@ -777,16 +777,11 @@ impl DialectTyping for PostgresDialect {
         }
     }
 
-    // FIXME(pg-catalog): looks up the stored type name in pg_type, because
-    // columns don't store an oid (pg_attribute.atttypid, atttypmod). The
-    // translator writes int8, int2, bool and text as bigint, smallint,
-    // boolean and TEXT, in columns and in casts, and the frontend registers
-    // these types under those names. They are not typnames, so columns and
-    // casts of these types get no type, and the typer types no expression
-    // that has one. Names that are typnames in the translator and in the
-    // registry, and columns that store an oid and a typmod, replace this.
+    // FIXME(pg-catalog): finds the type by the name that the column stores,
+    // because columns don't store an oid and a typmod (pg_attribute.atttypid,
+    // atttypmod). Columns that store them replace this.
     fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
-        turso_pg_typing::type_named(name, &turso_pg_typing::Builtins)
+        crate::typing_hook::declared_type(name)
     }
 
     fn common_type(
@@ -1153,23 +1148,26 @@ pub(crate) fn pg_type_oid(ty_str: &str) -> Option<i64> {
         None => ty_str,
     };
     let name = base.to_lowercase();
-    // FIXME(pg-catalog): The translator writes these SQLite names for types that it lowers: an oid or a serial as INTEGER, money as REAL, bytea as BLOB. A column keeps the PostgreSQL type when the translator stops lowering.
+    // FIXME(pg-catalog): The translator writes these SQLite names for types that it lowers: an oid or a serial as INTEGER, bytea as BLOB. A column keeps the PostgreSQL type when the translator stops lowering.
     let lowered = match name.as_str() {
         "integer" => Some(23),
         "real" => Some(701),
         "blob" => Some(17),
         _ => None,
     };
-    lowered.or_else(|| {
-        BUILT_IN_TYPES
-            .iter()
-            .find(|ty| {
-                ty.name == name
-                    || ty.support.name() == name
-                    || ty.support.aliases().contains(&name.as_str())
-            })
-            .map(|ty| ty.oid)
-    })
+    lowered.or_else(|| registered_type_oid(&name))
+}
+
+/// The oid of the built-in type that tursopg registers under `name`: its
+/// registered name, one of its aliases or its name in pg_type. `name` is in
+/// lower case.
+pub(crate) fn registered_type_oid(name: &str) -> Option<i64> {
+    BUILT_IN_TYPES
+        .iter()
+        .find(|ty| {
+            ty.name == name || ty.support.name() == name || ty.support.aliases().contains(&name)
+        })
+        .map(|ty| ty.oid)
 }
 
 /// The oid of relation `name` of `namespace`, from its stored class row.

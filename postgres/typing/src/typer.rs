@@ -172,8 +172,7 @@ impl Typer<'_> {
         Ok((call, type_of_oid(result)))
     }
 
-    /// The type a written type name stands for: the pg_type row with that
-    /// typname.
+    /// The type that a written type name stands for, as the catalog finds it.
     fn named_type(&self, type_name: &ast::Type) -> Result<DialectType, Unsupported> {
         if type_name.size.is_some() || type_name.array_dimensions > 0 {
             return Err(Unsupported::TypeName);
@@ -186,11 +185,8 @@ impl Typer<'_> {
     }
 }
 
-/// The type named `name` (without a modifier): the pg_type row with that
-/// typname.
-// FIXME(pg-catalog): public only because DialectTyping::declared_type looks up
-// stored type names. Make it private when columns store an oid.
-pub fn type_named(name: &str, catalog: &dyn Catalog) -> Option<DialectType> {
+/// The type named `name` (without a modifier), as `catalog` finds it.
+fn type_named(name: &str, catalog: &dyn Catalog) -> Option<DialectType> {
     catalog.type_oid(name).map(type_of_oid)
 }
 
@@ -208,11 +204,12 @@ fn can_coerce_implicitly(from: TypeId, to: TypeId, catalog: &dyn Catalog) -> boo
 /// `expr`, of type `from`, converted to `to` as PostgreSQL does in `context`
 /// (coerce_type in parse_coerce.c). A conversion to the type of the value
 /// changes nothing. Other conversions run the function of their pg_cast row,
-/// when `context` allows the row.
+/// when `context` allows the row and the function returns `to`.
 // FIXME(pg-catalog): a cast to a type with a modifier, a binary-compatible
 // cast (castmethod b), a cast through the input and output functions
-// (castmethod i), and a function that also takes the type modifier
-// (build_coercion_expression) are not supported.
+// (castmethod i), a function that also takes the type modifier
+// (build_coercion_expression), and a function whose result coerce_type
+// relabels as `to` (such as int4(int2) for int2 to oid) are not supported.
 pub fn coerce(
     expr: ast::Expr,
     from: DialectType,
@@ -239,7 +236,11 @@ pub fn coerce(
         .cast(from.id.0, to.id.0)
         .filter(|row| allowed.contains(&row.context))
         .filter(|row| row.method == 'f')
-        .filter(|row| catalog.function(row.function).map(|f| f.arg_count) == Some(1))
+        .filter(|row| {
+            catalog
+                .function(row.function)
+                .is_some_and(|f| f.arg_count == 1 && f.result == to.id.0)
+        })
         .ok_or(Unsupported::Cast)?;
     call(row.function, vec![expr], to.id.0, engine)
 }

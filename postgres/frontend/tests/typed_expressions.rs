@@ -149,3 +149,38 @@ fn cast_functions_run_only_in_typed_calls() {
     assert!(conn.execute("SELECT int48(5)").is_err());
     assert!(conn.execute("SELECT i2toi4(3)").is_err());
 }
+
+#[test]
+fn column_and_cast_of_a_type_name_alias_are_typed() {
+    // bigint and smallint are the names that tursopg registers for int8 and
+    // int2. The typer finds them by these names.
+    let conn = connect();
+    conn.execute("CREATE TABLE b (x bigint, s smallint)")
+        .unwrap();
+    for (sql, function) in [
+        ("SELECT x * 2 FROM b", "int84mul"),
+        ("SELECT s * s FROM b", "int2mul"),
+        ("SELECT n::bigint * x FROM t, b", "int8mul"),
+    ] {
+        let calls = function_calls(&conn, sql);
+        assert!(
+            calls.iter().any(|insn| insn.contains(function)),
+            "{sql}: {calls:#?}"
+        );
+    }
+}
+
+#[test]
+fn column_of_a_type_that_tursopg_does_not_have_is_refused() {
+    let conn = connect();
+    for ty in ["money", "point", "xml", "bit", "regproc"] {
+        let error = conn
+            .execute(format!("CREATE TABLE u (v {ty})"))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(&format!("unsupported PostgreSQL type: {ty}")),
+            "{ty}: {error}"
+        );
+    }
+}

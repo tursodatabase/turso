@@ -1,6 +1,6 @@
 /// The system catalog rows the typer reads.
 pub trait Catalog {
-    /// The oid of the pg_catalog type named `name`.
+    /// The oid of the type that the written type name `name` stands for.
     fn type_oid(&self, name: &str) -> Option<u32>;
 
     /// The pg_operator row of operator `name` with these operand types. `left`
@@ -23,6 +23,8 @@ pub trait Catalog {
 pub struct FunctionRow {
     /// `pronargs`: the number of arguments.
     pub arg_count: usize,
+    /// `prorettype`: the result type.
+    pub result: u32,
 }
 
 /// The pg_operator columns the typer reads.

@@ -396,13 +396,14 @@ impl Generator {
         };
         if with_from && self.r.one_in(10) {
             let second = match self.r.below(3) {
-                0 => None,
-                1 => Some("ty"),
-                _ => Some(*self.r.pick(&["b", "\"Other\"", "a"])),
+                0 | 1 => "ty",
+                _ => *self.r.pick(&["b", "\"Other\"", "a"]),
             };
-            match second {
-                Some(name) => from.push_str(&format!(", ty AS {name}")),
-                None => from.push_str(", ty"),
+            // PostgreSQL refuses two tables of one name in FROM (42712) and
+            // tursopg does not. That is not a question of types, so the
+            // second table gets a different name.
+            if second != alias.as_deref().unwrap_or("ty") {
+                from.push_str(&format!(", ty AS {second}"));
             }
         }
         Case { from }

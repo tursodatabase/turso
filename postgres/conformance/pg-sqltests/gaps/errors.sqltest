@@ -500,6 +500,7 @@ expect @tursopg error {
     casts of type _mood are not supported
 }
 
+@compat-gap "type:money"
 test table-named-real-does-not-hide-the-type-of-a-money-column {
     CREATE TABLE "real" (x int);
     CREATE TABLE m (v money);
@@ -508,6 +509,10 @@ test table-named-real-does-not-hide-the-type-of-a-money-column {
 }
 expect {
     1|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    unsupported PostgreSQL type: money
 }
 
 test table-named-regproc-does-not-hide-the-type {
