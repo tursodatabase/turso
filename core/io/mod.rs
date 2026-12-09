@@ -527,6 +527,32 @@ pub trait IO: Clock + Send + Sync {
     // remove_file is used in the sync-engine
     fn remove_file(&self, path: &str) -> Result<()>;
 
+    /// Whether [`IO::rename_file`] works: the backend keeps its files on
+    /// a file system that can move a file over another in one step.
+    fn supports_rename(&self) -> bool {
+        false
+    }
+
+    /// Moves the file at `from` to `to`, replacing a file there, in one
+    /// step that a crash cannot leave half done, and makes the move
+    /// durable. Only when [`IO::supports_rename`] says so.
+    fn rename_file(&self, _from: &str, _to: &str) -> Result<()> {
+        Err(crate::LimboError::InternalError(
+            "this IO cannot rename files".to_string(),
+        ))
+    }
+
+    /// Like [`IO::rename_file`] but never replaces a file at `to`: the move
+    /// fails instead, so a file that appeared at `to` after the caller last
+    /// looked is not clobbered. The check against `to` and the move are one
+    /// step that no other writer can slip between, and the move is made
+    /// durable. Only when [`IO::supports_rename`] says so.
+    fn rename_file_no_replace(&self, _from: &str, _to: &str) -> Result<()> {
+        Err(crate::LimboError::InternalError(
+            "this IO cannot rename files".to_string(),
+        ))
+    }
+
     /// Whether this IO backend can back host-filesystem shared WAL coordination.
     fn supports_shared_wal_coordination(&self) -> bool {
         false
@@ -2299,4 +2325,44 @@ mod shuttle_tests {
             self.cv.notify_all();
         }
     }
+}
+
+/// Moves the file at `from` to `to` with the platform rename, replacing a
+/// file at `to`, then syncs the directory the name lives in so the move is
+/// durable. Directories cannot be synced on Windows, and need not be.
+pub(crate) fn rename_file_durably(from: &str, to: &str) -> Result<()> {
+    std::fs::rename(from, to).map_err(|e| crate::error::io_error(e, "rename"))?;
+    sync_rename_dir(to)
+}
+
+/// Moves `from` to `to` only when nothing is at `to`, then syncs the name's
+/// directory so the move is durable. The no-replace step is a hard link at
+/// `to`: it fails if `to` already exists (`EEXIST` on Unix,
+/// `ERROR_ALREADY_EXISTS` on Windows) in one atomic operation no other writer
+/// can slip between, so a file that appeared at `to` is never clobbered. The
+/// source name is then unlinked, leaving the one name `to`. `from` and `to`
+/// are in the same directory (a VACUUM INTO temporary copy beside its
+/// destination), so the link is always within one filesystem.
+pub(crate) fn rename_file_no_replace_durably(from: &str, to: &str) -> Result<()> {
+    std::fs::hard_link(from, to).map_err(|e| crate::error::io_error(e, "rename"))?;
+    std::fs::remove_file(from).map_err(|e| crate::error::io_error(e, "rename"))?;
+    sync_rename_dir(to)
+}
+
+/// Syncs the directory that `path` lives in, so a rename into it is durable.
+/// Directories cannot be synced on Windows, and need not be.
+fn sync_rename_dir(path: &str) -> Result<()> {
+    #[cfg(unix)]
+    {
+        let dir = std::path::Path::new(path)
+            .parent()
+            .filter(|dir| !dir.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        std::fs::File::open(dir)
+            .and_then(|dir| dir.sync_all())
+            .map_err(|e| crate::error::io_error(e, "sync"))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
 }
