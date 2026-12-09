@@ -250,6 +250,27 @@ pub enum LimboError {
     NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
+    /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
+    #[error("{0}")]
+    ArrayShape(String),
+    /// A NULL array given to array_agg of arrays: SQLSTATE 22004 in PostgreSQL.
+    #[error("cannot accumulate null arrays")]
+    ArrayNullInput,
+    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
+    #[error("{0}")]
+    ArrayOperand(String),
+    /// A function that does not search or change an array of more than one dimension: 0A000.
+    #[error("{0}")]
+    ArrayDimensionsUnsupported(String),
+    /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
+    #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
+    ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
+    /// A text that is not the text of an array.
+    #[error("malformed array literal: \"{0}\"")]
+    MalformedArrayLiteral(String),
+    /// A dimension of an array that is longer than an array can be: SQLSTATE 54000.
+    #[error("array size exceeds the maximum allowed (134217727)")]
+    ArraySizeTooLarge,
     /// An array has a bound that does not fit its 32-bit subscripts.
     #[error("array {which} bound is too large: {bound}")]
     ArrayBoundTooLarge { which: &'static str, bound: i64 },

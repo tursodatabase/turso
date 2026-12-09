@@ -9,11 +9,6 @@
 
 @database :memory:
 
-# PostgreSQL reads a string literal next to an array as an array literal, so
-# the text of one element is a malformed array literal. tursopg chooses the
-# same operator and casts the literal to the array, and the cast fails with
-# the SQLSTATE of a constraint.
-@compat-gap "operator:_text || unknown"
 test array-concatenation-with-an-element-literal {
     SELECT ARRAY['a','b']::text[] || 'c';
 }
@@ -21,12 +16,7 @@ test array-concatenation-with-an-element-literal {
 expect error {
     malformed array literal: "c"
 }
-@sqlstate 23000
-expect @tursopg error {
-    cannot cast a non-array value to an array
-}
 
-@compat-gap "operator:unknown || _text"
 test element-literal-concatenation-with-an-array {
     SELECT 'c' || ARRAY['a','b']::text[];
 }
@@ -34,12 +24,7 @@ test element-literal-concatenation-with-an-array {
 expect error {
     malformed array literal: "c"
 }
-@sqlstate 23000
-expect @tursopg error {
-    cannot cast a non-array value to an array
-}
 
-@compat-gap "operator:_int4 || unknown"
 test integer-array-concatenation-with-an-element-literal {
     SELECT ARRAY[1,2]::int4[] || '3';
 }
@@ -47,19 +32,10 @@ test integer-array-concatenation-with-an-element-literal {
 expect error {
     malformed array literal: "3"
 }
-@sqlstate 23000
-expect @tursopg error {
-    cannot cast a non-array value to an array
-}
 
-# The engine drops a NULL element that it appends.
-@compat-gap "operator:_text || text"
 test array-concatenation-with-a-null-element {
     SELECT ARRAY['a','b']::text[] || NULL::text;
 }
 expect {
     {a,b,NULL}
-}
-expect @tursopg {
-    {a,b}
 }

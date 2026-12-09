@@ -1637,6 +1637,24 @@ expect {
     2||2
 }
 
+test unnest-of-an-array-of-bytea-keeps-each-element {
+    SELECT * FROM unnest(ARRAY['\x01'::bytea, '\x0203'::bytea]);
+}
+expect {
+    \\x01
+    \\x0203
+}
+
+test unnest-of-an-array-of-two-dimensions-lists-every-element {
+    SELECT * FROM unnest(ARRAY[ARRAY[1,2],ARRAY[3,4]]);
+}
+expect {
+    1
+    2
+    3
+    4
+}
+
 test unnest-several-arrays-column-names {
     SELECT x, unnest FROM unnest(ARRAY[1, 2], ARRAY['a']) AS t(x);
     SELECT t.b, t.a FROM unnest(ARRAY[1, 2], ARRAY['a']) AS t(a, b) WHERE b IS NULL;

@@ -142,14 +142,16 @@ impl OpenedBTree {
     }
 }
 
+use crate::types::array_text::{read_text_array_of_texts, serialize_array_from_blob};
+
 use super::{
     array::{
-        compute_array_length, compute_array_lower_bound, exec_array_append, exec_array_cat,
-        exec_array_prepend, make_array_from_registers, parse_text_array_value,
-        serialize_array_from_blob,
+        aggregate_arrays, compute_array_length, exec_array_append, exec_array_cat,
+        exec_array_prepend, make_array_from_registers,
     },
     array_value::{
-        encode_array, is_framed, position_of, ArrayValue, ArrayView, DEFAULT_LOWER_BOUND,
+        encode_array, encode_array_of, is_framed, leaf_at, leaf_count, position_of, ArrayValue,
+        ArrayView, DEFAULT_LOWER_BOUND,
     },
     insn::{
         AddSequenceData, AggStepData, ArrayEncodeData, ArrayEncodeTarget, ClearBtreeCount, Cookie,
@@ -2855,7 +2857,6 @@ pub fn op_array_encode(
         reg,
         element_type,
         element_kind,
-        dimensions,
         target,
     } = data.as_ref();
 
@@ -2871,7 +2872,7 @@ pub fn op_array_encode(
     // with ANY affinity, but rejects raw blobs (e.g. zeroblob, X'DEADBEEF') that
     // would crash on read.
     if let Value::Blob(b) = val {
-        if *element_kind == StrictType::Any && *dimensions == 1 && !is_framed(b) {
+        if *element_kind == StrictType::Any && !is_framed(b) {
             // Validate blob is a well-formed record using streaming iterator
             // (no Vec<Value> allocation). Rejects empty blobs and invalid records.
             let valid = !b.is_empty()
@@ -2891,7 +2892,12 @@ pub fn op_array_encode(
     // Extract elements from either blob (MakeArray) or text (JSON literal)
     let raw_array = match val {
         Value::Blob(b) => ArrayValue::decode(b).ok(),
-        Value::Text(text) => parse_text_array_value(text.as_str()),
+        Value::Text(text) => match read_text_array_of_texts(text.as_str()) {
+            Ok(array) => Some(array),
+            Err(error) => {
+                return crate::error::cold_return(Err(error.into_error(text.as_str()).into()));
+            }
+        },
         _ => None,
     };
     let Some(raw_array) = raw_array else {
@@ -2905,12 +2911,16 @@ pub fn op_array_encode(
         );
     }
 
-    let coerced_elements = convert_array_elements(raw_array.elements, *dimensions, data)?;
+    let coerced_elements = convert_array_elements(raw_array.elements, raw_array.dimensions, data)?;
 
     // Serialize coerced elements as a native record-format BLOB
     state.registers.set_value(
         *reg,
-        encode_array(raw_array.lower_bound, &coerced_elements)?,
+        encode_array_of(
+            raw_array.dimensions,
+            raw_array.lower_bound,
+            &coerced_elements,
+        )?,
     );
 
     state.pc += 1;
@@ -2963,7 +2973,7 @@ fn convert_array_elements(
                 let sub_array = ArrayValue::decode(&sub_array).map_err(|_| not_an_array())?;
                 let sub_elements =
                     convert_array_elements(sub_array.elements, dimensions - 1, data)?;
-                encode_array(sub_array.lower_bound, &sub_elements)?
+                encode_array_of(sub_array.dimensions, sub_array.lower_bound, &sub_elements)?
             }
             (2.., Value::Numeric(_) | Value::Text(_)) => return Err(not_an_array()),
             (1, element @ (Value::Numeric(_) | Value::Text(_) | Value::Blob(_))) => {
@@ -3031,27 +3041,28 @@ pub fn op_array_decode(
         insn
     );
 
-    let val = state.registers[*reg].get_value();
-    if matches!(val, Value::Null) {
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
+    decode_array_register(state, *reg, element_output, connection)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
 
-    let text = match val {
+/// Replaces the array record blob in register `reg` with its text. A value that is not a blob
+/// stays as it is.
+fn decode_array_register(
+    state: &mut ProgramState,
+    reg: usize,
+    element_output: &Option<crate::types::TextOutput>,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let text = match state.registers[reg].get_value() {
         Value::Blob(b) if b.is_empty() => "{}".to_string(),
         Value::Blob(b) => {
             serialize_array_from_blob(b, connection.dialect().as_ref(), element_output.clone())?
         }
-        _ => {
-            // Not a blob — leave as-is (might be text from a function result)
-            state.pc += 1;
-            return Ok(InsnFunctionStepResult::Step);
-        }
+        _ => return Ok(()),
     };
-    state.registers.set_text(*reg, Text::new(text))?;
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    state.registers.set_text(reg, Text::new(text))?;
+    Ok(())
 }
 
 pub fn op_value_output(
@@ -3086,6 +3097,7 @@ pub fn op_array_element(
             array_reg,
             index_reg,
             dest,
+            inner,
             subscript: type_subscript,
         },
         insn
@@ -3107,6 +3119,8 @@ pub fn op_array_element(
 
     let result = match arr_val {
         Value::Blob(blob) => match ArrayView::parse(blob) {
+            Ok(view) if view.dimensions() > 1 && !*inner => Value::Null,
+            Ok(view) if view.dimensions() == 1 && *inner => Value::Null,
             Ok(view) => match view.position_of(*subscript) {
                 Some(position) => view
                     .elements()
@@ -3130,46 +3144,81 @@ pub fn op_array_element(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Get the subscript of the first element of an array.
-pub fn op_array_lower_bound(
+/// Get the number of leaves of an array, whatever its dimensions.
+pub fn op_array_leaf_count(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(ArrayLowerBound { reg, dest }, insn);
+    load_insn!(ArrayLeafCount { reg, dest }, insn);
 
-    match compute_array_lower_bound(state.registers[*reg].get_value()) {
-        Some(lower_bound) => state.registers.set_int(*dest, lower_bound),
-        None => state.registers.set_null(*dest),
-    };
+    match state.registers[*reg].get_value() {
+        Value::Blob(blob) => {
+            let count = leaf_count(blob)?;
+            state.registers.set_int(*dest, count as i64);
+        }
+        _ => state.registers.set_null(*dest),
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Give an array the lower bound in a register.
-pub fn op_array_set_lower_bound(
+/// Get the leaf of an array that is number `index_reg`, counted from 1.
+pub fn op_array_leaf(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(ArraySetLowerBound { reg, bound_reg }, insn);
+    load_insn!(
+        ArrayLeaf {
+            reg,
+            index_reg,
+            dest
+        },
+        insn
+    );
 
-    let (Value::Blob(blob), Value::Numeric(Numeric::Integer(bound))) = (
+    let leaf = match (
         state.registers[*reg].get_value(),
-        state.registers[*bound_reg].get_value(),
+        state.registers[*index_reg].get_value(),
+    ) {
+        (Value::Blob(blob), Value::Numeric(Numeric::Integer(index))) => usize::try_from(*index - 1)
+            .ok()
+            .map(|index| leaf_at(blob, index))
+            .transpose()?
+            .flatten(),
+        _ => None,
+    };
+    state
+        .registers
+        .set_value(*dest, leaf.unwrap_or(Value::Null));
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Give an array the leaves in another array, in order.
+pub fn op_array_set_leaves(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    _connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(ArraySetLeaves { reg, leaves_reg }, insn);
+
+    let (Value::Blob(blob), Value::Blob(leaves)) = (
+        state.registers[*reg].get_value(),
+        state.registers[*leaves_reg].get_value(),
     ) else {
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
     };
-    let lower_bound = i32::try_from(*bound).map_err(|_| {
-        LimboError::InternalError(format!("array lower bound {bound} is out of range"))
-    })?;
-    let mut array = ArrayValue::decode(blob)?;
-    array.lower_bound = lower_bound;
+    let leaves = ArrayValue::decode(leaves)?;
+    let array = ArrayValue::decode(blob)?.with_leaves(&mut leaves.elements.into_iter())?;
     state.registers.set_value(*reg, array.encode()?);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -3206,6 +3255,7 @@ pub fn op_make_array(
         MakeArray {
             start_reg,
             count,
+            elements_are_arrays,
             dest
         },
         insn
@@ -3225,7 +3275,7 @@ pub fn op_make_array(
     }
     state.registers.set_value(
         *dest,
-        make_array_from_registers(&state.registers, *start_reg, *count)?,
+        make_array_from_registers(&state.registers, *start_reg, *count, *elements_are_arrays)?,
     );
 
     state.pc += 1;
@@ -3393,40 +3443,23 @@ pub fn op_array_concat(
     _connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(ArrayConcat { lhs, rhs, dest }, insn);
+    load_insn!(
+        ArrayConcat {
+            lhs,
+            rhs,
+            dest,
+            mode
+        },
+        insn
+    );
 
-    // Check NULL before cloning to avoid unnecessary allocation
     let lhs_ref = state.registers[*lhs].get_value();
     let rhs_ref = state.registers[*rhs].get_value();
-
-    // PG-compatible NULL handling for arrays:
-    // array || NULL = array, NULL || array = array, NULL || NULL = NULL
-    if matches!(lhs_ref, Value::Null) && matches!(rhs_ref, Value::Null) {
-        state.registers.set_null(*dest);
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    if matches!(lhs_ref, Value::Null) {
-        state.registers.set_value(*dest, rhs_ref.clone());
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-    if matches!(rhs_ref, Value::Null) {
-        state.registers.set_value(*dest, lhs_ref.clone());
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
-
-    let result = match (lhs_ref, rhs_ref) {
-        (Value::Blob(_), Value::Blob(_)) => exec_array_cat(lhs_ref, rhs_ref)?,
-        (Value::Blob(_), _) => exec_array_append(lhs_ref, rhs_ref)?,
-        (_, Value::Blob(_)) => exec_array_prepend(rhs_ref, lhs_ref)?,
-        _ => {
-            // Neither is an array blob — fall back to string concat
-            Value::build_text(format!("{lhs_ref}{rhs_ref}"))
-        }
+    let result = match mode {
+        crate::vdbe::insn::ArrayConcatMode::Cat => exec_array_cat(lhs_ref, rhs_ref)?,
+        crate::vdbe::insn::ArrayConcatMode::Append => exec_array_append(lhs_ref, rhs_ref)?,
+        crate::vdbe::insn::ArrayConcatMode::Prepend => exec_array_prepend(rhs_ref, lhs_ref)?,
     };
-
     state.registers.set_value(*dest, result);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -3472,6 +3505,9 @@ pub fn op_array_set_element(
         );
     };
     let mut array = ArrayValue::decode(blob)?;
+    if array.dimensions > 1 {
+        return Err(LimboError::ArrayShape("wrong number of array subscripts".to_string()).into());
+    }
     let position = position_of(array.lower_bound, *subscript)
         .filter(|position| *position < array.elements.len());
     match position {
@@ -3728,13 +3764,18 @@ pub fn op_blob_write(
 // pointer-identity check.
 #[cfg_attr(not(test), inline(always))]
 pub fn op_result_row(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ResultRow { start_reg, count }, insn);
+    for (column, element_output) in program.prepared.result_array_decode.iter().enumerate() {
+        if let (Some(element_output), true) = (element_output, column < *count) {
+            decode_array_register(state, *start_reg + column, element_output, connection)?;
+        }
+    }
     let row = Row {
         values: &state.registers[*start_reg] as *const Register,
         count: *count,
@@ -7582,9 +7623,11 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
             payload.push(Value::Blob(crate::alloc::vec![]));
         }
         AggFunc::ArrayAgg => {
-            payload.try_reserve_exact(1)?;
-            // payload[0] = element count (Integer), remaining slots = accumulated values.
+            payload.try_reserve_exact(2)?;
+            // payload[0] = element count (Integer), payload[1] = 1 when the values are arrays,
+            // remaining slots = accumulated values.
             // We serialize to a record blob only in finalize, avoiding O(n²) re-serialization.
+            payload.push(Value::from_i64(0));
             payload.push(Value::from_i64(0));
         }
         AggFunc::Mode => {
@@ -7986,6 +8029,9 @@ fn update_agg_payload(
                 LimboError::InternalError("array_agg count slot must be an integer".into())
             })? as usize;
             payload[0] = Value::from_i64((count + 1) as i64);
+            if matches!(maybe_arg2, Some(Value::Numeric(Numeric::Integer(1)))) {
+                payload[1] = Value::from_i64(1);
+            }
             payload.try_push(arg.try_clone()?)?;
         }
         AggFunc::Mode => {
@@ -8351,19 +8397,20 @@ fn finalize_agg_payload(
             }
         }
         AggFunc::ArrayAgg => {
-            // payload[0] = count, payload[1..] = accumulated values.
-            // Serialize to a record blob only once at finalization.
+            // payload[0] = count, payload[1] = 1 when the values are arrays, payload[2..] =
+            // accumulated values. Serialize to a record blob only once at finalization.
             let count = payload[0].as_int().unwrap_or(0) as usize;
             if count == 0 {
                 Value::Null
-            } else if 1 + count > payload.len() {
+            } else if 2 + count > payload.len() {
                 return Err(LimboError::InternalError(format!(
                     "ArrayAgg: count ({count}) exceeds payload length ({})",
-                    payload.len() - 1
+                    payload.len() - 2
                 )));
+            } else if payload[1].as_int() == Some(1) {
+                aggregate_arrays(&payload[2..2 + count])?
             } else {
-                let elements = &payload[1..1 + count];
-                encode_array(DEFAULT_LOWER_BOUND, elements)?
+                encode_array(DEFAULT_LOWER_BOUND, &payload[2..2 + count])?
             }
         }
         AggFunc::Mode => {
@@ -9806,6 +9853,7 @@ fn op_agg_step_slow(
                 #[cfg(feature = "json")]
                 AggFunc::JsonGroupObject | AggFunc::JsonbGroupObject => Some(*delimiter),
                 AggFunc::PercentileCont | AggFunc::PercentileDisc => Some(*delimiter),
+                AggFunc::ArrayAgg if *delimiter != 0 => Some(*delimiter),
                 _ => None,
             };
             if let Some(arg2_reg) = arg2_reg.filter(|&arg2| arg2 != *col && arg2 != *acc_reg) {
@@ -21125,7 +21173,7 @@ mod tests {
     fn test_array_agg_finalize_bounds_check() {
         // If payload[0] count is larger than the actual payload length,
         // finalize should return an error rather than panicking.
-        let mut payload = vec![Value::from_i64(999)]; // claims 999 elements but has none
+        let mut payload = vec![Value::from_i64(999), Value::from_i64(0)]; // claims 999 elements but has none
         let result = finalize_agg_payload(&AggFunc::ArrayAgg, &mut payload, false, None);
         assert!(
             result.is_err(),

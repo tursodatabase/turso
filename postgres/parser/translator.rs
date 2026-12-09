@@ -18,10 +18,11 @@ use crate::sqlstate::{
     SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_INVALID_GRANT_OPERATION, SQLSTATE_INVALID_NAME,
     SQLSTATE_INVALID_OBJECT_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE,
     SQLSTATE_INVALID_RECURSION, SQLSTATE_INVALID_SCHEMA_DEFINITION,
-    SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER, SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR,
-    SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_PARAMETER, SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION,
-    SQLSTATE_WINDOWING_ERROR, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_INVALID_USE_OF_ESCAPE_CHARACTER, SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+    SQLSTATE_RESERVED_NAME, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN,
+    SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
+    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WINDOWING_ERROR,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use crate::ParseError;
 use pg_query::protobuf::JoinType as PgJoinType;
@@ -4463,26 +4464,57 @@ impl PostgreSQLTranslator {
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("AIndirection missing arg"))?;
                 let mut expr = self.translate_expr(arg)?;
+                if matches!(
+                    arg.node,
+                    Some(pg_query::protobuf::node::Node::AIndirection(_))
+                ) {
+                    expr = ast::Expr::Parenthesized(vec![Box::new(expr)]);
+                }
+                check_array_subscripts(&indirection.indirection)?;
+                let mut after_slice = false;
+                let any_slice = indirection.indirection.iter().any(|step| {
+                    matches!(
+                        &step.node,
+                        Some(pg_query::protobuf::node::Node::AIndices(indices)) if indices.is_slice
+                    )
+                });
                 // Each indirection step is either an index (AIndices) or a field name (String)
                 for step in &indirection.indirection {
                     match &step.node {
                         Some(pg_query::protobuf::node::Node::AIndices(indices)) => {
-                            if indices.is_slice {
-                                // Slice: expr[start:end] → array_slice(expr, start, end)
-                                let start = indices.lidx.as_ref().ok_or_else(|| {
-                                    ParseError::sqlstate(
-                                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                                        "Array slice missing lower index",
-                                    )
-                                })?;
-                                let end = indices.uidx.as_ref().ok_or_else(|| {
-                                    ParseError::sqlstate(
-                                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                                        "Array slice missing upper index",
-                                    )
-                                })?;
-                                let start_expr = self.translate_expr(start)?;
+                            if indices.is_slice || any_slice {
+                                let (start, end) =
+                                    match (indices.is_slice, &indices.lidx, &indices.uidx) {
+                                        (true, Some(start), Some(end)) => (Some(start), end),
+                                        (true, None, _) => {
+                                            return Err(ParseError::sqlstate(
+                                                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                                                "Array slice missing lower index",
+                                            ))
+                                        }
+                                        (true, _, None) | (false, _, None) => {
+                                            return Err(ParseError::sqlstate(
+                                                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                                                "Array slice missing upper index",
+                                            ))
+                                        }
+                                        (false, _, Some(index)) => (None, index),
+                                    };
+                                let start_expr = match start {
+                                    Some(start) => self.translate_expr(start)?,
+                                    None => {
+                                        ast::Expr::Literal(ast::Literal::Numeric("1".to_string()))
+                                    }
+                                };
                                 let end_expr = self.translate_expr(end)?;
+                                if let (true, ast::Expr::FunctionCall { args, .. }) =
+                                    (after_slice, &mut expr)
+                                {
+                                    args.push(Box::new(start_expr));
+                                    args.push(Box::new(end_expr));
+                                    continue;
+                                }
+                                after_slice = true;
                                 expr = ast::Expr::FunctionCall {
                                     name: exact_name("array_slice"),
                                     distinctness: None,
@@ -4500,6 +4532,7 @@ impl PostgreSQLTranslator {
                                     schema_expr: Default::default(),
                                 };
                             } else {
+                                after_slice = false;
                                 // Subscript: expr[index] → array_element(expr, index)
                                 let index_node = indices.uidx.as_ref().ok_or_else(|| {
                                     ParseError::internal_error("Array subscript missing index")
@@ -5088,7 +5121,16 @@ impl PostgreSQLTranslator {
             .ok_or_else(|| ParseError::internal_error(format!("{kw}: missing rhs")))?;
         let lhs = self.translate_operand(lhs_node)?;
 
+        let is_array_constructor = |element: &pg_query::protobuf::Node| {
+            matches!(
+                element.node,
+                Some(pg_query::protobuf::node::Node::AArrayExpr(_))
+            )
+        };
         if let Some(pg_query::protobuf::node::Node::AArrayExpr(arr)) = &rhs_node.node {
+            if arr.elements.iter().any(is_array_constructor) {
+                return self.translate_array_membership(lhs, rhs_node, not);
+            }
             let rhs = arr
                 .elements
                 .iter()
@@ -5101,6 +5143,15 @@ impl PostgreSQLTranslator {
             });
         }
 
+        self.translate_array_membership(lhs, rhs_node, not)
+    }
+
+    fn translate_array_membership(
+        &self,
+        lhs: ast::Expr,
+        rhs_node: &pg_query::protobuf::Node,
+        not: bool,
+    ) -> Result<ast::Expr, ParseError> {
         let array = self.translate_expr(rhs_node)?;
         let call = ast::Expr::FunctionCall {
             name: exact_name("array_contains"),
@@ -8794,6 +8845,29 @@ fn type_size_of_modifiers(modifiers: &[i64]) -> Option<ast::TypeSize> {
         [length] => Some(ast::TypeSize::MaxSize(number(*length))),
         [precision, scale, ..] => Some(ast::TypeSize::TypeSize(number(*precision), number(*scale))),
     }
+}
+
+/// Fails when a run of subscripts, with no field name between, has more than
+/// [ast::MAX_ARRAY_VALUE_DIMENSIONS] of them, as PostgreSQL does.
+fn check_array_subscripts(indirection: &[pg_query::protobuf::Node]) -> Result<(), ParseError> {
+    let mut run = 0;
+    for step in indirection.iter().map(|step| &step.node).chain([&None]) {
+        if matches!(step, Some(pg_query::protobuf::node::Node::AIndices(_))) {
+            run += 1;
+            continue;
+        }
+        if run > ast::MAX_ARRAY_VALUE_DIMENSIONS {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
+                format!(
+                    "number of array dimensions ({run}) exceeds the maximum allowed ({})",
+                    ast::MAX_ARRAY_VALUE_DIMENSIONS
+                ),
+            ));
+        }
+        run = 0;
+    }
+    Ok(())
 }
 
 /// PostgreSQL accepts any number of `[]` in a type name, but a Turso column
@@ -14238,6 +14312,29 @@ mod tests {
     }
 
     #[test]
+    fn a_subscript_of_more_than_six_dimensions_is_refused() {
+        let subscripts = |count: usize, slice: bool| {
+            let one = if slice { "[1:1]" } else { "[1]" };
+            format!("SELECT a{} FROM t", one.repeat(count))
+        };
+        for slice in [false, true] {
+            assert_translates(&subscripts(6, slice));
+            for count in [7, 8] {
+                assert_rejected(
+                    &subscripts(count, slice),
+                    &format!(
+                        "number of array dimensions ({count}) exceeds the maximum allowed (6)"
+                    ),
+                );
+            }
+        }
+        assert_rejected(
+            "SELECT a[1][1:2][1][1][1][1][1] FROM t",
+            "number of array dimensions (7)",
+        );
+    }
+
+    #[test]
     fn test_create_materialized_view() {
         let translator = PostgreSQLTranslator::new();
         let sql = "CREATE MATERIALIZED VIEW totals AS SELECT category, SUM(price) FROM products GROUP BY category";
@@ -16164,8 +16261,8 @@ mod tests {
     #[test]
     fn fail_closed_cast_type_modifiers() {
         assert_not_supported("SELECT now()::timestamp(0)", "a type modifier in a cast");
-        assert_not_supported("SELECT 'a'::varchar(3)[]", "a type modifier in a cast");
-        assert_translates("SELECT '1.5'::numeric, 'a'::varchar, 1::int[]");
+        assert_not_supported("SELECT 'a'::int4(3)[]", "a type modifier in a cast");
+        assert_translates("SELECT '1.5'::numeric, 'a'::varchar, 1::int[], 'a'::varchar(3)[]");
         assert_translates(
             "SELECT '1.239'::numeric(5, 2), CAST('abcdef' AS varchar(3)), 'a'::char(3)",
         );

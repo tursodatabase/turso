@@ -381,6 +381,9 @@ pub struct SorterOpenData {
 pub struct AggStepData {
     pub acc_reg: usize,
     pub col: usize,
+    /// The register of the second argument of the aggregate: the delimiter of group_concat, the
+    /// value of a JSON object, the fraction of a percentile, or for array_agg a register that
+    /// holds 1 when the argument is an array (0 or no register: it is not).
     pub delimiter: usize,
     pub func: AccumulatorFunc,
     /// The collation MIN, MAX, mode and percentile compare the argument with.
@@ -450,6 +453,17 @@ pub struct IvmSumFinalizeData {
     pub dest_reg: usize,
 }
 
+/// What `||` does with an array operand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArrayConcatMode {
+    /// Both operands are arrays.
+    Cat,
+    /// The left operand is an array and the right one an element.
+    Append,
+    /// The left operand is an element and the right one an array.
+    Prepend,
+}
+
 /// Data for ArrayEncode instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct ArrayEncodeData {
@@ -457,8 +471,6 @@ pub struct ArrayEncodeData {
     /// The declared element type name, for error messages.
     pub element_type: Arc<str>,
     pub element_kind: crate::types::StrictType,
-    /// The number of dimensions of the array: 2 for INTEGER[][].
-    pub dimensions: u32,
     pub target: ArrayEncodeTarget,
 }
 
@@ -1126,11 +1138,14 @@ pub enum Insn {
     },
 
     /// Access element at index from a record-format array BLOB.
-    /// If array is NULL or index out of bounds, dest = NULL.
+    /// If array is NULL or index out of bounds, dest = NULL. An array of more than one dimension
+    /// gives NULL for one subscript, as PostgreSQL does, unless `inner` says that the caller
+    /// subscripts the result again: then it gives the inner array.
     ArrayElement {
         array_reg: usize,
         index_reg: usize,
         dest: usize,
+        inner: bool,
         /// The subscripts of the type of the operand, when it is a text of a type that has them.
         subscript: Option<crate::types::Subscript>,
     },
@@ -1142,25 +1157,36 @@ pub enum Insn {
         dest: usize,
     },
 
-    /// Get the subscript of the first element of an array.
+    /// Get the number of elements of an array that are not arrays, whatever its dimensions.
     /// If the value is not an array, dest = NULL.
-    ArrayLowerBound {
+    ArrayLeafCount {
         reg: usize,
         dest: usize,
     },
 
-    /// Give the array in `reg` the lower bound in `bound_reg`.
-    ArraySetLowerBound {
+    /// Get the leaf of the array in `reg` that is number `index_reg`, counted from 1.
+    ArrayLeaf {
         reg: usize,
-        bound_reg: usize,
+        index_reg: usize,
+        dest: usize,
+    },
+
+    /// Replace the leaves of the array in `reg` with the elements of the array in `leaves_reg`,
+    /// which has as many. The array keeps its dimensions and its lower bounds.
+    ArraySetLeaves {
+        reg: usize,
+        leaves_reg: usize,
     },
 
     /// Create an array from contiguous registers (static count).
     /// Reads `count` values from start_reg..start_reg+count,
     /// serializes via ImmutableRecord, stores Value::Blob in dest.
+    /// `elements_are_arrays` says that the operands are arrays, which the type of the expression
+    /// decides; the dimensions of the result are then one more than those of the operands.
     MakeArray {
         start_reg: usize,
         count: usize,
+        elements_are_arrays: bool,
         dest: usize,
     },
 
@@ -1233,16 +1259,13 @@ pub enum Insn {
         column: usize,
         dest: usize,
     },
-    /// Concatenate/append/prepend arrays. PostgreSQL-compatible semantics:
-    /// - blob || blob → array_cat
-    /// - blob || scalar → array_append
-    /// - scalar || blob → array_prepend
-    ///
-    /// Falls back to string Concat for non-array operands.
+    /// `lhs || rhs` where an operand is an array: array_cat, array_append or array_prepend, as the
+    /// types of the operands say.
     ArrayConcat {
         lhs: usize,
         rhs: usize,
         dest: usize,
+        mode: ArrayConcatMode,
     },
 
     /// Set element at index in a record-format array BLOB.
@@ -2613,8 +2636,9 @@ impl InsnVariants {
             InsnVariants::ValueOutput => execute::op_value_output,
             InsnVariants::ArrayElement => execute::op_array_element,
             InsnVariants::ArrayLength => execute::op_array_length,
-            InsnVariants::ArrayLowerBound => execute::op_array_lower_bound,
-            InsnVariants::ArraySetLowerBound => execute::op_array_set_lower_bound,
+            InsnVariants::ArrayLeafCount => execute::op_array_leaf_count,
+            InsnVariants::ArrayLeaf => execute::op_array_leaf,
+            InsnVariants::ArraySetLeaves => execute::op_array_set_leaves,
             InsnVariants::MakeArray => execute::op_make_array,
             InsnVariants::StructField => execute::op_struct_field,
             InsnVariants::UnionPack => execute::op_union_pack,

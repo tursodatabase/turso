@@ -2733,6 +2733,10 @@ pub struct TypeField {
 /// dimensions in three bits.
 pub const MAX_ARRAY_DIMENSIONS: u32 = 7;
 
+/// The most dimensions that an array value has, and the most subscripts that
+/// one subscript expression takes, as in PostgreSQL.
+pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
+
 /// Column type
 // https://sqlite.org/syntax/type-name.html
 #[derive(Clone, Debug, PartialEq, Eq)]

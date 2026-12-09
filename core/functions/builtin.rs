@@ -1094,10 +1094,7 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::ArrayPosition => {
             check_arg_count(args, 2)?;
-            Ok(exec_array_position(
-                args[0].get_value(),
-                args[1].get_value(),
-            ))
+            exec_array_position(args[0].get_value(), args[1].get_value())
         }
         ScalarFunc::ArrayLength => {
             let dim = if args.len() >= 2 {
@@ -1113,10 +1110,8 @@ pub fn call_builtin_scalar(
             )
         }
         ScalarFunc::Cardinality => {
-            check_arg_count(args, 2)?;
-            let dimensions = args[1].get_value().as_int().unwrap_or(1);
-            Ok(compute_cardinality(args[0].get_value(), dimensions)
-                .map_or(Value::Null, Value::from_i64))
+            check_arg_count(args, 1)?;
+            Ok(compute_cardinality(args[0].get_value()).map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
             check_arg_count(args, 2)?;
@@ -1128,12 +1123,11 @@ pub fn call_builtin_scalar(
             Ok(bound.map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArraySlice => {
-            check_arg_count(args, 3)?;
-            exec_array_slice(
-                args[0].get_value(),
-                args[1].get_value(),
-                args[2].get_value(),
-            )
+            let bounds: Vec<(&Value, &Value)> = args[1..]
+                .chunks_exact(2)
+                .map(|bound| (bound[0].get_value(), bound[1].get_value()))
+                .collect();
+            exec_array_slice(args[0].get_value(), &bounds)
         }
         ScalarFunc::StringToArray => {
             let null_str = if args.len() >= 3 {

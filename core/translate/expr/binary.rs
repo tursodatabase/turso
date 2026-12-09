@@ -687,13 +687,24 @@ pub(super) fn emit_binary_insn(
             })
         }
         ast::Operator::Concat => {
-            if is_array(lhs_expr, referenced_tables, resolver)
-                || is_array(rhs_expr, referenced_tables, resolver)
-            {
+            let lhs_is_array = is_array(lhs_expr, referenced_tables, resolver);
+            let rhs_is_array = is_array(rhs_expr, referenced_tables, resolver);
+            if lhs_is_array || rhs_is_array {
+                // FIXME(pg-catalog): This chooses between the pg_operator entries `anyarray || anyarray`, `anyarray || anyelement` and `anyelement || anyarray` from whether an operand is an array and whether it is a NULL literal, because the AST does not carry PostgreSQL types. A lookup in pg_operator by the types of both operands, in an expression tree that carries PostgreSQL types, replaces this.
+                let mode = match (lhs_is_array, rhs_is_array) {
+                    (true, false) if !is_null_literal(rhs_expr) => {
+                        crate::vdbe::insn::ArrayConcatMode::Append
+                    }
+                    (false, true) if !is_null_literal(lhs_expr) => {
+                        crate::vdbe::insn::ArrayConcatMode::Prepend
+                    }
+                    _ => crate::vdbe::insn::ArrayConcatMode::Cat,
+                };
                 program.emit_insn(Insn::ArrayConcat {
                     lhs,
                     rhs,
                     dest: target_register,
+                    mode,
                 });
             } else {
                 program.emit_insn(Insn::Concat {
@@ -902,6 +913,10 @@ fn containment_func(
         ast::Operator::ArrayOverlap => ScalarFunc::ArrayOverlap,
         _ => unreachable!("only @> and && run an array function"),
     }))
+}
+
+fn is_null_literal(expr: &Expr) -> bool {
+    matches!(expr, Expr::Literal(ast::Literal::Null))
 }
 
 /// Whether `expr` is an array, or a value of a type whose values are arrays,

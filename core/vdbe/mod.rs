@@ -2491,6 +2491,7 @@ pub struct PreparedProgram {
     pub reads_database_file: bool,
     pub result_columns: Vec<ResultSetColumn>,
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    pub result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     pub table_references: TableReferences,
     pub sql: String,
     /// The statement is ANALYZE, so its completion refreshes the in-memory

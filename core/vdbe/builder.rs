@@ -330,6 +330,12 @@ pub struct ProgramBuilder {
     /// What `Statement::get_column_type_info` reports for each result column. Only
     /// filled in when custom types are enabled.
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    /// The result columns of each SELECT of a compound query, which give the type of each column
+    /// together. Empty for a query that is not compound.
+    pub result_column_branches: Vec<Vec<ResultSetColumn>>,
+    /// For each result column that is an array, how ResultRow writes it as text. Empty when no
+    /// column is an array.
+    pub result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     /// Bytecode instructions emitted so far.
     pub insns: Vec<Insn>,
     /// Registry of materialized CTEs, keyed by cte_id.
@@ -939,6 +945,8 @@ impl ProgramBuilder {
             parameters: Parameters::new(),
             result_columns: Vec::new(),
             result_column_types: Vec::new(),
+            result_array_decode: Vec::new(),
+            result_column_branches: Vec::new(),
             table_references: TableReferences::new(vec![], vec![]),
             nested_level: 0,
             // These labels will be filled when `prologue()` is called
@@ -1582,7 +1590,7 @@ impl ProgramBuilder {
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
         });
     }
 
@@ -2891,6 +2899,7 @@ impl ProgramBuilder {
             reads_database_file: self.flags.reads_database_file(),
             result_columns: self.result_columns,
             result_column_types: self.result_column_types,
+            result_array_decode: self.result_array_decode,
             table_references: self.table_references,
             sql: sql.to_string(),
             refreshes_analyze_stats: sql

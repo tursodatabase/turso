@@ -129,15 +129,11 @@ impl ExprType {
         }
     }
 
-    /// The OUTPUT of the element type of a one-dimensional array. A condition
-    /// is a value of the schema's type for conditions, and a domain has the
-    /// OUTPUT of its base type.
+    /// The OUTPUT of the element type of an array. A condition is a value of
+    /// the schema's type for conditions, and a domain has the OUTPUT of its
+    /// base type.
     pub(crate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
-        let Self::Array {
-            element,
-            dimensions: 1,
-        } = self
-        else {
+        let Self::Array { element, .. } = self else {
             return None;
         };
         element.output(schema)
@@ -1103,6 +1099,8 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         } => (without_domain(*element, schema), dimensions),
         scalar => (scalar, 0),
     };
+    // FIXME(pg-catalog): PostgreSQL types have no dimensions, so every array is one type, such as int4[]. An expression tree that carries PostgreSQL types replaces this clamp.
+    let dimensions = dimensions.min(1);
     let registered = |name: &str| {
         OperandType::Registered(ast::Type {
             name: name.to_string(),
@@ -1246,7 +1244,9 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
             dimensions,
         } => match dialect_cast_source(*element, schema) {
             CastSource::Typed(element, _) => typed(element.identity, dimensions),
-            other => other,
+            // FIXME(pg-catalog): PostgreSQL resolves an array of untyped elements to text[]. A dialect that types the expression replaces this.
+            CastSource::Untyped => typed(TypeIdentity::Name("TEXT".to_string()), dimensions),
+            CastSource::Unnamed => typed(TypeIdentity::Name("ANY".to_string()), dimensions),
         },
         _ => CastSource::Unnamed,
     }

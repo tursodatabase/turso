@@ -619,8 +619,9 @@ fn with_dml_row<'a>(
 }
 
 /// Emits the OUTPUT of the value in `reg` that is written to `column`, when
-/// `source` says the value has a registered type that is not an array (see
-/// `emit_output_for_other_type`).
+/// `source` says the value has a registered type, or is an array of one that
+/// is written to an array column. An array gets the OUTPUT of each of its
+/// leaves (see `emit_output_for_other_type`).
 pub(crate) fn emit_output_for_assignment(
     program: &mut ProgramBuilder,
     source: CastSource,
@@ -631,7 +632,7 @@ pub(crate) fn emit_output_for_assignment(
     let CastSource::Typed(
         TypeRef {
             identity: TypeIdentity::Registered(source_type),
-            array_dimensions: 0,
+            array_dimensions,
             ..
         },
         _,
@@ -639,10 +640,23 @@ pub(crate) fn emit_output_for_assignment(
     else {
         return Ok(());
     };
-    if column.is_array() {
-        return Ok(());
+    match (array_dimensions > 0, column.is_array()) {
+        (false, false) => {
+            emit_output_for_other_type(program, &source_type, &column.ty_str, reg, resolver)
+        }
+        (true, true) => {
+            emit_array_leaf_loop(program, reg, ArrayInput::Blob, |program, leaf_reg| {
+                emit_output_for_other_type(
+                    program,
+                    &source_type,
+                    &column.ty_str,
+                    leaf_reg,
+                    resolver,
+                )
+            })
+        }
+        _ => Ok(()),
     }
-    emit_output_for_other_type(program, &source_type, &column.ty_str, reg, resolver)
 }
 
 /// Emits the OUTPUT of the value in `reg`, of type `source`, when the value

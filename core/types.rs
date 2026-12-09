@@ -33,6 +33,7 @@ use std::iter::{FusedIterator, Peekable};
 use std::ops::Deref;
 use std::task::{Poll, Waker};
 
+pub(crate) mod array_text;
 mod custom_type;
 mod enum_type;
 

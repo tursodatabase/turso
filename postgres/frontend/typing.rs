@@ -373,14 +373,18 @@ fn result_type(result_type: ResultType, args: &[Box<ast::Expr>], typer: &ExprTyp
             _ => any,
         },
         ResultType::ElementOfTheFirstArgument => match first_argument() {
-            Some(ExprType::Array {
-                element,
-                dimensions,
-            }) => ExprType::array(*element, dimensions - 1),
+            Some(ExprType::Array { element, .. }) => *element,
+            Some(element) if args.first().is_some_and(|arg| is_subscript(arg)) => element,
             _ => any,
         },
         ResultType::Unknown => any,
     }
+}
+
+/// Whether `expr` is a subscript of an array. An array type does not tell its dimensions in
+/// PostgreSQL, so a second subscript of a value whose type has one dimension reads the element.
+fn is_subscript(expr: &ast::Expr) -> bool {
+    matches!(expr, ast::Expr::FunctionCall { name, .. } if name.as_str().eq_ignore_ascii_case("array_element"))
 }
 
 /// The type of a call to a function that declares the type it returns.

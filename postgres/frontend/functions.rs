@@ -393,7 +393,7 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
             "bigint out of range", None,
         ))?,
-        "pg_cast"(FunctionArity::Exact(3), true) => crate::cast_planning::exec_pg_cast(connection, args)?,
+        "pg_cast"(FunctionArity::OneOf(&[3, 5]), true) => crate::cast_planning::exec_pg_cast(connection, args)?,
         "textlike"(FunctionArity::Exact(2), true) => exec_textlike(args, false)?,
         "~~*"(FunctionArity::Exact(2), true) => exec_textlike(args, true)?,
         "like_escape"(FunctionArity::Exact(2), true) => exec_like_escape(args)?,
@@ -1481,16 +1481,10 @@ fn text_array_elements(func: &str, value: &Value) -> Result<Option<Vec<Option<St
     let elements = match value {
         Value::Null => return Ok(None),
         // FIXME(pg-catalog): This reads each text value as a text array literal, because a value does not carry its PostgreSQL type. PostgreSQL reads only a string literal or a parameter without a type so: pg_operator has `?|`, `?&`, `#>` and `#>>` only with a text[] right operand, so `j ?| '{a}'::text` fails with 42883. An expression tree that carries PostgreSQL types replaces this.
-        Value::Text(text) => {
-            turso_core::parse_text_array_of_texts(text.as_str()).ok_or_else(|| {
-                sqlstate_error(
-                    SQLSTATE_INVALID_TEXT_REPRESENTATION,
-                    format!("malformed array literal: \"{}\"", text.as_str()),
-                    None,
-                )
-            })?
-        }
-        Value::Blob(_) => turso_core::array_values_from_any(value)
+        Value::Text(text) => turso_core::read_text_array_of_texts(text.as_str())
+            .map_err(|error| error.into_error(text.as_str()))?
+            .leaves()?,
+        Value::Blob(_) => turso_core::array_leaves(value)
             .ok_or_else(|| undefined_function(func, &["jsonb", "bytea"]))?,
         Value::Numeric(_) => return Err(undefined_function(func, &["jsonb", pg_type_name(value)])),
     };
