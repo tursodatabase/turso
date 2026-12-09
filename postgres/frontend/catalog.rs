@@ -781,6 +781,14 @@ impl DialectTyping for PostgresDialect {
         crate::typing_hook::type_expr(expr, context, self.typing)
     }
 
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        context: &dyn turso_core::ast::TypingContext,
+    ) -> Option<turso_core::ast::DialectType> {
+        crate::typing_hook::type_of(expr, context)
+    }
+
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
         // The typer takes each function of a typed call from
         // pg_operator.oprcode or pg_cast.castfunc, so pg_proc has it.

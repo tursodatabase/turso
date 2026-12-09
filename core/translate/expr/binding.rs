@@ -665,7 +665,11 @@ pub(crate) fn expr_dialect_type(
             let (_, table) = tables?.find_table_by_internal_id(*table)?;
             table_column_dialect_type(table, *column, resolver)
         }
-        _ => None,
+        _ => resolver
+            .catalog
+            .dialect
+            .typing()
+            .type_of(expr, &typing_context(tables, resolver)),
     }
 }
 

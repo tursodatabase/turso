@@ -344,3 +344,20 @@ fn strict_typing_does_not_type_is_unknown_as_is_null() {
     let error = strict.execute("SELECT n IS UNKNOWN FROM t").unwrap_err();
     assert_eq!(error.sqlstate, "0A000", "{error:?}");
 }
+
+/// A result column of IS NULL, NOT, AND or OR has the type the typer gives
+/// it: boolean (oid 16).
+#[test]
+fn null_tests_and_bool_exprs_give_a_boolean_column() {
+    let conn = connect_with(TypingMode::Strict);
+    for sql in [
+        "SELECT n IS NULL FROM t",
+        "SELECT NOT (n < 2) FROM t",
+        "SELECT n > 1 AND n + 1 IS NOT NULL FROM t",
+    ] {
+        let statement = conn.prepare(sql).unwrap();
+        let info = statement.get_column_type_info(0).unwrap().unwrap();
+        let oid = info.dialect_type.map(|ty| ty.id.0);
+        assert_eq!(oid, Some(16), "{sql}");
+    }
+}
