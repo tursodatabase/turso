@@ -200,7 +200,9 @@ fn check_savepoint_rollback_rewind(db_opts: DatabaseOpts) {
     conn.execute("COMMIT").unwrap();
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM t"), 500);
 
-    // Exactly one frame written inside a savepoint must also be rewound.
+    // Exactly one frame written inside a savepoint must also be rewound. Row
+    // 500 is on another leaf than row 3: a cache flush writes a page over its
+    // frame of the transaction instead of appending one.
     conn.execute("BEGIN").unwrap();
     conn.execute("UPDATE t SET x = zeroblob(20) WHERE id = 3")
         .unwrap();
@@ -209,7 +211,7 @@ fn check_savepoint_rollback_rewind(db_opts: DatabaseOpts) {
     }
     conn.execute("SAVEPOINT one_frame_sp").unwrap();
     let one_frame = wal.get_max_frame();
-    conn.execute("UPDATE t SET x = zeroblob(10) WHERE id = 2")
+    conn.execute("UPDATE t SET x = zeroblob(10) WHERE id = 500")
         .unwrap();
     for c in conn.cacheflush().unwrap() {
         db.io.wait_for_completion(c).unwrap();
@@ -223,7 +225,7 @@ fn check_savepoint_rollback_rewind(db_opts: DatabaseOpts) {
     assert_eq!(wal.get_max_frame(), one_frame);
     conn.execute("COMMIT").unwrap();
     assert_eq!(
-        query_i64(&conn, "SELECT length(x) FROM t WHERE id = 2"),
+        query_i64(&conn, "SELECT length(x) FROM t WHERE id = 500"),
         1000
     );
     assert_eq!(query_i64(&conn, "SELECT length(x) FROM t WHERE id = 3"), 20);
