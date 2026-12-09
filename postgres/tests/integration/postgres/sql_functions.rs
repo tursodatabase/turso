@@ -20,6 +20,69 @@ fn sqlstate_of(conn: &PgConnection, sql: &str) -> String {
 }
 
 #[test]
+fn another_connection_sees_a_function_once_it_is_committed() {
+    let db = TempDatabase::builder().build();
+    let writer = db.connect_postgres();
+    let reader = db.connect_postgres();
+
+    writer.execute("BEGIN").unwrap();
+    writer
+        .execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap();
+    assert_eq!(query(&writer, "SELECT answer()"), [[Value::from_i64(42)]]);
+    assert_eq!(sqlstate_of(&reader, "SELECT answer()"), "42883");
+    writer.execute("COMMIT").unwrap();
+    assert_eq!(query(&reader, "SELECT answer()"), [[Value::from_i64(42)]]);
+
+    // A statement prepared before the function changed runs the new body.
+    let mut prepared = reader.prepare("SELECT answer()").unwrap();
+    writer
+        .execute("CREATE OR REPLACE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 43'")
+        .unwrap();
+    assert_eq!(
+        prepared.run_collect_rows().unwrap(),
+        [[Value::from_i64(43)]]
+    );
+
+    writer.execute("DROP FUNCTION answer()").unwrap();
+    assert_eq!(sqlstate_of(&reader, "SELECT answer()"), "42883");
+}
+
+/// Runs on a database in the MVCC journal mode too.
+#[turso_macros::test(mvcc)]
+fn a_rollback_undoes_the_change_of_a_function(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    let functions = "SELECT count(*) FROM pg_proc WHERE proname = 'answer'";
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap();
+    assert_eq!(query(&conn, "SELECT answer()"), [[Value::from_i64(42)]]);
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(sqlstate_of(&conn, "SELECT answer()"), "42883");
+    assert_eq!(query(&conn, functions), [[Value::from_i64(0)]]);
+
+    conn.execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("CREATE OR REPLACE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 43'")
+        .unwrap();
+    assert_eq!(query(&conn, "SELECT answer()"), [[Value::from_i64(43)]]);
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(query(&conn, "SELECT answer()"), [[Value::from_i64(42)]]);
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("DROP FUNCTION answer()").unwrap();
+    assert_eq!(sqlstate_of(&conn, "SELECT answer()"), "42883");
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(query(&conn, "SELECT answer()"), [[Value::from_i64(42)]]);
+
+    conn.execute("DROP FUNCTION answer()").unwrap();
+    assert_eq!(sqlstate_of(&conn, "SELECT answer()"), "42883");
+    assert_eq!(query(&conn, functions), [[Value::from_i64(0)]]);
+}
+
+#[test]
 fn functions_are_stored_in_the_database_file() {
     let db = TempDatabase::builder().build();
     let conn = db.connect_postgres();
@@ -305,6 +368,78 @@ fn an_argument_that_changes_between_reads_is_refused_for_a_parameter_read_twice(
         query(&conn, "SELECT double(once(1.5)), once(random()) >= 1"),
         [[Value::from_f64(5.0), Value::from_i64(1)]]
     );
+}
+
+#[test]
+fn only_a_superuser_creates_and_drops_functions() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap();
+    conn.execute("CREATE ROLE alice").unwrap();
+    conn.execute("SET ROLE alice").unwrap();
+    for sql in [
+        "CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE OR REPLACE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "DROP FUNCTION answer()",
+    ] {
+        assert_eq!(sqlstate_of(&conn, sql), "42501", "{sql}");
+    }
+    // PostgreSQL looks for the function before it checks its owner.
+    assert_eq!(sqlstate_of(&conn, "DROP FUNCTION nothing()"), "42883");
+    // Every role may call a function, as in PostgreSQL, where PUBLIC has
+    // EXECUTE on a new function.
+    assert_eq!(query(&conn, "SELECT answer()"), [[Value::from_i64(42)]]);
+}
+
+#[test]
+fn drop_function_names_each_object_that_calls_the_function() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE FUNCTION dep(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1'",
+        "CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+        "CREATE TABLE d (v int DEFAULT dep(1), w int CHECK (dep(w) > 0), x int DEFAULT other())",
+        "CREATE VIEW dv AS SELECT dep(v) FROM d",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let of_dep = "the default of column v in table d depends on function dep(integer)\n\
+                  a CHECK constraint in table d depends on function dep(integer)\n\
+                  view dv depends on function dep(integer)";
+    let error = conn.execute("DROP FUNCTION dep(int)").unwrap_err();
+    assert_eq!(error.sqlstate.to_string(), "2BP01");
+    assert_eq!(error.detail.as_deref(), Some(of_dep));
+    // A DROP of several functions names the objects of each.
+    let error = conn.execute("DROP FUNCTION dep(int), other()").unwrap_err();
+    assert_eq!(error.sqlstate.to_string(), "2BP01");
+    assert_eq!(
+        error.detail,
+        Some(format!(
+            "{of_dep}\nthe default of column x in table d depends on function other()"
+        ))
+    );
+}
+
+#[test]
+fn functions_cannot_change_in_a_read_only_transaction() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap();
+    conn.execute("BEGIN READ ONLY").unwrap();
+    assert_eq!(
+        sqlstate_of(
+            &conn,
+            "CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'"
+        ),
+        "25006"
+    );
+    conn.execute("ROLLBACK").unwrap();
+    conn.execute("BEGIN READ ONLY").unwrap();
+    assert_eq!(sqlstate_of(&conn, "DROP FUNCTION answer()"), "25006");
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(query(&conn, "SELECT answer()"), [[Value::from_i64(42)]]);
 }
 
 /// A read-only open creates no table. In a database without the functions

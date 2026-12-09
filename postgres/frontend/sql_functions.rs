@@ -24,14 +24,15 @@ use turso_core::{
     walk_expr_mut, Connection, Dialect, FunctionScope, LimboError, WalkControl, MAIN_DB_ID,
 };
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED,
+    SQLSTATE_AMBIGUOUS_FUNCTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+    SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
     SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_UNDEFINED_COLUMN,
     SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
     parse_sql_function_definition, qualified_function_name, split_function_name,
-    FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, SqlFunctionDefinition,
-    SqlFunctionParameter,
+    FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
+    PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
 };
 
 use crate::error::{not_supported, sqlstate_error};
@@ -425,6 +426,166 @@ fn check_returns_the_type_of_the_built_in(
     )))
 }
 
+/// Looks up the functions of a DROP FUNCTION statement as PostgreSQL does,
+/// and returns the engine's statement that deletes them, or None when IF
+/// EXISTS skips every one.
+pub(crate) fn drop_statement(
+    conn: &Arc<Connection>,
+    stmt: &PgDropFunctionStmt,
+) -> turso_core::Result<Option<ast::Stmt>> {
+    let schema = conn.current_schema();
+    let mut dropped: Vec<Arc<SqlFunction>> = Vec::new();
+    for target in &stmt.functions {
+        if let Some(built_in) = find_built_in_function(conn, &schema, target)? {
+            return Err(sqlstate_error(
+                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!(
+                    "cannot drop function {built_in} because it is required by the database system"
+                ),
+                None,
+            ));
+        }
+        match find_named_function(conn, &schema, target, stmt.if_exists)? {
+            // PostgreSQL drops a function once when the statement names it
+            // more than once.
+            Some(function) if dropped.iter().any(|dropped| dropped.oid == function.oid) => {}
+            Some(function) => {
+                // PostgreSQL checks the owner of each function when it has
+                // found the function, before it looks for dependent objects.
+                check_owner(conn, &schema, &function)?;
+                dropped.push(function);
+            }
+            None if stmt.if_exists => {}
+            None => return Err(undefined_function(target)),
+        }
+    }
+    let mut functions = Vec::with_capacity(dropped.len());
+    let mut dependents = Vec::new();
+    for function in &dropped {
+        let schema_name = function.schema_name(&schema)?;
+        let signature = function.signature()?;
+        for dependent in dependents_of(&schema, function, schema_name, None)? {
+            // PostgreSQL drops the dependent object too, or the default of
+            // a column, which tursopg cannot do.
+            if stmt.cascade {
+                return Err(not_supported(format!(
+                    "DROP FUNCTION ... CASCADE when an object depends on the function \
+                     ({dependent} depends on function {signature})"
+                )));
+            }
+            dependents.push(format!("{dependent} depends on function {signature}"));
+        }
+        let argument_types = function
+            .definition()?
+            .parameters
+            .iter()
+            .map(|parameter| parameter.type_name.clone())
+            .collect();
+        functions.push(ast::FunctionSignature {
+            name: qualified_name(schema_name, &function.name),
+            argument_types: Some(argument_types),
+        });
+    }
+    if let [function] = dropped.as_slice() {
+        if !dependents.is_empty() {
+            return Err(LimboError::dependent_objects(
+                format!("function {}", function.signature()?),
+                dependents,
+            ));
+        }
+    } else if !dependents.is_empty() {
+        return Err(crate::error::several_dropped_objects_have_dependents(
+            LimboError::dependent_objects(String::new(), dependents),
+        ));
+    }
+    Ok((!functions.is_empty()).then_some(ast::Stmt::DropFunction {
+        if_exists: stmt.if_exists,
+        functions,
+    }))
+}
+
+/// Fails when the current role is not an owner of `function`, as DROP
+/// FUNCTION and COMMENT ON FUNCTION need.
+pub(crate) fn check_owner(
+    conn: &Connection,
+    schema: &Schema,
+    function: &SqlFunction,
+) -> turso_core::Result<()> {
+    if conn.current_role_is_superuser()
+        || crate::roles::schema_roles(schema).has_privileges_of(conn.current_role(), function.owner)
+    {
+        return Ok(());
+    }
+    Err(sqlstate_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        format!("must be owner of function {}", function.name),
+        None,
+    ))
+}
+
+/// The built-in function of PostgreSQL that `target` names, as DROP
+/// FUNCTION and COMMENT ON FUNCTION find it, written as an error message
+/// names a function, such as `lower(text)`. None when `target` names no
+/// built-in function. The built-in functions are in the schema pg_catalog,
+/// which a name without a schema looks in before the search path.
+// FIXME(pg-catalog): The types of `target` are compared by the oid that
+// their names have in pg_type, and a name without a list of types finds a
+// built-in function only when no function of a user has the name.
+// PostgreSQL's LookupFuncWithArgs looks the name up in pg_proc over
+// pg_catalog and the search path together. That lookup would replace this
+// function and find_named_function.
+fn find_built_in_function(
+    conn: &Connection,
+    schema: &Schema,
+    target: &PgFunctionTarget,
+) -> turso_core::Result<Option<String>> {
+    if target
+        .schema
+        .as_deref()
+        .is_some_and(|schema| schema != "pg_catalog")
+    {
+        return Ok(None);
+    }
+    let argument_types: Option<Vec<Option<i64>>> = target.argument_types.as_ref().map(|types| {
+        types
+            .iter()
+            .map(|name| crate::catalog::pg_type_oid(name))
+            .collect()
+    });
+    let mut built_in = turso_pg_catalog::PG_PROC.iter().filter(|function| {
+        // An aggregate or a procedure is not dropped as a function.
+        function.pronamespace == crate::procs::PG_CATALOG
+            && matches!(function.prokind, 'f' | 'w')
+            && function.proname == target.name
+            && argument_types.as_ref().is_none_or(|types| {
+                types
+                    .iter()
+                    .copied()
+                    .eq(function.proargtypes.iter().map(|&oid| Some(i64::from(oid))))
+            })
+    });
+    let Some(function) = built_in.next() else {
+        return Ok(None);
+    };
+    // A name without a list of types has to name one function.
+    let of_user = target.schema.is_none()
+        && target.argument_types.is_none()
+        && !matches!(find_named_function(conn, schema, target, true), Ok(None));
+    if built_in.next().is_some() || of_user {
+        return Err(sqlstate_error(
+            SQLSTATE_AMBIGUOUS_FUNCTION,
+            format!("function name \"{}\" is not unique", target.name),
+            None,
+        ));
+    }
+    let types: Vec<String> = function
+        .proargtypes
+        .iter()
+        .map(|&oid| crate::functions::format_type(i64::from(oid), None))
+        .collect();
+    Ok(Some(format!("{}({})", function.proname, types.join(","))))
+}
+
 /// A description of each object with an expression stored in `schema` that
 /// calls `function`, a function of the schema named `schema_name`: a
 /// default, a CHECK constraint, a policy or a view. An object of namespace
@@ -462,6 +623,71 @@ fn dependents_of(
         },
     )?;
     Ok(dependents)
+}
+
+/// The error for `target`, a function that does not exist.
+pub(crate) fn undefined_function(target: &PgFunctionTarget) -> LimboError {
+    let message = match &target.argument_types {
+        Some(types) => format!(
+            "function {}({}) does not exist",
+            target.name,
+            types.join(", ")
+        ),
+        None => format!("could not find a function named \"{}\"", target.name),
+    };
+    sqlstate_error(SQLSTATE_UNDEFINED_FUNCTION, message, None)
+}
+
+/// The function that `target` names, which DROP FUNCTION or COMMENT ON
+/// FUNCTION finds as PostgreSQL does, or None when there is none.
+/// `if_exists` makes a schema that does not exist find no function.
+pub(crate) fn find_named_function(
+    conn: &Connection,
+    schema: &Schema,
+    target: &PgFunctionTarget,
+    if_exists: bool,
+) -> turso_core::Result<Option<Arc<SqlFunction>>> {
+    let Some(state) = schema_state::schema_state(schema) else {
+        return Ok(None);
+    };
+    let namespaces = match &target.schema {
+        Some(name) => match schema_namespace(name, conn.qualifier(name)) {
+            Ok(namespace) => vec![namespace],
+            // PostgreSQL does not report a missing schema for DROP FUNCTION
+            // IF EXISTS.
+            Err(_) if if_exists => return Ok(None),
+            Err(error) => return Err(error),
+        },
+        None => search_namespaces(
+            conn.search_order()
+                .into_iter()
+                .map(|qualifier| qualifier.target),
+        ),
+    };
+    for namespace in namespaces {
+        let mut functions = state
+            .functions
+            .iter()
+            .filter(|function| function.namespace == namespace && function.name == target.name)
+            .filter(|function| {
+                target
+                    .argument_types
+                    .as_ref()
+                    .is_none_or(|types| function.has_argument_types(types))
+            });
+        let Some(function) = functions.next() else {
+            continue;
+        };
+        if functions.next().is_some() {
+            return Err(sqlstate_error(
+                SQLSTATE_AMBIGUOUS_FUNCTION,
+                format!("function name \"{}\" is not unique", target.name),
+                None,
+            ));
+        }
+        return Ok(Some(Arc::clone(function)));
+    }
+    Ok(None)
 }
 
 /// A description of the first object outside `namespace` that calls a

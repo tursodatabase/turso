@@ -27,6 +27,9 @@ turso_core = { workspace = true, default-features = true, features = [
 ] }
 turso_parser = { workspace = true }
 turso_macros = { workspace = true }
+# Pre- and postconditions. Write them with `turso_macros::spec`. They run only
+# with RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs".
+anodized = "=0.5.1"
 turso_ext = { workspace = true, features = ["core_only"] }
 turso_pg_catalog = { workspace = true }
 turso_pg_typing = { workspace = true }

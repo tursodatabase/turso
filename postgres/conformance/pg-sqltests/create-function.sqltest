@@ -907,17 +907,12 @@ expect @tursopg error {
 
 # Statements on functions and triggers that do not exist.
 
-@compat-gap "syntax:drop-function"
 test drop-function {
     DROP FUNCTION nosuch;
 }
 @sqlstate 42883
 expect error {
     could not find a function named "nosuch"
-}
-@sqlstate 0A000
-expect @tursopg error {
-    DROP FUNCTION is not supported
 }
 
 @compat-gap "syntax:drop-function"
@@ -1558,6 +1553,134 @@ expect {
     {"","a b","null","q\"t",x}
 }
 
+test drop-function-removes-the-function {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    DROP FUNCTION answer();
+    SELECT count(*) FROM pg_proc WHERE proname = 'answer';
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 43';
+    DROP FUNCTION answer;
+    SELECT count(*) FROM pg_proc WHERE proname = 'answer';
+}
+expect {
+    0
+    0
+}
+
+test drop-function-with-arguments-drops-the-function-with-that-many {
+    CREATE FUNCTION pick(a int) RETURNS int LANGUAGE sql AS 'SELECT a';
+    CREATE FUNCTION pick(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT b';
+    DROP FUNCTION pick(int);
+    SELECT pick(1, 2);
+    SELECT count(*) FROM pg_proc WHERE proname = 'pick';
+}
+expect {
+    2
+    1
+}
+
+test call-of-a-dropped-function-errors {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    DROP FUNCTION answer();
+    SELECT answer();
+}
+@sqlstate 42883
+expect error {
+    function answer\(\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: answer
+}
+
+test drop-function-that-does-not-exist-errors {
+    DROP FUNCTION nothing();
+}
+@sqlstate 42883
+expect error {
+    function nothing\(\) does not exist
+}
+
+test drop-function-without-arguments-that-does-not-exist-errors {
+    DROP FUNCTION nothing;
+}
+@sqlstate 42883
+expect error {
+    could not find a function named "nothing"
+}
+
+test drop-function-if-exists-that-does-not-exist {
+    DROP FUNCTION IF EXISTS nothing();
+    DROP FUNCTION IF EXISTS nowhere.nothing();
+    SELECT 1;
+}
+expect {
+    1
+}
+
+test drop-function-of-a-built-in-function-errors {
+    DROP FUNCTION lower(text);
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function lower\(text\) because it is required by the database system
+}
+
+# IF EXISTS does not make the statement skip a function that exists.
+test drop-function-if-exists-of-a-built-in-function-errors {
+    DROP FUNCTION IF EXISTS pg_catalog.abs(int);
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function abs\(integer\) because it is required by the database system
+}
+
+test drop-function-of-a-built-in-name-without-arguments-errors {
+    DROP FUNCTION now;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function now\(\) because it is required by the database system
+}
+
+test drop-function-of-a-built-in-name-that-several-functions-have-errors {
+    DROP FUNCTION lower;
+}
+@sqlstate 42725
+expect error {
+    function name "lower" is not unique
+}
+
+test drop-function-that-does-not-exist-as-another-role-errors {
+    CREATE ROLE missing_function_dropper;
+    SET ROLE missing_function_dropper;
+    DROP FUNCTION nothing();
+}
+@sqlstate 42883
+expect error {
+    function nothing\(\) does not exist
+}
+
+test drop-function-of-another-role-errors {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    CREATE ROLE other_function_dropper;
+    SET ROLE other_function_dropper;
+    DROP FUNCTION answer();
+}
+@sqlstate 42501
+expect error {
+    must be owner of function answer
+}
+
+test drop-function-name-that-two-functions-have-errors {
+    CREATE FUNCTION pick(a int) RETURNS int LANGUAGE sql AS 'SELECT a';
+    CREATE FUNCTION pick(a int, b int) RETURNS int LANGUAGE sql AS 'SELECT b';
+    DROP FUNCTION pick;
+}
+@sqlstate 42725
+expect error {
+    function name "pick" is not unique
+}
+
 test drop-schema-with-a-function-needs-cascade {
     CREATE SCHEMA app;
     CREATE FUNCTION app.answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
@@ -1948,6 +2071,14 @@ expect @tursopg error {
     a function with the name and number of parameters of the built-in function jsonb_in is not supported
 }
 
+test drop-function-of-a-database-name-errors {
+    DROP FUNCTION main.f();
+}
+@sqlstate 3F000
+expect error {
+    schema "main" does not exist
+}
+
 # A subquery that the caller writes as an argument belongs to the calling
 # statement: it reads the caller's tables and WITH queries.
 test argument-that-is-a-correlated-subquery {
@@ -2062,6 +2193,52 @@ expect {
     1
 }
 
+test drop-function-that-a-default-calls-errors {
+    CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    CREATE TABLE td (id int, v int DEFAULT k());
+    DROP FUNCTION k();
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function k\(\) because other objects depend on it
+}
+
+test drop-function-that-a-check-constraint-calls-errors {
+    CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    CREATE TABLE td (id int, v int CHECK (v < k()));
+    DROP FUNCTION k();
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function k\(\) because other objects depend on it
+}
+
+test drop-function-that-a-view-calls-errors {
+    CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    CREATE VIEW kv AS SELECT k() AS x;
+    DROP FUNCTION k();
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function k\(\) because other objects depend on it
+}
+
+@compat-gap "syntax:drop-function"
+test drop-function-cascade-that-a-default-calls {
+    CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    CREATE TABLE td (id int, v int DEFAULT k());
+    DROP FUNCTION k() CASCADE;
+    INSERT INTO td (id) VALUES (1);
+    SELECT v IS NULL FROM td;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP FUNCTION ... CASCADE when an object depends on the function
+}
+
 @compat-gap "syntax:drop-schema"
 test drop-schema-cascade-with-a-function-that-a-default-of-another-schema-calls {
     CREATE SCHEMA app;
@@ -2077,6 +2254,38 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     DROP SCHEMA "app" CASCADE is not supported when an object of another schema depends on an object of the schema
+}
+
+test drop-function-after-the-objects-that-call-it {
+    CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    CREATE TABLE td (id int, v int DEFAULT k());
+    CREATE VIEW kv AS SELECT k() AS x;
+    DROP VIEW kv;
+    DROP TABLE td;
+    DROP FUNCTION k();
+    SELECT count(*) FROM pg_proc WHERE proname = 'k';
+}
+expect {
+    0
+}
+
+test drop-function-that-the-body-of-another-function-calls {
+    CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    CREATE FUNCTION k2() RETURNS int LANGUAGE sql AS 'SELECT k() + 1';
+    DROP FUNCTION k();
+    SELECT count(*) FROM pg_proc WHERE proname = 'k';
+}
+expect {
+    0
+}
+
+test drop-function-named-twice-drops-it-once {
+    CREATE FUNCTION h() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    DROP FUNCTION h(), h();
+    SELECT count(*) FROM pg_proc WHERE proname = 'h';
+}
+expect {
+    0
 }
 
 test parameter-name-used-more-than-once {
@@ -2209,6 +2418,17 @@ expect {
     1
 }
 
+test drop-function-that-a-policy-calls-errors {
+    CREATE TABLE docs (id int PRIMARY KEY, owner int);
+    CREATE FUNCTION me() RETURNS int LANGUAGE sql STABLE AS $$ SELECT 2 $$;
+    CREATE POLICY p ON docs USING (owner = me());
+    DROP FUNCTION me();
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function me\(\) because other objects depend on it
+}
+
 # CREATE POLICY accepts auth.uid() while it is tursopg's built-in function.
 # A function created later with that name takes its place in the policy.
 @skip-if postgres "PostgreSQL has no built-in auth.uid()"
@@ -2308,7 +2528,35 @@ expect {
     g|sql|t
 }
 
+test drop-function-error-names-the-parameter-types-as-format-type-does {
+    CREATE FUNCTION s4(x int, y bigint) RETURNS int LANGUAGE sql AS 'SELECT x + y::int';
+    CREATE TABLE d (a int DEFAULT s4(1, 2));
+    DROP FUNCTION s4(int, bigint);
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function s4\(integer,bigint\) because other objects depend on it
+}
+
 # More checks of CREATE FUNCTION and DROP FUNCTION
+
+test drop-function-with-other-argument-types-errors {
+    CREATE FUNCTION add1(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    DROP FUNCTION add1(text);
+}
+@sqlstate 42883
+expect error {
+    function add1\(text\) does not exist
+}
+
+test drop-function-with-argument-types-written-another-way {
+    CREATE FUNCTION add1(x integer, y varchar) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    DROP FUNCTION add1(int, character varying);
+    SELECT count(*) FROM pg_proc WHERE proname = 'add1';
+}
+expect {
+    0
+}
 
 test replace-function-with-another-parameter-name-errors {
     CREATE FUNCTION p(x text) RETURNS text LANGUAGE sql AS 'SELECT x';
@@ -2382,6 +2630,16 @@ test view-keeps-the-function-of-its-subqueries-when-the-search-path-changes {
 }
 expect {
     1|1|t|t
+}
+
+test drop-function-that-a-subquery-of-a-view-calls-errors {
+    CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
+    CREATE VIEW kv AS SELECT (SELECT k()) AS x;
+    DROP FUNCTION k();
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop function k\(\) because other objects depend on it
 }
 
 # A domain whose CHECK calls a function, and a function that casts to the

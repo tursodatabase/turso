@@ -7444,6 +7444,7 @@ dependencies = [
 name = "turso_pg"
 version = "0.9.0-pre.9"
 dependencies = [
+ "anodized",
  "bitflags 2.13.2",
  "chrono",
  "hex",

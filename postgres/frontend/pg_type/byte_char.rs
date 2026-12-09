@@ -56,7 +56,7 @@ pub(crate) fn char_input(text: &str) -> u8 {
     if let [b'\\', first, second, third] = bytes {
         if [first, second, third]
             .iter()
-            .all(|digit| (b'0'..=b'7').contains(digit))
+            .all(|digit| (b'0'..=b'7').contains(*digit))
         {
             let number = u32::from(first - b'0') * 64
                 + u32::from(second - b'0') * 8

@@ -902,6 +902,9 @@ impl Catalog for PostgresCatalog {
             CatalogCmd::CreateFunction(create) => {
                 return function_catalog::emit_create_function(program, ctx, create)
             }
+            CatalogCmd::DropFunction(drop) => {
+                return function_catalog::emit_drop_function(program, ctx, drop)
+            }
             _ => {}
         }
         SqliteCatalog.emit(program, ctx, cmd)?;
@@ -1102,10 +1105,9 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
-            CatalogCmd::CreateFunction(_) => {
+            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
                 unreachable!("functions are stored above")
             }
-            CatalogCmd::DropFunction(_) => {}
         }
         Ok(())
     }

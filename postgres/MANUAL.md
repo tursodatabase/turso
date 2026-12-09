@@ -161,7 +161,8 @@ Policies cannot use subqueries with `FROM`, parameters, aggregate or window
 functions, or generated columns that are computed when they are read. A
 policy can call a function made with `CREATE FUNCTION`. The policy keeps
 the call, so `CREATE OR REPLACE FUNCTION` changes what the policy lets
-through, as in PostgreSQL. A column that a policy uses cannot be renamed, dropped or
+through, as in PostgreSQL, and `DROP FUNCTION` fails while a policy calls
+the function. A column that a policy uses cannot be renamed, dropped or
 changed, unlike in PostgreSQL, which renames it in the policy too. Renaming
 the table keeps its policies, and dropping the table drops them.
 
@@ -370,11 +371,39 @@ A function is created in the schema that its name gives, or else in the
 first schema of the search path. A call without a schema finds a built-in
 function of that name first, then looks in the schemas of the search path.
 `CREATE OR REPLACE` keeps the function's oid and cannot change its return
-type or the name of a parameter. Only a superuser creates or replaces
+type or the name of a parameter. Only a superuser creates, replaces or drops
 a function. Every role may call a function, and the body runs with the
 privileges of the caller.
 
 Functions are listed in `pg_proc`. Creating a function can be rolled back.
+
+### `DROP FUNCTION` — remove a function
+
+```sql
+DROP FUNCTION [ IF EXISTS ] name [ ( [ argtype [, ...] ] ) ] [, ...]
+```
+
+Removes functions made with `CREATE FUNCTION`. With an argument list, the
+function whose parameters have those types is removed. The types are
+compared by name, without their schema. Without a list, the name has to
+belong to one function. A function that the statement names twice is
+dropped once.
+
+A built-in function of PostgreSQL, such as `lower(text)`, cannot be
+dropped: the statement fails with `2BP01`, as in PostgreSQL, also with
+`IF EXISTS`. A function that does not exist is reported before the role is
+checked, as in PostgreSQL.
+
+`DROP FUNCTION` fails with `2BP01` while a default, a `CHECK` constraint or
+a view calls the function, as in PostgreSQL. The error names each object
+that calls it. With `CASCADE`, PostgreSQL
+drops that default, constraint or view too; tursopg fails with `0A000`.
+Drop the object that calls the function first. The body of another function
+that calls the function does not keep it: as in PostgreSQL, the function is
+dropped, and a call of the other function then fails.
+
+`DROP SCHEMA` needs `CASCADE` for a schema that has functions. It fails with
+`0A000` while an object of another schema calls one of them.
 
 ### `CREATE ROLE` — create a role
 
