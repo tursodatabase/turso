@@ -1,0 +1,132 @@
+@database :memory:
+@skip-file-if sqlite "transaction_isolation is a Turso pragma"
+
+test pragma-default-transaction-isolation-default {
+    PRAGMA default_transaction_isolation;
+}
+expect {
+    snapshot
+}
+
+test pragma-default-transaction-isolation-set {
+    PRAGMA default_transaction_isolation = 'serializable';
+    PRAGMA default_transaction_isolation;
+}
+expect {
+    serializable
+}
+
+@skip-if mvcc "this test needs a database without MVCC"
+test pragma-transaction-isolation-without-mvcc-is-serializable {
+    PRAGMA transaction_isolation;
+    BEGIN;
+    PRAGMA transaction_isolation = 'serializable';
+    PRAGMA transaction_isolation;
+    COMMIT;
+}
+expect {
+    serializable
+    serializable
+}
+
+test pragma-transaction-isolation-plain-begin-refuses-snapshot {
+    BEGIN;
+    PRAGMA transaction_isolation = 'snapshot';
+}
+expect error {
+    snapshot isolation needs BEGIN CONCURRENT: other transactions are serializable
+}
+
+test pragma-transaction-isolation-plain-begin-with-mvcc-is-serializable {
+    PRAGMA journal_mode = 'MVCC';
+    CREATE TABLE t(x);
+    BEGIN;
+    PRAGMA transaction_isolation;
+    SELECT count(*) FROM t;
+    PRAGMA transaction_isolation;
+    COMMIT;
+    PRAGMA transaction_isolation;
+}
+expect {
+    mvcc
+    serializable
+    0
+    serializable
+    snapshot
+}
+
+test pragma-transaction-isolation-follows-default {
+    PRAGMA journal_mode = 'MVCC';
+    PRAGMA transaction_isolation;
+    PRAGMA default_transaction_isolation = 'serializable';
+    PRAGMA transaction_isolation;
+}
+expect {
+    mvcc
+    snapshot
+    serializable
+}
+
+test pragma-transaction-isolation-set-outside-transaction {
+    PRAGMA transaction_isolation = 'serializable';
+}
+expect error {
+    transaction_isolation can only be set inside a transaction, before its first statement
+}
+
+test pragma-transaction-isolation-set-after-first-statement {
+    CREATE TABLE t(x);
+    BEGIN;
+    SELECT count(*) FROM t;
+    PRAGMA transaction_isolation = 'serializable';
+}
+expect error {
+    transaction_isolation can only be set inside a transaction, before its first statement
+}
+
+test pragma-transaction-isolation-fixed-at-begin {
+    PRAGMA journal_mode = 'MVCC';
+    BEGIN CONCURRENT;
+    PRAGMA default_transaction_isolation = 'serializable';
+    PRAGMA transaction_isolation;
+    COMMIT;
+    PRAGMA transaction_isolation;
+}
+expect {
+    mvcc
+    snapshot
+    serializable
+}
+
+test pragma-transaction-isolation-ends-with-transaction {
+    PRAGMA journal_mode = 'MVCC';
+    BEGIN CONCURRENT;
+    PRAGMA transaction_isolation = 'serializable';
+    PRAGMA transaction_isolation;
+    COMMIT;
+    PRAGMA transaction_isolation;
+}
+expect {
+    mvcc
+    serializable
+    snapshot
+}
+
+test pragma-default-transaction-isolation-rejects-read-committed {
+    PRAGMA default_transaction_isolation = 'read committed';
+}
+expect error {
+    must be 'snapshot' or 'serializable'
+}
+
+test pragma-transaction-isolation-kept-after-ddl-in-begin-concurrent {
+    PRAGMA journal_mode = 'MVCC';
+    BEGIN CONCURRENT;
+    CREATE TABLE t(x);
+    PRAGMA transaction_isolation;
+    COMMIT;
+}
+expect {
+    mvcc
+    snapshot
+}

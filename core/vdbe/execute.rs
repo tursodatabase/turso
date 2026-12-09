@@ -64,6 +64,7 @@ use crate::vector::{
     vector1bit, vector32, vector32_sparse, vector64, vector8, vector_concat, vector_distance_cos,
     vector_distance_dot, vector_distance_jaccard, vector_distance_l2, vector_extract, vector_slice,
 };
+use crate::IsolationLevel;
 use crate::{
     connection::Row,
     get_cursor, info, is_attached_db,
@@ -73,7 +74,7 @@ use crate::{
     util::{cast_real_to_integer, checked_cast_text_to_numeric},
     vdbe::{
         builder::CursorType,
-        insn::{IdxInsertFlags, Insn, SavepointOp},
+        insn::{IdxInsertFlags, Insn, SavepointOp, TxIsolationAction},
     },
     CaptureDataChangesInfo, CdcVersion, CheckpointMode, Clock, Completion, ConnectOpts, Connection,
     Database, DatabaseStorage, Double, IOExt, MonotonicInstant, MvCursor, OpenFlags, QueryMode,
@@ -4546,6 +4547,11 @@ fn begin_mvcc_tx(
                 expected_schema_generation,
                 checkpoint_read_guard,
                 connection.portable_logical_changes_enabled(),
+                if matches!(mode, TransactionMode::Concurrent) {
+                    connection.transaction_isolation()
+                } else {
+                    IsolationLevel::Serializable
+                },
             ),
         TransactionMode::Write => mv_store.begin_exclusive_tx_with_checkpoint_read_guard(
             pager.clone(),
@@ -5556,7 +5562,7 @@ pub fn op_auto_commit(
                 }
                 conn.set_tx_state(TransactionState::None);
                 conn.auto_commit.store(true, Ordering::SeqCst);
-                conn.set_tx_read_only(false);
+                conn.end_transaction_options();
                 conn.set_cdc_transaction_id(-1);
             }
             TxOp::Commit => {
@@ -5577,7 +5583,7 @@ pub fn op_auto_commit(
                 check_deferred_fk_on_commit(&conn)?;
                 vtab_commit_all(&conn)?;
                 conn.auto_commit.store(true, Ordering::SeqCst);
-                conn.set_tx_read_only(false);
+                conn.end_transaction_options();
                 state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
             }
             TxOp::Begin => {
@@ -14899,6 +14905,8 @@ pub fn op_sequence_begin_inner_tx(
         None,
         CheckpointReadLockState::NotHeld,
         conn.portable_logical_changes_enabled(),
+        // A separate internal transaction, not the user's.
+        IsolationLevel::Snapshot,
     )?;
     conn.set_mv_tx_for_db(
         *db,
@@ -19337,6 +19345,36 @@ pub fn op_max_pgcnt(
     };
 
     state.registers.set_int(*dest, result_value.into());
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
+
+/// Runs `PRAGMA default_transaction_isolation` and `PRAGMA transaction_isolation`.
+pub fn op_tx_isolation(
+    _program: &Program,
+    state: &mut ProgramState,
+    insn: &Insn,
+    connection: &Arc<Connection>,
+    _pager: &Arc<Pager>,
+) -> InsnResult {
+    load_insn!(TxIsolation { default, action }, insn);
+
+    match (action, default) {
+        (TxIsolationAction::Set(level), true) => {
+            connection.set_default_transaction_isolation(*level)
+        }
+        (TxIsolationAction::Set(level), false) => connection.set_transaction_isolation(*level)?,
+        (TxIsolationAction::Read { dest }, _) => {
+            let level = if *default {
+                connection.default_transaction_isolation()
+            } else {
+                connection.transaction_isolation()
+            };
+            state
+                .registers
+                .set_text(*dest, crate::types::Text::new(level.as_str().to_string()))?;
+        }
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

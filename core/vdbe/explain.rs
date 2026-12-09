@@ -2,7 +2,10 @@ use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
 use crate::vdbe::{
     builder::CursorType,
-    insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText},
+    insn::{
+        ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TxIsolationAction,
+        TypeText,
+    },
 };
 use crate::HashSet;
 
@@ -2695,6 +2698,29 @@ pub fn insn_to_row(
                 format!("r[{dest}]=journal_mode(db[{db}]{})",
                     new_mode.as_ref().map_or(String::new(), |m| format!(",'{m}'"))),
             ),
+            Insn::TxIsolation { default, action } => {
+                let name = if *default { "default_transaction_isolation" } else { "transaction_isolation" };
+                match action {
+                    TxIsolationAction::Set(level) => (
+                        "TxIsolation",
+                        *default as i64,
+                        0,
+                        0,
+                        Value::build_text(level.as_str()),
+                        0,
+                        format!("{name} = '{}'", level.as_str()),
+                    ),
+                    TxIsolationAction::Read { dest } => (
+                        "TxIsolation",
+                        *default as i64,
+                        *dest as i64,
+                        0,
+                        Value::build_text(""),
+                        0,
+                        format!("r[{dest}]={name}"),
+                    ),
+                }
+            }
             Insn::IfNeg { reg, target_pc } => (
                 "IfNeg",
                 *reg as i64,
