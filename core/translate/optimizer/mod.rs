@@ -3004,17 +3004,12 @@ fn find_table_access_plan(
         params,
         resolver,
     )?;
-    // FIXME: The loop code of the unmatched rows of a RIGHT or FULL JOIN does
-    // not support an IN column in a seek key yet.
-    let has_right_or_full_join = table_references.has_right_or_full_join();
     for (table, constraints) in table_references
         .joined_tables()
         .iter()
         .zip(constraints_per_table.iter_mut())
     {
-        if has_right_or_full_join {
-            constraints.remove_in_seek_keys();
-        } else if table_references.outer_join_may_null_extend(table.internal_id) {
+        if table_references.outer_join_may_null_extend(table.internal_id) {
             // A WHERE-clause IN term must also run on the row of NULL values
             // of an outer join, so it stays a filter (#8753). An IN term of
             // the ON clause only tells which rows match, so it can be a key.

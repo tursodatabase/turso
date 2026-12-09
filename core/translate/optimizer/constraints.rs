@@ -247,16 +247,15 @@ impl Constraint {
 
     /// Whether this is `x IN (value, ...)` or `x IN (SELECT ...)` on a column
     /// of the table, which an index search can use as one key column: it
-    /// seeks once for each value. The values must not read a table of the
-    /// query, because the search reads them into a temporary index before its
-    /// loop starts. A constraint is made only for an IN subquery that is not
-    /// correlated.
+    /// seeks once for each value. The search reads the values into a
+    /// temporary index each time its loop starts, so the values can read the
+    /// tables of the outer loops (`lhs_mask`), and a value that is not constant
+    /// is read again for each start, as in SQLite. A constraint is made only
+    /// for an IN subquery that is not correlated.
     fn is_in_seek_key(&self, where_clause: &[WhereTerm]) -> bool {
         matches!(self.operator, ConstraintOperator::In { not: false, .. })
             && !self.is_rowid
             && self.table_col_pos.is_some()
-            && self.lhs_mask.is_empty()
-            && !self.constraining_expr_is_volatile
             && matches!(
                 where_clause[self.where_clause_pos.0].expr,
                 ast::Expr::InList { .. }
