@@ -634,7 +634,12 @@ expect error {
     new row violates row-level security policy for table "rw_docs_26"
 }
 
-test insert-on-conflict-do-update-with-where-skips-the-row-before-checking-it {
+# PostgreSQL 18.7 checks the existing row against the USING expressions of
+# the UPDATE policies before it computes the WHERE clause of DO UPDATE.
+# PostgreSQL 18.6 and tursopg compute the WHERE clause first, and it skips
+# the row.
+@compat-gap "syntax:row-level-security"
+test insert-on-conflict-do-update-with-where-checks-the-row-before-the-where-clause {
     CREATE ROLE rw_alice_27;
     CREATE TABLE rw_docs_27 (id INT PRIMARY KEY, owner TEXT, n INT);
     INSERT INTO rw_docs_27 VALUES (1, 'someone else', 1);
@@ -648,7 +653,11 @@ test insert-on-conflict-do-update-with-where-skips-the-row-before-checking-it {
         ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE rw_docs_27.n > 5;
     SELECT id, owner, n FROM rw_docs_27;
 }
-expect {
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy \(USING expression\) for table "rw_docs_27"
+}
+expect @tursopg {
     1|someone else|1
 }
 
