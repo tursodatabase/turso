@@ -254,11 +254,20 @@ pub(crate) fn check_column_default(
 /// is one.
 ///
 /// FIXME(pg-catalog): The typer applies the same rule (coerce_to_boolean in
-/// parse_coerce.c) with the pg_cast rows, in `Typer::boolean`, and it runs
-/// first: a CHECK is typed when it is bound. So this function decides only
-/// the arguments that the typer can't type, such as domains, enums, arrays,
-/// NULL and string constants. When the typer types these, `Typer::boolean`
-/// replaces this function and the CASTS table it reads.
+/// parse_coerce.c) with the pg_cast and pg_type rows, in `Typer::boolean`,
+/// and it runs first: a CHECK is typed when it is bound. The typer decides
+/// each argument of NOT, AND, OR and the boolean tests that it types, which
+/// includes columns of a domain over a built-in type or over an enum. So
+/// this function decides only:
+/// - the condition of the CHECK itself, which the typer does not type as a
+///   condition;
+/// - the arguments that the typer can't type: NULL and string constants,
+///   combinations of values that have no type, columns of an enum or an
+///   array, casts to a domain, and expressions that the typer has no rule
+///   for, such as function calls.
+///
+/// When the typer types these, `Typer::boolean` replaces this function and
+/// the CASTS table it reads.
 pub(crate) fn check_condition_type(
     construct: &str,
     condition: &ast::Expr,

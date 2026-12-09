@@ -558,3 +558,60 @@ fn coalesce_has_the_common_type_of_its_arguments() {
         "{program:#?}"
     );
 }
+
+/// A column of a domain has the type of the domain. The typer runs operators,
+/// COALESCE, NOT, AND and OR on it as on the type that the domain is based
+/// on, so strict typing runs them, and NOT of a domain over int4 raises 42804
+/// with the name of the domain.
+#[test]
+fn strict_typing_types_a_column_of_a_domain() {
+    let strict = connect_with(TypingMode::Strict);
+    for sql in [
+        "CREATE DOMAIN e AS int4",
+        "CREATE DOMAIN ee AS e",
+        "CREATE DOMAIN b AS boolean",
+        "CREATE TABLE d (x e, z ee, y b)",
+    ] {
+        strict.execute(sql).unwrap();
+    }
+    for (sql, function) in [
+        ("SELECT x + 1 FROM d", "int4pl"),
+        ("SELECT z * x FROM d", "int4mul"),
+        ("SELECT -z FROM d", "int4um"),
+        // The common type of e and int8 is int8, so x is converted with
+        // int48, the pg_cast function from int4 to int8.
+        ("SELECT coalesce(x, 0::int8) FROM d", "int48"),
+        ("SELECT coalesce(x, x) + 1 FROM d", "int4pl"),
+    ] {
+        let calls = function_calls(&strict, sql);
+        assert!(
+            calls.iter().any(|call| call.contains(function)),
+            "{sql}: {calls:#?}"
+        );
+        strict
+            .execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    for sql in [
+        "SELECT x FROM d WHERE x = 1 OR x IS NOT DISTINCT FROM z",
+        "SELECT NOT y, y AND y, y IS NOT FALSE FROM d WHERE y OR NOT y",
+    ] {
+        strict
+            .execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    for (sql, message) in [
+        (
+            "SELECT NOT x FROM d",
+            "argument of NOT must be type boolean, not type e",
+        ),
+        (
+            "SELECT z IS TRUE FROM d",
+            "argument of IS TRUE must be type boolean, not type ee",
+        ),
+    ] {
+        let error = strict.execute(sql).expect_err(sql);
+        assert_eq!(error.sqlstate, "42804", "{sql}: {error:?}");
+        assert!(error.to_string().contains(message), "{sql}: {error}");
+    }
+}

@@ -366,7 +366,7 @@ const DOMAIN_OF_DOMAIN: u32 = 90_002;
 /// [DOMAIN_OF_DOMAIN].
 struct WithDomains;
 
-impl turso_pg_typing::Catalog for WithDomains {
+impl Catalog for WithDomains {
     fn type_oid(&self, name: &str) -> Option<u32> {
         Builtins.type_oid(name)
     }
