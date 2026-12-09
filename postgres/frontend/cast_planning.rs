@@ -193,15 +193,28 @@ fn enum_type(ty: &TypeRef) -> Option<&Arc<TypeDef>> {
 }
 
 /// The name of `ty` as PostgreSQL writes it in an error message.
+///
+/// FIXME(pg-search-path): PostgreSQL (format_type_be) writes the schema of a
+/// type made by CREATE TYPE or CREATE DOMAIN when search_path does not find
+/// the type, such as `es.col`. The callers have no connection, so they cannot
+/// read search_path, and this function leaves the schema out.
+/// `custom_type_name` of catalog.rs, which takes a connection, writes the
+/// schema.
 fn type_in_message(ty: &TypeRef) -> String {
-    let name = match &ty.identity {
+    let element = match &ty.identity {
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
             turso_pg_parser::quote_identifier(type_def.display_name())
         }
-        _ => crate::catalog::pg_type_oid(ty.name())
+        _ => crate::catalog::element_type_oid(ty)
             .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
     };
-    format!("{name}{}", "[]".repeat(ty.array_dimensions as usize))
+    // PostgreSQL writes one pair of brackets for an array type of any number
+    // of dimensions.
+    if ty.array_dimensions > 0 {
+        format!("{element}[]")
+    } else {
+        element
+    }
 }
 
 /// FIXME(pg-catalog): The engine casts a domain by its own rules, which read the text of a numeric as input of the base type. PostgreSQL casts a domain as the type it is based on. pg_type rows with typbasetype let the cast table decide a domain.

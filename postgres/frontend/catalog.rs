@@ -2380,6 +2380,19 @@ fn attribute_type_oid(
         .unwrap_or(element)
 }
 
+/// The oid of the type that `ty` names without its `[]`: the element type of
+/// an array, else `ty` itself. None when `ty` is a type name that tursopg
+/// does not know.
+pub(crate) fn element_type_oid(ty: &turso_core::dialect::TypeRef) -> Option<i64> {
+    match &ty.identity {
+        turso_core::dialect::TypeIdentity::Registered(td) if !td.is_builtin => {
+            Some(user_type_oid(td.stored_name()))
+        }
+        turso_core::dialect::TypeIdentity::Registered(td) => pg_type_oid(td.stored_name()),
+        turso_core::dialect::TypeIdentity::Name(name) => pg_type_oid(name),
+    }
+}
+
 pub(crate) const SUPERUSER_OID: i64 = 10;
 const USER_ROLE_OID_START: i64 = 16384;
 
