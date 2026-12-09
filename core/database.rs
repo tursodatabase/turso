@@ -4,7 +4,6 @@
 //! attached databases.
 
 use crate::ast;
-use crate::connection::CompiledFlag;
 use crate::connection_hooks::{ConnectionContext, ConnectionHooks};
 use crate::namespace::NamespaceId;
 use crate::schema::load::{load_steps, SchemaInstall, SchemaLoader, StepsFor};
@@ -23,13 +22,7 @@ use crate::UringIO;
 ))]
 use crate::WindowsIOCP;
 use crate::{
-    alloc, bail_corrupt_error,
-    busy::BusyHandler,
-    ext,
-    incremental::view::TransactionChanges,
-    io, io_error, io_yield_one, mvcc,
-    progress::ProgressHandler,
-    return_if_io,
+    alloc, bail_corrupt_error, ext, io, io_error, io_yield_one, mvcc, return_if_io,
     schema::{self, Schema},
     stats::{refresh_analyze_stats, refresh_analyze_stats_nonblock, RefreshAnalyzeStatsState},
     storage::{
@@ -45,23 +38,18 @@ use crate::{
     },
     sync::{
         self,
-        atomic::{
-            AtomicBool, AtomicI32, AtomicI64, AtomicIsize, AtomicU32, AtomicU64, AtomicU8,
-            AtomicUsize, Ordering,
-        },
+        atomic::{AtomicUsize, Ordering},
         Arc, LazyLock, Mutex, RwLock, Weak,
     },
     turso_assert, turso_assert_greater_than_or_equal,
     types::{self, IOCompletions},
-    vdbe::metrics::ConnectionMetrics,
-    AtomicSyncMode, AtomicTempStore, AtomicTransactionState, Buffer, BufferPool, CipherMode,
-    Completion, CompletionError, Connection, DatabaseStorage, Dialect, EncryptionKey, IOResult,
-    InternalVirtualTable, LimboError, MemoryIO, MvStore, OpenFlags, PageCodec, PageCodecId,
-    PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode, SyscallIO, TempStore,
-    TransactionState, VirtualTable, Wal, WalAutoActions, WalFile, WalFileShared, IO,
+    Buffer, BufferPool, CipherMode, Completion, CompletionError, Connection, DatabaseStorage,
+    Dialect, EncryptionKey, IOResult, InternalVirtualTable, LimboError, MemoryIO, MvStore,
+    OpenFlags, PageCodec, PageCodecId, PageRef, Pager, PlatformIO, Result, SymbolTable, SyncMode,
+    SyscallIO, VirtualTable, Wal, WalFile, WalFileShared, IO,
 };
-use arc_swap::{ArcSwap, ArcSwapOption};
-use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use arc_swap::ArcSwapOption;
+use rustc_hash::FxHashMap as HashMap;
 use std::any::Any;
 #[cfg(host_shared_wal)]
 use std::path::Path;
@@ -2980,110 +2968,15 @@ impl Database {
                 "connection pager has not completed authentication".into(),
             ));
         }
-        // The connection shares the maps of the built-in symbols until it
-        // changes one of them.
-        let syms = self.builtin_syms.read().clone();
-        let conn = Arc::new(Connection {
-            db: self.clone(),
-            context: context.value,
-            hooks: context.hooks,
-            pager: ArcSwap::new(pager),
-            schema: RwLock::new(self.schema.lock().clone()),
-            database_schemas: RwLock::new(HashMap::default()),
-            auto_commit: AtomicBool::new(true),
-            explicit_transaction_start: RwLock::new(None),
-            command_times: RwLock::new(None),
-            transaction_state: AtomicTransactionState::new(TransactionState::None),
-            poisoned_tx: AtomicBool::new(false),
-            last_insert_rowid: AtomicI64::new(0),
-            changes: AtomicI64::new(0),
-            total_changes: AtomicI64::new(0),
-            syms: parking_lot::RwLock::new(syms),
-            _shared_cache: false,
-            cache_size: AtomicI32::new(default_cache_size),
-            next_page_size: AtomicU32::new(0),
-            wal_auto_actions: AtomicU8::new(WalAutoActions::all_enabled().bits()),
-            wal_autocheckpoint: AtomicU32::new(1000),
-            #[cfg(feature = "conn_raw_api")]
-            portable_logical_changes_enabled: AtomicBool::new(false),
-            #[cfg(feature = "conn_raw_api")]
-            mvcc_log_metadata: RwLock::new(HashMap::default()),
-            capture_data_changes: RwLock::new(None),
-            cdc_transaction_id: AtomicI64::new(-1),
-            closed: AtomicBool::new(false),
-            temp: crate::connection::TempDbContext::new(),
-            attached_databases: RwLock::new(DatabaseCatalog::new()),
-            qualifiers: crate::Qualifiers::default(),
-            search_path: RwLock::new(None),
-            has_non_main_pagers: AtomicBool::new(false),
-            query_only: CompiledFlag::new(false),
-            tx_read_only: CompiledFlag::new(false),
-            vdbe_trace: AtomicBool::new(false),
-            dml_require_where: CompiledFlag::new(false),
-            count_changes: CompiledFlag::new(false),
-            fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
-            dqs_dml: CompiledFlag::new(true),
-            sequence_inner_retries: AtomicU64::new(0),
-            #[cfg(feature = "test_helper")]
-            test_nondet_counter: AtomicI64::new(0),
-            mv_tx: RwLock::new(None),
-            attached_mv_txs: RwLock::new(HashMap::default()),
-            #[cfg(any(test, injected_yields))]
-            yield_injector: RwLock::new(None),
-            #[cfg(any(test, injected_yields))]
-            failure_injector: RwLock::new(None),
-            #[cfg(any(test, injected_yields))]
-            yield_instance_id_counter: AtomicU64::new(1),
-            transaction_changes: TransactionChanges::with_io(self.io.clone()),
-            maintenance_program_cache:
-                crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
-            metrics: RwLock::new(ConnectionMetrics::new()),
-            nestedness: AtomicI32::new(0),
-            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
-            executing_triggers: crate::connection::TriggerStack::new("execution"),
+        let conn = Connection::new(
+            self,
+            role,
+            is_mvcc_bootstrap_connection,
+            pager,
             encryption_key,
-            sync_mode: AtomicSyncMode::new(SyncMode::Full),
-            temp_store: AtomicTempStore::new(TempStore::Default),
-            data_sync_retry: AtomicBool::new(false),
-            busy_handler: RwLock::new(BusyHandler::None),
-            progress_handler: ProgressHandler::new(),
-            query_timeout_ms: AtomicU64::new(0),
-            interrupt_requested: AtomicBool::new(false),
-            is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
-            full_column_names: CompiledFlag::new(false),
-            short_column_names: CompiledFlag::new(true),
-            #[cfg(feature = "simulator")]
-            subquery_unnesting_mode: crate::connection::AtomicSubqueryUnnestingMode::new(
-                crate::connection::SubqueryUnnestingMode::Auto,
-            ),
-            enable_load_extension: AtomicBool::new(self.can_load_extensions()),
-            fk_pragma: CompiledFlag::new(false),
-            namespace_being_dropped: RwLock::new(None),
-            defer_fk_pragma: CompiledFlag::new(false),
-            fk_deferred_violations: AtomicIsize::new(0),
-            triggers_enabled: CompiledFlag::new(true),
-            writes_stored_values: CompiledFlag::new(false),
-            n_active_writes: AtomicI32::new(0),
-            n_active_root_statements: AtomicI32::new(0),
-            n_active_blob_statements: AtomicI32::new(0),
-            n_active_read_statements: AtomicI32::new(0),
-            n_active_destroy_statements: AtomicI32::new(0),
-            n_active_mvcc_commits: AtomicI32::new(0),
-            statement_activity: Arc::new(Mutex::new(
-                crate::connection::StatementActivity::default(),
-            )),
-            check_constraints_pragma: CompiledFlag::new(false),
-            automatic_index_pragma: CompiledFlag::new(true),
-            vtab_txn_states: RwLock::new(HashSet::default()),
-            index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
-            has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
-            named_savepoints: RwLock::new(Vec::new()),
-            schema_reparse_in_progress: AtomicBool::new(false),
-            prepare_context_generation: AtomicU64::new(0),
-            session_role: role,
-            current_role: RwLock::new(role),
-            sequence_currvals: RwLock::new(HashMap::default()),
-        });
+            default_cache_size,
+            context,
+        );
         self.n_connections
             .fetch_add(1, crate::sync::atomic::Ordering::SeqCst);
         Ok(conn)
