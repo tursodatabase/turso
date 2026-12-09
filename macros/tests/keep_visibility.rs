@@ -1,5 +1,8 @@
 //! The attribute and the derive compile in each position that they support,
 //! and they do not change the code. `src/keep_visibility.rs` tests the errors.
+//!
+//! Only `items::function` uses the other items, so each attribute has an
+//! effect. `scripts/lint/visibility.sh` reports an attribute without effect.
 
 use turso_macros::keep_visibility;
 
@@ -10,26 +13,29 @@ mod items {
     pub fn function() -> u32 {
         // SAFETY: `int` is the field that the code wrote.
         let bits = unsafe { Bits { int: 7 }.int };
-        Point { x: 1, y: 2 }.sum() + Point::ORIGIN.x + Pair(3, 4).1 + CONSTANT + STATIC + bits
+        let number: Number = 8;
+        let pair = Pair(3, 4);
+        let point = Point { x: 1, y: 2 }.sum() + Point::ORIGIN.x;
+        point + pair.0 + pair.1 + CONSTANT + STATIC + bits + number + Kind::A.number()
     }
 
     // With `keep_visibility` imported, a bare `#[keep_visibility]` above
     // `#[derive(KeepVisibility)]` is ambiguous. The path prevents this.
     #[turso_macros::keep_visibility("a struct")]
     #[derive(Clone, Copy, turso_macros::KeepVisibility)]
-    pub(crate) struct Point {
+    pub struct Point {
         #[keep_visibility("a field")]
-        pub x: u32,
+        pub(crate) x: u32,
         #[keep_visibility("a field with a different reason")]
         pub(super) y: u32,
     }
 
     impl Point {
         #[keep_visibility("an associated constant")]
-        pub const ORIGIN: Point = Point { x: 0, y: 0 };
+        pub(crate) const ORIGIN: Point = Point { x: 0, y: 0 };
 
         #[keep_visibility("a method")]
-        pub fn sum(self) -> u32 {
+        pub(crate) fn sum(self) -> u32 {
             self.x + self.y
         }
     }
@@ -39,14 +45,14 @@ mod items {
     #[derive(turso_macros::KeepVisibility)]
     #[keep_visibility("a tuple struct")]
     pub struct Pair(
-        pub u32,
-        #[keep_visibility("a field of a tuple struct")] pub u32,
+        u32,
+        #[keep_visibility("a field of a tuple struct")] pub(crate) u32,
     );
 
     #[derive(turso_macros::KeepVisibility)]
-    pub union Bits {
+    pub(crate) union Bits {
         #[keep_visibility("a field of a union")]
-        pub int: u32,
+        pub(crate) int: u32,
     }
 
     #[keep_visibility("an enum")]
@@ -56,12 +62,12 @@ mod items {
 
     #[keep_visibility("a trait")]
     pub trait Named {
-        fn name(&self) -> &'static str;
+        fn number(&self) -> u32;
     }
 
     impl Named for Kind {
-        fn name(&self) -> &'static str {
-            "a"
+        fn number(&self) -> u32 {
+            9
         }
     }
 
@@ -77,11 +83,5 @@ mod items {
 
 #[test]
 fn the_items_are_unchanged() {
-    assert_eq!(items::function(), 3 + 4 + 5 + 6 + 7);
-    assert_eq!(items::Point { x: 1, y: 1 }.y, 1);
-    assert_eq!(items::Pair(7, 8).0, 7);
-    let number: items::Number = 9;
-    assert_eq!(number, 9);
-    use items::Named;
-    assert_eq!(items::Kind::A.name(), "a");
+    assert_eq!(items::function(), 3 + 3 + 4 + 5 + 6 + 7 + 8 + 9);
 }
