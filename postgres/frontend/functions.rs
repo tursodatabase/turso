@@ -2838,16 +2838,9 @@ fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<Strin
                 return Ok(None);
             }
             // A condition of a policy is stored in a form that only the
-            // frontend reads, as a pg_node_tree is. The relation is the
-            // table of the policy.
-            let schema = conn.current_schema();
-            let table = oid_arg(args, 1)?.and_then(|oid| {
-                let class = crate::classes::class_catalog(&schema)?.get_by_oid(oid)?;
-                schema.get_btree_table(class.relnamespace, &class.relname)
-            });
-            if let Some(text) =
-                crate::policies::condition_text(conn, expression.as_str(), table.as_deref())
-            {
+            // frontend reads, as a pg_node_tree is. The form names the
+            // table of the policy, so the relation argument is not used.
+            if let Some(text) = crate::policies::stored_condition_text(conn, expression.as_str()) {
                 return Ok(Some(text));
             }
             // The expressions and the predicate of an index are stored as
