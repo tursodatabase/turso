@@ -42,7 +42,7 @@ use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
     compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
-    ImmutableRecord, IndexInfo, SeekResult, Text,
+    ImmutableRecord, IndexInfo, SeekPurpose, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
@@ -6929,6 +6929,7 @@ pub fn op_seek(
         *cursor_id,
         is_index,
         op,
+        SeekPurpose::Read,
     ) {
         Ok(SeekInternalResult::Found) => {
             if op.eq_only() {
@@ -6972,6 +6973,7 @@ pub enum RecordSource {
 /// - `cursor_id`: the cursor id
 /// - `is_index`: true if the cursor is an index, false if it is a table
 /// - `op`: the [SeekOp] to perform
+/// - `purpose`: whether the statement reads from the position of the seek
 #[expect(clippy::too_many_arguments)]
 pub fn seek_internal(
     program: &Program,
@@ -6982,6 +6984,7 @@ pub fn seek_internal(
     cursor_id: usize,
     is_index: bool,
     op: SeekOp,
+    purpose: SeekPurpose,
 ) -> Result<SeekInternalResult> {
     let mv_store = connection.mv_store();
     /// wrapper so we can use the ? operator and handle errors correctly in this outer function
@@ -6994,6 +6997,7 @@ pub fn seek_internal(
         cursor_id: usize,
         is_index: bool,
         op: SeekOp,
+        purpose: SeekPurpose,
     ) -> Result<SeekInternalResult> {
         loop {
             match &state.seek_state {
@@ -7143,7 +7147,7 @@ pub fn seek_internal(
                     let seek_result = match key {
                         OpSeekKey::TableRowId(rowid) => {
                             let cursor = get_cursor!(state, cursor_id).as_btree_mut();
-                            match cursor.seek(SeekKey::TableRowId(*rowid), *op)? {
+                            match cursor.seek_for(SeekKey::TableRowId(*rowid), *op, purpose)? {
                                 IOResult::Done(seek_result) => seek_result,
                                 IOResult::IO(io) => return Ok(SeekInternalResult::IO(io)),
                             }
@@ -7164,7 +7168,8 @@ pub fn seek_internal(
                                 };
                                 (cursor, record)
                             };
-                            match cursor.seek(SeekKey::IndexKey(record.as_record_ref()), *op)? {
+                            let key = SeekKey::IndexKey(record.as_record_ref());
+                            match cursor.seek_for(key, *op, purpose)? {
                                 IOResult::Done(seek_result) => seek_result,
                                 IOResult::IO(io) => return Ok(SeekInternalResult::IO(io)),
                             }
@@ -7177,7 +7182,7 @@ pub fn seek_internal(
                             let num_regs = *num_regs;
                             let cursor = get_cursor!(state, cursor_id).as_btree_mut();
                             let registers = &state.registers[start_reg..start_reg + num_regs];
-                            match cursor.seek_unpacked(registers, *op)? {
+                            match cursor.seek_unpacked(registers, *op, purpose)? {
                                 IOResult::Done(seek_result) => seek_result,
                                 IOResult::IO(io) => return Ok(SeekInternalResult::IO(io)),
                             }
@@ -7279,6 +7284,7 @@ pub fn seek_internal(
         cursor_id,
         is_index,
         op,
+        purpose,
     );
     if !matches!(result, Ok(SeekInternalResult::IO(..))) {
         state.seek_state = OpSeekState::Start;
@@ -12313,6 +12319,7 @@ pub fn op_insert(
                     *cursor_id,
                     is_without_rowid,
                     SeekOp::GE { eq_only: true },
+                    SeekPurpose::Write,
                 )? {
                     return Ok(state.suspend_on_io(io));
                 }
@@ -12911,6 +12918,7 @@ pub fn op_idx_delete(
                     *cursor_id,
                     true,
                     SeekOp::GE { eq_only: true },
+                    SeekPurpose::Write,
                 ) {
                     Ok(SeekInternalResult::Found) => true,
                     Ok(SeekInternalResult::NotFound) => false,
@@ -13064,6 +13072,7 @@ pub fn op_idx_insert(
                 cursor_id,
                 true,
                 SeekOp::GE { eq_only: true },
+                SeekPurpose::Write,
             )? {
                 SeekInternalResult::Found => {
                     *state.active_op_state.idx_insert() = if index_meta.unique {
@@ -13610,6 +13619,7 @@ pub fn op_no_conflict(
                     *cursor_id,
                     true,
                     SeekOp::GE { eq_only: true },
+                    SeekPurpose::Read,
                 )? {
                     SeekInternalResult::Found => {
                         state.pc += 1;
@@ -16708,6 +16718,7 @@ pub fn op_found(
         *cursor_id,
         true,
         SeekOp::GE { eq_only: true },
+        SeekPurpose::Read,
     ) {
         Ok(SeekInternalResult::Found) => SeekResult::Found,
         Ok(SeekInternalResult::NotFound) => SeekResult::NotFound,

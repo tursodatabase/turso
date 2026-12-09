@@ -3,7 +3,7 @@ use crate::sync::Arc;
 use crate::types::{IOResultOr, ImmutableRecord, IndexInfo};
 use crate::{
     return_if_io,
-    types::{IOResult, SeekKey, SeekOp, SeekResult, Value},
+    types::{IOResult, SeekKey, SeekOp, SeekPurpose, SeekResult, Value},
     LimboError, Pager, Register,
 };
 
@@ -161,7 +161,12 @@ impl CursorTrait for MaterializedViewCursor {
         self.btree_cursor.seek(key, op)
     }
 
-    fn seek_unpacked(&mut self, _registers: &[Register], _op: SeekOp) -> IOResultOr<SeekResult> {
+    fn seek_unpacked(
+        &mut self,
+        _registers: &[Register],
+        _op: SeekOp,
+        _purpose: SeekPurpose,
+    ) -> IOResultOr<SeekResult> {
         Err(index_seek_error())
     }
 
@@ -447,6 +452,7 @@ mod tests {
             &mut self,
             _registers: &[Register],
             _op: SeekOp,
+            _purpose: SeekPurpose,
         ) -> IOResultOr<SeekResult> {
             // Not used in these tests
             Ok(IOResult::Done(SeekResult::NotFound))
