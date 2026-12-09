@@ -1516,6 +1516,101 @@ expect {
     4||
 }
 
+# An IN list that reads the outer table is a key column of the seek.
+@setup in_key_join
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-correlated-in-list {
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo JOIN li ON li.a IN (lo.k, 2) AND li.b IN (lo.k, 3);
+}
+expect {
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING COVERING INDEX li_ab (a=? AND b=?)
+}
+
+# The right table of a RIGHT or FULL JOIN seeks with IN keys. The pass for
+# the unmatched rows scans it.
+@setup in_key_join
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-right-and-full-join {
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo RIGHT JOIN li ON li.a = lo.k AND li.b IN (1, 2);
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo FULL JOIN li ON li.a = lo.k AND li.b IN (1, 3);
+}
+expect {
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING INDEX li_ab (a=? AND b=?)
+    3|0|0|RIGHT-JOIN li
+    4|3|0|SCAN li
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING INDEX li_ab (a=? AND b=?) LEFT-JOIN
+    3|0|0|RIGHT-JOIN li
+    4|3|0|SCAN li
+}
+
+# An IN list with a value that is not constant is a key column of the seek.
+@setup in_key_join
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-volatile-in-list {
+    EXPLAIN QUERY PLAN SELECT li.id FROM li WHERE a = 1 AND b IN (2, abs(random()) % 1);
+}
+expect {
+    1|0|0|SEARCH li USING COVERING INDEX li_ab (a=? AND b=?)
+}
+
+# Results of IN keys with a correlated IN list, a RIGHT JOIN, a FULL JOIN and a volatile value.
+@setup in_key_join
+test in-key-correlated-right-full-volatile {
+    SELECT lo.id, li.id FROM lo JOIN li ON li.a IN (lo.k, 2) AND li.b IN (lo.k, 3) ORDER BY lo.id, li.id;
+    SELECT lo.id, li.id FROM lo RIGHT JOIN li ON li.a = lo.k AND li.b IN (1, 2) ORDER BY li.id, lo.id;
+    SELECT lo.id, li.id FROM lo FULL JOIN li ON li.a = lo.k AND li.b IN (1, 3) ORDER BY lo.id, li.id;
+    SELECT li.id FROM li WHERE a = 1 AND b IN (2, abs(random()) % 1) ORDER BY li.id;
+}
+expect {
+    1|10
+    1|12
+    1|13
+    1|16
+    2|13
+    3|13
+    4|13
+    1|10
+    1|11
+    |12
+    |13
+    |14
+    |15
+    2|16
+    |11
+    |14
+    |15
+    1|10
+    1|12
+    2|13
+    2|16
+    3|
+    4|
+    11
+}
+
+# The first IN of the key has no values. The NULL rows of the FULL JOIN still
+# step the cursor of each IN column.
+@setup in_key_join
+test in-key-full-join-empty-first-in {
+    SELECT lo.id, li.id FROM lo FULL JOIN li ON li.a IN (SELECT k FROM lo WHERE k > 5) AND li.b IN (1, 2) ORDER BY lo.id, li.id;
+}
+expect {
+    |10
+    |11
+    |12
+    |13
+    |14
+    |15
+    |16
+    1|
+    2|
+    3|
+    4|
+}
+
 # UPDATE of rows found with an IN key.
 @setup in_key_dml
 test in-key-update {
