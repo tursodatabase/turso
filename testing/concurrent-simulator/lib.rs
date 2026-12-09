@@ -1132,6 +1132,7 @@ impl Whopper {
                 Err(turso_core::LimboError::Busy
                     | turso_core::LimboError::BusySnapshot
                     | turso_core::LimboError::WriteWriteConflict
+                    | turso_core::LimboError::ReadWriteConflict
                     | turso_core::LimboError::CommitDependencyAborted
                     | turso_core::LimboError::OutOfMemory)
             ) && ctx.fiber.connection.get_auto_commit()
