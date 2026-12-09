@@ -612,6 +612,11 @@ pub trait Dialect: Send + Sync + 'static {
     /// the schema stores the types under, without their domains. None when a
     /// value of one column is equal to a value of the other only if their
     /// stored forms are equal. SQLite gives None.
+    ///
+    /// Both types must read their stored values unchanged (see
+    /// [crate::schema::ResolvedType::reads_stored_values_unchanged]), because
+    /// an ON DELETE or ON UPDATE action gets the stored key values as
+    /// parameters of these types. The engine asserts this.
     fn foreign_key_conversion(&self, child: &str, parent: &str) -> Option<ForeignKeyConversion>;
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting

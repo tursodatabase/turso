@@ -4830,6 +4830,7 @@ pub fn emit_parent_side_fk_decrement_on_insert(
         emit_scan_fk_children(
             program,
             &pref,
+            &KeyConversions::of(resolver, &pref, parent_table, database_id)?,
             new_pk_start,
             None,
             database_id,

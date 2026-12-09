@@ -978,8 +978,10 @@ fn emit_fk_self_ref_old_key_check(
         KeyConversions::new(
             resolver,
             database_id,
-            (table_btree, &fk_ref.child_pos),
-            (table_btree, &fk_ref.parent_pos),
+            table_btree,
+            &fk_ref.child_pos,
+            table_btree,
+            &fk_ref.parent_pos,
         )?
         .emit_in_place(program, KeySide::Parent, probe, skip);
         for k in 0..ncols {
@@ -1069,9 +1071,11 @@ fn emit_fk_parent_key_probe(
         label
     });
 
+    let conversions = KeyConversions::of(resolver, fk_ref, parent_table, database_id)?;
     emit_scan_fk_children(
         program,
         fk_ref,
+        &conversions,
         parent_key_start,
         self_exclude_rowid,
         database_id,
@@ -1668,7 +1672,7 @@ fn generate_fk_action_stmt(
     action: RefAct,
     parent_change: FkActionParentChange,
     db_name: Option<&str>,
-    key_types: &ActionKeyTypes,
+    conversions: &KeyConversions,
 ) -> (Box<ast::Stmt>, &'static str) {
     let child_cols = &fk_ref.fk.child_columns;
     let tbl_name = qualified_table_name(&fk_ref.child_table.name.key(), db_name);
@@ -1676,7 +1680,7 @@ fn generate_fk_action_stmt(
         child_cols,
         &fk_ref.parent_collations,
         &fk_ref.parent_is_rowid,
-        |i| key_types.old_key(i),
+        |i| conversions.old_key_type(i),
     )));
     let description = match (action, parent_change) {
         (RefAct::Cascade, FkActionParentChange::Delete) => {
@@ -1704,7 +1708,7 @@ fn generate_fk_action_stmt(
             let value = match action {
                 RefAct::Cascade => Expr::Parameter(ast::Parameter::for_column(
                     fk_param(child_cols.len() + i + 1),
-                    key_types.new_key(i),
+                    conversions.new_key_type(i),
                     None,
                     false,
                 )),
@@ -1801,11 +1805,13 @@ fn child_namespace_name(
 
 /// Compile and emit the action of `fk_ref` as a sub-program: its ON DELETE
 /// action when `ctx` is for a deleted parent row, its ON UPDATE action when
-/// `ctx` is for an updated parent key.
+/// `ctx` is for an updated parent key. `conversions` are the conversions of
+/// the key of `fk_ref`.
 fn fire_fk_action(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
     fk_ref: &ResolvedFkRef,
+    conversions: &KeyConversions,
     connection: &Arc<Connection>,
     ctx: &FkActionContext,
     database_id: usize,
@@ -1816,14 +1822,12 @@ fn fire_fk_action(
         FkActionParentChange::Update => fk_ref.fk.on_update,
     };
     let db_name = child_namespace_name(resolver, fk_ref, database_id);
-    let conversions = KeyConversions::of_fk(resolver, fk_ref, database_id)?;
-    let key_types = ActionKeyTypes::new(resolver, fk_ref, &conversions, database_id)?;
     let (stmt, description) = generate_fk_action_stmt(
         fk_ref,
         action,
         parent_change,
         db_name.as_deref(),
-        &key_types,
+        conversions,
     );
     if conversions.is_empty() {
         return emit_fk_action_subprogram(
@@ -1840,19 +1844,17 @@ fn fire_fk_action(
     // of the child, as the child scans of the parent-side checks do, so that
     // it can seek an index of the child key and needs no cast that can fail.
     // When no child value is equal to the OLD key, no child row has it.
-    let ncols = ctx.old_key_registers.len();
-    let old_key = program.alloc_registers(ncols);
-    for (i, &reg) in ctx.old_key_registers.iter().enumerate() {
-        program.emit_insn(Insn::Copy {
-            src_reg: reg,
-            dst_reg: old_key + i,
-            extra_amount: 0,
-        });
-    }
     let no_child = program.allocate_label();
-    conversions.emit_in_place(program, KeySide::Child, old_key, no_child);
+    let old_key_registers = ctx
+        .old_key_registers
+        .iter()
+        .enumerate()
+        .map(|(column, &reg)| {
+            conversions.emit_column(program, KeySide::Child, column, reg, no_child)
+        })
+        .collect();
     let converted_ctx = FkActionContext {
-        old_key_registers: (old_key..old_key + ncols).collect(),
+        old_key_registers,
         new_key_registers: ctx.new_key_registers.clone(),
         new_key_is_stored: ctx.new_key_is_stored,
     };
@@ -1869,89 +1871,18 @@ fn fire_fk_action(
     Ok(())
 }
 
-/// The types of the parameters of an action program, for the key columns
-/// that need a conversion (see [KeyConversions]). The other parameters have
-/// no type, as before.
-///
-/// The OLD key is converted to the stored form of the child before the call,
-/// so its parameter has the type of the child column, and the action compares
-/// two values of one type. The NEW key of ON UPDATE CASCADE has the type of
-/// the parent column, so the action assigns it to the child column with the
-/// dialect's cast, as PostgreSQL does.
-struct ActionKeyTypes {
-    /// For each key column up to the last converted one: the types of its
-    /// OLD and NEW key parameters, or None.
-    columns: Vec<Option<(ast::Type, ast::Type)>>,
-}
-
-impl ActionKeyTypes {
-    fn new(
-        resolver: &Resolver,
-        fk_ref: &ResolvedFkRef,
-        conversions: &KeyConversions,
-        database_id: usize,
-    ) -> Result<Self> {
-        if conversions.is_empty() {
-            return Ok(Self {
-                columns: Vec::new(),
-            });
-        }
-        let child = &fk_ref.child_table;
-        let parent = parent_table(resolver, fk_ref, database_id);
-        let parent = &*parent;
-        resolver.with_schema(database_id, |schema| {
-            // A parameter with a custom type holds a value as the type reads
-            // it. The action gets stored keys, so a type must read its stored
-            // values unchanged.
-            let type_of = |table: &BTreeTable, pos: usize| -> Result<ast::Type> {
-                let column = &table.columns()[pos];
-                let resolved = schema
-                    .resolve_type(&column.ty_str, table.is_strict)?
-                    .expect("a converted key column has a custom type");
-                turso_assert!(
-                    resolved.reads_stored_values_unchanged(),
-                    "a converted key type must read its stored values unchanged"
-                );
-                Ok(column_custom_type_of(column, table.is_strict, schema)
-                    .expect("a converted key column has a custom type")
-                    .type_name())
-            };
-            let mut columns = Vec::new();
-            for (column, (&child_pos, &parent_pos)) in
-                fk_ref.child_pos.iter().zip(&fk_ref.parent_pos).enumerate()
-            {
-                if !conversions.needs(column) {
-                    continue;
-                }
-                columns.resize_with(column, || None);
-                columns.push(Some((
-                    type_of(child, child_pos)?,
-                    type_of(parent, parent_pos)?,
-                )));
-            }
-            Ok(Self { columns })
-        })
-    }
-
-    fn old_key(&self, column: usize) -> Option<ast::Type> {
-        Some(self.columns.get(column)?.as_ref()?.0.clone())
-    }
-
-    fn new_key(&self, column: usize) -> Option<ast::Type> {
-        Some(self.columns.get(column)?.as_ref()?.1.clone())
-    }
-}
-
 /// A prepared foreign key step to run after a parent row is deleted: either
 /// an `ON DELETE` action subprogram (`CASCADE`, `SET NULL`, `SET DEFAULT`), or
 /// an `ON DELETE RESTRICT` check at its turn in key order.
 pub enum PreparedFkDeleteStep {
     Action {
         fk_ref: ResolvedFkRef,
+        conversions: KeyConversions,
         ctx: FkActionContext,
     },
     Restrict {
         fk_ref: ResolvedFkRef,
+        conversions: KeyConversions,
         old_key_start: usize,
     },
 }
@@ -2030,6 +1961,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
                 key_regs_start,
                 resolver,
             )?;
+            let conversions = KeyConversions::of(resolver, &fk_ref, &parent_bt, database_id)?;
 
             // Count the child rows that reference the old parent key, for
             // every action, like SQLite's fkScanChildren. A RESTRICT that the
@@ -2041,6 +1973,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
             emit_fk_delete_parent_existence_check_single(
                 program,
                 &fk_ref,
+                &conversions,
                 &parent_bt,
                 key_regs_start,
                 parent_rowid_reg,
@@ -2056,6 +1989,7 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
                     if restrict_is_checked_at_its_turn(resolver) {
                         prepared.push(PreparedFkDeleteStep::Restrict {
                             fk_ref,
+                            conversions,
                             old_key_start: key_regs_start,
                         });
                     }
@@ -2064,7 +1998,11 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
                     let old_key_registers: Vec<usize> =
                         (key_regs_start..key_regs_start + ncols).collect();
                     let ctx = FkActionContext::new_for_delete(old_key_registers);
-                    prepared.push(PreparedFkDeleteStep::Action { fk_ref, ctx });
+                    prepared.push(PreparedFkDeleteStep::Action {
+                        fk_ref,
+                        conversions,
+                        ctx,
+                    });
                 }
             }
         }
@@ -2092,19 +2030,33 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
         // translate_inner).
         for step in &prepared {
             match step {
-                PreparedFkDeleteStep::Action { fk_ref, ctx } => {
-                    fire_fk_action(program, resolver, fk_ref, connection, ctx, database_id)?;
+                PreparedFkDeleteStep::Action {
+                    fk_ref,
+                    conversions,
+                    ctx,
+                } => {
+                    fire_fk_action(
+                        program,
+                        resolver,
+                        fk_ref,
+                        conversions,
+                        connection,
+                        ctx,
+                        database_id,
+                    )?;
                 }
                 // Like the RAISE(ABORT) of SQLite's RESTRICT trigger, fail at
                 // once if a child row still references the deleted key, also
                 // when the key is deferred.
                 PreparedFkDeleteStep::Restrict {
                     fk_ref,
+                    conversions,
                     old_key_start,
                 } => {
                     emit_scan_fk_children(
                         program,
                         fk_ref,
+                        conversions,
                         *old_key_start,
                         None,
                         database_id,
@@ -2126,9 +2078,11 @@ impl ForeignKeyActions<PreparedFkDeleteStep> {
 ///
 /// For an `ON DELETE RESTRICT` key of a dialect that checks such keys before
 /// the actions of the other keys, a child row fails the statement at once.
+#[expect(clippy::too_many_arguments)]
 fn emit_fk_delete_parent_existence_check_single(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
+    conversions: &KeyConversions,
     parent_table: &BTreeTable,
     parent_key_start: usize,
     parent_rowid_reg: usize,
@@ -2138,6 +2092,7 @@ fn emit_fk_delete_parent_existence_check_single(
     emit_scan_fk_children(
         program,
         fk_ref,
+        conversions,
         parent_key_start,
         // The row does not count as a child of itself, because it goes away.
         fk_ref.is_self_referencing().then_some(parent_rowid_reg),
@@ -2341,6 +2296,7 @@ pub fn fire_fk_update_actions(
 
         program.preassign_label_to_next_insn(key_changed);
 
+        let conversions = KeyConversions::of(resolver, fk_ref, &parent_bt, database_id)?;
         if fk_ref.fk.on_update == RefAct::Restrict {
             // Like the RAISE(ABORT) of SQLite's RESTRICT trigger, fail at once
             // if a child row still references the old key at the turn of this
@@ -2348,6 +2304,7 @@ pub fn fire_fk_update_actions(
             emit_scan_fk_children(
                 program,
                 fk_ref,
+                &conversions,
                 old_key_start,
                 None,
                 database_id,
@@ -2371,7 +2328,15 @@ pub fn fire_fk_update_actions(
                 new_key_is_stored,
             );
 
-            fire_fk_action(program, resolver, fk_ref, connection, &ctx, database_id)?;
+            fire_fk_action(
+                program,
+                resolver,
+                fk_ref,
+                &conversions,
+                connection,
+                &ctx,
+                database_id,
+            )?;
         }
 
         program.preassign_label_to_next_insn(skip_action);
@@ -2392,11 +2357,14 @@ fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
 
 /// Scans child rows referencing, through `fk_ref`, the parent key in the
 /// registers starting at `parent_key_start`, emitting `on_match` for each
-/// match. A key that has a NULL matches no row. `skip_child_rowid` leaves out
-/// the child row whose rowid is in that register.
+/// match. `conversions` are the conversions of the key of `fk_ref`. A key that
+/// has a NULL matches no row. `skip_child_rowid` leaves out the child row
+/// whose rowid is in that register.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_scan_fk_children<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
+    conversions: &KeyConversions,
     parent_key_start: usize,
     skip_child_rowid: Option<usize>,
     database_id: usize,
@@ -2409,14 +2377,8 @@ where
     let ncols = fk_ref.parent_cols.len();
     let skip_check = program.allocate_label();
     emit_skip_if_any_null(program, parent_key_start, ncols, skip_check);
-    let parent_key_start = parent_key_in_child_form(
-        program,
-        resolver,
-        fk_ref,
-        parent_key_start,
-        database_id,
-        skip_check,
-    )?;
+    let parent_key_start =
+        parent_key_in_child_form(program, conversions, ncols, parent_key_start, skip_check);
 
     if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
         let icur = open_read_index(program, &idx, database_id);
@@ -2444,17 +2406,14 @@ where
 /// key is equal to the parent key.
 fn parent_key_in_child_form(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    fk_ref: &ResolvedFkRef,
+    conversions: &KeyConversions,
+    ncols: usize,
     parent_key_start: usize,
-    database_id: usize,
     no_match: BranchOffset,
-) -> Result<usize> {
-    let conversions = KeyConversions::of_fk(resolver, fk_ref, database_id)?;
+) -> usize {
     if conversions.is_empty() {
-        return Ok(parent_key_start);
+        return parent_key_start;
     }
-    let ncols = fk_ref.parent_cols.len();
     let key = program.alloc_registers(ncols);
     program.emit_insn(Insn::Copy {
         src_reg: parent_key_start,
@@ -2462,7 +2421,7 @@ fn parent_key_in_child_form(
         extra_amount: ncols - 1,
     });
     conversions.emit_in_place(program, KeySide::Child, key, no_match);
-    Ok(key)
+    key
 }
 
 /// Whether the parent's stored key is also the child's stored key, so ON UPDATE
@@ -2517,26 +2476,26 @@ pub(crate) enum KeySide {
 pub(crate) struct KeyConversions {
     /// For each key column up to the last one that needs a conversion, its
     /// conversion, or None. Empty when no key column needs one.
-    columns: Vec<Option<ForeignKeyConversion>>,
+    columns: Vec<Option<KeyColumnConversion>>,
+}
+
+/// The conversion of one key column, and the types of the parameters of an
+/// action program for that column.
+///
+/// The OLD key is converted to the stored form of the child before the call,
+/// so its parameter has the type of the child column, and the action compares
+/// two values of one type. The NEW key of ON UPDATE CASCADE has the type of
+/// the parent column, so the action assigns it to the child column with the
+/// dialect's cast, as PostgreSQL does.
+struct KeyColumnConversion {
+    conversion: ForeignKeyConversion,
+    /// The type of the child key column, as a CAST names it.
+    child_type: ast::Type,
+    /// The type of the parent key column, as a CAST names it.
+    parent_type: ast::Type,
 }
 
 impl KeyConversions {
-    /// The conversions of the key of `fk_ref`, for a caller that does not
-    /// have its parent table. A schema without custom types needs no
-    /// conversion, so the parent table is looked up only for a schema with
-    /// custom types.
-    pub(crate) fn of_fk(
-        resolver: &Resolver,
-        fk_ref: &ResolvedFkRef,
-        database_id: usize,
-    ) -> Result<Self> {
-        if resolver.with_schema(database_id, |s| s.type_registry().is_empty()) {
-            return Ok(Self::none());
-        }
-        let parent = parent_table(resolver, fk_ref, database_id);
-        Self::of(resolver, fk_ref, &parent, database_id)
-    }
-
     /// The conversions of the key of `fk_ref`, whose parent table is `parent`.
     pub(crate) fn of(
         resolver: &Resolver,
@@ -2547,35 +2506,61 @@ impl KeyConversions {
         Self::new(
             resolver,
             database_id,
-            (&fk_ref.child_table, &fk_ref.child_pos),
-            (parent, &fk_ref.parent_pos),
+            &fk_ref.child_table,
+            &fk_ref.child_pos,
+            parent,
+            &fk_ref.parent_pos,
         )
     }
 
     /// The conversions of a key whose child columns are at the positions
-    /// `child.1` of table `child.0`, and whose parent columns are at the
-    /// positions `parent.1` of table `parent.0`.
+    /// `child_pos` of `child_table`, and whose parent columns are at the
+    /// positions `parent_pos` of `parent_table`.
     pub(crate) fn new(
         resolver: &Resolver,
         database_id: usize,
-        child: (&BTreeTable, &[usize]),
-        parent: (&BTreeTable, &[usize]),
+        child_table: &BTreeTable,
+        child_pos: &[usize],
+        parent_table: &BTreeTable,
+        parent_pos: &[usize],
     ) -> Result<Self> {
-        let pairs = || child.1.iter().zip(parent.1).enumerate();
+        let pairs = || child_pos.iter().zip(parent_pos).enumerate();
         // A type stores equal values alike, so a key whose child and parent
-        // columns have the same declared types needs no conversion.
-        if pairs().all(|(_, (&c, &p))| {
-            let child_type = &child.0.columns()[c].ty_str;
-            child_type.eq_ignore_ascii_case(&parent.0.columns()[p].ty_str)
-        }) {
+        // columns have the same declared types needs no conversion. Only a
+        // column of a STRICT table has a custom type.
+        if !child_table.is_strict
+            || !parent_table.is_strict
+            || pairs().all(|(_, (&c, &p))| {
+                child_table.columns()[c].has_same_declared_type(&parent_table.columns()[p])
+            })
+        {
             return Ok(Self::none());
         }
         resolver.with_schema(database_id, |schema| {
+            if schema.type_registry().is_empty() {
+                return Ok(Self::none());
+            }
+            // A parameter with a custom type holds a value as the type reads
+            // it. An action gets stored keys, so a converted key type must
+            // read its stored values unchanged.
+            let parameter_type = |table: &BTreeTable, pos: usize| -> Result<ast::Type> {
+                let column = &table.columns()[pos];
+                let resolved = schema
+                    .resolve_type(&column.ty_str, table.is_strict)?
+                    .expect("a converted key column has a custom type");
+                turso_assert!(
+                    resolved.reads_stored_values_unchanged(),
+                    "a converted key type must read its stored values unchanged"
+                );
+                Ok(column_custom_type_of(column, table.is_strict, schema)
+                    .expect("a converted key column has a custom type")
+                    .type_name())
+            };
             let mut columns = Vec::new();
-            for (column, (&child_pos, &parent_pos)) in pairs() {
+            for (column, (&child, &parent)) in pairs() {
                 let (Some(child_type), Some(parent_type)) = (
-                    key_column_type(schema, child.0, child_pos)?,
-                    key_column_type(schema, parent.0, parent_pos)?,
+                    key_column_type(schema, child_table, child)?,
+                    key_column_type(schema, parent_table, parent)?,
                 ) else {
                     continue;
                 };
@@ -2587,7 +2572,11 @@ impl KeyConversions {
                     continue;
                 };
                 columns.resize_with(column, || None);
-                columns.push(Some(conversion));
+                columns.push(Some(KeyColumnConversion {
+                    conversion,
+                    child_type: parameter_type(child_table, child)?,
+                    parent_type: parameter_type(parent_table, parent)?,
+                }));
             }
             Ok(Self { columns })
         })
@@ -2605,9 +2594,20 @@ impl KeyConversions {
         self.columns.is_empty()
     }
 
-    /// Whether key column `column` needs a conversion.
-    fn needs(&self, column: usize) -> bool {
-        matches!(self.columns.get(column), Some(Some(_)))
+    fn column(&self, column: usize) -> Option<&KeyColumnConversion> {
+        self.columns.get(column)?.as_ref()
+    }
+
+    /// The type of the OLD key parameter of key column `column` of an action
+    /// program, or None for a column without a conversion.
+    fn old_key_type(&self, column: usize) -> Option<ast::Type> {
+        Some(self.column(column)?.child_type.clone())
+    }
+
+    /// The type of the NEW key parameter of key column `column` of an action
+    /// program, or None for a column without a conversion.
+    fn new_key_type(&self, column: usize) -> Option<ast::Type> {
+        Some(self.column(column)?.parent_type.clone())
     }
 
     /// The register that holds the value of key column `column` in `src` in
@@ -2623,7 +2623,7 @@ impl KeyConversions {
         src: usize,
         no_match: BranchOffset,
     ) -> usize {
-        if !self.needs(column) {
+        if self.column(column).is_none() {
             return src;
         }
         let dest = program.alloc_register();
@@ -2661,12 +2661,12 @@ impl KeyConversions {
         dest: usize,
         no_match: BranchOffset,
     ) {
-        let Some(Some(conversion)) = self.columns.get(column) else {
+        let Some(converted) = self.column(column) else {
             return;
         };
         let func = match to {
-            KeySide::Child => &conversion.to_child,
-            KeySide::Parent => &conversion.to_parent,
+            KeySide::Child => &converted.conversion.to_child,
+            KeySide::Parent => &converted.conversion.to_parent,
         };
         program.emit_insn(Insn::Function {
             constant_mask: 0,
@@ -2695,19 +2695,6 @@ fn key_column_type(
     Ok(schema
         .resolve_type(&column.ty_str, table.is_strict)?
         .and_then(|resolved| resolved.base_type().cloned()))
-}
-
-/// The parent table of `fk_ref`, for a caller that does not have it.
-fn parent_table(
-    resolver: &Resolver,
-    fk_ref: &ResolvedFkRef,
-    database_id: usize,
-) -> Arc<BTreeTable> {
-    resolver
-        .with_schema(database_id, |s| {
-            s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
-        })
-        .expect("a resolved foreign key has its parent table")
 }
 
 #[cfg(test)]
