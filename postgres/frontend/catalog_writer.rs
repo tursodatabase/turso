@@ -6,11 +6,20 @@
 //! opens the table with every index that the schema has for it, and each
 //! write of a row also writes the keys of the row in those indexes. The
 //! order is the order of SQLite: the index keys first, then the row.
+//!
+//! A column of a registered type, such as `"char"`, holds the stored form
+//! of the type, as the built-in rows of the catalog give it. An INSERT
+//! encodes a value with the ENCODE of the type, and a write here does it
+//! too: a caller puts a value of the column in its register as an INSERT
+//! gets it, such as the text `'r'` for a `"char"`, and the write encodes
+//! it before it makes the index keys and the record. A row that is read
+//! from the table has the stored form.
 
 use std::sync::Arc;
 
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
+use turso_core::types::{Conversion, ConversionFn};
 use turso_core::{
     to_u32, BranchOffset, CmdContext, CmpInsFlags, CollationSeq, CursorType, IdxInsertFlags,
     InsertFlags, Insn, LimboError, ProgramBuilder, RegisterOrLiteral, Result, MAIN_DB_ID,
@@ -32,7 +41,18 @@ pub(crate) struct CatalogWriter {
     /// The position of the column with the oid of the object that a row
     /// belongs to. None for a table that has no built-in rows.
     object_oid_column: Option<usize>,
+    /// The columns of a registered type whose ENCODE changes the value.
+    encoded: Vec<EncodedColumn>,
     indexes: Vec<IndexCursor>,
+}
+
+/// A column whose values a write encodes.
+struct EncodedColumn {
+    position: usize,
+    encode: ConversionFn,
+    /// The type and the conversion, for the error of a value that the
+    /// ENCODE refuses.
+    description: String,
 }
 
 struct IndexCursor {
@@ -139,12 +159,35 @@ impl CatalogWriter {
             )));
         }
         let columns = table.columns();
+        let mut encoded = Vec::new();
+        for (position, column) in columns.iter().enumerate() {
+            let Some(type_def) = schema.get_type_def(&column.ty_str, table.is_strict) else {
+                continue;
+            };
+            match type_def.encode() {
+                None | Some(Conversion::Unchanged) => {}
+                Some(Conversion::Function(encode)) => encoded.push(EncodedColumn {
+                    position,
+                    encode: *encode,
+                    description: format!("{} ENCODE", type_def.display_name()),
+                }),
+                // An ENCODE in SQL needs the translator, which the writer
+                // does not have. The types of the catalogs have their
+                // ENCODE in Rust.
+                Some(Conversion::Expr(_)) => panic!(
+                    "the column {} of {table_name} has the type {}, whose ENCODE is SQL",
+                    column.name.as_deref().unwrap_or_default(),
+                    type_def.display_name()
+                ),
+            }
+        }
         Ok(Some(Self {
             table_name: table_name.to_string(),
             table_cursor,
             column_count: columns.len(),
             rowid_alias: columns.iter().position(|column| column.is_rowid_alias()),
             object_oid_column: None,
+            encoded,
             indexes,
         }))
     }
@@ -188,8 +231,10 @@ impl CatalogWriter {
     }
 
     /// Inserts `row`. Fails when a unique index already has its key, and
-    /// when the row belongs to a built-in object.
+    /// when the row belongs to a built-in object. After it, the registers of
+    /// `row` hold the stored form of each value.
     pub(crate) fn insert(&self, program: &mut ProgramBuilder, row: &RowRegs) {
+        self.encode(program, row, |_| true);
         self.refuse_builtin_object(program, row);
         for index in &self.indexes {
             self.insert_key(program, index, row, Duplicates::Refuse);
@@ -233,7 +278,8 @@ impl CatalogWriter {
         program.preassign_label_to_next_insn(loop_end);
     }
 
-    /// Reads the row that the table cursor is on into new registers.
+    /// Reads the row that the table cursor is on into new registers. A
+    /// value of a registered type is in the stored form of the type.
     pub(crate) fn read_row(&self, program: &mut ProgramBuilder) -> RowRegs {
         let row = RowRegs {
             columns: program.alloc_registers(self.column_count),
@@ -302,7 +348,9 @@ impl CatalogWriter {
     /// the bytecode that puts the new values into the registers of the
     /// columns at the positions `changed`, and changes no other register of
     /// the row. Only the indexes on those columns get a new key. Fails when
-    /// the change gives the row to a built-in object.
+    /// the change gives the row to a built-in object. Only the new values
+    /// are encoded: the other registers hold values read from the table,
+    /// which are in the stored form already.
     pub(crate) fn update(
         &self,
         program: &mut ProgramBuilder,
@@ -328,6 +376,7 @@ impl CatalogWriter {
             self.delete_key(program, index, row);
         }
         change(program);
+        self.encode(program, row, |position| changed.contains(&position));
         // A change of the oid of the object can move the row to a built-in
         // object.
         if self
@@ -351,6 +400,29 @@ impl CatalogWriter {
             row,
             InsertFlags::new().skip_all_change_counts().require_seek(),
         );
+    }
+
+    /// Replaces the value of each column of a registered type for which
+    /// `selected` is true with what the ENCODE of the type gives for it.
+    fn encode(
+        &self,
+        program: &mut ProgramBuilder,
+        row: &RowRegs,
+        selected: impl Fn(usize) -> bool,
+    ) {
+        for column in &self.encoded {
+            if !selected(column.position) {
+                continue;
+            }
+            let reg = row.column(column.position);
+            program.emit_insn(Insn::TypeConversion {
+                function: column.encode,
+                reg,
+                params_reg: reg,
+                param_count: 0,
+                description: column.description.clone(),
+            });
+        }
     }
 
     /// Stops the statement when `row` belongs to an object of PostgreSQL
