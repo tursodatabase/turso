@@ -253,6 +253,9 @@ pub enum LimboError {
     /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
     #[error("{0}")]
     ArrayShape(String),
+    /// A NULL array given to array_agg of arrays: SQLSTATE 22004 in PostgreSQL.
+    #[error("cannot accumulate null arrays")]
+    ArrayNullInput,
     /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
     #[error("{0}")]
     ArrayOperand(String),

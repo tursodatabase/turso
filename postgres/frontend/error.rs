@@ -463,7 +463,7 @@ pub(crate) fn sqlstate(error: &LimboError) -> &'static str {
         LimboError::ParseIntError(_) | LimboError::ParseFloatError(_) => {
             SQLSTATE_INVALID_TEXT_REPRESENTATION
         }
-        LimboError::NullValue => SQLSTATE_NULL_VALUE_NOT_ALLOWED,
+        LimboError::NullValue | LimboError::ArrayNullInput => SQLSTATE_NULL_VALUE_NOT_ALLOWED,
         LimboError::InvalidColumnType
         | LimboError::InvalidBlobSize(_)
         | LimboError::DatatypeMismatch => SQLSTATE_DATATYPE_MISMATCH,

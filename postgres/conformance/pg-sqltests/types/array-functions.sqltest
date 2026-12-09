@@ -334,6 +334,57 @@ expect {
     2|x
 }
 
+test array-agg-of-arrays-adds-a-dimension {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[1,2]), (ARRAY[3,4])) v(a);
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test array-agg-of-arrays-of-two-dimensions {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[ARRAY[1,2]]), (ARRAY[ARRAY[3,4]])) v(a);
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}},{{repeat:1:{}}{{repeat:1:{}}3,4}}}
+}
+
+test array-of-a-subquery-of-arrays-adds-a-dimension {
+    SELECT ARRAY(SELECT a FROM (VALUES (ARRAY[1,2]), (ARRAY[3,4])) v(a));
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test array-agg-of-arrays-of-different-lengths-is-refused {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[1,2]), (ARRAY[3])) v(a);
+}
+@sqlstate 2202E
+expect error {}
+
+test array-agg-of-arrays-of-different-dimensions-is-refused {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[1,2]), (ARRAY[ARRAY[3,4]])) v(a);
+}
+@sqlstate 2202E
+expect error {}
+
+test array-agg-of-a-null-array-is-refused {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[1,2]), (NULL::int[])) v(a);
+}
+@sqlstate 22004
+expect error {}
+
+test array-agg-of-empty-arrays-is-refused {
+    SELECT array_agg(a) FROM (VALUES ('{}'::int[]), ('{}'::int[])) v(a);
+}
+@sqlstate 2202E
+expect error {}
+
+test array-agg-of-arrays-of-six-dimensions-is-refused {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[[[[[[1]]]]]]), (ARRAY[[[[[[2]]]]]])) v(a);
+}
+@sqlstate 54000
+expect error {}
+
 @skip-if postgres "array_set_element is a Turso function that PostgreSQL does not have"
 test array-set-element-of-an-array-of-two-dimensions-is-refused {
     SELECT array_set_element(ARRAY[ARRAY[1,2],ARRAY[3,4]], 1, 9);

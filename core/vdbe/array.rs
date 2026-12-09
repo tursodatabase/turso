@@ -507,6 +507,50 @@ pub fn array_contains_all(a: &Value, b: &Value) -> Option<bool> {
     Some(elems_b.iter().all(|eb| set.contains(eb)))
 }
 
+/// The array that array_agg gives for arrays: one more dimension than they have, the arrays as its
+/// elements. As in PostgreSQL, a NULL input and an empty array are refused, and all inputs must have
+/// the same dimensions, lengths and lower bounds.
+pub(crate) fn aggregate_arrays(inputs: &[Value]) -> Result<Value> {
+    let mut shape: Option<(u32, Vec<(i32, usize)>)> = None;
+    let mut elements = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        if matches!(input, Value::Null) {
+            return Err(LimboError::ArrayNullInput);
+        }
+        let Some(array) = array_from_any(input) else {
+            return Err(LimboError::ArrayShape(
+                "cannot accumulate a value that is not an array".to_string(),
+            ));
+        };
+        if array.elements.is_empty() {
+            return Err(LimboError::ArrayShape(
+                "cannot accumulate empty arrays".to_string(),
+            ));
+        }
+        let this = (array.dimensions, array.shape()?);
+        match &shape {
+            None => {
+                if this.0 + 1 > MAX_DIMENSIONS {
+                    return Err(LimboError::ArrayTooManyDimensions {
+                        dimensions: this.0 + 1,
+                        maximum: MAX_DIMENSIONS,
+                    });
+                }
+                shape = Some(this);
+            }
+            Some(first) if *first != this => {
+                return Err(LimboError::ArrayShape(
+                    "cannot accumulate arrays of different dimensionality".to_string(),
+                ));
+            }
+            Some(_) => {}
+        }
+        elements.push(array.encode()?);
+    }
+    let dimensions = shape.map_or(1, |(dimensions, _)| dimensions) + 1;
+    encode_array_of(dimensions, DEFAULT_LOWER_BOUND, &elements)
+}
+
 /// Collect values from contiguous registers into a record-format array blob.
 pub(crate) fn make_array_from_registers(
     registers: &[super::Register],
@@ -561,6 +605,50 @@ pub(crate) fn make_array_from_registers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aggregate_arrays_adds_a_dimension() {
+        let result = aggregate_arrays(&[
+            ints(DEFAULT_LOWER_BOUND, &[1, 2]),
+            ints(DEFAULT_LOWER_BOUND, &[3, 4]),
+        ])
+        .unwrap();
+        let array = array_from_any(&result).unwrap();
+        assert_eq!(array.dimensions, 2);
+        assert_eq!(array.shape().unwrap(), vec![(1, 2), (1, 2)]);
+    }
+
+    #[test]
+    fn aggregate_arrays_refuses_a_null_input() {
+        assert!(matches!(
+            aggregate_arrays(&[ints(DEFAULT_LOWER_BOUND, &[1]), Value::Null]),
+            Err(LimboError::ArrayNullInput)
+        ));
+    }
+
+    #[test]
+    fn aggregate_arrays_refuses_different_lengths() {
+        assert!(matches!(
+            aggregate_arrays(&[
+                ints(DEFAULT_LOWER_BOUND, &[1, 2]),
+                ints(DEFAULT_LOWER_BOUND, &[3])
+            ]),
+            Err(LimboError::ArrayShape(_))
+        ));
+    }
+
+    #[test]
+    fn aggregate_arrays_refuses_a_seventh_dimension_before_comparing_shapes() {
+        let six = aggregate_arrays(&[ints(DEFAULT_LOWER_BOUND, &[1])]).unwrap();
+        let mut value = six;
+        for _ in 0..4 {
+            value = aggregate_arrays(&[value]).unwrap();
+        }
+        assert!(matches!(
+            aggregate_arrays(&[value, ints(DEFAULT_LOWER_BOUND, &[1])]),
+            Err(LimboError::ArrayTooManyDimensions { .. })
+        ));
+    }
 
     #[test]
     fn test_compute_array_length_null_returns_none() {

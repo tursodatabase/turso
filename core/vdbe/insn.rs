@@ -381,6 +381,9 @@ pub struct SorterOpenData {
 pub struct AggStepData {
     pub acc_reg: usize,
     pub col: usize,
+    /// The register of the second argument of the aggregate: the delimiter of group_concat, the
+    /// value of a JSON object, the fraction of a percentile, or for array_agg a register that
+    /// holds 1 when the argument is an array (0 or no register: it is not).
     pub delimiter: usize,
     pub func: AccumulatorFunc,
     /// The collation MIN, MAX, mode and percentile compare the argument with.

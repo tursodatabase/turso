@@ -146,8 +146,8 @@ use crate::types::array_text::{read_text_array_of_texts, serialize_array_from_bl
 
 use super::{
     array::{
-        compute_array_length, exec_array_append, exec_array_cat, exec_array_prepend,
-        make_array_from_registers,
+        aggregate_arrays, compute_array_length, exec_array_append, exec_array_cat,
+        exec_array_prepend, make_array_from_registers,
     },
     array_value::{
         encode_array, encode_array_of, is_framed, leaf_at, leaf_count, position_of, ArrayValue,
@@ -7623,9 +7623,11 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
             payload.push(Value::Blob(crate::alloc::vec![]));
         }
         AggFunc::ArrayAgg => {
-            payload.try_reserve_exact(1)?;
-            // payload[0] = element count (Integer), remaining slots = accumulated values.
+            payload.try_reserve_exact(2)?;
+            // payload[0] = element count (Integer), payload[1] = 1 when the values are arrays,
+            // remaining slots = accumulated values.
             // We serialize to a record blob only in finalize, avoiding O(n²) re-serialization.
+            payload.push(Value::from_i64(0));
             payload.push(Value::from_i64(0));
         }
         AggFunc::Mode => {
@@ -8027,6 +8029,9 @@ fn update_agg_payload(
                 LimboError::InternalError("array_agg count slot must be an integer".into())
             })? as usize;
             payload[0] = Value::from_i64((count + 1) as i64);
+            if matches!(maybe_arg2, Some(Value::Numeric(Numeric::Integer(1)))) {
+                payload[1] = Value::from_i64(1);
+            }
             payload.try_push(arg.try_clone()?)?;
         }
         AggFunc::Mode => {
@@ -8392,19 +8397,20 @@ fn finalize_agg_payload(
             }
         }
         AggFunc::ArrayAgg => {
-            // payload[0] = count, payload[1..] = accumulated values.
-            // Serialize to a record blob only once at finalization.
+            // payload[0] = count, payload[1] = 1 when the values are arrays, payload[2..] =
+            // accumulated values. Serialize to a record blob only once at finalization.
             let count = payload[0].as_int().unwrap_or(0) as usize;
             if count == 0 {
                 Value::Null
-            } else if 1 + count > payload.len() {
+            } else if 2 + count > payload.len() {
                 return Err(LimboError::InternalError(format!(
                     "ArrayAgg: count ({count}) exceeds payload length ({})",
-                    payload.len() - 1
+                    payload.len() - 2
                 )));
+            } else if payload[1].as_int() == Some(1) {
+                aggregate_arrays(&payload[2..2 + count])?
             } else {
-                let elements = &payload[1..1 + count];
-                encode_array(DEFAULT_LOWER_BOUND, elements)?
+                encode_array(DEFAULT_LOWER_BOUND, &payload[2..2 + count])?
             }
         }
         AggFunc::Mode => {
@@ -9847,6 +9853,7 @@ fn op_agg_step_slow(
                 #[cfg(feature = "json")]
                 AggFunc::JsonGroupObject | AggFunc::JsonbGroupObject => Some(*delimiter),
                 AggFunc::PercentileCont | AggFunc::PercentileDisc => Some(*delimiter),
+                AggFunc::ArrayAgg if *delimiter != 0 => Some(*delimiter),
                 _ => None,
             };
             if let Some(arg2_reg) = arg2_reg.filter(|&arg2| arg2 != *col && arg2 != *acc_reg) {
@@ -21166,7 +21173,7 @@ mod tests {
     fn test_array_agg_finalize_bounds_check() {
         // If payload[0] count is larger than the actual payload length,
         // finalize should return an error rather than panicking.
-        let mut payload = vec![Value::from_i64(999)]; // claims 999 elements but has none
+        let mut payload = vec![Value::from_i64(999), Value::from_i64(0)]; // claims 999 elements but has none
         let result = finalize_agg_payload(&AggFunc::ArrayAgg, &mut payload, false, None);
         assert!(
             result.is_err(),
