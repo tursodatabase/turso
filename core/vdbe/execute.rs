@@ -5221,11 +5221,6 @@ pub fn op_transaction_inner(
                 if updated {
                     conn.set_tx_state(new_transaction_state);
                 }
-                if statement_writes_db {
-                    if let Some(mv_store) = mv_store.as_ref() {
-                        refuse_serializable_write(mv_store, connection, *db)?;
-                    }
-                }
                 if is_secondary_db
                     && started_secondary_tx
                     && !conn.with_named_savepoints(|s| s.is_empty())
@@ -5383,20 +5378,6 @@ pub fn op_transaction_inner(
             }
         }
     }
-}
-
-/// COMMIT checks the reads of a SERIALIZABLE transaction, but the tests of that check come in a
-/// later change. Until then, refuse a write in such a transaction.
-fn refuse_serializable_write(mv_store: &MvStore, connection: &Connection, db: usize) -> Result<()> {
-    let Some((tx_id, TransactionMode::Concurrent)) = connection.get_mv_tx_for_db(db) else {
-        return Ok(());
-    };
-    if mv_store.tx_isolation(tx_id)? == IsolationLevel::Serializable {
-        return Err(LimboError::TxError(
-            "SERIALIZABLE transactions that write are not supported yet".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// The MvStore of database `db` for this statement, like
