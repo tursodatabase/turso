@@ -173,11 +173,17 @@ fn connection() -> Arc<Connection> {
         .unwrap()
 }
 
+/// Runs `sql` as a statement of the engine. Such a statement runs in the
+/// transaction of the statement that uses it, and starts no transaction of
+/// its own. Thus this function starts a write transaction for it, and commits
+/// the transaction after the statement is dropped.
 fn insert_as_engine(conn: &Arc<Connection>, sql: &str) {
+    conn.execute("BEGIN IMMEDIATE").unwrap();
     conn.prepare_internal(sql)
         .unwrap()
         .run_ignore_rows()
         .unwrap();
+    conn.execute("COMMIT").unwrap();
 }
 
 fn query(conn: &Arc<Connection>, sql: &str) -> Vec<Vec<Value>> {

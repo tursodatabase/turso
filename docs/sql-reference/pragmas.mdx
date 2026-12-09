@@ -16,6 +16,12 @@ PRAGMA pragma-name = value;
 PRAGMA pragma-name(value);
 ```
 
+## Table-Valued Functions
+
+Some PRAGMAs that return rows also have a table-valued function form, such as `pragma_table_info('table-name')`. A SELECT reads it like a table.
+
+While a statement that reads a table-valued PRAGMA is open, a statement of the same connection that writes the main database fails with `cannot start a write statement - SQL statements in progress`. SQLite accepts this write. With MVCC, Turso also accepts it.
+
 ## Database Metadata
 
 ### database_list

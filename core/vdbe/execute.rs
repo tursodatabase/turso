@@ -4818,6 +4818,24 @@ pub fn op_transaction_inner(
                 if write && conn.is_readonly(*db) {
                     return Err(LimboError::ReadOnly.into());
                 }
+                // A nested statement uses the transaction of its parent and
+                // does not begin one. The engine helpers that write run inside
+                // a parent that holds the write lock. But the helper statement
+                // of a pragma table-valued function stays open until its scan
+                // ends, and during that time all other statements of the
+                // connection look nested. Such a statement cannot get the
+                // write lock here, and OpenWrite asserts that it has one.
+                if write
+                    && is_main_db
+                    && mv_store.is_none()
+                    && conn.is_nested_stmt()
+                    && pager.wal.is_some()
+                    && !pager.holds_write_lock()
+                {
+                    return Err(
+                        LimboError::StatementsInProgress("cannot start a write statement").into(),
+                    );
+                }
                 let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
                 turso_assert!(
                     active_writers <= 1,
@@ -13722,6 +13740,19 @@ pub fn op_open_write(
         return_if_io!(state, cursor.open_write(&context));
         state.pc += 1;
         return Ok(InsnFunctionStepResult::Step);
+    }
+
+    // The program of the statement starts a write transaction on each
+    // database that the statement or one of its nested programs writes, or
+    // op_transaction refuses the statement. A write outside of a transaction
+    // is not undone by a rollback, and a commit does not save it. With MVCC,
+    // the cursor checks the transaction of the database below.
+    if mv_store.is_none() {
+        turso_assert!(
+            pager.wal.is_none() || pager.holds_write_lock(),
+            "OpenWrite requires a write transaction",
+            { "db": db }
+        );
     }
 
     let root_page = match root_page {

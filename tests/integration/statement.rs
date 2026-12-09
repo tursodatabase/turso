@@ -19,6 +19,9 @@ use turso_sqlite::SqliteDialect;
 #[test]
 fn public_helper_statement_errors_preserve_sqlite_variants() {
     let conn = constraint_test_connection();
+    // A helper statement runs in the transaction of the statement that uses
+    // it, and starts no transaction of its own.
+    conn.execute("BEGIN IMMEDIATE").unwrap();
     let mut stmt = conn
         .prepare_internal("INSERT INTO parent VALUES (1, 'b', 1)")
         .unwrap();

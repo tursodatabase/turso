@@ -90,11 +90,16 @@ fn create_test_cursor(
     create_view_cursor(conn, "test_view")
 }
 
-/// Helper to create a cursor for any materialized view over `test_table`
+/// Helper to create a cursor for any materialized view over `test_table`.
+/// It starts a write transaction first, because the tests add changes that
+/// are not committed, and only a write transaction has such changes. Before
+/// the cursor reads, it writes these changes into the view btree. A write
+/// without the write lock stops at an assertion.
 fn create_view_cursor(
     conn: &Arc<Connection>,
     view_name: &str,
 ) -> Result<(Box<dyn CursorTrait>, ViewChanges, Arc<Pager>)> {
+    conn.execute("BEGIN IMMEDIATE")?;
     let cursor = conn.materialized_view_cursor_for_testing(view_name)?;
     let tx_state = ViewChanges {
         conn: conn.clone(),

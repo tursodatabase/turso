@@ -7041,10 +7041,14 @@ fn vacuum_target_build_cleanup_clears_target_connection_state() -> turso_core::R
     let target_conn = target_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
     target_conn.execute("CREATE TABLE seed(x)")?;
 
-    let helper_stmt = target_conn.prepare_internal("SELECT 1")?;
+    // As in the build, the write transaction starts before the helper
+    // statement exists. A helper statement starts no transaction, so
+    // statements that run while it exists start none either.
     target_conn.execute("BEGIN IMMEDIATE")?;
     target_conn.execute("INSERT INTO seed VALUES (1)")?;
+    let helper_stmt = target_conn.prepare_internal("SELECT 1")?;
     let pager = target_conn.get_pager();
+    assert!(pager.holds_write_lock());
 
     assert!(!target_conn.get_auto_commit());
     assert!(target_conn.is_nested_stmt());

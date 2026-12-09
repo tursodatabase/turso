@@ -4,7 +4,7 @@ use crate::queued_io::QueuedIo;
 use asserting::prelude::*;
 use rusqlite::types::Value as RValue;
 use std::sync::Arc;
-use turso_core::{ConnectOpts, Database, IOResult, SessionRole, StepResult, Value};
+use turso_core::{ConnectOpts, Database, IOResult, LimboError, SessionRole, StepResult, Value};
 use turso_sqlite::SqliteDialect;
 
 #[turso_macros::test(mvcc)]
@@ -452,6 +452,48 @@ fn test_pragma_vtab_query_with_limit_then_write(db: TempDatabase) {
     assert_that!(limbo_exec_rows(&conn2, "SELECT a FROM t"))
         .named("rows committed after a pragma vtab query with LIMIT")
         .is_equal_to(vec![row![2]]);
+}
+
+/// While a pragma table-valued function scan is open, its helper statement
+/// makes the other statements of the connection look nested. A write to the
+/// main database cannot begin a write transaction then. Without MVCC, the
+/// write must fail with an error, not stop at the assertion of OpenWrite.
+/// With MVCC, the write runs in the transaction of the scan.
+#[turso_macros::test(mvcc)]
+fn test_write_while_pragma_vtab_scan_is_open(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t (a INTEGER, b TEXT)").unwrap();
+
+    let mut stmt = conn
+        .query("SELECT * FROM pragma_table_info('t')")
+        .unwrap()
+        .unwrap();
+    let StepResult::Row = stmt.step().unwrap() else {
+        panic!("expected at least one row from pragma_table_info");
+    };
+    let result = conn.execute("INSERT INTO t VALUES (1, 'one')");
+    if conn.mvcc_enabled() {
+        result.unwrap();
+    } else {
+        assert!(
+            matches!(result, Err(LimboError::StatementsInProgress(_))),
+            "expected StatementsInProgress, got {result:?}"
+        );
+    }
+    while let StepResult::Row = stmt.step().unwrap() {}
+    drop(stmt);
+
+    // When the scan is done, the connection writes and commits as usual.
+    conn.execute("INSERT INTO t VALUES (2, 'two')").unwrap();
+    let expected = if conn.mvcc_enabled() {
+        vec![row![1, "one"], row![2, "two"]]
+    } else {
+        vec![row![2, "two"]]
+    };
+    let conn2 = db.connect_limbo();
+    assert_that!(limbo_exec_rows(&conn2, "SELECT a, b FROM t ORDER BY a"))
+        .named("rows committed after the pragma vtab scan")
+        .is_equal_to(expected);
 }
 
 /// `Connection::pragma` must wait for page reads instead of returning the rows
