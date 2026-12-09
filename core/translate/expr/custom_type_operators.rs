@@ -355,10 +355,22 @@ fn read_as_chosen_types(
 /// and no type when it is a hidden column, which the engine compares with the
 /// argument itself.
 fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandType {
+    operand_type_with(expr, || type_of(expr, env), env, null)
+}
+
+/// [operand_type] of `expr`, where `type_of_expr` gives the type of `expr`.
+/// It is called only when `expr` is not a hidden column, so a caller that does
+/// not know the type yet does not compute it for a hidden column.
+fn operand_type_with(
+    expr: &ast::Expr,
+    type_of_expr: impl FnOnce() -> ExprType,
+    env: &TypeEnv,
+    null: OperandType,
+) -> OperandType {
     if is_hidden_column(expr, env) {
         return OperandType::Unnamed;
     }
-    match type_of(expr, env) {
+    match type_of_expr() {
         ExprType::Null if is_null_literal(without_wrappers(expr)) => null,
         ty => dialect_operand_type(expr, ty, env),
     }
@@ -368,6 +380,15 @@ fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandTy
 /// one value from several: a NULL has no type.
 pub(crate) fn common_type_input(expr: &ast::Expr, env: &TypeEnv) -> OperandType {
     operand_type(expr, env, OperandType::Untyped)
+}
+
+/// [common_type_input] of `expr`, whose type `ty` is already known.
+pub(crate) fn common_type_input_of_type(
+    expr: &ast::Expr,
+    ty: ExprType,
+    env: &TypeEnv,
+) -> OperandType {
+    operand_type_with(expr, || ty, env, OperandType::Untyped)
 }
 
 fn record_chosen_types(

@@ -485,10 +485,10 @@ impl ExprTyper<'_, '_> {
         self.env.name_type(name)
     }
 
-    /// The type that the dialect chooses for the values of `exprs`, when it
-    /// chooses one.
-    pub fn chosen_common_type(&self, exprs: &[&ast::Expr]) -> Option<ExprType> {
-        dialect_common_type(exprs, self.env)
+    /// The type that the dialect chooses for the values of `exprs`, whose
+    /// types are `types`, when it chooses one.
+    pub fn chosen_common_type(&self, exprs: &[&ast::Expr], types: &[ExprType]) -> Option<ExprType> {
+        dialect_common_type(exprs, types, self.env)
     }
 
     /// The type that the SQLite affinity of `expr` gives it.
@@ -1083,17 +1083,22 @@ pub(crate) fn common_type<'e>(
     env: &TypeEnv,
 ) -> ExprType {
     let exprs: Vec<&ast::Expr> = exprs.collect();
-    if let Some(ty) = dialect_common_type(&exprs, env) {
+    // The type of each expression is computed one time. A CASE in a branch of
+    // a CASE computes the types of its own branches, so a second computation
+    // would double the work at each level of nesting.
+    let types: Vec<ExprType> = exprs.iter().map(|expr| type_of(expr, env)).collect();
+    if let Some(ty) = dialect_common_type(&exprs, &types, env) {
         return ty;
     }
-    common_of_types(
-        exprs.into_iter().map(|expr| type_of(expr, env)),
-        env.schema(),
-    )
+    common_of_types(types.into_iter(), env.schema())
 }
 
 /// The type that the dialect gives the values of `exprs`, when it decides.
-fn dialect_common_type(exprs: &[&ast::Expr], env: &TypeEnv) -> Option<ExprType> {
+fn dialect_common_type(
+    exprs: &[&ast::Expr],
+    types: &[ExprType],
+    env: &TypeEnv,
+) -> Option<ExprType> {
     let resolver = env.resolver()?;
     let chosen = resolver
         .catalog
@@ -1101,7 +1106,8 @@ fn dialect_common_type(exprs: &[&ast::Expr], env: &TypeEnv) -> Option<ExprType> 
         .choose_common_type("CASE", &|| {
             exprs
                 .iter()
-                .map(|expr| super::common_type_input(expr, env))
+                .zip(types)
+                .map(|(expr, ty)| super::common_type_input_of_type(expr, ty.clone(), env))
                 .collect()
         })
         .ok()??;
