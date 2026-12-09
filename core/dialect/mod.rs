@@ -49,7 +49,7 @@ use crate::{
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
 };
-use std::{cell::Cell, ops::Range, sync::Arc};
+use std::{cell::Cell, sync::Arc};
 
 /// Prefix the PostgreSQL frontend puts before the `CREATE TABLE` text it
 /// stores in `sqlite_schema`.
@@ -183,11 +183,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// Parse the column definition that core keeps for `ALTER TABLE`, such
     /// as `b INTEGER DEFAULT 0`. The text is SQLite syntax in every dialect.
     fn parse_internal_column_definition(&self, sql: &str) -> Result<ast::ColumnDefinition>;
-
-    /// The byte ranges of the parameter markers in a statement that
-    /// [`Dialect::parse`] accepted, in the order they appear. Markers inside
-    /// string literals, quoted identifiers and comments are not parameters.
-    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<Range<usize>>>;
 
     /// The dialect for the statements that core and the frontend run for
     /// themselves. Those statements are SQLite syntax and expect SQLite

@@ -160,13 +160,6 @@ impl Dialect for TestDialect {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
     }
 
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-    }
-
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -417,13 +410,6 @@ impl Dialect for StrictTestDialect {
         sql: &str,
     ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -845,13 +831,6 @@ impl Dialect for NoFunctionsDialect {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
     }
 
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-    }
-
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -948,13 +927,6 @@ impl Dialect for ShoutingUpperDialect {
         sql: &str,
     ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -1099,13 +1071,6 @@ impl Dialect for NoMinusForTextDialect {
         sql: &str,
     ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -2073,13 +2038,6 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
     }
 
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-    }
-
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -2295,10 +2253,6 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         sql: &str,
     ) -> Result<turso_core::ast::ColumnDefinition> {
         SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<std::ops::Range<usize>>> {
-        SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -2640,10 +2594,6 @@ impl Dialect for DialectThatKeepsNan {
         SqliteDialect.parse_internal_column_definition(sql)
     }
 
-    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<std::ops::Range<usize>>> {
-        SqliteDialect.parameter_marker_ranges(sql)
-    }
-
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -2858,13 +2808,6 @@ impl Dialect for LabelledDialect {
         sql: &str,
     ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        SqliteDialect.parameter_marker_ranges(sql)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {

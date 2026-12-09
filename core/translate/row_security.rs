@@ -1013,10 +1013,6 @@ mod tests {
             DialectThatCannotParse.parse_internal_column_definition(sql)
         }
 
-        fn parameter_marker_ranges(&self, sql: &str) -> crate::Result<Vec<std::ops::Range<usize>>> {
-            DialectThatCannotParse.parameter_marker_ranges(sql)
-        }
-
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(DialectThatCannotParse)
         }
