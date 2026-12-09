@@ -140,7 +140,7 @@ fn pull_updates_apply_mode(header: &PullUpdatesRespProtoBody) -> Result<PullUpda
 /// Servers deploy before SDK releases, so a response without the field (or
 /// with an unknown future value) comes from a page-protocol server by
 /// definition — MVCC databases only exist behind servers that advertise it.
-pub(crate) fn detect_remote_pull_protocol(header: &PullUpdatesRespProtoBody) -> RemotePullProtocol {
+fn detect_remote_pull_protocol(header: &PullUpdatesRespProtoBody) -> RemotePullProtocol {
     match PullUpdatesProtocol::try_from(header.protocol) {
         Ok(PullUpdatesProtocol::MvccLogical) => RemotePullProtocol::MvccLogical,
         Ok(PullUpdatesProtocol::Pages | PullUpdatesProtocol::Unspecified) | Err(_) => {
@@ -1598,7 +1598,7 @@ pub async fn decode_raw_mvcc_logical_log_to_file<Ctx>(
     decode_raw_mvcc_logical_log_to_staging(coro, &mut staging, body, header, source_cipher).await
 }
 
-pub(crate) async fn decode_raw_mvcc_logical_log_to_staging<Ctx>(
+async fn decode_raw_mvcc_logical_log_to_staging<Ctx>(
     coro: &Coro<Ctx>,
     txns_file: &mut ChangesFile,
     body: &[u8],
@@ -2191,7 +2191,7 @@ pub async fn wal_pull_to_file_v1<IO: SyncEngineIo, Ctx>(
     wal_pull_to_staging_v1(ctx, &mut staging, revision, long_poll_timeout).await
 }
 
-pub(crate) async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
+async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     frames_file: &mut ChangesFile,
     revision: &str,
