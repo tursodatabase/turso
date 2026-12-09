@@ -187,7 +187,7 @@ When COMMIT is issued, Turso checks whether any other transaction has modified t
 - If a write-write conflict is detected, the COMMIT fails and the transaction must be rolled back and retried.
 - With `PRAGMA foreign_keys = ON`, COMMIT also checks the reads of foreign key checks. See [Foreign Keys](#foreign-keys).
 
-This provides **snapshot isolation**: each transaction sees a consistent view of the database as of its first statement, without blocking other writers.
+This provides **snapshot isolation** (the level `'snapshot'`, the default): each transaction sees a consistent view of the database as of its first statement, without blocking other writers. A transaction can also run at the level `'serializable'`; see [Serializable Transactions](#serializable-transactions).
 
 To choose the isolation level, see [`default_transaction_isolation` and `transaction_isolation`](/docs/sql-reference/pragmas#default_transaction_isolation).
 
@@ -242,6 +242,26 @@ COMMIT;  -- fails: write-write conflict detected
 ROLLBACK;
 -- Retry the transaction from BEGIN CONCURRENT
 ```
+
+### Serializable Transactions
+
+Snapshot isolation allows **write skew**: two transactions read the same rows, each changes a different row based on what it read, and both commit, although no order of the two transactions gives that result. A `SERIALIZABLE` transaction prevents this.
+
+```sql
+PRAGMA default_transaction_isolation = 'serializable';
+BEGIN CONCURRENT;
+SELECT count(*) FROM doctors WHERE on_call;   -- 2
+UPDATE doctors SET on_call = 0 WHERE id = 1;
+COMMIT;   -- fails if another transaction changed the rows that the SELECT read
+```
+
+A `SERIALIZABLE` `BEGIN CONCURRENT` transaction records the key ranges that it reads: from the key where each scan or lookup starts to the key where it stops. At COMMIT, after the check of write-write conflicts, a transaction that wrote something checks these ranges. If another transaction changed a row in one of the ranges after the snapshot, by an insert, an update or a delete, and that transaction started its COMMIT first, COMMIT fails with `could not serialize access due to read/write dependencies among transactions` and the transaction is rolled back. The other transaction fails this transaction even when its own COMMIT then fails, because the check cannot wait for its result. Retry it from BEGIN CONCURRENT. Through the SDKs the error code is `SQLITE_BUSY_SNAPSHOT`, and the PostgreSQL frontend returns SQLSTATE `40001`.
+
+- Write skew and phantoms are prevented. A range covers the keys that a scan could have returned, so an insert into a scanned range fails the scanning transaction too.
+- A transaction that only reads never fails this check. It is serialized at its snapshot.
+- The check can fail a transaction that has a serial order. One change to a range that the transaction read is enough to fail it. PostgreSQL fails a transaction only when it finds two such conflicts in a row, so Turso fails some transactions that PostgreSQL commits. A range ends at the first key past the scan, and a scan without an index reads the whole table, so a change near a range or anywhere in such a table also fails the transaction. Use indexes for the reads of `SERIALIZABLE` transactions, and retry on the error.
+- The guarantee holds for a set of transactions only if each transaction among them that writes is `SERIALIZABLE`. A transaction at the level `'snapshot'` that writes does not check its reads, so with such writers, also the `SERIALIZABLE` transactions can see results that no serial order gives. PostgreSQL has the same rule.
+- A read statement that is still open at COMMIT makes the check cover the whole table that it reads, because its ranges are not complete. Finish or reset read statements before COMMIT.
 
 ### Foreign Keys
 
