@@ -47,8 +47,8 @@ impl GenerationContext for WorkloadContext<'_> {
 pub trait Workload: Any + Send + Sync {
     fn generate(&self, ctx: &WorkloadContext, rng: &mut ChaCha8Rng) -> Option<Operation>;
 
-    /// True for a read-only workload whose results a property examines. Swarm
-    /// testing never turns such a workload off. A write workload, such as
+    /// True for a read-only workload whose results a property or the simulator
+    /// examines. Swarm testing never turns such a workload off. A write workload, such as
     /// NextVal, can be off even if a property examines its results. Then the run
     /// does not use that feature, so there is nothing to examine.
     fn checks_results(&self) -> bool {
@@ -375,6 +375,23 @@ impl Workload for WalCheckpointWorkload {
         Some(Operation::WalCheckpoint {
             mode: mode.to_string(),
         })
+    }
+}
+
+/// Read a copy of the MVCC logical log. The read runs only on an idle fiber, so
+/// that a `Busy` result does not roll back a transaction of the workload.
+pub struct ReadLogicalLogWorkload;
+
+impl Workload for ReadLogicalLogWorkload {
+    fn generate(&self, ctx: &WorkloadContext, _rng: &mut ChaCha8Rng) -> Option<Operation> {
+        if !ctx.enable_mvcc || *ctx.fiber_state != FiberState::Idle {
+            return None;
+        }
+        Some(Operation::ReadLogicalLog)
+    }
+
+    fn checks_results(&self) -> bool {
+        true
     }
 }
 

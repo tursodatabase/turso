@@ -33,6 +33,7 @@ pub mod elle;
 pub mod error_handling;
 pub mod fts;
 mod io;
+pub mod logical_log_copy;
 #[cfg(all(any(unix, target_os = "windows"), target_pointer_width = "64"))]
 pub mod multiprocess;
 pub mod operations;
@@ -687,6 +688,8 @@ pub struct Whopper {
     pub max_drain_steps: usize,
     pub seed: u64,
     pub stats: Stats,
+    /// Checks the copies of the MVCC logical log that `ReadLogicalLog` reads.
+    pub logical_log_copies: logical_log_copy::LogicalLogCopyChecker,
     /// Chaotic workload profiles: (probability, name, profile).
     chaotic_profiles: Vec<(f64, &'static str, Box<dyn ChaoticWorkloadProfile>)>,
     /// Setting this to true sets `pramga mvcc_checkpoint_threshold = -1` (disabled).
@@ -851,7 +854,16 @@ impl Whopper {
             enable_mvcc: opts.enable_mvcc,
         };
 
-        let total_weight: u32 = opts.workloads.iter().map(|(w, _)| w).sum();
+        let mut workloads = opts.workloads;
+        if opts.cosmic_ray_probability > 0.0 {
+            // A cosmic ray can flip a bit in the log file. A correct copy then
+            // holds a frame with a wrong CRC and fails the check.
+            workloads.retain(|(_, workload)| {
+                let workload: &dyn std::any::Any = workload.as_ref();
+                !workload.is::<crate::workloads::ReadLogicalLogWorkload>()
+            });
+        }
+        let total_weight: u32 = workloads.iter().map(|(w, _)| w).sum();
 
         let mut whopper = Self {
             context,
@@ -862,7 +874,7 @@ impl Whopper {
             wal_path,
             encryption_opts,
             max_connections: opts.max_connections,
-            workloads: opts.workloads,
+            workloads,
             properties: opts
                 .properties
                 .into_iter()
@@ -875,6 +887,7 @@ impl Whopper {
             max_drain_steps: opts.max_drain_steps,
             seed,
             stats: Stats::default(),
+            logical_log_copies: logical_log_copy::LogicalLogCopyChecker::default(),
             chaotic_profiles: opts.chaotic_profiles,
             disable_mvcc_auto_checkpoint: opts.disable_mvcc_auto_checkpoint,
             mvcc_checkpoint_threshold: opts.mvcc_checkpoint_threshold,
@@ -1235,6 +1248,10 @@ impl Whopper {
         }
 
         // initialize new operation
+        if let Some(Operation::ReadLogicalLog) = &self.context.fibers[fiber_idx].current_op {
+            self.context.fibers[fiber_idx].current_op = None;
+            return self.read_logical_log(fiber_idx);
+        }
         if let Some(op) = self.context.fibers[fiber_idx].current_op.take() {
             // Assign new execution_id for this statement
             let exec_id = self.context.state.gen_execution_id();
@@ -1293,6 +1310,47 @@ impl Whopper {
         }
 
         Ok(())
+    }
+
+    /// Reads a copy of the MVCC logical log on the fiber's connection and checks
+    /// it. The read waits for its I/O in this step, so no other fiber runs
+    /// during the read.
+    fn read_logical_log(&mut self, fiber_idx: usize) -> anyhow::Result<()> {
+        let connection = self.context.fibers[fiber_idx].connection.clone();
+        let copy = match connection.read_mvcc_logical_log() {
+            Ok(Some(copy)) => copy,
+            Ok(None) => anyhow::bail!("ReadLogicalLog ran on a database without MVCC"),
+            Err(turso_core::LimboError::Busy) => {
+                self.logical_log_copies.busy += 1;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        // No commit runs during this step, so the shadow offset is exact here.
+        let log_offset = connection
+            .mv_store()
+            .as_ref()
+            .map(|mv_store| mv_store.logical_log_offset());
+        anyhow::ensure!(
+            log_offset == Some(copy.end_offset),
+            "the copy ends at {}, but the log offset is {log_offset:?}",
+            copy.end_offset
+        );
+        let log_file = self
+            .io
+            .db_file_bytes()
+            .into_iter()
+            .find_map(|(suffix, bytes)| (suffix == "-log").then_some(bytes))
+            .unwrap_or_default();
+        self.logical_log_copies
+            .check(copy, &log_file)
+            .inspect_err(|error| error!("logical log copy check failed: {error:#}"))
+            .map_err(|error| {
+                error.context(format!(
+                    "logical log copy check failed at step {}",
+                    self.current_step
+                ))
+            })
     }
 
     /// Try to resume or start a chaotic workload for the given fiber.
@@ -1712,6 +1770,9 @@ impl Whopper {
 
     /// Open database connections for all fibers.
     fn open_connections(&mut self) -> anyhow::Result<()> {
+        // Recovery can checkpoint the log and start a new one, so a copy after
+        // the open does not have to extend a copy from before it.
+        self.logical_log_copies.reset();
         let db_opts = DatabaseOpts::new()
             .with_encryption(self.encryption_opts.is_some())
             .with_index_method(true)

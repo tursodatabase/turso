@@ -169,6 +169,10 @@ pub enum Operation {
     /// A write to `scan_sim` with `RETURNING id`. A statement writes a row at most once,
     /// so an ID must not come back twice.
     WriteScanSim { sql: String },
+    /// Read a copy of the MVCC logical log with
+    /// `Connection::read_mvcc_logical_log` and check it. This is not SQL: the
+    /// simulator runs it in one step and does not prepare a statement.
+    ReadLogicalLog,
 }
 pub type OpResult = Result<Vec<Vec<Value>>, LimboError>;
 /// Context passed to Operation::start_op and Operation::finish_op.
@@ -370,6 +374,7 @@ impl Operation {
                 )
             }
             Operation::WriteScanSim { sql } => sql.clone(),
+            Operation::ReadLogicalLog => "-- read a copy of the MVCC logical log".to_string(),
         }
     }
 
