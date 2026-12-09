@@ -34,7 +34,7 @@ use turso_core::{
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace};
+use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace, PgPolicy};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
@@ -1349,11 +1349,12 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_description,
-            // pg_enum, pg_init_privs and pg_namespace.
+            // pg_enum, pg_init_privs, pg_namespace and pg_policy.
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
             (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
+            (PgPolicy::OID as i64, PgPolicy::NAME, RelationKind::Table, false),
         ];
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
@@ -1380,7 +1381,6 @@ builtin_catalogs! {
     (2612, "pg_language", PgLanguageTable, Table, false),
     (2617, "pg_operator", PgOperatorTable, Table, false),
     (12018, "pg_policies", PgPoliciesTable, View, false),
-    (3256, "pg_policy", PgPolicyTable, Table, false),
     (1255, "pg_proc", PgProcTable, Table, false),
     (PG_REWRITE_OID, "pg_rewrite", PgRewriteTable, Table, false),
     (12000, "pg_roles", PgRolesTable, View, false),
@@ -1407,6 +1407,7 @@ pub(crate) fn builtin_catalog_columns(
             PgEnum::NAME => PgEnum::CREATE_SQL,
             PgInitPrivs::NAME => PgInitPrivs::CREATE_SQL,
             PgNamespace::NAME => PgNamespace::CREATE_SQL,
+            PgPolicy::NAME => PgPolicy::CREATE_SQL,
             "pg_class" => PgClassTable::SCHEMA,
             _ => panic!("a registered catalog has a schema: {name}"),
         };
@@ -2853,56 +2854,6 @@ impl SnapshotRows for PgTablesTable {
 }
 
 #[derive(Debug)]
-struct PgPolicyTable;
-
-impl SnapshotRows for PgPolicyTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_policy (
-            oid INTEGER,
-            polname name,
-            polrelid INTEGER,
-            polcmd \"char\",
-            polpermissive BOOLEAN,
-            polroles INTEGER[],
-            polqual TEXT,
-            polwithcheck TEXT,
-            tableoid INTEGER HIDDEN
-        ) STRICT";
-    /// PostgreSQL's oid of pg_policy.
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 50;
-
-    /// `polqual` and `polwithcheck` hold the conditions as text, which
-    /// `pg_get_expr` returns as it is.
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        catalog_policies(conn, &schema)
-            .into_iter()
-            .map(|policy| {
-                let roles = policy
-                    .roles
-                    .iter()
-                    .map(|role| role_oid(*role).to_string())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                vec![
-                    Value::from_i64(policy.oid),
-                    Value::build_text(policy.policy.name.clone()),
-                    Value::from_i64(policy.table_oid),
-                    Value::build_text(
-                        crate::policies::command_letter(policy.policy.command).to_string(),
-                    ),
-                    Value::from_i64(i64::from(policy.policy.permissive)),
-                    Value::build_text(format!("{{{roles}}}")),
-                    policy.qual.map_or(Value::Null, Value::build_text),
-                    policy.with_check.map_or(Value::Null, Value::build_text),
-                ]
-            })
-            .collect()
-    }
-}
-
-#[derive(Debug)]
 struct PgPoliciesTable;
 
 impl SnapshotRows for PgPoliciesTable {
@@ -2928,10 +2879,11 @@ impl SnapshotRows for PgPoliciesTable {
         catalog_policies(conn, &schema)
             .into_iter()
             .map(|policy| {
-                let mut roles: Vec<String> = if policy.roles == [RoleId::PUBLIC] {
+                let mut roles: Vec<String> = if policy.policy.roles == [RoleId::PUBLIC] {
                     vec!["public".to_string()]
                 } else {
                     policy
+                        .policy
                         .roles
                         .iter()
                         .filter_map(|role| role_name_by_oid(role_catalog, role_oid(*role)))
@@ -2965,16 +2917,11 @@ impl SnapshotRows for PgPoliciesTable {
     }
 }
 
-/// A row-level security policy as the catalogs show it.
+/// A row-level security policy as `pg_policies` shows it.
 struct CatalogPolicy<'a> {
-    oid: i64,
-    table_oid: i64,
     namespace: NamespaceId,
     table_name: &'a str,
     policy: &'a RowPolicy,
-    /// The roles the policy applies to: only [`RoleId::PUBLIC`] when it is
-    /// one of them, as PostgreSQL stores them.
-    roles: Vec<RoleId>,
     /// The `USING` condition as PostgreSQL prints it.
     qual: Option<String>,
     /// The `WITH CHECK` condition as PostgreSQL prints it.
@@ -3001,18 +2948,10 @@ fn catalog_policies<'a>(conn: &Connection, schema: &'a Schema) -> Vec<CatalogPol
             crate::deparse::condition_text(conn, condition, &table).or_else(|| written.clone())
         };
         for (details, policy) in class.relpolicies.iter() {
-            let roles = if policy.roles.contains(&RoleId::PUBLIC) {
-                vec![RoleId::PUBLIC]
-            } else {
-                policy.roles.clone()
-            };
             policies.push(CatalogPolicy {
-                oid: details.oid,
-                table_oid: class.oid,
                 namespace: class.relnamespace,
                 table_name: &class.relname,
                 policy,
-                roles,
                 qual: condition_text(&policy.using_expr, &details.using_sql),
                 with_check: condition_text(&policy.check_expr, &details.check_sql),
             });
@@ -6626,7 +6565,6 @@ mod tests {
             "pg_sequences",
             "pg_settings",
             "pg_extension",
-            "pg_policy",
             "pg_policies",
             "pg_trigger",
             "pg_statistic_ext",

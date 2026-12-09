@@ -976,15 +976,12 @@ fn policies_take_oids_from_the_relation_oid_counter_and_keep_them_across_a_reope
     );
 }
 
-/// The policies of `relname` as `(polname, oid)`, read from the catalog
-/// table.
+/// The policies of `relname` as `(polname, oid)`, read from the stored
+/// table of pg_policy.
 fn stored_policy_oids(conn: &Arc<Connection>, relname: &str) -> Vec<(String, i64)> {
     conn.prepare(format!(
-        "SELECT json_extract(c.relpolicies, '$[' || p.i || '].polname'), \
-                json_extract(c.relpolicies, '$[' || p.i || '].oid') \
-         FROM __turso_internal_classes c, \
-              generate_series(0, json_array_length(c.relpolicies) - 1) AS p(i) \
-         WHERE c.relname = '{relname}' ORDER BY p.i"
+        "SELECT p.polname, p.oid FROM pg_policy p, __turso_internal_classes c \
+         WHERE c.oid = p.polrelid AND c.relname = '{relname}' ORDER BY p.oid"
     ))
     .unwrap()
     .run_collect_rows()
@@ -1771,7 +1768,7 @@ fn an_obsolete_relation_catalog_layout_is_refused_before_reading_rows() {
             "CREATE TABLE __turso_internal_classes (
             oid INTEGER PRIMARY KEY, relname TEXT, relnamespace INTEGER,
             relkind TEXT, relowner INTEGER, relownedby INTEGER, relacl TEXT,
-            relrowsecurity INTEGER, relpolicies TEXT, relownedbycolumn TEXT)",
+            relrowsecurity INTEGER, relownedbycolumn TEXT)",
         )
         .unwrap();
     }

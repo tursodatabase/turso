@@ -48,9 +48,8 @@ use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
-use crate::oids::emit_allocate_oid;
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
-use crate::policies::{self, TablePolicies};
+use crate::policies::{self, PolicyDetails, TablePolicies};
 use crate::roles::schema_roles;
 use crate::schema_init::{is_stored_catalog_table, TableInit};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
@@ -58,7 +57,7 @@ use turso_core::security::policy::RowPolicy;
 
 pub(crate) const CLASSES_TABLE_NAME: &str = "__turso_internal_classes";
 
-/// Persistent relation identity, ownership, privileges and policies. Public
+/// Persistent relation identity, ownership and privileges. Public
 /// pg_class fields that follow from the schema are computed by the virtual table.
 pub(crate) const CREATE_CLASSES_TABLE_SQL: &str = "CREATE TABLE __turso_internal_classes (\
     oid INTEGER PRIMARY KEY, \
@@ -69,12 +68,11 @@ pub(crate) const CREATE_CLASSES_TABLE_SQL: &str = "CREATE TABLE __turso_internal
     relownedby INTEGER NOT NULL, \
     relprivileges TEXT, \
     relrowsecurity BOOLEAN NOT NULL, \
-    relpolicies TEXT, \
     relownedbycolumn TEXT, \
     relenginename TEXT, \
     relindrelid INTEGER NOT NULL)";
 
-const CLASS_COLUMNS: [&str; 12] = [
+const CLASS_COLUMNS: [&str; 11] = [
     "oid",
     "relname",
     "relenginenamespace",
@@ -83,7 +81,6 @@ const CLASS_COLUMNS: [&str; 12] = [
     "relownedby",
     "relprivileges",
     "relrowsecurity",
-    "relpolicies",
     "relownedbycolumn",
     "relenginename",
     "relindrelid",
@@ -97,7 +94,6 @@ const COLUMN_RELPRIVILEGES: usize = column_position("relprivileges");
 const COLUMN_RELOWNER: usize = column_position("relowner");
 const COLUMN_RELROWSECURITY: usize = column_position("relrowsecurity");
 const COLUMN_RELOWNEDBY: usize = column_position("relownedby");
-const COLUMN_RELPOLICIES: usize = column_position("relpolicies");
 const COLUMN_RELOWNEDBYCOLUMN: usize = column_position("relownedbycolumn");
 const COLUMN_RELENGINENAME: usize = column_position("relenginename");
 const COLUMN_RELINDRELID: usize = column_position("relindrelid");
@@ -425,6 +421,28 @@ impl ClassCatalog {
             .collect()
     }
 
+    /// Gives the tables their policies from `rows`, the rows that
+    /// [`policies::schema_state_query`] read.
+    pub(crate) fn set_policies(&mut self, rows: &[Vec<Value>]) -> turso_core::Result<()> {
+        for row in rows {
+            let (table_oid, details, policy) = policies::policy_from_row(row)?;
+            let table = self.by_oid.get_mut(&table_oid).ok_or_else(|| {
+                LimboError::Corrupt(format!(
+                    "policy \"{}\" is on the relation {table_oid}, which has no class row",
+                    policy.name
+                ))
+            })?;
+            if table.relpolicies.oid_of(&policy.name).is_some() {
+                return Err(LimboError::Corrupt(format!(
+                    "table \"{}\" has two policies named \"{}\"",
+                    table.relname, policy.name
+                )));
+            }
+            table.relpolicies.push(details, policy);
+        }
+        Ok(())
+    }
+
     /// The class rows, ordered by oid.
     pub(crate) fn classes(&self) -> impl Iterator<Item = &RelationClass> {
         self.by_oid.values()
@@ -669,7 +687,6 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
     let relownedby = &row[column_position("relownedby")];
     let relacl = &row[column_position("relprivileges")];
     let relrowsecurity = &row[column_position("relrowsecurity")];
-    let relpolicies = &row[column_position("relpolicies")];
     let relownedbycolumn = &row[column_position("relownedbycolumn")];
     let relenginename = &row[column_position("relenginename")];
     let relindrelid = &row[column_position("relindrelid")];
@@ -708,13 +725,6 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
                 }
                 _ => return Err(corrupt_row(row)),
             };
-            let relpolicies = match relpolicies {
-                Value::Null => TablePolicies::default(),
-                Value::Text(text) => {
-                    policies::parse(text.as_str()).ok_or_else(|| corrupt_row(row))?
-                }
-                _ => return Err(corrupt_row(row)),
-            };
             let relownedbycolumn = match relownedbycolumn {
                 Value::Null => None,
                 Value::Text(text) if *relownedby != 0 => Some(text.as_str().to_string()),
@@ -743,7 +753,8 @@ fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
                 relownedbycolumn,
                 relacl,
                 relrowsecurity: *relrowsecurity == 1,
-                relpolicies,
+                // The rows of pg_policy have the policies.
+                relpolicies: TablePolicies::default(),
             })
         }
         _ => Err(corrupt_row(row)),
@@ -1554,6 +1565,10 @@ impl<'a> ClassRowWriter<'a> {
             return Ok(());
         };
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
+        // PostgreSQL drops the policies of a table with the table.
+        for (policy, _) in class.relpolicies.iter() {
+            policies::emit_drop_policy(program, self.schema, policy.oid)?;
+        }
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
     }
@@ -1906,7 +1921,7 @@ pub(crate) fn translate_access_statement(
         } => {
             let class = user_relation_class(schema, *namespace, name)?;
             let policy_name = policy.policy_name.as_str();
-            if class.relpolicies.contains(policy_name) {
+            if class.relpolicies.oid_of(policy_name).is_some() {
                 return Err(sqlstate_error(
                     SQLSTATE_DUPLICATE_OBJECT,
                     format!("policy \"{policy_name}\" for table \"{name}\" already exists"),
@@ -1918,40 +1933,30 @@ pub(crate) fn translate_access_statement(
                 .iter()
                 .map(|role| resolve_policy_role(schema, connection, role))
                 .collect::<turso_core::Result<Vec<_>>>()?;
-            let (before_oid, after_oid) = class.relpolicies.stored_text_around_new_oid(
-                RowPolicy {
-                    name: policy_name.to_string(),
-                    permissive: policy.permissive,
-                    command: policy.command,
-                    roles,
-                    using_expr: policy.using_expr.as_deref().cloned(),
-                    check_expr: policy.check_expr.as_deref().cloned(),
-                },
-                policy.using_sql.clone(),
-                policy.check_sql.clone(),
-            );
-            // The catalog reads the conditions back from the stored form,
-            // so a condition that does not read back is refused here
-            // rather than leaving a database that cannot be opened.
-            let some_oid = FIRST_NORMAL_OBJECT_ID;
-            if policies::parse(&format!("{before_oid}{some_oid}{after_oid}")).is_none() {
-                return Err(sqlstate_error(
-                    SQLSTATE_FEATURE_NOT_SUPPORTED,
-                    format!("the conditions of policy \"{policy_name}\" cannot be stored"),
-                    None,
-                ));
-            }
-            emit_class_row_set_policies(
+            let row_policy = RowPolicy {
+                name: policy_name.to_string(),
+                permissive: policy.permissive,
+                command: policy.command,
+                roles: policies::policy_roles(roles),
+                using_expr: policy.using_expr.as_deref().cloned(),
+                check_expr: policy.check_expr.as_deref().cloned(),
+            };
+            let oid_reg = policies::emit_create_policy(
                 program,
                 ctx,
-                &cursors,
-                *namespace,
-                name,
-                StoredPolicies::WithNewOid {
-                    before_oid,
-                    after_oid,
-                },
+                class.oid,
+                &row_policy,
+                policy.using_sql.as_deref(),
+                policy.check_sql.as_deref(),
             )?;
+            PolicyCreated {
+                namespace: *namespace,
+                name: name.to_string(),
+                policy: row_policy,
+                using_sql: policy.using_sql.clone(),
+                check_sql: policy.check_sql.clone(),
+            }
+            .emit(program, oid_reg);
         }
         AccessStatement::DropPolicy {
             namespace,
@@ -1962,7 +1967,7 @@ pub(crate) fn translate_access_statement(
             let class = class_catalog(schema)
                 .and_then(|catalog| catalog.get_by_name(*namespace, name))
                 .ok_or_else(|| system_catalog_permission_denied(name))?;
-            if !class.relpolicies.contains(policy_name) {
+            let Some(policy_oid) = class.relpolicies.oid_of(policy_name) else {
                 if *if_exists {
                     return Ok(());
                 }
@@ -1971,15 +1976,15 @@ pub(crate) fn translate_access_statement(
                     format!("policy \"{policy_name}\" for table \"{name}\" does not exist"),
                     None,
                 ));
-            }
-            user_relation_class(schema, *namespace, name)?;
-            let relpolicies = class.relpolicies.without(policy_name);
-            let stored = if relpolicies.is_empty() {
-                StoredPolicies::None
-            } else {
-                StoredPolicies::Text(relpolicies.stored_text())
             };
-            emit_class_row_set_policies(program, ctx, &cursors, *namespace, name, stored)?;
+            user_relation_class(schema, *namespace, name)?;
+            policies::emit_drop_policy(program, schema, policy_oid)?;
+            PolicyDropped {
+                namespace: *namespace,
+                name: name.to_string(),
+                policy_name: policy_name.to_string(),
+            }
+            .emit(program);
         }
         AccessStatement::CreateRole { .. }
         | AccessStatement::DropRole { .. }
@@ -2407,84 +2412,6 @@ fn emit_class_row_set_row_security(
     .emit(program);
 }
 
-/// What a statement stores in `relpolicies`.
-enum StoredPolicies {
-    /// NULL, for no policies.
-    None,
-    Text(String),
-    /// The stored form of policies, one of which is new and gets the next
-    /// oid, which goes between the two parts.
-    WithNewOid {
-        before_oid: String,
-        after_oid: String,
-    },
-}
-
-/// Sets `relpolicies` of the class row of table `name` of `namespace` to
-/// `stored`.
-fn emit_class_row_set_policies(
-    program: &mut ProgramBuilder,
-    ctx: &CmdContext<'_>,
-    cursors: &ClassTableCursors,
-    namespace: NamespaceId,
-    name: &str,
-    stored: StoredPolicies,
-) -> turso_core::Result<()> {
-    let policies_reg = program.alloc_register();
-    match stored {
-        StoredPolicies::None => {
-            program.emit_insn(Insn::Null {
-                dest: policies_reg,
-                dest_end: None,
-            });
-        }
-        StoredPolicies::Text(text) => {
-            program.emit_insn(Insn::String8 {
-                value: text,
-                dest: policies_reg,
-            });
-        }
-        StoredPolicies::WithNewOid {
-            before_oid,
-            after_oid,
-        } => {
-            // A policy is a value in the class row of its table, not a row
-            // of a catalog table, so it takes its oid from the counter
-            // directly.
-            let oid_reg = emit_allocate_oid(program, ctx)?;
-            program.emit_insn(Insn::String8 {
-                value: before_oid,
-                dest: policies_reg,
-            });
-            program.emit_insn(Insn::Concat {
-                lhs: policies_reg,
-                rhs: oid_reg,
-                dest: policies_reg,
-            });
-            let after_oid_reg = program.emit_string8_new_reg(after_oid);
-            program.emit_insn(Insn::Concat {
-                lhs: policies_reg,
-                rhs: after_oid_reg,
-                dest: policies_reg,
-            });
-        }
-    }
-    emit_find_class_row(program, cursors, namespace, name, |program, row| {
-        emit_class_row_update(
-            program,
-            cursors,
-            row,
-            vec![(COLUMN_RELPOLICIES, ClassValue::Register(policies_reg))],
-        );
-    });
-    PoliciesSet {
-        namespace,
-        name: name.to_string(),
-    }
-    .emit(program, policies_reg);
-    Ok(())
-}
-
 /// A class row that the statement inserted.
 #[derive(Debug)]
 struct ClassCreated {
@@ -2745,27 +2672,59 @@ impl RowSecuritySet {
     }
 }
 
-/// A class row whose `relpolicies` the statement set.
+/// A policy that the statement created on the table `name` of `namespace`.
 #[derive(Debug)]
-struct PoliciesSet {
+struct PolicyCreated {
     namespace: NamespaceId,
     name: String,
+    policy: RowPolicy,
+    using_sql: Option<String>,
+    check_sql: Option<String>,
 }
 
-impl PoliciesSet {
-    /// `policies_reg` holds the new `relpolicies`.
-    fn emit(self, program: &mut ProgramBuilder, policies_reg: usize) {
-        emit_catalog_apply(program, self, vec![policies_reg]);
+impl PolicyCreated {
+    /// `oid_reg` holds the oid that the row of the policy was stored under.
+    fn emit(self, program: &mut ProgramBuilder, oid_reg: usize) {
+        emit_catalog_apply(program, self, vec![oid_reg]);
     }
 
     fn apply_to(&self, classes: &mut ClassCatalog, values: &[Value]) -> turso_core::Result<()> {
-        let [relpolicies] = values else {
+        let [oid] = values else {
             return Err(LimboError::InternalError(
-                "a policy change carries the policies it leaves".to_string(),
+                "a created policy carries its oid".to_string(),
             ));
         };
+        let oid = read_back_integer(oid)?;
         if let Some(class) = classes.get_mut_by_name(self.namespace, &self.name) {
-            class.relpolicies = read_back_policies(relpolicies)?;
+            class.relpolicies.push(
+                PolicyDetails {
+                    oid,
+                    using_sql: self.using_sql.clone(),
+                    check_sql: self.check_sql.clone(),
+                },
+                self.policy.clone(),
+            );
+        }
+        Ok(())
+    }
+}
+
+/// A policy of the table `name` of `namespace` that the statement dropped.
+#[derive(Debug)]
+struct PolicyDropped {
+    namespace: NamespaceId,
+    name: String,
+    policy_name: String,
+}
+
+impl PolicyDropped {
+    fn emit(self, program: &mut ProgramBuilder) {
+        emit_catalog_apply(program, self, vec![]);
+    }
+
+    fn apply_to(&self, classes: &mut ClassCatalog, _values: &[Value]) -> turso_core::Result<()> {
+        if let Some(class) = classes.get_mut_by_name(self.namespace, &self.name) {
+            class.relpolicies.remove(&self.policy_name);
         }
         Ok(())
     }
@@ -2795,7 +2754,8 @@ apply_to_class_catalog!(
     OwnerSet,
     AclSet,
     RowSecuritySet,
-    PoliciesSet,
+    PolicyCreated,
+    PolicyDropped,
 );
 
 /// An integer the emitted instruction read back from a register.
@@ -2820,20 +2780,6 @@ fn read_back_acl(value: &Value) -> turso_core::Result<Option<Acl>> {
         }),
         other => Err(LimboError::InternalError(format!(
             "the relation change read back {other:?} where an access control list was written"
-        ))),
-    }
-}
-
-fn read_back_policies(value: &Value) -> turso_core::Result<TablePolicies> {
-    match value {
-        Value::Null => Ok(TablePolicies::default()),
-        Value::Text(text) => policies::parse(text.as_str()).ok_or_else(|| {
-            LimboError::InternalError(format!(
-                "the relation change read back invalid policies {text:?}"
-            ))
-        }),
-        other => Err(LimboError::InternalError(format!(
-            "the relation change read back {other:?} where policies were written"
         ))),
     }
 }
@@ -3204,21 +3150,43 @@ mod tests {
     }
 
     #[test]
-    fn policies_set_reads_back_the_policies() {
+    fn a_created_policy_has_the_oid_it_reads_back_and_a_dropped_one_is_gone() {
         let mut classes = table_and_sequence();
-        let policies_set = PoliciesSet {
+        let created = PolicyCreated {
             namespace: NamespaceId::ROOT,
             name: "t".to_string(),
+            policy: RowPolicy {
+                name: "p".to_string(),
+                permissive: true,
+                command: ast::PolicyCommand::All,
+                roles: vec![RoleId::PUBLIC],
+                using_expr: None,
+                check_expr: None,
+            },
+            using_sql: None,
+            check_sql: None,
         };
 
-        policies_set.apply_to(&mut classes, &[Value::Null]).unwrap();
+        created
+            .apply_to(&mut classes, &[Value::from_i64(20000)])
+            .unwrap();
+        let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
+        assert_eq!(table.relpolicies.oid_of("p"), Some(20000));
+
+        let not_an_oid = created.apply_to(&mut classes, &[Value::build_text("?")]);
+        let no_value = created.apply_to(&mut classes, &[]);
+        assert!(matches!(not_an_oid, Err(LimboError::InternalError(_))));
+        assert!(matches!(no_value, Err(LimboError::InternalError(_))));
+
+        PolicyDropped {
+            namespace: NamespaceId::ROOT,
+            name: "t".to_string(),
+            policy_name: "p".to_string(),
+        }
+        .apply_to(&mut classes, &[])
+        .unwrap();
         let table = classes.get_by_name(NamespaceId::ROOT, "t").unwrap();
         assert!(table.relpolicies.is_empty());
-
-        let not_policies = policies_set.apply_to(&mut classes, &[Value::build_text("?")]);
-        let no_value = policies_set.apply_to(&mut classes, &[]);
-        assert!(matches!(not_policies, Err(LimboError::InternalError(_))));
-        assert!(matches!(no_value, Err(LimboError::InternalError(_))));
     }
 
     #[test]
