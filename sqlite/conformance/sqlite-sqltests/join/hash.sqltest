@@ -1249,3 +1249,81 @@ matrix hash-join-json-generated-column-spill-matrix {
     SELECT count(*), count(jl.k), count(jr.k), sum(json_array(jr.b) = '[' || jr.b || ']')
     FROM jr $join_type jl ON jl.k = jr.k;
 }
+
+# A hash join can first store its build input from a join prefix in an
+# ephemeral table: a.v is computed there and stored in a record, which has no
+# place for the JSON subtype either. The probe side must still read a.v as JSON.
+setup hash-join-json-generated-column-materialized {
+    CREATE TABLE a(k INTEGER PRIMARY KEY, s, v AS (json_array(s)));
+    CREATE TABLE b(k INTEGER PRIMARY KEY);
+    CREATE TABLE c(u, r);
+    CREATE TABLE d(x);
+    INSERT INTO a VALUES (1, 1);
+    INSERT INTO b VALUES (1);
+    INSERT INTO c VALUES (1, 0);
+    INSERT INTO d VALUES (1);
+    ANALYZE;
+}
+
+@setup hash-join-json-generated-column-materialized
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-join-json-generated-column-materialized-plan {
+    EXPLAIN QUERY PLAN
+    SELECT json_array(a.v), json_array(b.k)
+    FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+    WHERE c.r OR a.s;
+}
+expect pattern {
+    MATERIALIZE hash build input for b
+}
+
+@setup hash-join-json-generated-column-materialized
+test hash-join-json-generated-column-materialized {
+    SELECT json_array(a.v), json_array(b.k), a.v -> '$[0]'
+    FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+    WHERE c.r OR a.s;
+}
+expect {
+    [[1]]|[1]|1
+}
+
+# Enough rows to spill the hash table built from the materialized input.
+setup hash-join-json-generated-column-materialized-spill {
+    CREATE TABLE a(k INTEGER PRIMARY KEY, s, pad, v AS (json_array(s, pad)));
+    CREATE TABLE b(k INTEGER PRIMARY KEY);
+    CREATE TABLE c(u, r);
+    CREATE TABLE d(x);
+    INSERT INTO a
+    WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 3000)
+    SELECT v, v, hex(zeroblob(50)) FROM s WHERE v % 7 <> 0;
+    INSERT INTO b
+    WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 3000)
+    SELECT v FROM s;
+    INSERT INTO c
+    WITH RECURSIVE s(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM s WHERE v < 3000)
+    SELECT v, v % 2 FROM s;
+    INSERT INTO d VALUES (1);
+    ANALYZE;
+}
+
+@setup hash-join-json-generated-column-materialized-spill
+@skip-if sqlite "SQLite does not have a hash join plan"
+test hash-join-json-generated-column-materialized-spill-plan {
+    EXPLAIN QUERY PLAN
+    SELECT count(*), sum(json_array(a.v) = '[' || a.v || ']')
+    FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+    WHERE c.r OR a.s;
+}
+expect pattern {
+    MATERIALIZE hash build input for b
+}
+
+@setup hash-join-json-generated-column-materialized-spill
+test hash-join-json-generated-column-materialized-spill {
+    SELECT count(*), sum(json_array(a.v) = '[' || a.v || ']')
+    FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+    WHERE c.r OR a.s;
+}
+expect {
+    2572|2572
+}

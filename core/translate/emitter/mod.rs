@@ -959,12 +959,16 @@ pub enum MaterializedColumnRef {
 pub enum MaterializedBuildInputMode {
     /// Ephemeral table contains only build-side rowids.
     RowidOnly,
-    /// Ephemeral table contains join keys followed by payload columns.
+    /// Ephemeral table contains join keys followed by payload columns, then the
+    /// subtypes of the payload columns listed in `payload_subtypes`.
     KeyPayload {
         /// Number of join keys stored at the start of each row.
         num_keys: usize,
         /// Payload columns (after the keys) in ephemeral-table order.
         payload_columns: Vec<MaterializedColumnRef>,
+        /// Indexes into `payload_columns` of the values whose text subtype the
+        /// row stores after the payload values. See [payload_subtype_indexes].
+        payload_subtypes: Vec<usize>,
     },
 }
 
@@ -1071,6 +1075,49 @@ pub struct HashCtx {
     /// Register: 0 during main probe loop, 1 during grace loop.
     /// Used by IfPos dispatch before HashNext to route to the grace loop's HashNext.
     pub grace_flag_reg: Option<usize>,
+}
+
+impl HashCtx {
+    /// Number of payload registers: the values, then the saved subtypes.
+    pub fn num_payload_regs(&self) -> usize {
+        self.payload_columns.len() + self.payload_subtypes.len()
+    }
+}
+
+/// Indexes into `payload_columns` of the virtual generated columns.
+///
+/// A hash table row and a materialized build input row store the payload
+/// values as a record, and a record has no place for a text subtype. A stored
+/// column has no subtype to lose, because it is read from a record too. A
+/// virtual generated column is computed when it is read, and can give JSON
+/// text (`b AS (json_array(a))`). The probe side must still see JSON there, as
+/// it does when it reads the column from the table.
+pub(crate) fn payload_subtype_indexes(
+    payload_columns: &[MaterializedColumnRef],
+    table_references: &TableReferences,
+) -> Result<Vec<usize>> {
+    Ok(payload_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, payload)| {
+            let MaterializedColumnRef::Column {
+                table_id,
+                column_idx,
+                ..
+            } = payload
+            else {
+                return false;
+            };
+            matches!(
+                table_references
+                    .find_joined_table_by_internal_id(*table_id)
+                    .and_then(|table| table.columns().get(*column_idx))
+                    .map(|column| column.generated_type()),
+                Some(crate::schema::GeneratedType::Virtual { .. })
+            )
+        })
+        .map(|(i, _)| i)
+        .try_collect()?)
 }
 
 /// The TranslateCtx struct holds various information and labels used during bytecode generation.
