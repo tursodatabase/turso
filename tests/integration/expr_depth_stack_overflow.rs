@@ -275,6 +275,35 @@ fn query_nesting_at_the_limit_completes() {
     }
 }
 
+/// The message of the error for a statement that is too deep for the stack
+/// that is left.
+const STACK_DEPTH_LIMIT_EXCEEDED: &str = "stack depth limit exceeded";
+
+/// A server worker has a 2 MiB stack. On such a stack, a statement within the
+/// depth limits gives a result or the stack depth error. It does not overflow
+/// the stack and stop the process. The statements nest queries and function
+/// calls, which the planner plans with recursion. The SQLite parser can
+/// overflow a 2 MiB stack before the planner runs, so the statements nest only
+/// shapes that the parser parses with little stack.
+/// See https://github.com/tursodatabase/turso/issues/13510.
+#[test]
+fn deep_statements_on_a_2_mib_stack_give_a_result_or_an_error() {
+    let mut statements: Vec<(&str, String)> = NESTED_QUERIES
+        .iter()
+        .filter(|nested| nested.name != "cte")
+        .map(|nested| (nested.name, (nested.build)(MAX_QUERY_DEPTH)))
+        .collect();
+    statements.push(("function-call", nest("abs(", "1", ")", 64)));
+    for (name, sql) in statements {
+        if let Err(err) = run_with_stack(DEFAULT_THREAD_STACK, vec![CREATE_T.to_string(), sql]) {
+            assert!(
+                err.to_string().contains(STACK_DEPTH_LIMIT_EXCEEDED),
+                "{name}: {err:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn view_and_trigger_over_the_query_nesting_limit_are_errors() {
     let select = (NESTED_QUERIES[0].build)(MAX_QUERY_DEPTH + 1);
