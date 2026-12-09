@@ -53,6 +53,9 @@ A release build takes several times longer than a debug build and doubles the si
   are older; do not copy them. `scripts/lint/run.sh` refuses a default in
   `DialectChecks` and a `Dialect` default that only returns `Ok(())`. It cannot see a
   check written as a `bool`.
+- A read-only open of a database is not relevant for the PostgreSQL frontend at this
+  time. Do not add code or tests for a case that only a read-only open shows, and do not
+  report such a case as a problem in reviews.
 - Put PostgreSQL code in `postgres/`.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).
