@@ -959,8 +959,9 @@ impl DialectChecks for PostgresDialect {
         column_name: &str,
         source: &dyn Fn() -> turso_core::dialect::CastSource,
         column_type: &turso_core::dialect::TypeRef,
+        cast_target: &turso_core::dialect::TypeRef,
     ) -> Result<()> {
-        crate::cast_planning::check_column_default(column_name, source, column_type)
+        crate::cast_planning::check_column_default(column_name, source, column_type, cast_target)
     }
 
     fn check_foreign_key_target<'a>(

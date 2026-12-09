@@ -215,14 +215,16 @@ fn is_int4_literal(expr: &ast::Expr) -> bool {
 }
 
 /// Fails as PostgreSQL does when the DEFAULT of the column `column_name` has a
-/// type with no assignment cast to `column_type`.
+/// type with no assignment cast to `cast_target`, the type that a column of
+/// the type `column_type` casts it to.
 pub(crate) fn check_column_default(
     column_name: &str,
     source: &dyn Fn() -> CastSource,
     column_type: &TypeRef,
+    cast_target: &TypeRef,
 ) -> Result<()> {
     arrays::check_default(column_name, source, column_type)?;
-    let Some(cast) = table_cast(source, column_type, CastContext::Assignment)? else {
+    let Some(cast) = table_cast(source, cast_target, CastContext::Assignment)? else {
         return Ok(());
     };
     if resolve(cast.source, cast.target, cast.context).is_ok() {
@@ -233,7 +235,7 @@ pub(crate) fn check_column_default(
     };
     Err(default_type_mismatch(
         column_name,
-        &format_type(type_oid(column_type.name()), None),
+        &type_in_message(column_type),
         &format_type(type_oid(cast.source.name()), None),
     ))
 }

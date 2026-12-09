@@ -2073,9 +2073,15 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
             resolver.schema(),
         )
     };
+    let column_type = crate::translate::expr::expr_type::type_ref_of_name(
+        &column.ty_str,
+        column.array_dimensions(),
+        crate::translate::expr::expr_type::column_modifiers(column),
+        resolver.schema(),
+    );
     // A DEFAULT is written to the column as an assignment is, so a domain
     // takes it as the type the domain is based on.
-    let column_type = crate::translate::expr::expr_type::cast_target_of_name(
+    let cast_target = crate::translate::expr::expr_type::cast_target_of_name(
         &column.ty_str,
         column.array_dimensions(),
         crate::translate::expr::expr_type::column_modifiers(column),
@@ -2085,6 +2091,7 @@ pub(crate) fn check_default_type(column: &Column, resolver: &Resolver) -> Result
         column.name.as_deref().unwrap_or_default(),
         &source,
         &column_type,
+        &cast_target,
     )
 }
 
@@ -3576,17 +3583,24 @@ pub fn translate_create_domain(
                 resolver.schema(),
             )
         };
-        let base = crate::translate::expr::expr_type::cast_target_of_name(
+        let base = crate::translate::expr::expr_type::type_ref_of_name(
+            &base_normalized,
+            0,
+            Vec::new(),
+            resolver.schema(),
+        );
+        let cast_target = crate::translate::expr::expr_type::cast_target_of_name(
             &base_normalized,
             0,
             Vec::new(),
             resolver.schema(),
         )?;
-        resolver
-            .catalog
-            .dialect
-            .checks()
-            .check_column_default(&shown, &source, &base)?;
+        resolver.catalog.dialect.checks().check_column_default(
+            &shown,
+            &source,
+            &base,
+            &cast_target,
+        )?;
     }
     // A CAST to the domain from its own CHECK or DEFAULT would run that
     // expression again without end.

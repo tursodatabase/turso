@@ -556,6 +556,7 @@ impl DialectChecks for DialectThatCannotParse {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+        _cast_target: &TypeRef,
     ) -> Result<()> {
         Ok(())
     }

@@ -2628,7 +2628,7 @@ test bool-default-of-domain-over-int4-column {
     CREATE TABLE t (c posint DEFAULT true);
 }
 @sqlstate 42804
-expect error {}
+expect error {column "c" is of type posint but default expression is of type boolean}
 
 test timestamp-default-of-domain-over-date-column {
     CREATE DOMAIN dd AS date;
@@ -2644,13 +2644,20 @@ test bool-default-of-domain-over-int4 {
     CREATE DOMAIN posint AS int DEFAULT true;
 }
 @sqlstate 42804
-expect error {}
+expect error {column "posint" is of type integer but default expression is of type boolean}
 
 test int-default-of-domain-over-date {
     CREATE DOMAIN dd AS date DEFAULT 5;
 }
 @sqlstate 42804
-expect error {}
+expect error {column "dd" is of type date but default expression is of type integer}
+
+test int-default-of-domain-over-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    CREATE DOMAIN dd2 AS dd DEFAULT 5;
+}
+@sqlstate 42804
+expect error {column "dd2" is of type dd but default expression is of type integer}
 
 test timestamp-default-of-domain-over-date {
     CREATE DOMAIN dd AS date DEFAULT '2024-01-01 12:00'::timestamp;
