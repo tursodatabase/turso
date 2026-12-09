@@ -3,8 +3,7 @@ use super::stream::{base_arrangement, open_ephemeral_delta, DeltaIdentity, Ephem
 use super::MaintenanceInput;
 use crate::incremental::dag;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, Schema};
-use crate::sync::Arc;
+use crate::schema::Schema;
 use crate::turso_assert;
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::Insn;
@@ -60,16 +59,9 @@ pub(super) fn materialize_delta_source(
     source_contract: &NodeOutputContract,
     input: MaintenanceInput,
 ) -> Result<EphemeralDelta> {
-    let DeltaSource::BaseTable {
-        table,
-        stored_weight_column,
-    } = source
-    else {
-        let DeltaSource::Ephemeral(channel) = source else {
-            unreachable!()
-        };
+    if let DeltaSource::Ephemeral(channel) = source {
         return Ok(channel.clone());
-    };
+    }
     let channel = open_ephemeral_delta(
         program,
         &format!("{view_name}_scan_delta_{source_node}"),
@@ -77,14 +69,7 @@ pub(super) fn materialize_delta_source(
         source_contract.emitted_identity,
         source_contract.binding_rowids.clone(),
     )?;
-    emit_base_scan_delta(
-        program,
-        view_name,
-        table,
-        *stored_weight_column,
-        input,
-        &channel,
-    )?;
+    emit_base_scan_delta(program, view_name, source, input, &channel)?;
     Ok(channel)
 }
 
@@ -92,11 +77,17 @@ pub(super) fn materialize_delta_source(
 fn emit_base_scan_delta(
     program: &mut ProgramBuilder,
     view_name: &str,
-    base_table: &Arc<BTreeTable>,
-    stored_weight_column: Option<usize>,
+    source: &DeltaSource,
     input: MaintenanceInput,
     output: &EphemeralDelta,
 ) -> Result<()> {
+    let DeltaSource::BaseTable {
+        table: base_table,
+        stored_weight_column,
+    } = source
+    else {
+        unreachable!("a scan delta reads a base table")
+    };
     turso_assert!(
         output.identity == DeltaIdentity::BindingRowids(1)
             && output.binding_rowid_columns.as_ref() == [Some(0)]
@@ -105,19 +96,11 @@ fn emit_base_scan_delta(
             && output.weight_column == output.width + 1,
         "scan delta channel must contain rowid, base columns, and weight"
     );
-    let input_cursor_id = match input {
-        MaintenanceInput::TransactionDelta => {
-            let cursor_id = program.alloc_cursor_id(CursorType::ViewDelta {
-                view_name: view_name.to_string(),
-                table: base_table.clone(),
-            });
-            program.emit_insn(Insn::OpenRead {
-                cursor_id,
-                root_page: 0,
-                db: 0,
-            });
-            cursor_id
-        }
+    let (input_cursor_id, weight_column) = match input {
+        MaintenanceInput::TransactionDelta => (
+            source.read_cursor(program, view_name),
+            Some(source.weight_column()),
+        ),
         MaintenanceInput::BaseTable => {
             let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(base_table.clone()));
             program.emit_insn(Insn::OpenRead {
@@ -125,7 +108,7 @@ fn emit_base_scan_delta(
                 root_page: base_table.root_page,
                 db: 0,
             });
-            cursor_id
+            (cursor_id, *stored_weight_column)
         }
     };
 
@@ -150,27 +133,16 @@ fn emit_base_scan_delta(
             record_start + output.value_start + column,
         );
     }
-    match input {
-        MaintenanceInput::TransactionDelta => {
+    match weight_column {
+        Some(column) => {
             program.emit_insn(Insn::Column {
                 cursor_id: input_cursor_id,
-                column: base_table.columns().len(),
+                column,
                 dest: weight_reg,
                 default: None,
             });
         }
-        MaintenanceInput::BaseTable => {
-            if let Some(column) = stored_weight_column {
-                program.emit_insn(Insn::Column {
-                    cursor_id: input_cursor_id,
-                    column,
-                    dest: weight_reg,
-                    default: None,
-                });
-            } else {
-                program.emit_int(1, weight_reg);
-            }
-        }
+        None => program.emit_int(1, weight_reg),
     }
 
     output.emit_append(program, record_start);

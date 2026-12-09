@@ -943,32 +943,22 @@ impl JoinInputContract {
         side: JoinSide,
     ) -> JoinInputCursor<'_> {
         let storage = self.arrangement.table();
-        let cursor_id = match (side, &self.delta) {
-            (
-                JoinSide::Delta,
-                DeltaSource::BaseTable {
+        let cursor_id = match side {
+            JoinSide::Delta => {
+                if let DeltaSource::BaseTable {
                     table: delta_table, ..
-                },
-            ) => {
-                turso_assert!(
-                    self.schema.len() == delta_table.columns().len()
-                        && (Arc::ptr_eq(storage, delta_table)
-                            || storage.root_page == delta_table.root_page),
-                    "join delta and arrangement must describe the same relation"
-                );
-                let cursor_id = program.alloc_cursor_id(CursorType::ViewDelta {
-                    view_name: view_name.to_string(),
-                    table: delta_table.clone(),
-                });
-                program.emit_insn(Insn::OpenRead {
-                    cursor_id,
-                    root_page: 0,
-                    db: 0,
-                });
-                cursor_id
+                } = &self.delta
+                {
+                    turso_assert!(
+                        self.schema.len() == delta_table.columns().len()
+                            && (Arc::ptr_eq(storage, delta_table)
+                                || storage.root_page == delta_table.root_page),
+                        "join delta and arrangement must describe the same relation"
+                    );
+                }
+                self.delta.read_cursor(program, view_name)
             }
-            (JoinSide::Delta, DeltaSource::Ephemeral(channel)) => channel.cursor_id,
-            (JoinSide::Btree, _) => {
+            JoinSide::Btree => {
                 let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(storage.clone()));
                 program.emit_insn(Insn::OpenRead {
                     cursor_id,
@@ -1115,12 +1105,9 @@ impl JoinInputCursor<'_> {
     /// weight of a delta row, or the count of an arrangement row. `None` when
     /// each row of the arrangement counts once.
     fn multiplicity_column(&self) -> Option<usize> {
-        match (self.side, &self.input.delta) {
-            // A transaction-delta cursor keeps the weight after the logical
-            // columns.
-            (JoinSide::Delta, DeltaSource::BaseTable { .. }) => Some(self.input.schema.len()),
-            (JoinSide::Delta, DeltaSource::Ephemeral(channel)) => Some(channel.weight_column),
-            (JoinSide::Btree, _) => self.input.arrangement.count_column(),
+        match self.side {
+            JoinSide::Delta => Some(self.input.delta.weight_column()),
+            JoinSide::Btree => self.input.arrangement.count_column(),
         }
     }
 
