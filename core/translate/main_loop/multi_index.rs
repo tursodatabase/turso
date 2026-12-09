@@ -184,14 +184,8 @@ fn emit_in_seek_multi_index_branch(
     program.emit_insn(Insn::NullRow {
         cursor_id: ephemeral_cursor_id,
     });
-    program.emit_insn(Insn::Rewind {
-        cursor_id: ephemeral_cursor_id,
-        pc_if_empty: branch_loop_end,
-    });
-
-    let outer_loop_start = program.allocate_label();
-    program.preassign_label_to_next_insn(outer_loop_start);
-    let next_value_label = program.allocate_label();
+    let in_loop = emit_in_values_loop_start(program, ephemeral_cursor_id, false, branch_loop_end);
+    let next_value_label = in_loop.next_val_label;
     let seek_reg = program.alloc_register();
     emit_in_seek_key(
         program,
@@ -273,13 +267,7 @@ fn emit_in_seek_multi_index_branch(
         rowsets.emit_add(program, next_value_label);
     }
 
-    program.preassign_label_to_next_insn(next_value_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: ephemeral_cursor_id,
-        pc_if_next: outer_loop_start,
-        fullscan: false,
-        is_index: false,
-    });
+    emit_in_seek_end(program, None, in_loop.outer_loop_start, &in_loop);
     program.preassign_label_to_next_insn(branch_loop_end);
 
     Ok(())

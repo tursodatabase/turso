@@ -352,13 +352,18 @@ impl TableConstraints {
     /// Remove the index key references of IN constraints, for a read whose
     /// loop code cannot seek once for each IN value.
     pub fn remove_in_seek_keys(&mut self) {
+        self.remove_in_seek_keys_where(|_| true);
+    }
+
+    /// Remove the index key references of the IN constraints for which
+    /// `remove` is true.
+    pub fn remove_in_seek_keys_where(&mut self, remove: impl Fn(&Constraint) -> bool) {
         let constraints = &self.constraints;
         for candidate in self.candidates.iter_mut() {
             candidate.refs.retain(|cref| {
-                !matches!(
-                    constraints[cref.constraint_vec_pos].operator,
-                    ConstraintOperator::In { .. }
-                )
+                let constraint = &constraints[cref.constraint_vec_pos];
+                !(matches!(constraint.operator, ConstraintOperator::In { .. })
+                    && remove(constraint))
             });
         }
     }

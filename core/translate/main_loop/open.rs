@@ -633,10 +633,28 @@ pub(super) fn emit_table_read_start(
                     // the next value of the last IN column. When the values
                     // of one IN column end, the loop goes to the next value
                     // of the IN column before it.
-                    let mut in_loops = Vec::new();
+                    //
+                    // Open the cursor of each IN column before the loop of the
+                    // first IN column starts. The NULL row of an outer join
+                    // goes to the Next of each IN loop, also when an earlier
+                    // IN column has no values. Then the cursor must be open
+                    // and on no row.
                     let mut in_values_cursor_ids = Vec::new();
-                    let mut seek_loop_end = loop_end;
                     for (key_pos, source) in seek_def.in_key_components() {
+                        let cursor_id = open_in_seek_source_cursor(
+                            program,
+                            table_references,
+                            &t_ctx.resolver,
+                            index.as_ref(),
+                            source,
+                            key_pos,
+                        )?;
+                        program.emit_insn(Insn::NullRow { cursor_id });
+                        in_values_cursor_ids.push((key_pos, cursor_id));
+                    }
+                    let mut in_loops = Vec::new();
+                    let mut seek_loop_end = loop_end;
+                    for &(key_pos, cursor_id) in &in_values_cursor_ids {
                         // The rows come in index order, which ORDER BY can
                         // use: a backward scan, or a DESC index column, reads
                         // the IN values from the last to the first.
@@ -645,18 +663,9 @@ pub(super) fn emit_table_read_start(
                             .is_some_and(|index| index.columns[key_pos].order == SortOrder::Desc);
                         let reverse =
                             (seek_def.iter_dir == IterationDirection::Backwards) != desc_column;
-                        let meta = emit_in_values_loop_start(
-                            program,
-                            table_references,
-                            &t_ctx.resolver,
-                            index.as_ref(),
-                            source,
-                            key_pos,
-                            reverse,
-                            seek_loop_end,
-                        )?;
+                        let meta =
+                            emit_in_values_loop_start(program, cursor_id, reverse, seek_loop_end);
                         seek_loop_end = meta.next_val_label;
-                        in_values_cursor_ids.push((key_pos, meta.ephemeral_cursor_id));
                         in_loops.push(meta);
                     }
                     t_ctx.meta_seek_in_loops[joined_table_index] = in_loops;
