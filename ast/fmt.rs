@@ -1125,6 +1125,18 @@ impl WriteSql for Expr {
                 sub_expr.write_sql(s, context)?;
                 s.keyword("ISNULL")
             }
+            Self::BooleanTest { expr, not, value } => {
+                expr.write_sql(s, context)?;
+                s.keyword("IS")?;
+                if *not {
+                    s.keyword("NOT")?;
+                }
+                s.keyword(match value {
+                    TruthValue::True => "TRUE",
+                    TruthValue::False => "FALSE",
+                    TruthValue::Unknown => "UNKNOWN",
+                })
+            }
             Self::Like {
                 lhs,
                 not,

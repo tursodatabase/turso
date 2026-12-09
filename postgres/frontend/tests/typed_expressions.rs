@@ -336,13 +336,32 @@ fn strict_typing_runs_null_tests_and_bool_exprs() {
     assert!(error.to_string().contains("NotBoolean"), "{error}");
 }
 
-/// IS UNKNOWN (BooleanTest) takes a boolean argument. The typer has no rule
-/// for it, so strict typing refuses it for an integer.
+/// IS TRUE, IS FALSE and IS UNKNOWN (BooleanTest) take a boolean argument,
+/// so both typing modes refuse them for an integer. IS NOT DISTINCT FROM
+/// NULL takes any argument.
 #[test]
-fn strict_typing_does_not_type_is_unknown_as_is_null() {
+fn a_boolean_test_takes_a_boolean() {
     let strict = connect_with(TypingMode::Strict);
-    let error = strict.execute("SELECT n IS UNKNOWN FROM t").unwrap_err();
-    assert_eq!(error.sqlstate, "0A000", "{error:?}");
+    let fallback = connect();
+    for conn in [&strict, &fallback] {
+        conn.execute("CREATE TABLE b (v boolean)").unwrap();
+        for sql in [
+            "SELECT v IS TRUE FROM b",
+            "SELECT v IS NOT FALSE FROM b",
+            "SELECT v IS UNKNOWN FROM b",
+            "SELECT v IS NOT UNKNOWN FROM b",
+        ] {
+            conn.execute(sql)
+                .unwrap_or_else(|error| panic!("{sql}: {error}"));
+        }
+        for sql in ["SELECT n IS UNKNOWN FROM t", "SELECT n IS NOT TRUE FROM t"] {
+            let error = conn.execute(sql).expect_err(sql);
+            assert_eq!(error.sqlstate, "0A000", "{sql}: {error:?}");
+        }
+    }
+    fallback
+        .execute("SELECT n IS NOT DISTINCT FROM NULL FROM t")
+        .unwrap();
 }
 
 /// A result column of IS NULL, NOT, AND or OR has the type the typer gives

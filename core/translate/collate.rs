@@ -1042,6 +1042,12 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
     match expr {
         Expr::Collate(operand, _) => check_collate_operand(operand, context),
         Expr::Binary(lhs, op, rhs) if op.is_comparison() => check_comparison(lhs, rhs, context),
+        // A boolean test compares its value with a boolean, as `x IS TRUE` does.
+        Expr::BooleanTest {
+            expr,
+            not: _not,
+            value: _value,
+        } => check_comparison(expr, &Expr::Literal(ast::Literal::True), context),
         Expr::Binary(lhs, op, rhs) if op.compares_or_combines_array_elements() => {
             let env = context.type_env();
             if type_of(lhs, &env).is_array() || type_of(rhs, &env).is_array() {
@@ -1650,6 +1656,7 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         }
         Expr::Cast { expr, .. }
         | Expr::Collate(expr, _)
+        | Expr::BooleanTest { expr, .. }
         | Expr::IsNull(expr)
         | Expr::NotNull(expr)
         | Expr::Unary(_, expr) => f(expr),

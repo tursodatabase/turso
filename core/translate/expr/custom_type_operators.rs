@@ -549,6 +549,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::TypedCall { .. }
         | ast::Expr::Id(_)
         | ast::Expr::IsNull(_)
+        | ast::Expr::BooleanTest { .. }
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
         | ast::Expr::TypedConst { .. }

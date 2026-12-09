@@ -640,6 +640,15 @@ fn translate_leaf_condition_expr(
             translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
             emit_cond_jump(program, condition_metadata, reg);
         }
+        ast::Expr::BooleanTest {
+            expr: _operand,
+            not: _not,
+            value: _value,
+        } => {
+            let reg = program.alloc_register();
+            translate_expr(program, Some(referenced_tables), expr, reg, resolver)?;
+            emit_cond_jump(program, condition_metadata, reg);
+        }
         // Handle IS NULL/IS NOT NULL in conditions using IsNull/NotNull opcodes.
         // "a IS NULL" is parsed as Binary(a, Is, Null), but we need to use the IsNull opcode
         // (not Eq/Ne with null_eq flag) for correct NULL handling in WHERE clauses.

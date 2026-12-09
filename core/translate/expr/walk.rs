@@ -149,7 +149,9 @@ macro_rules! define_walk_expr {
                                 }
                                 stack.push(WalkItem::Expr(lhs));
                             }
-                            ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) => {
+                            ast::Expr::IsNull(expr)
+                            | ast::Expr::NotNull(expr)
+                            | ast::Expr::BooleanTest { expr, .. } => {
                                 stack.push(WalkItem::Expr(expr));
                             }
                             ast::Expr::Like {
@@ -362,9 +364,10 @@ fn for_each_child_mut(
                 visit(expr)?;
             }
         }
-        ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) | ast::Expr::Unary(_, expr) => {
-            visit(expr)?
-        }
+        ast::Expr::IsNull(expr)
+        | ast::Expr::NotNull(expr)
+        | ast::Expr::BooleanTest { expr, .. }
+        | ast::Expr::Unary(_, expr) => visit(expr)?,
         ast::Expr::Like {
             lhs, rhs, escape, ..
         } => {

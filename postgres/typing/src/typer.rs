@@ -26,9 +26,9 @@ pub enum Unsupported {
     Cast,
     /// The engine can't run the function PostgreSQL picked.
     NotImplemented,
-    /// An argument of NOT, AND or OR whose type is not boolean. PostgreSQL
-    /// then tries an implicit cast to boolean (coerce_to_boolean in
-    /// parse_coerce.c); the typer doesn't yet.
+    /// An argument of NOT, AND, OR or a boolean test (such as IS TRUE) whose
+    /// type is not boolean. PostgreSQL then tries an implicit cast to boolean
+    /// (coerce_to_boolean in parse_coerce.c); the typer doesn't yet.
     NotBoolean,
 }
 
@@ -127,6 +127,20 @@ impl Typer<'_> {
                 let (operand, _) = self.typed(operand)?;
                 Ok((ast::Expr::NotNull(Box::new(operand)), self.builtin("bool")?))
             }
+            // A BooleanTest (transformBooleanTest) takes a boolean argument.
+            ast::Expr::BooleanTest {
+                expr: operand,
+                not,
+                value,
+            } => {
+                let operand = self.boolean(operand)?;
+                let expr = ast::Expr::BooleanTest {
+                    expr: Box::new(operand),
+                    not: *not,
+                    value: *value,
+                };
+                Ok((expr, self.builtin("bool")?))
+            }
             // A BoolExpr (transformBoolExpr) takes boolean arguments. The
             // engine's AND, OR and NOT give the same three-valued result for
             // the values true (1), false (0) and NULL.
@@ -192,7 +206,8 @@ impl Typer<'_> {
         Ok((call, type_of_oid(row.result)))
     }
 
-    /// `expr` typed as an argument of a BoolExpr, which must be boolean.
+    /// `expr` typed as an argument of a BoolExpr or a BooleanTest, which must
+    /// be boolean.
     fn boolean(&self, expr: &ast::Expr) -> Result<ast::Expr, Unsupported> {
         let (expr, ty) = self.typed(expr)?;
         if ty.id != self.builtin("bool")?.id {

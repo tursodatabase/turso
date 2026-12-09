@@ -189,6 +189,19 @@ fn translate_expr_by_kind(
     resolver: &Resolver,
 ) -> Result<usize> {
     match expr {
+        ast::Expr::BooleanTest {
+            expr: operand,
+            not,
+            value,
+        } => translate_boolean_test_expr(
+            program,
+            referenced_tables,
+            operand,
+            *not,
+            *value,
+            target_register,
+            resolver,
+        ),
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
@@ -2903,6 +2916,53 @@ fn translate_is_null_expr(
     });
     program.preassign_label_to_next_insn(label);
     Ok(target_register)
+}
+
+/// `operand IS [NOT] TRUE`, `IS [NOT] FALSE` or `IS [NOT] UNKNOWN`. TRUE and
+/// FALSE are the truth tests of `x IS TRUE`; UNKNOWN is the NULL boolean, so
+/// `IS UNKNOWN` is `IS NULL`.
+#[inline(never)]
+fn translate_boolean_test_expr(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    operand: &ast::Expr,
+    not: bool,
+    value: ast::TruthValue,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let is_true_literal = match value {
+        ast::TruthValue::True => true,
+        ast::TruthValue::False => false,
+        ast::TruthValue::Unknown => {
+            let reg = program.alloc_register();
+            translate_expr(program, referenced_tables, operand, reg, resolver)?;
+            program.emit_insn(Insn::Integer {
+                value: i64::from(!not),
+                dest: target_register,
+            });
+            let label = program.allocate_label();
+            program.emit_insn(Insn::IsNull {
+                reg,
+                target_pc: label,
+            });
+            program.emit_insn(Insn::Integer {
+                value: i64::from(not),
+                dest: target_register,
+            });
+            program.preassign_label_to_next_insn(label);
+            return Ok(target_register);
+        }
+    };
+    translate_truth_test_expr(
+        program,
+        referenced_tables,
+        operand,
+        not,
+        is_true_literal,
+        target_register,
+        resolver,
+    )
 }
 
 #[inline(never)]

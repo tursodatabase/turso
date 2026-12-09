@@ -1672,6 +1672,12 @@ fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
         ast::Expr::Binary(operand, ast::Operator::IsNot, rhs) if is_null_literal(rhs) => {
             Some((operand.as_ref(), false))
         }
+        // UNKNOWN is the NULL boolean, so `x IS UNKNOWN` is `x IS NULL`.
+        ast::Expr::BooleanTest {
+            expr: operand,
+            not,
+            value: ast::TruthValue::Unknown,
+        } => Some((operand.as_ref(), !*not)),
         _ => None,
     }
 }
@@ -1807,6 +1813,11 @@ fn expr_implies_not_null(expr: &ast::Expr, operand: &ast::Expr, when_not_null: b
         ast::Expr::Binary(lhs, Is, rhs) if truth_test_rhs(rhs).is_some() => {
             !when_not_null && implies(lhs, true)
         }
+        ast::Expr::BooleanTest {
+            expr: lhs,
+            not: false,
+            value: ast::TruthValue::True | ast::TruthValue::False,
+        } => !when_not_null && implies(lhs, true),
 
         ast::Expr::Unary(UnaryOperator::Not | UnaryOperator::BitwiseNot, inner) => {
             implies(inner, true)

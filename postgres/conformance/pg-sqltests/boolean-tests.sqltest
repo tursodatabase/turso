@@ -1,0 +1,46 @@
+# IS [NOT] TRUE, IS [NOT] FALSE and IS [NOT] UNKNOWN (a BooleanTest) on a
+# boolean column with true, false and NULL, and in a WHERE clause.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE b (id int4, v boolean);
+    INSERT INTO b VALUES (1, true), (2, false), (3, NULL);
+}
+
+@setup tables
+test boolean-test-values {
+    SELECT id,
+        (v IS TRUE)::text, (v IS NOT TRUE)::text,
+        (v IS FALSE)::text, (v IS NOT FALSE)::text,
+        (v IS UNKNOWN)::text, (v IS NOT UNKNOWN)::text
+    FROM b ORDER BY id;
+}
+expect {
+    1|true|false|false|true|false|true
+    2|false|true|true|false|false|true
+    3|false|true|false|true|true|false
+}
+
+@setup tables
+test boolean-test-in-where {
+    SELECT
+        (SELECT count(*) FROM b WHERE v IS TRUE),
+        (SELECT count(*) FROM b WHERE v IS NOT FALSE),
+        (SELECT count(*) FROM b WHERE v IS UNKNOWN),
+        (SELECT count(*) FROM b WHERE v IS NOT UNKNOWN);
+}
+expect {
+    1|2|1|2
+}
+
+# IS NOT DISTINCT FROM NULL takes a value of any type.
+@setup tables
+test is-not-distinct-from-null-takes-any-type {
+    SELECT id, (id IS NOT DISTINCT FROM NULL)::text FROM b ORDER BY id;
+}
+expect {
+    1|false
+    2|false
+    3|false
+}

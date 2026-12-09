@@ -706,6 +706,17 @@ pub enum Expr {
     },
     /// `IS NULL`
     IsNull(Box<Expr>),
+    /// `expr IS [NOT] TRUE`, `IS [NOT] FALSE` or `IS [NOT] UNKNOWN`: a test of
+    /// a boolean value (a BooleanTest in PostgreSQL). Only the PostgreSQL
+    /// frontend writes it; SQLite parses `x IS TRUE` as a binary `IS`.
+    BooleanTest {
+        /// the value tested
+        expr: Box<Expr>,
+        /// `NOT`
+        not: bool,
+        /// TRUE, FALSE or UNKNOWN
+        value: TruthValue,
+    },
     /// `LIKE`
     Like {
         /// expression
@@ -1089,6 +1100,19 @@ pub fn blob_literal_bytes(blob: &str) -> impl Iterator<Item = u8> + '_ {
             let hex_byte = std::str::from_utf8(pair).expect("parser validated hex string");
             u8::from_str_radix(hex_byte, 16).expect("parser validated hex digit")
         })
+}
+
+/// The value that a [Expr::BooleanTest] tests for. UNKNOWN is the NULL
+/// boolean.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum TruthValue {
+    /// `TRUE`
+    True,
+    /// `FALSE`
+    False,
+    /// `UNKNOWN`
+    Unknown,
 }
 
 /// Textual comparison operator in an expression

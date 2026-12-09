@@ -4244,45 +4244,24 @@ impl PostgreSQLTranslator {
                     .as_ref()
                     .ok_or_else(|| ParseError::internal_error("BooleanTest missing arg"))?;
                 let expr = self.translate_operand(arg)?;
-                // Map IS TRUE / IS FALSE / IS NOT TRUE / IS NOT FALSE / IS UNKNOWN / IS NOT UNKNOWN
-                match BoolTestType::try_from(bt.booltesttype) {
-                    Ok(BoolTestType::IsTrue) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::Is,
-                        Box::new(ast::Expr::Literal(ast::Literal::True)),
-                    )),
-                    Ok(BoolTestType::IsNotTrue) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::IsNot,
-                        Box::new(ast::Expr::Literal(ast::Literal::True)),
-                    )),
-                    Ok(BoolTestType::IsFalse) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::Is,
-                        Box::new(ast::Expr::Literal(ast::Literal::False)),
-                    )),
-                    Ok(BoolTestType::IsNotFalse) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::IsNot,
-                        Box::new(ast::Expr::Literal(ast::Literal::False)),
-                    )),
-                    // IS UNKNOWN is a BooleanTest, which takes a boolean
-                    // argument, so it becomes `IS NULL` as IS TRUE becomes
-                    // `IS TRUE`, and not the NullTest node IsNull.
-                    Ok(BoolTestType::IsUnknown) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::Is,
-                        Box::new(ast::Expr::Literal(ast::Literal::Null)),
-                    )),
-                    Ok(BoolTestType::IsNotUnknown) => Ok(ast::Expr::Binary(
-                        Box::new(expr),
-                        ast::Operator::IsNot,
-                        Box::new(ast::Expr::Literal(ast::Literal::Null)),
-                    )),
-                    _ => Err(ParseError::internal_error(
-                        "BooleanTest: unsupported test type",
-                    )),
-                }
+                let (not, value) = match BoolTestType::try_from(bt.booltesttype) {
+                    Ok(BoolTestType::IsTrue) => (false, ast::TruthValue::True),
+                    Ok(BoolTestType::IsNotTrue) => (true, ast::TruthValue::True),
+                    Ok(BoolTestType::IsFalse) => (false, ast::TruthValue::False),
+                    Ok(BoolTestType::IsNotFalse) => (true, ast::TruthValue::False),
+                    Ok(BoolTestType::IsUnknown) => (false, ast::TruthValue::Unknown),
+                    Ok(BoolTestType::IsNotUnknown) => (true, ast::TruthValue::Unknown),
+                    _ => {
+                        return Err(ParseError::internal_error(
+                            "BooleanTest: unsupported test type",
+                        ))
+                    }
+                };
+                Ok(ast::Expr::BooleanTest {
+                    expr: Box::new(expr),
+                    not,
+                    value,
+                })
             }
             Some(pg_query::protobuf::node::Node::CoalesceExpr(coalesce)) => {
                 let args = coalesce
@@ -13458,7 +13437,14 @@ mod tests {
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
-                assert!(matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)));
+                assert!(matches!(
+                    &**w,
+                    ast::Expr::BooleanTest {
+                        not: false,
+                        value: ast::TruthValue::False,
+                        ..
+                    }
+                ));
             }
         }
     }
@@ -13517,8 +13503,15 @@ mod tests {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
                 assert!(
-                    matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)),
-                    "IS TRUE should map to IS TRUE, got: {w:?}"
+                    matches!(
+                        &**w,
+                        ast::Expr::BooleanTest {
+                            not: false,
+                            value: ast::TruthValue::True,
+                            ..
+                        }
+                    ),
+                    "IS TRUE should map to a boolean test, got: {w:?}"
                 );
             }
         }
@@ -13534,7 +13527,14 @@ mod tests {
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
-                assert!(matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)));
+                assert!(matches!(
+                    &**w,
+                    ast::Expr::BooleanTest {
+                        not: false,
+                        value: ast::TruthValue::False,
+                        ..
+                    }
+                ));
             }
         }
     }
@@ -13550,7 +13550,14 @@ mod tests {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
                 assert!(
-                    matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)),
+                    matches!(
+                        &**w,
+                        ast::Expr::BooleanTest {
+                            not: false,
+                            value: ast::TruthValue::Unknown,
+                            ..
+                        }
+                    ),
                     "IS UNKNOWN is a boolean test, as IS TRUE is"
                 );
             }
