@@ -515,7 +515,7 @@ impl Catalog {
 fn declared_type(bki_type: &str) -> Option<&'static str> {
     match bki_type {
         "name" => Some("name"),
-        "char" => Some("char"),
+        "char" => Some("\"char\""),
         "_oid" => Some("INTEGER[]"),
         "_int2" => Some("SMALLINT[]"),
         "int2vector" => Some("int2vector"),
