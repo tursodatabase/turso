@@ -7,6 +7,7 @@ use crate::casts::{
 };
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::format_type;
+use std::borrow::Cow;
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
@@ -236,7 +237,7 @@ pub(crate) fn check_column_default(
         crate::catalog::pg_type_oid(name).expect("a type with casts has a pg_type oid")
     };
     Err(LimboError::Dialect(Box::new(DialectError {
-        code: SQLSTATE_DATATYPE_MISMATCH,
+        code: Cow::Borrowed(SQLSTATE_DATATYPE_MISMATCH),
         message: format!(
             "column \"{column_name}\" is of type {} but default expression is of type {}",
             format_type(type_oid(column_type.name()), None),

@@ -831,6 +831,7 @@ impl WriteSql for Stmt {
                 min_value,
                 max_value,
                 cycle,
+                option_error: _,
             } => {
                 s.keyword("CREATE")?;
                 s.text("SEQUENCE")?;
