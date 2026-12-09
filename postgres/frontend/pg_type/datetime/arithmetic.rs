@@ -273,9 +273,45 @@ pub(super) fn iso_week(year: i32, mon: i32, mday: i32) -> i32 {
     week
 }
 
+/// `date2isoyear`: the ISO 8601 year of a date.
+pub(super) fn iso_year(year: i32, mon: i32, mday: i32) -> i32 {
+    let day = date2j(year, mon, mday);
+    let mut year = year;
+    let mut day4 = date2j(year, 1, 4);
+    let mut day0 = weekday(day4 - 1);
+    if day < day4 - day0 {
+        day4 = date2j(year - 1, 1, 4);
+        day0 = weekday(day4 - 1);
+        year -= 1;
+    }
+    let week = (day - (day4 - day0)) / 7 + 1;
+    if week >= 52 {
+        day4 = date2j(year + 1, 1, 4);
+        day0 = weekday(day4 - 1);
+        if day >= day4 - day0 {
+            year += 1;
+        }
+    }
+    year
+}
+
 /// `isoweek2j`: the Julian day of the Monday of ISO week `week` of `year`.
 fn iso_week_to_julian(year: i32, week: i32) -> i32 {
     let day4 = date2j(year, 1, 4);
     let day0 = weekday(day4 - 1);
     (week - 1) * 7 + (day4 - day0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_iso_year_of_a_date_can_differ_from_its_year() {
+        assert_eq!(iso_year(2020, 12, 31), 2020);
+        assert_eq!(iso_year(2021, 1, 1), 2020);
+        assert_eq!(iso_year(2018, 12, 31), 2019);
+        assert_eq!(iso_year(2024, 6, 15), 2024);
+        assert_eq!(iso_year(44, 3, 15), 44);
+    }
 }
