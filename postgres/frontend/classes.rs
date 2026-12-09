@@ -1327,8 +1327,9 @@ fn emit_new_table_rows(
         )?;
         Ok(())
     };
+    let mut keys: Vec<(ConstraintKey<'_>, Option<&str>)> = Vec::new();
     if btree.get_rowid_alias_column().is_some() {
-        new_index(program, ConstraintKey::PrimaryKey, None)?;
+        keys.push((ConstraintKey::PrimaryKey, None));
     }
     for set in &btree.unique_sets {
         if btree.get_rowid_alias_column().is_some() && set.is_primary_key {
@@ -1342,7 +1343,15 @@ fn emit_new_table_rows(
         } else {
             ConstraintKey::Unique(set)
         };
-        new_index(program, key, Some(&index.name))?;
+        keys.push((key, Some(index.name.as_str())));
+    }
+    // PostgreSQL makes the primary key index first and then the other
+    // indexes in the order of their constraints (transformIndexConstraints).
+    // So the primary key index has the lowest oid and gets its name first.
+    // A foreign key uses the index with the lowest oid that matches.
+    keys.sort_by_key(|(key, _)| !matches!(key, ConstraintKey::PrimaryKey));
+    for (key, engine_name) in keys {
+        new_index(program, key, engine_name)?;
     }
     Ok(())
 }

@@ -3170,3 +3170,13 @@ expect {
     dn|f
     dnn|t
 }
+
+# The primary key index of a table with an integer primary key is on the
+# search path, so its regclass text has no schema name.
+test regclass-of-integer-primary-key-index-has-no-schema {
+    CREATE TABLE t (id int PRIMARY KEY, v text);
+    SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    t_pkey
+}
