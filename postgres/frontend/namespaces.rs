@@ -72,7 +72,7 @@ impl LoadStep for NamespaceRows {
         // Without the table, the database has the default namespaces of
         // the dialect.
         load.schema_mut()?
-            .load_namespace_names(&PostgresDialect, None)?;
+            .load_namespace_names(&PostgresDialect::default(), None)?;
         Ok(None)
     }
 
@@ -84,7 +84,7 @@ impl LoadStep for NamespaceRows {
 
     fn end_of_rows(&mut self, load: &mut SchemaLoad) -> Result<()> {
         load.schema_mut()?
-            .load_namespace_names(&PostgresDialect, Some(&self.rows))
+            .load_namespace_names(&PostgresDialect::default(), Some(&self.rows))
     }
 }
 

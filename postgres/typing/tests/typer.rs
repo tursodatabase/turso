@@ -167,7 +167,7 @@ fn a_node_outside_the_rules_makes_the_whole_expression_unsupported() {
     let string = ast::Expr::Literal(ast::Literal::String("'1'".to_string()));
     assert_eq!(
         typed(plus(column(0), string), &[INT4]),
-        Err(Unsupported::Node)
+        Err(Unsupported::Node("String"))
     );
     assert_eq!(typed(column(0), &[]), Err(Unsupported::ColumnType));
     assert_eq!(

@@ -68,8 +68,29 @@ const PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX: &str = "sqlite_autoindex_";
 /// catalog's relation oids, so they never meet one.
 const CONSTRAINT_OID_START: i64 = 1 << 30;
 
-#[derive(Debug)]
-pub struct PostgresDialect;
+#[derive(Debug, Default)]
+pub struct PostgresDialect {
+    typing: TypingMode,
+}
+
+/// What the PostgreSQL frontend does with a part of a statement that its
+/// typer can't type from the PostgreSQL catalog.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TypingMode {
+    /// The hand-written rules type the part.
+    #[default]
+    Fallback,
+    /// The statement fails with SQLSTATE 0A000 (feature_not_supported). A
+    /// test that compares the typer with PostgreSQL uses this mode, so that
+    /// only the typer gives types.
+    Strict,
+}
+
+impl PostgresDialect {
+    pub fn with_typing(typing: TypingMode) -> Self {
+        PostgresDialect { typing }
+    }
+}
 
 impl Dialect for PostgresDialect {
     fn type_of(
@@ -757,7 +778,7 @@ impl DialectTyping for PostgresDialect {
         expr: &mut turso_core::ast::Expr,
         context: &dyn turso_core::ast::TypingContext,
     ) -> Result<()> {
-        crate::typing_hook::type_expr(expr, context)
+        crate::typing_hook::type_expr(expr, context, self.typing)
     }
 
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
@@ -773,6 +794,15 @@ impl DialectTyping for PostgresDialect {
                 'v' => Volatility::Volatile,
                 other => unreachable!("pg_proc.provolatile is i, s or v, not {other}"),
             },
+        }
+    }
+
+    fn untyped(&self, part: turso_core::dialect::Untyped) -> Result<()> {
+        match self.typing {
+            TypingMode::Fallback => Ok(()),
+            TypingMode::Strict => Err(crate::error::not_supported(format_args!(
+                "a part of a statement that the PostgreSQL typer can't type ({part:?})"
+            ))),
         }
     }
 
@@ -1396,7 +1426,7 @@ pub(crate) fn builtin_catalog_columns(
             "pg_class" => PgClassTable::SCHEMA,
             _ => panic!("a registered catalog has a schema: {name}"),
         };
-        fallback = PostgresDialect
+        fallback = PostgresDialect::default()
             .parse_table_sql(sql, 0)
             .expect("catalog DDL is valid");
         fallback.columns()
@@ -2248,9 +2278,10 @@ impl SnapshotRows for PgAttributeTable {
                         "SELECT {expression} FROM {}",
                         quote_identifier(&class.relname)
                     );
-                    let (Some(ast::Cmd::Stmt(ast::Stmt::Select(select))), _) = PostgresDialect
-                        .parse_internal(&sql)
-                        .expect("index expressions are valid engine SQL")
+                    let (Some(ast::Cmd::Stmt(ast::Stmt::Select(select))), _) =
+                        PostgresDialect::default()
+                            .parse_internal(&sql)
+                            .expect("index expressions are valid engine SQL")
                     else {
                         unreachable!("the statement is SELECT");
                     };
@@ -2274,7 +2305,7 @@ impl SnapshotRows for PgAttributeTable {
                 rows.push(simple_attribute_row(&schema, index.oid, position, &column));
             }
         }
-        let sequence = PostgresDialect.parse_table_sql("CREATE TABLE sequence_columns (last_value BIGINT, log_cnt BIGINT, is_called BOOLEAN)", 0).expect("sequence definition is valid");
+        let sequence = PostgresDialect::default().parse_table_sql("CREATE TABLE sequence_columns (last_value BIGINT, log_cnt BIGINT, is_called BOOLEAN)", 0).expect("sequence definition is valid");
         for (oid, _, _) in sequence_catalog_entries(&schema) {
             for (position, column) in sequence.columns().iter().enumerate() {
                 rows.push(simple_attribute_row(&schema, oid, position, column));
@@ -5095,7 +5126,7 @@ struct SnapshotCatalog<T> {
 
 impl<T: SnapshotRows> SnapshotCatalog<T> {
     fn new() -> Self {
-        let table = PostgresDialect
+        let table = PostgresDialect::default()
             .parse_table_sql(T::SCHEMA, 0)
             .expect("the schema of a catalog is valid");
         let char_columns = table
@@ -6218,7 +6249,7 @@ mod tests {
         let db = Database::open(
             Arc::new(turso_core::MemoryIO::new()),
             ":memory:",
-            OpenOptions::new(Arc::new(PostgresDialect)).extension_function(
+            OpenOptions::new(Arc::new(PostgresDialect::default())).extension_function(
                 ExternalFunc::new_native_scalar(
                     "test_nan".into(),
                     FunctionArity::Exact(0),
@@ -6454,7 +6485,7 @@ mod tests {
         use turso_core::ast::{Cmd, EqpFormat};
 
         for sql in ["EXPLAIN SELECT 7", "EXPLAIN SELECT 7::text"] {
-            let (cmd, consumed) = PostgresDialect.parse(sql).unwrap();
+            let (cmd, consumed) = PostgresDialect::default().parse(sql).unwrap();
             assert_eq!(consumed, sql.len());
             assert!(
                 matches!(
@@ -6473,16 +6504,18 @@ mod tests {
     fn postgres_rejects_without_rowid_schema() {
         let sql = "CREATE TABLE t(a TEXT PRIMARY KEY, b) WITHOUT ROWID";
         assert!(
-            !BTreeTable::from_stored_sql(&PostgresDialect, sql, 2, false)
+            !BTreeTable::from_stored_sql(&PostgresDialect::default(), sql, 2, false)
                 .unwrap()
                 .has_rowid
         );
-        let error = PostgresDialect.parse_table_sql(sql, 2).unwrap_err();
+        let error = PostgresDialect::default()
+            .parse_table_sql(sql, 2)
+            .unwrap_err();
         assert_eq!(
             error.to_string(),
             "PostgreSQL does not support WITHOUT ROWID table 't'"
         );
-        assert!(PostgresDialect
+        assert!(PostgresDialect::default()
             .parse_table_sql("CREATE TABLE t(a TEXT PRIMARY KEY, b)", 2)
             .is_ok());
     }

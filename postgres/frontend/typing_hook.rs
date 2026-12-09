@@ -3,23 +3,38 @@
 use turso_core::{ast, walk_expr_mut, Result, WalkControl};
 use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow};
 
+use crate::catalog::TypingMode;
+
 /// Types `expr` with the PostgreSQL 18 typer. If the typer can't type all of
-/// `expr`, it types each operator and cast in `expr` that it can type.
+/// `expr`, strict `typing` refuses `expr`, and fallback `typing` types each
+/// operator and cast in `expr` that the typer can type.
 ///
 /// PostgreSQL types an operator or a cast from its operands only
 /// (transformExpr works from the leaves up). A string literal or a parameter
 /// is the exception: it gets its type from where it is used. The typer types
 /// neither, so a subexpression that it types has the type that PostgreSQL
 /// gives it in any place.
-pub(crate) fn type_expr(expr: &mut ast::Expr, context: &dyn ast::TypingContext) -> Result<()> {
-    if let Ok((typed, _)) = turso_pg_typing::type_expr(expr, &RegisteredNames, context) {
-        *expr = typed;
-        return Ok(());
+pub(crate) fn type_expr(
+    expr: &mut ast::Expr,
+    context: &dyn ast::TypingContext,
+    typing: TypingMode,
+) -> Result<()> {
+    match turso_pg_typing::type_expr(expr, &RegisteredNames, context) {
+        Ok((typed, _)) => {
+            *expr = typed;
+            return Ok(());
+        }
+        Err(reason) if typing == TypingMode::Strict => {
+            return Err(crate::error::not_supported(format_args!(
+                "an expression that the PostgreSQL typer can't type ({reason:?})"
+            )));
+        }
+        Err(_) => {}
     }
     // FIXME(pg-catalog): the parts that the typer can't type fall back to the
     // hand-written rules (read_literal_operands, check_custom_types,
-    // typing::type_of). Return SQLSTATE 0A000 instead once the typer covers
-    // every node.
+    // typing::type_of). Remove TypingMode::Fallback once the typer covers every
+    // node, so that strict typing is the only mode.
     walk_expr_mut(expr, &mut |node| {
         // A constant or a column alone keeps its node, because the
         // hand-written rules of the expression that holds it read that node.

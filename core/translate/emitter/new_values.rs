@@ -1,7 +1,7 @@
 use std::num::NonZeroUsize;
 
 use crate::ast;
-use crate::dialect::{CastContext, CastDecision, CastSource};
+use crate::dialect::{CastContext, CastDecision, CastSource, Untyped};
 use crate::schema::{BTreeTable, Column, ColumnLayout};
 use crate::translate::expr::{
     emit_custom_type_encode_columns, translate_expr_no_constant_opt, NoConstantOptReason,
@@ -337,7 +337,7 @@ fn cast_on_assignment(
     if column.ty_str.is_empty() {
         return Ok(None);
     }
-    if let Some(converted) = dialect_assignment_cast(value, source, column, resolver) {
+    if let Some(converted) = dialect_assignment_cast(value, source, column, resolver)? {
         return Ok(Some(converted));
     }
     let target = crate::translate::expr::expr_type::type_ref_of_name(
@@ -358,7 +358,8 @@ fn cast_on_assignment(
 }
 
 /// `value` converted to the type that the dialect assigns to `column`, when
-/// the dialect typed the expression of `value` and converts it.
+/// the dialect typed the expression of `value` and converts it. None when the
+/// dialect lets the engine's rules convert it.
 // FIXME(pg-catalog): a value that the typer did not type, or a conversion it
 // does not support, falls back to the dialect's apply_cast. Return SQLSTATE
 // 0A000 instead once the typer covers every node.
@@ -368,15 +369,23 @@ fn dialect_assignment_cast(
     source: &dyn Fn() -> CastSource,
     column: &Column,
     resolver: &Resolver,
-) -> Option<ast::Expr> {
-    let CastSource::Typed(_, Some(from)) = source() else {
-        return None;
+) -> Result<Option<ast::Expr>> {
+    let typing = resolver.catalog.dialect.typing();
+    let (CastSource::Typed(_, Some(from)), Some(to)) = (
+        source(),
+        crate::translate::expr::column_dialect_type(column, resolver),
+    ) else {
+        typing.untyped(Untyped::Assignment)?;
+        return Ok(None);
     };
-    let to = crate::translate::expr::column_dialect_type(column, resolver)?;
     let engine = crate::translate::expr::typing_context(None, resolver);
-    resolver
-        .catalog
-        .dialect
-        .typing()
-        .coerce(value, from, to, CastContext::Assignment, &engine)
+    let converted = typing.coerce(value, from, to, CastContext::Assignment, &engine);
+    if converted.is_none() {
+        typing.untyped(Untyped::Conversion {
+            from,
+            to,
+            context: CastContext::Assignment,
+        })?;
+    }
+    Ok(converted)
 }

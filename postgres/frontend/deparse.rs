@@ -812,7 +812,7 @@ mod tests {
 
     fn table() -> BTreeTable {
         BTreeTable::from_stored_sql(
-            &crate::catalog::PostgresDialect,
+            &crate::catalog::PostgresDialect::default(),
             "CREATE TABLE t (id int4, owner TEXT, published BOOLEAN, n BIGINT, \
              v VARCHAR(10), \"Weird Col\" int4, price NUMERIC)",
             2,

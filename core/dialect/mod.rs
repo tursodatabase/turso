@@ -37,7 +37,7 @@ pub use catalog::{
     TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
-pub use typing::{DialectTyping, FunctionInfo, Volatility};
+pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
 use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
