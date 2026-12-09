@@ -200,6 +200,33 @@ expect error {
     operator does not exist: integer\[\] = text\[\]
 }
 
+# PostgreSQL ignores the number of `[]` of a type name, so a type can have any
+# number of them. tursopg keeps the number of dimensions of a column in three
+# bits, and refuses a type with more than 7.
+@compat-gap "type:array with more than 7 declared dimensions"
+test an-array-column-declared-with-eight-dimensions {
+    CREATE TABLE t (a int[][][][][][][][]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}1}');
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}1}
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "type:array with more than 7 declared dimensions"
+test a-cast-to-an-array-declared-with-eight-dimensions {
+    SELECT ARRAY[1]::int[][][][][][][][];
+}
+expect {
+    {{repeat:1:{}}1}
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
 @compat-gap "type:array of the elements of a FROM-clause unnest"
 test array-of-the-elements-of-a-from-clause-unnest-as-text {
     SELECT (ARRAY(SELECT x FROM unnest(ARRAY[1.5::float8, 1e20::float8]) x))::text;
