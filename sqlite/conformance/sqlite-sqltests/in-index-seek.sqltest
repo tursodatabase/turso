@@ -1551,6 +1551,76 @@ expect {
     4
 }
 
+# UPDATE and DELETE seek on the IN column after an equality prefix.
+@setup in_key_dml
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-update-delete {
+    EXPLAIN QUERY PLAN UPDATE m SET c = c + 1 WHERE a = 1 AND b IN (2, 3);
+    EXPLAIN QUERY PLAN DELETE FROM m WHERE a IN (1, 2) AND b IN (1, 3);
+}
+expect {
+    3|0|0|SEARCH m USING INDEX m_ab (a=? AND b=?)
+    3|0|0|SEARCH m USING COVERING INDEX m_ab (a=? AND b=?)
+}
+
+# UPDATE of the IN column seeks on it too.
+@setup in_key_dml
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-update-of-in-column {
+    EXPLAIN QUERY PLAN UPDATE m SET b = b + 10 WHERE a = 1 AND b IN (1, 11);
+}
+expect {
+    2|0|0|SEARCH m USING COVERING INDEX m_ab (a=? AND b=?)
+}
+
+# DELETE with two IN columns and a NULL value, and with an IN subquery that reads the same table.
+@setup in_key_dml
+test in-key-delete-two-in-columns-and-subquery {
+    DELETE FROM m WHERE a IN (2, 1) AND b IN (1, 3, NULL);
+    SELECT id FROM m ORDER BY id;
+    DELETE FROM m WHERE a = 1 AND b IN (SELECT b + 9 FROM m WHERE a = 1);
+    SELECT id FROM m ORDER BY id;
+}
+expect {
+    2
+    5
+    6
+    2
+    6
+}
+
+# UPDATE that moves rows to another value of each IN column changes each row once.
+@setup in_key_dml
+test in-key-update-of-two-in-columns {
+    UPDATE m SET a = 2, b = b + 1 WHERE a IN (1, 2) AND b IN (2, 3);
+    SELECT id, a, b, c FROM m ORDER BY id;
+}
+expect {
+    1|1|1|0
+    2|2|3|0
+    3|2|4|0
+    4|2|1|0
+    5|1|11|0
+    6|2|3|0
+}
+
+# An IN key on a UNIQUE index can find more than one row, so UPDATE and DELETE
+# return the rows in rowid order, as for any search that finds many rows.
+test in-key-returning-order-on-unique-index {
+    CREATE TABLE ud(id INTEGER PRIMARY KEY, a INT, b INT, c INT UNIQUE, UNIQUE (a, b));
+    INSERT INTO ud VALUES (1, 1, 3, 10), (2, 1, 2, 20), (3, 1, 1, 30);
+    UPDATE ud SET c = c + 100 WHERE a = 1 AND b IN (1, 2, 3) RETURNING id, c;
+    DELETE FROM ud WHERE a = 1 AND b IN (3, 1, 2) RETURNING id, b;
+}
+expect {
+    1|110
+    2|120
+    3|130
+    1|3
+    2|2
+    3|1
+}
+
 # The seek key holds the IN column after an equality prefix.
 @setup in_key_pk4
 @skip-if sqlite "query plan explanation output is different in sqlite"
