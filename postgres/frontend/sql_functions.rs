@@ -523,6 +523,21 @@ pub(crate) fn check_owner(
     ))
 }
 
+/// Fails when `target` names a built-in function of PostgreSQL, which
+/// tursopg keeps no comment for.
+pub(crate) fn check_is_not_built_in(
+    conn: &Connection,
+    schema: &Schema,
+    target: &PgFunctionTarget,
+) -> turso_core::Result<()> {
+    match find_built_in_function(conn, schema, target)? {
+        Some(built_in) => Err(not_supported(format!(
+            "COMMENT ON the built-in function {built_in}"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// The built-in function of PostgreSQL that `target` names, as DROP
 /// FUNCTION and COMMENT ON FUNCTION find it, written as an error message
 /// names a function, such as `lower(text)`. None when `target` names no
