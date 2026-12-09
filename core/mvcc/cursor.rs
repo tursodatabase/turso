@@ -18,7 +18,7 @@ use crate::sync::Arc;
 use crate::translate::plan::IterationDirection;
 use crate::types::{
     compare_immutable, IOCompletions, IOResult, ImmutableRecord, IndexInfo, InlineValues, SeekKey,
-    SeekOp, SeekResult, Value, ValueRef,
+    SeekOp, SeekPurpose, SeekResult, Value, ValueRef,
 };
 use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, CursorWorkRef};
 use crate::vdbe::Register;
@@ -1998,9 +1998,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         self.current_row()
     }
 
-    fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult> {
+    fn seek_unpacked(
+        &mut self,
+        registers: &[Register],
+        op: SeekOp,
+        purpose: SeekPurpose,
+    ) -> IOResultOr<SeekResult> {
         let record = ImmutableRecord::from_registers(registers, registers.len())?;
-        self.seek(SeekKey::IndexKey(record.as_record_ref()), op)
+        self.seek_for(SeekKey::IndexKey(record.as_record_ref()), op, purpose)
     }
 
     fn seek(&mut self, seek_key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
@@ -2546,8 +2551,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         }
     }
 
+    /// Positions the cursor for a rowid allocation, which is not a read: the check of the
+    /// write set at COMMIT finds a rowid that another transaction also wrote.
     fn seek_to_last(&mut self) -> IOResultOr<()> {
-        match self.seek(SeekKey::TableRowId(i64::MAX), SeekOp::LE { eq_only: false })? {
+        match self.seek_for(
+            SeekKey::TableRowId(i64::MAX),
+            SeekOp::LE { eq_only: false },
+            SeekPurpose::Write,
+        )? {
             IOResult::Done(_) => Ok(IOResult::Done(())),
             IOResult::IO(iocompletions) => Ok(IOResult::IO(iocompletions)),
         }
