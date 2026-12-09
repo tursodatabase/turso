@@ -2522,6 +2522,31 @@ expect {
     00000000-0000-0000-0000-000000000002
 }
 
+# tursopg has auth.jwt() built in. A function of that name that a user
+# defines takes its place, and a default has the type that the function
+# returns.
+test default-with-a-function-that-replaces-a-built-in-function {
+    CREATE SCHEMA auth;
+    CREATE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"a": 1}'::jsonb $$;
+    CREATE TABLE j (a jsonb DEFAULT auth.jwt(), b text DEFAULT auth.jwt() ->> 'a');
+    INSERT INTO j DEFAULT VALUES;
+    SELECT a, b FROM j;
+}
+expect {
+    {"a": 1}|1
+}
+
+# A call of a function in a default has the type that the function returns,
+# so a default of another type than its column is an error.
+test default-with-a-function-of-another-type-than-its-column-errors {
+    CREATE FUNCTION j() RETURNS jsonb LANGUAGE sql AS $$ SELECT '{"a": 2}'::jsonb $$;
+    CREATE TABLE t (a int DEFAULT j());
+}
+@sqlstate 42804
+expect error {
+    column "a" is of type integer but default expression is of type jsonb
+}
+
 # tursopg binds the CHECK constraints of a table without the functions that
 # users defined, so it types the call as its built-in auth.uid(), which
 # returns uuid. It refuses a function of that name with another return type.

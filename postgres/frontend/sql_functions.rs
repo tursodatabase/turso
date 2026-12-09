@@ -103,8 +103,17 @@ pub(crate) fn resolve_sql_function(
         Some(_) => name.to_string(),
         None => qualified_function_name(function.schema_name(scope.schema)?, function_name),
     };
+    // translate_function_body casts the body to the return type.
+    let ast::Expr::Cast {
+        type_name: Some(return_type),
+        ..
+    } = &definition.body
+    else {
+        unreachable!("the body of function {name} is not a cast to its return type");
+    };
     Ok(Some(turso_core::SqlFunction {
         qualified_name,
+        return_type: return_type.clone(),
         body: definition.body.clone(),
     }))
 }

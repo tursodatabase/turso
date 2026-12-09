@@ -326,6 +326,11 @@ impl Dialect for TestDialect {
         };
         Ok(Some(SqlFunction {
             qualified_name: name.to_string(),
+            return_type: turso_core::ast::Type {
+                name: "INTEGER".to_string(),
+                size: None,
+                array_dimensions: 0,
+            },
             body,
         }))
     }

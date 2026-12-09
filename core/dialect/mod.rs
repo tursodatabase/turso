@@ -75,6 +75,10 @@ pub struct SqlFunction {
     /// by this name, so the expression keeps its function when the search
     /// path changes.
     pub qualified_name: String,
+    /// The type of the value that a call returns. A call that the engine
+    /// has not compiled the body in place of yet, such as one in a column
+    /// default that is checked against its column, has this type.
+    pub return_type: ast::Type,
     /// The expression that a call computes. The variable with the number n
     /// in it is parameter n of the function. The dialect puts in it the
     /// conversions that a parameter or the result needs.
