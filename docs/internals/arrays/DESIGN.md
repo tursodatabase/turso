@@ -55,6 +55,9 @@ literal. The elements of a text are read as text, and the conversion to the
 element type decides what an integer or a float is, so `'{007}'` stays `007` in
 a `text[]`.
 
+`CREATE TABLE AS` declares the array type of a result column, as PostgreSQL does,
+and makes the table STRICT, which array columns need.
+
 Elements compare by their stored form. A type whose values would not compare in
 their own order that way is refused as an element type, and the error says so. A
 column of `int2vector[]` is refused for this reason.
@@ -114,7 +117,7 @@ written.
 | Step | What happens |
 | -- | -- |
 | `INSERT`, `UPDATE`, `CAST(x AS integer[])` | `ArrayEncode` reads the value as a text or a stored array, converts each leaf to the element type, and writes the stored form. It keeps the dimensions and the lower bounds. |
-| `SELECT` of an array column | `ArrayDecode` prints the array as text. |
+| `SELECT` of an array column | `ArrayDecode` prints the array as text, in a query that sends its rows to the client. A subquery, a CTE, a `UNION` arm, a `VALUES` list and a `CREATE TABLE AS` pass the array value, as the outer query needs. |
 | `a[i]`, `a[i:j]`, `a[i] = x` | `ArrayElement`, the function `array_slice` and `ArraySetElement` count subscripts from the lower bound. A slice starts at 1. |
 | `array_length`, `array_lower`, `array_upper` | `ArrayLength`, and the scalar functions of the same names, read the bounds of one dimension from `ArrayValue::shape`. |
 | `a || b`, `array_append`, `array_cat` | `ArrayConcat` calls the functions in `core/vdbe/array.rs`. |

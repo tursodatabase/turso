@@ -316,3 +316,29 @@ test cardinality-of-a-six-dimensional-array {
 expect {
     2
 }
+
+test a-subquery-column-of-six-dimensions-in-a-constructor-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT ARRAY[x] FROM (SELECT a AS x FROM t) s;
+}
+@sqlstate 54000
+expect error {}
+
+test a-subquery-column-of-six-dimensions-prints {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT x FROM (SELECT a AS x FROM t) s;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-values-column-of-six-dimensions-takes-six-subscripts {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT x[1][1][1][1][1][2] FROM (SELECT a AS x FROM t) s;
+}
+expect {
+    2
+}

@@ -463,6 +463,20 @@ fn translate_statement(
         }
     }
 
+    if !program.flags.reads_stored_values() {
+        let branches: Vec<&[plan::ResultSetColumn]> = if program.result_column_branches.is_empty() {
+            vec![&program.result_columns]
+        } else {
+            program
+                .result_column_branches
+                .iter()
+                .map(Vec::as_slice)
+                .collect()
+        };
+        program.result_array_decode =
+            result_row::array_decode_for_results(&branches, &program.table_references, resolver);
+    }
+
     if connection.experimental_custom_types_enabled() {
         program.result_column_types = result_column_types::result_column_types(
             &program.result_columns,

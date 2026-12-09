@@ -929,7 +929,7 @@ fn finish_select_plan(
                         written_name,
                         expr: *expr,
                         contains_aggregates,
-                        values_condition_type: None,
+                        values_type: None,
                     });
                 }
             }
@@ -1608,7 +1608,7 @@ fn prepare_values_plan(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
         });
     }
 
@@ -1667,19 +1667,17 @@ fn prepare_values_plan(
 
     validate_expr_correct_column_counts(&plan)?;
     if !is_insert_source {
-        set_values_condition_types(&mut plan, resolver);
+        set_values_types(&mut plan, resolver);
     }
 
     Ok(Box::new(plan))
 }
 
-fn set_values_condition_types(plan: &mut SelectPlan, resolver: &Resolver) {
-    if resolver.schema().type_of_conditions().is_none() {
-        return;
-    }
+fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
-        plan.result_columns[column].values_condition_type = ty.is_condition().then_some(ty);
+        let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
+        plan.result_columns[column].values_type = (is_condition || ty.is_array()).then_some(ty);
     }
 }
 

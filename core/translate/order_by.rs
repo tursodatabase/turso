@@ -349,15 +349,6 @@ impl EmitOrderBy {
             program.emit_column_or_rowid(cursor_id, column_idx, reg);
         }
 
-        // Decode array blobs to JSON text for display, after extracting from sorter
-        super::result_row::emit_array_decode_for_results(
-            program,
-            result_columns,
-            &plan.table_references,
-            start_reg,
-            &t_ctx.resolver,
-        )?;
-
         emit_result_row_and_limit(
             program,
             plan,

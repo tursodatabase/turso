@@ -1233,6 +1233,7 @@ struct CtasInfo {
     plan: Plan,
     schema_sql: String,
     column_names: Vec<String>,
+    strict: bool,
 }
 
 /// Pre-plan the SELECT to derive the schema for a CTAS table.
@@ -1286,6 +1287,7 @@ fn derive_ctas_schema(
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
+    let mut declared = Vec::with_capacity(result_columns.len());
 
     for (column_index, (col, name)) in result_columns.iter().zip(&names).enumerate() {
         // Names come from the leftmost arm, but compound affinity can weaken its type.
@@ -1294,13 +1296,28 @@ fn derive_ctas_schema(
             .map(|arms| compound_column_affinity(arms, column_index, resolver).short_type_name())
             .unwrap_or_else(|| col.declared_type(table_refs, resolver));
 
-        let ty = registered_type_to_declare(&plan, column_index, resolver, connection)
-            .unwrap_or_else(|| ty.to_string());
+        let (ty, array_dimensions) =
+            registered_type_to_declare(&plan, column_index, resolver, connection)
+                .unwrap_or_else(|| (ty.to_string(), 0));
+        declared.push((name, ty, array_dimensions));
+    }
+
+    // A STRICT table has a type for each column. A column with none keeps its values as they are.
+    let strict = declared.iter().any(|(_, _, dimensions)| *dimensions > 0);
+    for (name, ty, array_dimensions) in declared {
+        let ty = if ty.is_empty() && strict {
+            "ANY".to_string()
+        } else {
+            ty
+        };
         let quoted = quote_identifier(name);
         if ty.is_empty() {
             sql_parts.push(quoted);
         } else {
-            sql_parts.push(format!("{quoted} {ty}"));
+            sql_parts.push(format!(
+                "{quoted} {ty}{}",
+                "[]".repeat(array_dimensions as usize)
+            ));
         }
 
         let col_type = if ty.is_empty() {
@@ -1309,7 +1326,7 @@ fn derive_ctas_schema(
             Some(ast::Type {
                 name: ty,
                 size: None,
-                array_dimensions: 0,
+                array_dimensions,
             })
         };
         col_defs.push(ColumnDefinition {
@@ -1322,32 +1339,47 @@ fn derive_ctas_schema(
     let info = CtasInfo {
         plan,
         column_names: names,
-        schema_sql: format!("CREATE TABLE {table_name_in_sql}({})", sql_parts.join(",")),
+        schema_sql: format!(
+            "CREATE TABLE {table_name_in_sql}({}){}",
+            sql_parts.join(","),
+            if strict { " STRICT" } else { "" }
+        ),
+        strict,
     };
     Ok((info, col_defs))
 }
 
-/// The name of the registered type to declare for result column `column`
-/// when the dialect keeps the type of a column in CREATE TABLE AS. A type that
-/// changes the stored value is not kept: [check_ctas_column_types] asks the
-/// dialect about it.
+/// The name of the registered type to declare for result column `column`, and the dimensions of
+/// the array it declares, when the dialect keeps the type of a column in CREATE TABLE AS. A type
+/// that changes the stored value is not kept: [check_ctas_column_types] asks the dialect about it.
 fn registered_type_to_declare(
     plan: &Plan,
     column: usize,
     resolver: &Resolver,
     connection: &Arc<Connection>,
-) -> Option<String> {
+) -> Option<(String, u32)> {
     if !connection.dialect().ctas_declares_registered_types() {
         return None;
     }
-    match query_column_type(plan, column, resolver) {
+    let (element, dimensions) = match query_column_type(plan, column, resolver) {
+        ExprType::Array {
+            element,
+            dimensions,
+        } => (*element, dimensions),
+        element => (element, 0),
+    };
+    let name = match element {
         ExprType::Custom { type_def, .. }
             if type_def.is_builtin && !type_def.is_domain && !type_def.changes_stored_value() =>
         {
-            Some(type_def.stored_name().to_string())
+            type_def.stored_name().to_string()
         }
-        _ => None,
-    }
+        ExprType::Untyped | ExprType::Builtin(BuiltinType::Text) if dimensions > 0 => {
+            "text".to_string()
+        }
+        _ => return None,
+    };
+    Some((name, dimensions))
 }
 
 /// The new CTAS table types its columns with SQLite declared types, so the
@@ -1552,10 +1584,14 @@ pub fn translate_create_table(
                 program,
                 connection,
             )?;
+            let mut options = ast::TableOptions::empty();
+            if info.strict {
+                options.strict_text = Some("STRICT".to_string());
+            }
             let body = ast::CreateTableBody::ColumnsAndConstraints {
                 columns: col_defs,
                 constraints: vec![],
-                options: ast::TableOptions::empty(),
+                options,
             };
             (body, Some(info))
         }

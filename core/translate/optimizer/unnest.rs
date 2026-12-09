@@ -601,7 +601,7 @@ fn try_rewrite_single_value_aggregate(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
         });
     }
     let column_count = group_columns.len();

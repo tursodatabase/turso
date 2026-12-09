@@ -3041,27 +3041,28 @@ pub fn op_array_decode(
         insn
     );
 
-    let val = state.registers[*reg].get_value();
-    if matches!(val, Value::Null) {
-        state.pc += 1;
-        return Ok(InsnFunctionStepResult::Step);
-    }
+    decode_array_register(state, *reg, element_output, connection)?;
+    state.pc += 1;
+    Ok(InsnFunctionStepResult::Step)
+}
 
-    let text = match val {
+/// Replaces the array record blob in register `reg` with its text. A value that is not a blob
+/// stays as it is.
+fn decode_array_register(
+    state: &mut ProgramState,
+    reg: usize,
+    element_output: &Option<crate::types::TextOutput>,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let text = match state.registers[reg].get_value() {
         Value::Blob(b) if b.is_empty() => "{}".to_string(),
         Value::Blob(b) => {
             serialize_array_from_blob(b, connection.dialect().as_ref(), element_output.clone())?
         }
-        _ => {
-            // Not a blob — leave as-is (might be text from a function result)
-            state.pc += 1;
-            return Ok(InsnFunctionStepResult::Step);
-        }
+        _ => return Ok(()),
     };
-    state.registers.set_text(*reg, Text::new(text))?;
-
-    state.pc += 1;
-    Ok(InsnFunctionStepResult::Step)
+    state.registers.set_text(reg, Text::new(text))?;
+    Ok(())
 }
 
 pub fn op_value_output(
@@ -3763,13 +3764,18 @@ pub fn op_blob_write(
 // pointer-identity check.
 #[cfg_attr(not(test), inline(always))]
 pub fn op_result_row(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
-    _connection: &Arc<Connection>,
+    connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(ResultRow { start_reg, count }, insn);
+    for (column, element_output) in program.prepared.result_array_decode.iter().enumerate() {
+        if let (Some(element_output), true) = (element_output, column < *count) {
+            decode_array_register(state, *start_reg + column, element_output, connection)?;
+        }
+    }
     let row = Row {
         values: &state.registers[*start_reg] as *const Register,
         count: *count,

@@ -220,6 +220,34 @@ expect {
     3|4
 }
 
+test an-array-of-a-subquery-column-has-one-more-dimension {
+    SELECT ARRAY[x] FROM (SELECT ARRAY[1,2] x) s;
+}
+expect {
+    {{repeat:1:{}}{1,2}}
+}
+
+test an-array-of-a-values-column-has-one-more-dimension {
+    SELECT ARRAY[x, x] FROM (VALUES (ARRAY[1,2])) v(x);
+}
+expect {
+    {{repeat:1:{}}{1,2},{1,2}}
+}
+
+test an-array-of-a-cte-column-has-one-more-dimension {
+    WITH c(x) AS (SELECT ARRAY[1,2]) SELECT ARRAY[x] FROM c;
+}
+expect {
+    {{repeat:1:{}}{1,2}}
+}
+
+test an-array-of-an-aggregate-of-arrays-has-one-more-dimension {
+    SELECT ARRAY[max(a)] FROM (SELECT ARRAY[1,2] a) s;
+}
+expect {
+    {{repeat:1:{}}{1,2}}
+}
+
 test an-array-of-a-null-array-is-empty {
     SELECT ARRAY[NULL::int[]];
 }
@@ -239,6 +267,72 @@ test an-array-of-seven-dimensions-is-refused {
 @sqlstate 54000
 expect error {}
 
+test a-values-column-of-arrays-prints-as-an-array {
+    SELECT x FROM (VALUES (ARRAY[1,2])) v(x);
+}
+expect {
+    {1,2}
+}
+
+test a-subquery-column-of-text-arrays-keeps-its-elements {
+    SELECT x[1], array_append(x, '03') FROM (SELECT ARRAY['01','2'] x) s;
+}
+expect {
+    01|{01,2,03}
+}
+
+test a-values-column-of-arrays-takes-a-subscript {
+    SELECT x[1] + 1 FROM (VALUES (ARRAY[10,20])) v(x);
+}
+expect {
+    11
+}
+
+test create-table-as-keeps-the-array-type-of-a-column {
+    CREATE TABLE t AS SELECT ARRAY['01','2'] a;
+    SELECT a, a[1], ARRAY[a], array_append(a, '03') FROM t;
+}
+expect {
+    {01,2}|01|{{repeat:1:{}}{01,2}}|{01,2,03}
+}
+
+test create-table-as-with-an-array-column-and-a-null-column {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES (ARRAY[1,2]);
+    CREATE TABLE dst AS SELECT a, NULL AS n FROM src;
+    SELECT a, n IS NULL FROM dst;
+}
+expect {
+    {{repeat:1:{}}1,2}|t
+}
+
+test create-table-as-with-an-array-column-and-a-string-literal {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES (ARRAY[1,2]);
+    CREATE TABLE dst AS SELECT a, 'x' AS t FROM src;
+    SELECT a, t FROM dst;
+}
+expect {
+    {{repeat:1:{}}1,2}|x
+}
+
+test create-table-as-with-an-array-column-and-computed-columns {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES (ARRAY[1,2]);
+    CREATE TABLE dst AS SELECT a, 1 + 1 AS e, 2.5 AS r, 'x' || 'y' AS t FROM src;
+    SELECT a, e, r, t FROM dst;
+}
+expect {
+    {{repeat:1:{}}1,2}|2|2.5|xy
+}
+
+test create-table-as-with-an-array-from-an-expression-and-a-literal {
+    CREATE TABLE dst AS SELECT ARRAY[1,2] AS a, 'x' AS t;
+    SELECT a[2], t FROM dst;
+}
+expect {
+    2|x
+}
 
 @skip-if postgres "array_set_element is a Turso function that PostgreSQL does not have"
 test array-set-element-of-an-array-of-two-dimensions-is-refused {
@@ -246,3 +340,102 @@ test array-set-element-of-an-array-of-two-dimensions-is-refused {
 }
 @sqlstate 2202E
 expect error {}
+
+test union-of-arrays-prints-arrays {
+    SELECT ARRAY[1,2] UNION SELECT ARRAY[3] ORDER BY 1;
+}
+expect {
+    {1,2}
+    {3}
+}
+
+test union-all-of-arrays-with-order-by-prints-arrays {
+    SELECT ARRAY[3] UNION ALL SELECT ARRAY[1,2] ORDER BY 1;
+}
+expect {
+    {1,2}
+    {3}
+}
+
+test intersect-of-arrays-prints-arrays {
+    SELECT ARRAY[1,2] INTERSECT SELECT ARRAY[1,2];
+}
+expect {
+    {1,2}
+}
+
+test except-of-arrays-prints-arrays {
+    SELECT ARRAY[1,2] EXCEPT SELECT ARRAY[3];
+}
+expect {
+    {1,2}
+}
+
+test union-of-float8-arrays-prints-the-output-of-the-element {
+    SELECT ARRAY[1.5::float8, 1e20::float8] UNION SELECT ARRAY[2::float8] ORDER BY 1;
+}
+expect {
+    {1.5,1e+20}
+    {2}
+}
+
+test values-of-arrays-prints-arrays {
+    VALUES (ARRAY[1,2]), (ARRAY[3]);
+}
+expect {
+    {1,2}
+    {3}
+}
+
+test values-of-one-array-prints-the-array {
+    VALUES (ARRAY[ARRAY[1,2],ARRAY[3,4]]);
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test select-distinct-of-an-array-prints-the-array {
+    SELECT DISTINCT ARRAY[1,2];
+}
+expect {
+    {1,2}
+}
+
+test cte-union-of-arrays-prints-arrays {
+    WITH c AS (SELECT ARRAY[1,2] AS a) SELECT a FROM c UNION SELECT ARRAY[3] ORDER BY 1;
+}
+expect {
+    {1,2}
+    {3}
+}
+
+test union-all-of-null-then-an-array-prints-the-array {
+    SELECT NULL UNION ALL SELECT ARRAY[1] ORDER BY 1;
+}
+expect {
+    {1}
+    
+}
+
+test union-all-of-an-array-then-null-prints-the-array {
+    SELECT ARRAY[1,2] UNION ALL SELECT NULL ORDER BY 1;
+}
+expect {
+    {1,2}
+    
+}
+
+test union-all-of-null-then-a-float8-array-prints-the-output-of-the-element {
+    SELECT NULL UNION ALL SELECT ARRAY[1e20::float8] ORDER BY 1;
+}
+expect {
+    {1e+20}
+    
+}
+
+test cast-of-a-compound-subquery-column-types-the-result-by-the-cast {
+    SELECT (s.x)::float8[] FROM (SELECT ARRAY[3] AS x UNION ALL SELECT ARRAY[3]) s LIMIT 1;
+}
+expect {
+    {3}
+}

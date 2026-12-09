@@ -164,7 +164,7 @@ pub fn process_returning_clause(
                     implicit_column_name,
                     written_name: None,
                     contains_aggregates: false,
-                    values_condition_type: None,
+                    values_type: None,
                 });
             }
             ast::ResultColumn::Star => {
@@ -190,7 +190,7 @@ pub fn process_returning_clause(
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
-                        values_condition_type: None,
+                        values_type: None,
                     });
                 }
             }
@@ -334,15 +334,6 @@ pub(crate) fn emit_returning_results<'a>(
                 NoConstantOptReason::RegisterReuse,
             )?;
         }
-
-        // Decode array columns in RETURNING results (record blob -> JSON text).
-        crate::translate::result_row::emit_array_decode_for_results(
-            program,
-            result_columns,
-            table_references,
-            result_start_reg,
-            resolver,
-        )?;
 
         if let Some(buf) = returning_buffer {
             // Buffer into ephemeral table instead of yielding directly.
