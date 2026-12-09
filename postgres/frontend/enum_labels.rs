@@ -38,10 +38,33 @@ pub(crate) fn emit_enum_labels(
 ) -> Result<Vec<usize>> {
     let writer = CatalogWriter::open(program, ctx.schema, catalog::<PgEnum>())?
         .ok_or_else(|| LimboError::Corrupt(format!("the database has no {}", PgEnum::NAME)))?;
-    let typid_reg = program.alloc_register();
-    program.emit_int(user_type_oid(type_name), typid_reg);
+    let typid_reg = match change {
+        EnumLabelChange::Create { type_oid_reg, .. } => {
+            let oid = crate::oids::emit_allocate_oid(program, ctx)?;
+            // The generated pg_type array row uses the next OID.
+            crate::oids::emit_allocate_oid(program, ctx)?;
+            program.emit_insn(Insn::Copy {
+                src_reg: oid,
+                dst_reg: type_oid_reg,
+                extra_amount: 0,
+            });
+            type_oid_reg
+        }
+        _ => {
+            let reg = program.alloc_register();
+            program.emit_int(
+                user_type_oid(
+                    ctx.schema
+                        .get_type_def_unchecked(type_name)
+                        .expect("ALTER TYPE resolved the enum"),
+                ),
+                reg,
+            );
+            reg
+        }
+    };
     match change {
-        EnumLabelChange::Create { labels } => Ok(labels
+        EnumLabelChange::Create { labels, .. } => Ok(labels
             .iter()
             .enumerate()
             .map(|(position, label)| {
@@ -69,11 +92,17 @@ pub(crate) fn emit_delete_enum_labels(
     schema: &Schema,
     type_name: &str,
 ) -> Result<()> {
+    let Some(ty) = schema
+        .get_type_def_unchecked(type_name)
+        .filter(|ty| ty.enum_identity().is_some())
+    else {
+        return Ok(());
+    };
     let Some(writer) = CatalogWriter::open(program, schema, catalog::<PgEnum>())? else {
         return Ok(());
     };
     let typid_reg = program.alloc_register();
-    program.emit_int(user_type_oid(type_name), typid_reg);
+    program.emit_int(user_type_oid(ty), typid_reg);
     writer.for_each_row(program, |program, row, next| {
         emit_skip_unless_type(program, row, typid_reg, next);
         writer.delete(program, row);

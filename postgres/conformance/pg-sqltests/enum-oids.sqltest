@@ -83,3 +83,21 @@ expect {
     c
     0
 }
+
+test enum-type-oid-follows-rollback-and-recreation {
+    CREATE TYPE mood AS ENUM ('sad');
+    CREATE TABLE saved AS SELECT oid FROM pg_type WHERE typname = 'mood';
+    BEGIN;
+    DROP TYPE mood;
+    CREATE TYPE mood AS ENUM ('discarded');
+    ROLLBACK;
+    SELECT e.enumlabel FROM pg_enum e JOIN saved s ON e.enumtypid = s.oid;
+    DROP TYPE mood;
+    CREATE TYPE mood AS ENUM ('happy');
+    SELECT t.oid <> s.oid, e.enumtypid = t.oid FROM pg_type t, saved s, pg_enum e
+      WHERE t.typname = 'mood' AND e.enumlabel = 'happy';
+}
+expect {
+    sad
+    t|t
+}

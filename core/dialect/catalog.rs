@@ -554,8 +554,11 @@ pub struct CreateType<'a> {
 /// What a statement does to the labels of an enum type.
 #[derive(Debug, Clone, Copy)]
 pub enum EnumLabelChange<'a> {
-    /// `CREATE TYPE`: these labels, in this order.
-    Create { labels: &'a [&'a str] },
+    /// `CREATE TYPE`: allocate the enum OID into `type_oid_reg` and write its labels in order.
+    Create {
+        labels: &'a [&'a str],
+        type_oid_reg: usize,
+    },
     /// `ALTER TYPE ... ADD VALUE`: `label` at `position` of the labels that
     /// the type has afterwards, counting from 0.
     Add { label: &'a str, position: usize },

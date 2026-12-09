@@ -3224,8 +3224,6 @@ pub fn translate_create_type(
                     );
                 }
             }
-            let identity = identity
-                .unwrap_or_else(|| connection.get_pager().io.generate_random_number() as u64);
             let catalog = resolver.catalog.dialect.catalog();
             if catalog.provides_enum_label_ids() {
                 if let Some(label) = labels.iter().find(|label| label.id.is_some()) {
@@ -3245,21 +3243,30 @@ pub fn translate_create_type(
                 crate::types::resolve_enum_values(&labelled)?;
                 let cmd_context = CmdContext::new(connection, resolver, MAIN_DB_ID);
                 let written: Vec<&str> = labels.iter().map(|label| label.label.as_str()).collect();
-                let id_regs = catalog.emit_enum_labels(
+                let oid_reg = program.alloc_register();
+                let mut id_regs = catalog.emit_enum_labels(
                     program,
                     &cmd_context,
                     type_name,
-                    EnumLabelChange::Create { labels: &written },
+                    EnumLabelChange::Create {
+                        labels: &written,
+                        type_oid_reg: oid_reg,
+                    },
                 )?;
-                let pieces = enum_type_sql(
+                let mut pieces = enum_type_sql(
                     type_name,
                     labels.iter().enumerate().map(|(position, label)| {
                         (label.label.as_str(), EnumLabelId::Provided(position))
                     }),
-                    Some(identity),
+                    None,
                 );
+                pieces.push(TypeSqlPiece::Text(" IDENTITY ".to_owned()));
+                pieces.push(TypeSqlPiece::Id(id_regs.len()));
+                id_regs.push(oid_reg);
                 TypeText::Register(emit_type_sql(program, &pieces, &id_regs)?)
             } else {
+                let identity = identity
+                    .unwrap_or_else(|| connection.get_pager().io.generate_random_number() as u64);
                 let labels = crate::types::resolve_enum_values(labels)?;
                 let pieces = enum_type_sql(
                     type_name,

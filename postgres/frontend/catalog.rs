@@ -2342,7 +2342,7 @@ fn attribute_type_oid(
     is_strict: bool,
 ) -> i64 {
     let (element, is_enum) = match schema.get_type_def(&column.ty_str, is_strict) {
-        Some(td) if !td.is_builtin => (user_type_oid(td.stored_name()), td.enum_values().is_some()),
+        Some(td) if !td.is_builtin => (user_type_oid(td), td.enum_values().is_some()),
         _ => (sqlite_type_to_pg_oid(&column.ty_str), false),
     };
     if column.array_dimensions() == 0 {
@@ -3124,16 +3124,20 @@ pub(crate) fn pg_type_name(oid: i64) -> Option<&'static str> {
 /// pg_type row has.
 pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
     let schema = conn.current_schema();
-    let (element_oid, suffix) = if (60000..70000).contains(&oid) {
-        (oid - 10000, "[]")
-    } else {
-        (oid, "")
-    };
-    let ty = schema.type_registry().values().find(|ty| {
-        !ty.is_builtin
-            && user_type_oid(ty.stored_name()) == element_oid
-            && (suffix.is_empty() || ty.enum_values().is_some())
-    })?;
+    let (ty, suffix) = schema
+        .type_registry()
+        .values()
+        .filter(|ty| !ty.is_builtin)
+        .find_map(|ty| {
+            let element = user_type_oid(ty);
+            if oid == element {
+                Some((ty, ""))
+            } else if ty.enum_identity().is_some() && oid == enum_array_type_oid(element) {
+                Some((ty, "[]"))
+            } else {
+                None
+            }
+        })?;
     let name = quote_identifier(ty.display_name());
     Some(if type_is_visible(conn, ty) {
         format!("{name}{suffix}")
@@ -3214,7 +3218,7 @@ impl SnapshotRows for PgTypeTable {
             };
             let (typtype, typcategory, typbasetype) = if td.is_domain {
                 let base_oid = match schema.get_type_def_unchecked(td.base()) {
-                    Some(base) if !base.is_builtin => user_type_oid(base.stored_name()),
+                    Some(base) if !base.is_builtin => user_type_oid(base),
                     _ => sqlite_type_to_pg_oid(td.base()),
                 };
                 let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
@@ -3224,7 +3228,7 @@ impl SnapshotRows for PgTypeTable {
             } else {
                 ("b", "U", 0)
             };
-            let oid = user_type_oid(td.stored_name());
+            let oid = user_type_oid(td);
             let storage = type_storage(&schema, td.stored_name());
             let not_null = i64::from(td.is_domain && td.not_null);
             rows.push(vec![
@@ -3320,8 +3324,12 @@ fn enum_array_type_row(enum_name: &str, enum_oid: i64, namespace_oid: i64) -> Ve
     ]
 }
 
-pub(crate) fn user_type_oid(name: &str) -> i64 {
-    50000
+pub(crate) fn user_type_oid(ty: &TypeDef) -> i64 {
+    if let Some(identity) = ty.enum_identity() {
+        return identity as i64;
+    }
+    let name = ty.stored_name();
+    crate::oids::FIRST_GENERATED_DOMAIN_OID
         + (written_type_name(name)
             .as_bytes()
             .iter()
@@ -3330,10 +3338,9 @@ pub(crate) fn user_type_oid(name: &str) -> i64 {
 }
 
 /// The oid of the array type of the enum type whose oid is `element_oid`.
-/// The oids of the types of the schema are in 50000..60000, and these are in
-/// 60000..70000.
+/// CREATE TYPE reserves the next OID for the array while it holds the schema write lock.
 pub(crate) fn enum_array_type_oid(element_oid: i64) -> i64 {
-    element_oid + 10000
+    element_oid + 1
 }
 
 fn type_storage<'a>(schema: &'a Schema, mut name: &'a str) -> &'static str {
@@ -6425,6 +6432,38 @@ mod tests {
                     "{sql}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn enum_identity_matches_its_catalog_oid_after_reopen() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("enum-identity.db");
+        let io = Arc::new(PlatformIO::new().unwrap());
+        let mut saved_oid = None;
+        for reopen in [false, true] {
+            let db = crate::session::open_database_with_io(
+                io.clone(),
+                path.to_str().unwrap(),
+                crate::OpenFlags::default(),
+                crate::DatabaseOpts::new(),
+            )
+            .unwrap();
+            let conn = crate::Connection::connect(&db).unwrap();
+            if !reopen {
+                conn.execute("CREATE TYPE mood AS ENUM ('happy')").unwrap();
+            }
+            let rows = conn.prepare("SELECT t.oid FROM pg_type t JOIN pg_enum e ON t.oid = e.enumtypid WHERE t.typname = 'mood'").unwrap().run_collect_rows().unwrap();
+            assert_eq!(rows.len(), 1);
+            let oid = rows[0][0].as_int().unwrap() as u64;
+            let schema = conn.inner().current_schema();
+            let ty = schema
+                .type_registry()
+                .values()
+                .find(|ty| ty.display_name() == "mood")
+                .unwrap();
+            assert_eq!(ty.enum_identity(), Some(oid));
+            assert_eq!(*saved_oid.get_or_insert(oid), oid);
         }
     }
 

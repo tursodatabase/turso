@@ -23,7 +23,11 @@ pub(crate) fn regtype_oid_of_text(conn: &Arc<Connection>, text: &str) -> Result<
     let named = lookup_type_name(conn, text)?;
     let element_oid = match named.kind {
         NamedTypeKind::BuiltIn { oid, .. } => oid,
-        NamedTypeKind::Custom { key } => user_type_oid(&key),
+        NamedTypeKind::Custom { key } => user_type_oid(
+            conn.current_schema()
+                .get_type_def_unchecked(&key)
+                .expect("a resolved user type is registered"),
+        ),
         NamedTypeKind::RowOfRelation => {
             return Err(not_supported(format!(
                 "a regtype of the row type of the relation \"{}\"",

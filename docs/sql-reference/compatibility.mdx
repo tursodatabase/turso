@@ -67,6 +67,9 @@ The PostgreSQL opening functions initialize the relation catalog before returnin
 the database, including for asynchronous server opens. Relations receive stable,
 persisted OIDs when created, and column `attrelid` values identify those relations.
 
+Creating an enum allocates its type OID. The enum keeps that OID when labels
+are added or renamed. Dropping and recreating the enum gives it a new OID.
+
 `pg_catalog.pg_description` has the 3,675 built-in comments of PostgreSQL 18,
 which come from the running binary and are not stored in the database file,
 and the comments that statements wrote, which are stored in the file. `COMMENT ON`
