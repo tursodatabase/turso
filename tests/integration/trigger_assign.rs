@@ -19,6 +19,7 @@ struct AssignDialect {
     custom_types: bool,
 }
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for AssignDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false

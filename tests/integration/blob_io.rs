@@ -875,6 +875,7 @@ fn blob_boundary_read_write_sweep() {
 /// Every other table may be read by every role, as with the default dialect.
 struct SecretTableDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for SecretTableDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false

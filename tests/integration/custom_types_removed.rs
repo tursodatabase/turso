@@ -8,6 +8,7 @@ use turso_sqlite::SqliteDialect;
 
 struct CustomTypesDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for CustomTypesDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false

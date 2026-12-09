@@ -1033,6 +1033,7 @@ fn test_errors_on_zero_divisor_dialect() {
     use turso_sqlite::SqliteDialect;
 
     struct DivisionRaisesErrorDialect;
+    #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
     impl Dialect for DivisionRaisesErrorDialect {
         fn fires_triggers_in_name_order(&self) -> bool {
             false

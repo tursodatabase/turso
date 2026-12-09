@@ -10077,6 +10077,7 @@ mod tests {
         views: Vec<(String, Stmt)>,
     }
 
+    #[turso_macros::delegate(to = DialectThatCannotParse)]
     impl crate::dialect::Dialect for StoredViewsDialect {
         fn fires_triggers_in_name_order(&self) -> bool {
             false

@@ -107,6 +107,7 @@ impl turso_core::native_ext::ScalarCall for TestMax {
     }
 }
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for TestDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
@@ -238,6 +239,13 @@ impl Dialect for TestDialect {
         _body: &CreateTableBody,
     ) -> Result<String> {
         Ok(format!("/* test */ {input}"))
+    }
+
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -479,6 +487,7 @@ impl StrictTestDialect {
     const PREFIX: &'static str = "strict: ";
 }
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for StrictTestDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
@@ -577,6 +586,13 @@ impl Dialect for StrictTestDialect {
         _body: &CreateTableBody,
     ) -> Result<String> {
         Ok(format!("{}{input}", Self::PREFIX))
+    }
+
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -911,6 +927,7 @@ fn create_table_stores_dialect_formatted_sql() {
 /// not the engine — owns the function name surface of user SQL.
 struct NoFunctionsDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for NoFunctionsDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
@@ -1012,6 +1029,13 @@ impl Dialect for NoFunctionsDialect {
         ))
     }
 
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
+    }
+
     fn resolve_function(&self, _name: &str, _arg_count: usize) -> Result<Option<Func>> {
         Ok(None)
     }
@@ -1022,6 +1046,7 @@ impl Dialect for NoFunctionsDialect {
 /// dialect.
 struct ShoutingUpperDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for ShoutingUpperDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
@@ -1119,6 +1144,13 @@ impl Dialect for ShoutingUpperDialect {
         turso_core::dialect::format_table_sql(tbl_name, body)
     }
 
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
+    }
+
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         turso_core::dialect::resolve_builtin_function(name, arg_count)
     }
@@ -1167,6 +1199,7 @@ fn dialect_owns_builtin_scalar_function_behavior() {
 /// and reads a string literal next to an integer as an integer.
 struct NoMinusForTextDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for NoMinusForTextDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
@@ -1274,6 +1307,13 @@ impl Dialect for NoMinusForTextDialect {
         body: &CreateTableBody,
     ) -> Result<String> {
         turso_core::dialect::format_table_sql(tbl_name, body)
+    }
+
+    fn format_rewritten_table_sql(
+        &self,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_rewritten_table_sql(self, stmt)
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
@@ -2434,6 +2474,7 @@ fn schema_of_a_dialect_that_adds_to_the_builder_keeps_its_namespace_support() {
 /// A dialect with namespaces that overrides `schema_builder`.
 struct NamespacesAndOwnBuilderDialect;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for NamespacesAndOwnBuilderDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
@@ -2659,6 +2700,7 @@ struct DialectWithCatalog<C> {
     namespaces: bool,
 }
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
@@ -3182,6 +3224,7 @@ fn the_catalog_gets_a_new_schema_and_a_dropped_schema() {
 
 struct DialectThatKeepsNan;
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for DialectThatKeepsNan {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
@@ -3412,6 +3455,7 @@ impl Type for Labelled {
 /// A dialect with the type `labelled`, whose order is that of `ordering`.
 struct LabelledDialect(TypeOrdering);
 
+#[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for LabelledDialect {
     fn fires_triggers_in_name_order(&self) -> bool {
         false
