@@ -1842,8 +1842,8 @@ fn fire_fk_action(
             description,
         );
     }
-    // The action compares the OLD key with the child key in the stored form
-    // of the child, as the child scans of the parent-side checks do, so that
+    // The action compares the OLD key with the child key as a value of the
+    // child type, as the child scans of the parent-side checks do, so that
     // it can seek an index of the child key and needs no cast that can fail.
     // When no child value is equal to the OLD key, no child row has it.
     let no_child = program.allocate_label();
@@ -2404,10 +2404,10 @@ where
     Ok(())
 }
 
-/// The parent key of `fk_ref` in the registers from `parent_key_start`, in the
-/// stored form of the child key columns: those registers when no key column
-/// needs a conversion, or a converted copy. Jumps to `no_match` when no child
-/// key is equal to the parent key.
+/// The parent key of `fk_ref` in the registers from `parent_key_start`, as
+/// values of the types of the child key columns: those registers when no key
+/// column needs a conversion, or a converted copy. Jumps to `no_match` when no
+/// child key is equal to the parent key.
 fn parent_key_in_child_form(
     program: &mut ProgramBuilder,
     conversions: &KeyConversions,
@@ -2476,7 +2476,7 @@ pub(crate) enum KeySide {
 /// key columns have types that store equal values differently, such as a
 /// PostgreSQL date that references a timestamp (see
 /// [crate::dialect::Dialect::foreign_key_conversion]). A key value that looks
-/// for the rows of one side must have the stored form of that side.
+/// for the rows of one side must be a value of the type of that side.
 pub(crate) struct KeyConversions {
     /// For each key column up to the last one that needs a conversion, its
     /// conversion, or None. Empty when no key column needs one.
@@ -2486,7 +2486,7 @@ pub(crate) struct KeyConversions {
 /// The conversion of one key column, and the types of the parameters of an
 /// action program for that column.
 ///
-/// The OLD key is converted to the stored form of the child before the call,
+/// The OLD key is converted to a value of the child type before the call,
 /// so its parameter has the type of the child column, and the action compares
 /// two values of one type. The NEW key of ON UPDATE CASCADE has the type of
 /// the parent column, so the action assigns it to the child column with the
@@ -2614,8 +2614,8 @@ impl KeyConversions {
         Some(self.column(column)?.parent_type.clone())
     }
 
-    /// The collations that compare the child key of `fk_ref` with a key in
-    /// the stored form of the child. A converted key column holds a value of
+    /// The collations that compare the child key of `fk_ref` with a parent key
+    /// converted to the child type. A converted key column holds a value of
     /// the child type, so it compares as the child column does: a PostgreSQL
     /// bpchar ignores spaces at the end, which the text that it references
     /// does not. Any other key column compares with the collation of its
