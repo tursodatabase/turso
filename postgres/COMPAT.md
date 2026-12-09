@@ -373,12 +373,12 @@ date`, `interval + timestamp`, `interval + timestamptz`, and `timestamp - timest
 which give an interval. An untyped literal next to
 one of these is read as PostgreSQL resolves it: `timestamp + '1 day'` reads an interval and
 `timestamp - '1 day'` fails with 22007. `sum`, `avg`, `justify_days`, `justify_hours`, `justify_interval`, `make_interval` without
-named arguments, `make_timestamp`, `make_timestamptz` and `age` work. A time casts to an interval implicitly, so the operators of interval, `sum` and `avg` take a time too. Gaps: `make_timestamptz` with a time zone argument fails with 0A000, and a bare `NULL` as an argument of `make_timestamp` fails with 42P18; an interval type
+named arguments, `make_timestamp`, `make_timestamptz`, `age`, and `extract` and `date_part` of a date, timestamp, timestamptz or interval work. A time casts to an interval implicitly, so the operators of interval, `sum` and `avg` take a time too. Gaps: `make_timestamptz` with a time zone argument fails with 0A000, a bare `NULL` as an argument of `make_timestamp`, of an operator function such as `interval_pl`, or as the unit of `date_part` fails with 42P18, `extract` and `date_part` of a time fail with 0A000, and an index on `extract` or `date_part` of a timestamptz is accepted, where PostgreSQL refuses it with 42P17; an interval type
 modifier (`interval(3)`, `interval day to second`) and an interval array fail with 0A000;
-`sum` and `avg` of an interval fail with 0A000 as window functions; `extract`, `date_part` and `to_char` of an
-interval are not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column
+`sum` and `avg` of an interval fail with 0A000 as window functions; `to_char` of an
+interval is not supported; `generate_series` with an argument written as an interval or a time fails with 0A000, and a column
 of those types still runs on the stored numbers, where an interval step counts as one microsecond; the functions behind the
-operators (`interval_pl`, `timestamp_mi`) cannot be called by name; the session setting `IntervalStyle` is `postgres` only;
+operators of times (`time_pl_interval`) cannot be called by name; the session setting `IntervalStyle` is `postgres` only;
 a timestamptz plus an interval is computed in UTC; the binary format is refused.
 
 `now()`, `transaction_timestamp()` and `CURRENT_TIMESTAMP` are the time the
@@ -507,7 +507,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | Row-wise comparison | ❌ Not supported | Row constructors `(a,b) < (c,d)` fail to translate |
 | SELECT ... FOR UPDATE/SHARE | ❌ Not supported | Rejected |
 | SELECT FOR NO KEY UPDATE/SELECT FOR KEY SHARE lock modes | ❌ Not supported | Rejected |
-| interval data type | 🟡 Partial | Registered type, stored as PostgreSQL stores it; input of every `interval_in` form, the postgres output style, the comparisons and the arithmetic operators of `pg_operator`, `age`, `justify_*` and `make_interval`. No type modifier, no array, no `extract`, no `sum` or `avg` over a window; see the date and time paragraph above. |
+| interval data type | 🟡 Partial | Registered type, stored as PostgreSQL stores it; input of every `interval_in` form, the postgres output style, the comparisons and the arithmetic operators of `pg_operator`, `age`, `justify_*` and `make_interval`. No type modifier, no array, no `sum` or `avg` over a window; see the date and time paragraph above. |
 | SYSTEM_USER | ❌ Not supported | current_user, current_role and session_user are supported |
 | TABLE statement | ✅ Supported | |
 | Underscores (_) for thousands separators | ✅ Supported | |
@@ -533,7 +533,7 @@ that pair, so Turso accepts a comparison that PostgreSQL rejects.
 | DROP object IF EXISTS | ✅ Supported | TABLE, INDEX, VIEW, MATERIALIZED VIEW, TYPE, DOMAIN, SEQUENCE, SCHEMA |
 | ON COMMIT clause for CREATE TEMPORARY TABLE | ❌ Not supported | Rejected, like TEMP itself |
 | REINDEX CONCURRENTLY | ❌ Not supported | REINDEX not supported at all |
-| Stored generated columns | 🟡 Partial | GENERATED ALWAYS AS (...) STORED, including ADD COLUMN; the type of the expression is not checked against the column type at CREATE, so a mismatch fails at INSERT instead; immutability is checked against a list of known non-immutable functions, and date/time casts and functions are checked using the declared types of the columns they read; `+`, `-`, `||` and casts to text or date/time types need the type of their operands, which is known for a literal, a cast, a column of the table being created, and the result of an operator with a known type rule, so any other operand (a function result, a `CASE` or `COALESCE`, or any column in `ADD COLUMN`) is rejected as not supported (0A000); a generated column of an array type, or one whose expression reads an array column, is rejected with 42601; numeric, varchar(n), smallint, bigint, uuid, enum and other scalar types are allowed and check or convert their values; `extract` and `date_part` are not implemented; an expression that uses `->` or `->>` fails with `0A000`; `@>` and `<@` compare arrays only, so they return NULL for jsonb values |
+| Stored generated columns | 🟡 Partial | GENERATED ALWAYS AS (...) STORED, including ADD COLUMN; the type of the expression is not checked against the column type at CREATE, so a mismatch fails at INSERT instead; immutability is checked against a list of known non-immutable functions, and date/time casts and functions are checked using the declared types of the columns they read; `+`, `-`, `||` and casts to text or date/time types need the type of their operands, which is known for a literal, a cast, a column of the table being created, and the result of an operator with a known type rule, so any other operand (a function result, a `CASE` or `COALESCE`, or any column in `ADD COLUMN`) is rejected as not supported (0A000); a generated column of an array type, or one whose expression reads an array column, is rejected with 42601; numeric, varchar(n), smallint, bigint, uuid, enum and other scalar types are allowed and check or convert their values; an expression that uses `->` or `->>` fails with `0A000`; `@>` and `<@` compare arrays only, so they return NULL for jsonb values |
 | Temporal constraints | ❌ Not supported | |
 | Temporary tables (CREATE TEMP TABLE) | ❌ Not supported | Rejected (UNLOGGED is accepted and creates an ordinary table) |
 | Typed tables | ❌ Not supported | |

@@ -24,7 +24,7 @@ pub(crate) use operators::{
     register_interval_operator_functions, IntervalOperator, StoredInterval,
 };
 use output::interval_output;
-pub(crate) use output::interval_text;
+pub(crate) use output::{interval_text, Fields};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 use turso_core::ast;

@@ -4,6 +4,7 @@
 //! whether it is an aggregate.
 
 use phf::phf_map;
+use turso_pg_catalog::{PG_CATALOG_NAMESPACE as PG_CATALOG, PG_PROC};
 
 /// How the immutability of a function depends on its arguments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,9 +64,27 @@ pub fn is_system_column(name: &str) -> bool {
 }
 
 /// The built-in function called `name`, compared without regard to case.
-/// A name not in the registry is an immutable, non-set-returning function.
 pub fn pg_func(name: &str) -> Option<&'static PgFunc> {
     PG_FUNCS.get(name.to_ascii_lowercase().as_str())
+}
+
+/// How the immutability of the built-in function `name` depends on its
+/// arguments. A name that is not in the registry is immutable, unless
+/// pg_proc declares every function of that name STABLE or VOLATILE.
+pub fn immutability_of(name: &str) -> Immutability {
+    if let Some(function) = pg_func(name) {
+        return function.immutability;
+    }
+    let name = name.to_ascii_lowercase();
+    let mut declared = PG_PROC
+        .iter()
+        .filter(|row| row.pronamespace == PG_CATALOG && row.proname == name)
+        .peekable();
+    if declared.peek().is_some() && declared.all(|row| row.provolatile != 'i') {
+        Immutability::Never
+    } else {
+        Immutability::Always
+    }
 }
 
 #[rustfmt::skip]
@@ -326,32 +345,14 @@ pub fn datetime_result_type(name: &str) -> Option<&'static str> {
     })
 }
 
-/// FIXME(pg-catalog): The functions behind the operators of intervals and
-/// times, which the frontend registers under the names of their `oprcode`. A
-/// call by name has no result type, because only the operator that chooses the
-/// function gives it one, so the translator refuses it. Resolving a call by the
-/// `prorettype` of its pg_proc row replaces this.
+/// FIXME(pg-catalog): The functions behind the operators of times, which the
+/// frontend registers under the names of their `oprcode`. The type time is not
+/// supported, so the translator refuses a call by name. Resolving a call by
+/// the pg_proc row of the function replaces this.
 pub fn is_operator_function_of_time(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
-        "interval_pl"
-            | "interval_mi"
-            | "interval_um"
-            | "interval_mul"
-            | "mul_d_interval"
-            | "interval_div"
-            | "timestamp_mi"
-            | "timestamptz_mi"
-            | "timestamp_pl_interval"
-            | "timestamp_mi_interval"
-            | "interval_pl_timestamp"
-            | "timestamptz_pl_interval"
-            | "timestamptz_mi_interval"
-            | "interval_pl_timestamptz"
-            | "date_pl_interval"
-            | "date_mi_interval"
-            | "interval_pl_date"
-            | "time_pl_interval"
+        "time_pl_interval"
             | "time_mi_interval"
             | "interval_pl_time"
             | "time_mi_time"
@@ -377,6 +378,20 @@ mod tests {
         assert_eq!(func.immutability, Immutability::Never);
         assert!(!func.set_returning);
         assert_eq!(pg_func("Generate_Series"), pg_func("generate_series"));
+    }
+
+    #[test]
+    fn a_function_that_pg_proc_declares_stable_is_not_immutable() {
+        for name in [
+            "timestamptz_pl_interval",
+            "interval_pl_timestamptz",
+            "TIMESTAMPTZ_MI_INTERVAL",
+        ] {
+            assert_eq!(immutability_of(name), Immutability::Never, "{name}");
+        }
+        for name in ["timestamp_pl_interval", "interval_pl", "no_such_function"] {
+            assert_eq!(immutability_of(name), Immutability::Always, "{name}");
+        }
     }
 
     #[test]

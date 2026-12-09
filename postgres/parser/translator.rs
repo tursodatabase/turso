@@ -4,7 +4,7 @@
 // representation, handling the semantic differences between PostgreSQL and SQLite.
 
 use crate::functions::{
-    datetime_result_type, is_operator_function_of_time, is_system_column, pg_func, Immutability,
+    datetime_result_type, immutability_of, is_operator_function_of_time, is_system_column, pg_func,
 };
 use crate::names::{
     extract_key_columns, is_default_schema, is_mangled_name, is_pg_catalog, object_name,
@@ -9087,7 +9087,7 @@ fn validate_generation_expression(
                     )),
                     None => Ok(false),
                 };
-                let immutability = pg_func(&name).map_or(Immutability::Always, |f| f.immutability);
+                let immutability = immutability_of(&name);
                 if !immutability.check(call.args.len(), is_tz_arg)? {
                     return Err(not_immutable());
                 }

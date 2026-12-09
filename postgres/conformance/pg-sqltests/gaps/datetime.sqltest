@@ -479,44 +479,32 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:extract"
 test extract-epoch {
     SELECT extract(epoch FROM timestamptz '2026-08-19 13:45:56.789012+00');
 }
 expect {
     1787147156.789012
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:extract"
 test extract-dow {
     SELECT extract(dow FROM timestamptz '2026-08-19 13:45:56.789012+00');
 }
 expect {
     3
 }
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:extract"
 test extract-invalid-field {
     SELECT extract(fortnight FROM timestamptz '2026-08-19 13:45:56.789012+00');
 }
 @sqlstate 22023
 expect error {}
-@sqlstate 42883
-expect @tursopg error {}
 
-@compat-gap "function:date_part"
 test date-part-year {
     SELECT date_part('year', timestamptz '2026-08-19 13:45:56+00');
 }
 expect {
     2026
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 @compat-gap "function:timezone"
 test at-time-zone-utc {
@@ -923,24 +911,69 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-# The functions behind the operators of intervals are not callable by name:
-# only the operator gives their result a type.
-@compat-gap "function:timestamp_mi"
-test timestamp-mi-by-name {
-    SELECT timestamp_mi(timestamp '2024-01-02', timestamp '2024-01-01')::text;
+@compat-gap "function:extract"
+test extract-of-a-time {
+    SELECT extract(hour FROM time '10:20:30');
 }
 expect {
-    1 day
+    10
 }
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:interval_pl"
-test interval-pl-by-name {
-    SELECT interval_pl(interval '1 day', interval '1 day')::text;
+@compat-gap "function:date_part"
+test date-part-of-a-time {
+    SELECT date_part('hour', time '10:20:30');
 }
 expect {
-    2 days
+    10
 }
 @sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:date_part"
+test date-part-of-a-timestamptz-in-an-index {
+    CREATE TABLE t (tz timestamptz);
+    CREATE INDEX i ON t (date_part('year', tz));
+}
+@sqlstate 42P17
+expect error {}
+expect @tursopg {}
+
+@compat-gap "function:date_part"
+test date-part-of-a-null-unit {
+    SELECT date_part(NULL, date '2024-01-01') IS NULL;
+}
+expect {
+    t
+}
+@sqlstate 42P18
+expect @tursopg error {}
+
+@compat-gap "function:extract"
+test extract-of-a-bare-null {
+    SELECT extract(year FROM NULL);
+}
+@sqlstate 42725
+expect error {}
+@sqlstate 42P18
+expect @tursopg error {}
+
+@compat-gap "function:date_part"
+test date-part-of-a-bare-null {
+    SELECT date_part('year', NULL);
+}
+@sqlstate 42725
+expect error {}
+@sqlstate 42P18
+expect @tursopg error {}
+
+@compat-gap "function:interval_pl"
+test interval-pl-by-name-bare-null-argument {
+    SELECT interval_pl(NULL, interval '1 day') IS NULL;
+}
+expect {
+    t
+}
+@sqlstate 42P18
 expect @tursopg error {}

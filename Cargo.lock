@@ -7519,6 +7519,7 @@ dependencies = [
  "phf",
  "thiserror 2.0.16",
  "turso_ast",
+ "turso_pg_catalog",
 ]
 
 [[package]]

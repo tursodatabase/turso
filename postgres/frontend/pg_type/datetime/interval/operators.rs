@@ -3,6 +3,7 @@
 //! `timestamp_pl_interval`, `date_mi_interval`, `timestamp_mi` and the others.
 
 use super::super::arithmetic::date_out_of_range;
+use super::super::stored_integer;
 use super::{
     date_minus_interval, date_plus_interval, date_plus_time, interval_difference, interval_divide,
     interval_justify_days, interval_justify_hours, interval_justify_interval, interval_minus,
@@ -11,6 +12,8 @@ use super::{
     Interval,
 };
 use crate::error::sqlstate_error;
+use crate::functions::{Timestamp, Timestamptz};
+use std::marker::PhantomData;
 use turso_core::dialect::ScalarFuncContext;
 use turso_core::native_ext::{FunctionArity, ReturnType, ScalarCall, ScalarFunction, ScalarReturn};
 use turso_core::types::IOResultOr;
@@ -227,15 +230,6 @@ fn int4(value: i64) -> Result<i32> {
     })
 }
 
-fn stored_integer(value: &Value) -> Result<i64> {
-    match value {
-        Value::Numeric(Numeric::Integer(integer)) => Ok(*integer),
-        other => Err(LimboError::InternalError(format!(
-            "{other} is not an integer"
-        ))),
-    }
-}
-
 fn stored_float(value: &Value) -> Result<f64> {
     match value {
         Value::Numeric(Numeric::Float(float)) => Ok(f64::from(*float)),
@@ -260,9 +254,104 @@ impl ScalarCall for IntervalOperator {
     }
 }
 
-/// A function of `FUNCTIONS`: it gives the type interval.
-#[derive(Debug, Clone, Copy)]
-struct IntervalFunction(IntervalOperator);
+/// The type of the value that an operator function returns.
+enum OperatorResult {
+    Interval,
+    Timestamp,
+    Timestamptz,
+    Other,
+}
+
+impl IntervalOperator {
+    fn result(self) -> OperatorResult {
+        use IntervalOperator::*;
+        match self {
+            IntervalPlus
+            | IntervalMinus
+            | IntervalNegate
+            | IntervalTimesFloat
+            | FloatTimesInterval
+            | IntervalDividedByFloat
+            | TimestampMinusTimestamp
+            | TimestamptzMinusTimestamptz => OperatorResult::Interval,
+            TimestampPlusInterval
+            | TimestampMinusInterval
+            | IntervalPlusTimestamp
+            | DatePlusInterval
+            | DateMinusInterval
+            | IntervalPlusDate => OperatorResult::Timestamp,
+            TimestamptzPlusInterval | TimestamptzMinusInterval | IntervalPlusTimestamptz => {
+                OperatorResult::Timestamptz
+            }
+            TimePlusInterval | TimeMinusInterval | IntervalPlusTime | TimeMinusTime
+            | DatePlusTime | TimePlusDate | JustifyDays | JustifyHours | JustifyInterval
+            | MakeInterval => OperatorResult::Other,
+        }
+    }
+}
+
+/// An operator function that gives its result the type `O`.
+struct TypedOperator<O>(IntervalOperator, PhantomData<fn() -> O>);
+
+impl<O> Clone for TypedOperator<O> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<O> Copy for TypedOperator<O> {}
+
+impl<O> std::fmt::Debug for TypedOperator<O> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
+/// A stored result of a type that a function of `FUNCTIONS` or an operator gives.
+trait StoredResult: ScalarReturn + Sized {
+    fn of(value: Value) -> Result<Self>;
+}
+
+impl StoredResult for StoredInterval {
+    fn of(value: Value) -> Result<Self> {
+        Ok(StoredInterval(value))
+    }
+}
+
+impl StoredResult for Timestamp {
+    fn of(value: Value) -> Result<Self> {
+        stored_integer(&value).map(Timestamp)
+    }
+}
+
+impl StoredResult for Timestamptz {
+    fn of(value: Value) -> Result<Self> {
+        stored_integer(&value).map(Timestamptz)
+    }
+}
+
+impl<O: StoredResult + 'static> ScalarFunction for TypedOperator<O> {
+    type Call = Self;
+
+    fn create_call(&self) -> Result<Self::Call> {
+        Ok(*self)
+    }
+}
+
+impl<O: StoredResult + 'static> ScalarCall for TypedOperator<O> {
+    type Output = Option<O>;
+
+    fn step(
+        &mut self,
+        _context: &ScalarFuncContext<'_>,
+        args: &[Register],
+    ) -> IOResultOr<Option<O>> {
+        Ok(IOResult::Done(match self.0.call(args)? {
+            Value::Null => None,
+            value => Some(O::of(value)?),
+        }))
+    }
+}
 
 /// An interval in its stored form. Returning one gives the function the type
 /// `interval`.
@@ -276,35 +365,25 @@ impl ScalarReturn for StoredInterval {
     }
 }
 
-impl ScalarFunction for IntervalFunction {
-    type Call = Self;
-
-    fn create_call(&self) -> Result<Self::Call> {
-        Ok(*self)
-    }
-}
-
-impl ScalarCall for IntervalFunction {
-    type Output = StoredInterval;
-
-    fn step(
-        &mut self,
-        _context: &ScalarFuncContext<'_>,
-        args: &[Register],
-    ) -> IOResultOr<StoredInterval> {
-        Ok(IOResult::Done(StoredInterval(self.0.call(args)?)))
-    }
-}
-
 /// FIXME(pg-catalog): The functions are registered in the engine by name only, as those of the date operators are. pg_proc rows under PostgreSQL's oids replace this.
 pub(crate) fn register_interval_operator_functions(mut options: OpenOptions) -> OpenOptions {
     for operator in OPERATORS {
-        let function = ExternalFunc::new_native_scalar(
-            operator.function_name().to_string(),
-            operator.arity(),
-            true,
-            operator,
-        )
+        let (name, arity) = (operator.function_name().to_string(), operator.arity());
+        let function = match operator.result() {
+            OperatorResult::Interval => ExternalFunc::new_native_scalar(
+                name,
+                arity,
+                true,
+                typed::<StoredInterval>(operator),
+            ),
+            OperatorResult::Timestamp => {
+                ExternalFunc::new_native_scalar(name, arity, true, typed::<Timestamp>(operator))
+            }
+            OperatorResult::Timestamptz => {
+                ExternalFunc::new_native_scalar(name, arity, true, typed::<Timestamptz>(operator))
+            }
+            OperatorResult::Other => ExternalFunc::new_native_scalar(name, arity, true, operator),
+        }
         .expect("an operator function has a fixed number of arguments");
         options = options.extension_function(function);
     }
@@ -313,7 +392,7 @@ pub(crate) fn register_interval_operator_functions(mut options: OpenOptions) -> 
             function.function_name().to_string(),
             function.arity(),
             true,
-            IntervalFunction(function),
+            typed::<StoredInterval>(function),
         )
         .expect("an interval function has a fixed number of arguments");
         options = options.extension_function(registered);
@@ -321,18 +400,53 @@ pub(crate) fn register_interval_operator_functions(mut options: OpenOptions) -> 
     options
 }
 
+fn typed<O>(operator: IntervalOperator) -> TypedOperator<O> {
+    TypedOperator(operator, PhantomData)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_translator_refuses_every_operator_function_by_name() {
+    fn the_translator_refuses_the_operator_functions_of_time_by_name() {
+        let of_time = [
+            "time_pl_interval",
+            "time_mi_interval",
+            "interval_pl_time",
+            "time_mi_time",
+            "datetime_pl",
+            "timedate_pl",
+        ];
         for operator in OPERATORS {
-            assert!(
-                turso_pg_parser::functions::is_operator_function_of_time(operator.function_name()),
-                "{} can be called by name",
-                operator.function_name()
+            let name = operator.function_name();
+            assert_eq!(
+                turso_pg_parser::functions::is_operator_function_of_time(name),
+                of_time.contains(&name),
+                "{name} is refused by name only for time"
             );
+        }
+    }
+
+    #[test]
+    fn a_typed_function_returns_the_type_that_pg_proc_declares() {
+        for operator in OPERATORS.into_iter().chain(FUNCTIONS) {
+            let expected = match operator.result() {
+                OperatorResult::Interval => 1186,
+                OperatorResult::Timestamp => 1114,
+                OperatorResult::Timestamptz => 1184,
+                OperatorResult::Other => continue,
+            };
+            let name = operator.function_name();
+            let declared: Vec<_> = turso_pg_catalog::PG_PROC
+                .iter()
+                .filter(|row| row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE)
+                .filter(|row| row.proname == name)
+                .collect();
+            assert!(!declared.is_empty(), "{name} has a row in pg_proc");
+            for row in declared {
+                assert_eq!(row.prorettype, expected, "{name} (oid {})", row.oid);
+            }
         }
     }
 

@@ -544,6 +544,17 @@ impl<O: ScalarReturn + 'static> ScalarCall for PgScalarFunction<O> {
     }
 }
 
+/// A `numeric` in its stored form.
+pub(crate) struct StoredNumeric(pub(crate) Value);
+
+impl ScalarReturn for StoredNumeric {
+    const TYPE: Option<ReturnType> = Some(ReturnType::Custom("numeric"));
+
+    fn into_value(self) -> Value {
+        self.0
+    }
+}
+
 /// A `timestamp` value in its stored form, the microseconds since 2000-01-01.
 pub(crate) struct Timestamp(pub(crate) i64);
 

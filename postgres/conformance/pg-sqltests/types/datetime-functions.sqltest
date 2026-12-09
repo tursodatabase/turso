@@ -509,3 +509,147 @@ expect {
     1|2020-01-01 00:00:01|0|1
     1|2020-03-01 00:00:01|1|1
 }
+
+test interval-functions-by-name {
+    SELECT interval_pl(interval '1 day', interval '2 hours')::text, interval_mi(interval '1 day', interval '2 hours')::text,
+           interval_um(interval '1 day')::text, interval_mul(interval '1 day', 2.5)::text,
+           mul_d_interval(2, interval '1 day')::text, interval_div(interval '1 day', 2)::text;
+}
+expect {
+    1 day 02:00:00|1 day -02:00:00|-1 days|2 days 12:00:00|2 days|12:00:00
+}
+
+test timestamp-mi-by-name {
+    SELECT timestamp_mi(timestamp '2024-01-02', timestamp '2024-01-01')::text;
+}
+expect {
+    1 day
+}
+
+test interval-pl-by-name {
+    SELECT interval_pl(interval '1 day', interval '1 day')::text;
+}
+expect {
+    2 days
+}
+
+test timestamp-functions-by-name {
+    SELECT timestamp_pl_interval(timestamp '2026-01-31', interval '1 month')::text,
+           timestamp_mi_interval(timestamp '2026-03-31', interval '1 month')::text,
+           interval_pl_timestamp(interval '1 day', timestamp '2026-01-01')::text,
+           timestamp_mi(timestamp '2026-01-02 12:00', timestamp '2026-01-01')::text;
+}
+expect {
+    2026-02-28 00:00:00|2026-02-28 00:00:00|2026-01-02 00:00:00|1 day 12:00:00
+}
+
+test timestamptz-functions-by-name {
+    SELECT timestamptz_pl_interval(timestamptz '2026-01-31+00', interval '1 month')::text,
+           timestamptz_mi_interval(timestamptz '2026-03-31+00', interval '1 month')::text,
+           interval_pl_timestamptz(interval '1 day', timestamptz '2026-01-01+00')::text,
+           timestamptz_mi(timestamptz '2026-01-02 12:00+00', timestamptz '2026-01-01+00')::text;
+}
+expect {
+    2026-02-28 00:00:00+00|2026-02-28 00:00:00+00|2026-01-02 00:00:00+00|1 day 12:00:00
+}
+
+test date-functions-by-name {
+    SELECT date_pl_interval(date '2026-01-31', interval '1 month')::text,
+           date_mi_interval(date '2026-03-31', interval '1 day')::text,
+           interval_pl_date(interval '1 day', date '2026-01-01')::text;
+}
+expect {
+    2026-02-28 00:00:00|2026-03-30 00:00:00|2026-01-02 00:00:00
+}
+
+test operator-functions-by-name-read-untyped-literals {
+    SELECT interval_pl('1 day', '1 day')::text, timestamp_mi('2024-01-02', '2024-01-01')::text,
+           timestamp_pl_interval('2024-01-31', '1 month')::text;
+}
+expect {
+    2 days|1 day|2024-02-29 00:00:00
+}
+
+test operator-functions-by-name-cast-dates-and-timestamps {
+    SELECT timestamp_mi(date '2024-01-02', date '2024-01-01')::text,
+           timestamptz_mi(timestamp '2024-01-02', date '2024-01-01')::text,
+           timestamp_pl_interval(date '2024-01-02', interval '1 day')::text;
+}
+expect {
+    1 day|1 day|2024-01-03 00:00:00
+}
+
+test operator-function-by-name-result-is-an-interval {
+    SELECT timestamp_mi(timestamp '2026-01-02', timestamp '2026-01-01') + interval '1 day' = interval '2 days',
+           interval_pl(interval '1 day', interval '1 day') * 2 = interval '4 days';
+}
+expect {
+    t|t
+}
+
+test operator-function-by-name-result-is-a-timestamp {
+    SELECT timestamp_pl_interval(timestamp '2026-01-01', interval '1 day') - timestamp '2025-12-31' = interval '2 days';
+}
+expect {
+    t
+}
+
+test operator-function-by-name-null-argument {
+    SELECT interval_pl(NULL::interval, interval '1 day') IS NULL, timestamp_mi(timestamp '2026-01-01', NULL::timestamp) IS NULL;
+}
+expect {
+    t|t
+}
+
+test operator-function-by-name-wrong-type {
+    SELECT interval_pl(1, 2);
+}
+@sqlstate 42883
+expect error {}
+
+test operator-function-by-name-timestamptz-for-timestamp {
+    SELECT timestamp_mi(timestamptz '2026-01-02+00', timestamp '2026-01-01');
+}
+@sqlstate 42883
+expect error {}
+
+test operator-function-by-name-wrong-count {
+    SELECT interval_pl(interval '1 day');
+}
+@sqlstate 42883
+expect error {}
+
+test operator-function-by-name-columns {
+    CREATE TABLE t (a timestamp, b timestamp, d interval);
+    INSERT INTO t VALUES ('2026-01-02', '2026-01-01', '2 days'), (NULL, '2026-01-01', '1 day');
+    SELECT timestamp_mi(a, b)::text, interval_pl(d, d)::text FROM t ORDER BY d;
+}
+expect {
+    |2 days
+    1 day|4 days
+}
+
+test timestamptz-operator-functions-in-a-generated-column-are-not-immutable {
+    CREATE TABLE t (tz timestamptz, y timestamptz GENERATED ALWAYS AS (timestamptz_pl_interval(tz, interval '1 day')) STORED);
+}
+@sqlstate 42P17
+expect error {
+    generation expression is not immutable
+}
+
+test timestamp_pl_interval-in-a-generated-column {
+    CREATE TABLE t (ts timestamp, y timestamp GENERATED ALWAYS AS (timestamp_pl_interval(ts, interval '1 day')) STORED);
+    INSERT INTO t (ts) VALUES ('2026-01-01');
+    SELECT y::text FROM t;
+}
+expect {
+    2026-01-02 00:00:00
+}
+
+test interval-functions-give-an-interval {
+    SELECT (justify_days(interval '35 days') + interval '1 day')::text, (justify_hours(interval '25 hours') * 2)::text,
+           (justify_interval(interval '1 month -1 hour') - interval '1 hour')::text, (make_interval(1, 2) + interval '1 day')::text;
+}
+expect {
+    1 mon 6 days|2 days 02:00:00|29 days 22:00:00|1 year 2 mons 1 day
+}

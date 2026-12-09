@@ -63,7 +63,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "operator:timestamptz - timestamptz"
 @setup todo_schema
 test todos-average-completion-hours {
     SELECT round(avg(extract(epoch FROM completed_at - created_at) / 3600)::numeric, 2) FROM todos WHERE completed_at IS NOT NULL;
@@ -71,8 +70,6 @@ test todos-average-completion-hours {
 expect {
     39.25
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 @compat-gap "function:left"
 @setup todo_schema
