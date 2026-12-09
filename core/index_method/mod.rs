@@ -1,6 +1,7 @@
 use std::sync::{Arc, Weak};
 
 use crate::ast;
+use crate::mvcc::database::read_set::CursorReads;
 use crate::namespace::NamespaceId;
 use crate::types::IOResultOr;
 use rustc_hash::FxHashMap as HashMap;
@@ -731,6 +732,7 @@ fn promote_to_mvcc_cursor(
         root_page,
         cursor_type,
         cursor,
+        CursorReads::WholeTable,
     )?))
 }
 

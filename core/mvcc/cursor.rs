@@ -5,7 +5,7 @@ use crate::types::IOResultOr;
 use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
-use crate::mvcc::database::read_set::{CursorReadRanges, OpenRange};
+use crate::mvcc::database::read_set::{CursorReadRanges, CursorReads, OpenRange};
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
     RowKey, RowVersions, SortableIndexKey, TxSharedState,
@@ -607,13 +607,16 @@ pub enum NextRowidResult {
 }
 
 impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock, A> {
-    pub fn new(
+    /// Opens a cursor of the transaction `tx_id`. `reads` says what the transaction records
+    /// of the reads of the cursor, if it records reads.
+    pub(crate) fn new(
         db: Arc<MvStore<Clock, A>>,
         connection: &Arc<Connection>,
         tx_id: u64,
         root_page_or_table_id: i64,
         mv_cursor_type: MvccCursorType,
         btree_cursor: Box<dyn CursorTrait>,
+        reads: CursorReads,
     ) -> Result<MvccLazyCursor<Clock, A>> {
         turso_assert!(
             (&*btree_cursor as &dyn Any).is::<BTreeCursor>(),
@@ -637,7 +640,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         } else {
             db.get_table_id_from_root_page_at(root_page_or_table_id, snapshot.begin_ts)
         };
-        let read_ranges = Self::open_read_ranges(&tx_shared, table_id);
+        let read_ranges = Self::open_read_ranges(&tx_shared, table_id, reads);
         Ok(Self {
             db,
             #[cfg(any(test, injected_yields))]
@@ -672,15 +675,26 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         })
     }
 
-    /// The ranges that a new cursor of the table `table_id` records, if its transaction
-    /// records its reads.
+    /// Records the reads of a new cursor of the table `table_id` as `reads` says, if its
+    /// transaction records them, and returns the ranges that the cursor records itself.
     fn open_read_ranges(
         tx_shared: &TxSharedState,
         table_id: MVTableId,
+        reads: CursorReads,
     ) -> Option<Box<CursorReadRanges>> {
-        let check = tx_shared.read_tracking.range_check()?;
-        tx_shared.read_set.lock().cursor_opened(table_id, check);
-        Some(Box::new(CursorReadRanges::new(check)))
+        match reads {
+            CursorReads::Ranges => {
+                let check = tx_shared.read_tracking.range_check()?;
+                tx_shared.read_set.lock().cursor_opened(table_id, check);
+                Some(Box::new(CursorReadRanges::new(check)))
+            }
+            CursorReads::WholeTable => {
+                if let Some(check) = tx_shared.read_tracking.range_check() {
+                    tx_shared.read_set.lock().read_whole_table(table_id, check);
+                }
+                None
+            }
+        }
     }
 
     /// Counts the work of this cursor in `work`, the counters of the statement that opens it.
