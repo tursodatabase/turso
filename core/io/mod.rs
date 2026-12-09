@@ -761,6 +761,54 @@ impl SharedBufferData {
     }
 }
 
+/// Reads `len` bytes of `file` at `offset` and waits for the reads on `io`.
+/// A read can return fewer bytes than asked without an error (Linux returns
+/// at most 2147479552 bytes per read), so this reads again after a short
+/// read. Returns `None` when the file ends before `len` bytes.
+#[turso_macros::spec(ensures: |out| match out {
+    Ok(Some(bytes)) => bytes.len() == len,
+    Ok(None) | Err(_) => true,
+})]
+pub(crate) fn read_exact_bytes_from_file(
+    io: &dyn IO,
+    file: &dyn File,
+    offset: u64,
+    len: usize,
+) -> Result<Option<Vec<u8>>> {
+    use crate::sync::atomic::{AtomicUsize, Ordering};
+    // Limits the memory of the temporary read buffer of each read.
+    const MAX_READ_SIZE: usize = 64 * 1024 * 1024;
+    let mut bytes = Vec::with_capacity(len);
+    while bytes.len() < len {
+        let want = (len - bytes.len()).min(MAX_READ_SIZE);
+        let read_buf = Arc::new(Buffer::new_temporary(want));
+        let bytes_read = Arc::new(AtomicUsize::new(0));
+        let c = file.pread(
+            offset + bytes.len() as u64,
+            Completion::new_read(read_buf.clone(), {
+                let bytes_read = bytes_read.clone();
+                move |res| {
+                    if let Ok((_buf, count)) = res {
+                        bytes_read.store(count as usize, Ordering::Release);
+                    }
+                    None
+                }
+            }),
+        )?;
+        io.wait_for_completion(c)?;
+        let count = bytes_read.load(Ordering::Acquire);
+        turso_assert!(
+            count <= want,
+            "a read returned more bytes than its buffer holds"
+        );
+        if count == 0 {
+            return Ok(None);
+        }
+        bytes.extend_from_slice(&read_buf.as_slice()[..count]);
+    }
+    Ok(Some(bytes))
+}
+
 pub enum Buffer {
     Heap(BufferData),
     Shared(SharedBufferData),

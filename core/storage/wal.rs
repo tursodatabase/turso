@@ -5672,39 +5672,13 @@ impl WalFile {
 }
 
 #[cfg(host_shared_wal)]
-fn read_exact_bytes_from_file(
-    io: &Arc<dyn IO>,
-    file: &Arc<dyn File>,
-    offset: u64,
-    len: usize,
-) -> Result<Option<Vec<u8>>> {
-    let read_buf = Arc::new(Buffer::new_temporary(len));
-    let bytes_read = Arc::new(AtomicUsize::new(usize::MAX));
-    let c = file.pread(
-        offset,
-        Completion::new_read(read_buf.clone(), {
-            let bytes_read = bytes_read.clone();
-            Box::new(move |res| {
-                if let Ok((_buf, count)) = res {
-                    bytes_read.store(count as usize, Ordering::Release);
-                }
-                None
-            })
-        }),
-    )?;
-    io.wait_for_completion(c)?;
-    if bytes_read.load(Ordering::Acquire) != len {
-        return Ok(None);
-    }
-    Ok(Some(read_buf.as_slice()[..len].to_vec()))
-}
-
-#[cfg(host_shared_wal)]
 fn read_validated_wal_header_from_file(
     io: &Arc<dyn IO>,
     file: &Arc<dyn File>,
 ) -> Result<Option<WalHeader>> {
-    let Some(bytes) = read_exact_bytes_from_file(io, file, 0, WAL_HEADER_SIZE)? else {
+    let Some(bytes) =
+        crate::io::read_exact_bytes_from_file(io.as_ref(), file.as_ref(), 0, WAL_HEADER_SIZE)?
+    else {
         return Ok(None);
     };
     let header = WalHeader {
@@ -5804,7 +5778,9 @@ fn read_database_identity_from_file_path(
         ))) => return Ok(None),
         Err(err) => return Err(err),
     };
-    let Some(bytes) = read_exact_bytes_from_file(io, &file, 0, DatabaseHeader::SIZE)? else {
+    let Some(bytes) =
+        crate::io::read_exact_bytes_from_file(io.as_ref(), file.as_ref(), 0, DatabaseHeader::SIZE)?
+    else {
         return Ok(None);
     };
     Ok(Some(database_identity_from_header_bytes(&bytes)?))
@@ -5888,8 +5864,12 @@ fn classify_authority_snapshot_against_wal(
     }
 
     let last_frame_offset = WAL_HEADER_SIZE as u64 + (snapshot.max_frame - 1) * frame_size;
-    let Some(frame_bytes) =
-        read_exact_bytes_from_file(io, file, last_frame_offset, frame_size as usize)?
+    let Some(frame_bytes) = crate::io::read_exact_bytes_from_file(
+        io.as_ref(),
+        file.as_ref(),
+        last_frame_offset,
+        frame_size as usize,
+    )?
     else {
         return Ok(AuthoritySnapshotValidation::RebuildFromDisk(
             AuthoritySnapshotRebuildReason::LastFrameMissing,
