@@ -2099,6 +2099,87 @@ fn test_gc_keeps_finalized_tx_state_of_tx_still_in_txs() {
     );
 }
 
+/// A writer raises the commit stamp of each table that it writes to its end_ts
+/// when it reaches Preparing, before it commits. The COMMIT check of read
+/// ranges counts a Preparing writer with a lower end_ts as committed, so the
+/// stamp must already show that writer.
+#[test]
+fn test_commit_stamp_is_bumped_at_preparing() {
+    let db = MvccTestDbNoConn::new();
+    let conn = db.connect();
+    let mvcc_store = db.get_mvcc_store();
+    let written: MVTableId = (-2).into();
+    let untouched: MVTableId = (-3).into();
+
+    let tx_id = mvcc_store.begin_tx(conn.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(tx_id, generate_simple_string_row(written, 1, "1"))
+        .unwrap();
+    conn.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::CommitValidation.point(),
+    ])));
+    let mut commit = mvcc_store
+        .commit_tx(tx_id, &conn, crate::MAIN_DB_ID)
+        .unwrap();
+
+    loop {
+        match commit.step(&mvcc_store).unwrap() {
+            IOResult::IO(io) if io.is_explicit_yield() => break,
+            IOResult::IO(io) => io.wait(conn.db.io.as_ref()).unwrap(),
+            IOResult::Done(_) => panic!("commit finished without the injected yield"),
+        }
+    }
+
+    let TransactionState::Preparing(end_ts) =
+        mvcc_store.txs.get(&tx_id).unwrap().value().state.load()
+    else {
+        panic!("the writer should be Preparing");
+    };
+
+    let stamp = |table_id| {
+        mvcc_store
+            .table_commit_stamps
+            .get(table_id)
+            .load(Ordering::Acquire)
+    };
+    assert_eq!(stamp(written), end_ts);
+    assert_eq!(stamp(untouched), 0);
+
+    while let IOResult::IO(io) = commit.step(&mvcc_store).unwrap() {
+        io.wait(conn.db.io.as_ref()).unwrap();
+    }
+
+    assert_eq!(stamp(written), end_ts);
+}
+
+/// The commit stamp of a dropped table goes away with its root page, once no
+/// transaction can still read the table. So an application that creates and
+/// drops tables does not make the map of stamps grow.
+#[test]
+fn test_gc_removes_the_commit_stamp_of_a_dropped_table() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    let dropped: MVTableId = (-50).into();
+    let kept: MVTableId = (-51).into();
+
+    for (table_id, root_page) in [(dropped, 50), (kept, 51)] {
+        mvcc_store.insert_table_id_to_rootpage(table_id, Some(root_page));
+        mvcc_store.table_commit_stamps.get(table_id);
+    }
+
+    let has_stamp = |table_id| {
+        let stamps = mvcc_store.table_commit_stamps.0.read();
+        stamps.contains_key(&table_id)
+    };
+
+    mvcc_store.retire_rootpage(dropped, 7);
+    mvcc_store.gc_rootpage_entries(6);
+    assert!(has_stamp(dropped), "a transaction can still read the table");
+    mvcc_store.gc_rootpage_entries(7);
+    assert!(!has_stamp(dropped));
+    assert!(has_stamp(kept));
+}
+
 /// Test Hekaton register-and-report: speculative read increments CommitDepCounter
 /// and adds to CommitDepSet.
 #[test]

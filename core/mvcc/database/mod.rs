@@ -57,6 +57,7 @@ use crate::{turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_
 use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
+use smallvec::SmallVec;
 use std::borrow::Borrow;
 use std::collections::HashMap as StdHashMap;
 use std::fmt::Debug;
@@ -1228,6 +1229,60 @@ struct SavepointRollbackResult {
     rolledback_savepoints: Vec<Savepoint>,
     /// Deferred FK counter snapshot captured at the target named savepoint.
     deferred_fk_violations: DeferredFkViolations,
+}
+
+/// For each table and index, the end_ts of the last writer of it that reached
+/// Preparing. The COMMIT check of read ranges skips a table whose stamp is not
+/// above the begin_ts of the transaction. A stamp that is too high only makes
+/// the check walk the table. After the database opens, each stamp starts at 0,
+/// because each new begin_ts is above each replayed commit.
+#[derive(Debug, Default)]
+struct CommitStamps(RwLock<HashMap<MVTableId, Arc<AtomicU64>>>);
+
+impl CommitStamps {
+    /// The commit stamps of the tables and indexes in `table_ids`, each once.
+    fn get_all(
+        &self,
+        table_ids: impl Iterator<Item = MVTableId>,
+    ) -> SmallVec<[(MVTableId, Arc<AtomicU64>); 2]> {
+        let mut stamps: SmallVec<[(MVTableId, Arc<AtomicU64>); 2]> = SmallVec::new();
+
+        for table_id in table_ids {
+            // The writes of a row go to its table and then to its indexes, so a
+            // stamp that is there already is one of the last ones.
+            if !stamps.iter().rev().any(|(id, _)| *id == table_id) {
+                stamps.push((table_id, self.get(table_id)));
+            }
+        }
+
+        stamps
+    }
+
+    /// The commit stamp of `table_id`. A new stamp starts at 0.
+    fn get(&self, table_id: MVTableId) -> Arc<AtomicU64> {
+        // Each COMMIT comes through here, so the common case, a stamp that
+        // exists, must not take the write lock of the map.
+        if let Some(stamp) = self.0.read().get(&table_id) {
+            return stamp.clone();
+        }
+
+        self.0
+            .write()
+            .entry(table_id)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    }
+
+    /// Forgets the stamp of a table or index that no transaction can use any
+    /// more.
+    fn remove(&self, table_id: MVTableId) {
+        self.0.write().remove(&table_id);
+    }
+
+    /// Forgets all stamps. No transaction may be open.
+    fn clear(&self) {
+        self.0.write().clear();
+    }
 }
 
 /// The version chains that a transaction wrote, in the order of its first write
@@ -3535,7 +3590,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // hence we want to guard the timestamp generation by a mutex, only allow next
                 // ts to generate when the previous one is used / discarded
 
-                let write_set_is_empty = tx.write_set.lock().is_empty();
+                // Found before the clock lock, which each BEGIN and COMMIT
+                // takes.
+                let (write_set_is_empty, commit_stamps) = {
+                    let write_set = tx.write_set.lock();
+                    let table_ids = write_set.iter().map(|(id, _)| id.table_id);
+
+                    (
+                        write_set.is_empty(),
+                        mvcc_store.table_commit_stamps.get_all(table_ids),
+                    )
+                };
                 let header_write = tx.header_dirty.load(Ordering::Acquire);
                 // Read only is not only exclusive to empty write set, we could be writing the
                 // database header here.
@@ -3601,6 +3666,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     let can_commit_tx = !(exclusive_conflict || schema_conflict);
                     if can_commit_tx || read_only {
                         tx.state.store(TransactionState::Preparing(ts));
+                    }
+
+                    if can_commit_tx {
+                        // A transaction that checks its read ranges takes its
+                        // end_ts under this lock too. So each writer with a
+                        // lower end_ts has raised its stamps before that check
+                        // loads them, and a stamp only grows.
+                        for (_, stamp) in &commit_stamps {
+                            stamp.store(ts, Ordering::Release);
+                        }
                     }
                 });
                 // We allow reads from happening. Exlusive means there is a single writer.
@@ -4958,6 +5033,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// deadlock.
     last_global_header_ts: AtomicU64,
     table_id_to_last_rowid: RwLock<HashMap<MVTableId, Arc<RowidAllocator>>>,
+    table_commit_stamps: CommitStamps,
     /// Per-sequence first value not guaranteed safe to read past based only on
     /// durable/current sequence state. Active allocations can lower this.
     sequence_watermarks: Mutex<HashMap<String, i64>>,
@@ -5137,6 +5213,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             last_committed_tx_ts: AtomicU64::new(0),
             last_global_header_ts: AtomicU64::new(0),
             table_id_to_last_rowid: RwLock::new(HashMap::default()),
+            table_commit_stamps: CommitStamps::default(),
             sequence_watermarks: Mutex::new(HashMap::default()),
             sequence_allocations: Mutex::new(HashMap::default()),
             live_version_count_approx: AtomicUsize::new(0),
@@ -5261,6 +5338,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     fn remove_table_id_to_rootpage(&self, table_id: &MVTableId) {
         self.table_id_to_rootpage.remove(table_id);
         self.table_id_to_last_rowid.write().remove(table_id);
+        self.table_commit_stamps.remove(*table_id);
     }
 
     /// The current physical root page of `table_id`, if it is checkpointed and live.
@@ -5349,6 +5427,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         for key in &stale {
             self.table_id_to_rootpage.remove(key);
             self.table_id_to_last_rowid.write().remove(key);
+            self.table_commit_stamps.remove(*key);
         }
         stale.len()
     }
@@ -5461,6 +5540,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // would alias new objects after root-page reuse.
         self.table_id_to_rootpage.clear();
         self.table_id_to_last_rowid.write().clear();
+        self.table_commit_stamps.clear();
         // TODO: vacuum related code, not handling alloc errors for now
         self.insert_table_id_to_rootpage(SQLITE_SCHEMA_MVCC_TABLE_ID, Some(1));
         for root_page in root_pages {
