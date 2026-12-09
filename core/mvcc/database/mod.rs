@@ -1226,6 +1226,31 @@ struct SavepointRollbackResult {
     deferred_fk_violations: isize,
 }
 
+/// For each table and index, the highest end_ts of a writer of it that reached
+/// Preparing. The COMMIT check of read ranges skips a table whose stamp is not above
+/// the begin_ts of the transaction. A stamp only grows, and an entry is never removed:
+/// a stamp that is too high only makes the check walk the table. After the database
+/// opens, each stamp starts at 0, because each new begin_ts is above each replayed
+/// commit.
+#[derive(Debug, Default)]
+struct CommitStamps(RwLock<HashMap<MVTableId, Arc<AtomicU64>>>);
+
+impl CommitStamps {
+    /// The commit stamp of `table_id`. A new stamp starts at 0.
+    fn get(&self, table_id: MVTableId) -> Arc<AtomicU64> {
+        // The first write of a transaction to each table and index comes through here,
+        // so the common case, a stamp that exists, must not take the write lock of the map.
+        if let Some(stamp) = self.0.read().get(&table_id) {
+            return stamp.clone();
+        }
+        self.0
+            .write()
+            .entry(table_id)
+            .or_insert_with(|| Arc::new(AtomicU64::new(0)))
+            .clone()
+    }
+}
+
 /// The version chains that a transaction wrote, in the order of its first write
 /// to each chain. A chain is in the write set exactly when it has a version that
 /// the transaction created or deleted, so a writer adds a chain only when the
@@ -1233,12 +1258,18 @@ struct SavepointRollbackResult {
 #[derive(Debug)]
 struct WriteSet<A: RowVersionAllocator = TursoAllocator> {
     entries: Vec<(RowID, RowVersions<A>)>,
+    /// The commit stamp of each table and index that `entries` has a chain of, once
+    /// each. COMMIT bumps them, so it does not walk `entries` and the map of stamps. A
+    /// savepoint rollback does not remove a stamp: a stamp that is bumped too high only
+    /// makes a check of read ranges walk the table.
+    commit_stamps: Vec<(MVTableId, Arc<AtomicU64>)>,
 }
 
 impl<A: RowVersionAllocator> Default for WriteSet<A> {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            commit_stamps: Vec::new(),
         }
     }
 }
@@ -1248,11 +1279,20 @@ impl<A: RowVersionAllocator> WriteSet<A> {
         Self::default()
     }
 
+    /// Adds the chain `row_versions` of `id`. `stamps` gives the commit stamp of a table
+    /// or index that the write set does not have yet.
     #[spec(
         requires: self.entries.len() > 4096
             || !self.entries.iter().any(|(_, chain)| Arc::ptr_eq(chain, &row_versions)),
     )]
-    fn push(&mut self, id: RowID, row_versions: RowVersions<A>) {
+    fn push(&mut self, id: RowID, row_versions: RowVersions<A>, stamps: &CommitStamps) {
+        let table_id = id.table_id;
+        // Writes come in runs of one table or index, so the last stamp is the common case.
+        if self.commit_stamps.last().map(|(id, _)| *id) != Some(table_id)
+            && !self.commit_stamps.iter().any(|(id, _)| *id == table_id)
+        {
+            self.commit_stamps.push((table_id, stamps.get(table_id)));
+        }
         self.entries.push((id, row_versions));
     }
 
@@ -1397,14 +1437,15 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Adds a chain that this transaction just wrote for the first time. The caller
     /// must make sure that the chain had no version of this transaction before the
-    /// write, because the write set does not check for duplicates.
-    fn add_to_write_set(&self, id: RowID, row_versions: RowVersions<A>) {
+    /// write, because the write set does not check for duplicates. `stamps` gives the
+    /// commit stamp of a table or index that the write set does not have yet.
+    fn add_to_write_set(&self, id: RowID, row_versions: RowVersions<A>, stamps: &CommitStamps) {
         turso_assert_eq!(
             self.state,
             TransactionState::Active,
             "write set cannot be modified unless transaction is active"
         );
-        self.write_set.lock().push(id, row_versions);
+        self.write_set.lock().push(id, row_versions, stamps);
     }
 
     /// Begin a new savepoint for statement-level tracking.
@@ -3464,7 +3505,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // hence we want to guard the timestamp generation by a mutex, only allow next
                 // ts to generate when the previous one is used / discarded
 
-                let write_set_is_empty = tx.write_set.lock().is_empty();
+                // Held across the clock lock for the commit stamps. No holder of the clock
+                // lock takes the lock of a write set.
+                let write_set = tx.write_set.lock();
+                let write_set_is_empty = write_set.is_empty();
                 let header_write = tx.header_dirty.load(Ordering::Acquire);
                 // Read only is not only exclusive to empty write set, we could be writing the
                 // database header here.
@@ -3531,7 +3575,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     if can_commit_tx || read_only {
                         tx.state.store(TransactionState::Preparing(ts));
                     }
+                    if can_commit_tx {
+                        // A transaction that checks its read ranges takes its end_ts under
+                        // this lock too. So each writer with a lower end_ts has bumped its
+                        // stamps before that check loads them.
+                        bump_commit_stamps(&write_set.commit_stamps, ts);
+                    }
                 });
+                drop(write_set);
                 // We allow reads from happening. Exlusive means there is a single writer.
                 if exclusive_conflict && !read_only {
                     return Err(LimboError::WriteWriteConflict);
@@ -4866,6 +4917,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// deadlock.
     last_global_header_ts: AtomicU64,
     table_id_to_last_rowid: RwLock<HashMap<MVTableId, Arc<RowidAllocator>>>,
+    table_commit_stamps: CommitStamps,
     /// Per-sequence first value not guaranteed safe to read past based only on
     /// durable/current sequence state. Active allocations can lower this.
     sequence_watermarks: Mutex<HashMap<String, i64>>,
@@ -5045,6 +5097,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             last_committed_tx_ts: AtomicU64::new(0),
             last_global_header_ts: AtomicU64::new(0),
             table_id_to_last_rowid: RwLock::new(HashMap::default()),
+            table_commit_stamps: CommitStamps::default(),
             sequence_watermarks: Mutex::new(HashMap::default()),
             sequence_allocations: Mutex::new(HashMap::default()),
             live_version_count_approx: AtomicUsize::new(0),
@@ -5869,6 +5922,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     tx.add_to_write_set(
                         RowID::new(id.table_id, RowKey::Record(canonical_key.clone())),
                         row_versions,
+                        &self.table_commit_stamps,
                     );
                 }
                 tx.record_created_index_version((index_id, canonical_key), version_id);
@@ -5886,7 +5940,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 }
                 tx.record_created_table_version(id.clone(), version_id);
                 if !chain_in_write_set {
-                    tx.add_to_write_set(id, row_versions);
+                    tx.add_to_write_set(id, row_versions, &self.table_commit_stamps);
                 }
             }
         }
@@ -6020,7 +6074,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         drop(locked_row_versions);
                         self.bump_index_rows_epoch();
                         if !chain_in_write_set {
-                            tx.add_to_write_set(id, row_versions);
+                            tx.add_to_write_set(id, row_versions, &self.table_commit_stamps);
                         }
                         tx.record_deleted_index_version((index_id, arc_key), version_id);
                         return Ok(true);
@@ -6034,7 +6088,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     drop(locked_row_versions);
                     self.bump_index_rows_epoch();
                     if !chain_in_write_set {
-                        tx.add_to_write_set(id, row_versions);
+                        tx.add_to_write_set(id, row_versions, &self.table_commit_stamps);
                     }
                     tx.record_created_index_version((index_id, arc_key), version_id);
                     return Ok(true);
@@ -6059,7 +6113,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     drop(locked_row_versions);
                     self.bump_table_rows_epoch();
                     if !chain_in_write_set {
-                        tx.add_to_write_set(id.clone(), row_versions);
+                        tx.add_to_write_set(id.clone(), row_versions, &self.table_commit_stamps);
                     }
                     tx.record_deleted_table_version(id, version_id);
                     return Ok(true);
@@ -6082,7 +6136,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 self.bump_table_rows_epoch();
                 tx.record_created_table_version(id.clone(), version_id);
                 if !chain_in_write_set {
-                    tx.add_to_write_set(id, row_versions);
+                    tx.add_to_write_set(id, row_versions, &self.table_commit_stamps);
                 }
                 return Ok(true);
             },
@@ -11232,6 +11286,16 @@ fn is_write_write_conflict<A: ConcurrentAllocator>(
         // our snapshot does not conflict; one committed after our snapshot does.
         Some(TxTimestampOrID::Timestamp(end_ts)) => end_ts > tx.begin_ts,
         None => false,
+    }
+}
+
+/// Raises each commit stamp of `stamps`, the stamps of the tables and indexes that a writer
+/// wrote, to `end_ts`, the end_ts of the writer, which reaches Preparing. The caller holds
+/// the clock lock.
+#[spec(ensures: stamps.iter().all(|(_, stamp)| stamp.load(Ordering::Acquire) >= end_ts))]
+fn bump_commit_stamps(stamps: &[(MVTableId, Arc<AtomicU64>)], end_ts: u64) {
+    for (_, stamp) in stamps {
+        stamp.fetch_max(end_ts, Ordering::Release);
     }
 }
 
