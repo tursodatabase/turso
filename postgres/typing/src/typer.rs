@@ -155,6 +155,27 @@ impl Typer<'_> {
                 let expr = ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(operand));
                 Ok((expr, self.builtin("bool")?))
             }
+            // A DistinctExpr (make_distinct_op in parse_oper.c) runs the `=`
+            // of the operand types, and is true when both operands are NULL.
+            // The engine's IS is its `=` with the same rule for NULL, so it
+            // gives the same result when that `=` is the engine's `=`.
+            ast::Expr::Binary(left, op @ (ast::Operator::Is | ast::Operator::IsNot), right) => {
+                let (left, left_type) = self.typed(left)?;
+                let (right, right_type) = self.typed(right)?;
+                let equals = self
+                    .catalog
+                    .operator("=", Some(left_type.id.0), right_type.id.0)
+                    .ok_or(Unsupported::NoExactOperator {
+                        name: "=",
+                        left: Some(left_type.id.0),
+                        right: right_type.id.0,
+                    })?;
+                if self.catalog.comparison(equals.oid) != Some(ast::Operator::Equals) {
+                    return Err(Unsupported::NotImplemented);
+                }
+                let expr = ast::Expr::Binary(Box::new(left), *op, Box::new(right));
+                Ok((expr, self.builtin("bool")?))
+            }
             ast::Expr::Binary(left, op, right) => {
                 let name = binary_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
                 let left = self.typed(left)?;

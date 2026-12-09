@@ -44,3 +44,22 @@ expect {
     2|false
     3|false
 }
+
+# IS [NOT] DISTINCT FROM of integers of different types, with NULL on one or
+# both sides.
+@setup tables
+test is-distinct-from-of-integers {
+    SELECT a.id, b.id,
+        (a.id IS DISTINCT FROM b.id::int8)::text,
+        (a.id::int2 IS NOT DISTINCT FROM b.id)::text
+    FROM (VALUES (1), (NULL::int4)) AS a(id), (VALUES (1), (2), (NULL::int4)) AS b(id)
+    ORDER BY a.id NULLS LAST, b.id NULLS LAST;
+}
+expect {
+    1|1|false|true
+    1|2|true|false
+    1||true|false
+    |1|true|false
+    |2|true|false
+    ||false|true
+}

@@ -669,9 +669,11 @@ pub(crate) fn expr_dialect_type(
         | Expr::NotNull(_)
         | Expr::BooleanTest { .. }
         | Expr::Unary(ast::UnaryOperator::Not, _)
-        | Expr::Binary(_, ast::Operator::And | ast::Operator::Or, _) => {
-            resolver.catalog.dialect.typing().boolean()
-        }
+        | Expr::Binary(
+            _,
+            ast::Operator::And | ast::Operator::Or | ast::Operator::Is | ast::Operator::IsNot,
+            _,
+        ) => resolver.catalog.dialect.typing().boolean(),
         _ => None,
     }
 }

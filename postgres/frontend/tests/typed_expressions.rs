@@ -326,6 +326,7 @@ fn strict_typing_runs_null_tests_and_bool_exprs() {
         "SELECT n FROM t WHERE n + 1 IS NOT NULL",
         "SELECT n FROM t WHERE NOT (n < 2)",
         "SELECT n FROM t WHERE n > 1 AND n < 5 OR n IS NULL",
+        "SELECT n FROM t WHERE n IS DISTINCT FROM 2",
     ] {
         strict
             .execute(sql)
@@ -373,6 +374,7 @@ fn null_tests_and_bool_exprs_give_a_boolean_column() {
         "SELECT n IS NULL FROM t",
         "SELECT NOT (n < 2) FROM t",
         "SELECT n > 1 AND n + 1 IS NOT NULL FROM t",
+        "SELECT n IS NOT DISTINCT FROM 2 FROM t",
     ] {
         let statement = conn.prepare(sql).unwrap();
         let info = statement.get_column_type_info(0).unwrap().unwrap();

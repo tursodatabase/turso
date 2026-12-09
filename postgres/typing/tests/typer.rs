@@ -266,3 +266,33 @@ fn a_null_test_and_a_bool_expr_keep_their_nodes() {
 fn a_bool_expr_of_a_non_boolean_argument_is_unsupported() {
     assert_eq!(typed(not(column(0)), &[INT4]), Err(Unsupported::NotBoolean));
 }
+
+/// IS NOT DISTINCT FROM (the binary IS) of two integers runs the engine's
+/// IS, because the `=` of integer_ops is the engine's `=`. It gives boolean.
+#[test]
+fn is_distinct_from_of_integers_keeps_its_node() {
+    let (expr, ty_of) = typed(compare(column(0), ast::Operator::Is, number("2")), &[INT8]).unwrap();
+    assert_eq!(ty_of, ty(16));
+    assert_eq!(
+        expr,
+        compare(column(0), ast::Operator::Is, typed_const("2", INT4))
+    );
+}
+
+/// A boolean test (IS TRUE, IS UNKNOWN) takes a boolean argument.
+#[test]
+fn a_boolean_test_takes_a_boolean() {
+    let test = |value| ast::Expr::BooleanTest {
+        expr: Box::new(column(0)),
+        not: false,
+        value,
+    };
+    assert_eq!(
+        typed(test(ast::TruthValue::Unknown), &[16]),
+        Ok((test(ast::TruthValue::Unknown), ty(16)))
+    );
+    assert_eq!(
+        typed(test(ast::TruthValue::True), &[INT4]),
+        Err(Unsupported::NotBoolean)
+    );
+}
