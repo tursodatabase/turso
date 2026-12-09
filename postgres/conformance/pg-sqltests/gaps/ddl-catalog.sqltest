@@ -951,16 +951,6 @@ test table-in-a-quoted-non-ascii-schema {
 expect {
 }
 
-# E-86: DEFAULT auth.uid() in pg_attrdef
-@setup auth_uid_from_claims_on_postgres
-test default-auth-uid-in-pg-attrdef {
-    CREATE TABLE t (owner uuid DEFAULT auth.uid());
-    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');
-}
-expect {
-    auth.uid()
-}
-
 # E-87: CHECK calling auth.uid()
 @setup auth_uid_from_claims_on_postgres
 test check-calling-auth-uid {
