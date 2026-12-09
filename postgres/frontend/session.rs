@@ -1475,6 +1475,15 @@ impl DeferredOperation {
                         }
                         vec![ast_statement(sql_functions::create_statement(conn, stmt)?)]
                     }
+                    FrontendStmt::DropFunction(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        sql_functions::drop_statement(conn, stmt)?
+                            .map(ast_statement)
+                            .into_iter()
+                            .collect()
+                    }
                     FrontendStmt::CopyFrom(stmt) => {
                         *active = Some(crate::Statement::new(prepare_copy_columns(
                             conn,
@@ -2342,6 +2351,7 @@ fn try_prepare_special(
         | FrontendStmt::DropSchema(_)
         | FrontendStmt::DropRelations(_)
         | FrontendStmt::CreateFunction(_)
+        | FrontendStmt::DropFunction(_)
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
@@ -2467,6 +2477,8 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
                 stmt.schema.as_deref(),
             )?),
         ),
+        // Who may drop a function is decided when the function is found.
+        FrontendStmt::DropFunction(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))
         }

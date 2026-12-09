@@ -20,9 +20,12 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
 use turso_core::{
-    CatalogApply, CmdContext, CreateFunction, Insn, LimboError, Numeric, ProgramBuilder, Value,
+    CatalogApply, CmdContext, CreateFunction, DropFunction, Insn, LimboError, Numeric,
+    ProgramBuilder, Value,
 };
-use turso_pg_parser::sqlstate::{SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_READ_ONLY_SQL_TRANSACTION};
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_DUPLICATE_FUNCTION, SQLSTATE_READ_ONLY_SQL_TRANSACTION, SQLSTATE_UNDEFINED_FUNCTION,
+};
 
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
@@ -255,6 +258,44 @@ pub(crate) fn emit_create_function(
             Ok(())
         }
     }
+}
+
+/// Emits the bytecode that deletes the functions of `DROP FUNCTION`. Fails
+/// for a function that does not exist, unless `IF EXISTS` skips it. The
+/// frontend looks each function up and writes the types of its parameters
+/// into the statement, so each function of the statement has them.
+#[turso_macros::spec(
+    requires: drop.functions.iter().all(|signature| signature.argument_types.is_some())
+)]
+pub(crate) fn emit_drop_function(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    drop: &DropFunction<'_>,
+) -> turso_core::Result<()> {
+    let mut oids = Vec::new();
+    for signature in drop.functions {
+        let namespace = function_namespace(ctx.connection, &signature.name)?;
+        let name = signature.name.name.as_str();
+        let argument_count = signature
+            .argument_types
+            .as_ref()
+            .expect("the frontend writes the parameter types of each function that it drops")
+            .len();
+        let function = schema_state(ctx.schema)
+            .and_then(|state| state.functions.get(namespace, name, argument_count));
+        match function {
+            Some(function) => oids.push(function.oid),
+            None if drop.if_exists => {}
+            None => {
+                return Err(sqlstate_error(
+                    SQLSTATE_UNDEFINED_FUNCTION,
+                    format!("function {name} does not exist"),
+                    None,
+                ))
+            }
+        }
+    }
+    emit_delete_functions(program, ctx.schema, &oids)
 }
 
 /// Emits the bytecode that deletes the functions of schema `namespace`,

@@ -11074,6 +11074,7 @@ pub enum FrontendStmt {
     DropSchema(PgDropSchemaStmt),
     DropRelations(PgDropRelationsStmt),
     CreateFunction(Box<PgCreateFunctionStmt>),
+    DropFunction(PgDropFunctionStmt),
     RefreshMatview(PgRefreshMatviewStmt),
     CommentOn(PgCommentOnStmt),
     Grant(PgGrantStmt),
@@ -11118,6 +11119,9 @@ pub fn frontend_stmt(
     }
     if let Some(stmt) = try_extract_drop_schema(parse_result) {
         return Ok(Some(FrontendStmt::DropSchema(stmt)));
+    }
+    if let Some(stmt) = try_extract_drop_function(parse_result)? {
+        return Ok(Some(FrontendStmt::DropFunction(stmt)));
     }
     if let Some(stmt) = try_extract_drop_relations(parse_result) {
         return Ok(Some(FrontendStmt::DropRelations(stmt)));
@@ -11435,6 +11439,89 @@ fn function_source(option: &pg_query::protobuf::DefElem) -> Result<String, Parse
         }] => Ok(source.sval.clone()),
         _ => Err(ParseError::not_supported("a function in an object file")),
     }
+}
+
+/// A DROP FUNCTION statement.
+#[derive(Debug, Clone)]
+pub struct PgDropFunctionStmt {
+    pub functions: Vec<PgFunctionTarget>,
+    pub if_exists: bool,
+    pub cascade: bool,
+}
+
+/// A function that DROP FUNCTION or COMMENT ON FUNCTION names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgFunctionTarget {
+    /// The schema the statement names, None when it names none.
+    pub schema: Option<String>,
+    pub name: String,
+    /// The types of the arguments the statement lists, as it names them,
+    /// None when it has no list, as in `DROP FUNCTION f`.
+    pub argument_types: Option<Vec<String>>,
+}
+
+/// Extracts a DROP FUNCTION statement.
+pub fn try_extract_drop_function(
+    parse_result: &ParseResult,
+) -> Result<Option<PgDropFunctionStmt>, ParseError> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::ObjectType;
+
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::DropStmt(drop), ..)) = nodes.first() else {
+        return Ok(None);
+    };
+    if ObjectType::try_from(drop.remove_type) != Ok(ObjectType::ObjectFunction) {
+        return Ok(None);
+    }
+    let functions = drop
+        .objects
+        .iter()
+        .map(|object| {
+            let Some(Node::ObjectWithArgs(function)) = &object.node else {
+                return Err(ParseError::internal_error("expected a function name"));
+            };
+            function_target(function)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(PgDropFunctionStmt {
+        functions,
+        if_exists: drop.missing_ok,
+        cascade: drop.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32,
+    }))
+}
+
+/// The function that `function` names in DROP FUNCTION or COMMENT ON
+/// FUNCTION.
+fn function_target(
+    function: &pg_query::protobuf::ObjectWithArgs,
+) -> Result<PgFunctionTarget, ParseError> {
+    use pg_query::protobuf::node::Node;
+
+    let (schema, name) = match extract_key_columns(&function.objname)?.as_slice() {
+        [name] => (None, name.clone()),
+        [schema, name] => (Some(schema.clone()), name.clone()),
+        _ => return Err(ParseError::not_supported("a function name with a database")),
+    };
+    let argument_types = if function.args_unspecified {
+        None
+    } else {
+        Some(
+            function
+                .objargs
+                .iter()
+                .map(|argument| match &argument.node {
+                    Some(Node::TypeName(type_name)) => written_type_name(type_name),
+                    _ => Err(ParseError::internal_error("expected a type name")),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    };
+    Ok(PgFunctionTarget {
+        schema,
+        name,
+        argument_types,
+    })
 }
 
 /// The name of the type `type_name` of a function's signature as the
@@ -12400,6 +12487,7 @@ mod tests {
                 FrontendStmt::DropSchema(_) => "drop schema",
                 FrontendStmt::DropRelations(_) => "drop relations",
                 FrontendStmt::CreateFunction(_) => "create function",
+                FrontendStmt::DropFunction(_) => "drop function",
                 FrontendStmt::RefreshMatview(_) => "refresh matview",
                 FrontendStmt::CommentOn(_) => "comment on",
                 FrontendStmt::Grant(_) => "grant",
@@ -12425,6 +12513,7 @@ mod tests {
                 "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
                 "create function",
             ),
+            ("DROP FUNCTION IF EXISTS app.f(int)", "drop function"),
             ("REFRESH MATERIALIZED VIEW mv", "refresh matview"),
             ("COMMENT ON TABLE t IS 'x'", "comment on"),
             ("GRANT SELECT ON t TO alice", "grant"),
