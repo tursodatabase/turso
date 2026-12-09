@@ -249,12 +249,12 @@ fn start_of_day(tm: &mut Tm) {
 }
 
 /// The day of the week of a Julian day, 0 for Sunday.
-fn weekday(julian: i32) -> i32 {
+pub(super) fn weekday(julian: i32) -> i32 {
     (julian + 1).rem_euclid(7)
 }
 
 /// `date2isoweek`: the ISO 8601 week of a date.
-fn iso_week(year: i32, mon: i32, mday: i32) -> i32 {
+pub(super) fn iso_week(year: i32, mon: i32, mday: i32) -> i32 {
     let day = date2j(year, mon, mday);
     let mut day4 = date2j(year, 1, 4);
     let mut day0 = weekday(day4 - 1);
