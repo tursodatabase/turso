@@ -777,7 +777,6 @@ pub trait Wal: Debug + Send + Sync {
     ) -> Result<Option<Completion>>;
     fn publish_backfill(&self, max_frame: u64);
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion>;
-    fn is_syncing(&self) -> bool;
     /// Whether the WAL file is dirty: frames were appended that no successful
     /// WAL fsync has covered yet. A dirty WAL owes an fsync before a commit
     /// may be reported durable, even when the committer itself has no dirty
@@ -800,7 +799,6 @@ pub trait Wal: Debug + Send + Sync {
     /// whose btree page was materialized past a pinned reader's frame is invisible in that
     /// reader's snapshot, so its version-store copy must be retained).
     fn min_pinned_read_frame(&self) -> Option<u64>;
-    fn get_min_frame(&self) -> u64;
     /// The shared backfill boundary: WAL frames at or below this are durably copied into the DB
     /// file, so a version materialized there is reachable by EVERY snapshot (including a db-file
     /// reader pinned at the boundary). Used as the passive-checkpoint version-store GC floor.
@@ -813,11 +811,6 @@ pub trait Wal: Debug + Send + Sync {
     fn changed_pages_after(&self, frame_watermark: u64) -> Result<Vec<u32>>;
 
     fn set_io_context(&self, ctx: IOContext);
-
-    /// Update the max frame to the current shared max frame.
-    /// Currently this is only used for MVCC as it takes care of write conflicts on its own.
-    /// This should't be used with regular WAL mode.
-    fn update_max_frame(&self);
 
     /// Truncate WAL file to zero and sync it. This is called AFTER the DB file has been
     /// synced during TRUNCATE checkpoint mode, ensuring data durability.
@@ -4319,11 +4312,6 @@ impl Wal for WalFile {
         Ok(c)
     }
 
-    // Currently used for assertion purposes
-    fn is_syncing(&self) -> bool {
-        self.syncing.load(Ordering::Acquire)
-    }
-
     fn is_dirty(&self) -> bool {
         self.dirty.load(Ordering::Acquire)
     }
@@ -4353,10 +4341,6 @@ impl Wal for WalFile {
 
     fn min_pinned_read_frame(&self) -> Option<u64> {
         self.coordination.min_pinned_read_frame()
-    }
-
-    fn get_min_frame(&self) -> u64 {
-        self.min_frame.load(Ordering::Acquire)
     }
 
     fn backfill_frame(&self) -> u64 {
@@ -4931,11 +4915,6 @@ impl Wal for WalFile {
 
     fn set_io_context(&self, ctx: IOContext) {
         *self.io_ctx.write() = ctx;
-    }
-
-    fn update_max_frame(&self) {
-        let new_max_frame = self.load_coordination_snapshot().max_frame;
-        self.max_frame.store(new_max_frame, Ordering::Release);
     }
 
     fn truncate_wal(
