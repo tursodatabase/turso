@@ -108,8 +108,12 @@ pub fn translate(
                 query_mode,
                 schema.ident_rules(),
                 capture_data_changes_info,
-                // These options will be extended whithin each translate program
-                ProgramBuilderOpts::new(1, 32, 2),
+                // The translation of each statement extends these options.
+                // Room for 16 labels, because the list of labels of a simple
+                // INSERT grew two times from room for 2. The builder drops the
+                // list when it builds the program, so the program does not keep
+                // this room.
+                ProgramBuilderOpts::new(1, 32, 16),
             )
         })?;
     program.set_mvcc_enabled(connection.mvcc_enabled());
@@ -271,12 +275,20 @@ pub fn translate_inner(
     // action is compiled into a program of its own with the resolver of the
     // statement that fires it. So the same number can name a subquery of
     // each, and the statement's row-value and IN subqueries are set aside while
-    // another statement is compiled.
-    let callers_row_value_subqueries = std::mem::take(&mut resolver.row_value_subqueries);
-    let callers_in_subquery_column_types = std::mem::take(&mut resolver.in_subquery_column_types);
+    // another statement is compiled. Only such a subprogram has a caller. The
+    // resolver of each other statement is new and has nothing to set aside,
+    // and a set-aside for it allocates two empty maps for each prepare.
+    let callers_subqueries = program.flags.is_subprogram().then(|| {
+        (
+            std::mem::take(&mut resolver.row_value_subqueries),
+            std::mem::take(&mut resolver.in_subquery_column_types),
+        )
+    });
     let result = translate_statement(stmt, resolver, program, connection, input, root);
-    resolver.row_value_subqueries = callers_row_value_subqueries;
-    resolver.in_subquery_column_types = callers_in_subquery_column_types;
+    if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
+        resolver.row_value_subqueries = row_value_subqueries;
+        resolver.in_subquery_column_types = in_subquery_column_types;
+    }
     result
 }
 

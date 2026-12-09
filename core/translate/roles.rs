@@ -396,17 +396,19 @@ pub(crate) fn check_sequence_read(
 
 /// Fails if the statement is compiled for a role that does not have
 /// `privilege` on relation `name` of `namespace`, a table, view or
-/// materialized view, which `object` names in the error. Inside a view, the
-/// view's owner is the reader, as in PostgreSQL, so a view shows its readers
-/// the tables its owner may read. Relations outside the main database, temp
-/// among them, have no privileges, and everyone uses them.
+/// materialized view, which the result of `object` names in the error. The
+/// check calls `object` only when it fails, so that the usual case does not
+/// allocate the name. Inside a view, the view's owner is the reader, as in
+/// PostgreSQL, so a view shows its readers the tables that its owner can read.
+/// Relations outside the main database, temp among them, have no privileges,
+/// and everyone uses them.
 pub(crate) fn check_privilege(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     namespace: NamespaceRef,
     name: &str,
     privilege: ast::Privilege,
-    object: Object,
+    object: impl FnOnce() -> Object,
 ) -> Result<()> {
     if !resolver.role_is_not_superuser || namespace.database_id != MAIN_DB_ID {
         return Ok(());
@@ -426,7 +428,8 @@ pub(crate) fn check_privilege(
         _ => Action::Write,
     };
     Err(permission_denied(PermissionDenied::privilege(
-        action, object,
+        action,
+        object(),
     )))
 }
 
@@ -442,7 +445,7 @@ pub(crate) fn check_write_privileges(
     reads_columns: bool,
 ) -> Result<()> {
     let object = || Object::Table(name.to_string());
-    check_privilege(resolver, connection, namespace, name, privilege, object())?;
+    check_privilege(resolver, connection, namespace, name, privilege, object)?;
     if reads_columns {
         check_privilege(
             resolver,
@@ -450,7 +453,7 @@ pub(crate) fn check_write_privileges(
             namespace,
             name,
             ast::Privilege::Select,
-            object(),
+            object,
         )?;
     }
     Ok(())
@@ -475,7 +478,7 @@ pub(crate) fn hide_constraint_values_from_role_without_select(
         namespace,
         name,
         ast::Privilege::Select,
-        Object::Table(name.to_string()),
+        || Object::Table(name.to_string()),
     )
     .is_ok();
     if !may_read {

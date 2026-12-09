@@ -3729,6 +3729,9 @@ impl BTreeCursor {
             .overflow_cells
             .pop()
             .expect("overflow cell should be present");
+        // The list is empty now. Free it, so that the old leaf does not keep
+        // its capacity while it stays in the page cache.
+        old_rightmost_leaf_contents.clear_overflow_cells();
         turso_assert!(
             overflow_cell.index == old_rightmost_leaf_contents.cell_count(),
             "overflow cell must be the last cell in the leaf"
@@ -4154,7 +4157,7 @@ impl BTreeCursor {
                                 "clearing overflow cells from parent cell_idx={}",
                                 cell_idx
                             );
-                            parent_contents.overflow_cells.clear();
+                            parent_contents.clear_overflow_cells();
                         } else {
                             // grep for 'OVERFLOW CELL ADJUSTMENT' for explanation.
                             // here we can subtract overflow_cells.len() every time, because we are iterating right-to-left,
@@ -4979,7 +4982,7 @@ impl BTreeCursor {
                                 page.get().id(),
                                 page_contents.cell_count()
                             );
-                            page_contents.overflow_cells.clear();
+                            page_contents.clear_overflow_cells();
 
                             done[page_idx] = true;
                         }
@@ -5627,7 +5630,7 @@ impl BTreeCursor {
             &mut child_contents.overflow_cells,
             &mut root_contents.overflow_cells,
         );
-        root_contents.overflow_cells.clear();
+        root_contents.clear_overflow_cells();
 
         // 2. Modify root
         let new_root_page_type = match root_contents.page_type()? {
@@ -5643,7 +5646,7 @@ impl BTreeCursor {
         root_contents.write_first_freeblock(0);
 
         root_contents.write_fragmented_bytes_count(0);
-        root_contents.overflow_cells.clear();
+        root_contents.clear_overflow_cells();
         self.root_page = root.get().id() as i64;
         self.stack.clear();
         self.stack.push(root)?;
@@ -6885,7 +6888,7 @@ impl BTreeCursor {
         }
 
         for page in self.stack.stack.iter().flatten() {
-            page.get().overflow_cells.clear();
+            page.get().clear_overflow_cells();
         }
 
         // Insert/overwrite can stage overflow cells before balance_info is populated.
@@ -6894,7 +6897,7 @@ impl BTreeCursor {
         match &self.state {
             CursorState::Write(WriteState::Insert { page, .. })
             | CursorState::Write(WriteState::Overwrite { page, .. }) => {
-                page.get().overflow_cells.clear();
+                page.get().clear_overflow_cells();
             }
             CursorState::Write(WriteState::Start)
             | CursorState::Write(WriteState::Balancing)
@@ -6906,7 +6909,7 @@ impl BTreeCursor {
 
         if let Some(balance_info) = &self.balance_state.balance_info {
             for page in balance_info.pages_to_balance.iter().flatten() {
-                page.get().overflow_cells.clear();
+                page.get().clear_overflow_cells();
             }
         }
 
@@ -6920,7 +6923,7 @@ impl BTreeCursor {
             }
             | BalanceSubState::NonRootDoBalancingFinish { context } => {
                 for page in context.pages_to_balance_new.iter().flatten() {
-                    page.get().overflow_cells.clear();
+                    page.get().clear_overflow_cells();
                 }
             }
             BalanceSubState::Start

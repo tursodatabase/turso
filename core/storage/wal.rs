@@ -5000,7 +5000,11 @@ impl WalFile {
                 max_frame: 0,
                 current_page: 0,
                 pages_to_checkpoint: Vec::new(),
-                inflight_reads: Vec::with_capacity(MAX_INFLIGHT_READS),
+                // Each connection has its own WalFile, and most connections
+                // never run a checkpoint that reads frames from the WAL. Thus
+                // the list grows when the first read is issued, and does not
+                // reserve MAX_INFLIGHT_READS entries for each connection.
+                inflight_reads: Vec::new(),
             }),
             buffer_pool,
             checkpoint_seq: AtomicU32::new(0),

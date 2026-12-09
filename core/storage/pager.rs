@@ -256,6 +256,13 @@ mod page_inner {
 }
 
 impl PageInner {
+    /// Removes the overflow cells and frees their list. Without this, a page
+    /// in the cache keeps the capacity of the list after a balance, and most
+    /// pages never get an overflow cell again.
+    pub fn clear_overflow_cells(&mut self) {
+        self.overflow_cells = crate::alloc::vec![];
+    }
+
     /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn read_u8(&self, pos: usize) -> u8 {
@@ -5909,7 +5916,7 @@ impl Pager {
                         }
                         None => return_if_io!(self.read_page(page_id as i64)),
                     };
-                    page.get().overflow_cells.clear();
+                    page.get().clear_overflow_cells();
                     header.freelist_pages = (header.freelist_pages.get() + 1).into();
 
                     let trunk_page_id = header.freelist_trunk_page.get();

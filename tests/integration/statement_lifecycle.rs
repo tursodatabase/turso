@@ -193,7 +193,7 @@ fn fail_rolls_back_base_rows_when_index_method_preparation_fails() {
         Arc::new(SqliteDialect),
     )
     .unwrap();
-    db.builtin_syms.write().index_methods.insert(
+    std::sync::Arc::make_mut(&mut db.builtin_syms.write().index_methods).insert(
         "failing_prepare".to_string(),
         Arc::new(FailingPrepareIndexMethod),
     );
@@ -2671,7 +2671,7 @@ unsafe extern "C" fn keepalive_finalize(
 }
 
 fn register_keepalive_aggregate(conn: &Arc<Connection>) {
-    conn.syms.write().functions.insert(
+    std::sync::Arc::make_mut(&mut conn.syms.write().functions).insert(
         "keepalive_agg".to_string(),
         Arc::new(
             turso_core::function::ExternalFunc::new_aggregate(

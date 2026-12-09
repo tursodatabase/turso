@@ -86,14 +86,13 @@ impl NativeExtensions {
     pub(crate) fn register(&self, db: &Database) -> Result<()> {
         let mut syms = db.builtin_syms.write();
         for function in &self.functions {
-            syms.functions
-                .insert(function.name.clone(), function.clone());
+            Arc::make_mut(&mut syms.functions).insert(function.name.clone(), function.clone());
         }
         for (id, function) in &self.functions_by_id {
-            syms.functions_by_id.insert(*id, function.clone());
+            Arc::make_mut(&mut syms.functions_by_id).insert(*id, function.clone());
         }
         for (name, module) in &self.modules {
-            syms.vtab_modules.insert(name.clone(), module.clone());
+            Arc::make_mut(&mut syms.vtab_modules).insert(name.clone(), module.clone());
             if module.module_kind == VTabKind::TableValuedFunction {
                 db.register_virtual_table(crate::vtab::VirtualTable::function(
                     db.dialect().as_ref(),
@@ -104,7 +103,10 @@ impl NativeExtensions {
         }
         for (name, module) in &self.overlays {
             let overlay = crate::vtab::VirtualTable::overlay(db.dialect().as_ref(), name, module)?;
-            if syms.table_overlays.insert(name.clone(), overlay).is_some() {
+            if Arc::make_mut(&mut syms.table_overlays)
+                .insert(name.clone(), overlay)
+                .is_some()
+            {
                 return Err(crate::LimboError::InvalidArgument(format!(
                     "the table {name} has two overlays"
                 )));

@@ -1565,7 +1565,7 @@ pub fn op_vcreate(
         &conn.syms.read(),
     )?;
     {
-        conn.syms.write().vtabs.insert(table_name, table);
+        Arc::make_mut(&mut conn.syms.write().vtabs).insert(table_name, table);
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
@@ -1785,7 +1785,7 @@ pub fn op_vdestroy(
     load_insn!(VDestroy { db: _, table_name }, insn);
     let conn = connection.clone();
     {
-        let Some(vtab) = conn.syms.write().vtabs.remove(table_name) else {
+        let Some(vtab) = Arc::make_mut(&mut conn.syms.write().vtabs).remove(table_name) else {
             mark_unlikely();
             return Err(crate::LimboError::InternalError(
                 "Could not find Virtual Table to Destroy".to_string(),
@@ -11798,10 +11798,7 @@ pub fn op_sequence(
         },
         insn
     );
-    let cursor_seq = state
-        .cursor_seqs
-        .get_mut(*cursor_id)
-        .expect("cursor_id should be valid");
+    let cursor_seq = state.cursor_seq_mut(*cursor_id);
     let seq_num = *cursor_seq;
     *cursor_seq += 1;
     state.registers.set_int(*target_reg, seq_num);
@@ -11824,10 +11821,7 @@ pub fn op_sequence_test(
         },
         insn
     );
-    let cursor_seq = state
-        .cursor_seqs
-        .get_mut(*cursor_id)
-        .expect("cursor_id should be valid");
+    let cursor_seq = state.cursor_seq_mut(*cursor_id);
     let was_zero = *cursor_seq == 0;
     *cursor_seq += 1;
     state.pc = if was_zero {

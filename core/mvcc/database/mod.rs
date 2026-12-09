@@ -7054,6 +7054,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 { "tx_id": tx_id }
             );
             self.txs.remove(&tx_id);
+            // The epoch collector of `txs` frees the removed transaction later,
+            // often many transactions later. The write set holds a reference to
+            // each version chain that the transaction wrote, so free it now. No
+            // lookup finds the transaction after the remove above, and only the
+            // connection of the transaction reads its write set.
+            drop(tx.write_set.lock().take());
             if held_checkpoint_read {
                 self.blocking_checkpoint_lock.unlock();
             }

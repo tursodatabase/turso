@@ -296,7 +296,7 @@ pub fn translate_insert(
         crate::bail_parse_error!("unsafe use of virtual table \"{}\"", tbl_name.name.as_str());
     }
     validate(table_name.as_str(), resolver, &table, namespace, connection)?;
-    let lowercase_name = table.legacy_name();
+    let lowercase_name = table.legacy_name_ref();
     roles::check_write_privileges(
         resolver,
         connection,
@@ -2109,12 +2109,15 @@ fn check_upsert_privileges(
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    let target = &table_references.joined_tables()[0];
-    let name = target.table.legacy_name();
-    let object = || Object::Table(name.clone());
     let updates = upsert_actions
         .iter()
         .any(|(_, _, upsert)| matches!(upsert.do_clause, ast::UpsertDo::Set { .. }));
+    if !updates && !reads_columns {
+        return Ok(());
+    }
+    let target = &table_references.joined_tables()[0];
+    let name = target.table.legacy_name_ref();
+    let object = || Object::Table(name.to_string());
     if updates {
         roles::check_privilege(
             resolver,
@@ -2122,7 +2125,7 @@ fn check_upsert_privileges(
             target.namespace,
             &name,
             ast::Privilege::Update,
-            object(),
+            object,
         )?;
     }
     if reads_columns {
@@ -2132,7 +2135,7 @@ fn check_upsert_privileges(
             target.namespace,
             &name,
             ast::Privilege::Select,
-            object(),
+            object,
         )?;
     }
     Ok(())
@@ -2254,7 +2257,7 @@ fn insert_target_column<'a>(
             .nth(position);
     }
     columns.get(position).and_then(|name| {
-        let name = crate::util::normalize_ident(table.ident_rules(), name.as_str());
+        let name = table.ident_rules().key(name.as_str());
         table.get_column_by_name(&name).map(|(_, col)| col)
     })
 }
@@ -2830,7 +2833,7 @@ fn build_insertion<'a>(
         // Case 2: Columns specified - map named columns to their values
         // Map each named column to its value index
         for (value_index, column_name) in columns.iter().enumerate() {
-            let column_name = normalize_ident(program.ident_rules(), column_name.as_str());
+            let column_name = program.ident_rules().key(column_name.as_str());
             if let Some((idx_in_table, col_in_table)) = table.get_column_by_name(&column_name) {
                 // Generated columns cannot be written to directly
                 col_in_table.ensure_not_generated("INSERT into", &column_name)?;
@@ -2912,7 +2915,10 @@ fn rowid_value_index(table: &Table, columns: &[ast::Name]) -> Option<usize> {
             .position(|c| c.is_rowid_alias())
     } else {
         columns.iter().rposition(|name| {
-            let name = normalize_ident(table.ident_rules(), name.as_str());
+            // The key borrows the name when the name is already a key, which
+            // is the usual case. INSERT translation calls this function more
+            // than once for each named column.
+            let name = table.ident_rules().key(name.as_str());
             match table.get_column_by_name(&name) {
                 Some((_, column)) => column.is_rowid_alias(),
                 None => ROWID_STRS
