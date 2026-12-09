@@ -4292,7 +4292,7 @@ impl Pager {
         !state.collected_pages.is_empty() && (at_capacity || at_end)
     }
 
-    /// Writes accumulated pages to WAL as a single vectored append.
+    /// Writes accumulated pages to the WAL before the commit.
     #[inline]
     fn flush_page_batch(
         &self,
@@ -4305,13 +4305,15 @@ impl Pager {
         for page in &pages {
             page.set_write_pending();
         }
-        match wal.append_frames_vectored(pages, page_sz) {
+        match wal.write_frames_before_commit(pages, page_sz) {
             Ok(completion) => {
                 state.completions.push(completion);
                 Ok(())
             }
             Err(e) => {
-                self.io.cancel(&state.completions)?;
+                // Wait for the earlier batches instead of aborting them: an
+                // abort does not stop a write that started, and each batch
+                // is a group whose children may still run.
                 self.io.drain_completions(&state.completions)?;
                 Err(e)
             }
@@ -4497,7 +4499,7 @@ impl Pager {
                 Ok(p.to_page())
             })
             .collect::<Result<Vec<_>>>()?;
-        let c = wal.append_frames_vectored(wal_pages, page_sz)?;
+        let c = wal.write_frames_before_commit(wal_pages, page_sz)?;
 
         if c.succeeded() {
             // Synchronous completion, WAL tags already set by callback.
