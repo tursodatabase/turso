@@ -2,7 +2,7 @@
 
 use turso_core::{ast, walk_expr_mut, Result, WalkControl};
 use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
-use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow, TypeError};
+use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow, TypeError, TypeRow};
 
 use crate::catalog::TypingMode;
 
@@ -105,8 +105,8 @@ impl Catalog for RegisteredNames {
         Builtins.cast(source, target)
     }
 
-    fn type_category(&self, oid: u32) -> Option<(char, bool)> {
-        Builtins.type_category(oid)
+    fn type_row(&self, oid: u32) -> Option<TypeRow> {
+        Builtins.type_row(oid)
     }
 
     fn function(&self, oid: u32) -> Option<FunctionRow> {

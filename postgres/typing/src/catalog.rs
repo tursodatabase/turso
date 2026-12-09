@@ -12,9 +12,8 @@ pub trait Catalog {
     /// The pg_cast row from `source` to `target`.
     fn cast(&self, source: u32, target: u32) -> Option<CastRow>;
 
-    /// The category of pg_type row `oid` (typcategory), and whether it is the
-    /// preferred type of its category (typispreferred).
-    fn type_category(&self, oid: u32) -> Option<(char, bool)>;
+    /// The pg_type row `oid`.
+    fn type_row(&self, oid: u32) -> Option<TypeRow>;
 
     /// The pg_proc row `oid`.
     fn function(&self, oid: u32) -> Option<FunctionRow>;
@@ -26,6 +25,21 @@ pub trait Catalog {
     /// operator family does, because the optimizer then seeks an index
     /// with the engine's order.
     fn comparison(&self, operator: u32) -> Option<ast::Operator>;
+}
+
+/// The pg_type columns the typer reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TypeRow {
+    /// `typtype`: `d` for a domain, `b` for a base type, and other letters for
+    /// the other kinds of types.
+    pub kind: char,
+    /// `typbasetype`: for a domain, the type that it is based on, else 0.
+    pub base: u32,
+    /// `typcategory`: the category of the type, such as `N` for numbers.
+    pub category: char,
+    /// `typispreferred`: whether the type is the preferred type of its
+    /// category.
+    pub preferred: bool,
 }
 
 /// The pg_proc columns the typer reads.

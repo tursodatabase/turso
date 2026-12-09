@@ -4,7 +4,7 @@ use turso_pg_catalog::{
     PG_TYPE,
 };
 
-use crate::catalog::{CastRow, Catalog, FunctionRow, OperatorRow};
+use crate::catalog::{CastRow, Catalog, FunctionRow, OperatorRow, TypeRow};
 
 /// The built-in rows of the PostgreSQL 18 catalogs.
 pub struct Builtins;
@@ -44,8 +44,13 @@ impl Catalog for Builtins {
             })
     }
 
-    fn type_category(&self, oid: u32) -> Option<(char, bool)> {
-        PgType::by_oid(oid).map(|row| (row.typcategory, row.typispreferred))
+    fn type_row(&self, oid: u32) -> Option<TypeRow> {
+        PgType::by_oid(oid).map(|row| TypeRow {
+            kind: row.typtype,
+            base: row.typbasetype,
+            category: row.typcategory,
+            preferred: row.typispreferred,
+        })
     }
 
     fn function(&self, oid: u32) -> Option<FunctionRow> {
