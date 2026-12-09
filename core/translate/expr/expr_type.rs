@@ -1304,6 +1304,39 @@ pub(crate) fn type_ref_of_name(
     }
 }
 
+/// The type that a cast to the type written as `name` converts a value to: a
+/// domain casts as the type it is based on, as a domain is a value of that
+/// type in a cast source too (see [dialect_cast_source]). The checks of the
+/// domain run when the value takes the domain, after the conversion. A domain
+/// over a type that is not registered casts as that type, by its name.
+pub(crate) fn cast_target_of_name(
+    name: &str,
+    array_dimensions: u32,
+    modifiers: Vec<ast::Expr>,
+    schema: &Schema,
+) -> Result<TypeRef> {
+    let target = type_ref_of_name(name, array_dimensions, modifiers, schema);
+    let TypeIdentity::Registered(type_def) = &target.identity else {
+        return Ok(target);
+    };
+    if !type_def.is_domain {
+        return Ok(target);
+    }
+    let resolved = schema
+        .resolve_type_unchecked(type_def.stored_name())?
+        .ok_or_else(|| {
+            crate::LimboError::InternalError(format!(
+                "domain {} is not registered",
+                type_def.display_name()
+            ))
+        })?;
+    let identity = match resolved.base_type() {
+        Some(base) => TypeIdentity::Registered(Arc::clone(base)),
+        None => TypeIdentity::Name(resolved.primitive.clone()),
+    };
+    Ok(TypeRef { identity, ..target })
+}
+
 fn common_of_types(types: impl Iterator<Item = ExprType>, schema: &Schema) -> ExprType {
     let mut common: Option<ExprType> = None;
     for ty in types {

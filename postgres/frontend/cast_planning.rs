@@ -34,10 +34,7 @@ pub(crate) fn apply_cast(
         return Ok(decision);
     }
     let Some(cast) = table_cast(source, target, context)? else {
-        return Ok(match numeric_to_domain_base(source, target) {
-            Some(base) => CastDecision::Applied(conversion_call(operand, Numeric, base)),
-            None => CastDecision::EngineRules,
-        });
+        return Ok(CastDecision::EngineRules);
     };
     let resolution = resolve(cast.source, cast.target, cast.context)?;
     // FIXME(registered-types): The type of an integer that has no registered type is a guess, int4, and the bytes of a cast to bytea are the width of the source type. The guess is exact for a literal that fits in 32 bits, and is refused for any other. PostgreSQL types a literal by its value and a function by the prorettype of its pg_proc row, so `4294967296::bytea` is 8 bytes there. A typed expression tree replaces this.
@@ -202,28 +199,6 @@ fn type_in_message(ty: &TypeRef) -> String {
             .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
     };
     format!("{name}{}", "[]".repeat(ty.array_dimensions as usize))
-}
-
-/// FIXME(pg-catalog): The engine casts a domain by its own rules, which read the text of a numeric as input of the base type. PostgreSQL casts a domain as the type it is based on. pg_type rows with typbasetype let the cast table decide a domain.
-/// The number type under a domain that a numeric is cast to, so that the value
-/// is converted as a cast to that type does before the domain takes it.
-fn numeric_to_domain_base(source: &dyn Fn() -> CastSource, target: &TypeRef) -> Option<CastType> {
-    let TypeIdentity::Registered(type_def) = &target.identity else {
-        return None;
-    };
-    if !type_def.is_domain || target.array_dimensions > 0 {
-        return None;
-    }
-    let CastSource::Typed(source, _) = source() else {
-        return None;
-    };
-    let source = match cast_rule(&source, NamePlace::Value) {
-        Ok(CastRule::Table(source)) => source,
-        _ => return None,
-    };
-    let base = type_def.base().to_ascii_lowercase();
-    let base = registered_cast_type(&base).or_else(|| named_cast_type(&base, NamePlace::Column))?;
-    (source == Numeric && (base.is_integer() || matches!(base, Float4 | Float8))).then_some(base)
 }
 
 /// Whether `expr` is an integer written in the statement that PostgreSQL types
@@ -623,7 +598,7 @@ fn cast_rule(ty: &TypeRef, place: NamePlace) -> Result<CastRule> {
         return Ok(CastRule::Engine);
     }
     let (cast_type, name) = match &ty.identity {
-        // FIXME(pg-catalog): The engine casts a type made by CREATE TYPE or CREATE DOMAIN by its own rules, where PostgreSQL casts a domain as its base type, and an enum, in an assignment or implicit context, only to or from the same enum and the string types. pg_type rows for these types, with typtype and typbasetype, let this lookup decide them.
+        // FIXME(pg-catalog): The engine casts a type made by CREATE TYPE or CREATE DOMAIN by its own rules, where PostgreSQL casts an enum, in an assignment or implicit context, only to or from the same enum and the string types, and a domain as its base type. Core already gives a CAST and an assignment the type a domain is based on; the check of a column DEFAULT still gets the domain. pg_type rows for these types, with typtype and typbasetype, let this lookup decide them.
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => return Ok(CastRule::Engine),
         TypeIdentity::Registered(type_def) => (
             registered_cast_type(type_def.stored_name()),

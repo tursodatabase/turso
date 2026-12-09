@@ -338,12 +338,12 @@ fn cast_on_assignment(
     if let Some(converted) = dialect_assignment_cast(value, source, column, resolver)? {
         return Ok(Some(converted));
     }
-    let target = crate::translate::expr::expr_type::type_ref_of_name(
+    let target = crate::translate::expr::expr_type::cast_target_of_name(
         &column.ty_str,
         array_dimensions,
         crate::translate::expr::expr_type::column_modifiers(column),
         resolver.schema(),
-    );
+    )?;
     let applied =
         resolver
             .catalog
