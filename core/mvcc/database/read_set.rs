@@ -299,7 +299,7 @@ pub(in crate::mvcc) struct TxReadSet {
 
 /// The ranges of one table or index and check.
 #[derive(Debug, Default)]
-struct TableRanges {
+pub(super) struct TableRanges {
     /// The keys that probes read, each key once.
     probed_keys: BTreeSet<ProbedKey>,
     /// The ranges that are not the read of a probe.
@@ -358,6 +358,16 @@ impl TxReadSet {
             .expect("a cursor that records ranges counted itself when it opened")
     }
 
+    /// Each table or index and check that the transaction read, with its
+    /// ranges.
+    pub(super) fn tables(
+        &self,
+    ) -> impl Iterator<Item = (MVTableId, RangeCheck, &TableRanges)> + '_ {
+        self.tables
+            .iter()
+            .map(|(&(table_id, check), table)| (table_id, check, table))
+    }
+
     /// The number of probed keys and ranges with `check` that closed cursors
     /// recorded. A whole table counts as one.
     #[cfg(any(test, debug_assertions))]
@@ -401,6 +411,24 @@ impl TxReadSet {
 }
 
 impl TableRanges {
+    /// The bounds of each range that COMMIT checks.
+    pub(super) fn bounds(&self) -> impl Iterator<Item = (Bound<&RowKey>, Bound<&RowKey>)> + '_ {
+        // The ranges of a cursor that is still open are not here yet. A
+        // statement that failed can leave a cursor open until its reset.
+        let whole_table = (self.whole_table || self.open_cursors > 0)
+            .then_some((Bound::Unbounded, Bound::Unbounded));
+        let probed_keys = self
+            .probed_keys
+            .iter()
+            .map(|probed| (Bound::Included(&probed.key), Bound::Included(&probed.key)));
+        let ranges = self
+            .ranges
+            .iter()
+            .map(|range| (range.lo.as_ref(), range.hi.as_ref()));
+
+        whole_table.into_iter().chain(probed_keys).chain(ranges)
+    }
+
     /// Adds `ranges`. A probed key is kept once. Past [`MAX_RANGES_PER_TABLE`]
     /// other ranges, the table is read whole.
     fn add(&mut self, ranges: Vec<KeyRange>) {

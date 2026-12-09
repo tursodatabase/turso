@@ -1273,6 +1273,14 @@ impl CommitStamps {
             .clone()
     }
 
+    /// The commit stamp of `table_id`, or 0 when no writer wrote it.
+    fn load(&self, table_id: MVTableId) -> u64 {
+        self.0
+            .read()
+            .get(&table_id)
+            .map_or(0, |stamp| stamp.load(Ordering::Acquire))
+    }
+
     /// Forgets the stamp of a table or index that no transaction can use any
     /// more.
     fn remove(&self, table_id: MVTableId) {
@@ -1834,6 +1842,10 @@ enum CommitState<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
     Initial,
     Commit {
         end_ts: u64,
+        /// For each table and index that the transaction wrote, its commit
+        /// stamp before the transaction raised it: the end_ts of the last other
+        /// writer.
+        stamps_of_others: SmallVec<[(MVTableId, u64); 2]>,
     },
     /// Wait for unresolved commit dependencies before building the durable
     /// committed view for the logical log.
@@ -3608,6 +3620,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
 
                 let mut schema_conflict = false;
                 let mut exclusive_conflict = false;
+                let mut stamps_of_others = SmallVec::new();
 
                 let end_ts = mvcc_store.get_commit_timestamp(|ts| {
                     turso_assert!(
@@ -3673,8 +3686,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         // end_ts under this lock too. So each writer with a
                         // lower end_ts has raised its stamps before that check
                         // loads them, and a stamp only grows.
-                        for (_, stamp) in &commit_stamps {
-                            stamp.store(ts, Ordering::Release);
+                        for (table_id, stamp) in &commit_stamps {
+                            let stamp_of_others = stamp.swap(ts, Ordering::AcqRel);
+                            stamps_of_others.push((*table_id, stamp_of_others));
                         }
                     }
                 });
@@ -3764,9 +3778,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                  ** - WaitForDependencies checks AbortNow and waits for counter == 0.
                  ** - CommitEnd / rollback_tx drain CommitDepSet, notifying dependents.
                  **
-                 ** TODO: For full serializability (beyond snapshot isolation), we still need:
-                 ** 1. Validate if all read versions are still visible by inspecting the read_set
-                 ** 2. Validate if there are no phantoms by walking the scans from scan_set
+                 ** Steps 1 and 2 above (reads and phantoms) are the check of read key
+                 ** ranges in `CommitState::Commit` (`check_read_ranges`). It runs only
+                 ** for the reads of foreign key checks.
+                 **
+                 ** TODO: For full serializability (beyond snapshot isolation), each
+                 ** cursor must record its reads, not only the foreign key cursors.
                  */
                 tracing::trace!("commit_tx(tx_id={})", self.tx_id);
                 // Header-only writes must not take this fast path; they need durable log records.
@@ -3805,11 +3822,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     self.finalize(mvcc_store)?;
                     return Ok(TransitionResult::Done(()));
                 }
-                self.state = CommitState::Commit { end_ts };
+
+                self.state = CommitState::Commit {
+                    end_ts,
+                    stamps_of_others,
+                };
                 inject_transition_yield!(self, CommitYieldPoint::CommitValidation);
                 Ok(TransitionResult::Continue)
             }
-            CommitState::Commit { end_ts } => {
+            CommitState::Commit {
+                end_ts,
+                stamps_of_others,
+            } => {
                 // Check for rowid conflicts before committing (pure optimistic, first-committer-wins)
                 // Ref: Hekaton paper Section 3.2 - validation uses end_ts comparison
                 let tx = self
@@ -3822,6 +3846,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     } else {
                         self.check_index_for_conflicts(id, *end_ts, tx, mvcc_store)?;
                     }
+                }
+
+                // A transaction that wrote no row and not the header took the
+                // read-only path above, so it never checks its reads and never
+                // fails here.
+                if tx.shared.read_tracking != ReadTracking::Off {
+                    mvcc_store
+                        .check_read_ranges(tx, *end_ts, stamps_of_others)
+                        .inspect_err(|error| {
+                            tracing::debug!(db_id = self.db_id, tx_id = self.tx_id, "{error}");
+                        })?;
                 }
 
                 // Validation passed. Wait for commit dependencies before building
@@ -5034,6 +5069,11 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     last_global_header_ts: AtomicU64,
     table_id_to_last_rowid: RwLock<HashMap<MVTableId, Arc<RowidAllocator>>>,
     table_commit_stamps: CommitStamps,
+    /// The number of version chains that COMMIT checks of read ranges walked.
+    /// Tests read it to see that the check skips the tables that no writer
+    /// changed.
+    #[cfg(any(test, debug_assertions))]
+    read_check_chains: AtomicU64,
     /// Per-sequence first value not guaranteed safe to read past based only on
     /// durable/current sequence state. Active allocations can lower this.
     sequence_watermarks: Mutex<HashMap<String, i64>>,
@@ -5214,6 +5254,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             last_global_header_ts: AtomicU64::new(0),
             table_id_to_last_rowid: RwLock::new(HashMap::default()),
             table_commit_stamps: CommitStamps::default(),
+            #[cfg(any(test, debug_assertions))]
+            read_check_chains: AtomicU64::new(0),
             sequence_watermarks: Mutex::new(HashMap::default()),
             sequence_allocations: Mutex::new(HashMap::default()),
             live_version_count_approx: AtomicUsize::new(0),
@@ -11067,6 +11109,251 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             })
     }
 
+    /// Checks the key ranges that transaction `tx` read, the COMMIT check of
+    /// the reads of foreign key checks (see [`RangeCheck`]). Returns
+    /// [`LimboError::ReadWriteConflict`] when another transaction changed a
+    /// range after `tx.begin_ts` and before `end_ts`, the end_ts of `tx`. A
+    /// writer that is Preparing with an end_ts in that window can commit before
+    /// `tx` does, or abort, so the check looks at both outcomes.
+    /// `stamps_of_others` has the commit stamps of the tables that `tx` wrote
+    /// (see [`CommitState::Commit`]).
+    ///
+    /// It reads only the versions in memory: while `tx` is Preparing, the
+    /// low-water mark is at or below `tx.begin_ts`, and GC keeps each version
+    /// that began or ended above it (see `gc_version_chain`). It has no side
+    /// effects: it registers no commit dependency.
+    #[spec(
+        requires: matches!(tx.state.load(), TransactionState::Preparing(ts) if ts == end_ts),
+        requires: tx.begin_ts >= self.compute_lwm(),
+    )]
+    fn check_read_ranges(
+        &self,
+        tx: &Transaction<A>,
+        end_ts: u64,
+        stamps_of_others: &[(MVTableId, u64)],
+    ) -> Result<()> {
+        // Whether another writer of the table reached Preparing after the
+        // snapshot. A writer that reaches it later gets an end_ts above
+        // `end_ts`.
+        let has_new_writer = |table_id: MVTableId| {
+            let stamp = stamps_of_others
+                .iter()
+                .find(|(id, _)| *id == table_id)
+                .map_or_else(
+                    || self.table_commit_stamps.load(table_id),
+                    |(_, stamp)| *stamp,
+                );
+
+            stamp > tx.begin_ts
+        };
+        let read_set = tx.shared.read_set.lock();
+
+        for (table_id, check, ranges) in read_set.tables() {
+            if has_new_writer(table_id)
+                && ranges
+                    .bounds()
+                    .any(|(lo, hi)| self.range_changed(tx, end_ts, table_id, check, lo, hi))
+            {
+                return Err(LimboError::ReadWriteConflict);
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Whether another transaction changed a key from `lo` to `hi` of
+    /// `table_id` in the window of `tx`, as `check` sees it. A range with no
+    /// key bound can be of a table or of an index, so it walks both maps: a
+    /// table has no entry in `index_rows`, and an index has no rows in `rows`.
+    fn range_changed(
+        &self,
+        tx: &Transaction<A>,
+        end_ts: u64,
+        table_id: MVTableId,
+        check: RangeCheck,
+        lo: Bound<&RowKey>,
+        hi: Bound<&RowKey>,
+    ) -> bool {
+        let is_changed = |key: &dyn Debug, versions: &RowVersions<A>| {
+            #[cfg(any(test, debug_assertions))]
+            self.read_check_chains.fetch_add(1, Ordering::Relaxed);
+            let is_changed = self.chain_changed(tx, end_ts, check, &versions.read());
+
+            if is_changed {
+                tracing::debug!(
+                    tx_id = tx.tx_id,
+                    ?table_id,
+                    ?key,
+                    ?check,
+                    "another transaction changed a key that a foreign key check read"
+                );
+            }
+
+            is_changed
+        };
+        let key_kind = [lo, hi].into_iter().find_map(|bound| match bound {
+            Bound::Included(key) | Bound::Excluded(key) => Some(key.is_int_key()),
+            Bound::Unbounded => None,
+        });
+
+        if key_kind != Some(false) {
+            let row_id = |bound: Bound<&RowKey>, edge: i64| match bound {
+                Bound::Included(key) => Bound::Included(RowID::new(table_id, key.clone())),
+                Bound::Excluded(key) => Bound::Excluded(RowID::new(table_id, key.clone())),
+                // All tables share one map, so the range stops at the edge of
+                // this table.
+                Bound::Unbounded => Bound::Included(RowID::new(table_id, RowKey::Int(edge))),
+            };
+            let rows = (row_id(lo, i64::MIN), row_id(hi, i64::MAX));
+
+            if self
+                .rows
+                .range(rows)
+                .any(|entry| is_changed(&entry.key().row_id, entry.value()))
+            {
+                return true;
+            }
+        }
+
+        if key_kind != Some(true) {
+            let Some(index_rows) = self.index_rows.get(&table_id) else {
+                return false;
+            };
+
+            fn index_key(bound: Bound<&RowKey>) -> Bound<&SortableIndexKey> {
+                match bound {
+                    Bound::Included(RowKey::Record(key)) => Bound::Included(key.as_ref()),
+                    Bound::Excluded(RowKey::Record(key)) => Bound::Excluded(key.as_ref()),
+                    Bound::Unbounded => Bound::Unbounded,
+                    Bound::Included(RowKey::Int(_)) | Bound::Excluded(RowKey::Int(_)) => {
+                        unreachable!("the bounds of an index range are records")
+                    }
+                }
+            }
+            let keys = (index_key(lo), index_key(hi));
+            return index_rows
+                .value()
+                .range::<SortableIndexKey, _>(keys)
+                .any(|entry| is_changed(entry.key(), entry.value()));
+        }
+
+        false
+    }
+
+    /// Whether another transaction changed the key of the version chain
+    /// `versions` in the window of `tx`, as `check` sees it. A begin or an end
+    /// that cannot be resolved is a change, because the check cannot prove that
+    /// it is not one.
+    fn chain_changed(
+        &self,
+        tx: &Transaction<A>,
+        end_ts: u64,
+        check: RangeCheck,
+        versions: &[RowVersion],
+    ) -> bool {
+        let effect = |ts_or_id: Option<TxTimestampOrID>| {
+            ts_or_id.map(|ts_or_id| self.version_effect(ts_or_id, tx.tx_id))
+        };
+        let in_window = |effect: Option<VersionEffect>| match effect {
+            Some(VersionEffect::At(ts) | VersionEffect::Preparing { end_ts: ts, .. }) => {
+                tx.begin_ts < ts && ts < end_ts
+            }
+            Some(VersionEffect::Unknown) => true,
+            Some(VersionEffect::Own | VersionEffect::Never) | None => false,
+        };
+
+        // Most chains have no change in the window.
+        if !versions
+            .iter()
+            .any(|version| in_window(effect(version.begin())) || in_window(effect(version.end())))
+        {
+            return false;
+        }
+
+        match check {
+            RangeCheck::Versions => true,
+            RangeCheck::Existence => {
+                let effects: SmallVec<[KeyVersion; 4]> = versions
+                    .iter()
+                    .map(|version| KeyVersion {
+                        begin: effect(version.begin()),
+                        end: effect(version.end()),
+                        btree_resident: version.btree_resident,
+                    })
+                    .collect();
+                let is_unknown = |effect| matches!(effect, Some(VersionEffect::Unknown));
+
+                if effects
+                    .iter()
+                    .any(|version| is_unknown(version.begin) || is_unknown(version.end))
+                {
+                    return true;
+                }
+
+                // A Preparing writer in the window can still abort, so the key
+                // must keep its existence whether the writer commits or not. A
+                // writer outside the window has the same effect at both ends.
+                // Two writers in the window give more outcomes, and the check
+                // counts them as a conflict, because a false abort is safe and
+                // an orphan row is not.
+                let mut preparing = effects
+                    .iter()
+                    .flat_map(|version| [version.begin, version.end])
+                    .filter_map(|effect| match effect {
+                        Some(VersionEffect::Preparing { end_ts: at, writer })
+                            if tx.begin_ts < at && at < end_ts =>
+                        {
+                            Some(writer)
+                        }
+                        _ => None,
+                    });
+                let changed = |preparing_commits| {
+                    key_exists_at(&effects, tx.begin_ts, preparing_commits)
+                        != key_exists_at(&effects, end_ts - 1, preparing_commits)
+                };
+
+                match preparing.next() {
+                    None => changed(true),
+                    Some(writer) => {
+                        preparing.any(|other| other != writer) || changed(true) || changed(false)
+                    }
+                }
+            }
+        }
+    }
+
+    /// When the begin or the end `ts_or_id` of a version takes effect for the
+    /// transaction `tx_id`, which checks its reads.
+    fn version_effect(&self, ts_or_id: TxTimestampOrID, tx_id: TxID) -> VersionEffect {
+        match ts_or_id {
+            TxTimestampOrID::Timestamp(ts) => VersionEffect::At(ts),
+            TxTimestampOrID::TxID(id) if id == tx_id => VersionEffect::Own,
+            TxTimestampOrID::TxID(id) => {
+                match lookup_tx_state(&self.txs, &self.finalized_tx_states, id) {
+                    Some(TransactionState::Committed(ts)) => VersionEffect::At(ts),
+                    Some(TransactionState::Preparing(end_ts)) => {
+                        VersionEffect::Preparing { end_ts, writer: id }
+                    }
+                    // An active writer gets an end_ts above the end_ts of the
+                    // checking transaction, which is already Preparing.
+                    Some(
+                        TransactionState::Active
+                        | TransactionState::Aborted
+                        | TransactionState::Terminated,
+                    ) => VersionEffect::Never,
+                    None => VersionEffect::Unknown,
+                }
+            }
+        }
+    }
+
+    /// The number of version chains that COMMIT checks of read ranges walked,
+    /// since the store opened.
+    #[cfg(any(test, debug_assertions))]
+    pub fn read_check_chains(&self) -> u64 {
+        self.read_check_chains.load(Ordering::Relaxed)
+    }
+
     pub(super) fn get_rowid_allocator(&self, table_id: &MVTableId) -> Arc<RowidAllocator> {
         // Every insert comes through here, so the common case, an allocator
         // that exists, must not take the map's write lock.
@@ -11410,6 +11697,69 @@ fn is_write_write_conflict<A: ConcurrentAllocator>(
         Some(TxTimestampOrID::Timestamp(end_ts)) => end_ts > tx.begin_ts,
         None => false,
     }
+}
+
+/// When the begin or the end of a version takes effect, for the COMMIT check of
+/// read ranges of one transaction.
+#[derive(Debug, Clone, Copy)]
+enum VersionEffect {
+    /// The checking transaction itself wrote it.
+    Own,
+    /// At this timestamp: the writer committed.
+    At(u64),
+    /// At `end_ts` if the writer commits, or never if it aborts.
+    Preparing { end_ts: u64, writer: TxID },
+    /// Never: the writer is active, so it commits after the checking
+    /// transaction, or it aborted.
+    Never,
+    /// The state of the writer is not known.
+    Unknown,
+}
+
+/// A version of a key, for the COMMIT check of read ranges of one transaction.
+/// A version with neither a begin nor an end is garbage of a rollback.
+struct KeyVersion {
+    begin: Option<VersionEffect>,
+    end: Option<VersionEffect>,
+    btree_resident: bool,
+}
+
+impl KeyVersion {
+    /// When this version ended the row of the B-tree that has the key, if it
+    /// did. A version with no begin is the delete of that row. A version with a
+    /// begin replaced it: the DO UPDATE of an UPSERT writes no delete.
+    fn end_of_btree_row(&self) -> Option<VersionEffect> {
+        match self.begin {
+            None => self.end,
+            Some(begin) => self.btree_resident.then_some(begin),
+        }
+    }
+}
+
+/// Whether another transaction's version of a key exists at `ts`. No begin and
+/// no end in `versions` is [`VersionEffect::Unknown`]. A version that the
+/// checking transaction wrote does not exist for the others, and a version that
+/// it deleted still does. `preparing_commits` tells whether a Preparing writer
+/// commits or aborts.
+fn key_exists_at(versions: &[KeyVersion], ts: u64, preparing_commits: bool) -> bool {
+    let at_or_before = |effect: VersionEffect| match effect {
+        VersionEffect::At(at) => at <= ts,
+        VersionEffect::Preparing { end_ts, .. } => preparing_commits && end_ts <= ts,
+        VersionEffect::Own | VersionEffect::Never | VersionEffect::Unknown => false,
+    };
+    // The B-tree has a row with the key when a version ended that row. The row
+    // exists until the first such end.
+    let mut ends_of_btree_row = versions
+        .iter()
+        .filter_map(KeyVersion::end_of_btree_row)
+        .peekable();
+    let btree_row_exists =
+        ends_of_btree_row.peek().is_some() && !ends_of_btree_row.any(at_or_before);
+
+    btree_row_exists
+        || versions.iter().any(|version| {
+            version.begin.is_some_and(at_or_before) && !version.end.is_some_and(at_or_before)
+        })
 }
 
 impl RowVersion {
@@ -11886,7 +12236,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for CommitState<Clock, A
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Initial => write!(f, "Initial"),
-            Self::Commit { end_ts } => f.debug_struct("Commit").field("end_ts", end_ts).finish(),
+            Self::Commit {
+                end_ts,
+                stamps_of_others,
+            } => f
+                .debug_struct("Commit")
+                .field("end_ts", end_ts)
+                .field("stamps_of_others", stamps_of_others)
+                .finish(),
             Self::WaitForDependencies { end_ts } => f
                 .debug_struct("WaitForDependencies")
                 .field("end_ts", end_ts)

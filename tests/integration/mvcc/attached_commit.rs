@@ -83,6 +83,7 @@ fn is_conflict(error: &LimboError) -> bool {
     matches!(
         error,
         LimboError::WriteWriteConflict
+            | LimboError::ReadWriteConflict
             | LimboError::SchemaConflict
             | LimboError::CommitDependencyAborted
     )
@@ -96,6 +97,11 @@ fn is_conflict(error: &LimboError) -> bool {
 #[test]
 fn commit_that_conflicts_in_the_attached_database_changes_no_database() {
     for (conflict, write, other) in [
+        (
+            "foreign key",
+            "REPLACE INTO x.p VALUES (2)",
+            "INSERT INTO x.c VALUES (2)",
+        ),
         (
             "same row",
             "INSERT INTO x.p VALUES (5)",
