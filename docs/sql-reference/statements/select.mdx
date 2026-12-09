@@ -657,6 +657,14 @@ LIMIT 20;
 
 ## PostgreSQL Catalog Queries
 
+The Turso extension `pg_get_tabledef` lists `schema_name`, `table_name`, and
+`ddl` for user tables. Use `WHERE` to select the table definitions you need:
+
+```sql
+SELECT ddl FROM pg_get_tabledef
+WHERE schema_name = 'public' AND table_name = 'items';
+```
+
 `pg_catalog.pg_class` lists public-schema sequences with `relkind = 'S'`,
 including sequences created for `SERIAL` columns. Their OIDs are distinct from
 table and index OIDs in the same catalog snapshot. Internal SQLite

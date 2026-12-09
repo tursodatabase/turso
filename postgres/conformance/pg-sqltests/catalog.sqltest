@@ -2,6 +2,67 @@
 
 @database :memory:
 
+setup tabledef_tables {
+    CREATE SCHEMA app;
+    CREATE TABLE public.items(id int);
+    CREATE TABLE public.other(id int);
+    CREATE TABLE app.items(id int);
+    CREATE TABLE app.other(id int);
+}
+
+@setup tabledef_tables
+@skip-if postgres "pg_get_tabledef is a Turso extension"
+test pg-get-tabledef-unfiltered {
+    SELECT schema_name, table_name FROM pg_get_tabledef
+    ORDER BY schema_name, table_name;
+}
+expect {
+    app|items
+    app|other
+    public|items
+    public|other
+}
+
+@setup tabledef_tables
+@skip-if postgres "pg_get_tabledef is a Turso extension"
+test pg-get-tabledef-filter-schema {
+    SELECT table_name FROM pg_get_tabledef
+    WHERE schema_name = 'public' ORDER BY table_name;
+}
+expect {
+    items
+    other
+}
+
+@setup tabledef_tables
+@skip-if postgres "pg_get_tabledef is a Turso extension"
+test pg-get-tabledef-filter-table {
+    SELECT schema_name FROM pg_get_tabledef
+    WHERE table_name = 'items' ORDER BY schema_name;
+}
+expect {
+    app
+    public
+}
+
+@setup tabledef_tables
+@skip-if postgres "pg_get_tabledef is a Turso extension"
+test pg-get-tabledef-filter-multiple-columns {
+    SELECT schema_name, table_name FROM pg_get_tabledef
+    WHERE schema_name = 'app' AND table_name = 'items';
+}
+expect {
+    app|items
+}
+
+@setup tabledef_tables
+@skip-if postgres "pg_get_tabledef is a Turso extension"
+test pg-get-tabledef-filter-ddl-no-match {
+    SELECT table_name FROM pg_get_tabledef
+    WHERE ddl = 'not a table definition';
+}
+expect {}
+
 test pg-attribute-index-and-view-columns-do-not-inherit-not-null {
     CREATE TABLE source (id int PRIMARY KEY, value text NOT NULL);
     CREATE INDEX source_value_idx ON source(value);

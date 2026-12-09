@@ -5532,16 +5532,24 @@ impl VirtualTable for PgGetTableDefTable {
 
     fn best_index(
         &self,
-        _constraints: &[ConstraintInfo],
+        constraints: &[ConstraintInfo],
         _order_by: &[OrderByInfo],
     ) -> Result<IndexInfo, ResultCode> {
+        let constraint_usages = constraints
+            .iter()
+            .map(|_| turso_ext::ConstraintUsage {
+                argv_index: None,
+                omit: false,
+            })
+            .collect();
+
         Ok(IndexInfo {
             idx_num: 0,
             idx_str: None,
             order_by_consumed: false,
             estimated_cost: 100.0,
             estimated_rows: 20,
-            constraint_usages: vec![],
+            constraint_usages,
         })
     }
 }
