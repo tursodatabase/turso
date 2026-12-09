@@ -15,7 +15,7 @@ use crate::translate::emitter::{
     emit_cdc_autocommit_commit, emit_cdc_delete, emit_cdc_insns, prepare_cdc_if_necessary,
     OperationMode, Resolver,
 };
-use crate::translate::index::canonical_create_index_sql;
+use crate::translate::index::stored_create_index;
 use crate::translate::insert::format_unique_violation_desc;
 use crate::translate::schema::sqlite_schema_alter_rows::{
     emit_add_column_rows, emit_add_constraint_rows, emit_alter_column_rows, emit_drop_column_rows,
@@ -206,11 +206,15 @@ fn emit_create_index_row(
     // SQLite stores the index name as the statement wrote it, and the
     // table name as the CREATE statement of the table wrote it.
     let stored_name = resolver.mangle_name(namespace, index.written_name.as_str());
-    let sql = canonical_create_index_sql(
+    let stored_stmt = stored_create_index(
         index.statement,
         resolver.name_in_sql(namespace, index.written_name),
         resolver.name_in_sql(namespace, index.written_table),
     );
+    let sql = resolver
+        .catalog
+        .dialect
+        .format_index_sql(index.input, &stored_stmt)?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
     let cdc_table = prepare_cdc_if_necessary(
@@ -718,14 +722,18 @@ fn emit_create_view_row(
         id: view.namespace,
     };
     let stored_name = resolver.mangle_name(namespace, view.written_name.as_str());
-    let sql = create_view_sql(
-        "VIEW",
-        &resolver
-            .name_in_sql(namespace, view.written_name)
-            .as_ident(),
-        view.columns,
-        view.select,
-    );
+    let sql = resolver.catalog.dialect.format_view_sql(
+        view.statement,
+        &ast::Stmt::CreateView {
+            temporary: false,
+            if_not_exists: false,
+            view_name: ast::QualifiedName::single(
+                resolver.name_in_sql(namespace, view.written_name),
+            ),
+            columns: view.columns.to_vec(),
+            select: view.select.clone(),
+        },
+    )?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
     emit_schema_entry(
@@ -756,12 +764,15 @@ fn emit_create_materialized_view_row(
         id: view.namespace,
     };
     let stored_name = resolver.mangle_name(namespace, view.written_name.as_str());
-    let sql = create_view_sql(
-        "MATERIALIZED VIEW",
-        &view.written_name.as_ident(),
-        view.columns,
-        view.select,
-    );
+    let sql = resolver.catalog.dialect.format_view_sql(
+        view.statement,
+        &ast::Stmt::CreateMaterializedView {
+            if_not_exists: false,
+            view_name: ast::QualifiedName::single(view.written_name.clone()),
+            columns: view.columns.to_vec(),
+            select: view.select.clone(),
+        },
+    )?;
 
     let sqlite_schema_cursor_id = ctx.sqlite_schema_cursor(program);
     emit_schema_entry(
@@ -860,24 +871,6 @@ fn emit_drop_view_row(
     program.preassign_label_to_next_insn(end_loop_label);
 
     Ok(())
-}
-
-/// The SQL text to store for a new view or materialized view.
-fn create_view_sql(
-    view_kind: &str,
-    view_name: &str,
-    columns: &[ast::IndexedColumn],
-    select_stmt: &ast::Select,
-) -> String {
-    let columns_str = columns
-        .iter()
-        .map(|col| col.col_name.as_ident())
-        .collect::<Vec<String>>()
-        .join(", ");
-    if !columns_str.is_empty() {
-        return format!("CREATE {view_kind} {view_name} ({columns_str}) AS {select_stmt}");
-    }
-    format!("CREATE {view_kind} {view_name} AS {select_stmt}")
 }
 
 /// Writes the row of a new trigger.

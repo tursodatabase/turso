@@ -150,15 +150,17 @@ mod rename_column_view {
 
     impl ViewColumnRename<'_> {
         fn rewrite_view_sql(&mut self, view_sql: &str) -> Result<Option<RewrittenView>> {
-            let cmd = crate::dialect::parse_statement(self.dialect, view_sql)
+            let stmt = self
+                .dialect
+                .parse_view_sql(view_sql)
                 .map_err(|e| LimboError::ParseError(format!("failed to parse view SQL: {e}")))?;
-            let Some(ast::Cmd::Stmt(ast::Stmt::CreateView {
+            let ast::Stmt::CreateView {
                 temporary,
                 if_not_exists,
                 view_name,
                 columns: view_columns,
                 mut select,
-            })) = cmd
+            } = stmt
             else {
                 return Ok(None);
             };

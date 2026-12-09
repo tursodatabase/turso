@@ -1946,6 +1946,11 @@ pub enum AlterTableFunc {
     RenameTable,
     AlterColumn,
     RenameColumn,
+    /// The text to store for a table that ALTER TABLE changed, from the
+    /// text stored before, the statement and the text that the engine
+    /// renders. See [crate::dialect::Dialect::altered_table_sql]. Only the
+    /// UPDATE of `sqlite_schema` that ALTER TABLE makes can call it.
+    AlteredTableSql,
 }
 
 impl Display for AlterTableFunc {
@@ -1954,6 +1959,7 @@ impl Display for AlterTableFunc {
             AlterTableFunc::RenameTable => write!(f, "limbo_rename_table"),
             AlterTableFunc::RenameColumn => write!(f, "limbo_rename_column"),
             AlterTableFunc::AlterColumn => write!(f, "limbo_alter_column"),
+            AlterTableFunc::AlteredTableSql => write!(f, "turso_altered_table_sql"),
         }
     }
 }

@@ -641,7 +641,14 @@ fn translate_other_statement(
 ) -> Result<()> {
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
-            translate_alter_table(alter, resolver, program, connection, input)?;
+            translate_alter_table(
+                alter,
+                resolver,
+                program,
+                connection,
+                input,
+                bound_sequence_names,
+            )?;
         }
         ast::Stmt::AlterType { type_name, body } => {
             if !connection.experimental_custom_types_enabled() {
@@ -669,7 +676,7 @@ fn translate_other_statement(
             translate_tx_commit(name, resolver.schema(), resolver, program)?
         }
         ast::Stmt::CreateIndex { .. } => {
-            translate_create_index(program, connection, resolver, *stmt)?;
+            translate_create_index(program, connection, resolver, *stmt, input)?;
         }
         ast::Stmt::CreateTable {
             temporary,
@@ -726,6 +733,7 @@ fn translate_other_statement(
             if_not_exists,
             connection,
             program,
+            input,
         )?,
         ast::Stmt::CreateMaterializedView {
             view_name,
@@ -740,6 +748,7 @@ fn translate_other_statement(
             if_not_exists,
             connection.clone(),
             program,
+            input,
         )?,
         ast::Stmt::CreateVirtualTable(vtab) => {
             translate_create_virtual_table(vtab, resolver, program, connection)?

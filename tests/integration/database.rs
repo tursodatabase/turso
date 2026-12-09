@@ -268,6 +268,61 @@ fn test_open_refuses_file_with_postgres_table() {
     assert_that!(msg).contains("malformed database schema");
 }
 
+/// The SQLite dialect must not read an index that the PostgreSQL frontend
+/// stored as PostgreSQL text. It refuses the file, as it does for such a
+/// table.
+#[test]
+fn test_open_refuses_file_with_postgres_index() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("postgres-index.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t(a, b);
+             CREATE INDEX i ON t(a) WHERE b IS NULL;
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = '/* turso_frontend:postgres */ ' || sql
+              WHERE name = 'i';",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let err = match open_plain_file(&path) {
+        Err(err) => err,
+        Ok(_) => panic!("expected malformed schema error, got a successful open"),
+    };
+    let turso_core::LimboError::Corrupt(msg) = err else {
+        panic!("expected malformed schema error, got {err:?}");
+    };
+    assert_that!(msg).contains("malformed database schema");
+}
+
+/// The SQLite dialect must not read a view that the PostgreSQL frontend
+/// stored as PostgreSQL text with SQLite meaning. The view is unavailable,
+/// as a view whose text does not parse is.
+#[test]
+fn test_postgres_view_is_unavailable() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("postgres-view.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE VIEW v AS SELECT 1 AS x;
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = '/* turso_frontend:postgres */ ' || sql
+              WHERE name = 'v';",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let db = open_plain_file(&path).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert!(conn.execute("SELECT x FROM v").is_err());
+    conn.execute("DROP VIEW v").unwrap();
+}
+
 /// A file whose schema stores a generated column that CREATE TABLE refuses,
 /// written by SQLite with writable_schema. SQLite refuses the schema, so
 /// Turso must not compute the column.
@@ -1089,6 +1144,39 @@ fn test_errors_on_zero_divisor_dialect() {
 
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(SqliteDialect)
+        }
+
+        fn format_view_sql(
+            &self,
+            _input: &str,
+            stmt: &turso_core::ast::Stmt,
+        ) -> turso_core::Result<String> {
+            turso_core::dialect::format_view_sql(stmt)
+        }
+
+        fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+            turso_core::dialect::parse_view_sql(self, sql)
+        }
+
+        fn format_index_sql(
+            &self,
+            _input: &str,
+            stmt: &turso_core::ast::Stmt,
+        ) -> turso_core::Result<String> {
+            Ok(stmt.to_string())
+        }
+
+        fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+            turso_core::dialect::parse_index_sql(self, sql)
+        }
+
+        fn altered_table_sql(
+            &self,
+            _stored_sql: &str,
+            _statement: &str,
+            rebuilt_sql: &str,
+        ) -> turso_core::Result<String> {
+            Ok(rebuilt_sql.to_string())
         }
         fn checks(&self) -> &dyn turso_core::DialectChecks {
             &SqliteDialect

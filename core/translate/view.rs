@@ -63,6 +63,7 @@ fn validate_materialized(
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 pub fn translate_create_materialized_view(
     view_name: &ast::QualifiedName,
     resolver: &Resolver,
@@ -71,6 +72,7 @@ pub fn translate_create_materialized_view(
     if_not_exists: bool,
     connection: Arc<Connection>,
     program: &mut ProgramBuilder,
+    input: &str,
 ) -> Result<()> {
     if connection.mvcc_enabled() {
         bail_parse_error!("Materialized views are not supported in MVCC mode");
@@ -229,6 +231,7 @@ pub fn translate_create_materialized_view(
             columns,
             select: select_stmt,
             root_reg: view_root_reg,
+            statement: input,
         }),
     )?;
 
@@ -358,6 +361,7 @@ pub fn translate_create_view(
     if_not_exists: bool,
     connection: &Arc<crate::Connection>,
     program: &mut ProgramBuilder,
+    input: &str,
 ) -> Result<()> {
     // TEMP views always live in the temp schema. The parser rejects
     // CREATE TEMP VIEW with a database name other than "temp".
@@ -432,6 +436,7 @@ pub fn translate_create_view(
             written_name: &view_name.name,
             columns,
             select: select_stmt,
+            statement: input,
         }),
     )?;
 

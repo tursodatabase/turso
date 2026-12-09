@@ -90,6 +90,39 @@ impl Dialect for AssignDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
+    }
+
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
     }

@@ -171,6 +171,39 @@ impl Dialect for TestDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
+    }
+
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
     }
@@ -436,6 +469,39 @@ impl Dialect for StrictTestDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
     }
 
     fn checks(&self) -> &dyn DialectChecks {
@@ -864,6 +930,39 @@ impl Dialect for NoFunctionsDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
+    }
+
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
     }
@@ -967,6 +1066,39 @@ impl Dialect for ShoutingUpperDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
     }
 
     fn checks(&self) -> &dyn DialectChecks {
@@ -1118,6 +1250,39 @@ impl Dialect for NoMinusForTextDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
     }
 
     fn checks(&self) -> &dyn DialectChecks {
@@ -2092,6 +2257,39 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         Arc::new(SqliteDialect)
     }
 
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
+    }
+
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
     }
@@ -2311,6 +2509,39 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
     }
 
     fn checks(&self) -> &dyn DialectChecks {
@@ -2656,6 +2887,39 @@ impl Dialect for DialectThatKeepsNan {
         Arc::new(SqliteDialect)
     }
 
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
+    }
+
     fn checks(&self) -> &dyn DialectChecks {
         &SqliteDialect
     }
@@ -2877,6 +3141,39 @@ impl Dialect for LabelledDialect {
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn format_view_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        turso_core::dialect::format_view_sql(stmt)
+    }
+
+    fn parse_view_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_view_sql(self, sql)
+    }
+
+    fn format_index_sql(
+        &self,
+        _input: &str,
+        stmt: &turso_core::ast::Stmt,
+    ) -> turso_core::Result<String> {
+        Ok(stmt.to_string())
+    }
+
+    fn parse_index_sql(&self, sql: &str) -> turso_core::Result<turso_core::ast::Stmt> {
+        turso_core::dialect::parse_index_sql(self, sql)
+    }
+
+    fn altered_table_sql(
+        &self,
+        _stored_sql: &str,
+        _statement: &str,
+        rebuilt_sql: &str,
+    ) -> turso_core::Result<String> {
+        Ok(rebuilt_sql.to_string())
     }
 
     fn checks(&self) -> &dyn DialectChecks {
