@@ -1115,3 +1115,50 @@ expect {
     {"is_anonymous": false}
     t|t
 }
+
+# This test was a gap test of gaps/ddl-catalog.sqltest, and keeps the setup
+# that it had there.
+@backend postgres
+setup auth_uid_from_claims_on_postgres {
+    CREATE SCHEMA auth;
+    CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claim.sub', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'))::uuid $$;
+}
+
+# pg_get_expr prints a default with the schema of the function, so a client
+# that reads the default back gets a name that finds the function.
+@setup auth_uid_from_claims_on_postgres
+test default-auth-uid-in-pg-attrdef {
+    CREATE TABLE t (owner uuid DEFAULT auth.uid());
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');
+}
+expect {
+    auth.uid()
+}
+
+@setup auth_functions
+test auth-email-in-a-default-is-printed-as-schema-and-function {
+    CREATE TABLE notes (mail text DEFAULT auth.email());
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef;
+}
+expect {
+    auth.email()
+}
+
+# The call is printed as schema and function. A column name with a dot and a
+# string that looks like the call are printed as they were written. tursopg
+# shows the rest of the condition as the engine stores it.
+@setup auth_functions
+@compat-gap "function:pg_get_constraintdef"
+test auth-uid-in-a-check-constraint-is-printed-as-schema-and-function {
+    CREATE TABLE notes (
+        "owner.id" uuid,
+        CONSTRAINT own CHECK ("owner.id" = auth.uid() AND "owner.id"::text <> '"auth.uid" ()')
+    );
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'own';
+}
+expect {
+    CHECK ((("owner.id" = auth.uid()) AND (("owner.id")::text <> '"auth.uid" ()'::text)))
+}
+expect @tursopg {
+    CHECK (("owner.id" = auth.uid()) AND (CAST ("owner.id" AS text) != '"auth.uid" ()'))
+}
