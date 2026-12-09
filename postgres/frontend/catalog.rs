@@ -4,6 +4,7 @@ use crate::pg_type::{
     InformationSchemaFacts, BUILT_IN_TYPES,
 };
 use crate::roles::{connection_roles, schema_roles, Role, RoleCatalog};
+use crate::rules::POSTGRES_RULES;
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use std::fmt::{self, Debug, Display, Formatter, Write as _};
 use std::marker::PhantomData;
@@ -14,9 +15,8 @@ use turso_core::schema::{ForeignKeyTargetProblem, RelationKind, TypeDef};
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, Visibility, Volatility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        ClauseKind, DialectRules, ExistsQuery, FunctionInfo, ResultAliases, ScalarFuncContext,
+        Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -93,6 +93,10 @@ impl PostgresDialect {
 }
 
 impl Dialect for PostgresDialect {
+    fn rules(&self) -> &'static DialectRules {
+        &POSTGRES_RULES
+    }
+
     fn type_of(
         &self,
         expr: &turso_core::ast::Expr,
@@ -107,14 +111,6 @@ impl Dialect for PostgresDialect {
 
     fn format_error(&self, error: LimboError) -> LimboError {
         error
-    }
-
-    fn compares_timestamp_with_timestamptz(&self) -> bool {
-        true
-    }
-
-    fn virtual_columns_have_declared_types(&self) -> bool {
-        true
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<turso_core::ast::Cmd>, usize)> {
@@ -151,18 +147,6 @@ impl Dialect for PostgresDialect {
             crate::role_keywords::restore_in_stmt(stmt)?;
         }
         Ok((cmd, parser.offset()))
-    }
-
-    // See the feature test_assign of turso_pg_parser.
-    #[cfg(feature = "test_assign")]
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        Some(turso_pg_parser::translator::TEST_ASSIGN_FUNCTION)
-    }
-
-    // Only a test build has the marker function.
-    #[cfg(not(feature = "test_assign"))]
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
     }
 
     fn parse_internal_column_definition(
@@ -414,10 +398,6 @@ impl Dialect for PostgresDialect {
         )
     }
 
-    fn core_checks_check_constraint_types(&self) -> bool {
-        false
-    }
-
     fn chooses_function_named(&self, name: &str) -> bool {
         crate::function_choice::is_network_function_name(name)
     }
@@ -463,30 +443,6 @@ impl Dialect for PostgresDialect {
         crate::cast_planning::apply_cast(operand, source, target, context)
     }
 
-    fn requires_custom_types(&self) -> bool {
-        true
-    }
-
-    fn qualified_column_uses_nearest_table_only(&self) -> bool {
-        true
-    }
-
-    fn table_function_arguments_read_only_earlier_tables(&self) -> bool {
-        true
-    }
-
-    fn join_condition_reads_only_tables_since_comma(&self) -> bool {
-        true
-    }
-
-    fn unknown_qualifier_is_missing_table(&self) -> bool {
-        true
-    }
-
-    fn returning_uses_table_name(&self) -> bool {
-        false
-    }
-
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: match clause {
@@ -495,10 +451,6 @@ impl Dialect for PostgresDialect {
             },
             enclosing_queries: true,
         }
-    }
-
-    fn cte_body_sees_queries_around_its_use(&self) -> bool {
-        false
     }
 
     /// simplify_EXISTS_query (subselect.c) keeps the target list of a query
@@ -522,26 +474,6 @@ impl Dialect for PostgresDialect {
         !(set_operation || having || aggregates_or_windows || offset || limit_not_positive_constant)
     }
 
-    fn binding_stops_at_first_error(&self) -> bool {
-        true
-    }
-
-    fn sort_term_allows_aggregate(&self) -> bool {
-        true
-    }
-
-    fn update_from_set_computes_aggregates(&self) -> bool {
-        false
-    }
-
-    fn having_makes_query_grouped(&self) -> bool {
-        true
-    }
-
-    fn binds_names_at_create(&self) -> bool {
-        true
-    }
-
     fn relation_name_in_messages(
         &self,
         connection: &Connection,
@@ -561,45 +493,8 @@ impl Dialect for PostgresDialect {
         relation_dependents(schema, namespace, name)
     }
 
-    fn supports_namespaces(&self) -> bool {
-        true
-    }
-
-    // FIXME(pg-catalog): PostgreSQL fires the row triggers of one event in
-    // the order of their names. The trigger that a foreign key has on its
-    // parent table has the name RI_ConstraintTrigger_a_<oid>, with the OID of
-    // the trigger. PostgreSQL compares the names as text, so the keys apply
-    // in the order in which they were created only while the OIDs have the
-    // same number of digits. Turso has no such triggers. It orders the keys
-    // by the place of the child table in the schema rows, and then by the
-    // place of the key in the table. A pg_trigger row for each foreign key
-    // would replace this.
-    fn foreign_key_order(&self) -> ForeignKeyOrder {
-        ForeignKeyOrder::OldestFirst
-    }
-
-    // FIXME(pg-triggers): PostgreSQL puts the triggers of the keys that
-    // reference a deleted or updated row in a queue, and the triggers that an
-    // action fires go to the end of that queue. So `ON DELETE RESTRICT` and
-    // `ON UPDATE RESTRICT` see the actions of the older keys of the row, but
-    // not the changes that those actions cascade to. Turso runs an action
-    // together with all that it causes. RESTRICT at its turn would then pass
-    // where PostgreSQL fails, so the check comes first. It fails where
-    // PostgreSQL passes when the action of an older key changes the same
-    // child row first: PostgreSQL 18.6 updates the child row of
-    // `x REFERENCES p(u) ON UPDATE CASCADE` and a later
-    // `x REFERENCES p(u) ON UPDATE RESTRICT` when `p.u` changes. A queue of
-    // trigger events for each statement would replace this.
-    fn checks_restrict_before_actions(&self) -> bool {
-        true
-    }
-
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
-    }
-
-    fn relation_names_unique_across_kinds(&self) -> bool {
-        true
     }
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
@@ -670,93 +565,8 @@ impl Dialect for PostgresDialect {
         crate::classes::row_security_policies(schema, namespace, name)
     }
 
-    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
-        &[(crate::namespaces::PUBLIC_NAMESPACE, "public")]
-    }
-
-    fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
-        true
-    }
-
-    fn rejects_scalar_subquery_with_several_rows(&self) -> bool {
-        true
-    }
-
-    fn errors_on_zero_divisor(&self) -> bool {
-        true
-    }
-
-    fn evaluates_failing_constants_when_reached(&self) -> bool {
-        false
-    }
-
     fn write_array_blob_element(&self, out: &mut String, blob: &[u8]) {
         out.push_str(&crate::text::encode_bytea(blob, true));
-    }
-
-    fn distinct_order_by_must_be_result_column(&self) -> bool {
-        true
-    }
-
-    fn constraint_errors_show_values(&self) -> bool {
-        true
-    }
-
-    fn generates_integer_primary_keys(&self) -> bool {
-        false
-    }
-
-    // FIXME(pg-identifiers): PostgreSQL fires the triggers of an event in the
-    // byte order of their names: `tgname` has the collation C, so `"B"` and
-    // `"Z_"` run before `a`. The schema keeps a quoted name of tursopg in
-    // lowercase, so `"B"` runs after `a`. A schema that keeps the case of a
-    // quoted name, as PostgreSQL does, makes this order the same.
-    fn fires_triggers_in_name_order(&self) -> bool {
-        true
-    }
-
-    /// FIXME(registered-types): Core types the columns of the new table with the storage types of the engine. A column of a type that converts values is refused here. A copy of a smallint, integer, bigint or varchar(n) column is accepted, because its values stay what they are, but it is a plain column: it loses the range or length check, and a copied key is not described as its type. A CREATE TABLE AS that gives each column the registered type of its expression replaces this.
-    fn ctas_declares_registered_types(&self) -> bool {
-        true
-    }
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::DropConstraint
-    }
-
-    fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
-        ForeignKeyColumnCountCheck::AfterTargetLookup
-    }
-
-    fn mod_of_integers_is_integer(&self) -> bool {
-        true
-    }
-
-    fn sum_counts_infinite_inputs(&self) -> bool {
-        true
-    }
-
-    fn nan_is_a_value(&self) -> bool {
-        true
-    }
-
-    fn add_column_computes_default_for_existing_rows(&self) -> bool {
-        true
-    }
-
-    fn converts_values_before_not_null(&self) -> bool {
-        true
-    }
-
-    fn allows_qualified_columns_in_index_terms(&self) -> bool {
-        true
-    }
-
-    fn text_input_types_refuse_other_kinds(&self) -> bool {
-        true
-    }
-
-    fn json_contains_function(&self) -> Option<&'static str> {
-        Some("jsonb_contains")
     }
 
     fn checks(&self) -> &dyn DialectChecks {

@@ -965,12 +965,8 @@ mod tests {
     });
 
     impl Dialect for RowSecurityInSchemasWithState {
-        fn fires_triggers_in_name_order(&self) -> bool {
-            false
-        }
-
-        fn trigger_assign_function(&self) -> Option<&'static str> {
-            None
+        fn rules(&self) -> &'static crate::dialect::DialectRules {
+            &crate::dialect::SQLITE_RULES
         }
 
         fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {

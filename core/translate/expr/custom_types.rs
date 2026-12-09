@@ -1075,7 +1075,7 @@ pub(crate) fn emit_constraint_values_output(
     table: &BTreeTable,
     info: &mut ConstraintInfo,
 ) -> Result<()> {
-    if !resolver.catalog.dialect.constraint_errors_show_values() {
+    if !resolver.rules().writes.constraint_errors_show_values {
         return Ok(());
     }
     let names = if info.row_col_names.is_empty() {

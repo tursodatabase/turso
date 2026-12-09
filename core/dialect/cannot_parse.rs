@@ -5,7 +5,9 @@
 //! accident fails with the SQL it was asked to parse.
 
 use crate::ast;
-use crate::dialect::{CastSource, Dialect, DialectChecks, DialectTyping, TypeRef};
+use crate::dialect::{
+    CastSource, Dialect, DialectChecks, DialectRules, DialectTyping, TypeRef, SQLITE_RULES,
+};
 use crate::schema::{ForeignKeyTargetProblem, TypeDef};
 use crate::sync::Arc;
 use crate::{LimboError, Result};
@@ -13,12 +15,8 @@ use crate::{LimboError, Result};
 pub(crate) struct DialectThatCannotParse;
 
 impl Dialect for DialectThatCannotParse {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static DialectRules {
+        &SQLITE_RULES
     }
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {

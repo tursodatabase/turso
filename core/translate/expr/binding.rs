@@ -480,7 +480,7 @@ pub(crate) fn bind_column_default(
     stored_schema: bool,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if !resolver.catalog.dialect.binds_names_at_create() {
+    if !resolver.rules().binding.binds_names_at_create {
         return Ok(());
     }
     let scope = BindScope {
@@ -550,9 +550,9 @@ fn bind_self_reference_of(
     let place = match kind {
         SelfReference::IndexExpression
             if !resolver
-                .catalog
-                .dialect
-                .allows_qualified_columns_in_index_terms() =>
+                .rules()
+                .binding
+                .allows_qualified_columns_in_index_terms =>
         {
             Some("index expressions")
         }
@@ -859,7 +859,7 @@ fn bind_call(
     }
     if let Some(error) = error {
         let (arguments, _) = function_call_parts(expr);
-        if resolver.catalog.dialect.binding_stops_at_first_error() {
+        if resolver.rules().binding.binding_stops_at_first_error {
             // PostgreSQL transforms the arguments before it looks up the
             // function (transformFuncCall, then ParseFuncOrColumn), so an
             // error in an argument comes first.
@@ -1131,7 +1131,7 @@ fn report_error(
     error: LimboError,
     resolver: &Resolver<'_>,
 ) -> Result<()> {
-    if resolver.catalog.dialect.binding_stops_at_first_error() {
+    if resolver.rules().binding.binding_stops_at_first_error {
         return Err(error);
     }
     binding.error = Some(error);
@@ -1409,11 +1409,7 @@ fn bind_node(
                     referenced_tables.mark_column_used(m.table_id, m.col_idx);
                     return Ok(WalkControl::Continue);
                 }
-                if resolver
-                    .catalog
-                    .dialect
-                    .unknown_qualifier_is_missing_table()
-                {
+                if resolver.rules().binding.unknown_qualifier_is_missing_table {
                     crate::bail_parse_error!("no such table: {}", normalized_table_name);
                 }
                 crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
@@ -2025,10 +2021,10 @@ fn add_aggregate_of_query<'s>(
         // (analyze.c, parseCheckAggregates). tursopg does not compute such an
         // aggregate, so the code that reads it reports the misuse (42803).
         // Adding the aggregate to this query would replace this arm.
-        SubqueryOrigin::SelectOrderBy if resolver.catalog.dialect.sort_term_allows_aggregate() => {
+        SubqueryOrigin::SelectOrderBy if resolver.rules().binding.sort_term_allows_aggregate => {
             return Ok(owner_clause);
         }
-        _ if resolver.catalog.dialect.binding_stops_at_first_error() => {
+        _ if resolver.rules().binding.binding_stops_at_first_error => {
             crate::bail_parse_error!("misuse of aggregate: {}()", name)
         }
         _ => {
@@ -2947,9 +2943,9 @@ fn resolve_qualified_name(
 ) -> Result<QualifiedNameMatch> {
     let excluded = scope.hidden_tables;
     let use_nearest_table_only = resolver
-        .catalog
-        .dialect
-        .qualified_column_uses_nearest_table_only();
+        .rules()
+        .binding
+        .qualified_column_uses_nearest_table_only;
     let mut table_found = false;
     let mut found = None;
     for joined_table in table_references.joined_tables() {

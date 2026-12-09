@@ -8,25 +8,21 @@ mod expanded_sql;
 mod typing;
 
 use std::sync::Arc;
-use turso_core::dialect::{CastSource, TypeRef};
+use turso_core::dialect::{CastSource, DialectRules, TypeRef};
 use turso_core::schema::{ForeignKeyTargetProblem, TypeDef};
 use turso_core::{ast, Dialect, DialectChecks, DialectTyping, Result};
 use turso_parser::parser::Parser;
 
 pub use expanded_sql::expanded_sql;
-pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
+pub use turso_core::dialect::{SQLITE_RULES, SQLITE_VERSION, SQLITE_VERSION_NUMBER};
 pub use typing::type_of as sqlite_type_of;
 
 /// The SQLite dialect.
 pub struct SqliteDialect;
 
 impl Dialect for SqliteDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static DialectRules {
+        &SQLITE_RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {

@@ -556,7 +556,7 @@ pub fn translate_alter_table(
     validate(
         &alter_table,
         table_name,
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.rules().schema.supports_namespaces,
         connection,
     )?;
     reject_alter_of_view(&alter_table, table_name, resolver, namespace)?;
@@ -725,7 +725,7 @@ pub fn translate_alter_table(
             // A REFERENCES clause of the dropped column goes away with the
             // column. A FOREIGN KEY table constraint on it refuses the drop or
             // goes away too, as the dialect says.
-            match resolver.catalog.dialect.drop_column_in_table_foreign_key() {
+            match resolver.rules().schema.drop_column_in_table_foreign_key {
                 DropColumnInTableForeignKey::Refuse => {
                     if let Some(child) = btree
                         .foreign_keys
@@ -1076,7 +1076,7 @@ pub fn translate_alter_table(
                             &mut btree,
                             &new_column_name,
                             constraint,
-                            resolver.catalog.dialect.supports_namespaces(),
+                            resolver.rules().schema.supports_namespaces,
                         )?;
                     }
                     ast::ColumnConstraint::Check { expr, source } => {
@@ -1146,7 +1146,9 @@ pub fn translate_alter_table(
                     || dialect_converts_default(&column, resolver)?)
                     && connection
                         .dialect()
-                        .add_column_computes_default_for_existing_rows();
+                        .rules()
+                        .schema
+                        .add_column_computes_default_for_existing_rows;
                 // A default computed for each row is checked for NULL row by row
                 // in emit_column_constraints_validation.
                 let needs_notnull_check = column.notnull()
@@ -1616,7 +1618,7 @@ pub fn translate_alter_table(
                             &mut table,
                             col_name,
                             constraint,
-                            resolver.catalog.dialect.supports_namespaces(),
+                            resolver.rules().schema.supports_namespaces,
                         )?;
                     }
                 }
@@ -2000,9 +2002,9 @@ fn translate_add_constraint(
                 btree.name.as_str(),
                 &constraint,
                 next_foreign_key_decl_order(&btree),
-                dialect.supports_namespaces(),
+                dialect.rules().schema.supports_namespaces,
                 btree.name.rules(),
-                dialect.foreign_key_column_count_check(),
+                dialect.rules().schema.foreign_key_column_count_check,
             )?);
             // As for CREATE TABLE, the dialect decides what to do with a
             // foreign key if its parent table or columns cannot be its key.
@@ -2076,11 +2078,7 @@ fn translate_add_constraint(
             // CONSTRAINT, and the PostgreSQL dialect does not ask for this
             // check. A dialect that asks for it must add the check here.
             turso_assert!(
-                !(btree.is_strict
-                    && resolver
-                        .catalog
-                        .dialect
-                        .core_checks_check_constraint_types()),
+                !(btree.is_strict && resolver.rules().schema.core_checks_check_constraint_types),
                 "ADD CHECK does not compare the types in a CHECK of a STRICT table"
             );
             schema::check_check_constraint_type(expr, &bound_expr, &btree, &resolver.catalog)?;

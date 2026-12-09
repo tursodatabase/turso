@@ -1075,7 +1075,7 @@ pub fn translate_create_sequence(
     // like that would be read as a sequence of another namespace. The other
     // reserved prefixes are for tables: a sequence's backing table has a
     // prefix of its own, so they cannot collide.
-    if resolver.catalog.dialect.supports_namespaces()
+    if resolver.rules().schema.supports_namespaces
         && normalized_name.starts_with(MANGLED_NAME_PREFIX)
         && !connection.is_nested_stmt()
     {

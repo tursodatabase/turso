@@ -470,7 +470,12 @@ fn check_divisor(
     lhs: usize,
     rhs: usize,
 ) -> Result<(), Box<LimboError>> {
-    if !connection.dialect_ref().errors_on_zero_divisor() {
+    if !connection
+        .dialect_ref()
+        .rules()
+        .values
+        .errors_on_zero_divisor
+    {
         return Ok(());
     }
     if matches!(state.registers[lhs].get_value(), Value::Null) {
@@ -7642,7 +7647,7 @@ fn init_agg_payload(func: &AggFunc, payload: &mut crate::alloc::Vec<Value>) -> R
 ///   - `approx`: 1 if result is approximate (float arithmetic used)
 ///   - `ovrfl`: 1 if integer overflow occurred (Total promotes to float, Sum errors)
 ///   - `pos_inf`/`neg_inf`: number of +Inf/-Inf inputs, which are not added to `acc`
-///     when `counts_infinite_inputs` is set (see `Dialect::sum_counts_infinite_inputs`)
+///     when `counts_infinite_inputs` is set (see `ValueRules::sum_counts_infinite_inputs`)
 /// - **Min/Max**: `[current_extreme: Value]` - tracks min/max seen so far
 /// - **GroupConcat/StringAgg**:
 ///   `[accumulated: Null|Text, count: Integer, first_separator_len: Integer,
@@ -9157,7 +9162,11 @@ pub fn op_agg_inverse(
     };
     let payload = agg.payload_mut();
     let counts_infinite_inputs = matches!(func, AggFunc::Sum | AggFunc::Total | AggFunc::Avg)
-        && connection.dialect_ref().sum_counts_infinite_inputs();
+        && connection
+            .dialect_ref()
+            .rules()
+            .values
+            .sum_counts_infinite_inputs;
     inverse_agg_payload(func, arg, payload, counts_infinite_inputs)?;
 
     state.pc += 1;
@@ -9883,7 +9892,11 @@ fn step_builtin_agg(
         agg.payload_vec_mut(),
         collation,
         matches!(func, AggFunc::Sum | AggFunc::Total | AggFunc::Avg)
-            && connection.dialect_ref().sum_counts_infinite_inputs(),
+            && connection
+                .dialect_ref()
+                .rules()
+                .values
+                .sum_counts_infinite_inputs,
     )
 }
 
@@ -10898,15 +10911,18 @@ pub fn op_function(
                 let lhs = state.registers[*start_reg].get_value();
                 let rhs = state.registers[*start_reg + 1].get_value();
                 let dialect = connection.dialect();
-                let result =
-                    lhs.exec_math_binary(rhs, math_func, dialect.errors_on_zero_divisor())?;
+                let result = lhs.exec_math_binary(
+                    rhs,
+                    math_func,
+                    dialect.rules().values.errors_on_zero_divisor,
+                )?;
                 let result = match (
                     math_func,
                     Numeric::from_value_strict(lhs),
                     Numeric::from_value_strict(rhs),
                 ) {
                     (MathFunc::Mod, Some(Numeric::Integer(lhs)), Some(Numeric::Integer(rhs)))
-                        if rhs != 0 && dialect.mod_of_integers_is_integer() =>
+                        if rhs != 0 && dialect.rules().values.mod_of_integers_is_integer =>
                     {
                         Value::from_i64(lhs.wrapping_rem(rhs))
                     }
@@ -10993,7 +11009,8 @@ pub fn op_function(
                     };
                     let rename_to =
                         normalize_ident(connection.ident_rules(), original_rename_to.as_str());
-                    let supports_namespaces = connection.dialect().supports_namespaces();
+                    let supports_namespaces =
+                        connection.dialect().rules().schema.supports_namespaces;
                     let row_namespace =
                         crate::namespace::demangle_name(supports_namespaces, &name).0;
 

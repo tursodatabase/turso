@@ -1021,9 +1021,9 @@ fn test_do_open_skips_registry() {
     );
 }
 
-/// Division by zero is a dialect property: a dialect that overrides
-/// `errors_on_zero_divisor()` to return `true` raises `LimboError::DivisionByZero`;
-/// the default SQLite dialect returns NULL. A NULL dividend returns NULL in
+/// Division by zero is a dialect property: a dialect whose rules set
+/// `ValueRules::errors_on_zero_divisor` raises `LimboError::DivisionByZero`;
+/// the SQLite dialect returns NULL. A NULL dividend returns NULL in
 /// both cases.
 #[test]
 fn test_errors_on_zero_divisor_dialect() {
@@ -1034,12 +1034,16 @@ fn test_errors_on_zero_divisor_dialect() {
 
     struct DivisionRaisesErrorDialect;
     impl Dialect for DivisionRaisesErrorDialect {
-        fn fires_triggers_in_name_order(&self) -> bool {
-            false
-        }
-
-        fn trigger_assign_function(&self) -> Option<&'static str> {
-            None
+        fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+            // The rules of SQLite, but integer division by zero raises an error.
+            const RULES: turso_core::dialect::DialectRules = turso_core::dialect::DialectRules {
+                values: turso_core::dialect::ValueRules {
+                    errors_on_zero_divisor: true,
+                    ..turso_sqlite::SQLITE_RULES.values
+                },
+                ..turso_sqlite::SQLITE_RULES
+            };
+            &RULES
         }
 
         fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -1120,9 +1124,6 @@ fn test_errors_on_zero_divisor_dialect() {
             arg_count: usize,
         ) -> turso_core::Result<Option<turso_core::Func>> {
             SqliteDialect.resolve_function(name, arg_count)
-        }
-        fn errors_on_zero_divisor(&self) -> bool {
-            true
         }
     }
 

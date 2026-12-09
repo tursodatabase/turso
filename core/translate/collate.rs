@@ -497,10 +497,7 @@ pub fn in_subquery_collation(
         &types[1],
         resolver.schema(),
         resolver.catalog.dialect.as_ref(),
-        resolver
-            .catalog
-            .dialect
-            .compares_timestamp_with_timestamptz(),
+        resolver.rules().values.compares_timestamp_with_timestamptz,
     )?;
     check_in_subquery_operator(
         lhs,
@@ -1340,11 +1337,7 @@ pub(crate) fn refuse_timestamp_timestamptz_comparison_in_schema_expr(
         SelfReference::PartialIndexWhere => INDEX_PREDICATE_NOT_IMMUTABLE,
         SelfReference::Check | SelfReference::RowSecurityPolicy => return Ok(()),
     };
-    if !resolver
-        .catalog
-        .dialect
-        .compares_timestamp_with_timestamptz()
-    {
+    if !resolver.rules().values.compares_timestamp_with_timestamptz {
         return Ok(());
     }
     // The comparisons of `expr` are checked as the translator checks them

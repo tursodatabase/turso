@@ -961,7 +961,7 @@ impl Database {
     ) -> Result<Self> {
         let opts = options.db_opts;
         let dialect = options.dialect.clone();
-        if opts.enable_custom_types && !dialect.requires_custom_types() {
+        if opts.enable_custom_types && !dialect.rules().schema.requires_custom_types {
             return Err(LimboError::InvalidArgument(
                 CUSTOM_TYPES_REMOVED.to_string(),
             ));
@@ -1000,7 +1000,8 @@ impl Database {
             None
         };
 
-        let enable_custom_types = opts.enable_custom_types || dialect.requires_custom_types();
+        let enable_custom_types =
+            opts.enable_custom_types || dialect.rules().schema.requires_custom_types;
 
         let enum_ranks = Arc::new(crate::type_ordering::EnumRanks::default());
         let db = Database {
@@ -3987,7 +3988,7 @@ impl Database {
     }
 
     pub fn experimental_custom_types_enabled(&self) -> bool {
-        self.opts.enable_custom_types || self.dialect.requires_custom_types()
+        self.opts.enable_custom_types || self.dialect.rules().schema.requires_custom_types
     }
 
     pub fn experimental_encryption_enabled(&self) -> bool {

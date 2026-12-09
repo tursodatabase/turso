@@ -626,9 +626,9 @@ pub(crate) fn bind_join_conditions(
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_tables_since_comma = resolver
-        .catalog
-        .dialect
-        .join_condition_reads_only_tables_since_comma();
+        .rules()
+        .binding
+        .join_condition_reads_only_tables_since_comma;
     let has_right_or_full_join = table_references.joined_tables().iter().any(|table| {
         table
             .join_info
@@ -1155,9 +1155,9 @@ pub(crate) fn append_vtab_predicates_to_where_clause(
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
     let reads_only_earlier_tables = resolver
-        .catalog
-        .dialect
-        .table_function_arguments_read_only_earlier_tables();
+        .rules()
+        .binding
+        .table_function_arguments_read_only_earlier_tables;
     for mut expr in vtab_predicates.drain(..) {
         let table_function = vtab_predicate_table_id(&expr)
             .expect("a table-function argument must constrain its hidden column");

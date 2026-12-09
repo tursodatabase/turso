@@ -432,10 +432,9 @@ fn prepare_update_plan(
     // aggregate context (NC_UUpsert only), so an aggregate that it must
     // compute is a misuse.
     let (set_origin, set_computes_aggregates) = if is_update_from {
-        let dialect = &resolver.catalog.dialect;
         (
             SubqueryOrigin::SelectList,
-            dialect.update_from_set_computes_aggregates(),
+            resolver.rules().binding.update_from_set_computes_aggregates,
         )
     } else {
         (SubqueryOrigin::DmlSet, false)
@@ -482,7 +481,7 @@ fn prepare_update_plan(
         // base table name, not the UPDATE alias. Keep the target table in scope, but
         // under its schema name so `RETURNING t.col` works while `RETURNING alias.col`
         // still fails. PostgreSQL keeps the alias.
-        if resolver.catalog.dialect.returning_uses_table_name() {
+        if resolver.rules().binding.returning_uses_table_name {
             returning_target.identifier = table_name.to_string();
             returning_target.has_alias = false;
         }

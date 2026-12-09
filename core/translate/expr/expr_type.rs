@@ -773,12 +773,9 @@ fn base_table_column_type(
 fn table_column_type(table: &Table, column: &Column, env: &TypeEnv) -> ExprType {
     let schema = env.schema();
     let declared = matches!(table, Table::Virtual(_))
-        && env.resolver().is_some_and(|resolver| {
-            resolver
-                .catalog
-                .dialect
-                .virtual_columns_have_declared_types()
-        });
+        && env
+            .resolver()
+            .is_some_and(|resolver| resolver.rules().values.virtual_columns_have_declared_types);
     if declared {
         if let Some(type_def) = schema.get_type_def_unchecked(&column.ty_str) {
             return ExprType::Custom {

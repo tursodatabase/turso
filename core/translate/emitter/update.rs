@@ -822,11 +822,8 @@ fn emit_update_column_values<'a>(
                         &t_ctx.resolver,
                     )?;
 
-                    let key_may_be_generated = t_ctx
-                        .resolver
-                        .catalog
-                        .dialect
-                        .generates_integer_primary_keys();
+                    let key_may_be_generated =
+                        t_ctx.resolver.rules().writes.generates_integer_primary_keys;
                     if table_column.is_rowid_alias() && !key_may_be_generated {
                         emit_notnull_constraint_check(
                             program,
@@ -1377,9 +1374,9 @@ fn emit_update_insns<'a>(
                 && (btree.columns().iter().any(|c| c.is_generated())
                     || t_ctx
                         .resolver
-                        .catalog
-                        .dialect
-                        .converts_values_before_not_null())
+                        .rules()
+                        .writes
+                        .converts_values_before_not_null)
         });
 
     let table_column_was_read = emit_update_column_values(

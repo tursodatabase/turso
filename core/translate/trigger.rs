@@ -106,7 +106,7 @@ pub fn translate_create_trigger(
     let normalized_trigger_name =
         normalize_ident(resolver.schema().ident_rules(), trigger_name.name.as_str());
     if is_reserved_object_name(
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.rules().schema.supports_namespaces,
         &normalized_trigger_name,
     ) && !connection.is_nested_stmt()
     {

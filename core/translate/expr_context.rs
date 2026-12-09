@@ -91,9 +91,9 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
             .is_some_and(|schema| schema.refuse_timestamp_with_timestamptz)
             && self
                 .resolver
-                .catalog
-                .dialect
-                .compares_timestamp_with_timestamptz()
+                .rules()
+                .values
+                .compares_timestamp_with_timestamptz
     }
 
     pub(crate) fn expr_collation(&self, expr: &Expr) -> Result<CollationSeq> {

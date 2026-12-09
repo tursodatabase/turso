@@ -9,12 +9,16 @@ use turso_sqlite::SqliteDialect;
 struct CustomTypesDialect;
 
 impl Dialect for CustomTypesDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        // The rules of SQLite, with the custom types that this dialect needs.
+        const RULES: turso_core::dialect::DialectRules = turso_core::dialect::DialectRules {
+            schema: turso_core::dialect::SchemaRules {
+                requires_custom_types: true,
+                ..turso_sqlite::SQLITE_RULES.schema
+            },
+            ..turso_sqlite::SQLITE_RULES
+        };
+        &RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -69,10 +73,6 @@ impl Dialect for CustomTypesDialect {
 
     fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        true
     }
 }
 

@@ -87,10 +87,12 @@ fn validate(
     if tbl_name.eq_ignore_ascii_case("sqlite_sequence") {
         crate::bail_parse_error!("table sqlite_sequence may not be indexed");
     }
-    if (is_reserved_object_name(connection.dialect().supports_namespaces(), idx_name)
-        || RESERVED_TABLE_PREFIXES
-            .iter()
-            .any(|prefix| tbl_name.starts_with(prefix)))
+    if (is_reserved_object_name(
+        connection.dialect().rules().schema.supports_namespaces,
+        idx_name,
+    ) || RESERVED_TABLE_PREFIXES
+        .iter()
+        .any(|prefix| tbl_name.starts_with(prefix)))
         && !connection.is_nested_stmt()
     {
         bail_parse_error!(
@@ -784,7 +786,7 @@ pub(crate) fn emit_refill_index(
             });
             // SQLite's message names only the columns, so the program reads the
             // key only for a dialect that shows the values.
-            let constraint_info = if resolver.catalog.dialect.constraint_errors_show_values() {
+            let constraint_info = if resolver.rules().writes.constraint_errors_show_values {
                 // The pseudo cursor still reads the previous record, which has
                 // the same key as the current record.
                 let key_start = program.alloc_registers(columns.len());

@@ -2434,7 +2434,7 @@ impl Schema {
     /// Whether `resolved` is a type that reads text and has an ENCODE, such as
     /// date or json, in a dialect that refuses a CAST from such a type to a
     /// type that does not read text (see
-    /// `Dialect::text_input_types_refuse_other_kinds`). A number stored into
+    /// `ValueRules::text_input_types_refuse_other_kinds`). A number stored into
     /// or cast to such a type is not refused; it is read as its text. The
     /// check looks at what the type declares, not at its name.
     pub fn refuses_non_text_input(
@@ -2442,7 +2442,7 @@ impl Schema {
         resolved: &ResolvedType,
         dialect: &dyn crate::dialect::Dialect,
     ) -> Result<bool> {
-        if !dialect.text_input_types_refuse_other_kinds() {
+        if !dialect.rules().values.text_input_types_refuse_other_kinds {
             return Ok(false);
         }
         let has_encode = resolved
@@ -4428,7 +4428,7 @@ impl Schema {
                 )?;
                 Ok(expr)
             };
-            let binds_defaults = resolver.catalog.dialect.binds_names_at_create();
+            let binds_defaults = resolver.rules().binding.binds_names_at_create;
             let skip = |id: NamespaceId, name: &str| only.is_some_and(|o| o != (id, name));
             for (&id, namespace) in &self.namespaces {
                 for (name, table) in &namespace.tables {
@@ -5056,7 +5056,7 @@ impl Schema {
     ///
     /// The keys come in the order in which they apply to a row of the parent
     /// table, which the dialect chooses (see
-    /// [crate::dialect::Dialect::foreign_key_order]). For SQLite, the keys of
+    /// [crate::dialect::WriteRules::foreign_key_order]). For SQLite, the keys of
     /// the table that was created last come first, and within a table the key
     /// that was declared last comes first. For PostgreSQL, the order is the
     /// reverse.
@@ -10099,12 +10099,8 @@ mod tests {
     }
 
     impl crate::dialect::Dialect for StoredViewsDialect {
-        fn fires_triggers_in_name_order(&self) -> bool {
-            false
-        }
-
-        fn trigger_assign_function(&self) -> Option<&'static str> {
-            None
+        fn rules(&self) -> &'static crate::dialect::DialectRules {
+            &crate::dialect::SQLITE_RULES
         }
 
         fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {

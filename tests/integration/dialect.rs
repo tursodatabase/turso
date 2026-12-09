@@ -107,12 +107,8 @@ impl turso_core::native_ext::ScalarCall for TestMax {
 }
 
 impl Dialect for TestDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        &turso_sqlite::SQLITE_RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -366,12 +362,8 @@ impl StrictTestDialect {
 }
 
 impl Dialect for StrictTestDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        &turso_sqlite::SQLITE_RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -785,12 +777,8 @@ fn create_table_stores_dialect_formatted_sql() {
 struct NoFunctionsDialect;
 
 impl Dialect for NoFunctionsDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        &turso_sqlite::SQLITE_RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -883,12 +871,8 @@ impl Dialect for NoFunctionsDialect {
 struct ShoutingUpperDialect;
 
 impl Dialect for ShoutingUpperDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        &turso_sqlite::SQLITE_RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -1015,12 +999,16 @@ fn dialect_owns_builtin_scalar_function_behavior() {
 struct NoMinusForTextDialect;
 
 impl Dialect for NoMinusForTextDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        // The rules of SQLite, with the custom types that this dialect needs.
+        const RULES: turso_core::dialect::DialectRules = turso_core::dialect::DialectRules {
+            schema: turso_core::dialect::SchemaRules {
+                requires_custom_types: true,
+                ..turso_sqlite::SQLITE_RULES.schema
+            },
+            ..turso_sqlite::SQLITE_RULES
+        };
+        &RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -1045,10 +1033,6 @@ impl Dialect for NoMinusForTextDialect {
 
     fn name(&self) -> &'static str {
         "no-minus-for-text"
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        true
     }
 
     fn schema_builder(
@@ -1992,12 +1976,16 @@ fn schema_of_a_dialect_that_adds_to_the_builder_keeps_its_namespace_support() {
 struct NamespacesAndOwnBuilderDialect;
 
 impl Dialect for NamespacesAndOwnBuilderDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        // The rules of SQLite, with namespaces.
+        const RULES: turso_core::dialect::DialectRules = turso_core::dialect::DialectRules {
+            schema: turso_core::dialect::SchemaRules {
+                supports_namespaces: true,
+                ..turso_sqlite::SQLITE_RULES.schema
+            },
+            ..turso_sqlite::SQLITE_RULES
+        };
+        &RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -2052,10 +2040,6 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
-    }
-
-    fn supports_namespaces(&self) -> bool {
-        true
     }
 
     fn schema_builder(
@@ -2204,12 +2188,30 @@ struct DialectWithCatalog<C> {
 }
 
 impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        // The rules of SQLite, with the custom types that this dialect needs, and
+        // with namespaces when the dialect has them.
+        const WITHOUT_NAMESPACES: turso_core::dialect::DialectRules =
+            turso_core::dialect::DialectRules {
+                schema: turso_core::dialect::SchemaRules {
+                    requires_custom_types: true,
+                    ..turso_sqlite::SQLITE_RULES.schema
+                },
+                ..turso_sqlite::SQLITE_RULES
+            };
+        const WITH_NAMESPACES: turso_core::dialect::DialectRules =
+            turso_core::dialect::DialectRules {
+                schema: turso_core::dialect::SchemaRules {
+                    supports_namespaces: true,
+                    ..WITHOUT_NAMESPACES.schema
+                },
+                ..WITHOUT_NAMESPACES
+            };
+        if self.namespaces {
+            &WITH_NAMESPACES
+        } else {
+            &WITHOUT_NAMESPACES
+        }
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -2234,10 +2236,6 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
 
     fn name(&self) -> &'static str {
         "catalog-test"
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        true
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
@@ -2269,10 +2267,6 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
 
     fn catalog(&self) -> &dyn turso_core::Catalog {
         &self.catalog
-    }
-
-    fn supports_namespaces(&self) -> bool {
-        self.namespaces
     }
 }
 
@@ -2547,12 +2541,16 @@ fn the_catalog_gets_a_new_schema_and_a_dropped_schema() {
 struct DialectThatKeepsNan;
 
 impl Dialect for DialectThatKeepsNan {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        // The rules of SQLite, but a REAL can be NaN.
+        const RULES: turso_core::dialect::DialectRules = turso_core::dialect::DialectRules {
+            values: turso_core::dialect::ValueRules {
+                nan_is_a_value: true,
+                ..turso_sqlite::SQLITE_RULES.values
+            },
+            ..turso_sqlite::SQLITE_RULES
+        };
+        &RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -2604,10 +2602,6 @@ impl Dialect for DialectThatKeepsNan {
 
     fn typing(&self) -> &dyn DialectTyping {
         &SqliteDialect
-    }
-
-    fn nan_is_a_value(&self) -> bool {
-        true
     }
 }
 
@@ -2764,12 +2758,16 @@ impl Type for Labelled {
 struct LabelledDialect(TypeOrdering);
 
 impl Dialect for LabelledDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        // The rules of SQLite, with the custom types that this dialect needs.
+        const RULES: turso_core::dialect::DialectRules = turso_core::dialect::DialectRules {
+            schema: turso_core::dialect::SchemaRules {
+                requires_custom_types: true,
+                ..turso_sqlite::SQLITE_RULES.schema
+            },
+            ..turso_sqlite::SQLITE_RULES
+        };
+        &RULES
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
@@ -2824,10 +2822,6 @@ impl Dialect for LabelledDialect {
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         SqliteDialect.parse_internal(sql)
-    }
-
-    fn requires_custom_types(&self) -> bool {
-        true
     }
 
     fn schema_builder(

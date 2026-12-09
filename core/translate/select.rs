@@ -954,7 +954,7 @@ fn finish_select_plan(
         // too, but a later one.
         let has_having = group_by.as_ref().is_some_and(|g| g.having.is_some());
         let having_makes_query_grouped =
-            has_having && resolver.catalog.dialect.having_makes_query_grouped();
+            has_having && resolver.rules().binding.having_makes_query_grouped;
         let allows_aggregates = group_by.as_ref().is_some_and(|g| !g.exprs.is_empty())
             || !query.aggregates.borrow().is_empty()
             || having_makes_query_grouped;
@@ -2053,8 +2053,11 @@ fn check_order_by_of_distinct_is_in_select_list(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
-    let dialect = &resolver.catalog.dialect;
-    if !dialect.distinct_order_by_must_be_result_column() {
+    if !resolver
+        .rules()
+        .binding
+        .distinct_order_by_must_be_result_column
+    {
         return Ok(());
     }
     let is_in_select_list = |expr: &ast::Expr| {

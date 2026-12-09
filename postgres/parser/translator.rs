@@ -485,7 +485,7 @@ impl PostgreSQLTranslator {
             .as_ref()
             .ok_or_else(|| ParseError::internal_error("CREATE TRIGGER missing table name"))?;
         // Core reads the command `SELECT test_assign('column', value)` as an
-        // assignment (see Dialect::trigger_assign_function).
+        // assignment (see WriteRules::trigger_assign_function).
         let commands = arguments
             .chunks(2)
             .map(|pair| {

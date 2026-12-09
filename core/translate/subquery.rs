@@ -555,9 +555,9 @@ fn finish_row_value_subquery_plan(
             && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
             && plan.window.is_none());
     let row_count_reg = (resolver
-        .catalog
-        .dialect
-        .rejects_scalar_subquery_with_several_rows()
+        .rules()
+        .values
+        .rejects_scalar_subquery_with_several_rows
         && !is_single_row_aggregate)
         .then(|| program.alloc_register());
     set_select_plan_destination(
@@ -847,7 +847,7 @@ pub fn plan_subqueries_from_returning(
     // SQLite's RETURNING reads the row the statement wrote, from registers,
     // as a pseudo table (NC_UBaseReg). PostgreSQL's RETURNING reads the FROM
     // entry of the target.
-    let returned_row: Vec<_> = if resolver.catalog.dialect.returning_uses_table_name() {
+    let returned_row: Vec<_> = if resolver.rules().binding.returning_uses_table_name {
         table_references
             .joined_tables()
             .iter()

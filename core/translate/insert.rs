@@ -189,7 +189,7 @@ pub struct InsertEmitCtx<'a> {
     pub returning_buffer: Option<ReturningBufferCtx>,
     /// Ephemeral table of the rowids this statement inserted or updated, used
     /// when a DO UPDATE must fail on such a row (see
-    /// [crate::Dialect::upsert_rejects_row_written_by_same_statement]).
+    /// [crate::dialect::WriteRules::upsert_rejects_row_written_by_same_statement]).
     pub written_rowids_cursor_id: Option<usize>,
     /// The source type of each value of a row, in the order of the values.
     pub value_sources: Vec<crate::dialect::CastSource>,
@@ -457,7 +457,7 @@ pub fn translate_insert(
         && statement_gives_rowid(
             &table,
             &columns,
-            resolver.catalog.dialect.generates_integer_primary_keys(),
+            resolver.rules().writes.generates_integer_primary_keys,
         );
     // Build a list of upsert constraints/indexes we need to run preflight
     // checks against, in the proper order of evaluation,
@@ -542,9 +542,9 @@ pub fn translate_insert(
     }
 
     if resolver
-        .catalog
-        .dialect
-        .upsert_rejects_row_written_by_same_statement()
+        .rules()
+        .writes
+        .upsert_rejects_row_written_by_same_statement
         && upsert_actions
             .iter()
             .any(|(_, _, upsert)| matches!(upsert.do_clause, UpsertDo::Set { .. }))
@@ -585,7 +585,7 @@ pub fn translate_insert(
         &table,
         &columns,
         ctx.num_values,
-        resolver.catalog.dialect.generates_integer_primary_keys(),
+        resolver.rules().writes.generates_integer_primary_keys,
     )?;
 
     let relevant_before_triggers = get_triggers_including_temp(
@@ -797,7 +797,7 @@ pub fn translate_insert(
     };
     let types_checked_first = insertion.has_generated_columns()
         || has_before_triggers
-        || resolver.catalog.dialect.converts_values_before_not_null();
+        || resolver.rules().writes.converts_values_before_not_null;
     if !types_checked_first {
         emit_notnulls(program, &ctx, &insertion, resolver, false, |column| {
             !column.is_generated() && !has_custom_type(column)
@@ -2056,7 +2056,7 @@ fn emit_notnulls(
             });
             if row_is_encoded
                 && table_has_custom_type
-                && resolver.catalog.dialect.constraint_errors_show_values()
+                && resolver.rules().writes.constraint_errors_show_values
             {
                 program.emit_insn(Insn::NotNull {
                     reg: check_reg,

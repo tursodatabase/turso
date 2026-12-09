@@ -585,7 +585,7 @@ struct ParentKeyRun<'a> {
 ///
 /// 1. Child OLD decrements: cancel pre-existing missing-parent violations of
 ///    this row's old child keys before any new violation is counted.
-/// 2. Parent OLD checks (in `dialect.foreign_key_order()`): check other child
+/// 2. Parent OLD checks (in the `foreign_key_order` of the dialect): check other child
 ///    rows referencing each changed parent key, plus this row's own new child
 ///    key for self-referencing keys.
 /// 3. Child NEW checks: count missing parents for this row's new child keys.
@@ -659,7 +659,7 @@ pub fn emit_fk_update_checks(
         resolver,
     )?;
 
-    // Phase 2: Parent OLD checks, in dialect.foreign_key_order().
+    // Phase 2: Parent OLD checks, in the foreign_key_order of the dialect.
     for &ParentKeyRun { key_idx, fks } in &prepared.runs {
         let key = &prepared.keys[key_idx];
         let skip = program.allocate_label();
@@ -2107,8 +2107,7 @@ fn emit_fk_referenced_parent_violation(
 /// other keys. For another dialect the child row is counted, and the RESTRICT
 /// key is checked at its turn (see [restrict_is_checked_at_its_turn]).
 fn restrict_fails_at_once(resolver: &Resolver, action: RefAct) -> bool {
-    resolver.fk_action_is_restrict(action)
-        && resolver.catalog.dialect.checks_restrict_before_actions()
+    resolver.fk_action_is_restrict(action) && resolver.rules().writes.checks_restrict_before_actions
 }
 
 /// Whether any foreign key in `affected_parent_fks` needs
@@ -2242,10 +2241,10 @@ pub fn fire_fk_update_actions(
 /// that apply to a deleted or updated parent row, after the actions of the
 /// keys that come before it. With PRAGMA defer_foreign_keys, COMMIT checks
 /// the count of the key instead, and a dialect can check RESTRICT before
-/// all actions (see [crate::dialect::Dialect::checks_restrict_before_actions]).
+/// all actions (see [crate::dialect::WriteRules::checks_restrict_before_actions]).
 fn restrict_is_checked_at_its_turn(resolver: &Resolver) -> bool {
     resolver.fk_action_is_restrict(RefAct::Restrict)
-        && !resolver.catalog.dialect.checks_restrict_before_actions()
+        && !resolver.rules().writes.checks_restrict_before_actions
 }
 
 /// Scans child rows referencing, through `fk_ref`, the parent key in the

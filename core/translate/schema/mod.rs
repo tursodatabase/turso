@@ -722,9 +722,13 @@ fn validate(
             table_name,
             body,
             0,
-            resolver.dialect.supports_namespaces(),
+            resolver.dialect.rules().schema.supports_namespaces,
             resolver.schema().ident_rules(),
-            resolver.dialect.foreign_key_column_count_check(),
+            resolver
+                .dialect
+                .rules()
+                .schema
+                .foreign_key_column_count_check,
         )?;
         // As in SQLite's sqlite3EndTable, the CHECK constraints are bound
         // first and the generated columns after them.
@@ -758,7 +762,13 @@ fn validate(
         });
         for expr in column_checks.chain(table_checks) {
             let expr = bind(expr, SelfReference::Check)?;
-            if is_strict && resolver.dialect.core_checks_check_constraint_types() {
+            if is_strict
+                && resolver
+                    .dialect
+                    .rules()
+                    .schema
+                    .core_checks_check_constraint_types
+            {
                 validate_check_types_in_expr(&expr, &col_refs, resolver)?;
             }
         }
@@ -1337,7 +1347,12 @@ fn registered_type_to_declare(
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Option<String> {
-    if !connection.dialect().ctas_declares_registered_types() {
+    if !connection
+        .dialect()
+        .rules()
+        .schema
+        .ctas_declares_registered_types
+    {
         return None;
     }
     match query_column_type(plan, column, resolver) {
@@ -1452,7 +1467,7 @@ fn emit_ctas_insert(
         table_name,
         body,
         0,
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.rules().schema.supports_namespaces,
         resolver.schema().ident_rules(),
         // CREATE TABLE AS has no foreign keys.
         ForeignKeyColumnCountCheck::WhenParsed,
@@ -1598,7 +1613,7 @@ pub fn translate_create_table(
 
     if !connection.is_mvcc_bootstrap_connection()
         && is_reserved_object_name(
-            connection.dialect().supports_namespaces(),
+            connection.dialect().rules().schema.supports_namespaces,
             &normalized_tbl_name,
         )
         && !connection.is_nested_stmt()
@@ -1801,9 +1816,9 @@ pub fn translate_create_table(
         &mangled_tbl_name,
         &body,
         0,
-        resolver.catalog.dialect.supports_namespaces(),
+        resolver.rules().schema.supports_namespaces,
         resolver.schema().ident_rules(),
-        resolver.catalog.dialect.foreign_key_column_count_check(),
+        resolver.rules().schema.foreign_key_column_count_check,
     )?;
     // The schema of the table's database does the same when it loads the
     // table, so the catalog sees the table as a later statement will.
@@ -2007,7 +2022,7 @@ pub fn translate_create_schema(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    if !resolver.catalog.dialect.supports_namespaces() {
+    if !resolver.rules().schema.supports_namespaces {
         bail_parse_error!("CREATE SCHEMA is not supported");
     }
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
@@ -2053,7 +2068,7 @@ pub fn translate_drop_schema(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    if !resolver.catalog.dialect.supports_namespaces() {
+    if !resolver.rules().schema.supports_namespaces {
         bail_parse_error!("DROP SCHEMA is not supported");
     }
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
@@ -3120,11 +3135,7 @@ pub(crate) fn relation_name_is_taken(
     name: &str,
     if_not_exists: bool,
 ) -> Result<bool> {
-    if !resolver
-        .catalog
-        .dialect
-        .relation_names_unique_across_kinds()
-    {
+    if !resolver.rules().schema.relation_names_unique_across_kinds {
         return Ok(false);
     }
     let taken = resolver.with_schema(namespace.database_id, |schema| {

@@ -20,8 +20,30 @@ struct AssignDialect {
 }
 
 impl Dialect for AssignDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
+    fn rules(&self) -> &'static turso_core::dialect::DialectRules {
+        // The rules of SQLite, with the function that assigns to NEW, and with
+        // the custom types when the dialect has them.
+        const WITHOUT_CUSTOM_TYPES: turso_core::dialect::DialectRules =
+            turso_core::dialect::DialectRules {
+                writes: turso_core::dialect::WriteRules {
+                    trigger_assign_function: Some("test_assign"),
+                    ..turso_sqlite::SQLITE_RULES.writes
+                },
+                ..turso_sqlite::SQLITE_RULES
+            };
+        const WITH_CUSTOM_TYPES: turso_core::dialect::DialectRules =
+            turso_core::dialect::DialectRules {
+                schema: turso_core::dialect::SchemaRules {
+                    requires_custom_types: true,
+                    ..turso_sqlite::SQLITE_RULES.schema
+                },
+                ..WITHOUT_CUSTOM_TYPES
+            };
+        if self.custom_types {
+            &WITH_CUSTOM_TYPES
+        } else {
+            &WITHOUT_CUSTOM_TYPES
+        }
     }
 
     fn is_value_keyword(&self, _word: &str) -> bool {
@@ -44,10 +66,6 @@ impl Dialect for AssignDialect {
         }
     }
 
-    fn requires_custom_types(&self) -> bool {
-        self.custom_types
-    }
-
     fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
         let builder =
             turso_core::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)?;
@@ -64,10 +82,6 @@ impl Dialect for AssignDialect {
         typer: &turso_core::dialect::ExprTyper,
     ) -> turso_core::dialect::ExprType {
         turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        Some("test_assign")
     }
 
     fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {

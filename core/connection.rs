@@ -4098,7 +4098,7 @@ impl Connection {
                     let (backing_table_name, seq_name) = entry;
                     let normalized = crate::util::normalize_ident(self.ident_rules(), &seq_name);
                     let (namespace, sequence_name) = crate::namespace::demangle_name(
-                        self.dialect().supports_namespaces(),
+                        self.dialect().rules().schema.supports_namespaces,
                         &normalized,
                     );
                     let already_present =

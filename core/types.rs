@@ -816,7 +816,7 @@ pub enum NanPolicy {
 
 impl NanPolicy {
     pub(crate) fn for_dialect(dialect: &dyn crate::Dialect) -> Self {
-        if dialect.nan_is_a_value() {
+        if dialect.rules().values.nan_is_a_value {
             Self::Preserve
         } else {
             Self::Null

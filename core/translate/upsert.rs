@@ -606,9 +606,8 @@ pub fn emit_upsert(
     // planned before the SET clauses are split, so that `SET (a, b) = (SELECT ...)`
     // knows how many values the subquery gives.
     let set_pairs = &collect_set_clauses_for_upsert(table, sets, resolver)?;
-    let converts_values_before_not_null =
-        resolver.catalog.dialect.converts_values_before_not_null();
-    let key_may_be_generated = resolver.catalog.dialect.generates_integer_primary_keys();
+    let converts_values_before_not_null = resolver.rules().writes.converts_values_before_not_null;
+    let key_may_be_generated = resolver.rules().writes.generates_integer_primary_keys;
     let upsert_namespace: NamespaceRef = ctx.namespace;
     let upsert_database_id = upsert_namespace.database_id;
     let table_btree = table.btree();

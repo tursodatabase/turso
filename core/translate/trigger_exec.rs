@@ -632,13 +632,14 @@ pub(crate) fn columns_modified_by_triggers(
 
 /// The column and the value of a trigger command that assigns to NEW: the
 /// command `SELECT f('column', value)` with no other clause, where `f` is the
-/// assignment function of `dialect` (see [Dialect::trigger_assign_function]).
+/// assignment function of `dialect` (see
+/// [crate::dialect::WriteRules::trigger_assign_function]).
 /// None for any other command.
 pub(crate) fn trigger_assignment<'a>(
     command: &'a ast::TriggerCmd,
     dialect: &dyn Dialect,
 ) -> Option<(ast::Name, &'a Expr)> {
-    let function = dialect.trigger_assign_function()?;
+    let function = dialect.rules().writes.trigger_assign_function?;
     let ast::TriggerCmd::Select(select) = command else {
         return None;
     };
@@ -925,7 +926,7 @@ pub fn get_triggers_including_temp(
         }
         triggers = list.into();
     }
-    if resolver.catalog.dialect.fires_triggers_in_name_order() {
+    if resolver.rules().writes.fires_triggers_in_name_order {
         triggers.sort_by(|a, b| a.name.cmp(&b.name));
     }
     triggers

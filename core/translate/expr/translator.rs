@@ -127,9 +127,9 @@ pub fn translate_expr(
         if program.constant_span_is_open() {
             // The parent expression is already hoisted together with this one.
         } else if resolver
-            .catalog
-            .dialect
-            .evaluates_failing_constants_when_reached()
+            .rules()
+            .values
+            .evaluates_failing_constants_when_reached
             && expression_can_fail_on_input(expr, &TypeEnv::new(referenced_tables, resolver))
         {
             // Like SQLite's sqlite3ExprCodeRunJustOnce(): a constant that can raise an
