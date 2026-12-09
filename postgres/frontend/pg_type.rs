@@ -35,6 +35,7 @@ mod uuid;
 mod varchar;
 mod vector;
 
+pub(crate) use boolean::register_boolean_cast_functions;
 pub use bpchar::BpChar;
 pub(crate) use byte_char::{char_from_int4, char_input, char_text, char_to_int4};
 pub(crate) use bytea_functions::{bytea_to_int, int_to_bytea, register_bytea_functions};

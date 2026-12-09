@@ -1,11 +1,16 @@
 //! PostgreSQL's boolean type.
 
+use super::operator_function::{evaluate, integer_value, register_functions_by_oid, Step};
 use super::{FormatName, RegisteredType};
+use crate::catalog::pg_type_oid;
 use crate::error::sqlstate_error;
 use crate::functions::parse_pg_bool;
+use std::sync::Arc;
 use turso_core::ast;
+use turso_core::native_ext::FunctionArity;
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
-use turso_core::{Numeric, Result, Value};
+use turso_core::{Numeric, OpenOptions, Result, Value};
+use turso_pg_catalog::{PgProc, PG_CAST};
 use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION};
 
 /// PostgreSQL's boolean. A value is stored as the integer 1 for true and 0
@@ -111,6 +116,35 @@ fn bool_cast(value: &Value, _params: &[Value]) -> Result<Value> {
         Value::Numeric(Numeric::Integer(integer)) => Ok(Value::from_i64(i64::from(*integer != 0))),
         other => Ok(other.clone()),
     }
+}
+
+/// Registers the function of the pg_cast row from integer to boolean
+/// (`int4_bool`) under its pg_proc oid, for the typed calls of that cast. The
+/// translator writes the constant `true` as a cast of 1 to boolean.
+pub(crate) fn register_boolean_cast_functions(options: OpenOptions) -> OpenOptions {
+    let oid = |name| pg_type_oid(name).expect("int4 and bool are pg_type rows");
+    let (int4, bool) = (oid("int4"), oid("bool"));
+    let row = PG_CAST
+        .iter()
+        .find(|row| i64::from(row.castsource) == int4 && i64::from(row.casttarget) == bool)
+        .expect("pg_cast has a cast from int4 to bool");
+    let function = PgProc::by_oid(row.castfunc)
+        .expect("the function of a pg_cast row is in pg_proc")
+        .prosrc;
+    let step: Step<Option<i64>> = Arc::new(move |args| {
+        evaluate(function, args, "an integer", integer_value, |_, value| {
+            Ok(i64::from(value != 0))
+        })
+    });
+    register_functions_by_oid(
+        options,
+        [(
+            row.castfunc,
+            function.to_string(),
+            FunctionArity::Exact(1),
+            step,
+        )],
+    )
 }
 
 impl RegisteredType for Boolean {

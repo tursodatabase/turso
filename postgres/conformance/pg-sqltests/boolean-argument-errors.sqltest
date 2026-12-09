@@ -60,3 +60,25 @@ test is-null-of-an-integer {
 expect {
     f|t
 }
+
+# The constant true is a boolean, so the integer on the right raises.
+@setup tables
+test non-boolean-argument-after-true {
+    SELECT 1 FROM t WHERE true AND n;
+}
+expect error {argument of AND must be type boolean, not type integer}
+
+# A CASE is boolean, so the integer on the right raises.
+@setup tables
+test non-boolean-argument-after-a-case {
+    SELECT CASE WHEN n = 1 THEN true END OR n FROM t;
+}
+expect error {argument of OR must be type boolean, not type integer}
+
+# An integer casts to boolean explicitly: zero is false, other values are true.
+test integer-cast-to-boolean {
+    SELECT 0::bool, 5::bool, (-1)::boolean, NULL::int4::bool IS NULL;
+}
+expect {
+    f|t|t|t
+}

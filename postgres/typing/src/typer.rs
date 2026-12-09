@@ -74,6 +74,17 @@ pub enum Coercion {
     Explicit,
 }
 
+impl Coercion {
+    /// The values of pg_cast.castcontext that this context allows.
+    fn allowed(self) -> &'static [char] {
+        match self {
+            Coercion::Implicit => &['i'],
+            Coercion::Assignment => &['i', 'a'],
+            Coercion::Explicit => &['i', 'a', 'e'],
+        }
+    }
+}
+
 /// The common type of inputs of types `inputs`, as PostgreSQL chooses it for a
 /// column of a UNION or a VALUES list (select_common_type in
 /// parse_coerce.c). None when PostgreSQL finds none; it then raises an error,
@@ -96,8 +107,8 @@ pub fn common_type(inputs: &[DialectType], catalog: &dyn Catalog) -> Option<Dial
             return None;
         }
         if !preferred
-            && can_coerce_implicitly(common, ty.id, catalog)
-            && !can_coerce_implicitly(ty.id, common, catalog)
+            && can_coerce(common, ty.id, Coercion::Implicit, catalog)
+            && !can_coerce(ty.id, common, Coercion::Implicit, catalog)
         {
             common = ty.id;
             category = next_category;
@@ -222,8 +233,22 @@ impl Typer<'_> {
                 } else {
                     "OR"
                 };
-                let left = self.boolean(left, construct)?;
-                let right = self.boolean(right, construct)?;
+                // PostgreSQL raises the error of the first argument that is
+                // not boolean. An argument that the typer can't type may be
+                // boolean, so the error of the other argument comes first.
+                // FIXME(pg-catalog): when the untyped argument is not boolean
+                // either, PostgreSQL raises its error instead, such as 22P02
+                // for `'abc' AND 1`. Typing every argument removes this.
+                let (left, right) = match (
+                    self.boolean(left, construct),
+                    self.boolean(right, construct),
+                ) {
+                    (Ok(left), Ok(right)) => (left, right),
+                    (Err(error @ TypeError::NotBoolean { .. }), _)
+                    | (_, Err(error @ TypeError::NotBoolean { .. }))
+                    | (Err(error), _)
+                    | (_, Err(error)) => return Err(error),
+                };
                 let expr = ast::Expr::Binary(Box::new(left), *op, Box::new(right));
                 Ok(self.with_type(expr))
             }
@@ -319,11 +344,7 @@ impl Typer<'_> {
         if ty.id == boolean.id {
             return Ok(expr);
         }
-        let castable = self
-            .catalog
-            .cast(ty.id.0, boolean.id.0)
-            .is_some_and(|row| matches!(row.context, 'i' | 'a'));
-        if !castable {
+        if !can_coerce(ty.id, boolean.id, Coercion::Assignment, self.catalog) {
             return Err(TypeError::NotBoolean {
                 construct,
                 found: ty,
@@ -478,15 +499,15 @@ fn type_named(name: &str, catalog: &dyn Catalog) -> Option<DialectType> {
     catalog.type_oid(name).map(type_of_oid)
 }
 
-/// Whether PostgreSQL converts a value of type `from` to `to` without a
-/// written cast (can_coerce_type with COERCION_IMPLICIT).
+/// Whether PostgreSQL converts a value of type `from` to `to` in `context`
+/// (can_coerce_type).
 // FIXME(pg-catalog): for the base types that the typer gives, a pg_cast row
 // decides. Domains, arrays and polymorphic types need the other rules of
 // find_coercion_pathway.
-fn can_coerce_implicitly(from: TypeId, to: TypeId, catalog: &dyn Catalog) -> bool {
+fn can_coerce(from: TypeId, to: TypeId, context: Coercion, catalog: &dyn Catalog) -> bool {
     catalog
         .cast(from.0, to.0)
-        .is_some_and(|row| row.context == 'i')
+        .is_some_and(|row| context.allowed().contains(&row.context))
 }
 
 /// `expr`, of type `from`, converted to `to` as PostgreSQL does in `context`
@@ -515,14 +536,9 @@ pub fn coerce(
     if from.id == to.id {
         return Ok(expr);
     }
-    let allowed: &[char] = match context {
-        Coercion::Implicit => &['i'],
-        Coercion::Assignment => &['i', 'a'],
-        Coercion::Explicit => &['i', 'a', 'e'],
-    };
     let row = catalog
         .cast(from.id.0, to.id.0)
-        .filter(|row| allowed.contains(&row.context))
+        .filter(|row| context.allowed().contains(&row.context))
         .filter(|row| row.method == 'f')
         .filter(|row| {
             catalog
