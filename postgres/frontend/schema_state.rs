@@ -1,8 +1,9 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
 //! relation catalog of [`crate::classes`] with the policies of
-//! [`crate::policies`], and the roles of [`crate::roles`] with their
-//! memberships of [`crate::auth_members`], each loaded from its own table.
+//! [`crate::policies`], the rules of the views of [`crate::rules`], and the
+//! roles of [`crate::roles`] with their memberships of
+//! [`crate::auth_members`], each loaded from its own table.
 
 use std::sync::Arc;
 
@@ -17,11 +18,13 @@ use crate::classes::{self, ClassCatalog};
 use crate::indexes;
 use crate::policies;
 use crate::roles::{self, RoleCatalog};
+use crate::rules::{self, ViewRules};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemaState {
     pub(crate) classes: Arc<ClassCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
+    pub(crate) rules: Arc<ViewRules>,
 }
 
 /// The frontend's schema state, or None when it is not loaded, as in a
@@ -41,13 +44,14 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
 
 /// Loads the frontend's schema state. It reads the tables of [`Table`] in
 /// order. `reading` is the table being read now, None before the first one.
-/// When a table ends, its rows go into `classes` or `roles`. The step stores
-/// the result only after the last table, because a statement must never see
-/// classes without their roles.
+/// When a table ends, its rows go into `classes`, `rules` or `roles`. The
+/// step stores the result only after the last table, because a statement
+/// must never see classes without their roles.
 #[derive(Default)]
 struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
+    rules: ViewRules,
     roles: RoleCatalog,
 }
 
@@ -65,15 +69,18 @@ enum Table {
     Indexes,
     /// `pg_policy`.
     Policies,
+    /// `pg_rewrite`, for the rule of each view.
+    Rules,
     Roles,
     Memberships,
 }
 
 impl Table {
-    const ALL: [Table; 5] = [
+    const ALL: [Table; 6] = [
         Table::Classes,
         Table::Indexes,
         Table::Policies,
+        Table::Rules,
         Table::Roles,
         Table::Memberships,
     ];
@@ -85,6 +92,7 @@ impl Table {
             Table::Classes => classes::schema_state_query(schema)?,
             Table::Indexes => indexes::schema_state_query(schema),
             Table::Policies => policies::schema_state_query(schema),
+            Table::Rules => rules::schema_state_query(schema),
             Table::Roles => roles::schema_state_query(schema),
             Table::Memberships => auth_members::schema_state_query(schema),
         })
@@ -126,6 +134,7 @@ impl LoadStep for SchemaStateRows {
             Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
             Table::Indexes => self.classes.set_index_tables(rows)?,
             Table::Policies => self.classes.set_policies(rows)?,
+            Table::Rules => self.rules = ViewRules::from_rows(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
         }
@@ -136,8 +145,10 @@ impl LoadStep for SchemaStateRows {
 impl SchemaStateRows {
     fn store_schema_state(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
         let classes = std::mem::take(&mut self.classes).complete(load.schema())?;
+        self.rules.check(&classes)?;
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
             classes: Arc::new(classes),
+            rules: Arc::new(std::mem::take(&mut self.rules)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
         }));
         Ok(())

@@ -1,0 +1,150 @@
+# pg_rewrite is a stored catalog. CREATE VIEW writes the _RETURN rule of
+# the view, and a statement that drops a view deletes the rule.
+
+@database :memory:
+
+test pg-rewrite-has-the-return-rule-of-a-new-view {
+    CREATE TABLE t (a int, b text);
+    CREATE VIEW v AS SELECT a FROM t;
+    SELECT r.rulename, r.ev_class::regclass, r.ev_type, r.ev_enabled, r.is_instead, r.ev_qual, c.relhasrules
+    FROM pg_rewrite r JOIN pg_class c ON c.oid = r.ev_class
+    WHERE r.ev_class >= 16384;
+}
+expect {
+    _RETURN|v|1|O|t|<>|t
+}
+
+test pg-rewrite-rule-oid-comes-after-the-oid-of-its-view {
+    CREATE TABLE t (a int);
+    CREATE VIEW v1 AS SELECT a FROM t;
+    CREATE TABLE t2 (b int);
+    CREATE VIEW v2 AS SELECT b FROM t2;
+    SELECT 'v1'::regclass::oid < r1.oid, r1.oid < 't2'::regclass::oid,
+           't2'::regclass::oid < 'v2'::regclass::oid, 'v2'::regclass::oid < r2.oid
+    FROM pg_rewrite r1, pg_rewrite r2
+    WHERE r1.ev_class = 'v1'::regclass AND r2.ev_class = 'v2'::regclass;
+}
+expect {
+    t|t|t|t
+}
+
+test pg-rewrite-rule-keeps-its-oid {
+    CREATE TABLE t (a int);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TABLE saved AS SELECT oid::int8 AS rule FROM pg_rewrite WHERE ev_class = 'v'::regclass;
+    CREATE VIEW w AS SELECT a FROM v;
+    CREATE INDEX t_a_idx ON t (a);
+    DROP VIEW w;
+    ALTER TABLE t RENAME TO t_renamed;
+    SELECT r.oid = s.rule FROM pg_rewrite r, saved s WHERE r.ev_class = 'v'::regclass;
+}
+expect {
+    t
+}
+
+@compat-gap "syntax:create-view"
+test pg-rewrite-create-or-replace-view-keeps-the-rule-oid {
+    CREATE TABLE t (a int, b text);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TABLE saved AS SELECT oid::int8 AS rule FROM pg_rewrite WHERE ev_class = 'v'::regclass;
+    CREATE OR REPLACE VIEW v AS SELECT a, b FROM t;
+    SELECT r.oid = s.rule FROM pg_rewrite r, saved s WHERE r.ev_class = 'v'::regclass;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test pg-rewrite-rule-goes-with-drop-view {
+    CREATE TABLE t (a int);
+    CREATE VIEW keep AS SELECT a FROM t;
+    CREATE VIEW v AS SELECT a FROM t;
+    DROP VIEW v;
+    SELECT ev_class::regclass FROM pg_rewrite WHERE ev_class >= 16384;
+}
+expect {
+    keep
+}
+
+test pg-rewrite-rules-go-with-drop-table-cascade {
+    CREATE TABLE keep (a int);
+    CREATE VIEW keep_v AS SELECT a FROM keep;
+    CREATE TABLE t (a int);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE VIEW w AS SELECT a FROM v;
+    DROP TABLE t CASCADE;
+    SELECT ev_class::regclass FROM pg_rewrite WHERE ev_class >= 16384;
+}
+expect {
+    keep_v
+}
+
+test pg-rewrite-rule-is-gone-after-a-rolled-back-create-view {
+    CREATE TABLE t (a int);
+    BEGIN;
+    CREATE VIEW v AS SELECT a FROM t;
+    ROLLBACK;
+    SELECT count(*) FROM pg_rewrite WHERE ev_class >= 16384;
+}
+expect {
+    0
+}
+
+test pg-rewrite-rule-is-back-after-a-rolled-back-drop-view {
+    CREATE TABLE t (a int);
+    CREATE VIEW v AS SELECT a FROM t;
+    CREATE TABLE saved AS SELECT oid::int8 AS rule FROM pg_rewrite WHERE ev_class = 'v'::regclass;
+    BEGIN;
+    DROP VIEW v;
+    ROLLBACK;
+    SELECT r.oid = s.rule FROM pg_rewrite r, saved s WHERE r.ev_class = 'v'::regclass;
+}
+expect {
+    t
+}
+
+# The rule is part of its view, and depends on the table that the view
+# reads. PostgreSQL has a row for each column that the view reads.
+@compat-gap "syntax:catalog"
+test pg-rewrite-rule-has-pg-depend-rows {
+    CREATE TABLE t (a int, b text);
+    CREATE VIEW v AS SELECT a, b FROM t;
+    SELECT d.classid::regclass, d.refobjid::regclass, d.refobjsubid, d.deptype
+    FROM pg_depend d JOIN pg_rewrite r ON r.oid = d.objid
+    WHERE r.ev_class = 'v'::regclass AND d.classid = 'pg_rewrite'::regclass
+    ORDER BY d.deptype, d.refobjsubid;
+}
+expect {
+    pg_rewrite|v|0|i
+    pg_rewrite|t|1|n
+    pg_rewrite|t|2|n
+}
+expect @tursopg {
+    pg_rewrite|v|0|i
+    pg_rewrite|t|0|n
+}
+
+test pg-rewrite-pg-get-expr-refuses-the-action {
+    CREATE TABLE t (a int);
+    CREATE VIEW v AS SELECT a FROM t;
+    SELECT pg_get_expr(ev_action, ev_class) FROM pg_rewrite WHERE ev_class = 'v'::regclass;
+}
+@sqlstate 22023
+expect error {input is a query, not an expression}
+
+# The built-in rows of pg_rewrite are the rules of the system views, which
+# tursopg leaves out.
+@compat-gap "syntax:catalog"
+test pg-rewrite-has-the-rules-of-the-system-views {
+    SELECT count(*) > 100 FROM pg_rewrite WHERE ev_class < 16384;
+    SELECT relhasrules FROM pg_class WHERE oid = 'pg_tables'::regclass;
+}
+expect {
+    t
+    t
+}
+expect @tursopg {
+    f
+    t
+}

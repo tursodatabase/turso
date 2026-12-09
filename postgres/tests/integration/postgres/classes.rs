@@ -1179,6 +1179,34 @@ fn views_have_class_rows_and_return_rules(db: TempDatabase) {
         .unwrap()
         .is_empty());
 }
+
+#[turso_macros::test(mvcc)]
+fn view_rule_keeps_its_oid_after_a_schema_load(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    pg.execute("CREATE TABLE t (a int)").unwrap();
+    pg.execute("CREATE VIEW v AS SELECT a FROM t").unwrap();
+    let read = || {
+        pg.prepare(
+            "SELECT r.oid, d.refobjid FROM pg_rewrite r \
+             JOIN pg_depend d ON d.objid = r.oid AND d.classid = 'pg_rewrite'::regclass \
+             WHERE r.ev_class = 'v'::regclass AND d.deptype = 'i'",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+    };
+    let view_oid = class_row(pg.inner(), "v").unwrap().0;
+    let rows = read();
+    assert_eq!(rows.len(), 1);
+    // The rule takes the oid after the oid of its view from the counter.
+    assert_eq!(
+        rows[0],
+        vec![Value::from_i64(view_oid + 1), Value::from_i64(view_oid)]
+    );
+    pg.execute("CREATE TABLE later (b int)").unwrap();
+    pg.inner().force_reparse_schema_without_publish().unwrap();
+    assert_eq!(read(), rows);
+}
 #[turso_macros::test(mvcc)]
 fn ddl_updates_stored_class_columns(db: TempDatabase) {
     let pg = db.connect_postgres();

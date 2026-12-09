@@ -679,9 +679,7 @@ fn public_class_row(
         Value::build_text(relkind_letter(class.relkind)),
         Value::from_i64(natts as i64),
         Value::from_i64(checks as i64),
-        // FIXME(pg-rewrite): Views have an INSTEAD SELECT _RETURN rule in
-        // PostgreSQL. A stored rule catalog should supply relhasrules.
-        Value::from_i64(i64::from(class.relkind == RelationKind::View)),
+        Value::from_i64(i64::from(relation_has_rules(schema, class))),
         Value::from_i64(0), // relhastriggers
         Value::from_i64(0), // relhassubclass
         Value::from_i64(i64::from(class.relrowsecurity)),
@@ -696,6 +694,19 @@ fn public_class_row(
         Value::Null, // reloptions
         Value::Null, // relpartbound
     ]
+}
+
+/// `relhasrules` of `class`: whether the relation has a row in
+/// `pg_rewrite`.
+fn relation_has_rules(schema: &Schema, class: &RelationClass) -> bool {
+    if class.oid < FIRST_NORMAL_OBJECT_ID {
+        // FIXME(pg-rewrite): The built-in rows of pg_rewrite are the rules
+        // of the system views, which turso_pg_catalog leaves out because
+        // nothing reads them. PostgreSQL gives each system view a _RETURN
+        // rule, so relhasrules is true for a view.
+        return class.relkind == RelationKind::View;
+    }
+    crate::rules::view_rule_oid(schema, class.oid).is_some()
 }
 
 fn class_from_row(row: &[Value]) -> turso_core::Result<RelationClass> {
@@ -992,7 +1003,7 @@ impl Catalog for PostgresCatalog {
             }
             CatalogCmd::CreateView(view) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-                    rows.new_relation(
+                    let view_oid_reg = rows.new_relation(
                         program,
                         NewRelation {
                             name: view.written_name.as_str(),
@@ -1003,9 +1014,19 @@ impl Catalog for PostgresCatalog {
                             )
                         },
                     )?;
+                    if let Some(view_oid_reg) = view_oid_reg {
+                        crate::rules::emit_new_view_rule(program, ctx, view_oid_reg)?;
+                    }
                 }
             }
             CatalogCmd::CreateMaterializedView(view) => {
+                // FIXME(pg-rewrite): PostgreSQL gives a materialized view a
+                // _RETURN rule in pg_rewrite, as it gives a view, and the
+                // rule depends on the relations that the query reads, so
+                // DROP TABLE refuses a table that it reads. Here a
+                // materialized view has no rule and no such pg_depend rows.
+                // A rule row here, and its dependencies in pg_depend and in
+                // the checks of DROP, would replace this.
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
                     rows.new_relation(
                         program,
@@ -1783,8 +1804,14 @@ impl<'a> ClassRowWriter<'a> {
         for (policy, _) in class.relpolicies.iter() {
             policies::emit_drop_policy(program, self.schema, policy.oid)?;
         }
-        if class.relkind == RelationKind::Index {
-            crate::indexes::emit_drop_index(program, self.schema, class.oid)?;
+        match class.relkind {
+            RelationKind::Index => {
+                crate::indexes::emit_drop_index(program, self.schema, class.oid)?
+            }
+            RelationKind::View => {
+                crate::rules::emit_drop_view_rule(program, self.schema, class.oid)?
+            }
+            RelationKind::Table | RelationKind::MaterializedView | RelationKind::Sequence => {}
         }
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
@@ -2986,7 +3013,7 @@ apply_to_class_catalog!(
 );
 
 /// An integer the emitted instruction read back from a register.
-fn read_back_integer(value: &Value) -> turso_core::Result<i64> {
+pub(crate) fn read_back_integer(value: &Value) -> turso_core::Result<i64> {
     match value {
         Value::Numeric(Numeric::Integer(value)) => Ok(*value),
         other => Err(LimboError::InternalError(format!(
