@@ -51,7 +51,10 @@ use crate::Result;
 #[cfg(feature = "conn_raw_api")]
 use crate::Value;
 use crate::{io::FileSyncType, io_yield_one, return_if_io};
-use crate::{turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable};
+use crate::{
+    turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable,
+    turso_debug_assert,
+};
 use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
@@ -8462,6 +8465,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         ckpt_max: u64,
         min_reader_mark: WalPos,
     ) -> usize {
+        turso_debug_assert!(
+            versions
+                .iter()
+                .flat_map(|version| [version.begin(), version.end()])
+                .all(|marker| match marker {
+                    Some(TxTimestampOrID::TxID(tx_id)) => self.txs.contains_key(&tx_id),
+                    _ => true,
+                }),
+            "a version names a transaction that already left txs"
+        );
         let lwm = if lwm == u64::MAX {
             self.compute_lwm()
         } else {
