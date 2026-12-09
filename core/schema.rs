@@ -7831,6 +7831,11 @@ pub fn create_table(
         } => {
             has_rowid = !options.contains_without_rowid();
             is_strict = options.contains_strict();
+            // The table keeps its columns for as long as the schema has it, and
+            // each definition makes one column. A list that grows as the columns
+            // are pushed has room for at least four, and doubles its room when
+            // it is full.
+            cols.try_reserve_exact(columns.len())?;
             let column_fk_count = columns
                 .iter()
                 .flat_map(|col| col.constraints.iter())
