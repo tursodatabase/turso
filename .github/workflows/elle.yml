@@ -30,7 +30,7 @@ env:
 
 jobs:
   elle-check:
-    name: Elle ${{ matrix.elle_model }} (${{ matrix.mode }})
+    name: Elle ${{ matrix.elle_model }} (${{ matrix.mode }}${{ matrix.foreign_keys && ', foreign keys' || '' }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 60
     strategy:
@@ -38,6 +38,16 @@ jobs:
       matrix:
         mode: [default, mvcc, mvcc-passive]
         elle_model: [list-append, rw-register]
+        foreign_keys: [false, true]
+        exclude:
+          # In MVCC mode, one BEGIN CONCURRENT transaction can insert a child row
+          # while another deletes the parent, and both commit
+          # (https://github.com/tursodatabase/turso/issues/5955). Run these jobs
+          # when COMMIT refuses that.
+          - mode: mvcc
+            foreign_keys: true
+          - mode: mvcc-passive
+            foreign_keys: true
     steps:
       - uses: actions/checkout@v4
 
@@ -89,11 +99,15 @@ jobs:
             # threshold so passive checkpoints actually fire during the run.
             MVCC_FLAG="$MVCC_FLAG --enable-experimental-mvcc-passive-checkpoint --mvcc-checkpoint-threshold 1024"
           fi
+          FK_FLAG=""
+          if [ "${{ matrix.foreign_keys }}" = "true" ]; then
+            FK_FLAG="--elle-foreign-keys"
+          fi
           ./target/debug/turso_whopper \
             --elle ${{ matrix.elle_model }} \
             --elle-output elle-history.edn \
             --max-steps "$MAX_STEPS" \
-            $MVCC_FLAG
+            $MVCC_FLAG $FK_FLAG
 
       - name: Setup Leiningen
         run: |
@@ -139,7 +153,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: elle-results-${{ matrix.elle_model }}-${{ matrix.mode }}
+          name: elle-results-${{ matrix.elle_model }}-${{ matrix.mode }}${{ matrix.foreign_keys && '-foreign-keys' || '' }}
           path: |
             elle-history.edn
             elle-results/
