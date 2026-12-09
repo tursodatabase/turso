@@ -478,10 +478,9 @@ fn prepare_statement_inner(
     // Side-effecting prerequisites run atomically with the command only when
     // the returned Statement is actually executed.
     for prereq in &translated.prereqs {
-        let input = prereq.to_string();
         let _ = pg_conn
             .conn
-            .prepare_translated_stmt(prereq.clone(), &input)
+            .prepare_ast_stmt(prereq.clone())
             .map_err(schema_error)?;
     }
     let cmd = translated.cmd;

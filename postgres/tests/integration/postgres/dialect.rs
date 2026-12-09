@@ -298,6 +298,85 @@ fn test_postgres_arithmetic_expression(db: TempDatabase) {
     assert_eq!(*result, 5);
 }
 
+/// Tests with the multi-process WAL. On Windows it needs an IO backend that
+/// these tests do not use.
+#[cfg(all(unix, target_pointer_width = "64"))]
+mod multiprocess_wal {
+    use turso_core::Value;
+
+    const TABLE_CREATING_CHILD_TEST: &str =
+        "postgres::dialect::multiprocess_wal::another_process_creates_a_table";
+    const MULTIPROCESS_DB_PATH: &str = "TURSO_PG_MULTIPROCESS_DB_PATH";
+
+    /// Opens a database with the PostgreSQL dialect that several processes can
+    /// open. It opens through the engine alone, because the open functions of
+    /// the frontend turn MVCC on, and MVCC refuses access from several processes.
+    fn connect_with_multiprocess_wal(
+        path: &std::path::Path,
+    ) -> std::sync::Arc<turso_core::Connection> {
+        let db = turso_core::Database::open_file_with_flags(
+            std::sync::Arc::new(turso_core::PlatformIO::new().unwrap()),
+            path.to_str().unwrap(),
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new().with_multiprocess_wal(true),
+            None,
+            std::sync::Arc::new(turso_pg::PostgresDialect::default()),
+        )
+        .unwrap();
+        db.connect(turso_core::ConnectOpts::new(
+            turso_core::SessionRole::Superuser,
+        ))
+        .unwrap()
+    }
+
+    /// When a statement names a table that another process created, core reads
+    /// the schema again and parses the statement again. The parser of SQLite
+    /// reads the SQLite text of `prepare_sqlite` both times.
+    #[test]
+    fn sqlite_text_names_a_table_that_another_process_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multiprocess.db");
+        let conn = connect_with_multiprocess_wal(&path);
+        // The first write makes the database file, which the other process opens.
+        conn.execute("CREATE TABLE first (x int)").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(TABLE_CREATING_CHILD_TEST)
+            .arg("--exact")
+            .env(MULTIPROCESS_DB_PATH, &path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "stdout={}; stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        // In SQLite text, `$2` and `$1` are names: the first one in the text is
+        // parameter 1. In PostgreSQL text, `$2` is parameter 2.
+        let mut stmt = conn.prepare_sqlite("SELECT $2, $1 FROM t").unwrap();
+        stmt.bind_at(1.try_into().unwrap(), Value::from_i64(42))
+            .unwrap();
+        stmt.bind_at(2.try_into().unwrap(), Value::from_i64(7))
+            .unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(42), Value::from_i64(7)]]
+        );
+    }
+
+    /// The other process of `sqlite_text_names_a_table_that_another_process_created`.
+    /// It does nothing when the test runner runs it as a test of its own.
+    #[test]
+    fn another_process_creates_a_table() {
+        let Some(path) = std::env::var_os(MULTIPROCESS_DB_PATH) else {
+            return;
+        };
+        let conn = connect_with_multiprocess_wal(std::path::Path::new(&path));
+        conn.execute("CREATE TABLE t (x int)").unwrap();
+        conn.execute("INSERT INTO t VALUES (7)").unwrap();
+    }
+}
+
 #[turso_macros::test(mvcc)]
 fn test_postgres_parser_integration(db: TempDatabase) {
     let conn = db.connect_postgres();
