@@ -81,6 +81,7 @@ impl DialectTyping for DialectThatCannotParse {
         &self,
         _expr: &mut crate::ast::Expr,
         _context: &dyn crate::ast::TypingContext,
+        _schema: &crate::schema::Schema,
     ) -> Result<()> {
         Ok(())
     }
@@ -89,6 +90,7 @@ impl DialectTyping for DialectThatCannotParse {
         &self,
         _expr: &crate::ast::Expr,
         _context: &dyn crate::ast::TypingContext,
+        _schema: &crate::schema::Schema,
     ) -> Option<crate::ast::DialectType> {
         None
     }
@@ -101,11 +103,19 @@ impl DialectTyping for DialectThatCannotParse {
         Ok(())
     }
 
-    fn declared_type(&self, _name: &str) -> Option<crate::ast::DialectType> {
+    fn declared_type(
+        &self,
+        _name: &str,
+        _schema: &crate::schema::Schema,
+    ) -> Option<crate::ast::DialectType> {
         None
     }
 
-    fn common_type(&self, _inputs: &[crate::ast::DialectType]) -> Option<crate::ast::DialectType> {
+    fn common_type(
+        &self,
+        _inputs: &[crate::ast::DialectType],
+        _schema: &crate::schema::Schema,
+    ) -> Option<crate::ast::DialectType> {
         unreachable!("DialectThatCannotParse assigns no dialect types")
     }
 
@@ -116,6 +126,7 @@ impl DialectTyping for DialectThatCannotParse {
         _to: crate::ast::DialectType,
         _context: crate::dialect::CastContext,
         _engine: &dyn crate::ast::TypingContext,
+        _schema: &crate::schema::Schema,
     ) -> Option<crate::ast::Expr> {
         unreachable!("DialectThatCannotParse assigns no dialect types")
     }

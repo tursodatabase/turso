@@ -777,6 +777,7 @@ impl DialectTyping for PostgresDialect {
         &self,
         expr: &mut turso_core::ast::Expr,
         context: &dyn turso_core::ast::TypingContext,
+        _schema: &Schema,
     ) -> Result<()> {
         crate::typing_hook::type_expr(expr, context, self.typing)
     }
@@ -785,6 +786,7 @@ impl DialectTyping for PostgresDialect {
         &self,
         expr: &turso_core::ast::Expr,
         context: &dyn turso_core::ast::TypingContext,
+        _schema: &Schema,
     ) -> Option<turso_core::ast::DialectType> {
         crate::typing_hook::expr_type(expr, context)
     }
@@ -818,13 +820,14 @@ impl DialectTyping for PostgresDialect {
     // FIXME(pg-catalog): finds the type by the name that the column stores,
     // because columns don't store an oid and a typmod (pg_attribute.atttypid,
     // atttypmod). Columns that store them replace this.
-    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
+    fn declared_type(&self, name: &str, _schema: &Schema) -> Option<turso_core::ast::DialectType> {
         crate::typing_hook::declared_type(name)
     }
 
     fn common_type(
         &self,
         inputs: &[turso_core::ast::DialectType],
+        _schema: &Schema,
     ) -> Option<turso_core::ast::DialectType> {
         turso_pg_typing::common_type(inputs, &turso_pg_typing::Builtins)
     }
@@ -836,6 +839,7 @@ impl DialectTyping for PostgresDialect {
         to: turso_core::ast::DialectType,
         context: turso_core::dialect::CastContext,
         engine: &dyn turso_core::ast::TypingContext,
+        _schema: &Schema,
     ) -> Option<turso_core::ast::Expr> {
         let context = match context {
             turso_core::dialect::CastContext::Implicit => turso_pg_typing::Coercion::Implicit,

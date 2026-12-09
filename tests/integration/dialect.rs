@@ -287,6 +287,7 @@ impl DialectTyping for TestDialect {
         &self,
         expr: &mut turso_core::ast::Expr,
         context: &dyn turso_core::ast::TypingContext,
+        _schema: &turso_core::schema::Schema,
     ) -> turso_core::Result<()> {
         use turso_core::ast::{Expr, Operator};
         turso_core::walk_expr_mut(expr, &mut |expr| {
@@ -327,6 +328,7 @@ impl DialectTyping for TestDialect {
         &self,
         _expr: &turso_core::ast::Expr,
         _context: &dyn turso_core::ast::TypingContext,
+        _schema: &turso_core::schema::Schema,
     ) -> Option<turso_core::ast::DialectType> {
         None
     }
@@ -344,7 +346,11 @@ impl DialectTyping for TestDialect {
         Ok(())
     }
 
-    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
+    fn declared_type(
+        &self,
+        name: &str,
+        _schema: &turso_core::schema::Schema,
+    ) -> Option<turso_core::ast::DialectType> {
         name.eq_ignore_ascii_case("INT")
             .then_some(TestDialect::TYPED)
     }
@@ -353,6 +359,7 @@ impl DialectTyping for TestDialect {
     fn common_type(
         &self,
         inputs: &[turso_core::ast::DialectType],
+        _schema: &turso_core::schema::Schema,
     ) -> Option<turso_core::ast::DialectType> {
         assert!(inputs.iter().all(|ty| *ty == TestDialect::TYPED));
         Some(TestDialect::TYPED)
@@ -366,6 +373,7 @@ impl DialectTyping for TestDialect {
         to: turso_core::ast::DialectType,
         _context: turso_core::dialect::CastContext,
         _engine: &dyn turso_core::ast::TypingContext,
+        _schema: &turso_core::schema::Schema,
     ) -> Option<turso_core::ast::Expr> {
         assert!(from == TestDialect::TYPED && to == TestDialect::TYPED);
         Some(expr.clone())
