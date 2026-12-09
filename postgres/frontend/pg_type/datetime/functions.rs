@@ -8,8 +8,9 @@ use super::calendar::{
 };
 use super::input::{validate_date, DATE_MASK};
 use super::interval::Interval;
+use super::part::{part_of, Part, Source};
 use crate::error::sqlstate_error;
-use crate::functions::{pg_scalar_function, Timestamp, Timestamptz};
+use crate::functions::{pg_scalar_function, StoredNumeric, Timestamp, Timestamptz};
 use turso_core::native_ext::FunctionArity;
 use turso_core::{LimboError, Numeric, OpenOptions, Register, Result, Value};
 use turso_pg_catalog::printf_g;
@@ -42,6 +43,54 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             FunctionArity::Exact(1),
             true,
             |_, args| interval_finite(args),
+        ))
+        .extension_function(pg_scalar_function(
+            "extract",
+            FunctionArity::Exact(2),
+            true,
+            |_, _| part_not_resolved("extract"),
+        ))
+        .extension_function(pg_scalar_function(
+            "date_part",
+            FunctionArity::Exact(2),
+            true,
+            |_, _| part_not_resolved("date_part"),
+        ))
+        .extension_function(pg_scalar_function(
+            "extract_date",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| extract(Source::Date, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "extract_timestamp",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| extract(Source::Timestamp, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "extract_timestamptz",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| extract(Source::Timestamptz, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "date_part_date",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| date_part(Source::Date, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamp_part",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| date_part(Source::Timestamp, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamptz_part",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| date_part(Source::Timestamptz, args),
         ))
         .extension_function(pg_scalar_function(
             "make_timestamp",
@@ -175,4 +224,44 @@ fn make_timestamp_internal(
         .and_then(|micros| micros.checked_add(time))
         .filter(|micros| is_valid_timestamp(*micros))
         .ok_or_else(|| overflow(format!("timestamp out of range: {date_text} {time_text}")))
+}
+
+/// The name `extract` and `date_part` have to exist when the statement is
+/// bound. The resolver replaces each with the `prosrc` of the row it chooses.
+fn part_not_resolved(name: &str) -> Result<Option<f64>> {
+    Err(LimboError::InternalError(format!(
+        "{name} was not resolved to a row of pg_proc"
+    )))
+}
+
+/// `extract_date`, `extract_timestamp`, `extract_timestamptz` and
+/// `extract_interval`.
+fn extract(source: Source, args: &[Register]) -> Result<Option<StoredNumeric>> {
+    Ok(match part_of_arguments(source, args, true)? {
+        Part::Numeric(value) => Some(StoredNumeric(value)),
+        Part::Null => None,
+        Part::Float(_) => unreachable!("extract gives a numeric"),
+    })
+}
+
+/// `date_part_date`, `timestamp_part`, `timestamptz_part` and `interval_part`.
+fn date_part(source: Source, args: &[Register]) -> Result<Option<f64>> {
+    Ok(match part_of_arguments(source, args, false)? {
+        Part::Float(value) => Some(value),
+        Part::Null => None,
+        Part::Numeric(_) => unreachable!("date_part gives a float8"),
+    })
+}
+
+fn part_of_arguments(source: Source, args: &[Register], numeric: bool) -> Result<Part> {
+    let (units, value) = (args[0].get_value(), args[1].get_value());
+    if matches!(units, Value::Null) || matches!(value, Value::Null) {
+        return Ok(Part::Null);
+    }
+    match units {
+        Value::Text(units) => part_of(source, units.as_str(), value, numeric),
+        other => Err(LimboError::InternalError(format!(
+            "extract got {other}, which is not text"
+        ))),
+    }
 }

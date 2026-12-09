@@ -11,6 +11,7 @@ mod functions;
 mod input;
 pub(super) mod interval;
 mod operators;
+mod part;
 mod zones;
 
 use super::{FormatName, RegisteredType};
