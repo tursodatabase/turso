@@ -45,8 +45,8 @@ fn claim(conn: &Connection, setting_name: &str, claim_name: &str) -> Result<Opti
     })
 }
 
-/// The claims as `jsonb`, as Supabase's `auth.jwt()` returns them: its result
-/// is `jsonb`, so a jsonb column can take it as its DEFAULT.
+/// The claims as `jsonb`, the result type of `auth.jwt()`, so a jsonb column
+/// can take it as its DEFAULT.
 fn jwt(conn: &Connection) -> Result<Option<Jsonb>> {
     let Some(claims) =
         setting(conn, "request.jwt.claim").or_else(|| setting(conn, "request.jwt.claims"))
