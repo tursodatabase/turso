@@ -427,26 +427,18 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "function:to_char"
 test to-char-numeric-group-separator {
     SELECT coalesce('[' || to_char(1234.5, 'FM9,999.00') || ']', 'null');
 }
 expect {
     [1,234.50]
 }
-expect @tursopg {
-    [ 1234.50]
-}
 
-@compat-gap "function:to_char"
 test to-char-integer-zero-pad {
     SELECT coalesce('[' || to_char(5, 'FM00') || ']', 'null');
 }
 expect {
     [05]
-}
-expect @tursopg {
-    [ 5]
 }
 
 test to-timestamp-epoch-integer {

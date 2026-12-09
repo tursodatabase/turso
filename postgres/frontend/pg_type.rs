@@ -22,6 +22,7 @@ mod macaddr;
 mod name;
 mod network;
 mod network_functions;
+mod number_format;
 mod numeric;
 mod numeric_operators;
 mod oid;
@@ -63,6 +64,7 @@ pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
 pub(crate) use network::{inet_to_cidr, network_text};
 pub(crate) use network_functions::register_network_functions;
+pub(crate) use number_format::register_number_format_functions;
 pub(crate) use numeric::numeric_modifier_coercion;
 pub use numeric::NumericType;
 pub(crate) use numeric_operators::{

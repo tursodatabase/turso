@@ -38,7 +38,7 @@ enum NumericRow {
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 54] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -92,7 +92,6 @@ const NUMERIC_ROWS: [(&str, NumericRow); 54] = [
     ("asin", NumericRow::CastToFloat8),
     ("acos", NumericRow::CastToFloat8),
     ("atan", NumericRow::CastToFloat8),
-    ("to_char", NumericRow::CastToFloat8),
     ("make_interval", NumericRow::CastToFloat8),
 ];
 
@@ -192,13 +191,6 @@ pub(crate) fn choose_function(
                 Some(choice) => choice,
                 None => FunctionChoice::LeftToTheEngine,
             }
-        }
-        "to_char" if args.first().and_then(registered_time_type).is_some() => {
-            FunctionChoice::Chosen(ChosenFunction {
-                function: Some("to_char_of_time_type".to_string()),
-                cast_args: vec![],
-                cast_result: None,
-            })
         }
         "sum" | "avg"
             if matches!(

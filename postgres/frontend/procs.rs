@@ -121,6 +121,13 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1705, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "numeric_abs"),
     (1713, "length", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[17, 19], 23, "length_in_encoding"),
     (1715, "cidr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "inet_to_cidr"),
+    (1768, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1186, 25], 25, "interval_to_char"),
+    (1770, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1184, 25], 25, "timestamptz_to_char"),
+    (1772, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1700, 25], 25, "numeric_to_char"),
+    (1773, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 25], 25, "int4_to_char"),
+    (1774, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[20, 25], 25, "int8_to_char"),
+    (1775, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[700, 25], 25, "float4_to_char"),
+    (1776, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[701, 25], 25, "float8_to_char"),
     (1778, "to_timestamp", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 25], 1184, "to_timestamp"),
     (2005, "bytealike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "bytealike"),
     (2006, "byteanlike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "byteanlike"),
@@ -131,6 +138,7 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2032, "timestamp_pl_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114, 1186], 1114, "timestamp_pl_interval"),
     (2033, "timestamp_mi_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114, 1186], 1114, "timestamp_mi_interval"),
     (2048, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114], 16, "timestamp_finite"),
+    (2049, "to_char", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1114, 25], 25, "timestamp_to_char"),
     (2071, "date_pl_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1082, 1186], 1114, "date_pl_interval"),
     (2072, "date_mi_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1082, 1186], 1114, "date_mi_interval"),
     (2085, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 23, 23], 17, "bytea_substr"),
@@ -276,6 +284,14 @@ const RESOLVED_SOURCES: &[&str] = &[
     "interval_pl_timestamptz",
     "float8_timestamptz",
     "to_timestamp",
+    "interval_to_char",
+    "timestamptz_to_char",
+    "numeric_to_char",
+    "int4_to_char",
+    "int8_to_char",
+    "float4_to_char",
+    "float8_to_char",
+    "timestamp_to_char",
 ];
 
 /// The functions that are found by their name and not by a row of `pg_proc`.
@@ -378,8 +394,6 @@ pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
     "similar_to_escape",
     "statement_timestamp",
     "textlike",
-    "to_char",
-    "to_char_of_time_type",
     "to_json",
     "to_jsonb",
     "transaction_timestamp",
@@ -402,6 +416,9 @@ pub(crate) const UNIMPLEMENTED_SOURCES: &[&str] = &[
     "extract_time",
     "extract_timetz",
     "to_timestamp",
+    "interval_to_char",
+    "timestamptz_to_char",
+    "timestamp_to_char",
 ];
 
 /// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of

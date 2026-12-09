@@ -242,8 +242,7 @@ written in the statement and the result of a function have no registered type:
 next to a smallint, integer or bigint they count as an integer, or as a bigint
 when the value is outside the range of integer, and two of them are added as
 64-bit integers, so `2147483647 + 1` gives 2147483648 where PostgreSQL fails.
-`pg_input_is_valid`, `to_char` (numeric; NaN and other argument types fail with
-0A000), `now`/`clock_timestamp`/
+`pg_input_is_valid`, `to_char` (integer, float and numeric, in the C locale: the group separator is `,` and the currency symbol is a space; a timestamp, timestamptz or interval fails with 0A000), `now`/`clock_timestamp`/
 `transaction_timestamp`/`statement_timestamp`. `to_timestamp(double precision)` works; `to_timestamp(text, text)` fails with 0A000.
 `date_trunc(text, timestamp)`, `date_trunc(text, timestamptz)` and `date_trunc(text, interval)` (a date is cast to timestamptz and a time to interval) for the units
 microseconds, milliseconds, second, minute, hour, day, week, month, quarter,

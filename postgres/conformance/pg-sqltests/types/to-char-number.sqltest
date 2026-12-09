@@ -1,0 +1,7420 @@
+# to_char() of numbers, for the keywords of a number format. The expected
+# rows are PostgreSQL 18's, with the C locale.
+
+@database :memory:
+
+test to-char-int-format-1 {
+    SELECT '[' || to_char(v, '9999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [    5]
+    [   -5]
+    [  123]
+    [ -123]
+    [ ####]
+    [ ####]
+    [-####]
+}
+
+test to-char-int-format-2 {
+    SELECT '[' || to_char(v, '0000') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000]
+    [ 0005]
+    [-0005]
+    [ 0123]
+    [-0123]
+    [ ####]
+    [ ####]
+    [-####]
+}
+
+test to-char-int-format-3 {
+    SELECT '[' || to_char(v, '99999.99') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [      .00]
+    [     5.00]
+    [    -5.00]
+    [   123.00]
+    [  -123.00]
+    [ 12345.00]
+    [ #####.##]
+    [-#####.##]
+}
+
+test to-char-int-format-4 {
+    SELECT '[' || to_char(v, 'FM99999.99') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.]
+    [5.]
+    [-5.]
+    [123.]
+    [-123.]
+    [12345.]
+    [#####.##]
+    [-#####.##]
+}
+
+test to-char-int-format-5 {
+    SELECT '[' || to_char(v, 'FM9,999.00') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [.00]
+    [5.00]
+    [-5.00]
+    [123.00]
+    [-123.00]
+    [#,###.##]
+    [#,###.##]
+    [-#,###.##]
+}
+
+test to-char-int-format-6 {
+    SELECT '[' || to_char(v, '9,999,999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [         0]
+    [         5]
+    [        -5]
+    [       123]
+    [      -123]
+    [    12,345]
+    [ #,###,###]
+    [-#,###,###]
+}
+
+test to-char-int-format-7 {
+    SELECT '[' || to_char(v, '999D99') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    .00]
+    [   5.00]
+    [  -5.00]
+    [ 123.00]
+    [-123.00]
+    [ ###.##]
+    [ ###.##]
+    [-###.##]
+}
+
+test to-char-int-format-8 {
+    SELECT '[' || to_char(v, '9G999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [     0]
+    [     5]
+    [    -5]
+    [   123]
+    [  -123]
+    [ #,###]
+    [ #,###]
+    [-#,###]
+}
+
+test to-char-int-format-9 {
+    SELECT '[' || to_char(v, 'S9999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   +0]
+    [   +5]
+    [   -5]
+    [ +123]
+    [ -123]
+    [+####]
+    [+####]
+    [-####]
+}
+
+test to-char-int-format-10 {
+    SELECT '[' || to_char(v, '9999S') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0+]
+    [   5+]
+    [   5-]
+    [ 123+]
+    [ 123-]
+    [####+]
+    [####+]
+    [####-]
+}
+
+test to-char-int-format-11 {
+    SELECT '[' || to_char(v, '9999MI') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0 ]
+    [   5 ]
+    [   5-]
+    [ 123 ]
+    [ 123-]
+    [#### ]
+    [#### ]
+    [####-]
+}
+
+test to-char-int-format-12 {
+    SELECT '[' || to_char(v, '9999PL') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0+]
+    [    5+]
+    [   -5 ]
+    [  123+]
+    [ -123 ]
+    [ ####+]
+    [ ####+]
+    [-#### ]
+}
+
+test to-char-int-format-13 {
+    SELECT '[' || to_char(v, '9999SG') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0+]
+    [   5+]
+    [   5-]
+    [ 123+]
+    [ 123-]
+    [####+]
+    [####+]
+    [####-]
+}
+
+test to-char-int-format-14 {
+    SELECT '[' || to_char(v, 'PL9999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+    0]
+    [+    5]
+    [    -5]
+    [+  123]
+    [  -123]
+    [+ ####]
+    [+ ####]
+    [ -####]
+}
+
+test to-char-int-format-15 {
+    SELECT '[' || to_char(v, 'MI9999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [    5]
+    [-   5]
+    [  123]
+    [- 123]
+    [ ####]
+    [ ####]
+    [-####]
+}
+
+test to-char-int-format-16 {
+    SELECT '[' || to_char(v, 'SG9999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+   0]
+    [+   5]
+    [-   5]
+    [+ 123]
+    [- 123]
+    [+####]
+    [+####]
+    [-####]
+}
+
+test to-char-int-format-17 {
+    SELECT '[' || to_char(v, '9999PR') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0 ]
+    [    5 ]
+    [   <5>]
+    [  123 ]
+    [ <123>]
+    [ #### ]
+    [ #### ]
+    [<####>]
+}
+
+test to-char-int-format-18 {
+    SELECT '[' || to_char(v, 'FM9999PR') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [5]
+    [<5>]
+    [123]
+    [<123>]
+    [####]
+    [####]
+    [<####>]
+}
+
+test to-char-int-format-19 {
+    SELECT '[' || to_char(v, '9.9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  .0]
+    [ 5.0]
+    [-5.0]
+    [ #.#]
+    [-#.#]
+    [ #.#]
+    [ #.#]
+    [-#.#]
+}
+
+test to-char-int-format-20 {
+    SELECT '[' || to_char(v, 'FM9.9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.]
+    [5.]
+    [-5.]
+    [#.#]
+    [-#.#]
+    [#.#]
+    [#.#]
+    [-#.#]
+}
+
+test to-char-int-format-21 {
+    SELECT '[' || to_char(v, '.99') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ .##]
+    [ .##]
+    [-.##]
+    [ .##]
+    [-.##]
+    [ .##]
+    [ .##]
+    [-.##]
+}
+
+test to-char-int-format-22 {
+    SELECT '[' || to_char(v, 'FM.99') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [.##]
+    [.##]
+    [-.##]
+    [.##]
+    [-.##]
+    [.##]
+    [.##]
+    [-.##]
+}
+
+test to-char-int-format-23 {
+    SELECT '[' || to_char(v, '0.0') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.0]
+    [ 5.0]
+    [-5.0]
+    [ #.#]
+    [-#.#]
+    [ #.#]
+    [ #.#]
+    [-#.#]
+}
+
+test to-char-int-format-24 {
+    SELECT '[' || to_char(v, 'B9999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [    5]
+    [   -5]
+    [  123]
+    [ -123]
+    [ ####]
+    [ ####]
+    [-####]
+}
+
+test to-char-int-format-25 {
+    SELECT '[' || to_char(v, 'B0999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000]
+    [ 0005]
+    [-0005]
+    [ 0123]
+    [-0123]
+    [ ####]
+    [ ####]
+    [-####]
+}
+
+test to-char-int-format-26 {
+    SELECT '[' || to_char(v, 'RN') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [              V]
+    [###############]
+    [         CXXIII]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+}
+
+test to-char-int-format-27 {
+    SELECT '[' || to_char(v, 'FMRN') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [V]
+    [###############]
+    [CXXIII]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+}
+
+test to-char-int-format-28 {
+    SELECT '[' || to_char(v, 'rn') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [              v]
+    [###############]
+    [         cxxiii]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+}
+
+test to-char-int-format-29 {
+    SELECT '[' || to_char(v, '9999th') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0th]
+    [    5th]
+    [   -5]
+    [  123rd]
+    [ -123]
+    [ ####]
+    [ ####]
+    [-####]
+}
+
+test to-char-int-format-30 {
+    SELECT '[' || to_char(v, '9999TH') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0TH]
+    [    5TH]
+    [   -5]
+    [  123RD]
+    [ -123]
+    [ ####]
+    [ ####]
+    [-####]
+}
+
+test to-char-int-format-31 {
+    SELECT '[' || to_char(v, 'FM9999th') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0th]
+    [5th]
+    [-5]
+    [123rd]
+    [-123]
+    [####]
+    [####]
+    [-####]
+}
+
+test to-char-int-format-32 {
+    SELECT '[' || to_char(v, '99V99') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [  500]
+    [ -500]
+    [ ####]
+    [-####]
+    [ ####]
+}
+
+test to-char-int-format-33 {
+    SELECT '[' || to_char(v, '999V9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [   50]
+    [  -50]
+    [ 1230]
+    [-1230]
+    [ ####]
+}
+
+test to-char-int-format-34 {
+    SELECT '[' || to_char(v, '9EEEE') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0e+00]
+    [ 5e+00]
+    [-5e+00]
+    [ 1e+02]
+    [-1e+02]
+    [ 1e+04]
+    [ 2e+09]
+    [-2e+09]
+}
+
+test to-char-int-format-35 {
+    SELECT '[' || to_char(v, '9.99EEEE') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.00e+00]
+    [ 5.00e+00]
+    [-5.00e+00]
+    [ 1.23e+02]
+    [-1.23e+02]
+    [ 1.23e+04]
+    [ 2.15e+09]
+    [-2.15e+09]
+}
+
+test to-char-int-format-36 {
+    SELECT '[' || to_char(v, '99.999eeee') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.000e+00]
+    [ 5.000e+00]
+    [-5.000e+00]
+    [ 1.230e+02]
+    [-1.230e+02]
+    [ 1.234e+04]
+    [ 2.147e+09]
+    [-2.147e+09]
+}
+
+test to-char-int-format-37 {
+    SELECT '[' || to_char(v, '0.00EEEE') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.00e+00]
+    [ 5.00e+00]
+    [-5.00e+00]
+    [ 1.23e+02]
+    [-1.23e+02]
+    [ 1.23e+04]
+    [ 2.15e+09]
+    [-2.15e+09]
+}
+
+test to-char-int-format-38 {
+    SELECT '[' || to_char(v, '9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0]
+    [ 5]
+    [-5]
+    [ #]
+    [-#]
+    [ #]
+    [ #]
+    [-#]
+}
+
+test to-char-int-format-39 {
+    SELECT '[' || to_char(v, '99') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  0]
+    [  5]
+    [ -5]
+    [ ##]
+    [-##]
+    [ ##]
+    [ ##]
+    [-##]
+}
+
+test to-char-int-format-40 {
+    SELECT '[' || to_char(v, 'FM9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [5]
+    [-5]
+    [#]
+    [-#]
+    [#]
+    [#]
+    [-#]
+}
+
+test to-char-int-format-41 {
+    SELECT '[' || to_char(v, '999.') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0]
+    [   5]
+    [  -5]
+    [ 123]
+    [-123]
+    [ ###.]
+    [ ###.]
+    [-###.]
+}
+
+test to-char-int-format-42 {
+    SELECT '[' || to_char(v, 'FM999.') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [5]
+    [-5]
+    [123]
+    [-123]
+    [###.]
+    [###.]
+    [-###.]
+}
+
+test to-char-int-format-43 {
+    SELECT '[' || to_char(v, '9999 xyz') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0 xyz]
+    [    5 xyz]
+    [   -5 xyz]
+    [  123 xyz]
+    [ -123 xyz]
+    [ #### xyz]
+    [ #### xyz]
+    [-#### xyz]
+}
+
+test to-char-int-format-44 {
+    SELECT '[' || to_char(v, '"abc"9999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [abc    0]
+    [abc    5]
+    [abc   -5]
+    [abc  123]
+    [abc -123]
+    [abc ####]
+    [abc ####]
+    [abc-####]
+}
+
+test to-char-int-format-45 {
+    SELECT '[' || to_char(v, '9"x"9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ x 0]
+    [ x 5]
+    [ x-5]
+    [ #x#]
+    [-#x#]
+    [ #x#]
+    [ #x#]
+    [-#x#]
+}
+
+test to-char-int-format-46 {
+    SELECT '[' || to_char(v, '') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+}
+
+test to-char-int-format-47 {
+    SELECT '[' || to_char(v, 'FM0.00') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.00]
+    [5.00]
+    [-5.00]
+    [#.##]
+    [-#.##]
+    [#.##]
+    [#.##]
+    [-#.##]
+}
+
+test to-char-int-format-48 {
+    SELECT '[' || to_char(v, '0000.00PR') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000.00 ]
+    [ 0005.00 ]
+    [<0005.00>]
+    [ 0123.00 ]
+    [<0123.00>]
+    [ ####.## ]
+    [ ####.## ]
+    [<####.##>]
+}
+
+test to-char-int-format-49 {
+    SELECT '[' || to_char(v, 'S9.99') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ +.00]
+    [+5.00]
+    [-5.00]
+    [+#.##]
+    [-#.##]
+    [+#.##]
+    [+#.##]
+    [-#.##]
+}
+
+test to-char-int-format-50 {
+    SELECT '[' || to_char(v, '9.99S') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ .00+]
+    [5.00+]
+    [5.00-]
+    [#.##+]
+    [#.##-]
+    [#.##+]
+    [#.##+]
+    [#.##-]
+}
+
+test to-char-int-format-51 {
+    SELECT '[' || to_char(v, '99999999999999999999.9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [                     .0]
+    [                    5.0]
+    [                   -5.0]
+    [                  123.0]
+    [                 -123.0]
+    [                12345.0]
+    [           2147483647.0]
+    [          -2147483648.0]
+}
+
+test to-char-int-format-52 {
+    SELECT '[' || to_char(v, '0.9999999999999999999999') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.0000000000000000000000]
+    [ 5.0000000000000000000000]
+    [-5.0000000000000000000000]
+    [ #.######################]
+    [-#.######################]
+    [ #.######################]
+    [ #.######################]
+    [-#.######################]
+}
+
+test to-char-int-format-53 {
+    SELECT '[' || to_char(v, '9PR9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-int-format-54 {
+    SELECT '[' || to_char(v, '9EEEE9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-int-format-55 {
+    SELECT '[' || to_char(v, 'S9S') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-int-format-56 {
+    SELECT '[' || to_char(v, '9.9.9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-int-format-57 {
+    SELECT '[' || to_char(v, 'FM') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+}
+
+test to-char-int-format-58 {
+    SELECT '[' || to_char(v, 'V9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0]
+    [ #]
+    [-#]
+    [ #]
+    [-#]
+    [ #]
+}
+
+test to-char-int-format-59 {
+    SELECT '[' || to_char(v, '9V9V9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0]
+    [ 500]
+    [-500]
+    [ ###]
+    [-###]
+    [ ###]
+}
+
+test to-char-int-format-60 {
+    SELECT '[' || to_char(v, '0,0,0') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0,0,0]
+    [ 0,0,5]
+    [-0,0,5]
+    [ 1,2,3]
+    [-1,2,3]
+    [ #,#,#]
+    [ #,#,#]
+    [-#,#,#]
+}
+
+test to-char-int-format-61 {
+    SELECT '[' || to_char(v, '9,9,9.9,9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [      .0,0]
+    [     5.0,0]
+    [    -5.0,0]
+    [ 1,2,3.0,0]
+    [-1,2,3.0,0]
+    [ #,#,#.#,#]
+    [ #,#,#.#,#]
+    [-#,#,#.#,#]
+}
+
+test to-char-int-format-62 {
+    SELECT '[' || to_char(v, 'SG9.9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+ .0]
+    [+5.0]
+    [-5.0]
+    [+#.#]
+    [-#.#]
+    [+#.#]
+    [+#.#]
+    [-#.#]
+}
+
+test to-char-int-format-63 {
+    SELECT '[' || to_char(v, '9MI9') || ']' FROM (VALUES
+      (1, 0::int),
+      (2, 5::int),
+      (3, -5::int),
+      (4, 123::int),
+      (5, -123::int),
+      (6, 12345::int),
+      (7, 2147483647::int),
+      (8, (-2147483647-1)::int)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  0]
+    [  5]
+    [ -5]
+    [# #]
+    [#-#]
+    [# #]
+    [# #]
+    [#-#]
+}
+
+test to-char-bigint-format-1 {
+    SELECT '[' || to_char(v, '9999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ ####]
+    [-####]
+}
+
+test to-char-bigint-format-2 {
+    SELECT '[' || to_char(v, '0000') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000]
+    [ ####]
+    [-####]
+}
+
+test to-char-bigint-format-3 {
+    SELECT '[' || to_char(v, '99999.99') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [      .00]
+    [ #####.##]
+    [-#####.##]
+}
+
+test to-char-bigint-format-4 {
+    SELECT '[' || to_char(v, 'FM99999.99') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.]
+    [#####.##]
+    [-#####.##]
+}
+
+test to-char-bigint-format-5 {
+    SELECT '[' || to_char(v, 'FM9,999.00') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [.00]
+    [#,###.##]
+    [-#,###.##]
+}
+
+test to-char-bigint-format-6 {
+    SELECT '[' || to_char(v, '9,999,999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [         0]
+    [ #,###,###]
+    [-#,###,###]
+}
+
+test to-char-bigint-format-7 {
+    SELECT '[' || to_char(v, '999D99') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    .00]
+    [ ###.##]
+    [-###.##]
+}
+
+test to-char-bigint-format-8 {
+    SELECT '[' || to_char(v, '9G999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [     0]
+    [ #,###]
+    [-#,###]
+}
+
+test to-char-bigint-format-9 {
+    SELECT '[' || to_char(v, 'S9999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   +0]
+    [+####]
+    [-####]
+}
+
+test to-char-bigint-format-10 {
+    SELECT '[' || to_char(v, '9999S') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0+]
+    [####+]
+    [####-]
+}
+
+test to-char-bigint-format-11 {
+    SELECT '[' || to_char(v, '9999MI') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0 ]
+    [#### ]
+    [####-]
+}
+
+test to-char-bigint-format-12 {
+    SELECT '[' || to_char(v, '9999PL') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0+]
+    [ ####+]
+    [-#### ]
+}
+
+test to-char-bigint-format-13 {
+    SELECT '[' || to_char(v, '9999SG') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0+]
+    [####+]
+    [####-]
+}
+
+test to-char-bigint-format-14 {
+    SELECT '[' || to_char(v, 'PL9999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+    0]
+    [+ ####]
+    [ -####]
+}
+
+test to-char-bigint-format-15 {
+    SELECT '[' || to_char(v, 'MI9999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ ####]
+    [-####]
+}
+
+test to-char-bigint-format-16 {
+    SELECT '[' || to_char(v, 'SG9999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+   0]
+    [+####]
+    [-####]
+}
+
+test to-char-bigint-format-17 {
+    SELECT '[' || to_char(v, '9999PR') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0 ]
+    [ #### ]
+    [<####>]
+}
+
+test to-char-bigint-format-18 {
+    SELECT '[' || to_char(v, 'FM9999PR') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [####]
+    [<####>]
+}
+
+test to-char-bigint-format-19 {
+    SELECT '[' || to_char(v, '9.9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  .0]
+    [ #.#]
+    [-#.#]
+}
+
+test to-char-bigint-format-20 {
+    SELECT '[' || to_char(v, 'FM9.9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.]
+    [#.#]
+    [-#.#]
+}
+
+test to-char-bigint-format-21 {
+    SELECT '[' || to_char(v, '.99') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ .##]
+    [ .##]
+    [-.##]
+}
+
+test to-char-bigint-format-22 {
+    SELECT '[' || to_char(v, 'FM.99') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [.##]
+    [.##]
+    [-.##]
+}
+
+test to-char-bigint-format-23 {
+    SELECT '[' || to_char(v, '0.0') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.0]
+    [ #.#]
+    [-#.#]
+}
+
+test to-char-bigint-format-24 {
+    SELECT '[' || to_char(v, 'B9999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ ####]
+    [-####]
+}
+
+test to-char-bigint-format-25 {
+    SELECT '[' || to_char(v, 'B0999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000]
+    [ ####]
+    [-####]
+}
+
+test to-char-bigint-format-26 {
+    SELECT '[' || to_char(v, 'RN') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [###############]
+    [###############]
+}
+
+test to-char-bigint-format-27 {
+    SELECT '[' || to_char(v, 'FMRN') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [###############]
+    [###############]
+}
+
+test to-char-bigint-format-28 {
+    SELECT '[' || to_char(v, 'rn') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [###############]
+    [###############]
+}
+
+test to-char-bigint-format-29 {
+    SELECT '[' || to_char(v, '9999th') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0th]
+    [ ####]
+    [-####]
+}
+
+test to-char-bigint-format-30 {
+    SELECT '[' || to_char(v, '9999TH') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0TH]
+    [ ####]
+    [-####]
+}
+
+test to-char-bigint-format-31 {
+    SELECT '[' || to_char(v, 'FM9999th') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0th]
+    [####]
+    [-####]
+}
+
+test to-char-bigint-format-32 {
+    SELECT '[' || to_char(v, '99V99') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ ####]
+    [-####]
+}
+
+test to-char-bigint-format-33 {
+    SELECT '[' || to_char(v, '999V9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ ####]
+    [-####]
+}
+
+test to-char-bigint-format-34 {
+    SELECT '[' || to_char(v, '9EEEE') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0e+00]
+    [ 9e+15]
+    [-1e+14]
+}
+
+test to-char-bigint-format-35 {
+    SELECT '[' || to_char(v, '9.99EEEE') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.00e+00]
+    [ 9.01e+15]
+    [-1.23e+14]
+}
+
+test to-char-bigint-format-36 {
+    SELECT '[' || to_char(v, '99.999eeee') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.000e+00]
+    [ 9.007e+15]
+    [-1.235e+14]
+}
+
+test to-char-bigint-format-37 {
+    SELECT '[' || to_char(v, '0.00EEEE') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.00e+00]
+    [ 9.01e+15]
+    [-1.23e+14]
+}
+
+test to-char-bigint-format-38 {
+    SELECT '[' || to_char(v, '9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0]
+    [ #]
+    [-#]
+}
+
+test to-char-bigint-format-39 {
+    SELECT '[' || to_char(v, '99') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  0]
+    [ ##]
+    [-##]
+}
+
+test to-char-bigint-format-40 {
+    SELECT '[' || to_char(v, 'FM9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [#]
+    [-#]
+}
+
+test to-char-bigint-format-41 {
+    SELECT '[' || to_char(v, '999.') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0]
+    [ ###.]
+    [-###.]
+}
+
+test to-char-bigint-format-42 {
+    SELECT '[' || to_char(v, 'FM999.') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [###.]
+    [-###.]
+}
+
+test to-char-bigint-format-43 {
+    SELECT '[' || to_char(v, '9999 xyz') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0 xyz]
+    [ #### xyz]
+    [-#### xyz]
+}
+
+test to-char-bigint-format-44 {
+    SELECT '[' || to_char(v, '"abc"9999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [abc    0]
+    [abc ####]
+    [abc-####]
+}
+
+test to-char-bigint-format-45 {
+    SELECT '[' || to_char(v, '9"x"9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ x 0]
+    [ #x#]
+    [-#x#]
+}
+
+test to-char-bigint-format-46 {
+    SELECT '[' || to_char(v, '') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+}
+
+test to-char-bigint-format-47 {
+    SELECT '[' || to_char(v, 'FM0.00') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.00]
+    [#.##]
+    [-#.##]
+}
+
+test to-char-bigint-format-48 {
+    SELECT '[' || to_char(v, '0000.00PR') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000.00 ]
+    [ ####.## ]
+    [<####.##>]
+}
+
+test to-char-bigint-format-49 {
+    SELECT '[' || to_char(v, 'S9.99') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ +.00]
+    [+#.##]
+    [-#.##]
+}
+
+test to-char-bigint-format-50 {
+    SELECT '[' || to_char(v, '9.99S') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ .00+]
+    [#.##+]
+    [#.##-]
+}
+
+test to-char-bigint-format-51 {
+    SELECT '[' || to_char(v, '99999999999999999999.9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [                     .0]
+    [     9007199254740993.0]
+    [     -123456789012345.0]
+}
+
+test to-char-bigint-format-52 {
+    SELECT '[' || to_char(v, '0.9999999999999999999999') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.0000000000000000000000]
+    [ #.######################]
+    [-#.######################]
+}
+
+test to-char-bigint-format-53 {
+    SELECT '[' || to_char(v, '9PR9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-bigint-format-54 {
+    SELECT '[' || to_char(v, '9EEEE9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-bigint-format-55 {
+    SELECT '[' || to_char(v, 'S9S') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-bigint-format-56 {
+    SELECT '[' || to_char(v, '9.9.9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-bigint-format-57 {
+    SELECT '[' || to_char(v, 'FM') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+}
+
+test to-char-bigint-format-58 {
+    SELECT '[' || to_char(v, 'V9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0]
+    [ #]
+    [-#]
+}
+
+test to-char-bigint-format-59 {
+    SELECT '[' || to_char(v, '9V9V9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0]
+    [ ###]
+    [-###]
+}
+
+test to-char-bigint-format-60 {
+    SELECT '[' || to_char(v, '0,0,0') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0,0,0]
+    [ #,#,#]
+    [-#,#,#]
+}
+
+test to-char-bigint-format-61 {
+    SELECT '[' || to_char(v, '9,9,9.9,9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [      .0,0]
+    [ #,#,#.#,#]
+    [-#,#,#.#,#]
+}
+
+test to-char-bigint-format-62 {
+    SELECT '[' || to_char(v, 'SG9.9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+ .0]
+    [+#.#]
+    [-#.#]
+}
+
+test to-char-bigint-format-63 {
+    SELECT '[' || to_char(v, '9MI9') || ']' FROM (VALUES
+      (1, 0::bigint),
+      (2, 9007199254740993::bigint),
+      (3, -123456789012345::bigint)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  0]
+    [# #]
+    [#-#]
+}
+
+test to-char-float8-format-1 {
+    SELECT '[' || to_char(v, '9999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [    0]
+    [   -0]
+    [ 1234]
+    [-1234]
+    [    0]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [-####]
+    [    0]
+    [    2]
+    [   -0]
+}
+
+test to-char-float8-format-2 {
+    SELECT '[' || to_char(v, '0000') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000]
+    [ 0000]
+    [-0000]
+    [ 1234]
+    [-1234]
+    [ 0000]
+    [ ####]
+    [ ####]
+    [ 0NaN]
+    [ ####]
+    [-####]
+    [ 0000]
+    [ 0002]
+    [-0000]
+}
+
+test to-char-float8-format-3 {
+    SELECT '[' || to_char(v, '99999.99') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [      .00]
+    [      .50]
+    [     -.50]
+    [  1234.50]
+    [ -1234.50]
+    [      .00]
+    [ #####.]
+    [ #####.##]
+    [   NaN]
+    [ #####.##]
+    [-#####.##]
+    [      .15]
+    [     2.50]
+    [     -.00]
+}
+
+test to-char-float8-format-4 {
+    SELECT '[' || to_char(v, 'FM99999.99') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.]
+    [.5]
+    [-.5]
+    [1234.5]
+    [-1234.5]
+    [0.]
+    [#####.]
+    [#####.##]
+    [NaN]
+    [#####.##]
+    [-#####.##]
+    [.15]
+    [2.5]
+    [-0.]
+}
+
+test to-char-float8-format-5 {
+    SELECT '[' || to_char(v, 'FM9,999.00') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [.00]
+    [.50]
+    [-.50]
+    [1,234.50]
+    [-1,234.50]
+    [.00]
+    [#,###.]
+    [#,###.##]
+    [NaN]
+    [#,###.##]
+    [-#,###.##]
+    [.15]
+    [2.50]
+    [-.00]
+}
+
+test to-char-float8-format-6 {
+    SELECT '[' || to_char(v, '9,999,999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [         0]
+    [         0]
+    [        -0]
+    [     1,234]
+    [    -1,234]
+    [         0]
+    [ #,###,###]
+    [ #,###,###]
+    [       NaN]
+    [ #,###,###]
+    [-#,###,###]
+    [         0]
+    [         2]
+    [        -0]
+}
+
+test to-char-float8-format-7 {
+    SELECT '[' || to_char(v, '999D99') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    .00]
+    [    .50]
+    [   -.50]
+    [ ###.##]
+    [-###.##]
+    [    .00]
+    [ ###.]
+    [ ###.##]
+    [ NaN]
+    [ ###.##]
+    [-###.##]
+    [    .15]
+    [   2.50]
+    [   -.00]
+}
+
+test to-char-float8-format-8 {
+    SELECT '[' || to_char(v, '9G999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [     0]
+    [     0]
+    [    -0]
+    [ 1,234]
+    [-1,234]
+    [     0]
+    [ #,###]
+    [ #,###]
+    [   NaN]
+    [ #,###]
+    [-#,###]
+    [     0]
+    [     2]
+    [    -0]
+}
+
+test to-char-float8-format-9 {
+    SELECT '[' || to_char(v, 'S9999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   +0]
+    [   +0]
+    [   -0]
+    [+1234]
+    [-1234]
+    [   +0]
+    [+####]
+    [+####]
+    [ +NaN]
+    [+####]
+    [-####]
+    [   +0]
+    [   +2]
+    [   -0]
+}
+
+test to-char-float8-format-10 {
+    SELECT '[' || to_char(v, '9999S') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0+]
+    [   0+]
+    [   0-]
+    [1234+]
+    [1234-]
+    [   0+]
+    [####+]
+    [####+]
+    [ NaN+]
+    [####+]
+    [####-]
+    [   0+]
+    [   2+]
+    [   0-]
+}
+
+test to-char-float8-format-11 {
+    SELECT '[' || to_char(v, '9999MI') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0 ]
+    [   0 ]
+    [   0-]
+    [1234 ]
+    [1234-]
+    [   0 ]
+    [#### ]
+    [#### ]
+    [ NaN ]
+    [#### ]
+    [####-]
+    [   0 ]
+    [   2 ]
+    [   0-]
+}
+
+test to-char-float8-format-12 {
+    SELECT '[' || to_char(v, '9999PL') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0+]
+    [    0+]
+    [   -0 ]
+    [ 1234+]
+    [-1234 ]
+    [    0+]
+    [ ####+]
+    [ ####+]
+    [  NaN+]
+    [ ####+]
+    [-#### ]
+    [    0+]
+    [    2+]
+    [   -0 ]
+}
+
+test to-char-float8-format-13 {
+    SELECT '[' || to_char(v, '9999SG') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0+]
+    [   0+]
+    [   0-]
+    [1234+]
+    [1234-]
+    [   0+]
+    [####+]
+    [####+]
+    [ NaN+]
+    [####+]
+    [####-]
+    [   0+]
+    [   2+]
+    [   0-]
+}
+
+test to-char-float8-format-14 {
+    SELECT '[' || to_char(v, 'PL9999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+    0]
+    [+    0]
+    [    -0]
+    [+ 1234]
+    [ -1234]
+    [+    0]
+    [+ ####]
+    [+ ####]
+    [+  NaN]
+    [+ ####]
+    [ -####]
+    [+    0]
+    [+    2]
+    [    -0]
+}
+
+test to-char-float8-format-15 {
+    SELECT '[' || to_char(v, 'MI9999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [    0]
+    [-   0]
+    [ 1234]
+    [-1234]
+    [    0]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [-####]
+    [    0]
+    [    2]
+    [-   0]
+}
+
+test to-char-float8-format-16 {
+    SELECT '[' || to_char(v, 'SG9999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+   0]
+    [+   0]
+    [-   0]
+    [+1234]
+    [-1234]
+    [+   0]
+    [+####]
+    [+####]
+    [+ NaN]
+    [+####]
+    [-####]
+    [+   0]
+    [+   2]
+    [-   0]
+}
+
+test to-char-float8-format-17 {
+    SELECT '[' || to_char(v, '9999PR') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0 ]
+    [    0 ]
+    [   <0>]
+    [ 1234 ]
+    [<1234>]
+    [    0 ]
+    [ #### ]
+    [ #### ]
+    [  NaN ]
+    [ #### ]
+    [<####>]
+    [    0 ]
+    [    2 ]
+    [   <0>]
+}
+
+test to-char-float8-format-18 {
+    SELECT '[' || to_char(v, 'FM9999PR') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [0]
+    [<0>]
+    [1234]
+    [<1234>]
+    [0]
+    [####]
+    [####]
+    [NaN]
+    [####]
+    [<####>]
+    [0]
+    [2]
+    [<0>]
+}
+
+test to-char-float8-format-19 {
+    SELECT '[' || to_char(v, '9.9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  .0]
+    [  .5]
+    [ -.5]
+    [ #.#]
+    [-#.#]
+    [  .0]
+    [ #.]
+    [ #.#]
+    [ #.#]
+    [ #.#]
+    [-#.#]
+    [  .1]
+    [ 2.5]
+    [ -.0]
+}
+
+test to-char-float8-format-20 {
+    SELECT '[' || to_char(v, 'FM9.9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.]
+    [.5]
+    [-.5]
+    [#.#]
+    [-#.#]
+    [0.]
+    [#.]
+    [#.#]
+    [#.#]
+    [#.#]
+    [-#.#]
+    [.1]
+    [2.5]
+    [-0.]
+}
+
+test to-char-float8-format-21 {
+    SELECT '[' || to_char(v, '.99') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ .##]
+    [ .##]
+    [-.##]
+    [ .##]
+    [-.##]
+    [ .##]
+    [ .]
+    [ .##]
+    [ .##]
+    [ .##]
+    [-.##]
+    [ .##]
+    [ .##]
+    [-.##]
+}
+
+test to-char-float8-format-22 {
+    SELECT '[' || to_char(v, 'FM.99') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [.##]
+    [.##]
+    [-.##]
+    [.##]
+    [-.##]
+    [.##]
+    [.]
+    [.##]
+    [.##]
+    [.##]
+    [-.##]
+    [.##]
+    [.##]
+    [-.##]
+}
+
+test to-char-float8-format-23 {
+    SELECT '[' || to_char(v, '0.0') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.0]
+    [ 0.5]
+    [-0.5]
+    [ #.#]
+    [-#.#]
+    [ 0.0]
+    [ #.]
+    [ #.#]
+    [ #.#]
+    [ #.#]
+    [-#.#]
+    [ 0.1]
+    [ 2.5]
+    [-0.0]
+}
+
+test to-char-float8-format-24 {
+    SELECT '[' || to_char(v, 'B9999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [    0]
+    [   -0]
+    [ 1234]
+    [-1234]
+    [    0]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [-####]
+    [    0]
+    [    2]
+    [   -0]
+}
+
+test to-char-float8-format-25 {
+    SELECT '[' || to_char(v, 'B0999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000]
+    [ 0000]
+    [-0000]
+    [ 1234]
+    [-1234]
+    [ 0000]
+    [ ####]
+    [ ####]
+    [ 0NaN]
+    [ ####]
+    [-####]
+    [ 0000]
+    [ 0002]
+    [-0000]
+}
+
+test to-char-float8-format-26 {
+    SELECT '[' || to_char(v, 'RN') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [###############]
+    [###############]
+    [       MCCXXXIV]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [             II]
+    [###############]
+}
+
+test to-char-float8-format-27 {
+    SELECT '[' || to_char(v, 'FMRN') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [###############]
+    [###############]
+    [MCCXXXIV]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [II]
+    [###############]
+}
+
+test to-char-float8-format-28 {
+    SELECT '[' || to_char(v, 'rn') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [###############]
+    [###############]
+    [       mccxxxiv]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [             ii]
+    [###############]
+}
+
+test to-char-float8-format-29 {
+    SELECT '[' || to_char(v, '9999th') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22P02
+expect error {}
+
+test to-char-float8-format-30 {
+    SELECT '[' || to_char(v, '9999TH') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22P02
+expect error {}
+
+test to-char-float8-format-31 {
+    SELECT '[' || to_char(v, 'FM9999th') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22P02
+expect error {}
+
+test to-char-float8-format-32 {
+    SELECT '[' || to_char(v, '99V99') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [   50]
+    [  -50]
+    [ ####]
+    [-####]
+    [    0]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [-####]
+    [   15]
+    [  250]
+    [   -0]
+}
+
+test to-char-float8-format-33 {
+    SELECT '[' || to_char(v, '999V9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [    5]
+    [   -5]
+    [ ####]
+    [-####]
+    [    0]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [-####]
+    [    2]
+    [   25]
+    [   -0]
+}
+
+test to-char-float8-format-34 {
+    SELECT '[' || to_char(v, '9EEEE') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0e+00]
+    [ 5e-01]
+    [-5e-01]
+    [ 1e+03]
+    [-1e+03]
+    [ 1e-04]
+    [ 1e+15]
+    [ 1e+08]
+    [ #.####]
+    [ #.####]
+    [ #.####]
+    [ 1e-01]
+    [ 2e+00]
+    [-0e+00]
+}
+
+test to-char-float8-format-35 {
+    SELECT '[' || to_char(v, '9.99EEEE') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.00e+00]
+    [ 5.00e-01]
+    [-5.00e-01]
+    [ 1.23e+03]
+    [-1.23e+03]
+    [ 1.23e-04]
+    [ 1.00e+15]
+    [ 1.23e+08]
+    [ #.######]
+    [ #.######]
+    [ #.######]
+    [ 1.50e-01]
+    [ 2.50e+00]
+    [-0.00e+00]
+}
+
+test to-char-float8-format-36 {
+    SELECT '[' || to_char(v, '99.999eeee') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.000e+00]
+    [ 5.000e-01]
+    [-5.000e-01]
+    [ 1.234e+03]
+    [-1.234e+03]
+    [ 1.230e-04]
+    [ 1.000e+15]
+    [ 1.235e+08]
+    [ ##.#######]
+    [ ##.#######]
+    [ ##.#######]
+    [ 1.500e-01]
+    [ 2.500e+00]
+    [-0.000e+00]
+}
+
+test to-char-float8-format-37 {
+    SELECT '[' || to_char(v, '0.00EEEE') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.00e+00]
+    [ 5.00e-01]
+    [-5.00e-01]
+    [ 1.23e+03]
+    [-1.23e+03]
+    [ 1.23e-04]
+    [ 1.00e+15]
+    [ 1.23e+08]
+    [ #.######]
+    [ #.######]
+    [ #.######]
+    [ 1.50e-01]
+    [ 2.50e+00]
+    [-0.00e+00]
+}
+
+test to-char-float8-format-38 {
+    SELECT '[' || to_char(v, '9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0]
+    [ 0]
+    [-0]
+    [ #]
+    [-#]
+    [ 0]
+    [ #]
+    [ #]
+    [ #]
+    [ #]
+    [-#]
+    [ 0]
+    [ 2]
+    [-0]
+}
+
+test to-char-float8-format-39 {
+    SELECT '[' || to_char(v, '99') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  0]
+    [  0]
+    [ -0]
+    [ ##]
+    [-##]
+    [  0]
+    [ ##]
+    [ ##]
+    [ ##]
+    [ ##]
+    [-##]
+    [  0]
+    [  2]
+    [ -0]
+}
+
+test to-char-float8-format-40 {
+    SELECT '[' || to_char(v, 'FM9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [0]
+    [-0]
+    [#]
+    [-#]
+    [0]
+    [#]
+    [#]
+    [#]
+    [#]
+    [-#]
+    [0]
+    [2]
+    [-0]
+}
+
+test to-char-float8-format-41 {
+    SELECT '[' || to_char(v, '999.') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0]
+    [   0]
+    [  -0]
+    [ ###.]
+    [-###.]
+    [   0]
+    [ ###.]
+    [ ###.]
+    [ NaN]
+    [ ###.]
+    [-###.]
+    [   0]
+    [   2]
+    [  -0]
+}
+
+test to-char-float8-format-42 {
+    SELECT '[' || to_char(v, 'FM999.') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [0]
+    [-0]
+    [###.]
+    [-###.]
+    [0]
+    [###.]
+    [###.]
+    [NaN]
+    [###.]
+    [-###.]
+    [0]
+    [2]
+    [-0]
+}
+
+test to-char-float8-format-43 {
+    SELECT '[' || to_char(v, '9999 xyz') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0 xyz]
+    [    0 xyz]
+    [   -0 xyz]
+    [ 1234 xyz]
+    [-1234 xyz]
+    [    0 xyz]
+    [ #### xyz]
+    [ #### xyz]
+    [  NaN xyz]
+    [ #### xyz]
+    [-#### xyz]
+    [    0 xyz]
+    [    2 xyz]
+    [   -0 xyz]
+}
+
+test to-char-float8-format-44 {
+    SELECT '[' || to_char(v, '"abc"9999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [abc    0]
+    [abc    0]
+    [abc   -0]
+    [abc 1234]
+    [abc-1234]
+    [abc    0]
+    [abc ####]
+    [abc ####]
+    [abc  NaN]
+    [abc ####]
+    [abc-####]
+    [abc    0]
+    [abc    2]
+    [abc   -0]
+}
+
+test to-char-float8-format-45 {
+    SELECT '[' || to_char(v, '9"x"9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ x 0]
+    [ x 0]
+    [ x-0]
+    [ #x#]
+    [-#x#]
+    [ x 0]
+    [ #x#]
+    [ #x#]
+    [ #x#]
+    [ #x#]
+    [-#x#]
+    [ x 0]
+    [ x 2]
+    [ x-0]
+}
+
+test to-char-float8-format-46 {
+    SELECT '[' || to_char(v, '') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+}
+
+test to-char-float8-format-47 {
+    SELECT '[' || to_char(v, 'FM0.00') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.00]
+    [0.50]
+    [-0.50]
+    [#.##]
+    [-#.##]
+    [0.00]
+    [#.]
+    [#.##]
+    [#.##]
+    [#.##]
+    [-#.##]
+    [0.15]
+    [2.50]
+    [-0.00]
+}
+
+test to-char-float8-format-48 {
+    SELECT '[' || to_char(v, '0000.00PR') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000.00 ]
+    [ 0000.50 ]
+    [<0000.50>]
+    [ 1234.50 ]
+    [<1234.50>]
+    [ 0000.00 ]
+    [ ####. ]
+    [ ####.## ]
+    [ 0NaN]
+    [ ####.## ]
+    [<####.##>]
+    [ 0000.15 ]
+    [ 0002.50 ]
+    [<0000.00>]
+}
+
+test to-char-float8-format-49 {
+    SELECT '[' || to_char(v, 'S9.99') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ +.00]
+    [ +.50]
+    [ -.50]
+    [+#.##]
+    [-#.##]
+    [ +.00]
+    [+#.]
+    [+#.##]
+    [+#.##]
+    [+#.##]
+    [-#.##]
+    [ +.15]
+    [+2.50]
+    [ -.00]
+}
+
+test to-char-float8-format-50 {
+    SELECT '[' || to_char(v, '9.99S') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ .00+]
+    [ .50+]
+    [ .50-]
+    [#.##+]
+    [#.##-]
+    [ .00+]
+    [#.+]
+    [#.##+]
+    [#.##+]
+    [#.##+]
+    [#.##-]
+    [ .15+]
+    [2.50+]
+    [ .00-]
+}
+
+test to-char-float8-format-51 {
+    SELECT '[' || to_char(v, '99999999999999999999.9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [                     .0]
+    [                     .5]
+    [                    -.5]
+    [                 1234.5]
+    [                -1234.5]
+    [                     .0]
+    [     1000000000000000]
+    [            123456789.1]
+    [                  NaN]
+    [             Infinity]
+    [            -Infinity]
+    [                     .1]
+    [                    2.5]
+    [                    -.0]
+}
+
+test to-char-float8-format-52 {
+    SELECT '[' || to_char(v, '0.9999999999999999999999') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.00000000000000]
+    [ 0.50000000000000]
+    [-0.50000000000000]
+    [ #.###########]
+    [-#.###########]
+    [ 0.00012300000000]
+    [ #.]
+    [ #.######]
+    [ #.############]
+    [ #.#######]
+    [-#.#######]
+    [ 0.15000000000000]
+    [ 2.50000000000000]
+    [-0.00000000000000]
+}
+
+test to-char-float8-format-53 {
+    SELECT '[' || to_char(v, '9PR9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-float8-format-54 {
+    SELECT '[' || to_char(v, '9EEEE9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-float8-format-55 {
+    SELECT '[' || to_char(v, 'S9S') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-float8-format-56 {
+    SELECT '[' || to_char(v, '9.9.9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-float8-format-57 {
+    SELECT '[' || to_char(v, 'FM') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+}
+
+test to-char-float8-format-58 {
+    SELECT '[' || to_char(v, 'V9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0]
+    [ 5]
+    [-5]
+    [ #]
+    [-#]
+    [ 0]
+    [ #]
+    [ #]
+    [ #]
+    [ #]
+    [-#]
+    [ 2]
+    [ #]
+    [-0]
+}
+
+test to-char-float8-format-59 {
+    SELECT '[' || to_char(v, '9V9V9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0]
+    [  50]
+    [ -50]
+    [ ###]
+    [-###]
+    [   0]
+    [ ###]
+    [ ###]
+    [ NaN]
+    [ ###]
+    [-###]
+    [  15]
+    [ 250]
+    [  -0]
+}
+
+test to-char-float8-format-60 {
+    SELECT '[' || to_char(v, '0,0,0') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0,0,0]
+    [ 0,0,0]
+    [-0,0,0]
+    [ #,#,#]
+    [-#,#,#]
+    [ 0,0,0]
+    [ #,#,#]
+    [ #,#,#]
+    [ N,a,N]
+    [ #,#,#]
+    [-#,#,#]
+    [ 0,0,0]
+    [ 0,0,2]
+    [-0,0,0]
+}
+
+test to-char-float8-format-61 {
+    SELECT '[' || to_char(v, '9,9,9.9,9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [      .0,0]
+    [      .5,0]
+    [     -.5,0]
+    [ #,#,#.#,#]
+    [-#,#,#.#,#]
+    [      .0,0]
+    [ #,#,#.]
+    [ #,#,#.#,#]
+    [ N,a,N]
+    [ #,#,#.#,#]
+    [-#,#,#.#,#]
+    [      .1,5]
+    [     2.5,0]
+    [     -.0,0]
+}
+
+test to-char-float8-format-62 {
+    SELECT '[' || to_char(v, 'SG9.9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+ .0]
+    [+ .5]
+    [- .5]
+    [+#.#]
+    [-#.#]
+    [+ .0]
+    [+#.]
+    [+#.#]
+    [+#.#]
+    [+#.#]
+    [-#.#]
+    [+ .1]
+    [+2.5]
+    [- .0]
+}
+
+test to-char-float8-format-63 {
+    SELECT '[' || to_char(v, '9MI9') || ']' FROM (VALUES
+      (1, 0::float8),
+      (2, 0.5::float8),
+      (3, -0.5::float8),
+      (4, 1234.5::float8),
+      (5, -1234.5::float8),
+      (6, 0.000123::float8),
+      (7, 1e15::float8),
+      (8, 123456789.123456789::float8),
+      (9, 'NaN'::float8),
+      (10, 'Infinity'::float8),
+      (11, '-Infinity'::float8),
+      (12, 0.15::float8),
+      (13, 2.5::float8),
+      (14, -0.0::float8)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  0]
+    [  0]
+    [ -0]
+    [# #]
+    [#-#]
+    [  0]
+    [# #]
+    [# #]
+    [# #]
+    [# #]
+    [#-#]
+    [  0]
+    [  2]
+    [ -0]
+}
+
+test to-char-float4-format-1 {
+    SELECT '[' || to_char(v, '9999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    2]
+    [-1234]
+    [ ####]
+    [    0]
+    [ ####]
+    [  NaN]
+}
+
+test to-char-float4-format-2 {
+    SELECT '[' || to_char(v, '0000') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0002]
+    [-1234]
+    [ ####]
+    [ 0000]
+    [ ####]
+    [ 0NaN]
+}
+
+test to-char-float4-format-3 {
+    SELECT '[' || to_char(v, '99999.99') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [     1.50]
+    [ -1234.50]
+    [ #####.]
+    [      .10]
+    [ #####.]
+    [   NaN]
+}
+
+test to-char-float4-format-4 {
+    SELECT '[' || to_char(v, 'FM99999.99') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [1.5]
+    [-1234.5]
+    [#####.]
+    [.1]
+    [#####.]
+    [NaN]
+}
+
+test to-char-float4-format-5 {
+    SELECT '[' || to_char(v, 'FM9,999.00') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [1.50]
+    [-1,234.50]
+    [#,###.]
+    [.10]
+    [#,###.]
+    [NaN]
+}
+
+test to-char-float4-format-6 {
+    SELECT '[' || to_char(v, '9,999,999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [         2]
+    [    -1,234]
+    [   123,457]
+    [         0]
+    [ 1,234,567]
+    [       NaN]
+}
+
+test to-char-float4-format-7 {
+    SELECT '[' || to_char(v, '999D99') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   1.50]
+    [-###.##]
+    [ ###.]
+    [    .10]
+    [ ###.]
+    [ NaN]
+}
+
+test to-char-float4-format-8 {
+    SELECT '[' || to_char(v, '9G999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [     2]
+    [-1,234]
+    [ #,###]
+    [     0]
+    [ #,###]
+    [   NaN]
+}
+
+test to-char-float4-format-9 {
+    SELECT '[' || to_char(v, 'S9999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   +2]
+    [-1234]
+    [+####]
+    [   +0]
+    [+####]
+    [ +NaN]
+}
+
+test to-char-float4-format-10 {
+    SELECT '[' || to_char(v, '9999S') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   2+]
+    [1234-]
+    [####+]
+    [   0+]
+    [####+]
+    [ NaN+]
+}
+
+test to-char-float4-format-11 {
+    SELECT '[' || to_char(v, '9999MI') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   2 ]
+    [1234-]
+    [#### ]
+    [   0 ]
+    [#### ]
+    [ NaN ]
+}
+
+test to-char-float4-format-12 {
+    SELECT '[' || to_char(v, '9999PL') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    2+]
+    [-1234 ]
+    [ ####+]
+    [    0+]
+    [ ####+]
+    [  NaN+]
+}
+
+test to-char-float4-format-13 {
+    SELECT '[' || to_char(v, '9999SG') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   2+]
+    [1234-]
+    [####+]
+    [   0+]
+    [####+]
+    [ NaN+]
+}
+
+test to-char-float4-format-14 {
+    SELECT '[' || to_char(v, 'PL9999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+    2]
+    [ -1234]
+    [+ ####]
+    [+    0]
+    [+ ####]
+    [+  NaN]
+}
+
+test to-char-float4-format-15 {
+    SELECT '[' || to_char(v, 'MI9999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    2]
+    [-1234]
+    [ ####]
+    [    0]
+    [ ####]
+    [  NaN]
+}
+
+test to-char-float4-format-16 {
+    SELECT '[' || to_char(v, 'SG9999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+   2]
+    [-1234]
+    [+####]
+    [+   0]
+    [+####]
+    [+ NaN]
+}
+
+test to-char-float4-format-17 {
+    SELECT '[' || to_char(v, '9999PR') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    2 ]
+    [<1234>]
+    [ #### ]
+    [    0 ]
+    [ #### ]
+    [  NaN ]
+}
+
+test to-char-float4-format-18 {
+    SELECT '[' || to_char(v, 'FM9999PR') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2]
+    [<1234>]
+    [####]
+    [0]
+    [####]
+    [NaN]
+}
+
+test to-char-float4-format-19 {
+    SELECT '[' || to_char(v, '9.9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 1.5]
+    [-#.#]
+    [ #.]
+    [  .1]
+    [ #.]
+    [ #.#]
+}
+
+test to-char-float4-format-20 {
+    SELECT '[' || to_char(v, 'FM9.9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [1.5]
+    [-#.#]
+    [#.]
+    [.1]
+    [#.]
+    [#.#]
+}
+
+test to-char-float4-format-21 {
+    SELECT '[' || to_char(v, '.99') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ .##]
+    [-.##]
+    [ .]
+    [ .##]
+    [ .]
+    [ .##]
+}
+
+test to-char-float4-format-22 {
+    SELECT '[' || to_char(v, 'FM.99') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [.##]
+    [-.##]
+    [.]
+    [.##]
+    [.]
+    [.##]
+}
+
+test to-char-float4-format-23 {
+    SELECT '[' || to_char(v, '0.0') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 1.5]
+    [-#.#]
+    [ #.]
+    [ 0.1]
+    [ #.]
+    [ #.#]
+}
+
+test to-char-float4-format-24 {
+    SELECT '[' || to_char(v, 'B9999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    2]
+    [-1234]
+    [ ####]
+    [    0]
+    [ ####]
+    [  NaN]
+}
+
+test to-char-float4-format-25 {
+    SELECT '[' || to_char(v, 'B0999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0002]
+    [-1234]
+    [ ####]
+    [ 0000]
+    [ ####]
+    [ 0NaN]
+}
+
+test to-char-float4-format-26 {
+    SELECT '[' || to_char(v, 'RN') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [             II]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+}
+
+test to-char-float4-format-27 {
+    SELECT '[' || to_char(v, 'FMRN') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [II]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+}
+
+test to-char-float4-format-28 {
+    SELECT '[' || to_char(v, 'rn') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [             ii]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+}
+
+test to-char-float4-format-29 {
+    SELECT '[' || to_char(v, '9999th') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22P02
+expect error {}
+
+test to-char-float4-format-30 {
+    SELECT '[' || to_char(v, '9999TH') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22P02
+expect error {}
+
+test to-char-float4-format-31 {
+    SELECT '[' || to_char(v, 'FM9999th') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22P02
+expect error {}
+
+test to-char-float4-format-32 {
+    SELECT '[' || to_char(v, '99V99') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  150]
+    [-####]
+    [ ####]
+    [   10]
+    [ ####]
+    [  NaN]
+}
+
+test to-char-float4-format-33 {
+    SELECT '[' || to_char(v, '999V9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   15]
+    [-####]
+    [ ####]
+    [    1]
+    [ ####]
+    [  NaN]
+}
+
+test to-char-float4-format-34 {
+    SELECT '[' || to_char(v, '9EEEE') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 2e+00]
+    [-1e+03]
+    [ 1e+05]
+    [ 1e-01]
+    [ 1e+06]
+    [ #.####]
+}
+
+test to-char-float4-format-35 {
+    SELECT '[' || to_char(v, '9.99EEEE') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 1.50e+00]
+    [-1.23e+03]
+    [ 1.23e+05]
+    [ 1.00e-01]
+    [ 1.23e+06]
+    [ #.######]
+}
+
+test to-char-float4-format-36 {
+    SELECT '[' || to_char(v, '99.999eeee') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 1.500e+00]
+    [-1.234e+03]
+    [ 1.235e+05]
+    [ 1.000e-01]
+    [ 1.235e+06]
+    [ ##.#######]
+}
+
+test to-char-float4-format-37 {
+    SELECT '[' || to_char(v, '0.00EEEE') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 1.50e+00]
+    [-1.23e+03]
+    [ 1.23e+05]
+    [ 1.00e-01]
+    [ 1.23e+06]
+    [ #.######]
+}
+
+test to-char-float4-format-38 {
+    SELECT '[' || to_char(v, '9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 2]
+    [-#]
+    [ #]
+    [ 0]
+    [ #]
+    [ #]
+}
+
+test to-char-float4-format-39 {
+    SELECT '[' || to_char(v, '99') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  2]
+    [-##]
+    [ ##]
+    [  0]
+    [ ##]
+    [ ##]
+}
+
+test to-char-float4-format-40 {
+    SELECT '[' || to_char(v, 'FM9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2]
+    [-#]
+    [#]
+    [0]
+    [#]
+    [#]
+}
+
+test to-char-float4-format-41 {
+    SELECT '[' || to_char(v, '999.') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   2]
+    [-###.]
+    [ ###.]
+    [   0]
+    [ ###.]
+    [ NaN]
+}
+
+test to-char-float4-format-42 {
+    SELECT '[' || to_char(v, 'FM999.') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2]
+    [-###.]
+    [###.]
+    [0]
+    [###.]
+    [NaN]
+}
+
+test to-char-float4-format-43 {
+    SELECT '[' || to_char(v, '9999 xyz') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    2 xyz]
+    [-1234 xyz]
+    [ #### xyz]
+    [    0 xyz]
+    [ #### xyz]
+    [  NaN xyz]
+}
+
+test to-char-float4-format-44 {
+    SELECT '[' || to_char(v, '"abc"9999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [abc    2]
+    [abc-1234]
+    [abc ####]
+    [abc    0]
+    [abc ####]
+    [abc  NaN]
+}
+
+test to-char-float4-format-45 {
+    SELECT '[' || to_char(v, '9"x"9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ x 2]
+    [-#x#]
+    [ #x#]
+    [ x 0]
+    [ #x#]
+    [ #x#]
+}
+
+test to-char-float4-format-46 {
+    SELECT '[' || to_char(v, '') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+    []
+    []
+    []
+}
+
+test to-char-float4-format-47 {
+    SELECT '[' || to_char(v, 'FM0.00') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [1.50]
+    [-#.##]
+    [#.]
+    [0.10]
+    [#.]
+    [#.##]
+}
+
+test to-char-float4-format-48 {
+    SELECT '[' || to_char(v, '0000.00PR') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0001.50 ]
+    [<1234.50>]
+    [ ####. ]
+    [ 0000.10 ]
+    [ ####. ]
+    [ 0NaN]
+}
+
+test to-char-float4-format-49 {
+    SELECT '[' || to_char(v, 'S9.99') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+1.50]
+    [-#.##]
+    [+#.]
+    [ +.10]
+    [+#.]
+    [+#.##]
+}
+
+test to-char-float4-format-50 {
+    SELECT '[' || to_char(v, '9.99S') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [1.50+]
+    [#.##-]
+    [#.+]
+    [ .10+]
+    [#.+]
+    [#.##+]
+}
+
+test to-char-float4-format-51 {
+    SELECT '[' || to_char(v, '99999999999999999999.9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [                    1.5]
+    [                -1234.5]
+    [               123457]
+    [                     .1]
+    [              1234567]
+    [                  NaN]
+}
+
+test to-char-float4-format-52 {
+    SELECT '[' || to_char(v, '0.9999999999999999999999') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 1.50000]
+    [-#.##]
+    [ #.]
+    [ 0.10000]
+    [ #.]
+    [ #.###]
+}
+
+test to-char-float4-format-53 {
+    SELECT '[' || to_char(v, '9PR9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-float4-format-54 {
+    SELECT '[' || to_char(v, '9EEEE9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-float4-format-55 {
+    SELECT '[' || to_char(v, 'S9S') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-float4-format-56 {
+    SELECT '[' || to_char(v, '9.9.9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-float4-format-57 {
+    SELECT '[' || to_char(v, 'FM') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+    []
+    []
+    []
+}
+
+test to-char-float4-format-58 {
+    SELECT '[' || to_char(v, 'V9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ #]
+    [-#]
+    [ #]
+    [ 1]
+    [ #]
+    [ #]
+}
+
+test to-char-float4-format-59 {
+    SELECT '[' || to_char(v, '9V9V9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 150]
+    [-###]
+    [ ###]
+    [  10]
+    [ ###]
+    [ NaN]
+}
+
+test to-char-float4-format-60 {
+    SELECT '[' || to_char(v, '0,0,0') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0,0,2]
+    [-#,#,#]
+    [ #,#,#]
+    [ 0,0,0]
+    [ #,#,#]
+    [ N,a,N]
+}
+
+test to-char-float4-format-61 {
+    SELECT '[' || to_char(v, '9,9,9.9,9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [     1.5,0]
+    [-#,#,#.#,#]
+    [ #,#,#.]
+    [      .1,0]
+    [ #,#,#.]
+    [ N,a,N]
+}
+
+test to-char-float4-format-62 {
+    SELECT '[' || to_char(v, 'SG9.9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+1.5]
+    [-#.#]
+    [+#.]
+    [+ .1]
+    [+#.]
+    [+#.#]
+}
+
+test to-char-float4-format-63 {
+    SELECT '[' || to_char(v, '9MI9') || ']' FROM (VALUES
+      (1, 1.5::float4),
+      (2, -1234.5::float4),
+      (3, 123456.789::float4),
+      (4, 0.1::float4),
+      (5, 1234567::float4),
+      (6, 'NaN'::float4)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  2]
+    [#-#]
+    [# #]
+    [  0]
+    [# #]
+    [# #]
+}
+
+test to-char-numeric-format-1 {
+    SELECT '[' || to_char(v, '9999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ 1235]
+    [-1235]
+    [    1]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [    0]
+    [   -1]
+    [   10]
+    [    0]
+}
+
+test to-char-numeric-format-2 {
+    SELECT '[' || to_char(v, '0000') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000]
+    [ 1235]
+    [-1235]
+    [ 0001]
+    [ ####]
+    [ ####]
+    [ 0NaN]
+    [ ####]
+    [ 0000]
+    [-0001]
+    [ 0010]
+    [ 0000]
+}
+
+test to-char-numeric-format-3 {
+    SELECT '[' || to_char(v, '99999.99') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [      .00]
+    [  1234.57]
+    [ -1234.57]
+    [      .50]
+    [ 99999.99]
+    [ #####.##]
+    [   NaN]
+    [ #####.##]
+    [      .00]
+    [     -.50]
+    [    10.00]
+    [      .12]
+}
+
+test to-char-numeric-format-4 {
+    SELECT '[' || to_char(v, 'FM99999.99') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.]
+    [1234.57]
+    [-1234.57]
+    [.5]
+    [99999.99]
+    [#####.##]
+    [NaN]
+    [#####.##]
+    [0.]
+    [-.5]
+    [10.]
+    [.12]
+}
+
+test to-char-numeric-format-5 {
+    SELECT '[' || to_char(v, 'FM9,999.00') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [.00]
+    [1,234.57]
+    [-1,234.57]
+    [.50]
+    [#,###.##]
+    [#,###.##]
+    [NaN]
+    [#,###.##]
+    [.00]
+    [-.50]
+    [10.00]
+    [.12]
+}
+
+test to-char-numeric-format-6 {
+    SELECT '[' || to_char(v, '9,999,999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [         0]
+    [     1,235]
+    [    -1,235]
+    [         1]
+    [   100,000]
+    [ #,###,###]
+    [       NaN]
+    [ #,###,###]
+    [         0]
+    [        -1]
+    [        10]
+    [         0]
+}
+
+test to-char-numeric-format-7 {
+    SELECT '[' || to_char(v, '999D99') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    .00]
+    [ ###.##]
+    [-###.##]
+    [    .50]
+    [ ###.##]
+    [ ###.##]
+    [ NaN]
+    [ ###.##]
+    [    .00]
+    [   -.50]
+    [  10.00]
+    [    .12]
+}
+
+test to-char-numeric-format-8 {
+    SELECT '[' || to_char(v, '9G999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [     0]
+    [ 1,235]
+    [-1,235]
+    [     1]
+    [ #,###]
+    [ #,###]
+    [   NaN]
+    [ #,###]
+    [     0]
+    [    -1]
+    [    10]
+    [     0]
+}
+
+test to-char-numeric-format-9 {
+    SELECT '[' || to_char(v, 'S9999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   +0]
+    [+1235]
+    [-1235]
+    [   +1]
+    [+####]
+    [+####]
+    [ +NaN]
+    [+####]
+    [   +0]
+    [   -1]
+    [  +10]
+    [   +0]
+}
+
+test to-char-numeric-format-10 {
+    SELECT '[' || to_char(v, '9999S') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0+]
+    [1235+]
+    [1235-]
+    [   1+]
+    [####+]
+    [####+]
+    [ NaN+]
+    [####+]
+    [   0+]
+    [   1-]
+    [  10+]
+    [   0+]
+}
+
+test to-char-numeric-format-11 {
+    SELECT '[' || to_char(v, '9999MI') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0 ]
+    [1235 ]
+    [1235-]
+    [   1 ]
+    [#### ]
+    [#### ]
+    [ NaN ]
+    [#### ]
+    [   0 ]
+    [   1-]
+    [  10 ]
+    [   0 ]
+}
+
+test to-char-numeric-format-12 {
+    SELECT '[' || to_char(v, '9999PL') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0+]
+    [ 1235+]
+    [-1235 ]
+    [    1+]
+    [ ####+]
+    [ ####+]
+    [  NaN+]
+    [ ####+]
+    [    0+]
+    [   -1 ]
+    [   10+]
+    [    0+]
+}
+
+test to-char-numeric-format-13 {
+    SELECT '[' || to_char(v, '9999SG') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0+]
+    [1235+]
+    [1235-]
+    [   1+]
+    [####+]
+    [####+]
+    [ NaN+]
+    [####+]
+    [   0+]
+    [   1-]
+    [  10+]
+    [   0+]
+}
+
+test to-char-numeric-format-14 {
+    SELECT '[' || to_char(v, 'PL9999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+    0]
+    [+ 1235]
+    [ -1235]
+    [+    1]
+    [+ ####]
+    [+ ####]
+    [+  NaN]
+    [+ ####]
+    [+    0]
+    [    -1]
+    [+   10]
+    [+    0]
+}
+
+test to-char-numeric-format-15 {
+    SELECT '[' || to_char(v, 'MI9999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ 1235]
+    [-1235]
+    [    1]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [    0]
+    [-   1]
+    [   10]
+    [    0]
+}
+
+test to-char-numeric-format-16 {
+    SELECT '[' || to_char(v, 'SG9999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+   0]
+    [+1235]
+    [-1235]
+    [+   1]
+    [+####]
+    [+####]
+    [+ NaN]
+    [+####]
+    [+   0]
+    [-   1]
+    [+  10]
+    [+   0]
+}
+
+test to-char-numeric-format-17 {
+    SELECT '[' || to_char(v, '9999PR') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0 ]
+    [ 1235 ]
+    [<1235>]
+    [    1 ]
+    [ #### ]
+    [ #### ]
+    [  NaN ]
+    [ #### ]
+    [    0 ]
+    [   <1>]
+    [   10 ]
+    [    0 ]
+}
+
+test to-char-numeric-format-18 {
+    SELECT '[' || to_char(v, 'FM9999PR') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [1235]
+    [<1235>]
+    [1]
+    [####]
+    [####]
+    [NaN]
+    [####]
+    [0]
+    [<1>]
+    [10]
+    [0]
+}
+
+test to-char-numeric-format-19 {
+    SELECT '[' || to_char(v, '9.9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  .0]
+    [ #.#]
+    [-#.#]
+    [  .5]
+    [ #.#]
+    [ #.#]
+    [ #.#]
+    [ #.#]
+    [  .0]
+    [ -.5]
+    [ #.#]
+    [  .1]
+}
+
+test to-char-numeric-format-20 {
+    SELECT '[' || to_char(v, 'FM9.9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.]
+    [#.#]
+    [-#.#]
+    [.5]
+    [#.#]
+    [#.#]
+    [#.#]
+    [#.#]
+    [0.]
+    [-.5]
+    [#.#]
+    [.1]
+}
+
+test to-char-numeric-format-21 {
+    SELECT '[' || to_char(v, '.99') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ .##]
+    [ .##]
+    [-.##]
+    [ .##]
+    [ .##]
+    [ .##]
+    [ .##]
+    [ .##]
+    [ .##]
+    [-.##]
+    [ .##]
+    [ .##]
+}
+
+test to-char-numeric-format-22 {
+    SELECT '[' || to_char(v, 'FM.99') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [.##]
+    [.##]
+    [-.##]
+    [.##]
+    [.##]
+    [.##]
+    [.##]
+    [.##]
+    [.##]
+    [-.##]
+    [.##]
+    [.##]
+}
+
+test to-char-numeric-format-23 {
+    SELECT '[' || to_char(v, '0.0') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.0]
+    [ #.#]
+    [-#.#]
+    [ 0.5]
+    [ #.#]
+    [ #.#]
+    [ #.#]
+    [ #.#]
+    [ 0.0]
+    [-0.5]
+    [ #.#]
+    [ 0.1]
+}
+
+test to-char-numeric-format-24 {
+    SELECT '[' || to_char(v, 'B9999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ 1235]
+    [-1235]
+    [    1]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [    0]
+    [   -1]
+    [   10]
+    [    0]
+}
+
+test to-char-numeric-format-25 {
+    SELECT '[' || to_char(v, 'B0999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000]
+    [ 1235]
+    [-1235]
+    [ 0001]
+    [ ####]
+    [ ####]
+    [ 0NaN]
+    [ ####]
+    [ 0000]
+    [-0001]
+    [ 0010]
+    [ 0000]
+}
+
+test to-char-numeric-format-26 {
+    SELECT '[' || to_char(v, 'RN') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [        MCCXXXV]
+    [###############]
+    [              I]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [              X]
+    [###############]
+}
+
+test to-char-numeric-format-27 {
+    SELECT '[' || to_char(v, 'FMRN') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [MCCXXXV]
+    [###############]
+    [I]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [X]
+    [###############]
+}
+
+test to-char-numeric-format-28 {
+    SELECT '[' || to_char(v, 'rn') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [###############]
+    [        mccxxxv]
+    [###############]
+    [              i]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [###############]
+    [              x]
+    [###############]
+}
+
+test to-char-numeric-format-29 {
+    SELECT '[' || to_char(v, '9999th') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22P02
+expect error {}
+
+test to-char-numeric-format-30 {
+    SELECT '[' || to_char(v, '9999TH') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22P02
+expect error {}
+
+test to-char-numeric-format-31 {
+    SELECT '[' || to_char(v, 'FM9999th') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22P02
+expect error {}
+
+test to-char-numeric-format-32 {
+    SELECT '[' || to_char(v, '99V99') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ ####]
+    [-####]
+    [   50]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [    0]
+    [  -50]
+    [ 1000]
+    [   12]
+}
+
+test to-char-numeric-format-33 {
+    SELECT '[' || to_char(v, '999V9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0]
+    [ ####]
+    [-####]
+    [    5]
+    [ ####]
+    [ ####]
+    [  NaN]
+    [ ####]
+    [    0]
+    [   -5]
+    [  100]
+    [    1]
+}
+
+test to-char-numeric-format-34 {
+    SELECT '[' || to_char(v, '9EEEE') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0e+00]
+    [ 1e+03]
+    [-1e+03]
+    [ 5e-01]
+    [ 10e+04]
+    [ 1e+29]
+    [ #.####]
+    [ #.####]
+    [ 1e-05]
+    [-5e-01]
+    [ 10e+00]
+    [ 1e-01]
+}
+
+test to-char-numeric-format-35 {
+    SELECT '[' || to_char(v, '9.99EEEE') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.00e+00]
+    [ 1.23e+03]
+    [-1.23e+03]
+    [ 5.00e-01]
+    [ 10.00e+04]
+    [ 1.23e+29]
+    [ #.######]
+    [ #.######]
+    [ 1.00e-05]
+    [-5.00e-01]
+    [ 10.00e+00]
+    [ 1.23e-01]
+}
+
+test to-char-numeric-format-36 {
+    SELECT '[' || to_char(v, '99.999eeee') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.000e+00]
+    [ 1.235e+03]
+    [-1.235e+03]
+    [ 5.000e-01]
+    [ 10.000e+04]
+    [ 1.235e+29]
+    [ ##.#######]
+    [ ##.#######]
+    [ 1.000e-05]
+    [-5.000e-01]
+    [ 9.995e+00]
+    [ 1.235e-01]
+}
+
+test to-char-numeric-format-37 {
+    SELECT '[' || to_char(v, '0.00EEEE') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.00e+00]
+    [ 1.23e+03]
+    [-1.23e+03]
+    [ 5.00e-01]
+    [ 10.00e+04]
+    [ 1.23e+29]
+    [ #.######]
+    [ #.######]
+    [ 1.00e-05]
+    [-5.00e-01]
+    [ 10.00e+00]
+    [ 1.23e-01]
+}
+
+test to-char-numeric-format-38 {
+    SELECT '[' || to_char(v, '9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0]
+    [ #]
+    [-#]
+    [ 1]
+    [ #]
+    [ #]
+    [ #]
+    [ #]
+    [ 0]
+    [-1]
+    [ #]
+    [ 0]
+}
+
+test to-char-numeric-format-39 {
+    SELECT '[' || to_char(v, '99') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  0]
+    [ ##]
+    [-##]
+    [  1]
+    [ ##]
+    [ ##]
+    [ ##]
+    [ ##]
+    [  0]
+    [ -1]
+    [ 10]
+    [  0]
+}
+
+test to-char-numeric-format-40 {
+    SELECT '[' || to_char(v, 'FM9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [#]
+    [-#]
+    [1]
+    [#]
+    [#]
+    [#]
+    [#]
+    [0]
+    [-1]
+    [#]
+    [0]
+}
+
+test to-char-numeric-format-41 {
+    SELECT '[' || to_char(v, '999.') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0]
+    [ ###.]
+    [-###.]
+    [   1]
+    [ ###.]
+    [ ###.]
+    [ NaN]
+    [ ###.]
+    [   0]
+    [  -1]
+    [  10]
+    [   0]
+}
+
+test to-char-numeric-format-42 {
+    SELECT '[' || to_char(v, 'FM999.') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0]
+    [###.]
+    [-###.]
+    [1]
+    [###.]
+    [###.]
+    [NaN]
+    [###.]
+    [0]
+    [-1]
+    [10]
+    [0]
+}
+
+test to-char-numeric-format-43 {
+    SELECT '[' || to_char(v, '9999 xyz') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [    0 xyz]
+    [ 1235 xyz]
+    [-1235 xyz]
+    [    1 xyz]
+    [ #### xyz]
+    [ #### xyz]
+    [  NaN xyz]
+    [ #### xyz]
+    [    0 xyz]
+    [   -1 xyz]
+    [   10 xyz]
+    [    0 xyz]
+}
+
+test to-char-numeric-format-44 {
+    SELECT '[' || to_char(v, '"abc"9999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [abc    0]
+    [abc 1235]
+    [abc-1235]
+    [abc    1]
+    [abc ####]
+    [abc ####]
+    [abc  NaN]
+    [abc ####]
+    [abc    0]
+    [abc   -1]
+    [abc   10]
+    [abc    0]
+}
+
+test to-char-numeric-format-45 {
+    SELECT '[' || to_char(v, '9"x"9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ x 0]
+    [ #x#]
+    [-#x#]
+    [ x 1]
+    [ #x#]
+    [ #x#]
+    [ #x#]
+    [ #x#]
+    [ x 0]
+    [ x-1]
+    [ 1x0]
+    [ x 0]
+}
+
+test to-char-numeric-format-46 {
+    SELECT '[' || to_char(v, '') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+}
+
+test to-char-numeric-format-47 {
+    SELECT '[' || to_char(v, 'FM0.00') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0.00]
+    [#.##]
+    [-#.##]
+    [0.50]
+    [#.##]
+    [#.##]
+    [#.##]
+    [#.##]
+    [0.00]
+    [-0.50]
+    [#.##]
+    [0.12]
+}
+
+test to-char-numeric-format-48 {
+    SELECT '[' || to_char(v, '0000.00PR') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0000.00 ]
+    [ 1234.57 ]
+    [<1234.57>]
+    [ 0000.50 ]
+    [ ####.## ]
+    [ ####.## ]
+    [ 0NaN]
+    [ ####.## ]
+    [ 0000.00 ]
+    [<0000.50>]
+    [ 0010.00 ]
+    [ 0000.12 ]
+}
+
+test to-char-numeric-format-49 {
+    SELECT '[' || to_char(v, 'S9.99') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ +.00]
+    [+#.##]
+    [-#.##]
+    [ +.50]
+    [+#.##]
+    [+#.##]
+    [+#.##]
+    [+#.##]
+    [ +.00]
+    [ -.50]
+    [+#.##]
+    [ +.12]
+}
+
+test to-char-numeric-format-50 {
+    SELECT '[' || to_char(v, '9.99S') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ .00+]
+    [#.##+]
+    [#.##-]
+    [ .50+]
+    [#.##+]
+    [#.##+]
+    [#.##+]
+    [#.##+]
+    [ .00+]
+    [ .50-]
+    [#.##+]
+    [ .12+]
+}
+
+test to-char-numeric-format-51 {
+    SELECT '[' || to_char(v, '99999999999999999999.9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [                     .0]
+    [                 1234.6]
+    [                -1234.6]
+    [                     .5]
+    [               100000.0]
+    [ ####################.#]
+    [                  NaN]
+    [             Infinity]
+    [                     .0]
+    [                    -.5]
+    [                   10.0]
+    [                     .1]
+}
+
+test to-char-numeric-format-52 {
+    SELECT '[' || to_char(v, '0.9999999999999999999999') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0.0000000000000000000000]
+    [ #.######################]
+    [-#.######################]
+    [ 0.5000000000000000000000]
+    [ #.######################]
+    [ #.######################]
+    [ #.######################]
+    [ #.######################]
+    [ 0.0000100000000000000000]
+    [-0.5000000000000000000000]
+    [ 9.9950000000000000000000]
+    [ 0.1234567890123456789000]
+}
+
+test to-char-numeric-format-53 {
+    SELECT '[' || to_char(v, '9PR9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-numeric-format-54 {
+    SELECT '[' || to_char(v, '9EEEE9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-numeric-format-55 {
+    SELECT '[' || to_char(v, 'S9S') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-numeric-format-56 {
+    SELECT '[' || to_char(v, '9.9.9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 42601
+expect error {}
+
+test to-char-numeric-format-57 {
+    SELECT '[' || to_char(v, 'FM') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+    []
+}
+
+test to-char-numeric-format-58 {
+    SELECT '[' || to_char(v, 'V9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0]
+    [ #]
+    [-#]
+    [ 5]
+    [ #]
+    [ #]
+    [ #]
+    [ #]
+    [ 0]
+    [-5]
+    [ #]
+    [ 1]
+}
+
+test to-char-numeric-format-59 {
+    SELECT '[' || to_char(v, '9V9V9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [   0]
+    [ ###]
+    [-###]
+    [  50]
+    [ ###]
+    [ ###]
+    [ NaN]
+    [ ###]
+    [   0]
+    [ -50]
+    [ ###]
+    [  12]
+}
+
+test to-char-numeric-format-60 {
+    SELECT '[' || to_char(v, '0,0,0') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [ 0,0,0]
+    [ #,#,#]
+    [-#,#,#]
+    [ 0,0,1]
+    [ #,#,#]
+    [ #,#,#]
+    [ N,a,N]
+    [ #,#,#]
+    [ 0,0,0]
+    [-0,0,1]
+    [ 0,1,0]
+    [ 0,0,0]
+}
+
+test to-char-numeric-format-61 {
+    SELECT '[' || to_char(v, '9,9,9.9,9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [      .0,0]
+    [ #,#,#.#,#]
+    [-#,#,#.#,#]
+    [      .5,0]
+    [ #,#,#.#,#]
+    [ #,#,#.#,#]
+    [ N,a,N]
+    [ #,#,#.#,#]
+    [      .0,0]
+    [     -.5,0]
+    [   1,0.0,0]
+    [      .1,2]
+}
+
+test to-char-numeric-format-62 {
+    SELECT '[' || to_char(v, 'SG9.9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [+ .0]
+    [+#.#]
+    [-#.#]
+    [+ .5]
+    [+#.#]
+    [+#.#]
+    [+#.#]
+    [+#.#]
+    [+ .0]
+    [- .5]
+    [+#.#]
+    [+ .1]
+}
+
+test to-char-numeric-format-63 {
+    SELECT '[' || to_char(v, '9MI9') || ']' FROM (VALUES
+      (1, 0::numeric),
+      (2, 1234.5678::numeric),
+      (3, -1234.5678::numeric),
+      (4, 0.5::numeric),
+      (5, 99999.99::numeric),
+      (6, 123456789012345678901234567890.123::numeric),
+      (7, 'NaN'::numeric),
+      (8, 'Infinity'::numeric),
+      (9, 0.00001::numeric),
+      (10, -0.5::numeric),
+      (11, 9.995::numeric),
+      (12, 0.1234567890123456789::numeric)
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  0]
+    [# #]
+    [#-#]
+    [  1]
+    [# #]
+    [# #]
+    [# #]
+    [# #]
+    [  0]
+    [ -1]
+    [1 0]
+    [  0]
+}
+
+test to-char-number-null {
+    SELECT to_char(NULL::int, '999') IS NULL, to_char(NULL::numeric, '999') IS NULL, to_char(12, NULL::text) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test to-char-integer-zero-pad {
+    SELECT to_char(5, 'FM00'), to_char(1234.5, 'FM9,999.00'), '[' || to_char(5, '00') || ']';
+}
+expect {
+    05|1,234.50|[ 05]
+}
+
+test to-char-multiplier-overflow {
+    SELECT '[' || to_char(2147483647, '9999999999V999') || ']';
+}
+@sqlstate 22003
+expect error {
+    integer out of range
+}
+
+test to-char-bigint-multiplier-overflow {
+    SELECT to_char(9223372036854775807::bigint, '9V99');
+}
+@sqlstate 22003
+expect error {}
+
+test to-char-of-text {
+    SELECT to_char('12'::text, '99');
+}
+@sqlstate 42883
+expect error {}
+
+test to-char-columns {
+    CREATE TABLE t (i int, n numeric, f float8);
+    INSERT INTO t VALUES (1, 2.5, 3.5), (NULL, NULL, NULL);
+    SELECT '[' || to_char(i, '99.9') || ']', '[' || to_char(n, '99.9') || ']', '[' || to_char(f, '99.9') || ']' FROM t ORDER BY i;
+}
+expect {
+    [  1.0]|[  2.5]|[  3.5]
+    ||
+}
+
+test to-char-in-a-generated-column-is-not-immutable {
+    CREATE TABLE t (n int, s text GENERATED ALWAYS AS (to_char(n, '999')) STORED);
+}
+@sqlstate 42P17
+expect error {
+    generation expression is not immutable
+}
+
+test to-char-of-arithmetic-on-aggregates {
+    CREATE TABLE t (i int);
+    INSERT INTO t VALUES (12);
+    SELECT to_char(count(*) * 2, 'FM999'), to_char(1 + sum(i), '999') FROM t;
+}
+expect {
+    2|  13
+}
+
+test to-char-multiplier-overflows-the-integer-value {
+    SELECT to_char(v, '99V99') FROM (VALUES (2147483647::int)) AS t(v);
+}
+@sqlstate 22003
+expect error {
+    integer out of range
+}
+
+test to-char-multiplier-power-of-ten-overflows-the-integer-type {
+    SELECT to_char(0::int, '9V9999999999');
+}
+@sqlstate 22003
+expect error {
+    integer out of range
+}
