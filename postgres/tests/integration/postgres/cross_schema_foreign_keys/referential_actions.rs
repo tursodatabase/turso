@@ -565,18 +565,20 @@ fn create_table_accepts_a_column_reference_after_a_table_foreign_key(db: TempDat
 
 #[turso_macros::test]
 fn create_table_refuses_a_column_restrict_after_a_table_foreign_key_action(db: TempDatabase) {
-    // GIVEN: a schema `auth` with a table of users.
+    // GIVEN: users in schema `auth` and teams in `public`.
     let conn = connect_with_foreign_keys(&db);
     conn.execute(
         "CREATE SCHEMA auth;
-         CREATE TABLE auth.users (id int PRIMARY KEY);",
+         CREATE TABLE auth.users (id int PRIMARY KEY);
+         CREATE TABLE teams (id int PRIMARY KEY);",
     )
     .unwrap();
 
-    // WHEN: a table writes `FOREIGN KEY ... REFERENCES auth.users` with
-    // CASCADE before a column with `REFERENCES auth.users` and RESTRICT for
+    // WHEN: a table writes a `FOREIGN KEY` constraint with CASCADE before a
+    // column whose `REFERENCES` clause names the same table with RESTRICT for
     // the same event. PostgreSQL applies the CASCADE first, and RESTRICT then
-    // finds no child row. tursopg checks RESTRICT before all actions.
+    // finds no child row. tursopg checks RESTRICT before all actions. The
+    // last table names `teams` once with its schema and once without.
     let delete_error = conn
         .execute(
             "CREATE TABLE memberships (
@@ -591,9 +593,17 @@ fn create_table_refuses_a_column_restrict_after_a_table_foreign_key_action(db: T
         .execute(
             "CREATE TABLE posts (
                  id int PRIMARY KEY,
-                 author_id int,
                  FOREIGN KEY (author_id) REFERENCES auth.users (id) ON UPDATE CASCADE,
-                 editor_id int REFERENCES auth.users (id) ON UPDATE RESTRICT
+                 author_id int REFERENCES auth.users (id) ON UPDATE RESTRICT
+             )",
+        )
+        .unwrap_err();
+    let qualified_error = conn
+        .execute(
+            "CREATE TABLE players (
+                 id int PRIMARY KEY,
+                 FOREIGN KEY (team_id) REFERENCES public.teams (id) ON DELETE CASCADE,
+                 team_id int REFERENCES teams (id) ON DELETE RESTRICT
              )",
         )
         .unwrap_err();
@@ -608,10 +618,12 @@ fn create_table_refuses_a_column_restrict_after_a_table_foreign_key_action(db: T
         delete_error.message
     );
     assert_eq!(update_error.sqlstate, "0A000");
+    assert_eq!(qualified_error.sqlstate, "0A000");
     assert_eq!(
         rows(
             &conn,
-            "SELECT count(*) FROM pg_class WHERE relname IN ('memberships', 'posts')"
+            "SELECT count(*) FROM pg_class
+             WHERE relname IN ('memberships', 'posts', 'players')"
         ),
         "0"
     );
