@@ -37,8 +37,8 @@ use crate::schema::{
 use crate::security::roles::RoleId;
 use crate::statement::StatementOrigin;
 use crate::translate::expr::expr_type::{column_type, BuiltinType, ExprType};
-use crate::translate::fkeys::FkActionCompileStack;
 use crate::translate::plan::ColumnMask;
+use crate::translate::subprogram_cache::SubprogramCache;
 use crate::vdbe::{
     affinity::Affinity,
     builder::{
@@ -224,13 +224,10 @@ pub struct Resolver<'a> {
     pub defer_foreign_keys: bool,
     #[cfg(feature = "simulator")]
     subquery_unnesting_mode: crate::SubqueryUnnestingMode,
-    /// Foreign-key action programs currently being compiled by this resolver.
-    ///
-    /// This is shared with forked resolvers because `translate_inner` can fork
-    /// the resolver while compiling generated foreign-key action SQL. Without
-    /// shared state, a self-referential `ON DELETE CASCADE` could fail to see
-    /// that its own action program is already being built.
-    pub(super) fk_action_compile_stack: FkActionCompileStack,
+    /// The trigger programs and foreign key action programs that the
+    /// statement compiled. Forks share it, because they compile parts of the
+    /// same statement.
+    pub(super) subprograms: SubprogramCache,
     /// Number of queries that the planner plans one inside the other: subqueries,
     /// the bodies of CTEs and views, and the subquery of each window. Forks
     /// share it, because they plan parts of the same statement.
@@ -449,7 +446,8 @@ impl<'a> Resolver<'a> {
     /// While the program compiles, the state that refers to the calling
     /// program is empty: its registers, its subquery numbers and the database
     /// scope of a calling trigger. Thus the program does not depend on the
-    /// place that calls it.
+    /// place that calls it, and the statement can call the same program from
+    /// other places (see [crate::translate::subprogram_cache]).
     ///
     /// The compilation of nested programs recurses one time for each level
     /// (see [crate::translate::translate_inner]). This method and
@@ -475,7 +473,8 @@ impl<'a> Resolver<'a> {
             in_subquery_column_types,
             // Empty, see the assertion below.
             self_table_scope,
-            // A foreign key action program compiles as the superuser.
+            // In the key of a trigger program. A foreign key action program
+            // compiles as the superuser.
             row_security_role,
             role_is_not_superuser,
             // Only the cached expressions that are set aside use it.
@@ -486,7 +485,7 @@ impl<'a> Resolver<'a> {
             defer_foreign_keys: _,
             #[cfg(feature = "simulator")]
                 subquery_unnesting_mode: _,
-            fk_action_compile_stack: _,
+            subprograms: _,
             query_nesting_depth: _,
             origin: _,
         } = self;
@@ -591,7 +590,7 @@ impl<'a> Resolver<'a> {
             defer_foreign_keys: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
-            fk_action_compile_stack: FkActionCompileStack::default(),
+            subprograms: SubprogramCache::default(),
             query_nesting_depth: Rc::default(),
             role_is_not_superuser: false,
             row_security_role,
@@ -644,7 +643,7 @@ impl<'a> Resolver<'a> {
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
-            fk_action_compile_stack: self.fk_action_compile_stack.clone(),
+            subprograms: self.subprograms.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
@@ -667,7 +666,7 @@ impl<'a> Resolver<'a> {
             defer_foreign_keys: self.defer_foreign_keys,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
-            fk_action_compile_stack: self.fk_action_compile_stack.clone(),
+            subprograms: self.subprograms.clone(),
             query_nesting_depth: self.query_nesting_depth.clone(),
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,

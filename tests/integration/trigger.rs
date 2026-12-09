@@ -2362,3 +2362,259 @@ fn test_fk_action_abort_undoes_statement_and_keeps_transaction(db: TempDatabase)
     let children: Vec<(i64, i64)> = conn.exec_rows("SELECT id, pid FROM c");
     assert_that!(children).is_equal_to(vec![(20, 2)]);
 }
+
+/// Each trigger of a chain fires the next trigger from two statements. A
+/// statement compiles each trigger one time, so the INSERT has one program
+/// for each trigger. Before, each place that fired a trigger compiled it
+/// again, and the INSERT had 2^k - 1 trigger programs for k triggers.
+/// https://github.com/tursodatabase/turso/issues/13083
+#[turso_macros::test]
+fn test_trigger_chain_compiles_each_trigger_one_time(db: TempDatabase) {
+    const TRIGGERS: usize = 10;
+    let conn = db.connect_limbo();
+    for i in 0..=TRIGGERS {
+        conn.execute(format!("CREATE TABLE t{i}(x)")).unwrap();
+    }
+    for i in 0..TRIGGERS {
+        let next = i + 1;
+        conn.execute(format!(
+            "CREATE TRIGGER r{i} AFTER INSERT ON t{i} BEGIN
+             INSERT INTO t{next} VALUES (new.x);
+             INSERT INTO t{next} VALUES (new.x + 1);
+            END"
+        ))
+        .unwrap();
+    }
+
+    let insert = "INSERT INTO t0 VALUES (1)";
+    assert_eq!(explained_program_count(&conn, insert), 1 + TRIGGERS);
+
+    conn.execute(insert).unwrap();
+    let rows: Vec<(i64, i64)> =
+        conn.exec_rows(&format!("SELECT count(*), sum(x) FROM t{TRIGGERS}"));
+    // Each row x of a table makes the rows x and x + 1 in the next table.
+    // Thus table k has 2^k rows, and the sum of their values is
+    // 2^k + k * 2^(k - 1).
+    let count = 1 << TRIGGERS;
+    assert_eq!(rows, vec![(count, count + TRIGGERS as i64 * count / 2)]);
+}
+
+/// Each table has two foreign keys to the table before it, with ON DELETE
+/// CASCADE. A statement compiles each foreign key action one time, so the
+/// DELETE has one program for each foreign key. Before, the DELETE had
+/// 2^(k+1) - 2 action programs for k tables.
+/// https://github.com/tursodatabase/turso/issues/13083
+#[turso_macros::test]
+fn test_fk_cascade_compiles_each_action_one_time(db: TempDatabase) {
+    const TABLES: usize = 10;
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE t0(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("INSERT INTO t0 VALUES (1), (2)").unwrap();
+    for i in 1..=TABLES {
+        let parent = i - 1;
+        conn.execute(format!(
+            "CREATE TABLE t{i}(id INTEGER PRIMARY KEY,
+             a REFERENCES t{parent}(id) ON DELETE CASCADE,
+             b REFERENCES t{parent}(id) ON DELETE CASCADE)"
+        ))
+        .unwrap();
+        // Row 1 refers to row 1 of the parent through a, and row 2 refers
+        // to it through b. Row 3 refers only to row 2 of the parent.
+        conn.execute(format!(
+            "INSERT INTO t{i} VALUES (1, 1, 2), (2, 2, 1), (3, 2, 2)"
+        ))
+        .unwrap();
+    }
+
+    let delete = "DELETE FROM t0 WHERE id = 1";
+    assert_eq!(explained_program_count(&conn, delete), 1 + 2 * TABLES);
+
+    conn.execute(delete).unwrap();
+    // Row 2 of t0 stays, so row 3 of t1 stays. In each later table, all the
+    // rows refer to row 1 or row 2 of the table before it, which the cascade
+    // deletes.
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t0");
+    assert_eq!(rows, vec![(2,)]);
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT id FROM t1");
+    assert_eq!(rows, vec![(3,)]);
+    for i in 2..=TABLES {
+        let rows: Vec<(i64,)> = conn.exec_rows(&format!("SELECT id FROM t{i}"));
+        assert_eq!(rows, Vec::<(i64,)>::new(), "rows of t{i}");
+    }
+}
+
+/// The number of programs in the EXPLAIN output of `sql`: the program of the
+/// statement and each trigger or foreign key action program. Each program
+/// starts with an `Init` instruction, and EXPLAIN shows each program one time.
+fn explained_program_count(conn: &Arc<turso_core::Connection>, sql: &str) -> usize {
+    crate::common::limbo_exec_rows(conn, &format!("EXPLAIN {sql}"))
+        .iter()
+        .filter(|row| matches!(&row[1], rusqlite::types::Value::Text(op) if op.as_str() == "Init"))
+        .count()
+}
+
+/// Trigger k writes main, and the DELETE itself writes only TEMP. The DELETE
+/// must start a transaction on main, or the row of k is not in the file. The
+/// statement gets the program of trigger pt from its cache, and pt calls k
+/// (see [create_cached_trigger_chain]). Before, the cache kept pt with the
+/// databases of its own commands, without the databases of k.
+#[turso_macros::test(mvcc)]
+fn test_cached_trigger_program_write_survives_reopen(db: TempDatabase) {
+    let path = db.path.clone();
+    {
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE log(v)").unwrap();
+        create_cached_trigger_chain(&conn, "log", "");
+        conn.execute("DELETE FROM p WHERE id = 1").unwrap();
+        conn.close().unwrap();
+    }
+    drop(db);
+
+    let db = TempDatabase::new_with_existent(&path);
+    let conn = db.connect_limbo();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT v FROM log");
+    assert_that!(rows).is_equal_to(vec![(1101,)]);
+}
+
+/// Trigger k writes main and TEMP, and then raises an ABORT. The ABORT must
+/// undo the rows of k, also when the statement gets the program of trigger
+/// pt, which calls k, from its cache (see [create_cached_trigger_chain]).
+#[turso_macros::test(mvcc)]
+fn test_raise_abort_undoes_cached_trigger_program(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE log(v)").unwrap();
+    create_cached_trigger_chain(&conn, "log", "SELECT RAISE(ABORT, 'no');");
+
+    assert_that!(conn.execute("DELETE FROM p WHERE id = 1"))
+        .err()
+        .display_string()
+        .contains("no");
+
+    let log: Vec<(i64,)> = conn.exec_rows("SELECT v FROM log");
+    assert_that!(log).is_empty();
+    let y: Vec<(i64,)> = conn.exec_rows("SELECT v FROM y");
+    assert_that!(y).is_empty();
+    let children: Vec<(i64,)> = conn.exec_rows("SELECT id FROM c");
+    assert_that!(children).is_equal_to(vec![(1101,)]);
+    let parents: Vec<(i64,)> = conn.exec_rows("SELECT id FROM p");
+    assert_that!(parents).is_equal_to(vec![(1,)]);
+}
+
+/// Trigger k writes a table of an attached database file, which the DELETE
+/// itself does not write. The DELETE must start a transaction on that
+/// database, also when the statement gets the program of trigger pt, which
+/// calls k, from its cache (see [create_cached_trigger_chain]). Before, the
+/// row was lost, and with MVCC the DELETE failed with an internal error.
+#[turso_macros::test(mvcc)]
+fn test_cached_trigger_program_writes_attached_database(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    let aux_path = db.path.with_extension("aux.db");
+    let attach = format!("ATTACH '{}' AS aux", aux_path.display());
+    conn.execute(&attach).unwrap();
+    conn.execute("CREATE TABLE aux.alog(v)").unwrap();
+    create_cached_trigger_chain(&conn, "alog", "");
+
+    conn.execute("DELETE FROM p WHERE id = 1").unwrap();
+
+    conn.execute("DETACH aux").unwrap();
+    conn.execute(&attach).unwrap();
+    let rows: Vec<(i64,)> = conn.exec_rows("SELECT v FROM aux.alog");
+    assert_that!(rows).is_equal_to(vec![(1101,)]);
+}
+
+/// Makes the TEMP tables and the TEMP triggers of the tests above. The
+/// statement `DELETE FROM p WHERE id = 1` compiles trigger k inside the
+/// foreign key action of c, and trigger pt inside k. Thus pt calls k while k
+/// is in compilation. Then trigger r fires pt, and the statement gets the
+/// program of pt from its cache. When the statement runs, r inserts 1001 into
+/// y, pt deletes row 1101 of c, and k inserts 1101 into `log_table` and y.
+/// `k_end` is the last command of k.
+fn create_cached_trigger_chain(conn: &Arc<turso_core::Connection>, log_table: &str, k_end: &str) {
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TEMP TABLE p(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute(
+        "CREATE TEMP TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE)",
+    )
+    .unwrap();
+    conn.execute("CREATE TEMP TABLE y(v)").unwrap();
+    conn.execute(format!(
+        "CREATE TEMP TRIGGER k AFTER DELETE ON c BEGIN
+         INSERT INTO {log_table} VALUES (OLD.id);
+         INSERT INTO y VALUES (OLD.id);
+         {k_end}
+        END"
+    ))
+    .unwrap();
+    conn.execute(
+        "CREATE TEMP TRIGGER pt AFTER INSERT ON y BEGIN
+         DELETE FROM c WHERE id = NEW.v + 100;
+        END",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE TEMP TRIGGER r AFTER DELETE ON p BEGIN
+         INSERT INTO y VALUES (OLD.id + 1000);
+        END",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO p VALUES (1)").unwrap();
+    conn.execute("INSERT INTO c VALUES (1101, NULL)").unwrap();
+}
+
+/// Trigger k writes TEMP and an attached database, and only the foreign key
+/// action of c fires it. The DELETE calls the program of that action, and
+/// trigger pd calls the same program from the cache of the statement.
+/// ROLLBACK TO must undo the rows of k. Before, the call of a foreign key
+/// action program did not give its databases to the statement. Thus the
+/// statement started no transaction on TEMP and on the attached database, and
+/// the rows of k stayed (issue 13448).
+#[turso_macros::test(mvcc)]
+fn test_rollback_to_undoes_cached_fk_action_program(db: TempDatabase) {
+    let conn = db.connect_limbo();
+    let aux_path = db.path.with_extension("aux.db");
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))
+        .unwrap();
+    conn.execute("CREATE TABLE aux.alog(v)").unwrap();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE p(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id) ON DELETE CASCADE)")
+        .unwrap();
+    conn.execute("CREATE TEMP TABLE tlog(v)").unwrap();
+    conn.execute(
+        "CREATE TEMP TRIGGER k AFTER DELETE ON c BEGIN
+         INSERT INTO tlog VALUES (OLD.id);
+         INSERT INTO alog VALUES (OLD.id);
+        END",
+    )
+    .unwrap();
+    conn.execute(
+        "CREATE TRIGGER pd AFTER DELETE ON p WHEN OLD.id = 1 BEGIN
+         DELETE FROM p WHERE id = 2;
+        END",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO p VALUES (1), (2)").unwrap();
+    conn.execute("INSERT INTO c VALUES (10, 1), (20, 2)")
+        .unwrap();
+    // The statement, the action, k and pd: the statement compiles the action
+    // one time.
+    assert_that!(explained_program_count(&conn, "DELETE FROM p WHERE id = 1")).is_equal_to(4);
+
+    conn.execute("SAVEPOINT s").unwrap();
+    conn.execute("DELETE FROM p WHERE id = 1").unwrap();
+    let alog: Vec<(i64,)> = conn.exec_rows("SELECT v FROM alog ORDER BY v");
+    assert_that!(alog).is_equal_to(vec![(10,), (20,)]);
+    conn.execute("ROLLBACK TO s").unwrap();
+    conn.execute("RELEASE s").unwrap();
+
+    let tlog: Vec<(i64,)> = conn.exec_rows("SELECT v FROM tlog");
+    assert_that!(tlog).is_empty();
+    let alog: Vec<(i64,)> = conn.exec_rows("SELECT v FROM alog");
+    assert_that!(alog).is_empty();
+    let children: Vec<(i64,)> = conn.exec_rows("SELECT id FROM c ORDER BY id");
+    assert_that!(children).is_equal_to(vec![(10,), (20,)]);
+}

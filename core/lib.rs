@@ -108,7 +108,6 @@ use crate::ast::Cmd;
 use crate::{
     busy::{BusyHandler, BusyHandlerCallback},
     index_method::IndexMethod,
-    schema::Trigger,
     sync::{atomic::AtomicBool, Arc, RwLock},
     vdbe::metrics::ConnectionMetrics,
 };

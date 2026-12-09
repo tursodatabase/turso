@@ -461,6 +461,65 @@ expect {
     2
 }
 
+# A trigger that fires inside its own program gets no call, and the WHEN
+# clause of that firing is not evaluated. SQLite evaluates the WHEN clause in
+# the trigger program, so it skips the clause together with the call. The
+# WHEN clause of the skipped firing fails for the value 'notjson'.
+@cross-check-integrity
+test trigger-when-clause-of-firing-inside-itself-is-not-evaluated {
+    CREATE TABLE t(a, b);
+    CREATE TRIGGER tr AFTER INSERT ON t WHEN json(new.b) IS NOT NULL BEGIN
+        INSERT INTO t VALUES (new.a + 1, 'notjson');
+    END;
+    INSERT INTO t VALUES (1, '{}');
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|{}
+    2|notjson
+}
+
+# Trigger a fires b, and b fires a. Trigger c fires a and b from the same
+# statement. A statement compiles each trigger one time, and all the places
+# that fire the trigger call the same program. A trigger does not fire while
+# its own program executes, so the second a in c > a > b > a and the second b
+# in c > b > a > b do not fire.
+@cross-check-integrity
+test trigger-mutual-recursion-from-two-places {
+    CREATE TABLE t0(x);
+    CREATE TABLE t1(x);
+    CREATE TABLE t2(x);
+    CREATE TABLE log(name, x);
+    CREATE TRIGGER a AFTER INSERT ON t1 BEGIN
+        INSERT INTO log VALUES ('a', new.x);
+        INSERT INTO t2 VALUES (new.x + 1);
+    END;
+    CREATE TRIGGER b AFTER INSERT ON t2 BEGIN
+        INSERT INTO log VALUES ('b', new.x);
+        INSERT INTO t1 VALUES (new.x + 1);
+    END;
+    CREATE TRIGGER c AFTER INSERT ON t0 BEGIN
+        INSERT INTO t1 VALUES (new.x * 10);
+        INSERT INTO t2 VALUES (new.x * 100);
+    END;
+    INSERT INTO t0 VALUES (1);
+    SELECT name, x FROM log ORDER BY rowid;
+    SELECT 't1', x FROM t1 ORDER BY rowid;
+    SELECT 't2', x FROM t2 ORDER BY rowid;
+}
+expect {
+    a|10
+    b|11
+    b|100
+    a|101
+    t1|10
+    t1|12
+    t1|101
+    t2|11
+    t2|100
+    t2|102
+}
+
 # Multiple UPDATE OF columns
 @cross-check-integrity
 test trigger-update-of-multiple {

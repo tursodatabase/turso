@@ -2,6 +2,7 @@ use crate::alloc::StatementAllocationSite;
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, Trigger};
+use crate::security::roles::RoleId;
 use crate::sync::Arc;
 use crate::translate::collate::column_collation;
 use crate::translate::emitter::new_values::emit_converted_value;
@@ -9,11 +10,11 @@ use crate::translate::emitter::{OtherProgram, RegisterColumn};
 use crate::translate::expr::WalkControl;
 use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::select::translate_select;
+use crate::translate::subprogram_cache::{ByAddress, ProgramCall, ProgramCompilation, ProgramKey};
 use crate::translate::subquery::{
     emit_non_from_clause_subquery, plan_subqueries_in_expr_without_from_clause,
 };
 use crate::translate::{
-    build_program,
     emitter::Resolver,
     expr::{
         expr_type::column_custom_type_names, sanitize_string, translate_expr, walk_expr_mut,
@@ -27,11 +28,12 @@ use crate::turso_assert;
 use crate::util::{
     normalize_ident, rewrite_from_clause_expressions, rewrite_select_expressions, single_value_of,
 };
-use crate::vdbe::insn::{Insn, Subprogram};
+use crate::vdbe::insn::Insn;
 use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, Dialect, QueryMode, Result};
 use std::cell::RefCell;
 use std::num::NonZero;
+use std::rc::Rc;
 
 /// Context for trigger execution
 #[derive(Debug)]
@@ -81,11 +83,21 @@ impl TriggerContext {
             TriggerRow::Old => self.old_registers.as_deref(),
         }
     }
+
+    /// The registers that a firing with this context gives to the trigger
+    /// program.
+    fn call(&self, ignore_jump_target: BranchOffset) -> ProgramCall<'_> {
+        ProgramCall {
+            new: self.new_registers.as_deref(),
+            old: self.old_registers.as_deref(),
+            ignore_jump_target: Some(ignore_jump_target),
+        }
+    }
 }
 
 /// The NEW or OLD row of a trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TriggerRow {
+pub(super) enum TriggerRow {
     New,
     Old,
 }
@@ -121,20 +133,26 @@ impl TriggerRow {
     }
 }
 
-/// The value of the NEW or OLD row that a parameter of a trigger program reads.
+/// The value of the NEW or OLD row that a parameter of a trigger program or
+/// a foreign key action program reads (see [ProgramCall]).
 #[derive(Debug, Clone, Copy)]
-struct TriggerParam {
+pub(super) struct TriggerParam {
     row: TriggerRow,
-    /// The column, or the number of columns for the rowid.
+    /// The position of the value in the row: the column, or the number of
+    /// columns for the rowid. For a foreign key action, the column of the
+    /// parent key.
     slot: usize,
 }
 
 impl TriggerParam {
-    /// The register that holds the value of the parameter at a firing with
-    /// `ctx`.
-    fn register(self, ctx: &TriggerContext) -> usize {
-        ctx.row_registers(self.row)
-            .expect("a parameter reads a row that the firing has")[self.slot]
+    pub(super) const fn new(row: TriggerRow, slot: usize) -> Self {
+        Self { row, slot }
+    }
+
+    /// The register that holds the value of the parameter at `call`.
+    pub(super) fn register(self, call: &ProgramCall) -> usize {
+        call.row(self.row)
+            .expect("the key of a program says which rows its calls have")[self.slot]
     }
 }
 
@@ -460,8 +478,40 @@ fn rewrite_trigger_expr_single_for_subprogram(
     Ok(())
 }
 
-/// Execute trigger commands by compiling them as a subprogram and emitting Program instruction
-/// Returns true if there are triggers that will fire.
+/// What decides the program of a trigger firing. Firings with equal keys in
+/// one statement call the same program (see
+/// [crate::translate::subprogram_cache]). SQLite uses the trigger and the
+/// conflict resolution as the key. The other fields are also inputs of the
+/// compilation in Turso.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct TriggerProgramKey {
+    trigger: ByAddress<Trigger>,
+    /// The table of the trigger, and the namespace of the table.
+    table: ByAddress<BTreeTable>,
+    namespace: NamespaceRef,
+    /// The conflict resolution that replaces the conflict resolution of each
+    /// statement of the body. See [TriggerContext::override_conflict].
+    override_conflict: Option<ast::ResolveType>,
+    /// Whether the firing has a NEW row and an OLD row.
+    has_new: bool,
+    has_old: bool,
+    /// The role that row-level security limits, which a foreign key action
+    /// replaces with the superuser (see [Resolver::enter_other_program]).
+    row_security_role: RoleId,
+    role_is_not_superuser: bool,
+}
+
+/// Emits the call of the trigger program for one firing. The first firing of
+/// the statement with a key compiles the program, and the next firings with
+/// that key call the same program. At the trigger depth limit, the firing has
+/// the error of the limit in place of the call (see
+/// [SubprogramCache::call_or_depth](crate::translate::subprogram_cache::SubprogramCache::call_or_depth)).
+///
+/// The compilation of nested triggers recurses through this function and
+/// [translate_inner] one time for each level. Thus this function keeps only
+/// the loop over the commands. The work before and after the loop is in
+/// functions that are not inlined, so that their values are not in the stack
+/// frame of this function, and the program in compilation is in a [Box].
 #[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
 fn execute_trigger_commands(
     program: &mut ProgramBuilder,
@@ -471,30 +521,174 @@ fn execute_trigger_commands(
     connection: &Arc<crate::Connection>,
     namespace: NamespaceRef,
     ignore_jump_target: BranchOffset,
-) -> Result<bool> {
-    struct TriggerCompilationGuard {
-        connection: Arc<crate::Connection>,
+) -> Result<()> {
+    let Some(mut compilation) = call_or_start_trigger_program(
+        program,
+        resolver,
+        trigger,
+        ctx,
+        connection,
+        namespace,
+        ignore_jump_target,
+    )?
+    else {
+        return Ok(());
+    };
+    {
+        // The state of the caller comes back at the end of the block, also
+        // after an error.
+        let mut resolver = resolver.enter_other_program(OtherProgram::Trigger {
+            namespace: compilation.namespace,
+            name: trigger.name.clone(),
+        });
+        for command in trigger.commands.iter() {
+            if let Some(stmt) = compilation.next_statement(command, &resolver, connection)? {
+                translate_inner(
+                    stmt,
+                    &mut resolver,
+                    &mut compilation.program.builder,
+                    connection,
+                    compilation.program.description,
+                    &BindScope::default(),
+                )?;
+            }
+            compilation.end_command(command);
+        }
     }
+    compilation
+        .program
+        .finish(program, resolver, connection, &ctx.call(ignore_jump_target))
+}
 
-    impl Drop for TriggerCompilationGuard {
-        fn drop(&mut self) {
-            self.connection.compiling_triggers.pop();
+/// A trigger program in compilation, for [execute_trigger_commands].
+struct TriggerCompilation {
+    /// The NEW and OLD parameters of the commands. The first rewrite of the
+    /// commands allocated all of them (see [call_or_start_trigger_program]).
+    subprogram_ctx: TriggerSubprogramContext,
+    /// The number of parameters that the first rewrite allocated.
+    param_count: usize,
+    /// The database that the table names of the commands resolve in. A TEMP
+    /// trigger is in the TEMP database, whatever the database of its table.
+    namespace: NamespaceRef,
+    program: Box<ProgramCompilation>,
+}
+
+impl TriggerCompilation {
+    /// Rewrites `command` for the program, just before it compiles. Thus only
+    /// one rewritten command of each trigger is in memory while a command
+    /// compiles the programs of nested triggers. For a statement, it returns
+    /// the statement, which [execute_trigger_commands] compiles. For an
+    /// assignment to NEW, it emits the assignment and returns None.
+    #[inline(never)]
+    fn next_statement(
+        &mut self,
+        command: &ast::TriggerCmd,
+        resolver: &Resolver,
+        connection: &Arc<crate::Connection>,
+    ) -> Result<Option<Box<ast::Stmt>>> {
+        let rewritten = rewrite_trigger_command(
+            command,
+            &self.subprogram_ctx,
+            resolver.catalog.dialect.as_ref(),
+        )?;
+        turso_assert!(
+            self.subprogram_ctx.param_alloc.borrow().params.len() == self.param_count,
+            "the first rewrite of the trigger commands allocates all parameters"
+        );
+        let builder = &mut self.program.builder;
+        match rewritten {
+            SubprogramCommand::Statement(stmt) => {
+                // The translation of an INSERT, UPDATE or DELETE sets the flag
+                // from its own analysis, or keeps this conservative value. A
+                // SELECT does not set it: it may abort only through the
+                // function calls and RAISE(ABORT) expressions that the builder
+                // records itself.
+                builder.set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
+                Ok(Some(stmt))
+            }
+            SubprogramCommand::Assignment(assignment) => {
+                // As for a SELECT, the builder records the function calls and
+                // RAISE(ABORT) expressions of the value that may abort.
+                builder.set_may_abort(false);
+                emit_trigger_assignment(
+                    assignment,
+                    &self.subprogram_ctx.table,
+                    resolver,
+                    builder,
+                    connection,
+                )?;
+                Ok(None)
+            }
         }
     }
 
-    if connection.compiling_triggers.contains(trigger) {
-        // Do not recursively compile the same trigger
-        tracing::debug!("Trigger is already compiling: {}", trigger.name);
-        return Ok(false);
+    /// Ends `command` in the program, after it compiled.
+    #[inline(never)]
+    fn end_command(&mut self, command: &ast::TriggerCmd) {
+        let builder = &mut self.program.builder;
+        // SQLite codes a trigger body with the firing statement as its
+        // top-level parse, so the sqlite3MayAbort() calls made for the body
+        // set the mayAbort flag of the firing statement (codeRowTrigger() in
+        // trigger.c). A trigger whose body cannot abort does not make the
+        // firing statement use a statement journal.
+        if builder.may_abort() {
+            builder.mark_may_abort();
+        }
+        if matches!(
+            command,
+            ast::TriggerCmd::Insert { .. }
+                | ast::TriggerCmd::Update { .. }
+                | ast::TriggerCmd::Delete { .. }
+        ) {
+            builder.emit_insn(Insn::ResetCount);
+        }
     }
-    let Some(depth) = program.nested_subprogram_depth() else {
-        return Ok(true);
-    };
-    connection.compiling_triggers.push(trigger.clone());
-    let _trigger_compilation_guard = TriggerCompilationGuard {
-        connection: connection.clone(),
-    };
+}
 
+/// Emits the call of the trigger program for a firing with `ctx` and returns
+/// None, if the statement has the program. At the trigger depth limit, it
+/// emits the error of the limit and returns None. Otherwise it starts the
+/// compilation of the program, for [execute_trigger_commands].
+#[inline(never)]
+fn call_or_start_trigger_program(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    trigger: &Arc<Trigger>,
+    ctx: &TriggerContext,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+    ignore_jump_target: BranchOffset,
+) -> Result<Option<Box<TriggerCompilation>>> {
+    // The pattern names each field of the context, with no `..`. Thus a new
+    // field does not compile until the key contains it or the pattern
+    // ignores it. The key has only the presence of the registers, because
+    // each firing gives its own registers for the parameters of the program.
+    let TriggerContext {
+        table,
+        new_registers,
+        old_registers,
+        override_conflict,
+    } = ctx;
+    let key = ProgramKey::Trigger(TriggerProgramKey {
+        trigger: ByAddress(trigger.clone()),
+        table: ByAddress(table.clone()),
+        namespace,
+        override_conflict: *override_conflict,
+        has_new: new_registers.is_some(),
+        has_old: old_registers.is_some(),
+        row_security_role: resolver.row_security_role,
+        role_is_not_superuser: resolver.role_is_not_superuser,
+    });
+    // At run time, op_program skips a call to a trigger that is in a frame
+    // of the statement. Otherwise the call executes the program, because the
+    // program that has the call can also run from other places.
+    let Some(depth) =
+        resolver
+            .subprograms
+            .call_or_depth(program, &key, &ctx.call(ignore_jump_target))
+    else {
+        return Ok(None);
+    };
     // Ordinary non-main triggers need unqualified DML targets rewritten into the
     // trigger's schema. Temp-backed triggers intentionally keep unqualified names
     // unresolved so they can follow SQLite's normal temp/main lookup rules.
@@ -518,10 +712,26 @@ fn execute_trigger_commands(
         override_conflict: ctx.override_conflict,
         db_name,
     };
-    // The compilation of nested triggers recurses one time for each level, so
+    // Rewrite every command, to allocate its parameters, before the first
+    // command compiles. Then the parameters are known when a command fires
+    // the trigger again, and that firing calls the program in compilation.
+    // Each command is rewritten again just before it compiles (see
+    // TriggerCompilation::next_statement), and that rewrite allocates the
+    // same parameters. After an error, the commands that come after it do
+    // not compile, so they need no parameters. The second rewrite returns
+    // the error at the turn of the command, so the errors come in the order
+    // of the commands.
+    for command in trigger.commands.iter() {
+        if rewrite_trigger_command(command, &subprogram_ctx, resolver.catalog.dialect.as_ref())
+            .is_err()
+        {
+            break;
+        }
+    }
+    let params: Rc<[TriggerParam]> = subprogram_ctx.param_alloc.borrow().params.as_slice().into();
     // new_program_builder makes the large builder in its own stack frame, and
     // not in the frame of this function.
-    let mut subprogram_builder = new_program_builder(
+    let mut builder = new_program_builder(
         connection,
         StatementAllocationSite::TriggerProgramBuilder,
         || {
@@ -540,92 +750,20 @@ fn execute_trigger_commands(
     // If we have an override_conflict (e.g. from UPSERT DO UPDATE context),
     // propagate it to the subprogram so that nested trigger firing will also use it.
     if let Some(override_conflict) = ctx.override_conflict {
-        subprogram_builder.set_trigger_conflict_override(override_conflict);
+        builder.set_trigger_conflict_override(override_conflict);
     }
-    // Restrict table resolution to the trigger's database during subprogram compilation.
-    // Temp triggers live in TEMP_DB_ID, regardless of which database the target table is in.
-    let trigger_namespace = if trigger.temporary {
-        NamespaceRef::root_of(crate::TEMP_DB_ID)
-    } else {
-        namespace
-    };
-    subprogram_builder.prologue();
-    // Whether any command of the trigger body may raise an ABORT. SQLite
-    // codes a trigger body with the firing statement as its top-level parse,
-    // so the sqlite3MayAbort() calls made for the body set the firing
-    // statement's mayAbort flag (trigger.c codeRowTrigger). A trigger whose
-    // body cannot abort does not make the firing statement use a statement
-    // journal.
-    let mut body_may_abort = false;
-    {
-        // The state of the caller comes back at the end of the block, also
-        // after an error.
-        let mut resolver = resolver.enter_other_program(OtherProgram::Trigger {
-            namespace: trigger_namespace,
-            name: trigger.name.clone(),
-        });
-        for command in trigger.commands.iter() {
-            let rewritten = rewrite_trigger_command(
-                command,
-                &subprogram_ctx,
-                resolver.catalog.dialect.as_ref(),
-            )?;
-            match rewritten {
-                SubprogramCommand::Statement(stmt) => {
-                    // The translation of an INSERT, UPDATE or DELETE sets the
-                    // flag from its own analysis, or keeps this conservative
-                    // value. A SELECT does not set it: it may abort only
-                    // through the function calls and RAISE(ABORT) expressions
-                    // that the builder records itself.
-                    subprogram_builder
-                        .set_may_abort(!matches!(command, ast::TriggerCmd::Select(_)));
-                    translate_inner(
-                        stmt,
-                        &mut resolver,
-                        &mut subprogram_builder,
-                        connection,
-                        "trigger subprogram",
-                        &BindScope::default(),
-                    )?;
-                }
-                SubprogramCommand::Assignment(assignment) => {
-                    // As for a SELECT, the builder records the function calls
-                    // and RAISE(ABORT) expressions of the value that may abort.
-                    subprogram_builder.set_may_abort(false);
-                    emit_trigger_assignment(
-                        assignment,
-                        &subprogram_ctx.table,
-                        &resolver,
-                        &mut subprogram_builder,
-                        connection,
-                    )?;
-                }
-            }
-            body_may_abort |= subprogram_builder.may_abort();
-            if matches!(
-                command,
-                ast::TriggerCmd::Insert { .. }
-                    | ast::TriggerCmd::Update { .. }
-                    | ast::TriggerCmd::Delete { .. }
-            ) {
-                subprogram_builder.emit_insn(Insn::ResetCount);
-            }
-        }
-    }
-    subprogram_builder.epilogue(resolver.schema());
-    if body_may_abort {
-        program.mark_may_abort();
-    }
-    let built_subprogram =
-        build_program(subprogram_builder, connection, true, "trigger subprogram")?;
-    emit_trigger_program_call(
-        program,
-        &subprogram_ctx,
-        ctx,
-        built_subprogram,
-        ignore_jump_target,
-    )?;
-    Ok(true)
+    Ok(Some(Box::new(TriggerCompilation {
+        param_count: params.len(),
+        program: resolver
+            .subprograms
+            .start(key, params, builder, "trigger subprogram"),
+        subprogram_ctx,
+        namespace: if trigger.temporary {
+            NamespaceRef::root_of(crate::TEMP_DB_ID)
+        } else {
+            namespace
+        },
+    })))
 }
 
 /// Rewrites `command` of a trigger body for the trigger program of `ctx`. It
@@ -760,7 +898,7 @@ fn trigger_assignment_for_subprogram(
 }
 
 /// Emits an assignment to NEW of a trigger body, for
-/// [execute_trigger_commands]. It computes the value into a
+/// [TriggerCompilation::next_statement]. It computes the value into a
 /// register of the program, as a SELECT computes a scalar subquery, so the
 /// value can have subqueries, and converts it to the type of the column of
 /// `table`. Then it copies the value into the register of the caller that
@@ -819,39 +957,6 @@ pub(crate) fn assigned_column<'a>(
         bail_parse_error!("no such column: NEW.{}", column.as_str());
     };
     Ok(found)
-}
-
-/// Emits the Program instruction that runs a built trigger program, for
-/// [execute_trigger_commands], and gives the program the registers of the NEW
-/// and OLD columns that it reads. The builder of the trigger program recorded
-/// its databases in the transactions of the statement (see
-/// [crate::vdbe::builder::StatementTransactions]).
-///
-/// This function is not inlined, so that its values are not in the stack frame
-/// of [execute_trigger_commands], which is on the recursive path of nested
-/// programs (see [crate::translate::translate_inner]).
-#[inline(never)]
-fn emit_trigger_program_call(
-    program: &mut ProgramBuilder,
-    subprogram_ctx: &TriggerSubprogramContext,
-    ctx: &TriggerContext,
-    built_subprogram: crate::Program,
-    ignore_jump_target: BranchOffset,
-) -> Result<()> {
-    // Each parameter reads the register of its value at this firing.
-    let param_registers = subprogram_ctx
-        .param_alloc
-        .borrow()
-        .params
-        .iter()
-        .map(|param| param.register(ctx))
-        .collect();
-    program.emit_insn(Insn::Program {
-        param_registers,
-        program: Subprogram::PreparedProgram(built_subprogram.prepared().clone()),
-        ignore_jump_target,
-    });
-    Ok(())
 }
 
 /// Check if there are any triggers for a given event (regardless of time).
@@ -1078,6 +1183,18 @@ pub fn fire_trigger(
     namespace: NamespaceRef,
     ignore_jump_target: BranchOffset,
 ) -> Result<()> {
+    // The program of a trigger executes only in a frame of that trigger, and
+    // op_program skips a call to a trigger that is in a frame of the
+    // statement. Thus a trigger that fires itself gets no code here, as when
+    // SQLite skips the call. A longer cycle, such as A -> B -> A, gets a call,
+    // because the program of B can also execute outside of a frame of A.
+    if program
+        .trigger
+        .as_ref()
+        .is_some_and(|compiling| Arc::ptr_eq(compiling, &trigger))
+    {
+        return Ok(());
+    }
     let saved_register_columns = std::mem::take(&mut resolver.register_columns);
     populate_trigger_register_columns(resolver, ctx);
     let result = (|| -> Result<()> {

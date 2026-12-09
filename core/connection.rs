@@ -37,7 +37,7 @@ use crate::{
     CaptureDataChangesInfo, CheckpointMode, CheckpointResult, CipherMode, Cmd, Completion,
     ConnectOpts, ConnectionMetrics, Database, DatabaseCatalog, DatabaseOpts, Duration,
     EncryptionKey, IndexMethod, LimboError, MvStore, OpenFlags, PageSize, Pager, Program,
-    QueryMode, Result, Schema, Statement, SyncMode, TransactionMode, Trigger, Value, VirtualTable,
+    QueryMode, Result, Schema, Statement, SyncMode, TransactionMode, Value, VirtualTable,
     WalAutoActions, WallClockInstant,
 };
 use crate::{is_memory_like, turso_assert};
@@ -370,32 +370,6 @@ impl StorageStatsRead {
     }
 }
 
-/// The triggers that a connection compiles, one inside the other.
-#[derive(Default)]
-pub struct TriggerStack {
-    triggers: RwLock<Vec<Arc<Trigger>>>,
-}
-
-impl TriggerStack {
-    /// True if `trigger` is on the stack.
-    pub(crate) fn contains(&self, trigger: &Arc<Trigger>) -> bool {
-        self.triggers.read().iter().any(|t| Arc::ptr_eq(t, trigger))
-    }
-
-    pub(crate) fn push(&self, trigger: Arc<Trigger>) {
-        tracing::debug!("Starting trigger compilation: {}", trigger.name);
-        self.triggers.write().push(trigger);
-    }
-
-    pub(crate) fn pop(&self) {
-        let trigger = self.triggers.write().pop();
-        tracing::debug!(
-            "Ending trigger compilation: {:?}",
-            trigger.as_ref().map(|t| &t.name)
-        );
-    }
-}
-
 /// A boolean setting of the connection that the compiler reads into prepared
 /// statements. Only `Connection::store_setting` changes it. After a change
 /// through the Rust API (`Connection::set_compiled_flag`), each prepared
@@ -575,8 +549,6 @@ pub struct Connection {
     /// The state is integer as we may want to spawn deep nested programs (e.g. Root -[run]-> S1 -[run]-> S2 -[run]-> ...)
     /// and we need to track current nestedness depth in order to properly understand when we will reach the root back again
     nestedness: AtomicI32,
-    /// Stack of currently compiling triggers to prevent recursive trigger subprogram compilation
-    pub(super) compiling_triggers: TriggerStack,
     pub(crate) encryption_key: Option<EncryptionKey>,
     sync_mode: AtomicSyncMode,
     temp_store: AtomicTempStore,
@@ -828,7 +800,6 @@ impl Connection {
                 crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
             metrics: RwLock::new(ConnectionMetrics::new()),
             nestedness: AtomicI32::new(0),
-            compiling_triggers: crate::connection::TriggerStack::default(),
             encryption_key,
             sync_mode: AtomicSyncMode::new(SyncMode::Full),
             temp_store: AtomicTempStore::new(crate::TempStore::Default),

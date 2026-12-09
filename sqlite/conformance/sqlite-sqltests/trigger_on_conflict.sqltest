@@ -172,6 +172,53 @@ expect {
     1|999
 }
 
+# Test: A trigger that fires from a plain UPDATE and from an UPSERT DO UPDATE in
+# one statement has one program for each conflict resolution. The program for
+# the UPSERT stops at the conflict that the program for the UPDATE ignores.
+@cross-check-integrity
+test update-then-upsert-trigger-insert-or-ignore-errors {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x UNIQUE, y);
+    CREATE TABLE u(v UNIQUE);
+    CREATE TABLE s(k);
+    INSERT INTO u VALUES (1);
+    INSERT INTO t VALUES (1, 1, 0);
+    CREATE TRIGGER tu AFTER UPDATE ON t BEGIN
+        INSERT OR IGNORE INTO u VALUES (1);
+    END;
+    CREATE TRIGGER ts AFTER INSERT ON s BEGIN
+        UPDATE t SET y = y + 1;
+        INSERT INTO t VALUES (2, 1, 0) ON CONFLICT(x) DO UPDATE SET y = y + 10;
+    END;
+    INSERT INTO s VALUES (1);
+}
+expect error {
+    UNIQUE constraint failed: u.v
+}
+
+# Test: The same, with the UPSERT before the plain UPDATE. The program for the
+# UPDATE ignores the conflict.
+@cross-check-integrity
+test upsert-then-update-trigger-insert-or-ignore-works {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x UNIQUE, y);
+    CREATE TABLE u(v UNIQUE);
+    CREATE TABLE s(k);
+    INSERT INTO t VALUES (1, 1, 0);
+    CREATE TRIGGER tu AFTER UPDATE ON t BEGIN
+        INSERT OR IGNORE INTO u VALUES (1);
+    END;
+    CREATE TRIGGER ts AFTER INSERT ON s BEGIN
+        INSERT INTO t VALUES (2, 1, 0) ON CONFLICT(x) DO UPDATE SET y = y + 10;
+        UPDATE t SET y = y + 1;
+    END;
+    INSERT INTO s VALUES (1);
+    SELECT * FROM t;
+    SELECT * FROM u;
+}
+expect {
+    1|1|11
+    1
+}
+
 # =============================================================================
 # Complex nested trigger scenarios
 # =============================================================================

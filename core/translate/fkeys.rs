@@ -1,8 +1,6 @@
 use crate::ast::{self, Expr, Literal, Name, QualifiedName, RefAct};
 
-use super::{
-    build_program, new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts,
-};
+use super::{new_program_builder, translate_inner, ProgramBuilder, ProgramBuilderOpts};
 use crate::alloc::StatementAllocationSite;
 use crate::namespace::NamespaceRef;
 use crate::translate::emitter::{
@@ -11,107 +9,43 @@ use crate::translate::emitter::{
 };
 use crate::translate::expr::{emit_constraint_values_output, emit_stored_column, BindScope};
 use crate::translate::plan::ColumnMask;
+use crate::translate::subprogram_cache::{ByAddress, ProgramCall, ProgramCompilation, ProgramKey};
+use crate::translate::trigger_exec::{TriggerParam, TriggerRow};
 use crate::turso_assert;
 use crate::{
     error::SQLITE_CONSTRAINT_FOREIGNKEY,
     schema::{BTreeTable, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
-    sync::{Arc, OnceLock, Weak},
+    sync::Arc,
     translate::{collate::CollationSeq, emitter::Resolver},
     vdbe::{
         builder::{CursorType, DmlColumnContext, QueryMode},
-        insn::{CmpInsFlags, ConstraintInfo, FkCount, Insn, Subprogram},
-        BranchOffset, PreparedProgram,
+        insn::{CmpInsFlags, ConstraintInfo, FkCount, Insn},
+        BranchOffset,
     },
     Connection, LimboError, Result,
 };
-use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
+use std::num::NonZeroUsize;
 
-/// Tracks foreign-key action programs that are currently being compiled.
+/// What decides the program of a foreign-key action. The actions with equal
+/// keys in one statement call the same program (see
+/// [crate::translate::subprogram_cache]).
 ///
-/// This is needed when generated foreign-key action SQL reaches the same
-/// foreign-key action again before the first copy has finished compiling.
-///
-/// Example: in `t(id PRIMARY KEY, parent REFERENCES t(id) ON DELETE CASCADE)`,
-/// deleting row `1` runs an action that deletes row `2`. Deleting row `2` must
-/// run the same action again to delete row `3`. While compiling that action,
-/// this stack lets the nested delete emit a call back to the action program
-/// already being built.
-///
-/// A two-table cycle needs the same mechanism: table `a` cascades to `b`, and
-/// `b` cascades back to `a`.
-#[derive(Clone, Default)]
-pub(super) struct FkActionCompileStack(Rc<RefCell<Vec<FkActionCompileStackEntry>>>);
-
-/// One foreign-key action program that is currently being compiled.
-struct FkActionCompileStackEntry {
-    /// The foreign key whose action program is being compiled.
-    foreign_key: Arc<ForeignKey>,
-    /// Whether the action started from a parent delete or a parent key update.
+/// The generated action SQL can reach the same action again before the first
+/// copy has finished compiling. Example: in
+/// `t(id PRIMARY KEY, parent REFERENCES t(id) ON DELETE CASCADE)`, deleting
+/// row `1` runs an action that deletes row `2`. Deleting row `2` must run the
+/// same action again to delete row `3`. The compilation of the action finds
+/// its own key in the cache, and the nested delete calls the action program
+/// that is in compilation. A two-table cycle uses the same mechanism: table
+/// `a` cascades to `b`, and `b` cascades back to `a`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct FkActionKey {
+    foreign_key: ByAddress<ForeignKey>,
     parent_change: FkActionParentChange,
-    /// The place where the finished action program will be stored.
-    ///
-    /// Recursive calls emitted during compilation hold a clone of this slot.
-    slot: Arc<OnceLock<Weak<PreparedProgram>>>,
-}
-
-impl FkActionCompileStack {
-    /// Find the unfinished action program for this foreign key and parent row change.
-    ///
-    /// Returning `Some` means the compiler is re-entering the same FK action.
-    /// The caller should emit a recursive call to that in-progress program
-    /// instead of compiling another copy of the action.
-    fn find(
-        &self,
-        foreign_key: &Arc<ForeignKey>,
-        parent_change: FkActionParentChange,
-    ) -> Option<Arc<OnceLock<Weak<PreparedProgram>>>> {
-        self.0
-            .borrow()
-            .iter()
-            .find(|entry| {
-                entry.parent_change == parent_change && Arc::ptr_eq(&entry.foreign_key, foreign_key)
-            })
-            .map(|entry| entry.slot.clone())
-    }
-
-    /// Remember that a foreign-key action program is being compiled.
-    ///
-    /// The returned guard removes the entry from the stack when compilation
-    /// ends, including when compilation returns an error.
-    fn push(
-        &self,
-        foreign_key: Arc<ForeignKey>,
-        parent_change: FkActionParentChange,
-    ) -> FkActionCompileStackGuard {
-        let slot = Arc::new(OnceLock::new());
-        self.0.borrow_mut().push(FkActionCompileStackEntry {
-            foreign_key,
-            parent_change,
-            slot: slot.clone(),
-        });
-        FkActionCompileStackGuard {
-            stack: self.clone(),
-            slot,
-        }
-    }
-}
-
-/// Removes a foreign-key action program from the compile stack when compilation ends.
-struct FkActionCompileStackGuard {
-    stack: FkActionCompileStack,
-    slot: Arc<OnceLock<Weak<PreparedProgram>>>,
-}
-
-impl Drop for FkActionCompileStackGuard {
-    fn drop(&mut self) {
-        let ended = self
-            .stack
-            .0
-            .borrow_mut()
-            .pop()
-            .expect("foreign-key action compilation stack underflow");
-        debug_assert!(Arc::ptr_eq(&ended.slot, &self.slot));
-    }
+    /// The database of the parent table and of the child table.
+    database_id: usize,
+    /// See [FkActionContext::new_key_is_stored].
+    new_key_is_stored: bool,
 }
 
 /// The parent-row change that started a foreign-key action.
@@ -119,7 +53,7 @@ impl Drop for FkActionCompileStackGuard {
 /// Delete and update actions are different generated programs. A recursive
 /// delete action must call the in-progress delete action, not an update action
 /// for the same foreign key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum FkActionParentChange {
     /// The parent row was deleted.
     Delete,
@@ -1460,13 +1394,25 @@ impl FkActionContext {
     /// Return which generated action program this context runs.
     ///
     /// Delete actions only have old parent key values. Update actions have old
-    /// and new parent key values. The recursive compile stack uses this to keep
-    /// delete and update action programs separate for the same foreign key.
+    /// and new parent key values. The key of the action program has this
+    /// value, so delete and update action programs of the same foreign key
+    /// are different programs.
     fn parent_change(&self) -> FkActionParentChange {
         if self.new_key_registers.is_some() {
             FkActionParentChange::Update
         } else {
             FkActionParentChange::Delete
+        }
+    }
+
+    /// The registers that an action with this context gives to the action
+    /// program: the old parent key as the OLD row, and the new parent key as
+    /// the NEW row.
+    fn call(&self) -> ProgramCall<'_> {
+        ProgramCall {
+            new: self.new_key_registers.as_deref(),
+            old: Some(&self.old_key_registers),
+            ignore_jump_target: None,
         }
     }
 }
@@ -1529,104 +1475,6 @@ fn emit_key_change_check(
             program.preassign_label_to_next_insn(n);
         }
     }
-}
-
-/// Common options for FK action subprogram builders.
-const FK_SUBPROGRAM_OPTS: ProgramBuilderOpts = ProgramBuilderOpts::new(2, 32, 4);
-
-/// Compile and emit a foreign-key action as a subprogram.
-///
-/// This is the common implementation for CASCADE DELETE, SET NULL, SET DEFAULT,
-/// and CASCADE UPDATE. The recursive case is handled before compiling a new
-/// subprogram: if the same foreign-key action is already being compiled, this
-/// emits a call to that in-progress program instead of compiling forever.
-///
-/// This is required for self-referential cascades and foreign-key cycles. In
-/// both cases, the generated action SQL can fire the same action again before
-/// the first action program has finished compiling.
-fn emit_fk_action_subprogram(
-    program: &mut ProgramBuilder,
-    resolver: &mut Resolver,
-    connection: &Arc<Connection>,
-    stmt: Box<ast::Stmt>,
-    ctx: &FkActionContext,
-    foreign_key: Arc<ForeignKey>,
-    description: &'static str,
-) -> Result<()> {
-    let parent_change = ctx.parent_change();
-    let compile_stack = resolver.fk_action_compile_stack.clone();
-
-    let subprogram = if let Some(slot) = compile_stack.find(&foreign_key, parent_change) {
-        assert!(
-            program.flags.is_subprogram(),
-            "recursive foreign-key action calls must be emitted from a foreign-key action subprogram"
-        );
-        Subprogram::Pending(slot)
-    } else {
-        let Some(depth) = program.nested_subprogram_depth() else {
-            return Ok(());
-        };
-        // new_program_builder makes the large builder in its own stack frame,
-        // and not in this frame, which is on the recursive path of nested
-        // programs (see translate_inner).
-        let mut subprogram_builder = new_program_builder(
-            connection,
-            StatementAllocationSite::TriggerProgramBuilder,
-            || {
-                ProgramBuilder::new_for_subprogram(
-                    QueryMode::Normal,
-                    program.ident_rules(),
-                    program.capture_data_changes_info().clone(),
-                    FK_SUBPROGRAM_OPTS,
-                    program.is_mvcc_enabled(),
-                    depth,
-                    program.statement_transactions(),
-                )
-            },
-        )?;
-        subprogram_builder
-            .flags
-            .set_writes_stored_values(ctx.new_key_is_stored);
-        let entry = compile_stack.push(foreign_key, parent_change);
-        subprogram_builder.prologue();
-        {
-            // The state of the caller comes back at the end of the block,
-            // also after an error.
-            let mut resolver = resolver.enter_other_program(OtherProgram::FkAction);
-            translate_inner(
-                stmt,
-                &mut resolver,
-                &mut subprogram_builder,
-                connection,
-                description,
-                &BindScope::default(),
-            )?;
-        }
-        subprogram_builder.epilogue(resolver.schema());
-        let built = build_program(subprogram_builder, connection, true, description)?;
-        let prepared = built.prepared().clone();
-        entry
-            .slot
-            .set(Arc::downgrade(&prepared))
-            .expect("foreign-key action subprogram should be set exactly once");
-        Subprogram::PreparedProgram(prepared)
-    };
-
-    // Foreign-key action subprograms can't contain RAISE(IGNORE), so ignore_jump_target
-    // is a no-op that resolves to the next instruction (just falls through).
-    let mut param_registers = ctx.old_key_registers.to_vec();
-    if let Some(new_regs) = &ctx.new_key_registers {
-        param_registers.extend(new_regs.iter().copied());
-    }
-    let ignore_jump_target = program.allocate_label();
-    program.emit_insn(Insn::Program {
-        param_registers: param_registers.into(),
-        program: subprogram,
-        ignore_jump_target,
-    });
-    program.preassign_label_to_next_insn(ignore_jump_target);
-
-    Ok(())
 }
 
 /// Build the child table's name qualified with its database, main included,
@@ -1789,9 +1637,19 @@ fn child_namespace_name(
     })
 }
 
-/// Compile and emit the action of `fk_ref` as a sub-program: its ON DELETE
-/// action when `ctx` is for a deleted parent row, its ON UPDATE action when
-/// `ctx` is for an updated parent key.
+/// Emit the call of the action program of `fk_ref`: its ON DELETE action
+/// when `ctx` is for a deleted parent row, its ON UPDATE action when `ctx` is
+/// for an updated parent key. The first action of the statement with a key
+/// compiles the program, and the next actions with that key call the same
+/// program. At the trigger depth limit, the action has the error of the limit
+/// in place of the call (see
+/// [SubprogramCache::call_or_depth](crate::translate::subprogram_cache::SubprogramCache::call_or_depth)).
+///
+/// The compilation of nested actions recurses through this function and
+/// [translate_inner] one time for each level. Thus the work before and after
+/// the compilation of the statement of the action is in functions that are not
+/// inlined, so that their values are not in the stack frame of this function,
+/// and the program in compilation is in a [Box].
 fn fire_fk_action(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -1800,7 +1658,67 @@ fn fire_fk_action(
     ctx: &FkActionContext,
     database_id: usize,
 ) -> Result<()> {
+    let Some((mut compilation, stmt)) =
+        call_or_start_fk_action_program(program, resolver, fk_ref, connection, ctx, database_id)?
+    else {
+        return Ok(());
+    };
+    {
+        // The state of the caller comes back at the end of the block, also
+        // after an error.
+        let mut resolver = resolver.enter_other_program(OtherProgram::FkAction);
+        translate_inner(
+            stmt,
+            &mut resolver,
+            &mut compilation.builder,
+            connection,
+            compilation.description,
+            &BindScope::default(),
+        )?;
+    }
+    compilation.finish(program, resolver, connection, &ctx.call())
+}
+
+/// Common options for FK action subprogram builders.
+const FK_SUBPROGRAM_OPTS: ProgramBuilderOpts = ProgramBuilderOpts::new(2, 32, 4);
+
+/// Emits the call of the action program of `fk_ref` for the action with `ctx`
+/// and returns None, if the statement has the program. At the trigger depth
+/// limit, it emits the error of the limit and returns None. Otherwise it
+/// starts the compilation of the program, for [fire_fk_action], and returns
+/// the statement of the action. This is the common implementation for
+/// CASCADE DELETE, SET NULL, SET DEFAULT, and CASCADE UPDATE.
+#[inline(never)]
+fn call_or_start_fk_action_program(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    fk_ref: &ResolvedFkRef,
+    connection: &Arc<Connection>,
+    ctx: &FkActionContext,
+    database_id: usize,
+) -> Result<Option<(Box<ProgramCompilation>, Box<ast::Stmt>)>> {
+    // The pattern names each field of the context, with no `..`. Thus a new
+    // field does not compile until the key contains it or the pattern
+    // ignores it. The key does not have the registers, because each action
+    // gives its own registers for the parameters of the program.
+    let FkActionContext {
+        old_key_registers,
+        new_key_registers,
+        new_key_is_stored,
+    } = ctx;
     let parent_change = ctx.parent_change();
+    let key = ProgramKey::FkAction(FkActionKey {
+        foreign_key: ByAddress(fk_ref.fk.clone()),
+        parent_change,
+        database_id,
+        new_key_is_stored: *new_key_is_stored,
+    });
+    let Some(depth) = resolver
+        .subprograms
+        .call_or_depth(program, &key, &ctx.call())
+    else {
+        return Ok(None);
+    };
     let action = match parent_change {
         FkActionParentChange::Delete => fk_ref.fk.on_delete,
         FkActionParentChange::Update => fk_ref.fk.on_update,
@@ -1808,15 +1726,36 @@ fn fire_fk_action(
     let db_name = child_namespace_name(resolver, fk_ref, database_id);
     let (stmt, description) =
         generate_fk_action_stmt(fk_ref, action, parent_change, db_name.as_deref());
-    emit_fk_action_subprogram(
-        program,
-        resolver,
+    // The statement reads the old parent key, and then the new parent key of
+    // an update (see generate_fk_action_stmt).
+    let old_key = (0..old_key_registers.len()).map(|slot| TriggerParam::new(TriggerRow::Old, slot));
+    let new_key = new_key_registers
+        .iter()
+        .flat_map(|registers| 0..registers.len())
+        .map(|slot| TriggerParam::new(TriggerRow::New, slot));
+    let params = old_key.chain(new_key).collect();
+    // new_program_builder makes the large builder in its own stack frame,
+    // and not in this frame.
+    let mut builder = new_program_builder(
         connection,
-        stmt,
-        ctx,
-        fk_ref.fk.clone(),
-        description,
-    )
+        StatementAllocationSite::TriggerProgramBuilder,
+        || {
+            ProgramBuilder::new_for_subprogram(
+                QueryMode::Normal,
+                program.ident_rules(),
+                program.capture_data_changes_info().clone(),
+                FK_SUBPROGRAM_OPTS,
+                program.is_mvcc_enabled(),
+                depth,
+                program.statement_transactions(),
+            )
+        },
+    )?;
+    builder.flags.set_writes_stored_values(*new_key_is_stored);
+    let compilation = resolver
+        .subprograms
+        .start(key, params, builder, description);
+    Ok(Some((compilation, stmt)))
 }
 
 /// A prepared foreign key step to run after a parent row is deleted: either

@@ -2454,9 +2454,9 @@ pub struct ExplainState {
     pending: std::collections::VecDeque<Arc<PreparedProgram>>,
     /// Prepared subprograms that have already been queued for explain output.
     ///
-    /// Recursive foreign-key action programs can contain a `Program` instruction
-    /// that calls the same prepared program again. Without this set, EXPLAIN
-    /// keeps printing the same subprogram forever.
+    /// A trigger or foreign-key action program can contain a `Program`
+    /// instruction that calls the same prepared program again. Without this
+    /// set, EXPLAIN keeps printing the same subprogram forever.
     queued_subprograms: std::collections::HashSet<usize>,
     /// The subprogram currently being explained, if any.
     current: Option<Arc<PreparedProgram>>,

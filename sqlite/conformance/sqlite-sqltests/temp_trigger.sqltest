@@ -289,3 +289,76 @@ test temp-trigger-fired-by-fk-action-writes-attached-database-in-a-transaction {
 expect {
     alog|12
 }
+
+# The DELETE compiles trigger cache_k inside the foreign key action of
+# cache_c, and trigger cache_pt inside cache_k. Thus cache_pt calls cache_k
+# while cache_k is in compilation. Then trigger cache_r calls the program of
+# cache_pt from the cache of the statement. cache_k writes a database that the
+# DELETE itself does not write. The DELETE must start a transaction on that
+# database, also when it gets the program of cache_pt from the cache.
+@cross-check-integrity
+test cached-trigger-program-writes-main-in-a-transaction {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE cache_log (v);
+    CREATE TEMP TABLE cache_p (id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE cache_c (id INTEGER PRIMARY KEY, pid REFERENCES cache_p (id) ON DELETE CASCADE);
+    CREATE TEMP TABLE cache_y (v);
+    CREATE TEMP TRIGGER cache_k AFTER DELETE ON cache_c BEGIN
+        INSERT INTO cache_log VALUES (OLD.id);
+        INSERT INTO cache_y VALUES (OLD.id);
+    END;
+    CREATE TEMP TRIGGER cache_pt AFTER INSERT ON cache_y BEGIN
+        DELETE FROM cache_c WHERE id = NEW.v + 100;
+    END;
+    CREATE TEMP TRIGGER cache_r AFTER DELETE ON cache_p BEGIN
+        INSERT INTO cache_y VALUES (OLD.id + 1000);
+    END;
+    INSERT INTO cache_p VALUES (1), (2);
+    INSERT INTO cache_c VALUES (1101, NULL), (1102, NULL);
+    BEGIN;
+    DELETE FROM cache_p WHERE id = 1;
+    ROLLBACK;
+    SELECT 'log', v FROM cache_log;
+    SELECT 'c', id FROM cache_c;
+    DELETE FROM cache_p WHERE id = 2;
+    SELECT 'log', v FROM cache_log;
+}
+expect {
+    c|1101
+    c|1102
+    log|1102
+}
+
+@cross-check-integrity
+test cached-trigger-program-writes-attached-database-in-a-transaction {
+    PRAGMA foreign_keys = ON;
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.cache_alog (v);
+    CREATE TEMP TABLE cache_p (id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE cache_c (id INTEGER PRIMARY KEY, pid REFERENCES cache_p (id) ON DELETE CASCADE);
+    CREATE TEMP TABLE cache_y (v);
+    CREATE TEMP TRIGGER cache_k AFTER DELETE ON cache_c BEGIN
+        INSERT INTO cache_alog VALUES (OLD.id);
+        INSERT INTO cache_y VALUES (OLD.id);
+    END;
+    CREATE TEMP TRIGGER cache_pt AFTER INSERT ON cache_y BEGIN
+        DELETE FROM cache_c WHERE id = NEW.v + 100;
+    END;
+    CREATE TEMP TRIGGER cache_r AFTER DELETE ON cache_p BEGIN
+        INSERT INTO cache_y VALUES (OLD.id + 1000);
+    END;
+    INSERT INTO cache_p VALUES (1), (2);
+    INSERT INTO cache_c VALUES (1101, NULL), (1102, NULL);
+    BEGIN;
+    DELETE FROM cache_p WHERE id = 1;
+    ROLLBACK;
+    SELECT 'alog', v FROM aux.cache_alog;
+    SELECT 'c', id FROM cache_c;
+    DELETE FROM cache_p WHERE id = 2;
+    SELECT 'alog', v FROM aux.cache_alog;
+}
+expect {
+    c|1101
+    c|1102
+    alog|1102
+}

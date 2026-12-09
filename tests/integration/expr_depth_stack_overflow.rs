@@ -432,6 +432,31 @@ fn trigger_chain_over_the_trigger_depth_limit_is_an_error_and_rolls_back() {
     assert_eq!(rows, 0);
 }
 
+/// Trigger s fires a chain of triggers that is one level deeper than the
+/// limit, but the chain does not execute, because its INSERT selects no row.
+/// Then s fires tr998 directly. In the chain, the compiler stops at the limit
+/// inside the program of tr998. The direct firing must not reuse that
+/// program, because there tr998 executes at depth 2.
+#[test]
+fn trigger_fired_again_after_the_compiler_stops_at_the_trigger_depth_limit_completes() {
+    let mut setup = trigger_chain(MAX_TRIGGER_DEPTH);
+    let direct = MAX_TRIGGER_DEPTH - 2;
+    setup.push("CREATE TABLE s0(x)".to_string());
+    setup.push(format!(
+        "CREATE TRIGGER s AFTER INSERT ON s0 BEGIN \
+         INSERT INTO t0 SELECT NEW.x WHERE NEW.x = 0; \
+         INSERT INTO t{direct} VALUES (NEW.x); END"
+    ));
+    let (result, rows) = run_then_count(
+        WORKER_STACK,
+        setup,
+        "INSERT INTO s0 VALUES (1)",
+        format!("SELECT count(*) FROM t{MAX_TRIGGER_DEPTH}"),
+    );
+    result.unwrap();
+    assert_eq!(rows, 1);
+}
+
 #[test]
 fn cascade_at_the_trigger_depth_limit_completes() {
     let (result, rows) = run_then_count(
@@ -454,6 +479,55 @@ fn cascade_over_the_trigger_depth_limit_is_an_error_and_rolls_back() {
     );
     assert_eq!(result.unwrap_err().to_string(), TRIGGER_DEPTH_ERROR);
     assert_eq!(rows, (MAX_TRIGGER_DEPTH + 1) as i64);
+}
+
+/// Trigger s fires a chain of foreign key actions that is one level deeper
+/// than the limit, but the chain does not execute, because c0 has no row.
+/// Then s deletes the row of c998 directly, and the actions delete its child
+/// rows in c999 and c1000. In the chain, the compiler stops at the limit
+/// inside the action program of c999. The direct delete must not reuse that
+/// program, because there the action executes at depth 2.
+#[test]
+fn fk_action_fired_again_after_the_compiler_stops_at_the_trigger_depth_limit_completes() {
+    let mut setup = fk_action_chain(MAX_TRIGGER_DEPTH);
+    let direct = MAX_TRIGGER_DEPTH - 2;
+    setup.push(format!("INSERT INTO c{direct} VALUES (1, NULL)"));
+    setup.push(format!("INSERT INTO c{} VALUES (1, 1)", direct + 1));
+    setup.push(format!("INSERT INTO c{} VALUES (1, 1)", direct + 2));
+    setup.push("CREATE TABLE s0(x)".to_string());
+    setup.push(format!(
+        "CREATE TRIGGER s AFTER INSERT ON s0 BEGIN \
+         DELETE FROM c0; \
+         DELETE FROM c{direct} WHERE id = NEW.x; END"
+    ));
+    let (result, rows) = run_then_count(
+        WORKER_STACK,
+        setup,
+        "INSERT INTO s0 VALUES (1)",
+        format!("SELECT count(*) FROM c{MAX_TRIGGER_DEPTH}"),
+    );
+    result.unwrap();
+    assert_eq!(rows, 0);
+}
+
+/// Statements that make a chain of `actions` foreign key actions: a delete
+/// from c0 deletes the child rows in c1, and each delete from a table deletes
+/// the child rows in the next table.
+fn fk_action_chain(actions: usize) -> Vec<String> {
+    let children = (1..=actions).map(|i| {
+        format!(
+            "CREATE TABLE c{i}(id INTEGER PRIMARY KEY, \
+             parent INTEGER REFERENCES c{}(id) ON DELETE CASCADE)",
+            i - 1
+        )
+    });
+    [
+        "PRAGMA foreign_keys = ON".to_string(),
+        "CREATE TABLE c0(id INTEGER PRIMARY KEY)".to_string(),
+    ]
+    .into_iter()
+    .chain(children)
+    .collect()
 }
 
 /// Runs `setup`, then `statement`, then `count`, on a thread with `stack_size`

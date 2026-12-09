@@ -29,14 +29,15 @@ use turso_macros::Description;
 /// The program run by an `Insn::Program` instruction.
 ///
 /// Most callers already have a finished trigger or foreign-key action program.
-/// Recursive foreign-key actions are different: while compiling one action
-/// program, the generated SQL can need to emit a call back to that same action
-/// program before it has finished compiling.
+/// But a statement compiles each trigger and each foreign-key action one time
+/// (see `translate::subprogram_cache`), and the program can fire itself
+/// before it has finished compiling.
 #[derive(Debug, Clone)]
 pub enum Subprogram {
     /// A finished trigger or foreign-key action program.
     PreparedProgram(Arc<PreparedProgram>),
-    /// A recursive foreign-key action program that is still being compiled.
+    /// A trigger or foreign-key action program that is still being compiled.
+    /// The call is in that program, or in a program that it calls.
     ///
     /// Example: `t(id PRIMARY KEY, parent REFERENCES t(id) ON DELETE CASCADE)`.
     /// The action that deletes child rows from `t` can itself delete more rows
@@ -47,18 +48,20 @@ pub enum Subprogram {
 }
 
 impl Subprogram {
-    /// Return the finished program that `Insn::Program` should run.
+    /// The finished program that `Insn::Program` runs.
     ///
-    /// `Pending` must have been filled during compilation before execution
-    /// reaches the instruction. If it has not been filled, compilation emitted
-    /// a recursive foreign-key action call without connecting it to the
-    /// finished action program.
+    /// The compilation fills the slot of a `Pending` call when the program
+    /// finishes, and the call that it emits after that keeps the program
+    /// alive. A call can have no program only if a compilation path ignores
+    /// an error and continues, and no path does that at this time. Because no
+    /// type makes sure of this, such a call gives an error and not a panic.
     pub(super) fn prepared_program(&self) -> crate::Result<Arc<PreparedProgram>> {
         match self {
             Self::PreparedProgram(program) => Ok(program.clone()),
-            Self::Pending(program) => program.get().and_then(Weak::upgrade).ok_or_else(|| {
+            Self::Pending(slot) => slot.get().and_then(Weak::upgrade).ok_or_else(|| {
                 crate::LimboError::InternalError(
-                    "recursive foreign-key action subprogram was not resolved".into(),
+                    "a trigger or foreign key action program in compilation was not resolved"
+                        .into(),
                 )
             }),
         }
@@ -2910,8 +2913,8 @@ impl Insn {
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,
-            // A recursive foreign-key action is treated as writable while it's still being
-            // compiled; only fully-prepared subprograms can declare themselves read-only.
+            // A trigger or foreign-key action program in compilation is treated as
+            // writable. Only a finished program can declare itself read-only.
             Self::Program { program, .. } => match program {
                 Subprogram::PreparedProgram(p) => p.is_readonly(),
                 Subprogram::Pending(_) => false,

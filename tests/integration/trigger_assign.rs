@@ -1128,3 +1128,44 @@ fn upsert_update_trigger_sets_custom_type_column() {
     assert_eq!(rows(&conn, "SELECT name FROM log"), ["'X'"]);
     assert_eq!(rows(&conn, "SELECT a, name, n FROM t"), ["1|'Y2'|2"]);
 }
+
+/// A statement compiles each trigger program one time, and calls it from each
+/// place that fires the trigger. Here the statement compiles tr_u inside the
+/// compilation of tr_t, so tr_u calls the program of tr_t while that program
+/// is in compilation. Later, tr_t_after runs tr_u, and tr_t is not in the
+/// frames, so tr_t runs from that call and its assignment writes column b.
+/// That call must give the register of b, although no command of tr_t reads
+/// NEW.b.
+#[test]
+fn assignment_runs_from_call_made_while_program_compiles() {
+    for mvcc in [false, true] {
+        let db = open(mvcc);
+        let conn = db.connect_limbo();
+        conn.execute(
+            "CREATE TABLE t(a, b);
+             CREATE TABLE u(a);
+             CREATE TRIGGER tr_t BEFORE INSERT ON t BEGIN
+               INSERT INTO u VALUES (NEW.a);
+               SELECT test_assign('b', NEW.a * 10);
+             END;
+             CREATE TRIGGER tr_u AFTER INSERT ON u BEGIN
+               INSERT INTO t(a) VALUES (NEW.a + 1);
+             END;
+             CREATE TRIGGER tr_t_after AFTER INSERT ON t BEGIN
+               INSERT INTO u VALUES (NEW.a + 100);
+             END;
+             INSERT INTO t(a) VALUES (1);",
+        )
+        .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT a, b FROM t ORDER BY a"),
+            ["1|10", "2|NULL", "102|1020"],
+            "mvcc: {mvcc}"
+        );
+        assert_eq!(
+            rows(&conn, "SELECT a FROM u ORDER BY a"),
+            ["1", "101", "102", "102"],
+            "mvcc: {mvcc}"
+        );
+    }
+}

@@ -2997,3 +2997,42 @@ fn create_table_if_not_exists_of_existing_table_refuses_read_only() {
         assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
     }
 }
+
+/// A trigger that a foreign key action fires compiles as the superuser, as
+/// the action does. In PostgreSQL, the action runs as the owner of the table,
+/// here a superuser. The UPDATE fires the trigger as the role for row 1, and
+/// from the action for row 2. Thus the statement needs a program for each,
+/// and the trigger of row 2 sees all the rows of docs. PostgreSQL 16 gives
+/// the same rows.
+#[cfg(feature = "test_assign")]
+#[test]
+fn trigger_that_a_foreign_key_action_fires_ignores_row_security() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute(
+        "CREATE ROLE fk_trigger_role;
+         CREATE TABLE docs (id int PRIMARY KEY, owner text);
+         INSERT INTO docs VALUES (1, 'fk_trigger_role'), (2, 'other'), (3, 'other');
+         ALTER TABLE docs ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY own ON docs FOR SELECT USING (owner = current_user);
+         GRANT SELECT ON docs TO fk_trigger_role;
+         CREATE TABLE tree (id int PRIMARY KEY, parent int REFERENCES tree (id) ON UPDATE CASCADE, seen int);
+         GRANT SELECT, UPDATE ON tree TO fk_trigger_role;
+         CREATE TRIGGER tree_seen BEFORE UPDATE ON tree FOR EACH ROW
+             EXECUTE FUNCTION test_assign('seen', '(SELECT count(*) FROM docs)');
+         INSERT INTO tree VALUES (1, NULL, 0), (2, 1, 0);
+         SET ROLE fk_trigger_role;
+         UPDATE tree SET id = 10 WHERE id = 1;
+         RESET ROLE;",
+    )
+    .unwrap();
+    let mut stmt = conn
+        .prepare("SELECT id, parent, seen FROM tree ORDER BY id")
+        .unwrap();
+    assert_eq!(
+        stmt.run_collect_rows().unwrap(),
+        vec![
+            vec![Value::from_i64(2), Value::from_i64(10), Value::from_i64(3)],
+            vec![Value::from_i64(10), Value::Null, Value::from_i64(1)],
+        ]
+    );
+}

@@ -6199,9 +6199,10 @@ pub fn op_program(
             OpProgramState::Start => {
                 // A trigger does not fire while its own program executes. SQLite
                 // does the same when recursive triggers are off (the P5 operand of
-                // OP_Program). The compiler skips a trigger that fires inside its
-                // own compilation. But a foreign key action program that calls
-                // itself can call the trigger again when it executes.
+                // OP_Program). The compiler skips only a call in the program of
+                // the trigger itself (see fire_trigger). It keeps the other calls,
+                // because a statement compiles each trigger program one time and
+                // calls it from each place that fires the trigger.
                 if let Some(trigger) = &subprogram.trigger {
                     if state
                         .trigger_frames
@@ -6214,8 +6215,10 @@ pub fn op_program(
                     }
                 }
                 // The compiler stops at the same depth. But a foreign key action
-                // that cascades to its own table executes one program for each
-                // level of the cascade, with no compilation.
+                // that starts itself again, such as a cascade on a table that
+                // references itself, calls its own program. That program then
+                // executes again at each level, with no compilation. Thus the
+                // limit must also be tested here.
                 if state.subprogram_depth >= crate::vdbe::MAX_TRIGGER_DEPTH {
                     return Err(
                         LimboError::SqlError(crate::vdbe::TRIGGER_DEPTH_ERROR.to_string()).into(),
