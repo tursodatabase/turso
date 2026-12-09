@@ -1047,6 +1047,14 @@ pub struct SequenceInnerTxState {
         crate::mvcc::database::TxID,
         crate::translate::emitter::TransactionMode,
     )>,
+    /// The pc of the `SequenceBeginInnerTx` that opened the inner tx. A retry
+    /// after a conflict in the inner tx starts again there.
+    pub retry_pc: InsnReference,
+    /// The cursors that `OpenWrite` opened while the inner tx was pending. A
+    /// retry closes them: they read and write in the inner tx that the retry
+    /// rolls back, and `OpenWrite` would use them again instead of opening new
+    /// cursors in the new inner tx.
+    pub cursors: Vec<usize>,
 }
 
 /// What a write statement's activity is measured against to tell whether it
@@ -3470,6 +3478,11 @@ impl Program {
         pager: &Arc<Pager>,
         err: LimboError,
     ) -> Option<ProgramStep> {
+        if matches!(err, LimboError::WriteWriteConflict)
+            && self.retry_sequence_inner_tx(state, connection)
+        {
+            return None;
+        }
         match err.into_structured_constraint() {
             LimboError::Busy => Some(ProgramStep::Busy),
             LimboError::BusySnapshot
@@ -3495,6 +3508,69 @@ impl Program {
                 Some(ProgramStep::Error(err.into()))
             }
         }
+    }
+
+    /// Starts the sequence operation of the pending inner tx of `state` again,
+    /// after a write in that inner tx failed with a write-write conflict.
+    /// Another connection changed the sequence after the inner tx started, so
+    /// a new inner tx sees the change. `op_sequence_commit_inner_tx` does the
+    /// same after a conflict at the commit of the inner tx, and both use one
+    /// retry budget.
+    ///
+    /// Returns false if there is no pending inner tx or the retry budget is
+    /// used up. The statement then fails, and `abort` rolls back the outer tx
+    /// too, as before.
+    #[cold]
+    #[inline(never)]
+    fn retry_sequence_inner_tx(
+        &self,
+        state: &mut ProgramState,
+        connection: &Arc<Connection>,
+    ) -> bool {
+        let Some(pending) = state.sequence_inner_tx_pending.as_ref() else {
+            return false;
+        };
+        if state.sequence_inner_retry_count >= execute::SEQUENCE_INNER_TX_RETRY_BUDGET {
+            state.sequence_inner_retry_count = 0;
+            return false;
+        }
+        let Ok(pager) = connection.get_pager_from_database_index(&pending.db) else {
+            return false;
+        };
+        let pending = state
+            .sequence_inner_tx_pending
+            .take()
+            .expect("checked above");
+        let mv_store = connection
+            .mv_store_for_db(pending.db)
+            .expect("a sequence inner tx exists only in MVCC mode");
+        turso_assert!(
+            connection
+                .get_mv_tx_for_db(pending.db)
+                .map(|(tx_id, _)| tx_id)
+                == Some(pending.inner_tx_id),
+            "a pending sequence inner tx must be the current tx of the connection"
+        );
+        if mv_store.is_tx_rollbackable(pending.inner_tx_id) {
+            mv_store.rollback_tx(pending.inner_tx_id, pager, connection, pending.db);
+        }
+        connection.set_mv_tx_for_db(pending.db, pending.saved_outer);
+        for cursor_id in pending.cursors {
+            state.cursors[cursor_id] = None;
+            state.cursor_databases[cursor_id] = None;
+            if let Some(deferred_seek) = state.deferred_seeks.get_mut(cursor_id) {
+                deferred_seek.take();
+            }
+        }
+        // The instruction that failed may have kept partial state. It runs
+        // again from the start after the retry.
+        state.active_op_state.clear();
+        state.sequence_inner_retry_count += 1;
+        connection
+            .sequence_inner_retries
+            .fetch_add(1, Ordering::Relaxed);
+        state.pc = pending.retry_pc;
+        true
     }
 
     /// Apply and consume the transaction change log, resetting the resumable

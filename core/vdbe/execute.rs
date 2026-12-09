@@ -13816,6 +13816,9 @@ pub fn op_open_write(
                 .replace(cursor.into_cursor());
         }
     }
+    if let Some(pending) = state.sequence_inner_tx_pending.as_mut() {
+        pending.cursors.push(*cursor_id);
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }
@@ -14780,8 +14783,9 @@ fn decode_saved_outer_mv_tx(
 /// `sequence_inner_retry_count`; the count resets on the first
 /// successful commit. Higher than typical contention windows but
 /// bounded so a structurally-degenerate conflict pattern surfaces as
-/// Busy rather than spinning forever.
-const SEQUENCE_INNER_TX_RETRY_BUDGET: u32 = 100;
+/// Busy rather than spinning forever. A write-write conflict at a write in
+/// the inner tx uses the same budget (see `Program::retry_sequence_inner_tx`).
+pub(crate) const SEQUENCE_INNER_TX_RETRY_BUDGET: u32 = 100;
 
 /// Begin the autonomous inner tx for a sequence RMW. Single-step. See
 /// `Insn::SequenceBeginInnerTx` doc for full semantics.
@@ -14873,6 +14877,8 @@ pub fn op_sequence_begin_inner_tx(
         db: *db,
         inner_tx_id,
         saved_outer: outer_tx,
+        retry_pc: state.pc,
+        cursors: Vec::new(),
     });
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
