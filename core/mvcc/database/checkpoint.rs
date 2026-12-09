@@ -2205,7 +2205,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 
     fn gc_checkpointed_table_versions(&mut self) -> Option<IOCompletions> {
-        // Keep empty SkipMap slots; Truncate Finalize `_and_slots` unlinks them later.
+        // Keep empty SkipMap slots; Finalize unlinks them later.
         let ckpt_max = self.durable_txid_max_new;
         // Includes pager/WAL-pinned readers not yet in `txs` (begin-tx publish window).
         let min_reader_mark = self.gc_floor_reader_mark();
@@ -2286,7 +2286,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 
     fn gc_checkpointed_index_versions(&mut self) -> Option<IOCompletions> {
-        // Same as table GC: keep empty SkipMap slots; Truncate Finalize unlinks later.
+        // Same as table GC: keep empty SkipMap slots; Finalize unlinks them later.
         let ckpt_max = self.durable_txid_max_new;
         let min_reader_mark = self.gc_floor_reader_mark();
         let materialized_frame = WalPos::from_pair(self.pager.wal_pos());

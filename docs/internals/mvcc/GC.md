@@ -57,9 +57,6 @@ read the chain registered in `txs` before taking the chain read lock, so the
 recheck sees it. A reader that begins later reads the chain only after GC
 releases the lock. The recheck does not take the clock (see Lock order).
 
-Truncate Finalize still reclaims last currents: the blocking write lock waits
-out open MVCC txs, so LWM is `MAX` for that pass.
-
 ## Materialization stamps
 
 Stamps are **not** applied when a row is handed to the pager. They run in
