@@ -31,3 +31,10 @@ expect {
     {{repeat:1:{}}{1,2},{3,4}}
 }
 
+test a-cast-to-float8-array-prints-floats-as-float8 {
+    SELECT ARRAY[1,2]::float8[], ARRAY[1,2]::float4[];
+}
+expect {
+    {1,2}|{1,2}
+}
+

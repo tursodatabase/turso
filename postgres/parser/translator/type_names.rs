@@ -227,8 +227,8 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         // The dialect applies the casts to these types, and tells them apart
         // by their PostgreSQL names. An array keeps the SQLite name of its
         // element type, which is the name core's arrays know.
-        ("REAL" | "FLOAT4", false) => "float4",
-        ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
+        ("REAL" | "FLOAT4", _) => "float4",
+        ("DOUBLE PRECISION" | "FLOAT8", _) => "float8",
         ("TEXT", false) => "text",
         ("UUID", _) => "uuid",
         ("MACADDR", false) => "macaddr",
@@ -242,7 +242,6 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
         ("NUMERIC" | "DECIMAL", _) => "numeric",
-        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -264,8 +263,8 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("BPCHAR", _) => "bpchar",
         ("CHAR", false) => "char",
         ("TEXT", _) => "TEXT",
-        ("BYTEA", false) => "bytea",
-        ("BYTEA" | "BLOB", _) => "BLOB",
+        ("BYTEA", _) => "bytea",
+        ("BLOB", _) => "BLOB",
         _ => pg_type,
     };
 
