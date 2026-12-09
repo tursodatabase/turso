@@ -9641,18 +9641,9 @@ fn check_transaction_options(
         );
         match def.defname.as_str() {
             "transaction_isolation" => {
-                let level = match def.arg.as_ref().and_then(|n| n.node.as_ref()) {
-                    Some(pg_query::protobuf::node::Node::AConst(pg_query::protobuf::AConst {
-                        val: Some(pg_query::protobuf::a_const::Val::Sval(s)),
-                        ..
-                    })) => s.sval.as_str(),
-                    _ => {
-                        return Err(ParseError::not_supported(
-                            "this transaction isolation level",
-                        ))
-                    }
-                };
-                if check_isolation_level(level).is_err() {
+                let level = isolation_option_level(def)
+                    .ok_or_else(|| ParseError::not_supported("this transaction isolation level"))?;
+                if check_isolation_level(&level).is_err() {
                     return Err(ParseError::not_supported(format!(
                         "ISOLATION LEVEL {} (Turso transactions are snapshot isolation, \
                          i.e. REPEATABLE READ)",
@@ -9746,18 +9737,11 @@ pub fn check_enum_labels(parse_result: &ParseResult) -> Result<(), ParseError> {
 }
 
 pub fn check_set_transaction(parse_result: &ParseResult) -> Result<bool, ParseError> {
-    use pg_query::{protobuf::VariableSetKind, NodeRef};
-
-    match parse_result.protobuf.nodes().first().map(|node| &node.0) {
-        Some(NodeRef::VariableSetStmt(stmt))
-            if stmt.kind == VariableSetKind::VarSetMulti as i32
-                && stmt.name.eq_ignore_ascii_case("transaction") =>
-        {
-            check_transaction_options(&stmt.args, true)?;
-            Ok(true)
-        }
-        _ => Ok(false),
-    }
+    let Some(options) = set_transaction_options(parse_result) else {
+        return Ok(false);
+    };
+    check_transaction_options(options, true)?;
+    Ok(true)
 }
 
 /// Whether PostgreSQL takes a snapshot to run the statement, which is what
@@ -9783,45 +9767,64 @@ pub fn execution_takes_snapshot(parse_result: &ParseResult) -> bool {
 /// ONLY, Some(false) for READ WRITE, None when the statement is not SET
 /// TRANSACTION or names no access mode.
 pub fn set_transaction_access_mode(parse_result: &ParseResult) -> Option<bool> {
-    use pg_query::{protobuf::VariableSetKind, NodeRef};
+    last_access_mode_option(set_transaction_options(parse_result)?)
+}
 
-    let nodes = parse_result.protobuf.nodes();
-    let Some(NodeRef::VariableSetStmt(stmt)) = nodes.first().map(|n| &n.0) else {
+/// The options of a SET TRANSACTION statement, or None when the statement is
+/// not SET TRANSACTION.
+fn set_transaction_options(parse_result: &ParseResult) -> Option<&[pg_query::protobuf::Node]> {
+    use pg_query::protobuf::{node::Node, VariableSetKind};
+
+    let Node::VariableSetStmt(stmt) = crate::first_statement(parse_result)? else {
         return None;
     };
-    if stmt.kind != VariableSetKind::VarSetMulti as i32
-        || !stmt.name.eq_ignore_ascii_case("transaction")
-    {
-        return None;
-    }
-    last_access_mode_option(&stmt.args)
+    (stmt.kind == VariableSetKind::VarSetMulti as i32
+        && stmt.name.eq_ignore_ascii_case("transaction"))
+    .then_some(stmt.args.as_slice())
 }
 
 /// The access mode set by a list of transaction options: Some(true) for READ
 /// ONLY, Some(false) for READ WRITE, None when no access-mode option appears.
-/// PostgreSQL applies the LAST access-mode option when multiple are given,
-/// e.g. BEGIN READ ONLY, READ WRITE is READ WRITE.
 fn last_access_mode_option(options: &[pg_query::protobuf::Node]) -> Option<bool> {
+    last_transaction_option(options, "transaction_read_only", |def| {
+        Some(!matches!(
+            def.arg.as_ref().and_then(|n| n.node.as_ref()),
+            Some(pg_query::protobuf::node::Node::AConst(pg_query::protobuf::AConst {
+                val: Some(pg_query::protobuf::a_const::Val::Ival(i)),
+                ..
+            })) if i.ival == 0
+        ))
+    })
+}
+
+/// The value of the last option called `name` in a list of transaction options.
+/// PostgreSQL applies the options in order, so the last one wins: BEGIN READ
+/// ONLY, READ WRITE is READ WRITE.
+fn last_transaction_option<T>(
+    options: &[pg_query::protobuf::Node],
+    name: &str,
+    value: impl Fn(&pg_query::protobuf::DefElem) -> Option<T>,
+) -> Option<T> {
     use pg_query::protobuf::node::Node;
 
     options
         .iter()
-        .filter_map(|opt| {
-            let Node::DefElem(def) = opt.node.as_ref()? else {
-                return None;
-            };
-            if def.defname != "transaction_read_only" {
-                return None;
-            }
-            Some(!matches!(
-                def.arg.as_ref().and_then(|n| n.node.as_ref()),
-                Some(Node::AConst(pg_query::protobuf::AConst {
-                    val: Some(pg_query::protobuf::a_const::Val::Ival(i)),
-                    ..
-                })) if i.ival == 0
-            ))
+        .filter_map(|opt| match opt.node.as_ref()? {
+            Node::DefElem(def) if def.defname == name => value(def),
+            _ => None,
         })
         .next_back()
+}
+
+/// The level that a `transaction_isolation` option names, in lowercase.
+fn isolation_option_level(def: &pg_query::protobuf::DefElem) -> Option<String> {
+    match def.arg.as_ref().and_then(|n| n.node.as_ref()) {
+        Some(pg_query::protobuf::node::Node::AConst(pg_query::protobuf::AConst {
+            val: Some(pg_query::protobuf::a_const::Val::Sval(s)),
+            ..
+        })) => Some(s.sval.to_lowercase()),
+        _ => None,
+    }
 }
 
 /// The byte offset of the table name in a CREATE TABLE statement that names
