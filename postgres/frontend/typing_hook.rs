@@ -49,17 +49,6 @@ pub(crate) fn type_expr(
     Ok(())
 }
 
-/// The type of `expr`, which [type_expr] saw, when the typer types all of it.
-/// The typer keeps the typed nodes in `expr`.
-pub(crate) fn type_of(
-    expr: &ast::Expr,
-    context: &dyn ast::TypingContext,
-) -> Option<ast::DialectType> {
-    turso_pg_typing::type_expr(expr, &RegisteredNames, context)
-        .ok()
-        .map(|(_, ty)| ty)
-}
-
 /// The type that a column declared as `name` has: the built-in type that
 /// tursopg registers under that name.
 pub(crate) fn declared_type(name: &str) -> Option<ast::DialectType> {

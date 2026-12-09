@@ -99,11 +99,7 @@ impl DialectTyping for SqliteDialect {
         Ok(())
     }
 
-    fn type_of(
-        &self,
-        _expr: &ast::Expr,
-        _context: &dyn ast::TypingContext,
-    ) -> Option<ast::DialectType> {
+    fn boolean(&self) -> Option<ast::DialectType> {
         None
     }
 

@@ -323,11 +323,7 @@ impl DialectTyping for TestDialect {
         Ok(())
     }
 
-    fn type_of(
-        &self,
-        _expr: &turso_core::ast::Expr,
-        _context: &dyn turso_core::ast::TypingContext,
-    ) -> Option<turso_core::ast::DialectType> {
+    fn boolean(&self) -> Option<turso_core::ast::DialectType> {
         None
     }
 

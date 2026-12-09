@@ -85,11 +85,7 @@ impl DialectTyping for DialectThatCannotParse {
         Ok(())
     }
 
-    fn type_of(
-        &self,
-        _expr: &crate::ast::Expr,
-        _context: &dyn crate::ast::TypingContext,
-    ) -> Option<crate::ast::DialectType> {
+    fn boolean(&self) -> Option<crate::ast::DialectType> {
         None
     }
 

@@ -17,14 +17,10 @@ pub trait DialectTyping {
     /// them.
     fn type_expr(&self, expr: &mut ast::Expr, context: &dyn ast::TypingContext) -> Result<()>;
 
-    /// The type of `expr`, which `type_expr` saw, when the dialect types all
-    /// of it, or None. The engine calls it for a node that holds typed nodes
-    /// and keeps no type of its own, such as IS NULL of a typed call.
-    fn type_of(
-        &self,
-        expr: &ast::Expr,
-        context: &dyn ast::TypingContext,
-    ) -> Option<ast::DialectType>;
+    /// The type of IS NULL, IS NOT NULL, NOT, AND and OR, whatever their
+    /// arguments are, or None. In PostgreSQL it is boolean: exprType gives
+    /// BOOLOID for a NullTest and a BoolExpr.
+    fn boolean(&self) -> Option<ast::DialectType>;
 
     /// What the engine knows of `function` (its pg_proc row in PostgreSQL).
     /// The engine calls it only with functions of typed calls that this
