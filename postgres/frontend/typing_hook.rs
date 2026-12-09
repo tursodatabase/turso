@@ -1,7 +1,8 @@
 //! `DialectTyping::type_expr` for PostgreSQL.
 
 use turso_core::{ast, walk_expr_mut, Result, WalkControl};
-use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow};
+use turso_pg_parser::sqlstate::SQLSTATE_DATATYPE_MISMATCH;
+use turso_pg_typing::{Builtins, CastRow, Catalog, FunctionRow, OperatorRow, TypeError};
 
 use crate::catalog::TypingMode;
 
@@ -24,12 +25,15 @@ pub(crate) fn type_expr(
             *expr = typed;
             return Ok(());
         }
-        Err(reason) if typing == TypingMode::Strict => {
+        Err(TypeError::Unsupported(reason)) if typing == TypingMode::Strict => {
             return Err(crate::error::not_supported(format_args!(
                 "an expression that the PostgreSQL typer can't type ({reason:?})"
             )));
         }
-        Err(_) => {}
+        Err(TypeError::Unsupported(_)) => {}
+        Err(TypeError::NotBoolean { construct, found }) => {
+            return Err(not_boolean(construct, found));
+        }
     }
     // FIXME(pg-catalog): the parts that the typer can't type fall back to the
     // hand-written rules (read_literal_operands, check_custom_types,
@@ -43,10 +47,24 @@ pub(crate) fn type_expr(
                 *node = typed;
                 Ok(WalkControl::SkipChildren)
             }
-            _ => Ok(WalkControl::Continue),
+            Ok(_) | Err(TypeError::Unsupported(_)) => Ok(WalkControl::Continue),
+            Err(TypeError::NotBoolean { construct, found }) => Err(not_boolean(construct, found)),
         }
     })?;
     Ok(())
+}
+
+/// The 42804 error of coerce_to_boolean (parse_coerce.c): an argument of
+/// `construct` has type `found`, which PostgreSQL can't convert to boolean.
+fn not_boolean(construct: &str, found: ast::DialectType) -> turso_core::LimboError {
+    crate::error::sqlstate_error(
+        SQLSTATE_DATATYPE_MISMATCH,
+        format!(
+            "argument of {construct} must be type boolean, not type {}",
+            crate::functions::format_type(i64::from(found.id.0), None)
+        ),
+        None,
+    )
 }
 
 /// The type of the bound expression `expr` by the PostgreSQL 18 rules

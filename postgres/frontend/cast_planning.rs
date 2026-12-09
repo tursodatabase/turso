@@ -278,6 +278,13 @@ fn default_type_mismatch(column_name: &str, column_type: &str, default_type: &st
 /// `construct`, such as CHECK, or an argument of `construct`, such as NOT.
 /// `domain` gives the name of the domain that is the type of `condition`, if it
 /// is one.
+///
+/// FIXME(pg-catalog): The typer applies the same rule (coerce_to_boolean in
+/// parse_coerce.c) with the pg_cast rows, in `Typer::boolean`, and it runs
+/// first: a CHECK is typed when it is bound. So this function decides only
+/// the arguments that the typer can't type, such as domains, enums, arrays,
+/// NULL and string constants. When the typer types these, `Typer::boolean`
+/// replaces this function and the CASTS table it reads.
 pub(crate) fn check_condition_type(
     construct: &str,
     condition: &ast::Expr,

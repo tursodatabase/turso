@@ -335,14 +335,15 @@ fn strict_typing_runs_null_tests_and_bool_exprs() {
             .execute(sql)
             .unwrap_or_else(|error| panic!("{sql}: {error}"));
     }
-    // NOT of an integer is not boolean, so the typer doesn't type it.
+    // pg_cast can't convert an integer to boolean, so NOT of an integer
+    // raises 42804.
     let error = strict.execute("SELECT NOT n FROM t").unwrap_err();
-    assert!(error.to_string().contains("NotBoolean"), "{error}");
+    assert_eq!(error.sqlstate, "42804", "{error:?}");
 }
 
 /// IS TRUE, IS FALSE and IS UNKNOWN (BooleanTest) take a boolean argument,
-/// so both typing modes refuse them for an integer. IS NOT DISTINCT FROM
-/// NULL takes any argument.
+/// so both typing modes raise 42804 for an integer, as PostgreSQL does. IS
+/// NOT DISTINCT FROM NULL takes any argument.
 #[test]
 fn a_boolean_test_takes_a_boolean() {
     let strict = connect_with(TypingMode::Strict);
@@ -360,7 +361,7 @@ fn a_boolean_test_takes_a_boolean() {
         }
         for sql in ["SELECT n IS UNKNOWN FROM t", "SELECT n IS NOT TRUE FROM t"] {
             let error = conn.execute(sql).expect_err(sql);
-            assert_eq!(error.sqlstate, "0A000", "{sql}: {error:?}");
+            assert_eq!(error.sqlstate, "42804", "{sql}: {error:?}");
         }
     }
     fallback
