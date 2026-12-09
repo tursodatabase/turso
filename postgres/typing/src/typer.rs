@@ -2,6 +2,27 @@ use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingCon
 
 use crate::catalog::Catalog;
 
+/// Why the typer gives no type to an expression.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeError {
+    /// The typer lacks the PostgreSQL rule.
+    Unsupported(Unsupported),
+    /// PostgreSQL raises 42804 (datatype_mismatch): an argument of
+    /// `construct` (such as "AND" or "IS TRUE") has type `found`, which no
+    /// implicit or assignment cast of pg_cast converts to boolean
+    /// (coerce_to_boolean in parse_coerce.c).
+    NotBoolean {
+        construct: &'static str,
+        found: DialectType,
+    },
+}
+
+impl From<Unsupported> for TypeError {
+    fn from(reason: Unsupported) -> Self {
+        TypeError::Unsupported(reason)
+    }
+}
+
 /// Why the typer didn't type an expression: it lacks a PostgreSQL rule. It
 /// never means PostgreSQL rejects the expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,10 +47,6 @@ pub enum Unsupported {
     Cast,
     /// The engine can't run the function PostgreSQL picked.
     NotImplemented,
-    /// An argument of NOT, AND, OR or a boolean test (such as IS TRUE) whose
-    /// type is not boolean. PostgreSQL then tries an implicit cast to boolean
-    /// (coerce_to_boolean in parse_coerce.c); the typer doesn't yet.
-    NotBoolean,
 }
 
 /// Types the bound expression `expr` by the PostgreSQL 18 rules (transformExpr
@@ -40,7 +57,7 @@ pub fn type_expr(
     expr: &ast::Expr,
     catalog: &dyn Catalog,
     context: &dyn TypingContext,
-) -> Result<(ast::Expr, DialectType), Unsupported> {
+) -> Result<(ast::Expr, DialectType), TypeError> {
     let typer = Typer { catalog, context };
     typer.typed(expr)
 }
@@ -97,7 +114,7 @@ struct Typer<'a> {
 }
 
 impl Typer<'_> {
-    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), Unsupported> {
+    fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), TypeError> {
         match expr {
             // A node that the typer wrote keeps its type.
             ast::Expr::TypedConst { .. } | ast::Expr::TypedCall { .. } => {
@@ -188,7 +205,7 @@ impl Typer<'_> {
                 not,
                 value,
             } => {
-                let operand = self.boolean(operand)?;
+                let operand = self.boolean(operand, boolean_test_name(*not, *value))?;
                 let expr = ast::Expr::BooleanTest {
                     expr: Box::new(operand),
                     not: *not,
@@ -200,13 +217,18 @@ impl Typer<'_> {
             // engine's AND, OR and NOT give the same three-valued result for
             // the values true (1), false (0) and NULL.
             ast::Expr::Binary(left, op @ (ast::Operator::And | ast::Operator::Or), right) => {
-                let left = self.boolean(left)?;
-                let right = self.boolean(right)?;
+                let construct = if *op == ast::Operator::And {
+                    "AND"
+                } else {
+                    "OR"
+                };
+                let left = self.boolean(left, construct)?;
+                let right = self.boolean(right, construct)?;
                 let expr = ast::Expr::Binary(Box::new(left), *op, Box::new(right));
                 Ok(self.with_type(expr))
             }
             ast::Expr::Unary(ast::UnaryOperator::Not, operand) => {
-                let operand = self.boolean(operand)?;
+                let operand = self.boolean(operand, "NOT")?;
                 let expr = ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(operand));
                 Ok(self.with_type(expr))
             }
@@ -233,7 +255,7 @@ impl Typer<'_> {
                 // that keeps the `=` function (DistinctExpr.opfuncid), and
                 // teach the optimizer to read that node as it reads IS.
                 if self.catalog.comparison(equals.oid) != Some(ast::Operator::Equals) {
-                    return Err(Unsupported::NotImplemented);
+                    return Err(Unsupported::NotImplemented.into());
                 }
                 let expr = ast::Expr::Binary(Box::new(left), *op, Box::new(right));
                 Ok(self.with_type(expr))
@@ -242,12 +264,12 @@ impl Typer<'_> {
                 let name = binary_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
                 let left = self.typed(left)?;
                 let right = self.typed(right)?;
-                self.operator(name, Some(left), right)
+                Ok(self.operator(name, Some(left), right)?)
             }
             ast::Expr::Unary(op, operand) => {
                 let name = prefix_operator_name(op).ok_or_else(|| Unsupported::Node(op.into()))?;
                 let operand = self.typed(operand)?;
-                self.operator(name, None, operand)
+                Ok(self.operator(name, None, operand)?)
             }
             ast::Expr::Cast {
                 expr: operand,
@@ -255,10 +277,10 @@ impl Typer<'_> {
             } => {
                 let target = self.named_type(type_name)?;
                 let operand = self.typed(operand)?;
-                self.cast(operand, target)
+                Ok(self.cast(operand, target)?)
             }
-            ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into())),
-            _ => Err(Unsupported::Node(expr.into())),
+            ast::Expr::Literal(literal) => Err(Unsupported::Node(literal.into()).into()),
+            _ => Err(Unsupported::Node(expr.into()).into()),
         }
     }
 
@@ -291,12 +313,30 @@ impl Typer<'_> {
 
     /// `expr` typed as an argument of a BoolExpr or a BooleanTest, which must
     /// be boolean.
-    fn boolean(&self, expr: &ast::Expr) -> Result<ast::Expr, Unsupported> {
+    fn boolean(&self, expr: &ast::Expr, construct: &'static str) -> Result<ast::Expr, TypeError> {
         let (expr, ty) = self.typed(expr)?;
-        if ty.id != self.builtin("bool")?.id {
-            return Err(Unsupported::NotBoolean);
+        let boolean = self.builtin("bool")?;
+        if ty.id == boolean.id {
+            return Ok(expr);
         }
-        Ok(expr)
+        let castable = self
+            .catalog
+            .cast(ty.id.0, boolean.id.0)
+            .is_some_and(|row| matches!(row.context, 'i' | 'a'));
+        if !castable {
+            return Err(TypeError::NotBoolean {
+                construct,
+                found: ty,
+            });
+        }
+        Ok(coerce(
+            expr,
+            ty,
+            boolean,
+            Coercion::Assignment,
+            self.catalog,
+            self.context,
+        )?)
     }
 
     /// A CAST of `operand` to `target`.
@@ -335,6 +375,18 @@ impl Typer<'_> {
 
     fn builtin(&self, name: &str) -> Result<DialectType, Unsupported> {
         type_named(name, self.catalog).ok_or(Unsupported::TypeName)
+    }
+}
+
+/// The name of a boolean test as PostgreSQL writes it in an error.
+fn boolean_test_name(not: bool, value: ast::TruthValue) -> &'static str {
+    match (not, value) {
+        (false, ast::TruthValue::True) => "IS TRUE",
+        (true, ast::TruthValue::True) => "IS NOT TRUE",
+        (false, ast::TruthValue::False) => "IS FALSE",
+        (true, ast::TruthValue::False) => "IS NOT FALSE",
+        (false, ast::TruthValue::Unknown) => "IS UNKNOWN",
+        (true, ast::TruthValue::Unknown) => "IS NOT UNKNOWN",
     }
 }
 

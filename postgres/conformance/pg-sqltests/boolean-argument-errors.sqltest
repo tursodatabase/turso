@@ -1,0 +1,62 @@
+# NOT, AND, OR and the boolean tests convert a non-boolean argument to
+# boolean with an implicit or assignment cast, or raise 42804
+# (coerce_to_boolean in parse_coerce.c). pg_cast has no such cast from an
+# integer or text.
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE t (n int4, s int2, b int8, x text, v boolean);
+    INSERT INTO t VALUES (1, 1, 1, 'a', true);
+}
+
+@setup tables
+test and-of-an-integer {
+    SELECT n AND v FROM t;
+}
+expect error {argument of AND must be type boolean, not type integer}
+
+@setup tables
+test or-of-a-smallint {
+    SELECT v OR s FROM t;
+}
+expect error {argument of OR must be type boolean, not type smallint}
+
+@setup tables
+test not-of-a-bigint {
+    SELECT NOT b FROM t;
+}
+expect error {argument of NOT must be type boolean, not type bigint}
+
+@setup tables
+test and-of-text {
+    SELECT x AND v FROM t;
+}
+expect error {argument of AND must be type boolean, not type text}
+
+@setup tables
+test is-true-of-an-integer {
+    SELECT n IS TRUE FROM t;
+}
+expect error {argument of IS TRUE must be type boolean, not type integer}
+
+@setup tables
+test is-not-unknown-of-an-integer {
+    SELECT n IS NOT UNKNOWN FROM t;
+}
+expect error {argument of IS NOT UNKNOWN must be type boolean, not type integer}
+
+@setup tables
+test non-boolean-argument-in-where {
+    SELECT 1 FROM t WHERE n = 1 AND n;
+}
+expect error {argument of AND must be type boolean, not type integer}
+
+# IS NULL takes any type.
+@setup tables
+test is-null-of-an-integer {
+    SELECT n IS NULL, NOT (n IS NULL) AND v FROM t;
+}
+expect {
+    f|t
+}

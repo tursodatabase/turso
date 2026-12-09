@@ -4,7 +4,7 @@
 use turso_ast::{
     self as ast, DialectType, FunctionId, TableInternalId, TypeId, TypeMod, TypingContext,
 };
-use turso_pg_typing::{type_expr, Builtins, Unsupported};
+use turso_pg_typing::{type_expr, Builtins, TypeError, Unsupported};
 
 const INT2: u32 = 21;
 const INT4: u32 = 23;
@@ -92,10 +92,7 @@ fn call(function: FunctionId, args: Vec<ast::Expr>, id: u32) -> ast::Expr {
     }
 }
 
-fn typed(
-    expr: ast::Expr,
-    columns: &'static [u32],
-) -> Result<(ast::Expr, DialectType), Unsupported> {
+fn typed(expr: ast::Expr, columns: &'static [u32]) -> Result<(ast::Expr, DialectType), TypeError> {
     type_expr(&expr, &Builtins, &Engine(columns))
 }
 
@@ -162,7 +159,7 @@ fn a_function_that_the_engine_does_not_run_is_unsupported() {
     // int8pl is PostgreSQL's int8 + int8.
     assert_eq!(
         typed(plus(column(0), column(0)), &[INT8]),
-        Err(Unsupported::NotImplemented)
+        Err(TypeError::Unsupported(Unsupported::NotImplemented))
     );
 }
 
@@ -171,12 +168,15 @@ fn a_node_outside_the_rules_makes_the_whole_expression_unsupported() {
     let string = ast::Expr::Literal(ast::Literal::String("'1'".to_string()));
     assert_eq!(
         typed(plus(column(0), string), &[INT4]),
-        Err(Unsupported::Node("String"))
+        Err(TypeError::Unsupported(Unsupported::Node("String")))
     );
-    assert_eq!(typed(column(0), &[]), Err(Unsupported::ColumnType));
+    assert_eq!(
+        typed(column(0), &[]),
+        Err(TypeError::Unsupported(Unsupported::ColumnType))
+    );
     assert_eq!(
         typed(cast(number("1"), "bigint"), &[]),
-        Err(Unsupported::TypeName)
+        Err(TypeError::Unsupported(Unsupported::TypeName))
     );
 }
 
@@ -260,11 +260,17 @@ fn a_null_test_and_a_bool_expr_keep_their_nodes() {
     );
 }
 
-/// PostgreSQL casts a non-boolean argument of NOT to boolean, or raises an
-/// error. The typer doesn't cast yet.
+/// pg_cast has no implicit or assignment cast from int4 to boolean, so
+/// PostgreSQL raises 42804 for a NOT of an int4 (coerce_to_boolean).
 #[test]
-fn a_bool_expr_of_a_non_boolean_argument_is_unsupported() {
-    assert_eq!(typed(not(column(0)), &[INT4]), Err(Unsupported::NotBoolean));
+fn a_bool_expr_of_an_integer_is_not_boolean() {
+    assert_eq!(
+        typed(not(column(0)), &[INT4]),
+        Err(TypeError::NotBoolean {
+            construct: "NOT",
+            found: ty(INT4),
+        })
+    );
 }
 
 /// IS NOT DISTINCT FROM (the binary IS) of two integers runs the engine's
@@ -293,7 +299,10 @@ fn a_boolean_test_takes_a_boolean() {
     );
     assert_eq!(
         typed(test(ast::TruthValue::True), &[INT4]),
-        Err(Unsupported::NotBoolean)
+        Err(TypeError::NotBoolean {
+            construct: "IS TRUE",
+            found: ty(INT4),
+        })
     );
 }
 
