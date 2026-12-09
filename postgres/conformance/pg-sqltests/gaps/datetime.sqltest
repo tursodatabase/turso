@@ -392,8 +392,6 @@ test date-trunc-invalid-field {
 @sqlstate 22023
 expect error {}
 
-# to_char on a timestamp is refused.
-@compat-gap "function:to_char"
 test group-by-to-char-day {
     CREATE TABLE t (id int, created_at timestamptz, done boolean);
     INSERT INTO t VALUES (1, '2026-01-01 10:00Z', true), (2, '2026-01-01 23:30Z', false), (3, '2026-01-02 00:10+02', true), (4, '2026-01-02 08:00Z', true), (5, '2026-02-15 12:00Z', false);
@@ -404,28 +402,20 @@ expect {
     2026-01-02|1
     2026-02-15|1
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_char"
 test to-char-timestamptz-iso {
     SELECT coalesce('[' || to_char(timestamptz '2026-08-09 13:05:06.789+00', 'YYYY-MM-DD') || ']', 'null');
 }
 expect {
     [2026-08-09]
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-@compat-gap "function:to_char"
 test to-char-timestamptz-month {
     SELECT coalesce('[' || to_char(timestamptz '2026-08-09 13:05:06.789+00', 'Month DD, YYYY') || ']', 'null');
 }
 expect {
     [August    09, 2026]
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test to-char-numeric-group-separator {
     SELECT coalesce('[' || to_char(1234.5, 'FM9,999.00') || ']', 'null');

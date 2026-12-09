@@ -1053,15 +1053,12 @@ expect {
 }
 
 # B-116: to_char(timestamptz)
-@compat-gap "function:to_char"
 test to-char-timestamptz {
     SELECT to_char('2026-10-08 12:00:00+00'::timestamptz, 'YYYY-MM-DD HH24:MI');
 }
 expect {
     2026-10-08 12:00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test to-char-boolean-column {
     CREATE TABLE to_char_flags (flag boolean);

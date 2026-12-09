@@ -13,6 +13,7 @@ mod input;
 pub(super) mod interval;
 mod operators;
 mod part;
+mod to_char;
 mod zones;
 
 use super::{FormatName, RegisteredType};

@@ -10,9 +10,10 @@ use super::calendar::{
 use super::input::{validate_date, DATE_MASK};
 use super::interval::Interval;
 use super::part::{part_of, Part, Source};
+use super::to_char::{interval_to_char, timestamp_to_char};
 use crate::error::sqlstate_error;
 use crate::functions::{
-    pg_scalar_function, resolved_function, StoredNumeric, Timestamp, Timestamptz,
+    pg_scalar_function, resolved_function, to_char_arguments, StoredNumeric, Timestamp, Timestamptz,
 };
 use turso_core::native_ext::FunctionArity;
 use turso_core::{LimboError, Numeric, OpenOptions, Register, Result, Value};
@@ -106,6 +107,24 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             FunctionArity::Exact(1),
             true,
             |_, args| float8_timestamptz(args).map(|micros| micros.map(Timestamptz)),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamp_to_char",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| timestamp_to_char_of(args, false),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamptz_to_char",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| timestamp_to_char_of(args, true),
+        ))
+        .extension_function(pg_scalar_function(
+            "interval_to_char",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| interval_to_char_of(args),
         ))
         .extension_function(pg_scalar_function(
             "make_timestamp",
@@ -305,4 +324,20 @@ fn float8_timestamptz(args: &[Register]) -> Result<Option<i64>> {
         return Err(out_of_range());
     }
     Ok(Some(micros))
+}
+
+/// `timestamp_to_char` and `timestamptz_to_char`.
+fn timestamp_to_char_of(args: &[Register], with_zone: bool) -> Result<Option<String>> {
+    let Some((value, format)) = to_char_arguments(args)? else {
+        return Ok(None);
+    };
+    timestamp_to_char(super::stored_integer(value)?, format, with_zone)
+}
+
+/// `interval_to_char`.
+fn interval_to_char_of(args: &[Register]) -> Result<Option<String>> {
+    let Some((value, format)) = to_char_arguments(args)? else {
+        return Ok(None);
+    };
+    interval_to_char(Interval::from_value(value)?, format)
 }
