@@ -648,7 +648,8 @@ fn test_raw_commit_frame_after_spills_overwrote_frames() -> anyhow::Result<()> {
 /// frames, with only part of the unsynced WAL writes on disk, must recover the
 /// state before or after the transaction, and keep the transaction committed
 /// before it. Once the commit returns, power loss must keep the transaction:
-/// the rewritten checksums are covered by the commit fsync.
+/// the rewritten checksums are covered by the commit fsync. Turso and SQLite
+/// must recover the same state from each crash image.
 #[test]
 fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Result<()> {
     let db_path = "power-loss-spill-overwrite.db";
@@ -693,6 +694,14 @@ fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Resu
         count == 10_001 || count == 5_000,
         "recovery must give the state before or after the transaction, got {count} rows"
     );
+    let (_sqlite_dir, sqlite) = open_image_with_sqlite(&snapshot.files, db_path)?;
+    let integrity: String = sqlite.query_row("PRAGMA integrity_check", (), |r| r.get(0))?;
+    assert_eq!(integrity, "ok");
+    let sqlite_count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
+    assert_eq!(
+        sqlite_count, count,
+        "SQLite must recover the same state as Turso"
+    );
 
     let (_dir, recovered) = io.crash_now_and_recover(db_path)?;
     assert_eq!(
@@ -703,6 +712,14 @@ fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Resu
         execute_and_get_ints(&recovered, "SELECT count(*) FROM t")?,
         vec![5_000],
         "an acknowledged commit must survive power loss"
+    );
+    let (_sqlite_dir, sqlite) = open_image_with_sqlite(&io.durable_files(), db_path)?;
+    let integrity: String = sqlite.query_row("PRAGMA integrity_check", (), |r| r.get(0))?;
+    assert_eq!(integrity, "ok");
+    let sqlite_count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
+    assert_eq!(
+        sqlite_count, 5_000,
+        "SQLite must recover the acknowledged commit"
     );
     Ok(())
 }
@@ -749,4 +766,22 @@ fn open_copy_with_sqlite(
 fn wal_frame_count(tmp_db: &TempDatabase, page_size: u64) -> anyhow::Result<u64> {
     let wal_len = std::fs::metadata(format!("{}-wal", tmp_db.path.display()))?.len();
     Ok(wal_len.saturating_sub(WAL_HEADER_SIZE as u64) / (page_size + WAL_FRAME_HEADER_SIZE as u64))
+}
+
+/// Writes the database file and the WAL of `db_path` from a crash image of
+/// `UnreliableIo` into a new directory, and opens them with SQLite, which
+/// recovers the WAL.
+fn open_image_with_sqlite(
+    files: &std::collections::HashMap<String, Vec<u8>>,
+    db_path: &str,
+) -> anyhow::Result<(tempfile::TempDir, rusqlite::Connection)> {
+    let dir = tempfile::TempDir::new()?;
+    let copy_path = dir.path().join("copy.db");
+    std::fs::write(&copy_path, &files[db_path])?;
+    std::fs::write(
+        dir.path().join("copy.db-wal"),
+        &files[&format!("{db_path}-wal")],
+    )?;
+    let conn = rusqlite::Connection::open(&copy_path)?;
+    Ok((dir, conn))
 }
