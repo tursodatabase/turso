@@ -10088,6 +10088,10 @@ mod tests {
         fn checks(&self) -> &dyn crate::dialect::DialectChecks {
             &DialectThatCannotParse
         }
+
+        fn drop_column_in_constraint(&self) -> crate::dialect::DropColumnInConstraint {
+            crate::dialect::DropColumnInConstraint::Refuse
+        }
     }
 
     #[test]

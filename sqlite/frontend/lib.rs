@@ -88,6 +88,13 @@ impl Dialect for SqliteDialect {
     fn checks(&self) -> &dyn DialectChecks {
         self
     }
+
+    /// SQLite refuses the DROP COLUMN. It finds the error when it parses the
+    /// changed CREATE TABLE statement, because the constraint names a column
+    /// that is gone.
+    fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+        turso_core::dialect::DropColumnInConstraint::Refuse
+    }
 }
 
 /// SQLite accepts each of these statements.

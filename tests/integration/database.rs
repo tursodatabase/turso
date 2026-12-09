@@ -1093,6 +1093,10 @@ fn test_errors_on_zero_divisor_dialect() {
         fn checks(&self) -> &dyn turso_core::DialectChecks {
             &SqliteDialect
         }
+
+        fn drop_column_in_constraint(&self) -> turso_core::dialect::DropColumnInConstraint {
+            turso_core::dialect::DropColumnInConstraint::Refuse
+        }
         fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
             SqliteDialect.parse(sql)
         }

@@ -1025,6 +1025,10 @@ mod tests {
             &DialectThatCannotParse
         }
 
+        fn drop_column_in_constraint(&self) -> crate::dialect::DropColumnInConstraint {
+            crate::dialect::DropColumnInConstraint::Refuse
+        }
+
         fn table_rls_enabled(&self, schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {
             schema.dialect_schema.is_some()
         }

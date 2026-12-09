@@ -14,7 +14,7 @@ use turso_core::schema::{ForeignKeyTargetProblem, RelationKind, TypeDef};
 use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
-        ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
+        ClauseKind, DropColumnInConstraint, ExistsQuery, ForeignKeyColumnCountCheck,
         ForeignKeyOrder, ResultAliases, ScalarFuncContext, Visibility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
@@ -701,8 +701,8 @@ impl Dialect for PostgresDialect {
     fn ctas_declares_registered_types(&self) -> bool {
         true
     }
-    fn drop_column_in_table_foreign_key(&self) -> DropColumnInTableForeignKey {
-        DropColumnInTableForeignKey::DropConstraint
+    fn drop_column_in_constraint(&self) -> DropColumnInConstraint {
+        DropColumnInConstraint::DropConstraint
     }
 
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
