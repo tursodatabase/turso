@@ -2567,7 +2567,6 @@ expect {
     7
 }
 
-@compat-gap "cast:bool -> int4"
 test assign-bool-to-domain-over-int4-column {
     CREATE DOMAIN posint AS int CHECK (VALUE > 0);
     CREATE TABLE t (c posint);
@@ -2576,8 +2575,52 @@ test assign-bool-to-domain-over-int4-column {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    1
+
+test assign-timestamp-to-domain-over-date-column {
+    CREATE DOMAIN dd AS date;
+    CREATE TABLE t (c dd);
+    INSERT INTO t VALUES ('2024-01-01 12:00'::timestamp);
+    SELECT c FROM t;
+}
+expect {
+    2024-01-01
+}
+
+test cast-timestamp-to-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    SELECT CAST('2024-01-01 12:00'::timestamp AS dd);
+}
+expect {
+    2024-01-01
+}
+
+test assign-bigint-to-domain-over-date-column {
+    CREATE DOMAIN dd AS date;
+    CREATE TABLE t (c dd);
+    INSERT INTO t VALUES (757382400000000);
+}
+@sqlstate 42804
+expect error {}
+
+test assign-timestamp-to-domain-with-check-over-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    CREATE DOMAIN dd2 AS dd CHECK (VALUE > '2000-01-01');
+    CREATE TABLE t (c dd2);
+    INSERT INTO t VALUES ('2024-01-01 12:00'::timestamp);
+    INSERT INTO t VALUES ('1999-01-01 12:00'::timestamp);
+}
+@sqlstate 23514
+expect error {}
+
+test assign-timestamp-that-passes-check-of-domain-over-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    CREATE DOMAIN dd2 AS dd CHECK (VALUE > '2000-01-01');
+    CREATE TABLE t (c dd2);
+    INSERT INTO t VALUES ('2024-01-01 12:00'::timestamp);
+    SELECT c FROM t;
+}
+expect {
+    2024-01-01
 }
 
 test assign-domain-to-int4-column {
