@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
@@ -46,6 +46,9 @@ pub(crate) struct CatalogContext<'a> {
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
     search_order: Vec<NamespaceRef>,
+    /// How many bodies of SQL functions [Self::with_sql_function_body] is
+    /// in now, one inside the other.
+    sql_function_body_depth: Cell<usize>,
 }
 
 /// How deep an expression may be after the calls of SQL functions in it
@@ -129,6 +132,7 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(None),
             has_temp_schema,
             search_order: qualifiers.search_order_targets(search_path),
+            sql_function_body_depth: Cell::new(0),
         }
     }
 
@@ -146,6 +150,7 @@ impl<'a> CatalogContext<'a> {
             database_scope: RefCell::new(self.database_scope.borrow().clone()),
             has_temp_schema: self.has_temp_schema,
             search_order: self.search_order.clone(),
+            sql_function_body_depth: Cell::new(0),
         }
     }
 
@@ -480,6 +485,29 @@ impl<'a> CatalogContext<'a> {
             );
         }
         Ok(function)
+    }
+
+    /// Gives `with_body` the body of the SQL function that a call of `name`
+    /// with `argument_count` arguments calls, and returns what it returns.
+    /// None when the call is of no SQL function. None also when `with_body`
+    /// looks into more than [MAX_INLINE_DEPTH] bodies, one inside the other:
+    /// the bodies of functions that call each other have no end, and the
+    /// engine refuses to compile a call that is nested as deep.
+    pub(crate) fn with_sql_function_body<T>(
+        &self,
+        name: &str,
+        argument_count: usize,
+        with_body: impl FnOnce(&ast::Expr) -> T,
+    ) -> Option<T> {
+        let depth = self.sql_function_body_depth.get();
+        if depth >= MAX_INLINE_DEPTH {
+            return None;
+        }
+        let function = self.resolve_sql_function(name, argument_count).ok()??;
+        self.sql_function_body_depth.set(depth + 1);
+        let result = with_body(&function.body);
+        self.sql_function_body_depth.set(depth);
+        Some(result)
     }
 
     /// What the dialect looks its own functions up in.

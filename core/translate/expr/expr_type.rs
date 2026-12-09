@@ -377,7 +377,28 @@ impl<'a> TypeEnv<'a> {
 /// dialect.
 pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
     let expr = without_wrappers(expr);
+    // The engine compiles the body of an SQL function in place of a call of
+    // it, so the call has the type of the body. A dialect types a call by the
+    // built-in or extension function of that name, which an SQL function
+    // comes before.
+    if let Some(ty) = sql_function_call_type(expr, env) {
+        return ty;
+    }
     env.dialect().type_of(expr, &ExprTyper { env })
+}
+
+/// The type of the body of the SQL function that `expr` calls. None when
+/// `expr` is not a call of an SQL function, and for a call in the bodies of
+/// functions that call each other without end, which the engine refuses to
+/// compile. An expression that is read without a statement calls no SQL
+/// function: nothing says where to look one up.
+fn sql_function_call_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ExprType> {
+    let ast::Expr::FunctionCall { name, args, .. } = expr else {
+        return None;
+    };
+    env.resolver()?
+        .catalog
+        .with_sql_function_body(name.as_str(), args.len(), |body| type_of(body, env))
 }
 
 /// What a dialect may ask while it types an expression.
