@@ -231,3 +231,61 @@ test array_position-in-a-six-dimensional-array-is-refused {
 }
 @sqlstate 0A000
 expect error {}
+
+test a-slice-of-six-dimensions {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1:1][1:1][1:1][1:1][1:1][1:2] FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-slice-of-seven-dimensions-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1:1][1:1][1:1][1:1][1:1][1:1][1:1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test seven-subscripts-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1][1][1][1][1][1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test eight-subscripts-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1][1][1][1][1][1][1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test seven-subscripts-of-an-array-of-one-dimension-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}1}');
+    SELECT a[1][1][1][1][1][1][1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test seven-subscripts-with-a-slice-and-a-plain-one-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1:2][1][1][1][1][1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test a-slice-with-a-subscript-in-front-of-six-dimensions {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1:1][1:1][1:1][1:1][1:2] FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}

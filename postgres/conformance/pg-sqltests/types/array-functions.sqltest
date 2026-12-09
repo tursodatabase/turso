@@ -146,6 +146,41 @@ expect {
     t|f
 }
 
+test a-slice-of-an-array-of-two-dimensions-has-the-bounds-one {
+    SELECT ('[1:2][0:1]={{repeat:1:{}}{1,2},{3,4}}'::int[])[1:2];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test a-slice-of-each-dimension {
+    SELECT (ARRAY[ARRAY[1,2,3],ARRAY[4,5,6]])[1:2][2:3], (ARRAY[ARRAY[1,2,3],ARRAY[4,5,6]])[2:2][1:2];
+}
+expect {
+    {{repeat:1:{}}{2,3},{5,6}}|{{repeat:1:{}}{4,5}}
+}
+
+test a-slice-of-a-dimension-the-array-does-not-have-is-empty {
+    SELECT (ARRAY[1,2,3])[1:2][1:2];
+}
+expect {
+    {}
+}
+
+test a-subscript-before-a-slice-is-a-slice-from-one {
+    SELECT ('{{repeat:1:{}}{1,2},{3,4}}'::int[])[2][2:2];
+}
+expect {
+    {{repeat:1:{}}{2},{4}}
+}
+
+test a-subscript-after-a-slice-is-a-slice-from-one {
+    SELECT ('{{repeat:1:{}}{1,2},{3,4}}'::int[])[1:2][2];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
 test a-second-subscript-of-an-array-of-one-dimension-is-null {
     SELECT (ARRAY['\x0209'::bytea])[1][1] IS NULL, (ARRAY[1,2])[1][1] IS NULL;
 }

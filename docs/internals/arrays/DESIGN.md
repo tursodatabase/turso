@@ -159,6 +159,13 @@ bytes of its elements.
   a NULL is NULL, and a NULL never matches in `@>` and `&&`. `= ANY` of a
   constructor of arrays is not an IN list of arrays. `array_position` and
   `array_remove` of an array of more than one dimension fail with 0A000.
+- A subscript expression takes at most 6 subscripts, with or without slices:
+  more fail with 54000 when the statement is planned, as in PostgreSQL.
+- A slice resets the lower bounds of every dimension, and `a[1:2][2:3]` slices
+  each of the dimensions it names, up to 6. When any subscript of a chain is a
+  slice, every plain `[n]` of the chain is `[1:n]`, so `a[2][2:2]` and
+  `a[1:2][2]` are slices. A dimension the array does not have, or a range with no
+  element, gives an empty array.
 
 ## Comparison, ordering and hashing
 

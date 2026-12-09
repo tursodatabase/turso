@@ -286,12 +286,24 @@ fn array_find_streaming(
     None
 }
 
-pub(crate) fn exec_array_slice(arr: &Value, start: &Value, end: &Value) -> Result<Value> {
+/// `array[start:end]`, or with a pair of bounds for each dimension that is sliced: `array[a:b][c:d]`.
+/// A dimension the array does not have, or a range with no element, gives an empty array.
+pub(crate) fn exec_array_slice(arr: &Value, bounds: &[(&Value, &Value)]) -> Result<Value> {
     if matches!(arr, Value::Null) {
         return Ok(Value::Null);
     }
     let Some(array) = array_from_any(arr) else {
         return Ok(Value::Null);
+    };
+    match slice_level(array, bounds)? {
+        Some(sliced) => sliced.with_default_lower_bounds()?.encode(),
+        None => encode_array(DEFAULT_LOWER_BOUND, Vec::<Value>::new()),
+    }
+}
+
+fn slice_level(array: ArrayValue, bounds: &[(&Value, &Value)]) -> Result<Option<ArrayValue>> {
+    let Some(((start, end), inner_bounds)) = bounds.split_first() else {
+        return Ok(Some(array));
     };
     let lower_bound = i64::from(array.lower_bound);
     let start = match start {
@@ -306,11 +318,27 @@ pub(crate) fn exec_array_slice(arr: &Value, start: &Value, end: &Value) -> Resul
     };
     let end = end.clamp(0, array.elements.len() as i64) as usize;
     let start = (start.max(0) as usize).min(end);
-    encode_array_of(
-        array.dimensions,
-        DEFAULT_LOWER_BOUND,
-        &array.elements[start..end],
-    )
+    let kept = &array.elements[start..end];
+    if kept.is_empty() || (!inner_bounds.is_empty() && array.dimensions < 2) {
+        return Ok(None);
+    }
+    let mut elements = Vec::with_capacity(kept.len());
+    for element in kept {
+        match (inner_bounds.is_empty(), element) {
+            (false, Value::Blob(blob)) => {
+                let Some(inner) = slice_level(ArrayValue::decode(blob)?, inner_bounds)? else {
+                    return Ok(None);
+                };
+                elements.push(inner.encode()?);
+            }
+            _ => elements.push(element.clone()),
+        }
+    }
+    Ok(Some(ArrayValue {
+        dimensions: array.dimensions,
+        lower_bound: DEFAULT_LOWER_BOUND,
+        elements,
+    }))
 }
 
 /// Split a string into an array using a delimiter.
@@ -716,7 +744,7 @@ mod tests {
     #[test]
     fn test_dc4_array_slice_null_returns_null() {
         assert_eq!(
-            exec_array_slice(&Value::Null, &Value::from_i64(0), &Value::from_i64(2)).unwrap(),
+            exec_array_slice(&Value::Null, &[(&Value::from_i64(0), &Value::from_i64(2))]).unwrap(),
             Value::Null,
         );
     }
@@ -757,7 +785,8 @@ mod tests {
             (1, 0, vec![]),
         ] {
             let slice =
-                exec_array_slice(&array, &Value::from_i64(start), &Value::from_i64(end)).unwrap();
+                exec_array_slice(&array, &[(&Value::from_i64(start), &Value::from_i64(end))])
+                    .unwrap();
             assert_eq!(slice, ints(1, &expected), "[{start}:{end}]");
         }
     }

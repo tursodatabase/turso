@@ -8,6 +8,7 @@ use turso_ext::{
 };
 
 use crate::translate::collate::{CollationSeq, TextCollation};
+use crate::vdbe::array_value::MAX_DIMENSIONS;
 use crate::LimboError;
 
 pub type ContextCollationFunction = unsafe extern "C" fn(
@@ -1766,7 +1767,7 @@ impl ScalarFunc {
             | Self::ArrayPosition
             | Self::ArrayOverlap
             | Self::ArrayContainsAll => &[2],
-            Self::ArraySlice => &[3],
+            Self::ArraySlice => &ARRAY_SLICE_ARITIES,
             Self::StringToArray => &[2, 3],
             Self::ArrayToString => &[2, 3],
             // Struct/Union functions
@@ -2373,3 +2374,14 @@ pub struct FunctionListEntry {
     pub narg: i32,               // -1 = variable
     pub deterministic: bool,
 }
+
+/// The array and a lower and an upper bound for each of up to MAX_DIMENSIONS dimensions.
+static ARRAY_SLICE_ARITIES: [i32; MAX_DIMENSIONS as usize] = {
+    let mut arities = [0; MAX_DIMENSIONS as usize];
+    let mut dimensions = 0;
+    while dimensions < arities.len() {
+        arities[dimensions] = 1 + 2 * (dimensions as i32 + 1);
+        dimensions += 1;
+    }
+    arities
+};
