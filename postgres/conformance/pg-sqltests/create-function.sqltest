@@ -2095,6 +2095,63 @@ expect error {
     schema "main" does not exist
 }
 
+test comment-on-function {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    COMMENT ON FUNCTION answer() IS 'the answer';
+    SELECT obj_description(oid, 'pg_proc') FROM pg_proc WHERE proname = 'answer';
+    COMMENT ON FUNCTION answer IS NULL;
+    SELECT coalesce(obj_description(oid, 'pg_proc'), '<none>') FROM pg_proc WHERE proname = 'answer';
+}
+expect {
+    the answer
+    <none>
+}
+
+test drop-function-deletes-its-comment {
+    CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    COMMENT ON FUNCTION answer() IS 'goes with the function';
+    DROP FUNCTION answer();
+    SELECT count(*) FROM pg_description WHERE description = 'goes with the function';
+}
+expect {
+    0
+}
+
+test drop-schema-cascade-deletes-the-comments-of-its-functions {
+    CREATE SCHEMA app;
+    CREATE FUNCTION app.answer() RETURNS int LANGUAGE sql AS 'SELECT 42';
+    COMMENT ON FUNCTION app.answer() IS 'goes with the schema';
+    DROP SCHEMA app CASCADE;
+    SELECT count(*) FROM pg_description WHERE description = 'goes with the schema';
+    SELECT count(*) FROM pg_proc WHERE proname = 'answer';
+}
+expect {
+    0
+    0
+}
+
+# tursopg keeps no comment for a function of PostgreSQL itself.
+@compat-gap "syntax:comment-on"
+test comment-on-a-built-in-function {
+    COMMENT ON FUNCTION lower(text) IS 'lowercase';
+    SELECT obj_description('lower(text)'::regprocedure, 'pg_proc');
+}
+expect {
+    lowercase
+}
+@sqlstate 0A000
+expect @tursopg error {
+    COMMENT ON the built-in function lower\(text\) is not supported
+}
+
+test comment-on-function-that-does-not-exist-errors {
+    COMMENT ON FUNCTION nosuch() IS 'x';
+}
+@sqlstate 42883
+expect error {
+    function nosuch\(\) does not exist
+}
+
 # A subquery that the caller writes as an argument belongs to the calling
 # statement: it reads the caller's tables and WITH queries.
 test argument-that-is-a-correlated-subquery {
@@ -2572,6 +2629,15 @@ test drop-function-with-argument-types-written-another-way {
 }
 expect {
     0
+}
+
+test comment-on-function-with-other-argument-types-errors {
+    CREATE FUNCTION add1(x int) RETURNS int LANGUAGE sql AS 'SELECT x + 1';
+    COMMENT ON FUNCTION add1(text) IS 'x';
+}
+@sqlstate 42883
+expect error {
+    function add1\(text\) does not exist
 }
 
 test replace-function-with-another-parameter-name-errors {

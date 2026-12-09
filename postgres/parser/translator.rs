@@ -10758,6 +10758,7 @@ fn catalog_oid(catalog: &ast::Expr) -> ast::Expr {
         when_then_pairs: [
             ("pg_class", PG_CLASS_OID),
             ("pg_namespace", PG_NAMESPACE_OID),
+            ("pg_proc", PG_PROC_OID),
         ]
         .iter()
         .map(|(name, oid)| {
@@ -10809,6 +10810,7 @@ pub enum PgCommentObject {
         column: String,
     },
     Schema(String),
+    Function(PgFunctionTarget),
     /// A kind of object whose comments are not stored, named as the
     /// statement names it, such as `TYPE`.
     Unsupported(&'static str),
@@ -10862,6 +10864,17 @@ pub fn try_extract_comment_on(parse_result: &ParseResult) -> Option<PgCommentOnS
             }
         }
         (None, Some(ObjectType::ObjectSchema), [schema]) => PgCommentObject::Schema(schema.clone()),
+        (None, Some(ObjectType::ObjectFunction), [_] | [_, _]) => {
+            let Some(pg_query::NodeEnum::ObjectWithArgs(function)) =
+                comment.object.as_ref().and_then(|node| node.node.as_ref())
+            else {
+                return None;
+            };
+            match function_target(function) {
+                Ok(target) => PgCommentObject::Function(target),
+                Err(_) => PgCommentObject::Unsupported("FUNCTION"),
+            }
+        }
         _ => PgCommentObject::Unsupported(match object_type {
             Some(ObjectType::ObjectType) => "TYPE",
             Some(ObjectType::ObjectDomain) => "DOMAIN",
@@ -15332,8 +15345,20 @@ mod tests {
                 PgCommentObject::Unsupported("TYPE"),
             ),
             (
-                "COMMENT ON FUNCTION f(int) IS 'x'",
-                PgCommentObject::Unsupported("FUNCTION"),
+                "COMMENT ON FUNCTION s.f(int) IS 'x'",
+                PgCommentObject::Function(PgFunctionTarget {
+                    schema: Some("s".to_string()),
+                    name: "f".to_string(),
+                    argument_types: Some(vec!["int4".to_string()]),
+                }),
+            ),
+            (
+                "COMMENT ON FUNCTION f IS 'x'",
+                PgCommentObject::Function(PgFunctionTarget {
+                    schema: None,
+                    name: "f".to_string(),
+                    argument_types: None,
+                }),
             ),
             (
                 "COMMENT ON ROLE r IS 'x'",
