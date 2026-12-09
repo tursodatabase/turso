@@ -50,6 +50,9 @@ const CHECK_COLUMN: usize = 7;
 /// The stored form of a condition of a policy.
 #[derive(Serialize, Deserialize)]
 struct StoredCondition {
+    /// The oid of the table of the policy, which has the columns that the
+    /// condition names.
+    rel: i64,
     expr: String,
     sql: String,
 }
@@ -117,7 +120,7 @@ pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
         .has_table(turso_core::NamespaceId::ROOT, PgPolicy::NAME)
         .then(|| {
             format!(
-                "SELECT oid, polname, polrelid, polcmd, polpermissive, polroles, polqual,                  polwithcheck FROM {} ORDER BY oid",
+                "SELECT oid, polname, polrelid, polcmd, polpermissive, polroles, polqual, polwithcheck FROM {} ORDER BY oid",
                 PgPolicy::NAME
             )
         })
@@ -139,8 +142,8 @@ pub(crate) fn policy_from_row(row: &[Value]) -> Result<(i64, PolicyDetails, RowP
     let condition = |value: &Value| match value {
         Value::Null => Some((None, None)),
         Value::Text(text) => {
-            let (expr, sql) = parse_stored_condition(text.as_str())?;
-            Some((Some(expr), Some(sql)))
+            let (rel, expr, sql) = parse_stored_condition(text.as_str())?;
+            (rel == *table_oid).then_some((Some(expr), Some(sql)))
         }
         _ => None,
     };
@@ -197,12 +200,13 @@ pub(crate) fn emit_create_policy(
         (CHECK_COLUMN, &mut policy.check_expr, check_sql),
     ];
     for (column, expr, sql) in conditions {
-        let (Some(expr), Some(sql)) = (expr, sql) else {
-            assert!(sql.is_none(), "a condition has its SQL text");
-            continue;
+        let (expr, sql) = match (expr, sql) {
+            (Some(expr), Some(sql)) => (expr, sql),
+            (None, None) => continue,
+            _ => unreachable!("a condition has its SQL text, and only a condition has one"),
         };
-        let stored = stored_condition(expr, sql);
-        let Some((read_back, _)) = parse_stored_condition(&stored) else {
+        let stored = stored_condition(table_oid, expr, sql);
+        let Some((_, read_back, _)) = parse_stored_condition(&stored) else {
             return Err(crate::error::not_supported(format!(
                 "storing the conditions of policy \"{}\"",
                 policy.name
@@ -251,21 +255,30 @@ fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogW
 }
 
 /// PostgreSQL's text of the condition that `stored` holds, the value of
-/// `polqual` or `polwithcheck` of a policy on `table`. None when `stored`
-/// is not the stored form of a condition.
+/// `polqual` or `polwithcheck` of a policy. None when `stored` is not the
+/// stored form of a condition.
+pub(crate) fn stored_condition_text(conn: &turso_core::Connection, stored: &str) -> Option<String> {
+    let (table_oid, expr, sql) = parse_stored_condition(stored)?;
+    let schema = conn.current_schema();
+    let table = crate::classes::class_catalog(&schema)
+        .and_then(|classes| classes.get_by_oid(table_oid))
+        .and_then(|class| schema.get_btree_table(class.relnamespace, &class.relname));
+    Some(match table {
+        Some(table) => condition_text(conn, &expr, &sql, &table),
+        None => sql,
+    })
+}
+
+/// PostgreSQL's text of the condition `expr` of a policy on `table`, which
+/// `CREATE POLICY` wrote as `sql`. A condition that the printer cannot
+/// print as pg_get_expr does is shown as `sql`, which PostgreSQL also reads.
 pub(crate) fn condition_text(
     conn: &turso_core::Connection,
-    stored: &str,
-    table: Option<&turso_core::schema::BTreeTable>,
-) -> Option<String> {
-    let (expr, sql) = parse_stored_condition(stored)?;
-    // A condition that the printer cannot print as pg_get_expr does is shown
-    // as CREATE POLICY wrote it, which PostgreSQL also reads.
-    Some(
-        table
-            .and_then(|table| crate::deparse::condition_text(conn, &expr, table))
-            .unwrap_or(sql),
-    )
+    expr: &ast::Expr,
+    sql: &str,
+    table: &turso_core::schema::BTreeTable,
+) -> String {
+    crate::deparse::condition_text(conn, expr, table).unwrap_or_else(|| sql.to_string())
 }
 
 /// The roles that a policy with the roles `roles` applies to, as
@@ -298,21 +311,22 @@ fn parse_roles(text: &str) -> Option<Vec<RoleId>> {
         .collect()
 }
 
-/// The stored form of the condition `expr`, which `CREATE POLICY` wrote as
-/// `sql`.
-fn stored_condition(expr: &ast::Expr, sql: &str) -> String {
+/// The stored form of the condition `expr` of a policy on the table with
+/// the oid `table_oid`, which `CREATE POLICY` wrote as `sql`.
+fn stored_condition(table_oid: i64, expr: &ast::Expr, sql: &str) -> String {
     serde_json::to_string(&StoredCondition {
+        rel: table_oid,
         expr: expr.to_string(),
         sql: sql.to_string(),
     })
     .expect("a condition serializes")
 }
 
-/// Reads back what [`stored_condition`] wrote: the condition and its
-/// PostgreSQL SQL. None when it is not valid.
-fn parse_stored_condition(text: &str) -> Option<(ast::Expr, String)> {
+/// Reads back what [`stored_condition`] wrote: the oid of the table, the
+/// condition and its PostgreSQL SQL. None when it is not valid.
+fn parse_stored_condition(text: &str) -> Option<(i64, ast::Expr, String)> {
     let stored: StoredCondition = serde_json::from_str(text).ok()?;
-    Some((parse_condition(&stored.expr)?, stored.sql))
+    Some((stored.rel, parse_condition(&stored.expr)?, stored.sql))
 }
 
 /// `pg_policy.polcmd`.
@@ -390,7 +404,7 @@ mod tests {
     fn a_row_reads_back_as_the_policy_that_was_written() {
         let expr = parse_condition("\"x\" = '{\"expr\":1}' OR \"x\" IN (1, 2)").unwrap();
         let roles = [RoleId::SUPERUSER, RoleId::from_stored(3)];
-        let stored = stored_condition(&expr, "(x = 1)");
+        let stored = stored_condition(16384, &expr, "(x = 1)");
 
         let (table_oid, details, policy) =
             policy_from_row(&row(&stored_roles(&roles), Value::build_text(stored))).unwrap();
