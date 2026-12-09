@@ -9,16 +9,12 @@
 
 @database :memory:
 
-@compat-gap "type:char"
 test quoted-uppercase-char-is-not-a-type {
     SELECT 'a'::"CHAR";
 }
 @sqlstate 42704
 expect error {
     type "CHAR" does not exist
-}
-expect @tursopg {
-    a
 }
 
 @compat-gap "type:char"

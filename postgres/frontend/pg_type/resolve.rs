@@ -1,5 +1,8 @@
 //! Finding the type that a name in a statement means.
 
+use super::pg_catalog_has_type;
+use crate::catalog::{builtin_schemas, namespace_exists};
+use crate::procs::PG_CATALOG;
 use crate::session::{current_schema, current_schemas};
 use std::sync::Arc;
 use turso_core::namespace::has_mangled_prefix;
@@ -17,6 +20,9 @@ use turso_pg_parser::ParseError;
 pub(crate) enum ResolvedType {
     /// A type of pg_catalog.
     BuiltIn(Arc<TypeDef>),
+    /// A type of a built-in schema in PostgreSQL that tursopg does not have, with
+    /// the oid of that schema.
+    OnlyInPostgres(turso_pg_catalog::Oid),
     /// A type made by CREATE TYPE or CREATE DOMAIN.
     User(Arc<TypeDef>),
     /// The row type of a table, a view or a sequence.
@@ -41,11 +47,18 @@ pub(crate) fn resolve_type(
 }
 
 fn resolve_in_schema(conn: &Connection, schema: &str, name: &str) -> Option<ResolvedType> {
-    if schema == "pg_catalog" {
-        let built_in = conn.with_schema(MAIN_DB_ID, |s| {
-            s.type_registry().builtin_get(&name.to_lowercase()).cloned()
-        });
-        return built_in.map(ResolvedType::BuiltIn);
+    if let Some((namespace, _)) = builtin_schemas().find(|(_, builtin)| *builtin == schema) {
+        if !pg_catalog_has_type(namespace, name) {
+            return None;
+        }
+        if namespace == PG_CATALOG {
+            let built_in =
+                conn.with_schema(MAIN_DB_ID, |s| s.type_registry().builtin_get(name).cloned());
+            if let Some(type_def) = built_in {
+                return Some(ResolvedType::BuiltIn(type_def));
+            }
+        }
+        return Some(ResolvedType::OnlyInPostgres(namespace));
     }
     let namespace = conn.qualifier(schema)?;
     conn.with_schema(namespace.database_id(), |s| {
@@ -68,6 +81,9 @@ pub(crate) fn type_exists(conn: &Connection, schema: Option<&str>, name: &str) -
 pub(crate) fn type_has_array(conn: &Connection, schema: Option<&str>, name: &str) -> bool {
     match resolve_type(conn, schema, name) {
         Some(ResolvedType::BuiltIn(type_def)) => !type_def.is_pseudo,
+        Some(ResolvedType::OnlyInPostgres(namespace)) => {
+            pg_catalog_has_type(namespace, &format!("_{name}"))
+        }
         Some(ResolvedType::User(_) | ResolvedType::RowOfRelation) => true,
         None => false,
     }
@@ -101,6 +117,101 @@ pub(crate) fn resolve_user_type(
             None => Ok(missing_type_key(conn, schema, name)),
         },
         TypeResolution::Created => created_type_key(conn, schema, name).map(Some),
+        TypeResolution::CastTarget { dimensions } => {
+            cast_target_key(conn, schema, name, dimensions)
+        }
+    }
+}
+
+/// The key of the user type that a cast to `schema.name` names, or None for a
+/// type of pg_catalog. Fails for a name that no type has, and for a type that
+/// tursopg cannot cast to.
+fn cast_target_key(
+    conn: &Connection,
+    schema: Option<&str>,
+    name: &str,
+    dimensions: usize,
+) -> Result<Option<String>, ParseError> {
+    let written_name = match schema {
+        Some(schema) => format!("{schema}.{name}"),
+        None => name.to_string(),
+    };
+    let resolved = if is_array_of_array(conn, schema, name, dimensions) {
+        None
+    } else {
+        resolve_type(conn, schema, name)
+    };
+    match resolved {
+        Some(ResolvedType::User(type_def)) => Ok(Some(type_def.stored_name().to_string())),
+        Some(ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres(_)) => Ok(None),
+        Some(ResolvedType::RowOfRelation) => Err(unsupported_cast_target(&written_name)),
+        None if dimensions == 0 && array_element_type(conn, schema, name).is_some() => {
+            Err(unsupported_cast_target(&written_name))
+        }
+        None => {
+            let written_name = format!("{written_name}{}", "[]".repeat(dimensions));
+            let (sqlstate, message) = missing_type(conn, schema, &written_name);
+            Err(ParseError::sqlstate(sqlstate, message))
+        }
+    }
+}
+
+/// Whether a name written with `dimensions` array brackets is the name of an
+/// array type with brackets added, such as `_mood[]`. No type has that name.
+pub(crate) fn is_array_of_array(
+    conn: &Connection,
+    schema: Option<&str>,
+    name: &str,
+    dimensions: usize,
+) -> bool {
+    if dimensions == 0 {
+        return false;
+    }
+    match resolve_type(conn, schema, name) {
+        Some(ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres(_)) => name.starts_with('_'),
+        Some(ResolvedType::User(_) | ResolvedType::RowOfRelation) => false,
+        None => array_element_type(conn, schema, name).is_some(),
+    }
+}
+
+fn unsupported_cast_target(written_name: &str) -> ParseError {
+    ParseError::sqlstate(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("casts of type {written_name} are not supported"),
+    )
+}
+
+/// The user type or relation whose array type `schema.name` is.
+pub(crate) fn array_element_type(
+    conn: &Connection,
+    schema: Option<&str>,
+    name: &str,
+) -> Option<ResolvedType> {
+    // FIXME(pg-catalog): PostgreSQL names the array type of `x` `_x`, and keeps the name in pg_type.typarray. pg_type rows for user types and relations replace this.
+    let element = name.strip_prefix('_')?;
+    resolve_type(conn, schema, element).filter(|resolved| {
+        matches!(
+            resolved,
+            ResolvedType::User(_) | ResolvedType::RowOfRelation
+        )
+    })
+}
+
+/// The SQLSTATE and the message for `written_name`, a name that no type has.
+pub(crate) fn missing_type(
+    conn: &Connection,
+    schema: Option<&str>,
+    written_name: &str,
+) -> (&'static str, String) {
+    match schema {
+        Some(schema) if !namespace_exists(conn, schema) => (
+            SQLSTATE_INVALID_SCHEMA_NAME,
+            format!("schema \"{schema}\" does not exist"),
+        ),
+        _ => (
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("type \"{written_name}\" does not exist"),
+        ),
     }
 }
 
