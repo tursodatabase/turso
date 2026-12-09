@@ -563,6 +563,60 @@ fn create_table_accepts_a_column_reference_after_a_table_foreign_key(db: TempDat
     assert_eq!(rows(&conn, "SELECT count(*) FROM messages"), "0");
 }
 
+#[turso_macros::test]
+fn create_table_refuses_a_column_restrict_after_a_table_foreign_key_action(db: TempDatabase) {
+    // GIVEN: a schema `auth` with a table of users.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE SCHEMA auth;
+         CREATE TABLE auth.users (id int PRIMARY KEY);",
+    )
+    .unwrap();
+
+    // WHEN: a table writes `FOREIGN KEY ... REFERENCES auth.users` with
+    // CASCADE before a column with `REFERENCES auth.users` and RESTRICT for
+    // the same event. PostgreSQL applies the CASCADE first, and RESTRICT then
+    // finds no child row. tursopg checks RESTRICT before all actions.
+    let delete_error = conn
+        .execute(
+            "CREATE TABLE memberships (
+                 id int PRIMARY KEY,
+                 owner_id int,
+                 FOREIGN KEY (owner_id) REFERENCES auth.users (id) ON DELETE CASCADE,
+                 member_id int REFERENCES auth.users (id) ON DELETE RESTRICT
+             )",
+        )
+        .unwrap_err();
+    let update_error = conn
+        .execute(
+            "CREATE TABLE posts (
+                 id int PRIMARY KEY,
+                 author_id int,
+                 FOREIGN KEY (author_id) REFERENCES auth.users (id) ON UPDATE CASCADE,
+                 editor_id int REFERENCES auth.users (id) ON UPDATE RESTRICT
+             )",
+        )
+        .unwrap_err();
+
+    // THEN: tursopg refuses the statements as not supported, naming the
+    // parent table without the internal name of its schema, and does not
+    // create the tables.
+    assert_eq!(delete_error.sqlstate, "0A000");
+    assert!(
+        delete_error.message.contains("\"users\"") && !delete_error.message.contains("__turso_ns"),
+        "unexpected message: {}",
+        delete_error.message
+    );
+    assert_eq!(update_error.sqlstate, "0A000");
+    assert_eq!(
+        rows(
+            &conn,
+            "SELECT count(*) FROM pg_class WHERE relname IN ('memberships', 'posts')"
+        ),
+        "0"
+    );
+}
+
 // D-54: ON UPDATE RESTRICT after the ON UPDATE CASCADE of the same child row
 // tursopg: SQLSTATE 23503 with the message of SQLite. The user keeps the old
 // key, and the post too.

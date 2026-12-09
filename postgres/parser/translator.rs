@@ -578,6 +578,7 @@ impl PostgreSQLTranslator {
             self.is_scalar_function.as_deref(),
         )?;
 
+        reject_restrict_reference_after_table_foreign_key_action(&create.table_elts)?;
         for elt in &create.table_elts {
             let Some(ref inner) = elt.node else { continue };
             match inner {
@@ -9132,6 +9133,106 @@ fn reject_foreign_key_actions_on_generated_column(
     Ok(())
 }
 
+/// Refuses a CREATE TABLE that writes a `FOREIGN KEY` table constraint with
+/// CASCADE, SET NULL or SET DEFAULT before a column whose `REFERENCES` clause
+/// names the same table with RESTRICT for the same event.
+///
+/// FIXME(pg-triggers): PostgreSQL applies the keys of a parent row in the
+/// order of their creation, and RESTRICT looks for child rows only at its
+/// turn. PostgreSQL 17.12 deletes the child row of
+/// `CREATE TABLE c(FOREIGN KEY (a) REFERENCES p ON DELETE CASCADE,
+/// a int REFERENCES p ON DELETE RESTRICT)` when the parent row is deleted.
+/// PostgresDialect checks RESTRICT before all actions, so in Turso the DELETE
+/// fails. The order of the keys in the text does not change this. A queue of
+/// trigger events for each statement would replace this.
+fn reject_restrict_reference_after_table_foreign_key_action(
+    table_elts: &[pg_query::protobuf::Node],
+) -> Result<(), ParseError> {
+    use pg_query::protobuf::node::Node;
+
+    let mut table_constraints: Vec<TableForeignKeyRef<'_>> = Vec::new();
+    for elt in table_elts {
+        match &elt.node {
+            Some(Node::Constraint(_)) => {
+                if let Some(fk) = extract_table_fk_ref(elt)? {
+                    table_constraints.push(fk);
+                }
+            }
+            Some(Node::ColumnDef(col)) => {
+                for constraint in &col.constraints {
+                    let Some(col_fk) = extract_table_fk_ref(constraint)? else {
+                        continue;
+                    };
+                    if !table_constraints
+                        .iter()
+                        .any(|table_fk| table_fk.acts_before_restrict_of(&col_fk))
+                    {
+                        continue;
+                    }
+
+                    let table_name = bare_table_name(col_fk.parent_table);
+                    let parent = if col_fk.parent_schema.is_empty() {
+                        table_name.to_string()
+                    } else {
+                        format!("{}.{table_name}", col_fk.parent_schema)
+                    };
+                    return Err(ParseError::not_supported(format!(
+                        "a REFERENCES clause with RESTRICT of column \"{}\" to table \"{parent}\" after a FOREIGN KEY constraint to the same table with an action",
+                        col.colname
+                    )));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The parent table and the actions of a foreign key of a CREATE TABLE.
+struct TableForeignKeyRef<'a> {
+    parent_schema: &'a str,
+    parent_table: &'a str,
+    on_delete: PgFkAction,
+    on_update: PgFkAction,
+}
+
+impl TableForeignKeyRef<'_> {
+    /// Whether `self` changes child rows on an event for which `later`, a key
+    /// to the same table, has RESTRICT.
+    fn acts_before_restrict_of(&self, later: &TableForeignKeyRef<'_>) -> bool {
+        let acts_before_restrict = |first: PgFkAction, second: PgFkAction| {
+            first.changes_child_rows() && matches!(second, PgFkAction::Restrict)
+        };
+        self.parent_schema == later.parent_schema
+            && self.parent_table == later.parent_table
+            && (acts_before_restrict(self.on_delete, later.on_delete)
+                || acts_before_restrict(self.on_update, later.on_update))
+    }
+}
+
+fn extract_table_fk_ref(
+    node: &pg_query::protobuf::Node,
+) -> Result<Option<TableForeignKeyRef<'_>>, ParseError> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::ConstrType;
+
+    let Some(Node::Constraint(c)) = &node.node else {
+        return Ok(None);
+    };
+    if c.contype != ConstrType::ConstrForeign as i32 {
+        return Ok(None);
+    }
+    let Some(pktable) = &c.pktable else {
+        return Ok(None);
+    };
+    Ok(Some(TableForeignKeyRef {
+        parent_schema: pktable.schemaname.as_str(),
+        parent_table: pktable.relname.as_str(),
+        on_delete: PgFkAction::parse(&c.fk_del_action)?,
+        on_update: PgFkAction::parse(&c.fk_upd_action)?,
+    }))
+}
+
 /// Extract a foreign key constraint from a PG Constraint node.
 fn extract_foreign_key(
     constraint: &pg_query::protobuf::Constraint,
@@ -9182,6 +9283,13 @@ impl PgFkAction {
             other => Err(ParseError::internal_error(format!(
                 "unknown foreign key action: {other}"
             ))),
+        }
+    }
+
+    fn changes_child_rows(self) -> bool {
+        match self {
+            Self::Cascade | Self::SetNull | Self::SetDefault => true,
+            Self::NoAction | Self::Restrict => false,
         }
     }
 
