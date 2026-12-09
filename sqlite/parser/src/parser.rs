@@ -222,11 +222,7 @@ pub struct Parser<'a> {
     domain_default_ends_at_not_null: bool,
 }
 
-/// Maximum query expression depth, our equivalent of SQLite's
-/// `SQLITE_MAX_EXPR_DEPTH` (default 1000). Kept lower because our recursive
-/// translator/optimizer uses larger stack frames per nesting level, so a
-/// 1000-deep tree still overflows a default 8 MiB thread stack in debug builds.
-pub const MAX_EXPR_DEPTH: usize = 100;
+pub use turso_ast::MAX_EXPR_DEPTH;
 
 /// Maximum number of terms in a compound SELECT, the same as SQLite's
 /// `SQLITE_MAX_COMPOUND_SELECT` (default 500). The code generator recurses one
