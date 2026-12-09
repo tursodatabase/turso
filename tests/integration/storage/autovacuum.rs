@@ -151,3 +151,74 @@ fn test_new_incremental_autovacuum_database_refuses_mvcc() {
     );
     assert!(!temp_dir.path().join("test.db-log").exists());
 }
+
+/// The auto-vacuum mode that one connection writes to page 1 applies to the
+/// connections that connected before, while the file was still empty.
+#[test]
+fn test_auto_vacuum_mode_written_by_other_connection() {
+    for (mode, statement) in [
+        ("incremental", "PRAGMA journal_mode = 'mvcc'"),
+        ("full", "PRAGMA journal_mode = 'mvcc'"),
+        ("full", "CREATE TABLE t(x)"),
+    ] {
+        let temp_dir = TempDir::new().unwrap();
+        let db_path = temp_dir.path().join("test.db");
+        let db = Database::open_file_with_flags(
+            Arc::new(PlatformIO::new().unwrap()),
+            db_path.to_str().unwrap(),
+            OpenFlags::default(),
+            DatabaseOpts::new().with_autovacuum(true),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let a = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let b = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        a.execute(format!("PRAGMA auto_vacuum = {mode}")).unwrap();
+        a.execute("PRAGMA user_version = 7").unwrap();
+        let expected_mode = if mode == "incremental" { 2 } else { 1 };
+        assert_eq!(
+            limbo_exec_rows(&b, "PRAGMA auto_vacuum"),
+            vec![vec![rusqlite::types::Value::Integer(expected_mode)]]
+        );
+
+        let result = b.execute(statement);
+        if mode == "incremental" {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("Incremental auto-vacuum is not supported"),
+                "{err}"
+            );
+        } else {
+            result.unwrap();
+        }
+        a.close().unwrap();
+        b.close().unwrap();
+        drop(db);
+
+        let mut header = std::fs::read(&db_path).unwrap();
+        if mode == "incremental" {
+            assert_eq!(&header[18..20], &[2, 2], "page 1 must still say WAL");
+            assert!(!temp_dir.path().join("test.db-log").exists());
+            continue;
+        }
+        // Each new root page must be in the pointer map. For MVCC, set
+        // page 1 back to WAL so that SQLite opens the file.
+        header[18..20].copy_from_slice(&[1, 1]);
+        std::fs::write(&db_path, header).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let result: Vec<String> = conn
+            .prepare("PRAGMA integrity_check")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect();
+        assert_eq!(result, vec!["ok".to_string()], "{statement}");
+    }
+}
