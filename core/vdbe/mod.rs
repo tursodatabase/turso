@@ -3517,9 +3517,9 @@ impl Program {
     /// same after a conflict at the commit of the inner tx, and both use one
     /// retry budget.
     ///
-    /// Returns false if there is no pending inner tx or the retry budget is
-    /// used up. The statement then fails, and `abort` rolls back the outer tx
-    /// too, as before.
+    /// Returns false if there is no pending inner tx, the retry budget is used
+    /// up, or the schema changed after the outer tx started. The statement
+    /// then fails, and `abort` rolls back the outer tx too, as before.
     #[cold]
     #[inline(never)]
     fn retry_sequence_inner_tx(
@@ -3534,27 +3534,38 @@ impl Program {
             state.sequence_inner_retry_count = 0;
             return false;
         }
-        let Ok(pager) = connection.get_pager_from_database_index(&pending.db) else {
+        let (db, saved_outer) = (pending.db, pending.saved_outer);
+        let Ok(pager) = connection.get_pager_from_database_index(&db) else {
             return false;
         };
-        let pending = state
-            .sequence_inner_tx_pending
-            .take()
-            .expect("checked above");
         let mv_store = connection
-            .mv_store_for_db(pending.db)
+            .mv_store_for_db(db)
             .expect("a sequence inner tx exists only in MVCC mode");
+        // The statement was compiled for the schema of the outer tx. After a
+        // schema change, for example a DROP TABLE or a rename of the table, a
+        // new inner tx would commit a sequence value under the old name. The
+        // outer tx cannot commit anyway: its commit fails with SchemaConflict.
+        let outer_schema_cookie = saved_outer.and_then(|(outer_tx_id, _)| {
+            mv_store
+                .with_header(|header| header.schema_cookie.get(), Some(&outer_tx_id))
+                .ok()
+        });
+        if outer_schema_cookie.is_none() || outer_schema_cookie != mv_store.global_schema_cookie() {
+            return false;
+        }
         turso_assert!(
-            connection
-                .get_mv_tx_for_db(pending.db)
-                .map(|(tx_id, _)| tx_id)
-                == Some(pending.inner_tx_id),
+            connection.get_mv_tx_for_db(db).map(|(tx_id, _)| tx_id) == Some(pending.inner_tx_id),
             "a pending sequence inner tx must be the current tx of the connection"
         );
-        if mv_store.is_tx_rollbackable(pending.inner_tx_id) {
-            mv_store.rollback_tx(pending.inner_tx_id, pager, connection, pending.db);
-        }
-        connection.set_mv_tx_for_db(pending.db, pending.saved_outer);
+        let pending = execute::rollback_sequence_inner_tx_for_retry(
+            state,
+            connection,
+            &mv_store,
+            &pager,
+            db,
+            saved_outer,
+        )
+        .expect("checked above");
         for cursor_id in pending.cursors {
             state.cursors[cursor_id] = None;
             state.cursor_databases[cursor_id] = None;
@@ -3565,10 +3576,6 @@ impl Program {
         // The instruction that failed may have kept partial state. It runs
         // again from the start after the retry.
         state.active_op_state.clear();
-        state.sequence_inner_retry_count += 1;
-        connection
-            .sequence_inner_retries
-            .fetch_add(1, Ordering::Relaxed);
         state.pc = pending.retry_pc;
         true
     }

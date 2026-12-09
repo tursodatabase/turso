@@ -12216,6 +12216,79 @@ fn test_autoincrement_write_conflict_in_sequence_inner_tx_retries() {
     assert_eq!(get_rows(&reader, "SELECT x FROM u"), vec![vec![int(1)]]);
 }
 
+/// Like `test_autoincrement_write_conflict_in_sequence_inner_tx_retries`, but B
+/// renames or drops the table instead of inserting into it. The id allocation of A
+/// was compiled for the old schema, so it must not start again in a new inner tx:
+/// that inner tx would commit a sqlite_sequence row for a table that no longer has
+/// that name. The insert of A fails with the conflict, as without a retry.
+#[test]
+fn test_autoincrement_write_conflict_after_schema_change_does_not_retry() {
+    for (ddl, after_ddl, expected_seq) in [
+        (
+            "ALTER TABLE t RENAME TO t2",
+            "INSERT INTO t2(w) VALUES (2)",
+            vec![vec![Value::build_text("t2"), Value::from_i64(2)]],
+        ),
+        ("DROP TABLE t", "SELECT 1", vec![]),
+    ] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        {
+            let setup = db.connect();
+            setup
+                .execute("CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, w)")
+                .unwrap();
+            setup.execute("INSERT INTO t(w) VALUES (0)").unwrap();
+            // Move the rows of the sequence to the B-tree, so that the `Last` of the
+            // next id allocation yields at `AdvanceBtreeBackwardProgress`.
+            setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+            setup.close().unwrap();
+        }
+
+        let conn_a = db.connect();
+        let conn_b = db.connect();
+        conn_a.execute("BEGIN CONCURRENT").unwrap();
+
+        // Stop A in its inner transaction, before it writes.
+        let injector =
+            FixedYieldInjector::new([CursorYieldPoint::AdvanceBtreeBackwardProgress.point()]);
+        conn_a.set_yield_injector(Some(injector.clone()));
+        let mut insert_a = conn_a.prepare("INSERT INTO t(w) VALUES (1)").unwrap();
+        loop {
+            match insert_a.step().unwrap() {
+                StepResult::IO | StepResult::Yield => {
+                    if injector.is_empty() {
+                        break;
+                    }
+                    conn_a.get_pager().io.step().unwrap();
+                }
+                other => panic!("A's insert should yield in its id allocation, got {other:?}"),
+            }
+        }
+        conn_a.set_yield_injector(None);
+
+        conn_b.execute(ddl).unwrap();
+
+        let insert = insert_a.run_collect_rows();
+        assert!(
+            matches!(insert, Err(LimboError::WriteWriteConflict)),
+            "{ddl}: A's insert must fail with the conflict, got {insert:?}"
+        );
+        drop(insert_a);
+        let _ = conn_a.execute("COMMIT");
+
+        conn_b.execute(after_ddl).unwrap();
+        let reader = db.connect();
+        assert_eq!(
+            get_rows(
+                &reader,
+                "SELECT name, seq FROM sqlite_sequence ORDER BY name"
+            ),
+            expected_seq,
+            "{ddl}: sqlite_sequence must not keep a row for the old table name"
+        );
+    }
+}
+
 /// Regression: a multi-row `INSERT INTO autoinc_table VALUES (...), (...)`
 /// inside `BEGIN CONCURRENT` whose second-row nextval exhausts the
 /// AUTOINCREMENT sequence must leave NO partial row committed — even
