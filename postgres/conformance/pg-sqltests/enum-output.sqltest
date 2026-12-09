@@ -1,0 +1,262 @@
+# A value of an enum type is the id of its label. An expression computes with
+# the id, and the label is written where the value is shown or becomes text.
+
+@database :memory:
+
+setup moods {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE t (id int PRIMARY KEY, m mood, ms mood[]);
+    INSERT INTO t VALUES (1, 'happy', '{sad,happy}'), (2, 'sad', '{ok}'), (3, NULL, NULL);
+}
+
+@setup moods
+test enum-result-columns-show-labels {
+    SELECT id, m, ms FROM t ORDER BY id;
+}
+expect {
+    1|happy|{sad,happy}
+    2|sad|{ok}
+    3||
+}
+
+@setup moods
+test enum-in-a-subquery-a-cte-and-a-view-shows-labels {
+    SELECT (SELECT m FROM t WHERE id = 1), x FROM (SELECT m AS x FROM t WHERE id = 2) s;
+    WITH c AS (SELECT m FROM t) SELECT m FROM c WHERE m >= 'ok' ORDER BY m;
+    CREATE VIEW v AS SELECT id, m FROM t;
+    SELECT m FROM v WHERE id = 1;
+}
+expect {
+    happy|sad
+    happy
+    happy
+}
+
+@setup moods
+test enum-in-case-and-coalesce-shows-labels {
+    SELECT CASE WHEN id = 1 THEN m ELSE 'ok' END, coalesce(m, 'ok') FROM t ORDER BY id;
+}
+expect {
+    happy|happy
+    ok|sad
+    ok|ok
+}
+
+@setup moods
+test enum-sorts-groups-and-aggregates-in-the-order-of-the-labels {
+    SELECT m FROM t ORDER BY m DESC NULLS LAST;
+    SELECT min(m), max(m), count(DISTINCT m) FROM t;
+    SELECT m, count(*) FROM t GROUP BY m ORDER BY m NULLS FIRST;
+    SELECT m FROM t UNION SELECT 'ok'::mood ORDER BY 1;
+}
+expect {
+    happy
+    sad
+
+    sad|happy|2
+    |1
+    sad|1
+    happy|1
+    sad
+    ok
+    happy
+
+}
+
+@setup moods
+test enum-window-functions-show-labels {
+    SELECT id, max(m) OVER (ORDER BY id), first_value(m) OVER (ORDER BY m) FROM t ORDER BY id;
+}
+expect {
+    1|happy|sad
+    2|happy|sad
+    3|happy|sad
+}
+
+@setup moods
+test enum-cast-to-a-string-type-gives-the-label {
+    SELECT m::text, m::varchar, CAST(m AS text), m::text = 'happy' FROM t ORDER BY id;
+}
+expect {
+    happy|happy|happy|t
+    sad|sad|sad|f
+    |||
+}
+
+@setup moods
+test enum-cast-to-itself-and-through-text-keeps-the-value {
+    SELECT 'ok'::mood::mood, 'ok'::mood::text::mood, m::mood FROM t WHERE id = 1;
+    SELECT ms::mood[], ('{ok,sad}'::mood[])[2] FROM t WHERE id = 1;
+}
+expect {
+    ok|ok|happy
+    {sad,happy}|sad
+}
+
+@setup moods
+test enum-array-cast-to-text-array-gives-the-labels {
+    SELECT ms::text[], array_to_string(ms, ',') FROM t WHERE id = 1;
+    SELECT array_to_string(array_agg(m ORDER BY id), ',') FROM t;
+}
+expect {
+    {sad,happy}|sad,happy
+    happy,sad
+}
+
+@setup moods
+test enum-text-functions-take-the-label {
+    SELECT upper(m::text), length(m::text) FROM t WHERE id = 1;
+    SELECT string_agg(m::text, ',' ORDER BY m) FROM t;
+}
+expect {
+    HAPPY|5
+    sad,happy
+}
+
+@setup moods
+test enum-concatenation-writes-the-label {
+    SELECT m || '!', '!' || m, concat(m, 'x'), format('%s', m) FROM t ORDER BY id;
+}
+expect {
+    happy!|!happy|happyx|happy
+    sad!|!sad|sadx|sad
+    ||x|
+}
+
+@setup moods
+test enum-concatenated-with-an-enum-has-no-operator {
+    SELECT m || m FROM t;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: mood || mood
+}
+
+@setup moods
+test enum-returning-shows-labels {
+    UPDATE t SET m = 'ok' WHERE id = 2 RETURNING m, ms;
+    INSERT INTO t VALUES (4, 'sad', '{happy}') RETURNING m, ms;
+    DELETE FROM t WHERE id = 1 RETURNING m;
+}
+expect {
+    ok|{ok}
+    sad|{happy}
+    happy
+}
+
+@setup moods
+test enum-written-to-an-enum-column-keeps-its-value {
+    CREATE TABLE t2 (m mood);
+    INSERT INTO t2 SELECT m FROM t;
+    INSERT INTO t2 VALUES ('ok'::mood);
+    UPDATE t SET m = coalesce(m, 'ok');
+    SELECT m FROM t2 ORDER BY m NULLS FIRST;
+    SELECT m FROM t ORDER BY id;
+}
+expect {
+
+    sad
+    ok
+    happy
+    happy
+    sad
+    ok
+}
+
+@setup moods
+test enum-written-to-a-text-column-is-its-label {
+    CREATE TABLE s (x text);
+    INSERT INTO s SELECT m FROM t WHERE id = 1;
+    INSERT INTO s VALUES ('ok'::mood);
+    UPDATE s SET x = (SELECT m FROM t WHERE id = 2) WHERE x = 'ok';
+    SELECT x FROM s ORDER BY x;
+}
+expect {
+    happy
+    sad
+}
+
+@setup moods
+test enum-check-compares-with-a-label {
+    CREATE TABLE c (m mood CHECK (m <> 'sad'));
+    INSERT INTO c VALUES ('ok');
+    SELECT m FROM c;
+    INSERT INTO c VALUES ('sad');
+}
+@sqlstate 23514
+expect error {
+    new row for relation "c" violates check constraint "c_m_check"
+}
+
+@setup moods
+test enum-default-and-domain-show-labels {
+    CREATE DOMAIN dm AS mood;
+    CREATE TABLE d (id int, m mood DEFAULT 'ok', v dm);
+    INSERT INTO d (id, v) VALUES (1, 'happy'), (2, 'sad');
+    SELECT m, v, v::text FROM d ORDER BY d.v;
+}
+expect {
+    ok|sad|sad
+    ok|happy|happy
+}
+
+@setup moods
+test enum-alter-type-changes-the-labels-shown {
+    ALTER TYPE mood RENAME VALUE 'happy' TO 'glad';
+    ALTER TYPE mood ADD VALUE 'meh' BEFORE 'ok';
+    INSERT INTO t VALUES (4, 'meh', '{meh,glad}');
+    SELECT m, ms FROM t ORDER BY m NULLS LAST;
+}
+expect {
+    sad|{ok}
+    meh|{meh,glad}
+    glad|{sad,glad}
+    |
+}
+
+@setup moods
+test enum-copy-to-writes-labels {
+    COPY t TO STDOUT;
+}
+expect {
+    1|happy|{sad,happy}
+    2|sad|{ok}
+    3|\N|\N
+}
+
+@setup moods
+test enum-index-scan-shows-labels {
+    CREATE INDEX ti ON t (m);
+    SELECT id, m FROM t WHERE m > 'sad' ORDER BY m;
+    SELECT id FROM t WHERE m IN (SELECT m FROM t WHERE id = 1);
+}
+expect {
+    1|happy
+    1
+}
+
+@setup moods
+test enum-array-concatenated-with-an-enum-or-an-enum-array {
+    SELECT ms || 'sad'::mood, ms || ARRAY['sad']::mood[], 'ok'::mood || ms FROM t WHERE id = 1;
+}
+expect {
+    {sad,happy,sad}|{sad,happy,sad}|{ok,sad,happy}
+}
+
+@setup moods
+test enum-array-functions-take-the-enum-of-the-array {
+    SELECT id FROM t WHERE 'sad'::mood = ANY(ms) ORDER BY id;
+    SELECT array_position(ms, 'happy'::mood), array_remove(ms, 'sad'::mood), array_append(ms, 'ok'::mood) FROM t WHERE id = 1;
+}
+expect {
+    1
+    2|{happy}|{sad,happy,ok}
+}
+
+@setup moods
+test enum-in-json-is-its-label {
+    SELECT to_json(m), to_jsonb(ms), array_to_json(ms), to_json(ms), to_json(ARRAY[m, NULL]) FROM t WHERE id = 1;
+}
+expect {
+    "happy"|["sad", "happy"]|["sad","happy"]|["sad","happy"]|["happy",null]
+}

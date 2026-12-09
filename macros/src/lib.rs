@@ -767,6 +767,31 @@ pub fn funnel(attr: TokenStream, item: TokenStream) -> TokenStream {
     funnel::passthrough::<funnel::FunnelArgs>(attr.into(), item.into()).into()
 }
 
+/// Adds an anodized spec (`requires`, `maintains`, `captures`, `ensures`) to a
+/// function. It expands to `#[cfg_attr(anodized_panic, ::anodized::spec(..))]`,
+/// so a normal build does not compile the spec and does not run it.
+///
+/// Run the checks with
+/// `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
+/// anodized 0.5.1 also adds hidden items next to the function. They do not
+/// compile in a trait `impl`, and `anodized_discard_specs` removes them.
+///
+/// ```ignore
+/// use turso_macros::spec;
+///
+/// #[spec(requires: self.holds_read_lock())]
+/// fn find_frame(&self, page_id: u64) -> Result<Option<u64>> { ... }
+/// ```
+#[proc_macro_attribute]
+pub fn spec(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let attr = proc_macro2::TokenStream::from(attr);
+    let item = proc_macro2::TokenStream::from(item);
+    TokenStream::from(quote! {
+        #[cfg_attr(anodized_panic, ::anodized::spec(#attr))]
+        #item
+    })
+}
+
 /// Lets one expression do what a funnel bans, and says why in `reason`. It
 /// expands to the expression. Use it only when the code cannot call the
 /// funnel. ast-grep does not parse the arguments of a macro call, so no rule

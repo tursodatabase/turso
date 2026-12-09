@@ -578,4 +578,26 @@ mod tests {
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
         server.abort();
     }
+
+    // A server that follows client order, as rustls does, picks the first
+    // group that both sides support. Classical X25519 first would let a
+    // passive attacker record traffic and decrypt it later.
+    #[cfg(all(feature = "tls-aws-lc", not(target_arch = "wasm32")))]
+    #[test]
+    fn tls_config_offers_post_quantum_key_exchange_first() {
+        let mut client =
+            rustls::ClientConnection::new(Arc::new(tls_config()), "localhost".try_into().unwrap())
+                .unwrap();
+        let mut hello = Vec::new();
+        client.write_tls(&mut hello).unwrap();
+        let mut acceptor = rustls::server::Acceptor::default();
+        acceptor.read_tls(&mut hello.as_slice()).unwrap();
+        let accepted = acceptor
+            .accept()
+            .map_err(|(err, _)| err)
+            .unwrap()
+            .expect("the client must send a whole ClientHello");
+        let groups = accepted.client_hello().named_groups().unwrap();
+        assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+    }
 }

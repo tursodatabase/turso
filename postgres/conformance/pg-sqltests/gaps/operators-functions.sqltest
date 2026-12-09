@@ -113,15 +113,11 @@ expect {
 }
 
 # B-12: ILIKE non-ASCII
-@compat-gap "operator:text ~~* text"
 test ilike-non-ascii {
     SELECT 'Ärger' ILIKE 'ä%';
 }
 expect {
     t
-}
-expect @tursopg {
-    f
 }
 
 # B-14: NOT LIKE / NOT ILIKE
@@ -523,7 +519,7 @@ test json-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42601
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-66: jsonb_agg
@@ -535,31 +531,7 @@ test jsonb-agg {
 expect {
     [1, 2, 3, 4]
 }
-@sqlstate 42601
-expect @tursopg error {}
-
-# B-68: row_to_json / to_json(row)
-@setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:row_to_json"
-test row-to-json-to-json-row {
-    SELECT row_to_json(t) FROM t WHERE id = 2;
-}
-expect {
-    {"id":2,"s":"Abd","n":null,"arr":["c"],"ia":[3],"j":{"a": 2, "n": 2},"ok":false}
-}
-@sqlstate 42703
-expect @tursopg error {}
-
-# B-69: to_json(t.*) of table alias
-@setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "function:to_json"
-test to-json-t-of-table-alias {
-    SELECT to_json(x.*) FROM t x WHERE id = 2;
-}
-expect {
-    {"id":2,"s":"Abd","n":null,"arr":["c"],"ia":[3],"j":{"a": 2, "n": 2},"ok":false}
-}
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-70: array_to_json
@@ -580,7 +552,7 @@ test json-object-agg {
 expect {
     { "abc" : 10, "Abd" : null }
 }
-@sqlstate 42601
+@sqlstate 42883
 expect @tursopg error {}
 
 # B-72: coalesce(json_agg(...), '[]')
@@ -674,15 +646,11 @@ expect {
 expect @tursopg error {}
 
 # B-82: integer division truncates
-@compat-gap "type:numeric"
 test integer-division-truncates {
     SELECT 5 / 2, -7 / 2, 7 % 3, 5 / 2.0;
 }
 expect {
     2|-3|1|2.5000000000000000
-}
-expect @tursopg {
-    2|-3|1|2.5
 }
 
 # B-83: ^ is power
@@ -705,15 +673,11 @@ expect {
 }
 
 # B-85: float output
-@compat-gap "type:float8"
 test float-output {
     SELECT 0.1::float8 + 0.2::float8, 1::float8 / 3, 1e300::float8 * 10;
 }
 expect {
     0.30000000000000004|0.3333333333333333|1e+301
-}
-expect @tursopg {
-    0.30000000000000004|0.3333333333333333|1e301
 }
 
 # B-86: default NULL ordering ASC (nulls last)
@@ -751,19 +715,14 @@ expect {
 
 # B-90: count/sum/avg output
 @setup t_id_s_n_arr_ia_j_ok_with_rows
-@compat-gap "type:numeric"
 test count-sum-avg-output {
     SELECT count(*), sum(n), avg(n) FROM t;
 }
 expect {
     4|45|15.0000000000000000
 }
-expect @tursopg {
-    4|45|15.0
-}
 
 # B-91: sum(numeric) keeps scale
-@compat-gap "type:numeric"
 test sum-numeric-keeps-scale {
     CREATE TABLE v (x numeric);
     INSERT INTO v VALUES (1.10), (2.20);
@@ -771,9 +730,6 @@ test sum-numeric-keeps-scale {
 }
 expect {
     3.30
-}
-expect @tursopg {
-    3.3000000000000003
 }
 
 # B-92: date_trunc / extract
@@ -972,7 +928,7 @@ test jsonb-set-operators {
 expect {
     {"a": 2}|{"a": 1, "b": 2}|{"b": 2}
 }
-@sqlstate 42883
+@sqlstate 42601
 expect @tursopg error {}
 
 # B-123: jsonb_typeof / jsonb_array_length
@@ -1036,6 +992,41 @@ expect raw {
  {"id":2,"s":"Abd"}]
 }
 @sqlstate 42703
+expect @tursopg error {}
+
+# The name of a function in FROM that returns one value for each row is the
+# value in PostgreSQL. tursopg cannot tell it from the row of a subquery.
+@compat-gap "function:to_json"
+test to-json-of-the-name-of-a-function-in-from {
+    SELECT to_json(g) FROM generate_series(1, 2) g(n);
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:to_jsonb"
+test to-jsonb-of-the-star-of-a-function-in-from {
+    SELECT to_jsonb(g.*) FROM generate_series(1, 2) g;
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:to_json"
+test to-json-of-the-name-of-unnest-in-from {
+    SELECT to_json(x) FROM unnest(ARRAY[1, 2]) x(v);
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
 expect @tursopg error {}
 
 # B-113: RETURNING with expressions
@@ -1169,20 +1160,6 @@ expect {
 }
 expect @tursopg {
     {"a": 1}{"b": 2}
-}
-
-# B-129: jsonb - removes a key
-# B-122 also uses -.
-@compat-gap "operator:jsonb - text"
-test jsonb-removes-a-key {
-    SELECT '{"a":1,"b":2}'::jsonb - 'a';
-}
-expect {
-    {"b": 2}
-}
-@sqlstate 42883
-expect @tursopg error {
-    operator does not exist: jsonb - text
 }
 
 # B-130: 16 nested scalar subqueries

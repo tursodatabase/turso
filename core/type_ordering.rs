@@ -111,6 +111,7 @@ static STORED_VECTOR_DEF: OrderingDef = OrderingDef {
 };
 
 impl TypeOrdering {
+    /// The numbers of a numeric. A text operand may be `NaN` or an infinity.
     pub const fn numeric() -> Self {
         Self(Kind::Defined(&NUMERIC_DEF))
     }

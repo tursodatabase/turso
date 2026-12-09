@@ -61,6 +61,12 @@ This project includes a vendored copy of crossbeam-skiplist (in `core/skiplist`)
 * License: licenses/core/crossbeam-skiplist-mit-license.md (MIT License)
 * Homepage: https://github.com/crossbeam-rs/crossbeam
 
+This project depends on anodized, distributed by the Anodized Project Contributors:
+
+* License: licenses/core/anodized-apache-license.md (Apache License v2.0)
+* License: licenses/core/anodized-mit-license.md (MIT License)
+* Homepage: https://github.com/anodized-rs/anodized
+
 This project depends on pastey, distributed by the pastey authors:
 
 * License: licenses/core/pastey-apache-license.md (Apache License v2.0)
@@ -99,6 +105,13 @@ The FTS profiler depends on spin, distributed by the spin-rs authors:
 * License: licenses/perf/spin-mit-license.md (MIT License)
 * Homepage: https://github.com/mvdnes/spin-rs
 
+The PostgreSQL frontend contains Rust translated from PostgreSQL 18.6 in
+postgres/frontend/resolve/, the rules that choose a function from the types of
+its arguments:
+
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://www.postgresql.org
+
 The PostgreSQL frontend depends on Chumsky, distributed by the Chumsky authors:
 
 * License: licenses/chumsky-mit-license.md (MIT License)
@@ -121,8 +134,10 @@ The PostgreSQL dump fuzzer uses comfy-table, distributed by its authors:
 * Homepage: https://github.com/nukesor/comfy-table
 
 postgres/catalog/upstream/postgres.bki is the file that PostgreSQL's genbki.pl
-generates from the catalog data files of the PostgreSQL source tree, and
-postgres/catalog/src/generated.rs is generated from that file:
+generates from the catalog data files of the PostgreSQL source tree.
+postgres/catalog/upstream/initdb.bki has the rows of the system catalogs of a
+cluster that PostgreSQL's initdb made. postgres/catalog/src/generated.rs is
+generated from those two files:
 
 * License: licenses/postgres-license.md (PostgreSQL License)
 * Homepage: https://www.postgresql.org/

@@ -1,0 +1,23 @@
+# Bans a default implementation of a method of the DialectChecks and
+# DialectTyping traits.
+# A default would accept or refuse a statement for each dialect that does
+# not implement the method, without a decision. Without a default, a dialect
+# that leaves the method out does not compile.
+id: dialect-checks-have-no-default
+language: rust
+severity: error
+message: "Declare this method without a body, so that each dialect must implement it."
+files:
+  - core/dialect/**
+rule:
+  kind: function_item
+  has:
+    field: body
+    kind: block
+  inside:
+    kind: declaration_list
+    inside:
+      kind: trait_item
+      has:
+        field: name
+        regex: ^(DialectChecks|DialectTyping)$

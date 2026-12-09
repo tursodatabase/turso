@@ -220,10 +220,25 @@ pub(crate) fn serialize_array_from_blob(
             result.push(',');
         }
         first = false;
-        write_value_ref_pg(&mut result, &vref, dialect, element_output)?;
+        write_value_ref_pg(&mut result, &vref, dialect, element_output.as_ref())?;
     }
     result.push('}');
     Ok(result)
+}
+
+/// The PostgreSQL text of the array `array`, as `array_out` writes it, with
+/// each element written by `element_output` when there is one. None when
+/// `array` is not an array.
+pub fn array_text(
+    array: &Value,
+    dialect: &dyn Dialect,
+    element_output: Option<TextOutput>,
+) -> Option<Result<String>> {
+    match array {
+        Value::Blob(blob) if blob.is_empty() => Some(Ok("{}".to_string())),
+        Value::Blob(blob) => Some(serialize_array_from_blob(blob, dialect, element_output)),
+        _ => None,
+    }
 }
 
 /// Formats texts as an array literal in the same format, such as
@@ -244,10 +259,10 @@ fn write_value_ref_pg(
     result: &mut String,
     val: &crate::ValueRef<'_>,
     dialect: &dyn Dialect,
-    element_output: Option<TextOutput>,
+    element_output: Option<&TextOutput>,
 ) -> Result<()> {
     if let (Some(output), false) = (element_output, matches!(val, crate::ValueRef::Null)) {
-        let text = output(&Value::try_from(*val)?)?;
+        let text = output.write(&Value::try_from(*val)?)?;
         write_pg_text_element(result, &text);
         return Ok(());
     }
@@ -1105,7 +1120,12 @@ mod tests {
             panic!("Expected Blob");
         };
         let dialect = crate::dialect::cannot_parse::DialectThatCannotParse;
-        let text = serialize_array_from_blob(blob, &dialect, Some(yes_no)).unwrap();
+        let text = serialize_array_from_blob(
+            blob,
+            &dialect,
+            Some(crate::types::TextOutput::from_fn(yes_no)),
+        )
+        .unwrap();
         assert_eq!(text, "{yes,NULL,no}");
     }
 

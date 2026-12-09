@@ -1,0 +1,62 @@
+@database :memory:
+
+# SQLite resolves the names in a named window only when a function call uses
+# the window (resolve.c:1315-1320, sqlite3WindowUpdate). It resolves the
+# WINDOW clause itself only when it renames objects (resolve.c:1997). So a
+# window that no call uses reports no error, and an aggregate in it does not
+# make the query an aggregate query.
+
+setup tables {
+    CREATE TABLE t(a INTEGER, b INTEGER);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL);
+}
+
+@setup tables
+test unused-window-with-bad-call {
+    SELECT a FROM t WINDOW w AS (ORDER BY abs(1, 2)) ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup tables
+test unused-window-with-aggregate {
+    SELECT a FROM t WINDOW w AS (ORDER BY max(a)) ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup tables
+test used-window-with-bad-call {
+    SELECT sum(a) OVER w FROM t WINDOW w AS (ORDER BY abs(1, 2));
+}
+expect error {
+    wrong number of arguments to function abs()
+}
+
+# A call uses the last window with its name. SQLite does not resolve the
+# earlier one.
+@setup tables
+test call-uses-last-window-with-the-name {
+    SELECT a, sum(a) OVER w FROM t WINDOW w AS (ORDER BY nosuchcol), w AS (ORDER BY a) ORDER BY a;
+}
+expect {
+    1|1
+    2|3
+    3|6
+}
+
+@setup tables
+test earlier-window-with-the-same-name-is-not-bound {
+    SELECT a, sum(a) OVER w FROM t WINDOW w AS (ORDER BY a), w AS (ORDER BY b) ORDER BY a;
+}
+expect {
+    1|4
+    2|6
+    3|3
+}

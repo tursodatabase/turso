@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 pub mod cmdtag;
 pub mod copy;
 mod create_function;
@@ -7,6 +9,8 @@ mod identifier_list;
 mod names;
 mod policy_condition;
 pub mod prepared;
+pub mod role_keyword;
+pub use names::schema_qualifier;
 use pg_query::NodeEnum;
 pub use pg_query::ParseResult;
 use thiserror::Error;
@@ -14,11 +18,6 @@ use thiserror::Error;
 pub mod sqlstate;
 pub mod translator;
 mod type_name;
-
-/// The frontend function that the translator calls for `timestamp + interval`
-/// and `timestamp - interval` with an interval literal. Its arguments are the
-/// timestamp and the interval's months, days and microseconds.
-pub const TIMESTAMP_PLUS_INTERVAL_FUNCTION: &str = "pg_timestamp_plus_interval";
 
 pub use pg_query_error::PgQueryError;
 
@@ -60,7 +59,11 @@ pub enum ParseError {
     /// without a schema. If the schema does not exist, PostgreSQL reports the
     /// missing schema. Only a caller with a connection can find that out.
     #[error("a schema-qualified {kind} name is not supported")]
-    SchemaQualifiedName { kind: String, schema: String },
+    SchemaQualifiedName {
+        kind: String,
+        schema: String,
+        name: String,
+    },
     /// A type of a function's parameter or result that is not built in. It
     /// is a relation or a custom type, which tursopg does not support in a
     /// function, or it does not exist. Only a caller with a connection can
@@ -71,13 +74,16 @@ pub enum ParseError {
         name: String,
         /// The type as PostgreSQL writes it in errors, such as `public.t[]`.
         full_name: String,
+        /// Whether the name was written with `[]`, so that the question is
+        /// whether the array type exists.
+        is_array: bool,
         used_as: FunctionTypeUse,
     },
 }
 
 impl ParseError {
     /// An error that PostgreSQL reports with SQLSTATE `sqlstate`.
-    pub(crate) fn sqlstate(sqlstate: &'static str, message: impl Into<String>) -> Self {
+    pub fn sqlstate(sqlstate: &'static str, message: impl Into<String>) -> Self {
         Self::Sqlstate {
             sqlstate,
             message: message.into(),
@@ -161,46 +167,45 @@ pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
     pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(parse_error)
 }
 
-/// Parses a stored table definition without truncating engine relation names.
+/// Parses a CREATE TABLE or ALTER TABLE statement, but does not truncate the
+/// engine names of its relations. The statement is the stored text of a table,
+/// or a statement with foreign keys that name their tables by engine name.
 pub fn parse_stored_table(sql: &str) -> Result<ParseResult, ParseError> {
     let mut parsed = parse(sql)?;
     for raw in &mut parsed.protobuf.stmts {
-        if let Some(node) = raw.stmt.as_mut() {
-            restore_stored_relation_names(sql, node)?;
+        let Some(node) = raw.stmt.as_mut() else {
+            continue;
+        };
+        if let Some(NodeEnum::CreateStmt(create)) = &mut node.node {
+            if let Some(relation) = create.relation.as_mut() {
+                restore_engine_name(sql, relation)?;
+            }
         }
+        // A session writes an engine name at each table that
+        // `foreign_key_tables` finds. The same walk finds the names here.
+        visit_foreign_key_tables(node, &mut |table| restore_engine_name(sql, table))?;
     }
     Ok(parsed)
 }
 
-fn restore_stored_relation_names(
+/// Puts back the engine name of `relation` from `sql` if pg_query truncated
+/// it.
+fn restore_engine_name(
     sql: &str,
-    node: &mut pg_query::protobuf::Node,
+    relation: &mut pg_query::protobuf::RangeVar,
 ) -> Result<(), ParseError> {
-    let (relation, children) = match &mut node.node {
-        Some(NodeEnum::CreateStmt(create)) => {
-            (create.relation.as_mut(), &mut create.table_elts[..])
-        }
-        Some(NodeEnum::ColumnDef(column)) => (None, &mut column.constraints[..]),
-        Some(NodeEnum::Constraint(constraint)) => (constraint.pktable.as_mut(), &mut [][..]),
-        _ => return Ok(()),
-    };
-    if let Some(relation) = relation {
-        // Namespace prefixes are added after PostgreSQL has checked the user
-        // name. Applying its identifier limit again can sever table/index and
-        // foreign-key references when loading a schema.
-        if relation.schemaname.is_empty()
-            && relation.relname.starts_with("__turso_ns")
-            && relation.location >= 0
-        {
-            let start = relation.location as usize;
-            let end = qualified_name_end(sql, start)?;
-            relation.relname = turso_ast::Name::from_string(&sql[start..end])
-                .as_str()
-                .to_string();
-        }
-    }
-    for child in children {
-        restore_stored_relation_names(sql, child)?;
+    // Namespace prefixes are added after PostgreSQL has checked the user
+    // name. Applying its identifier limit again can sever table/index and
+    // foreign-key references when loading a schema.
+    if relation.schemaname.is_empty()
+        && names::is_mangled_name(&relation.relname)
+        && relation.location >= 0
+    {
+        let start = relation.location as usize;
+        let end = qualified_name_end(sql, start)?;
+        relation.relname = turso_ast::Name::from_string(&sql[start..end])
+            .as_str()
+            .to_string();
     }
     Ok(())
 }
@@ -308,9 +313,20 @@ pub fn quote_identifier(ident: &str) -> String {
     format!("\"{}\"", ident.replace('"', "\"\""))
 }
 
-/// `sql` with `schema` in front of the table name that starts at byte
+/// The name of a sequence, as its `parts` (`[name]` or `[schema, name]`),
+/// written so that `regclass` reads it back: each part is quoted where it
+/// needs quotes. A dot inside a part stays inside it.
+pub fn sequence_name_text(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| quote_identifier(part))
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// `sql` with `schema` in front of the name that starts at byte
 /// offset `location`.
-pub fn qualify_create_table_name(sql: &str, location: usize, schema: &str) -> String {
+pub fn qualify_name_at(sql: &str, location: usize, schema: &str) -> String {
     let mut sql = sql.to_string();
     sql.insert_str(location, &format!("{}.", quote_identifier(schema)));
     sql
@@ -324,8 +340,17 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
     sql
 }
 
+/// Returns `sql` with `CONSTRAINT name` before the constraint that the ALTER
+/// TABLE ADD CONSTRAINT statement `sql` adds without a name. The constraint
+/// starts at the byte offset `location`.
+pub fn name_added_constraint(sql: &str, location: usize, name: &str) -> String {
+    let mut sql = sql.to_string();
+    sql.insert_str(location, &format!("CONSTRAINT {} ", quote_identifier(name)));
+    sql
+}
+
 /// `sql`, a CREATE TABLE statement, with its serial or identity column
-/// `column` written out with its sequence `sequence`, the name the stored
+/// `column` written out with its sequence `sequence`, the parts of the name the stored
 /// text gives it. A serial column becomes what `serial` stands for: the
 /// integer type, NOT NULL and a DEFAULT of `nextval` of `sequence`. An
 /// identity column keeps its kind and gets a `SEQUENCE NAME` option. A table
@@ -334,7 +359,7 @@ pub fn name_create_index(sql: &str, location: usize, name: &str) -> String {
 pub fn write_out_serial_column(
     sql: &str,
     column: &str,
-    sequence: &str,
+    sequence: &[&str],
 ) -> Result<String, ParseError> {
     use pg_query::protobuf::node::Node;
     use pg_query::NodeRef;
@@ -371,12 +396,7 @@ pub fn write_out_serial_column(
         };
         let start = identity.location as usize;
         let end = identity_constraint_end(sql, start)?;
-        let name = match sequence.split_once('.') {
-            Some((schema, name)) => {
-                format!("{}.{}", quote_identifier(schema), quote_identifier(name))
-            }
-            None => quote_identifier(sequence),
-        };
+        let name = sequence_name_text(sequence);
         return Ok(format!(
             "{}GENERATED {kind} AS IDENTITY (SEQUENCE NAME {name}){}",
             &sql[..start],
@@ -403,7 +423,7 @@ pub fn write_out_serial_column(
     };
     let location = type_name.location as usize;
     let end = qualified_name_end(sql, location)?;
-    let sequence = sequence.replace('\'', "''");
+    let sequence = sequence_name_text(sequence).replace('\'', "''");
     Ok(format!(
         "{}{integer_type} NOT NULL DEFAULT nextval('{sequence}'){}",
         &sql[..location],
@@ -445,11 +465,9 @@ pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, 
 }
 
 /// The schema, if the statement names one, and name of the table being
-/// altered, when the statement is `ALTER TABLE t ADD COLUMN`. Returns None
-/// for all other statements.
-pub fn alter_table_add_column_table(
-    parse_result: &ParseResult,
-) -> Option<(Option<String>, String)> {
+/// altered, when the statement is `ALTER TABLE t ADD COLUMN` or `ALTER TABLE
+/// t ADD CONSTRAINT`. Returns None for all other statements.
+pub fn alter_table_add_table(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::AlterTableType;
     use pg_query::NodeRef;
@@ -463,7 +481,10 @@ pub fn alter_table_add_column_table(
     let Some(Node::AlterTableCmd(cmd)) = &cmd.node else {
         return None;
     };
-    if AlterTableType::try_from(cmd.subtype).ok()? != AlterTableType::AtAddColumn {
+    if !matches!(
+        AlterTableType::try_from(cmd.subtype).ok()?,
+        AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint
+    ) {
         return None;
     }
     Some((
@@ -502,41 +523,55 @@ pub struct ForeignKeyTable {
 }
 
 /// The tables that the foreign keys of a CREATE TABLE or ALTER TABLE
-/// statement refer to, in the order they are written.
-pub fn foreign_key_tables(parse_result: &ParseResult) -> Vec<ForeignKeyTable> {
+/// statement refer to, in the order they are written. This function does not
+/// change `parse_result`. It takes it as mutable only because it shares its
+/// walk with `parse_stored_table`, which changes names.
+pub fn foreign_key_tables(parse_result: &mut ParseResult) -> Vec<ForeignKeyTable> {
     let mut tables = Vec::new();
-    for stmt in &parse_result.protobuf.stmts {
-        if let Some(node) = &stmt.stmt {
-            collect_foreign_key_tables(node, &mut tables);
+    for stmt in &mut parse_result.protobuf.stmts {
+        if let Some(node) = stmt.stmt.as_mut() {
+            let Ok(()) = visit_foreign_key_tables(node, &mut |table| {
+                tables.push(ForeignKeyTable {
+                    location: table.location as usize,
+                    schema: (!table.schemaname.is_empty()).then(|| table.schemaname.clone()),
+                    name: table.relname.clone(),
+                });
+                Ok::<(), std::convert::Infallible>(())
+            });
         }
     }
     tables.sort_by_key(|table| table.location);
     tables
 }
 
-fn collect_foreign_key_tables(node: &pg_query::protobuf::Node, tables: &mut Vec<ForeignKeyTable>) {
-    let children: &[pg_query::protobuf::Node] = match &node.node {
-        Some(NodeEnum::CreateStmt(create)) => &create.table_elts,
-        Some(NodeEnum::AlterTableStmt(alter)) => &alter.cmds,
-        Some(NodeEnum::AlterTableCmd(cmd)) => {
-            cmd.def.as_deref().map(std::slice::from_ref).unwrap_or(&[])
-        }
-        Some(NodeEnum::ColumnDef(column)) => &column.constraints,
+/// Calls `visit` for the table of each foreign key in `node`. This function is
+/// the only list of the nodes that can hold a foreign key. `foreign_key_tables`
+/// and `parse_stored_table` must find the same tables, else a long parent name
+/// stays truncated and a foreign key can refer to the wrong table.
+fn visit_foreign_key_tables<E>(
+    node: &mut pg_query::protobuf::Node,
+    visit: &mut impl FnMut(&mut pg_query::protobuf::RangeVar) -> Result<(), E>,
+) -> Result<(), E> {
+    let children: &mut [pg_query::protobuf::Node] = match &mut node.node {
+        Some(NodeEnum::CreateStmt(create)) => &mut create.table_elts,
+        Some(NodeEnum::AlterTableStmt(alter)) => &mut alter.cmds,
+        Some(NodeEnum::AlterTableCmd(cmd)) => cmd
+            .def
+            .as_deref_mut()
+            .map_or(&mut [][..], std::slice::from_mut),
+        Some(NodeEnum::ColumnDef(column)) => &mut column.constraints,
         Some(NodeEnum::Constraint(constraint)) => {
-            if let Some(pktable) = &constraint.pktable {
-                tables.push(ForeignKeyTable {
-                    location: pktable.location as usize,
-                    schema: (!pktable.schemaname.is_empty()).then(|| pktable.schemaname.clone()),
-                    name: pktable.relname.clone(),
-                });
+            if let Some(table) = constraint.pktable.as_mut() {
+                visit(table)?;
             }
-            &[]
+            &mut []
         }
-        _ => &[],
+        _ => &mut [],
     };
     for child in children {
-        collect_foreign_key_tables(child, tables);
+        visit_foreign_key_tables(child, visit)?;
     }
+    Ok(())
 }
 
 /// The reg type that a string constant is cast to.
@@ -795,6 +830,32 @@ fn identity_constraint_end(sql: &str, location: usize) -> Result<usize, ParseErr
     Ok(end)
 }
 
+/// The offset of the name that `CREATE TYPE`, `CREATE DOMAIN` or `ALTER TYPE`
+/// makes or changes: the token after the two first words of `sql`.
+pub(crate) fn type_statement_target_location(sql: &str) -> Option<usize> {
+    use pg_query::protobuf::Token;
+
+    let scan = pg_query::scan(sql).ok()?;
+    let mut tokens = scan.tokens.iter().filter(|token| {
+        token.token != Token::CComment as i32 && token.token != Token::SqlComment as i32
+    });
+    let first = tokens.next()?.token;
+    let second = tokens.next()?.token;
+    let makes_or_changes = first == Token::Create as i32 || first == Token::Alter as i32;
+    let is_type = second == Token::TypeP as i32 || second == Token::DomainP as i32;
+    (makes_or_changes && is_type)
+        .then(|| tokens.next().map(|token| token.start as usize))
+        .flatten()
+}
+
+/// The identifier at byte offset `location` of `sql`, read whole: the name
+/// that pg_query cut at its identifier limit.
+pub(crate) fn name_at_location(sql: &str, location: usize) -> Option<String> {
+    let end = qualified_name_end(sql, location).ok()?;
+    sql.get(location..end)
+        .map(|text| turso_ast::Name::from_string(text).as_str().to_string())
+}
+
 /// The byte offset just past the name that starts at byte offset
 /// `location` of `sql`, with the schema that may be in front of it.
 fn qualified_name_end(sql: &str, location: usize) -> Result<usize, ParseError> {
@@ -982,8 +1043,8 @@ mod tests {
     #[test]
     fn foreign_key_tables_are_found_with_their_schema_and_location() {
         let sql = "CREATE TABLE t (a int REFERENCES app.p (id), b int, FOREIGN KEY (b) REFERENCES \"Q\"(id), c int REFERENCES other . r)";
-        let parse_result = parse(sql).unwrap();
-        let tables = foreign_key_tables(&parse_result);
+        let mut parse_result = parse(sql).unwrap();
+        let tables = foreign_key_tables(&mut parse_result);
         assert_eq!(
             tables,
             [
@@ -1014,13 +1075,30 @@ mod tests {
         );
         assert!(
             foreign_key_tables(
-                &parse("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES app.p (id)")
+                &mut parse("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES app.p (id)")
                     .unwrap()
             )
             .len()
                 == 1
         );
-        assert!(foreign_key_tables(&parse("CREATE TABLE t (a int)").unwrap()).is_empty());
+        assert!(foreign_key_tables(&mut parse("CREATE TABLE t (a int)").unwrap()).is_empty());
+    }
+
+    #[test]
+    fn parse_stored_table_keeps_long_foreign_key_tables_of_alter_table() {
+        // The engine name of a table has its namespace in front of the name. So
+        // the engine name can have more than the 63 bytes that PostgreSQL
+        // allows in a name.
+        let name = format!("__turso_ns1_{}", "p".repeat(60));
+        for sql in [
+            format!("ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES {name} (id)"),
+            format!("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES \"{name}\""),
+            format!("ALTER TABLE t ADD COLUMN a int REFERENCES {name}"),
+        ] {
+            let tables = foreign_key_tables(&mut parse_stored_table(&sql).unwrap());
+            let names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
+            assert_eq!(names, [name.as_str()], "{sql}");
+        }
     }
 
     #[test]

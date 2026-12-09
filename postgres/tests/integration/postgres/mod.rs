@@ -1,3 +1,4 @@
+mod alter_table_add_constraint;
 mod catalog;
 mod classes;
 mod copy;
@@ -11,6 +12,7 @@ mod namespace;
 mod parse_edge_cases;
 mod role;
 mod row_security;
+mod schema_types;
 mod sequence;
 mod table;
 mod type_aliases;

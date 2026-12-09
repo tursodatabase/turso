@@ -32,6 +32,8 @@ DELETE FROM logs WHERE created_at < date('now', '-90 days');
 
 The `RETURNING` clause causes the `DELETE` statement to return the values of each deleted row. The result columns can be any expression referencing the deleted row's columns.
 
+If the table has an alias, `RETURNING` names the table by its table name, as in SQLite: after `DELETE FROM t AS x`, `RETURNING t.a` works and `RETURNING x.a` fails. The PostgreSQL frontend names the table by its alias, as PostgreSQL does: `RETURNING x.a` works and `RETURNING t.a` fails.
+
 ```sql
 DELETE FROM sessions
 WHERE expires_at < datetime('now')

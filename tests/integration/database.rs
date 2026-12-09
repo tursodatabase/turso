@@ -268,44 +268,144 @@ fn test_open_refuses_file_with_postgres_table() {
     assert_that!(msg).contains("malformed database schema");
 }
 
-/// Earlier Turso versions accepted built-in function calls with an argument
-/// count the function does not take, such as `lpad` with 4 arguments, in
-/// generated columns and expression indexes. A database with such a schema must
-/// still open; only statements that evaluate the call fail.
+/// A file whose schema stores a generated column that CREATE TABLE refuses,
+/// written by SQLite with writable_schema. SQLite refuses the schema, so
+/// Turso must not compute the column.
 #[test]
-fn test_open_file_with_wrong_argument_count_in_schema() {
+fn test_stored_generated_column_with_random_is_refused() {
     let tmp_dir = tempfile::TempDir::new().unwrap();
-    let path = tmp_dir.path().join("wrong_arg_count.db");
+    let path = tmp_dir.path().join("gencol_random.db");
     let sqlite = rusqlite::Connection::open(&path).unwrap();
     sqlite
         .execute_batch(
-            "CREATE TABLE g(a, b AS (upper(a)));
-             CREATE TABLE i(a);
-             CREATE INDEX ia ON i(upper(a));
-             INSERT INTO g(a) VALUES ('x');
-             INSERT INTO i VALUES ('y');
+            "CREATE TABLE t(a INT, c AS (a+1));
              PRAGMA writable_schema = ON;
-             UPDATE sqlite_schema SET sql = 'CREATE TABLE g(a, b AS (lpad(a, 3, ''x'', ''y'')))'
-              WHERE name = 'g';
-             UPDATE sqlite_schema SET sql = 'CREATE INDEX ia ON i(lpad(a, 3, ''x'', ''y''))'
-              WHERE name = 'ia';",
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a INT, c AS (random()))'
+              WHERE name = 't';",
         )
         .unwrap();
     drop(sqlite);
 
-    let db = crate::common::TempDatabase::new_with_existent(&path);
-    let conn = db.connect_limbo();
-    let rows: Vec<(i64,)> = conn.exec_rows("SELECT 1");
-    assert_eq!(rows, vec![(1,)]);
-    let rows: Vec<(String,)> = conn.exec_rows("SELECT a FROM g");
-    assert_eq!(rows, vec![("x".to_string(),)]);
-    let rows: Vec<(String,)> = conn.exec_rows("SELECT a FROM i");
-    assert_eq!(rows, vec![("y".to_string(),)]);
+    let err = match open_plain_file(&path) {
+        Err(err) => err,
+        Ok(db) => {
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute("INSERT INTO t(a) VALUES (1)")
+                .and_then(|_| conn.execute("SELECT a FROM t"))
+                .expect_err("expected the stored generated column to be refused")
+        }
+    };
+    assert_that!(err.to_string())
+        .contains("non-deterministic functions prohibited in generated columns");
+}
 
-    for sql in ["SELECT b FROM g", "INSERT INTO i VALUES ('z')"] {
-        let err = conn.execute(sql).unwrap_err();
-        assert_that!(err.to_string()).contains("wrong number of arguments to function lpad()");
+/// A file whose schema stores a generated column that names a column with a
+/// table qualifier, written by SQLite with writable_schema. The qualifier
+/// must not be ignored: the schema is refused, as CREATE TABLE refuses it.
+#[test]
+fn test_stored_generated_column_with_qualified_name_is_refused() {
+    // As in SQLite, a qualifier that names the table itself is refused as the
+    // "." operator, and any other qualifier names no column.
+    for (qualifier, expected) in [
+        ("x", "no such column: x.a"),
+        ("temp.t", "no such column: temp.t.a"),
+        ("t", "the \".\" operator prohibited in generated columns"),
+        (
+            "main.t",
+            "the \".\" operator prohibited in generated columns",
+        ),
+    ] {
+        let tmp_dir = tempfile::TempDir::new().unwrap();
+        let path = tmp_dir.path().join("gencol_qualified.db");
+        let sqlite = rusqlite::Connection::open(&path).unwrap();
+        sqlite
+            .execute_batch(&format!(
+                "CREATE TABLE t(a INT, c AS (a+1));
+                 INSERT INTO t(a) VALUES (5);
+                 PRAGMA writable_schema = ON;
+                 UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a INT, c AS ({qualifier}.a))'
+                  WHERE name = 't';"
+            ))
+            .unwrap();
+        drop(sqlite);
+
+        let err = match open_plain_file(&path) {
+            Err(err) => err,
+            Ok(db) => {
+                let conn = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
+                conn.execute("INSERT INTO t(a) VALUES (1)")
+                    .and_then(|_| conn.execute("SELECT a FROM t"))
+                    .expect_err("expected the stored generated column to be refused")
+            }
+        };
+        assert_that!(err.to_string()).contains(expected);
     }
+}
+
+/// A file whose schema stores a CHECK constraint with a subquery, written by
+/// SQLite with writable_schema. A write must be refused, not panic.
+#[test]
+fn test_stored_check_with_subquery_is_refused() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("check_subquery.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t(a INT, CHECK(a > 0));
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE TABLE t(a INT, CHECK(a > (SELECT 0)))'
+              WHERE name = 't';",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let err = match open_plain_file(&path) {
+        Err(err) => err,
+        Ok(db) => {
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            conn.execute("INSERT INTO t(a) VALUES (1)")
+                .expect_err("expected the stored CHECK constraint to be refused")
+        }
+    };
+    assert_that!(err.to_string()).contains("subqueries prohibited in CHECK constraints");
+}
+
+/// A partial index can name a function that this connection does not have,
+/// for example an application function. As in SQLite, a query that does not
+/// use the index still runs, and a write to the table fails.
+#[test]
+fn test_partial_index_with_unknown_function_allows_reads() {
+    let tmp_dir = tempfile::TempDir::new().unwrap();
+    let path = tmp_dir.path().join("partial_unknown_fn.db");
+    let sqlite = rusqlite::Connection::open(&path).unwrap();
+    sqlite
+        .execute_batch(
+            "CREATE TABLE t(a INT, b INT);
+             INSERT INTO t VALUES (1, 2), (3, 4);
+             CREATE INDEX ti ON t(a) WHERE b > 0;
+             PRAGMA writable_schema = ON;
+             UPDATE sqlite_schema SET sql = 'CREATE INDEX ti ON t(a) WHERE nosuchfn(b) > 0'
+              WHERE name = 'ti';",
+        )
+        .unwrap();
+    drop(sqlite);
+
+    let db = open_plain_file(&path).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let rows: Vec<(i64, i64)> = conn.exec_rows("SELECT a, b FROM t WHERE a = 1");
+    assert_eq!(rows, vec![(1, 2)]);
+    let err = conn
+        .execute("INSERT INTO t VALUES (5, 6)")
+        .expect_err("expected the unknown function to be refused");
+    assert_that!(err.to_string()).contains("no such function: nosuchfn");
 }
 
 /// Earlier Turso versions accepted a FOREIGN KEY on a column that the table
@@ -934,6 +1034,34 @@ fn test_errors_on_zero_divisor_dialect() {
 
     struct DivisionRaisesErrorDialect;
     impl Dialect for DivisionRaisesErrorDialect {
+        fn fires_triggers_in_name_order(&self) -> bool {
+            false
+        }
+
+        fn trigger_assign_function(&self) -> Option<&'static str> {
+            None
+        }
+
+        fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+            turso_core::schema::ident::SqliteIdentRules::get()
+        }
+
+        fn is_value_keyword(&self, _word: &str) -> bool {
+            false
+        }
+
+        fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+            false
+        }
+
+        fn type_of(
+            &self,
+            expr: &turso_core::ast::Expr,
+            typer: &turso_core::dialect::ExprTyper,
+        ) -> turso_core::dialect::ExprType {
+            turso_sqlite::sqlite_type_of(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             SqliteDialect.name()
         }
@@ -952,15 +1080,15 @@ fn test_errors_on_zero_divisor_dialect() {
             turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
         }
 
-        fn parameter_marker_ranges(
-            &self,
-            sql: &str,
-        ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-            turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-        }
-
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(SqliteDialect)
+        }
+        fn checks(&self) -> &dyn turso_core::DialectChecks {
+            &SqliteDialect
+        }
+
+        fn typing(&self) -> &dyn turso_core::DialectTyping {
+            &SqliteDialect
         }
         fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
             SqliteDialect.parse(sql)
@@ -1024,38 +1152,6 @@ fn test_errors_on_zero_divisor_dialect() {
             rows[0][0]
         );
     }
-}
-
-/// SQLite lets a user create a table named like the namespaces table of a
-/// database that supports namespaces. Under the SQLite dialect it is an
-/// ordinary table, and loading the schema must not read it as one.
-#[test]
-fn test_a_sqlite_table_named_like_the_namespaces_table_is_an_ordinary_table() {
-    use crate::common::{limbo_exec_rows, TempDatabase};
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("main.db");
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE __turso_internal_namespaces(x); \
-             CREATE TABLE t(a); INSERT INTO t VALUES(5);",
-        )
-        .unwrap();
-    let db = TempDatabase::new_with_existent_with_opts(
-        &path,
-        turso_core::DatabaseOpts::new().with_vacuum(true),
-    );
-    let conn = db.connect_limbo();
-    assert_eq!(
-        limbo_exec_rows(&conn, "SELECT a FROM t"),
-        vec![vec![rusqlite::types::Value::Integer(5)]]
-    );
-    // VACUUM reloads the schema afterwards.
-    conn.execute("VACUUM").unwrap();
-    assert_eq!(
-        limbo_exec_rows(&conn, "SELECT a FROM t"),
-        vec![vec![rusqlite::types::Value::Integer(5)]]
-    );
 }
 
 #[test]

@@ -1,9 +1,9 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
-use crate::ast::TriggerEvent;
+use crate::ast::{TableInternalId, TriggerEvent};
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
-    schema::{BTreeTable, ColumnLayout, ForeignKey, ResolvedFkRef},
+    schema::{BTreeTable, ColumnLayout, ForeignKey, Index, ResolvedFkRef},
     sync::Arc,
     translate::{
         emitter::{
@@ -31,7 +31,7 @@ use crate::{
         trigger_exec::{fire_trigger, TriggerContext},
     },
     vdbe::{
-        builder::{CursorKey, DmlRowForm, ProgramBuilder},
+        builder::{CursorKey, ProgramBuilder},
         insn::{ClearBtreeCount, Insn, RegisterOrLiteral},
     },
     Connection,
@@ -377,7 +377,6 @@ fn emit_clear_btree_delete(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn emit_fk_child_decrement_on_delete(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
@@ -409,7 +408,7 @@ pub fn emit_fk_child_decrement_on_delete(
 /// `fk` in the current child row is not NULL and no parent row matches it.
 /// `fk_ref` is `None` when the parent table does not exist, so no parent row
 /// can match.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_fk_child_decrement_for_key(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
@@ -536,7 +535,7 @@ pub fn emit_fk_child_decrement_for_key(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_delete_insns<'a>(
     connection: &Arc<Connection>,
@@ -652,14 +651,15 @@ fn emit_delete_insns<'a>(
             program.resolve_cursor_id(&CursorKey::index(internal_id, index.clone()));
         let num_regs = index.columns.len() + 1;
         let start_reg = program.alloc_registers(num_regs);
-        for (reg_offset, column_index) in index.columns.iter().enumerate() {
+        for reg_offset in 0..index.columns.len() {
             emit_index_column_value_old_image(
                 program,
                 &t_ctx.resolver,
                 table_references,
                 main_table_cursor_id,
                 internal_id,
-                column_index,
+                index,
+                reg_offset,
                 start_reg + reg_offset,
             )?;
         }
@@ -708,7 +708,7 @@ fn emit_delete_insns<'a>(
 /// - `columns_start_reg`: Start register containing column values (already read)
 /// - `skip_iteration_index`: If Some(index), skip deleting from this index (used when iterating over an index)
 /// - `virtual_table_cursor_id`: If Some, use this cursor for virtual table deletion
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_delete_row_common(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -727,51 +727,22 @@ fn emit_delete_row_common(
     let internal_id = unsafe { (*table_reference).internal_id };
     let table_name = unsafe { &*table_reference }.table.legacy_name();
 
-    // Phase 1: Before Delete - build parent key registers and handle NoAction/Restrict.
+    // Phase 1: Before Delete - cancel the violations of the row's own child
+    // keys, build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
-    let prepared_fk_actions = if connection.foreign_keys_enabled() {
-        let delete_namespace = unsafe { (*table_reference).namespace };
-        if let Some(table) = unsafe { &*table_reference }.btree() {
-            let prepared = if t_ctx
-                .resolver
-                .with_schema(delete_namespace.database_id, |s| {
-                    s.any_resolved_fks_referencing(delete_namespace.id, &table_name)
-                }) {
-                ForeignKeyActions::prepare_fk_delete_actions(
-                    program,
-                    &mut t_ctx.resolver,
-                    &table_name,
-                    main_table_cursor_id,
-                    rowid_reg,
-                    None,
-                    delete_namespace,
-                )?
-            } else {
-                ForeignKeyActions::default()
-            };
-            if t_ctx
-                .resolver
-                .with_schema(delete_namespace.database_id, |s| {
-                    s.has_child_fks(delete_namespace.id, &table_name)
-                })
-            {
-                emit_fk_child_decrement_on_delete(
-                    program,
-                    &table,
-                    &table_name,
-                    main_table_cursor_id,
-                    rowid_reg,
-                    delete_namespace,
-                    &t_ctx.resolver,
-                )?;
-            }
-            prepared
+    let prepared_fk_actions =
+        if connection.foreign_keys_enabled() && unsafe { &*table_reference }.btree().is_some() {
+            ForeignKeyActions::prepare_fk_delete_actions(
+                program,
+                &mut t_ctx.resolver,
+                &table_name,
+                main_table_cursor_id,
+                rowid_reg,
+                unsafe { (*table_reference).namespace },
+            )?
         } else {
             ForeignKeyActions::default()
-        }
-    } else {
-        ForeignKeyActions::default()
-    };
+        };
 
     if unsafe { &*table_reference }.virtual_table().is_some() {
         let conflict_action = 0u16;
@@ -830,14 +801,15 @@ fn emit_delete_row_common(
             });
             let num_regs = index.columns.len() + 1;
             let start_reg = program.alloc_registers(num_regs);
-            for (reg_offset, column_index) in index.columns.iter().enumerate() {
+            for reg_offset in 0..index.columns.len() {
                 emit_index_column_value_old_image(
                     program,
                     &t_ctx.resolver,
                     table_references,
                     main_table_cursor_id,
                     internal_id,
-                    column_index,
+                    &index,
+                    reg_offset,
                     start_reg + reg_offset,
                 )?;
             }
@@ -891,7 +863,6 @@ fn emit_delete_row_common(
             column_count: delete_table.columns().len(),
         };
         let cache_state = seed_returning_row_image_in_cache(
-            program,
             table_references,
             columns_start_reg,
             rowid_reg,
@@ -1040,7 +1011,6 @@ fn emit_delete_insns_when_triggers_present(
             let trigger_ctx = TriggerContext::new(
                 btree_table,
                 None, // No NEW for DELETE
-                DmlRowForm::Stored,
                 Some(old_registers),
             );
 
@@ -1105,7 +1075,6 @@ fn emit_delete_insns_when_triggers_present(
             let trigger_ctx_after = TriggerContext::new(
                 btree_table,
                 None, // No NEW for DELETE
-                DmlRowForm::Stored,
                 Some(old_registers),
             );
 
@@ -1158,4 +1127,127 @@ fn emit_deleted_row(
             Ok(())
         }
     }
+}
+
+/// Emit the delete half of `OR REPLACE` conflict resolution during an INSERT
+/// or an UPDATE.
+///
+/// When the new row would violate a UNIQUE or PRIMARY KEY constraint and
+/// `OR REPLACE` is in effect, the existing conflicting row must be removed
+/// before the new row is written. The table cursor must be on that row, and
+/// `conflicting_rowid_reg` must hold its rowid. This function removes the
+/// row's entries from the indexes in `index_cursors`, writes the CDC record
+/// of the delete, deletes the btree row itself, and, when foreign keys are
+/// enabled, prepares and fires the foreign key actions and child counter
+/// decrements. `recheck_after_replace_reg`, when provided, is set to 1 after
+/// the delete.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn emit_replace_delete(
+    program: &mut ProgramBuilder,
+    resolver: &mut Resolver,
+    connection: &Arc<Connection>,
+    table_references: &mut TableReferences,
+    table: &BTreeTable,
+    table_internal_id: TableInternalId,
+    table_cursor_id: usize,
+    namespace: NamespaceRef,
+    index_cursors: &[(Arc<Index>, usize)],
+    conflicting_rowid_reg: usize,
+    cdc_cursor_id: Option<usize>,
+    recheck_after_replace_reg: Option<usize>,
+) -> Result<()> {
+    let table_name = table.name.key();
+    let prepared_fk_actions = if connection.foreign_keys_enabled() {
+        ForeignKeyActions::prepare_fk_delete_actions(
+            program,
+            resolver,
+            &table_name,
+            table_cursor_id,
+            conflicting_rowid_reg,
+            namespace,
+        )?
+    } else {
+        ForeignKeyActions::default()
+    };
+
+    for (index, index_cursor_id) in index_cursors {
+        let skip_delete_label = emit_partial_index_where_old_image(
+            program,
+            resolver,
+            table_references,
+            table_cursor_id,
+            table_internal_id,
+            index,
+        )?
+        .map(|where_reg| {
+            let label = program.allocate_label();
+            program.emit_insn(Insn::IfNot {
+                reg: where_reg,
+                target_pc: label,
+                jump_if_null: true,
+            });
+            label
+        });
+        let num_regs = index.columns.len() + 1;
+        let start_reg = program.alloc_registers(num_regs);
+        for reg_offset in 0..index.columns.len() {
+            emit_index_column_value_old_image(
+                program,
+                resolver,
+                table_references,
+                table_cursor_id,
+                table_internal_id,
+                index,
+                reg_offset,
+                start_reg + reg_offset,
+            )?;
+        }
+        program.emit_insn(Insn::Copy {
+            src_reg: conflicting_rowid_reg,
+            dst_reg: start_reg + num_regs - 1,
+            extra_amount: 0,
+        });
+        program.emit_insn(Insn::IdxDelete {
+            start_reg,
+            num_regs,
+            cursor_id: *index_cursor_id,
+            raise_error_if_no_matching_entry: true,
+        });
+        if let Some(label) = skip_delete_label {
+            program.preassign_label_to_next_insn(label);
+        }
+    }
+
+    if let Some(cdc_cursor_id) = cdc_cursor_id {
+        emit_cdc_delete(
+            program,
+            resolver,
+            cdc_cursor_id,
+            table.columns(),
+            table_cursor_id,
+            conflicting_rowid_reg,
+            &table_name,
+        )?;
+    }
+
+    program.emit_insn(Insn::Delete {
+        cursor_id: table_cursor_id,
+        table_name,
+        is_part_of_update: true,
+    });
+
+    prepared_fk_actions.fire_prepared_fk_delete_actions(
+        program,
+        resolver,
+        connection,
+        namespace.database_id,
+    )?;
+    if let Some(recheck_reg) = recheck_after_replace_reg {
+        program.emit_insn(Insn::Integer {
+            value: 1,
+            dest: recheck_reg,
+        });
+    }
+
+    Ok(())
 }

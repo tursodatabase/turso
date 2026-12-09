@@ -6,188 +6,402 @@ pub enum WalkControl {
     SkipChildren, // Skip children but continue walking siblings
 }
 
-/// Recursively walks an immutable expression, applying a function to each sub-expression.
-pub fn walk_expr<'a, F>(expr: &'a ast::Expr, func: &mut F) -> Result<WalkControl>
-where
-    F: FnMut(&'a ast::Expr) -> Result<WalkControl>,
-{
-    enum WalkItem<'a> {
-        Expr(&'a ast::Expr),
-        FrameBound(&'a ast::FrameBound),
-    }
+/// Defines `walk_expr` and `walk_expr_mut` from one body, so that both visit
+/// the same sub-expressions in the same order. `$($mut)?` is empty for
+/// `walk_expr` and `mut` for `walk_expr_mut`; `$iter` is `iter` or `iter_mut`.
+macro_rules! define_walk_expr {
+    (
+        $(#[$attr:meta])*
+        $name:ident(&'a $($mut:tt)?), $iter:ident, F: $($bound:tt)+
+    ) => {
+        $(#[$attr])*
+        pub fn $name<'a, F>(expr: &'a $($mut)? ast::Expr, func: &mut F) -> Result<WalkControl>
+        where
+            F: $($bound)+,
+        {
+            enum WalkItem<'a> {
+                Expr(&'a $($mut)? ast::Expr),
+                FrameBound(&'a $($mut)? ast::FrameBound),
+            }
 
-    type Stack<'b> = smallvec::SmallVec<[WalkItem<'b>; 4]>;
+            type Stack<'a> = smallvec::SmallVec<[WalkItem<'a>; 4]>;
 
-    let mut stack: Stack<'a> = smallvec::smallvec![WalkItem::Expr(expr)];
-    let push_over_clause_walk_items = |stack: &mut Stack<'a>, over_clause: &'a ast::Over| {
-        if let ast::Over::Window(window) = over_clause {
-            if let Some(frame_clause) = &window.frame_clause {
-                if let Some(end_bound) = &frame_clause.end {
-                    stack.push(WalkItem::FrameBound(end_bound));
+            fn push_over_clause_walk_items<'a>(
+                stack: &mut Stack<'a>,
+                over_clause: &'a $($mut)? ast::Over,
+            ) {
+                if let ast::Over::Window(window) = over_clause {
+                    if let Some(frame_clause) = &$($mut)? window.frame_clause {
+                        if let Some(end_bound) = &$($mut)? frame_clause.end {
+                            stack.push(WalkItem::FrameBound(end_bound));
+                        }
+                        stack.push(WalkItem::FrameBound(&$($mut)? frame_clause.start));
+                    }
+                    for sort_col in window.order_by.$iter().rev() {
+                        stack.push(WalkItem::Expr(&$($mut)? sort_col.expr));
+                    }
+                    for part_expr in window.partition_by.$iter().rev() {
+                        stack.push(WalkItem::Expr(part_expr));
+                    }
                 }
-                stack.push(WalkItem::FrameBound(&frame_clause.start));
             }
-            for sort_col in window.order_by.iter().rev() {
-                stack.push(WalkItem::Expr(&sort_col.expr));
+
+            let mut stack: Stack<'a> = smallvec::smallvec![WalkItem::Expr(expr)];
+            while let Some(item) = stack.pop() {
+                match item {
+                    WalkItem::Expr(expr) => {
+                        if matches!(func(expr)?, WalkControl::SkipChildren) {
+                            continue;
+                        }
+                        match expr {
+                            ast::Expr::SubqueryResult { lhs, .. } => {
+                                if let Some(lhs) = lhs {
+                                    stack.push(WalkItem::Expr(lhs));
+                                }
+                            }
+                            ast::Expr::Between {
+                                lhs, start, end, ..
+                            } => {
+                                stack.push(WalkItem::Expr(end));
+                                stack.push(WalkItem::Expr(start));
+                                stack.push(WalkItem::Expr(lhs));
+                            }
+                            ast::Expr::Binary(lhs, _, rhs) => {
+                                stack.push(WalkItem::Expr(rhs));
+                                stack.push(WalkItem::Expr(lhs));
+                            }
+                            ast::Expr::Case {
+                                base,
+                                when_then_pairs,
+                                else_expr,
+                            } => {
+                                if let Some(else_expr) = else_expr {
+                                    stack.push(WalkItem::Expr(else_expr));
+                                }
+                                for (when_expr, then_expr) in when_then_pairs.$iter().rev() {
+                                    stack.push(WalkItem::Expr(then_expr));
+                                    stack.push(WalkItem::Expr(when_expr));
+                                }
+                                if let Some(base_expr) = base {
+                                    stack.push(WalkItem::Expr(base_expr));
+                                }
+                            }
+                            ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => {
+                                stack.push(WalkItem::Expr(expr));
+                            }
+                            ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {
+                                // TODO: Walk through select statements if needed
+                            }
+                            ast::Expr::FunctionCall {
+                                args,
+                                order_by,
+                                within_group,
+                                filter_over,
+                                ..
+                            } => {
+                                if let Some(over_clause) = &$($mut)? filter_over.over_clause {
+                                    push_over_clause_walk_items(&mut stack, over_clause);
+                                }
+                                if let Some(filter_clause) = &$($mut)? filter_over.filter_clause {
+                                    stack.push(WalkItem::Expr(filter_clause));
+                                }
+                                for sort_col in within_group.$iter().rev() {
+                                    stack.push(WalkItem::Expr(&$($mut)? sort_col.expr));
+                                }
+                                for sort_col in order_by.$iter().rev() {
+                                    stack.push(WalkItem::Expr(&$($mut)? sort_col.expr));
+                                }
+                                for arg in args.$iter().rev() {
+                                    stack.push(WalkItem::Expr(arg));
+                                }
+                            }
+                            ast::Expr::TypedCall { args, .. } => {
+                                for arg in args.$iter().rev() {
+                                    stack.push(WalkItem::Expr(arg));
+                                }
+                            }
+                            ast::Expr::FunctionCallStar { filter_over, .. } => {
+                                if let Some(over_clause) = &$($mut)? filter_over.over_clause {
+                                    push_over_clause_walk_items(&mut stack, over_clause);
+                                }
+                                if let Some(filter_clause) = &$($mut)? filter_over.filter_clause {
+                                    stack.push(WalkItem::Expr(filter_clause));
+                                }
+                            }
+                            ast::Expr::MergedColumn(columns) => {
+                                for column in columns.$iter().rev() {
+                                    stack.push(WalkItem::Expr(column));
+                                }
+                            }
+                            ast::Expr::InList { lhs, rhs, .. } => {
+                                for expr in rhs.$iter().rev() {
+                                    stack.push(WalkItem::Expr(expr));
+                                }
+                                stack.push(WalkItem::Expr(lhs));
+                            }
+                            ast::Expr::InSelect { lhs, rhs: _, .. } => {
+                                stack.push(WalkItem::Expr(lhs));
+                                // TODO: Walk through select statements if needed
+                            }
+                            ast::Expr::InTable { lhs, args, .. } => {
+                                for expr in args.$iter().rev() {
+                                    stack.push(WalkItem::Expr(expr));
+                                }
+                                stack.push(WalkItem::Expr(lhs));
+                            }
+                            ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) => {
+                                stack.push(WalkItem::Expr(expr));
+                            }
+                            ast::Expr::Like {
+                                lhs, rhs, escape, ..
+                            } => {
+                                if let Some(esc_expr) = escape {
+                                    stack.push(WalkItem::Expr(esc_expr));
+                                }
+                                stack.push(WalkItem::Expr(rhs));
+                                stack.push(WalkItem::Expr(lhs));
+                            }
+                            ast::Expr::Parenthesized(exprs) => {
+                                for expr in exprs.$iter().rev() {
+                                    stack.push(WalkItem::Expr(expr));
+                                }
+                            }
+                            ast::Expr::Raise(_, expr) => {
+                                if let Some(raise_expr) = expr {
+                                    stack.push(WalkItem::Expr(raise_expr));
+                                }
+                            }
+                            ast::Expr::Unary(_, expr) => {
+                                stack.push(WalkItem::Expr(expr));
+                            }
+                            ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
+                                unreachable!(
+                                    "Array and Subscript are desugared into function calls \
+                                     by the parser"
+                                )
+                            }
+                            ast::Expr::Id(_)
+                            | ast::Expr::Column { .. }
+                            | ast::Expr::RowId { .. }
+                            | ast::Expr::Literal(_)
+                            | ast::Expr::TypedConst { .. }
+                            | ast::Expr::DoublyQualified(..)
+                            | ast::Expr::Name(_)
+                            | ast::Expr::Qualified(..)
+                            | ast::Expr::Parameter(_)
+                            | ast::Expr::Register { .. }
+                            | ast::Expr::AggregateOfEnclosingQuery { .. }
+                            | ast::Expr::Default => {}
+                            ast::Expr::FieldAccess { base, .. } => {
+                                stack.push(WalkItem::Expr(base));
+                            }
+                        }
+                    }
+                    WalkItem::FrameBound(bound) => match bound {
+                        ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => {
+                            stack.push(WalkItem::Expr(expr));
+                        }
+                        ast::FrameBound::CurrentRow
+                        | ast::FrameBound::UnboundedFollowing
+                        | ast::FrameBound::UnboundedPreceding => {}
+                    },
+                }
             }
-            for part_expr in window.partition_by.iter().rev() {
-                stack.push(WalkItem::Expr(part_expr));
-            }
+            Ok(WalkControl::Continue)
         }
     };
-    while let Some(item) = stack.pop() {
-        match item {
-            WalkItem::Expr(expr) => {
-                if matches!(func(expr)?, WalkControl::SkipChildren) {
-                    continue;
-                }
-                match expr {
-                    ast::Expr::SubqueryResult { lhs, .. } => {
-                        if let Some(lhs) = lhs {
-                            stack.push(WalkItem::Expr(lhs));
-                        }
-                    }
-                    ast::Expr::Between {
-                        lhs, start, end, ..
-                    } => {
-                        stack.push(WalkItem::Expr(end));
-                        stack.push(WalkItem::Expr(start));
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::Binary(lhs, _, rhs) => {
-                        stack.push(WalkItem::Expr(rhs));
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::Case {
-                        base,
-                        when_then_pairs,
-                        else_expr,
-                    } => {
-                        if let Some(else_expr) = else_expr {
-                            stack.push(WalkItem::Expr(else_expr));
-                        }
-                        for (when_expr, then_expr) in when_then_pairs.iter().rev() {
-                            stack.push(WalkItem::Expr(then_expr));
-                            stack.push(WalkItem::Expr(when_expr));
-                        }
-                        if let Some(base_expr) = base {
-                            stack.push(WalkItem::Expr(base_expr));
-                        }
-                    }
-                    ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => {
-                        stack.push(WalkItem::Expr(expr));
-                    }
-                    ast::Expr::Exists(_select) | ast::Expr::Subquery(_select) => {
-                        // TODO: Walk through select statements if needed
-                    }
-                    ast::Expr::FunctionCall {
-                        args,
-                        order_by,
-                        within_group,
-                        filter_over,
-                        ..
-                    } => {
-                        if let Some(over_clause) = &filter_over.over_clause {
-                            push_over_clause_walk_items(&mut stack, over_clause);
-                        }
-                        if let Some(filter_clause) = &filter_over.filter_clause {
-                            stack.push(WalkItem::Expr(filter_clause));
-                        }
-                        for sort_col in within_group.iter().rev() {
-                            stack.push(WalkItem::Expr(&sort_col.expr));
-                        }
-                        for sort_col in order_by.iter().rev() {
-                            stack.push(WalkItem::Expr(&sort_col.expr));
-                        }
-                        for arg in args.iter().rev() {
-                            stack.push(WalkItem::Expr(arg));
-                        }
-                    }
-                    ast::Expr::FunctionCallStar { filter_over, .. } => {
-                        if let Some(over_clause) = &filter_over.over_clause {
-                            push_over_clause_walk_items(&mut stack, over_clause);
-                        }
-                        if let Some(filter_clause) = &filter_over.filter_clause {
-                            stack.push(WalkItem::Expr(filter_clause));
-                        }
-                    }
-                    ast::Expr::MergedColumn(columns) => {
-                        for column in columns.iter().rev() {
-                            stack.push(WalkItem::Expr(column));
-                        }
-                    }
-                    ast::Expr::InList { lhs, rhs, .. } => {
-                        for expr in rhs.iter().rev() {
-                            stack.push(WalkItem::Expr(expr));
-                        }
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::InSelect { lhs, rhs: _, .. } => {
-                        stack.push(WalkItem::Expr(lhs));
-                        // TODO: Walk through select statements if needed
-                    }
-                    ast::Expr::InTable { lhs, args, .. } => {
-                        for expr in args.iter().rev() {
-                            stack.push(WalkItem::Expr(expr));
-                        }
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) => {
-                        stack.push(WalkItem::Expr(expr));
-                    }
-                    ast::Expr::Like {
-                        lhs, rhs, escape, ..
-                    } => {
-                        if let Some(esc_expr) = escape {
-                            stack.push(WalkItem::Expr(esc_expr));
-                        }
-                        stack.push(WalkItem::Expr(rhs));
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::Parenthesized(exprs) => {
-                        for expr in exprs.iter().rev() {
-                            stack.push(WalkItem::Expr(expr));
-                        }
-                    }
-                    ast::Expr::Raise(_, expr) => {
-                        if let Some(raise_expr) = expr {
-                            stack.push(WalkItem::Expr(raise_expr));
-                        }
-                    }
-                    ast::Expr::Unary(_, expr) => {
-                        stack.push(WalkItem::Expr(expr));
-                    }
-                    ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-                        unreachable!(
-                            "Array and Subscript are desugared into function calls by the parser"
-                        )
-                    }
-                    ast::Expr::Id(_)
-                    | ast::Expr::Column { .. }
-                    | ast::Expr::RowId { .. }
-                    | ast::Expr::Literal(_)
-                    | ast::Expr::DoublyQualified(..)
-                    | ast::Expr::Name(_)
-                    | ast::Expr::Qualified(..)
-                    | ast::Expr::Variable(_)
-                    | ast::Expr::Register { .. }
-                    | ast::Expr::Default => {}
-                    ast::Expr::FieldAccess { base, .. } => {
-                        stack.push(WalkItem::Expr(base));
-                    }
-                }
+}
+
+define_walk_expr! {
+    /// Recursively walks an immutable expression, applying a function to each sub-expression.
+    walk_expr(&'a), iter, F: FnMut(&'a ast::Expr) -> Result<WalkControl>
+}
+
+define_walk_expr! {
+    /// Walks a mutable expression, applying a function to each sub-expression.
+    walk_expr_mut(&'a mut), iter_mut, F: FnMut(&mut ast::Expr) -> Result<WalkControl>
+}
+
+/// Walks a mutable expression with each sub-expression before the expression
+/// that holds it, so that `func` sees its children after it changed them.
+#[turso_macros::trace_stack]
+pub fn walk_expr_mut_post<F>(expr: &mut ast::Expr, func: &mut F) -> Result<()>
+where
+    F: FnMut(&mut ast::Expr) -> Result<()>,
+{
+    for_each_child_mut(expr, &mut |child| walk_expr_mut_post(child, func))?;
+    func(expr)
+}
+
+/// Calls `visit` on each direct sub-expression of `expr`, in the order that
+/// [walk_expr_mut] visits them.
+pub(crate) fn for_each_child_mut(
+    expr: &mut ast::Expr,
+    visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
+) -> Result<()> {
+    fn over_clause(
+        over: &mut ast::Over,
+        visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
+    ) -> Result<()> {
+        let ast::Over::Window(window) = over else {
+            return Ok(());
+        };
+        for part_expr in window.partition_by.iter_mut() {
+            visit(part_expr)?;
+        }
+        for sort_col in window.order_by.iter_mut() {
+            visit(&mut sort_col.expr)?;
+        }
+        if let Some(frame_clause) = &mut window.frame_clause {
+            frame_bound(&mut frame_clause.start, visit)?;
+            if let Some(end_bound) = &mut frame_clause.end {
+                frame_bound(end_bound, visit)?;
             }
-            WalkItem::FrameBound(bound) => match bound {
-                ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => {
-                    stack.push(WalkItem::Expr(expr));
-                }
-                ast::FrameBound::CurrentRow
-                | ast::FrameBound::UnboundedFollowing
-                | ast::FrameBound::UnboundedPreceding => {}
-            },
+        }
+        Ok(())
+    }
+
+    fn frame_bound(
+        bound: &mut ast::FrameBound,
+        visit: &mut dyn FnMut(&mut ast::Expr) -> Result<()>,
+    ) -> Result<()> {
+        match bound {
+            ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => visit(expr),
+            ast::FrameBound::CurrentRow
+            | ast::FrameBound::UnboundedFollowing
+            | ast::FrameBound::UnboundedPreceding => Ok(()),
         }
     }
-    Ok(WalkControl::Continue)
+
+    match expr {
+        ast::Expr::SubqueryResult { lhs, .. } => {
+            if let Some(lhs) = lhs {
+                visit(lhs)?;
+            }
+        }
+        ast::Expr::Between {
+            lhs, start, end, ..
+        } => {
+            visit(lhs)?;
+            visit(start)?;
+            visit(end)?;
+        }
+        ast::Expr::Binary(lhs, _, rhs) => {
+            visit(lhs)?;
+            visit(rhs)?;
+        }
+        ast::Expr::Case {
+            base,
+            when_then_pairs,
+            else_expr,
+        } => {
+            if let Some(base_expr) = base {
+                visit(base_expr)?;
+            }
+            for (when_expr, then_expr) in when_then_pairs.iter_mut() {
+                visit(when_expr)?;
+                visit(then_expr)?;
+            }
+            if let Some(else_expr) = else_expr {
+                visit(else_expr)?;
+            }
+        }
+        ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => visit(expr)?,
+        ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {}
+        ast::Expr::FunctionCall {
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+            for sort_col in order_by.iter_mut() {
+                visit(&mut sort_col.expr)?;
+            }
+            for sort_col in within_group.iter_mut() {
+                visit(&mut sort_col.expr)?;
+            }
+            if let Some(filter_clause) = &mut filter_over.filter_clause {
+                visit(filter_clause)?;
+            }
+            if let Some(over) = &mut filter_over.over_clause {
+                over_clause(over, visit)?;
+            }
+        }
+        ast::Expr::TypedCall { args, .. } => {
+            for arg in args.iter_mut() {
+                visit(arg)?;
+            }
+        }
+        ast::Expr::FunctionCallStar { filter_over, .. } => {
+            if let Some(filter_clause) = &mut filter_over.filter_clause {
+                visit(filter_clause)?;
+            }
+            if let Some(over) = &mut filter_over.over_clause {
+                over_clause(over, visit)?;
+            }
+        }
+        ast::Expr::MergedColumn(columns) => {
+            for column in columns.iter_mut() {
+                visit(column)?;
+            }
+        }
+        ast::Expr::InList { lhs, rhs, .. } => {
+            visit(lhs)?;
+            for expr in rhs.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        ast::Expr::InSelect { lhs, .. } => visit(lhs)?,
+        ast::Expr::InTable { lhs, args, .. } => {
+            visit(lhs)?;
+            for expr in args.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) | ast::Expr::Unary(_, expr) => {
+            visit(expr)?
+        }
+        ast::Expr::Like {
+            lhs, rhs, escape, ..
+        } => {
+            visit(lhs)?;
+            visit(rhs)?;
+            if let Some(esc_expr) = escape {
+                visit(esc_expr)?;
+            }
+        }
+        ast::Expr::Parenthesized(exprs) => {
+            for expr in exprs.iter_mut() {
+                visit(expr)?;
+            }
+        }
+        ast::Expr::Raise(_, expr) => {
+            if let Some(raise_expr) = expr {
+                visit(raise_expr)?;
+            }
+        }
+        ast::Expr::FieldAccess { base, .. } => visit(base)?,
+        ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
+            unreachable!("Array and Subscript are desugared into function calls by the parser")
+        }
+        ast::Expr::Id(_)
+        | ast::Expr::Column { .. }
+        | ast::Expr::RowId { .. }
+        | ast::Expr::Literal(_)
+        | ast::Expr::TypedConst { .. }
+        | ast::Expr::DoublyQualified(..)
+        | ast::Expr::Name(_)
+        | ast::Expr::Qualified(..)
+        | ast::Expr::Parameter(_)
+        | ast::Expr::Register { .. }
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
+        | ast::Expr::Default => {}
+    }
+    Ok(())
 }
 
 pub fn expr_references_subquery_id(expr: &ast::Expr, subquery_id: TableInternalId) -> bool {
@@ -250,6 +464,9 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     let mut can_fail = false;
     walk_expr(expr, &mut |expr: &ast::Expr| -> Result<WalkControl> {
         can_fail |= runs_custom_type_function(expr, env);
+        if let ast::Expr::TypedCall { function, .. } = expr {
+            can_fail |= !env.dialect().typing().function(*function).leakproof;
+        }
         if matches!(
             expr,
             ast::Expr::FunctionCall { .. }
@@ -277,8 +494,10 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
     can_fail
 }
 
-/// Returns true if this expression calls a scalar function whose result can
-/// change between calls.
+/// Whether `expr` is nondeterministic: it calls a scalar function that is not
+/// deterministic, so two evaluations of `expr` can give different values, in
+/// one statement or in two. A stable function counts here, and does not for
+/// [expr_is_volatile].
 ///
 /// This is used when deciding whether two repeated window expressions can use
 /// one `WindowFunction` entry. For example, two copies of `sum(x) OVER w` can
@@ -286,26 +505,23 @@ pub(crate) fn expression_can_fail_on_input(expr: &ast::Expr, env: &TypeEnv) -> b
 /// `sum(x) FILTER (WHERE random() % 2 = 0) OVER w` cannot share the filter
 /// value, because SQLite runs `random()` separately at each place it appears.
 ///
-pub fn expr_contains_nondeterministic_scalar_function(
-    expr: &ast::Expr,
-    resolver: &Resolver<'_>,
-) -> Result<bool> {
+pub fn expr_is_nondeterministic(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
     expr_contains_function(expr, resolver, is_nondeterministic_scalar_like_function)
 }
 
-/// Returns true if this expression calls a scalar function that can give a
-/// different value each time it runs within one statement, such as `random()`.
+/// Whether `expr` is volatile: it calls a volatile scalar function, one that
+/// can give a different value each time it runs within one statement, such as
+/// `random()`.
 ///
-/// Unlike [expr_contains_nondeterministic_scalar_function], the date and time
-/// functions do not count. Like SQLite's SQLITE_FUNC_SLOCHNG functions, they
-/// give the same value for the whole statement.
-pub fn expr_contains_function_that_changes_within_statement(
-    expr: &ast::Expr,
-    resolver: &Resolver<'_>,
-) -> Result<bool> {
+/// Unlike [expr_is_nondeterministic], a stable function does not count: a date
+/// and time function, which like SQLite's SQLITE_FUNC_SLOCHNG functions gives
+/// the same value for the whole statement, or a function that the dialect says
+/// is stable.
+pub fn expr_is_volatile(expr: &ast::Expr, resolver: &Resolver<'_>) -> Result<bool> {
     expr_contains_function(expr, resolver, |func| {
         is_nondeterministic_scalar_like_function(func)
             && !matches!(func, Func::Scalar(f) if f.is_date_time_function())
+            && !resolver.catalog.dialect.is_stable_function(func)
     })
 }
 
@@ -352,11 +568,19 @@ pub(super) fn expr_contains_function(
                 order_by: _order_by,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => resolver.resolve_function(name.as_str(), args.len())?,
             ast::Expr::FunctionCallStar {
                 name,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => resolver.resolve_function(name.as_str(), 0)?,
+            ast::Expr::TypedCall {
+                function,
+                args,
+                result: _result,
+                comparison: _comparison,
+            } => Some(resolver.resolve_function_id(*function, args.len())?),
             _ => None,
         };
 
@@ -372,187 +596,75 @@ pub(super) fn expr_contains_function(
     Ok(found)
 }
 
-/// Walks a mutable expression, applying a function to each sub-expression.
-pub fn walk_expr_mut<'a, F>(expr: &'a mut ast::Expr, func: &mut F) -> Result<WalkControl>
-where
-    F: FnMut(&mut ast::Expr) -> Result<WalkControl>,
-{
-    enum WalkItem<'a> {
-        Expr(&'a mut ast::Expr),
-        FrameBound(&'a mut ast::FrameBound),
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn id(name: &str) -> ast::Expr {
+        ast::Expr::Id(ast::Name::exact(name.to_string()))
     }
 
-    type Stack<'a> = smallvec::SmallVec<[WalkItem<'a>; 4]>;
-
-    fn push_over_clause_walk_items<'a>(stack: &mut Stack<'a>, over_clause: &'a mut ast::Over) {
-        if let ast::Over::Window(window) = over_clause {
-            if let Some(frame_clause) = &mut window.frame_clause {
-                if let Some(end_bound) = &mut frame_clause.end {
-                    stack.push(WalkItem::FrameBound(end_bound));
-                }
-                stack.push(WalkItem::FrameBound(&mut frame_clause.start));
-            }
-            for sort_col in window.order_by.iter_mut().rev() {
-                stack.push(WalkItem::Expr(&mut sort_col.expr));
-            }
-            for part_expr in window.partition_by.iter_mut().rev() {
-                stack.push(WalkItem::Expr(part_expr));
-            }
-        }
-    }
-
-    let mut stack: Stack<'a> = smallvec::smallvec![WalkItem::Expr(expr)];
-    while let Some(item) = stack.pop() {
-        match item {
-            WalkItem::Expr(expr) => {
-                if matches!(func(expr)?, WalkControl::SkipChildren) {
-                    continue;
-                }
-                match expr {
-                    ast::Expr::SubqueryResult { lhs, .. } => {
-                        if let Some(lhs) = lhs {
-                            stack.push(WalkItem::Expr(lhs));
-                        }
-                    }
-                    ast::Expr::Between {
-                        lhs, start, end, ..
-                    } => {
-                        stack.push(WalkItem::Expr(end));
-                        stack.push(WalkItem::Expr(start));
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::Binary(lhs, _, rhs) => {
-                        stack.push(WalkItem::Expr(rhs));
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::Case {
-                        base,
-                        when_then_pairs,
-                        else_expr,
-                    } => {
-                        if let Some(else_expr) = else_expr {
-                            stack.push(WalkItem::Expr(else_expr));
-                        }
-                        for (when_expr, then_expr) in when_then_pairs.iter_mut().rev() {
-                            stack.push(WalkItem::Expr(then_expr));
-                            stack.push(WalkItem::Expr(when_expr));
-                        }
-                        if let Some(base_expr) = base {
-                            stack.push(WalkItem::Expr(base_expr));
-                        }
-                    }
-                    ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => {
-                        stack.push(WalkItem::Expr(expr));
-                    }
-                    ast::Expr::Exists(_) | ast::Expr::Subquery(_) => {
-                        // TODO: Walk through select statements if needed
-                    }
-                    ast::Expr::FunctionCall {
-                        args,
-                        order_by,
-                        within_group,
-                        filter_over,
-                        ..
-                    } => {
-                        if let Some(over_clause) = &mut filter_over.over_clause {
-                            push_over_clause_walk_items(&mut stack, over_clause);
-                        }
-                        if let Some(filter_clause) = &mut filter_over.filter_clause {
-                            stack.push(WalkItem::Expr(filter_clause));
-                        }
-                        for sort_col in within_group.iter_mut().rev() {
-                            stack.push(WalkItem::Expr(&mut sort_col.expr));
-                        }
-                        for sort_col in order_by.iter_mut().rev() {
-                            stack.push(WalkItem::Expr(&mut sort_col.expr));
-                        }
-                        for arg in args.iter_mut().rev() {
-                            stack.push(WalkItem::Expr(arg));
-                        }
-                    }
-                    ast::Expr::FunctionCallStar { filter_over, .. } => {
-                        if let Some(over_clause) = &mut filter_over.over_clause {
-                            push_over_clause_walk_items(&mut stack, over_clause);
-                        }
-                        if let Some(filter_clause) = &mut filter_over.filter_clause {
-                            stack.push(WalkItem::Expr(filter_clause));
-                        }
-                    }
-                    ast::Expr::MergedColumn(columns) => {
-                        for column in columns.iter_mut().rev() {
-                            stack.push(WalkItem::Expr(column));
-                        }
-                    }
-                    ast::Expr::InList { lhs, rhs, .. } => {
-                        for expr in rhs.iter_mut().rev() {
-                            stack.push(WalkItem::Expr(expr));
-                        }
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::InSelect { lhs, rhs: _, .. } => {
-                        stack.push(WalkItem::Expr(lhs));
-                        // TODO: Walk through select statements if needed
-                    }
-                    ast::Expr::InTable { lhs, args, .. } => {
-                        for expr in args.iter_mut().rev() {
-                            stack.push(WalkItem::Expr(expr));
-                        }
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) => {
-                        stack.push(WalkItem::Expr(expr));
-                    }
-                    ast::Expr::Like {
-                        lhs, rhs, escape, ..
-                    } => {
-                        if let Some(esc_expr) = escape {
-                            stack.push(WalkItem::Expr(esc_expr));
-                        }
-                        stack.push(WalkItem::Expr(rhs));
-                        stack.push(WalkItem::Expr(lhs));
-                    }
-                    ast::Expr::Parenthesized(exprs) => {
-                        for expr in exprs.iter_mut().rev() {
-                            stack.push(WalkItem::Expr(expr));
-                        }
-                    }
-                    ast::Expr::Raise(_, expr) => {
-                        if let Some(raise_expr) = expr {
-                            stack.push(WalkItem::Expr(raise_expr));
-                        }
-                    }
-                    ast::Expr::Unary(_, expr) => {
-                        stack.push(WalkItem::Expr(expr));
-                    }
-                    ast::Expr::Array { .. } | ast::Expr::Subscript { .. } => {
-                        unreachable!(
-                            "Array and Subscript are desugared into function calls by the parser"
-                        )
-                    }
-                    ast::Expr::Id(_)
-                    | ast::Expr::Column { .. }
-                    | ast::Expr::RowId { .. }
-                    | ast::Expr::Literal(_)
-                    | ast::Expr::DoublyQualified(..)
-                    | ast::Expr::Name(_)
-                    | ast::Expr::Qualified(..)
-                    | ast::Expr::Variable(_)
-                    | ast::Expr::Register { .. }
-                    | ast::Expr::Default => {}
-                    ast::Expr::FieldAccess { base, .. } => {
-                        stack.push(WalkItem::Expr(base));
-                    }
-                }
-            }
-            WalkItem::FrameBound(bound) => match bound {
-                ast::FrameBound::Following(expr) | ast::FrameBound::Preceding(expr) => {
-                    stack.push(WalkItem::Expr(expr));
-                }
-                ast::FrameBound::CurrentRow
-                | ast::FrameBound::UnboundedFollowing
-                | ast::FrameBound::UnboundedPreceding => {}
+    fn call(name: &str, args: Vec<ast::Expr>) -> ast::Expr {
+        ast::Expr::FunctionCall {
+            name: ast::Name::exact(name.to_string()),
+            distinctness: None,
+            args: args.into_iter().map(Box::new).collect(),
+            order_by: vec![],
+            within_group: vec![],
+            filter_over: ast::FunctionTail {
+                filter_clause: None,
+                over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
-    Ok(WalkControl::Continue)
+
+    fn sample() -> ast::Expr {
+        ast::Expr::Binary(
+            Box::new(call("f", vec![call("g", vec![id("a")]), id("b")])),
+            ast::Operator::Add,
+            Box::new(id("c")),
+        )
+    }
+
+    fn label(expr: &ast::Expr) -> String {
+        match expr {
+            ast::Expr::Id(name) => name.as_str().to_string(),
+            ast::Expr::FunctionCall { name, .. } => format!("{}()", name.as_str()),
+            ast::Expr::Binary(..) => "+".to_string(),
+            other => unreachable!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_post_order_walk_visits_the_arguments_of_a_call_before_the_call() {
+        let mut expr = sample();
+        let mut post = vec![];
+        walk_expr_mut_post(&mut expr, &mut |expr| {
+            post.push(label(expr));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(post, ["a", "g()", "b", "f()", "c", "+"]);
+    }
+
+    #[test]
+    fn the_post_order_walk_visits_the_nodes_that_the_walk_visits() {
+        let mut expr = sample();
+        let mut pre = vec![];
+        walk_expr_mut(&mut expr, &mut |expr| {
+            pre.push(label(expr));
+            Ok(WalkControl::Continue)
+        })
+        .unwrap();
+        let mut post = vec![];
+        walk_expr_mut_post(&mut expr, &mut |expr| {
+            post.push(label(expr));
+            Ok(())
+        })
+        .unwrap();
+        pre.sort();
+        post.sort();
+        assert_eq!(pre, post);
+    }
 }

@@ -1,3 +1,4 @@
+use crate::util::trim_ascii_whitespace;
 use crate::{turso_debug_assert, types::AsValueRef, Value, ValueRef};
 
 pub mod decimal;
@@ -424,8 +425,6 @@ impl std::ops::Rem for NullableInteger {
 // Maximum u64 that can survive a f64 round trip
 const MAX_EXACT: u64 = u64::MAX << 11;
 
-const VERTICAL_TAB: char = '\u{b}';
-
 /// Encapsulates Dekker's arithmetic for higher precision. This is spiritually the same as using a
 /// f128 for arithmetic, but cross platform and compatible with sqlite.
 #[derive(Debug, Clone, Copy)]
@@ -533,9 +532,7 @@ pub enum IntOverflow {
 /// Like [`str_to_i64`] but distinguishes overflow from a successful parse.
 /// Returns `Err(_)` when the leading numeric prefix does not fit in i64.
 pub fn str_to_i64_checked(input: impl AsRef<str>) -> Result<i64, IntOverflow> {
-    let input = input
-        .as_ref()
-        .trim_matches(|ch: char| ch.is_ascii_whitespace() || ch == VERTICAL_TAB);
+    let input = trim_ascii_whitespace(input.as_ref());
 
     let mut iter = input.chars().enumerate().peekable();
 
@@ -581,10 +578,7 @@ pub fn str_to_f64(input: impl AsRef<str>) -> Option<StrToF64> {
     // Every character that the parser looks for is ASCII, so it reads bytes.
     // A byte of a character that is not ASCII matches nothing, as the
     // character does, so the parser stops at the same place.
-    let input = input
-        .as_ref()
-        .trim_matches(|ch: char| ch.is_ascii_whitespace() || ch == VERTICAL_TAB)
-        .as_bytes();
+    let input = trim_ascii_whitespace(input.as_ref()).as_bytes();
     let digit_at = |pos: usize| match input.get(pos) {
         Some(&byte @ b'0'..=b'9') => Some(byte - b'0'),
         _ => None,
@@ -688,6 +682,7 @@ pub(crate) struct ScannedSignificand {
 /// Reads the digits, an optional decimal point and more digits from
 /// `bytes[pos..]`. CAST and affinity both use this function, so that a text
 /// converts to the same REAL by both, as in SQLite.
+#[inline]
 pub(crate) fn scan_significand(bytes: &[u8], mut pos: usize) -> ScannedSignificand {
     let mut significand: u64 = 0;
     let mut exponent: i32 = 0;

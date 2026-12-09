@@ -2,7 +2,7 @@
 
 use super::{FormatName, RegisteredType};
 use turso_core::ast;
-use turso_core::types::{Conversion, StorageClass, Subscript, TextInput, Type};
+use turso_core::types::{Conversion, Order, Subscript, TextInput, Type};
 use turso_core::{Result, Value};
 use turso_pg_parser::translator::clip_to_identifier_length;
 
@@ -42,12 +42,12 @@ impl Type for Name {
         Some(name_subscript)
     }
 
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Text)
-    }
-
     fn accepts_collate(&self) -> bool {
         true
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 

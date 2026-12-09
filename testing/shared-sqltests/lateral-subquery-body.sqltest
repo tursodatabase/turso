@@ -337,6 +337,31 @@ expect {
 }
 
 @setup data
+test order-by-subquery-reads-outer-column {
+    SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 ORDER BY (SELECT abs(c - t1.a * 12)), c LIMIT 1) AS s ORDER BY 1;
+}
+expect {
+    1|10
+    2|25
+    3|40
+    4|50
+}
+
+@setup data
+test group-by-outer-dependent-expression {
+    SELECT t1.a, s.n FROM t1, LATERAL (SELECT count(*) AS n FROM t2 GROUP BY t2.a < t1.a) AS s ORDER BY 1, 2;
+}
+expect {
+    1|7
+    2|1
+    2|6
+    3|3
+    3|4
+    4|1
+    4|6
+}
+
+@setup data
 test order-by-two-keys-limit {
     SELECT t1.a, s.d, s.c FROM t1, LATERAL (SELECT d, c FROM t2 WHERE t2.a >= t1.a ORDER BY d, c DESC LIMIT 2) AS s ORDER BY 1, 2, 3;
 }

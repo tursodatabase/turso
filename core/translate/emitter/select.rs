@@ -92,6 +92,9 @@ pub fn emit_query<'a>(
     plan: &'a mut SelectPlan,
     t_ctx: &mut TranslateCtx<'a>,
 ) -> Result<usize> {
+    if let Some(error) = plan.codegen_error.take() {
+        return Err(error);
+    }
     let after_main_loop_label = program.allocate_label();
     t_ctx.label_main_loop_end = Some(after_main_loop_label);
 
@@ -565,6 +568,7 @@ pub(crate) fn emit_materialized_build_inputs(
             } => build_materialized_input_columns(*num_keys, payload_columns)?,
         };
         let ephemeral_table = Arc::new(BTreeTable::new(
+            resolver.schema().ident_rules(),
             0,
             format!("hash_build_input_{internal_id}"),
             crate::alloc::vec![],
@@ -930,7 +934,7 @@ fn build_materialized_input_columns(
 /// The join order is the original prefix up to (but excluding) the probe table, plus
 /// the build table itself. This filters build rows using only prior join constraints
 /// and then prunes any tables already captured by earlier key+payload materializations.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_materialized_build_input_plan(
     plan: &SelectPlan,
     build_table_idx: usize,
@@ -1116,6 +1120,7 @@ fn build_materialized_build_input_plan(
             },
             alias: None,
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
             values_condition_type: None,
         }],
@@ -1130,6 +1135,7 @@ fn build_materialized_build_input_plan(
                     expr: expr.clone(),
                     alias: None,
                     implicit_column_name: None,
+                    written_name: None,
                     contains_aggregates: false,
                     values_condition_type: None,
                 });
@@ -1155,6 +1161,7 @@ fn build_materialized_build_input_plan(
                     expr,
                     alias: None,
                     implicit_column_name: None,
+                    written_name: None,
                     contains_aggregates: false,
                     values_condition_type: None,
                 });
@@ -1189,7 +1196,9 @@ fn build_materialized_build_input_plan(
             cursor_id,
             table,
             rowid_mode: match mode {
-                MaterializedBuildInputMode::RowidOnly => EphemeralRowidMode::FromResultColumns,
+                MaterializedBuildInputMode::RowidOnly => EphemeralRowidMode::FromResultColumns {
+                    skip_null_key: false,
+                },
                 MaterializedBuildInputMode::KeyPayload { .. } => EphemeralRowidMode::Auto,
             },
         },
@@ -1201,6 +1210,7 @@ fn build_materialized_build_input_plan(
         estimated_output_rows: None,
         estimated_cost: None,
         simple_aggregate: None,
+        codegen_error: None,
     };
 
     prune_join_order_for_materialized_inputs(&mut materialize_plan, materialized_build_inputs)?;

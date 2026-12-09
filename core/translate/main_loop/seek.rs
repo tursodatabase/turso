@@ -1,7 +1,8 @@
 use super::*;
 use crate::ast::{self, NullsOrder};
 use crate::schema::Column;
-use crate::translate::expr::expr_type::{column_type, ExprType, TypeEnv};
+use crate::translate::expr::bound_to_table;
+use crate::translate::expr::expr_type::{column_type, type_of, ExprType, TypeEnv};
 use crate::translate::expr_context::TableMetadata;
 use crate::translate::plan::BitSet;
 use crate::vdbe::insn::NullMatchingMask;
@@ -25,7 +26,7 @@ fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> String {
 /// `keys` are the keys' expressions, or None for a key that is not one, such
 /// as a value read from a subquery. `in_list_affinity` is the comparison
 /// affinity of an IN list's values, which a key gets before it is encoded.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn encode_seek_keys_for_custom_types<'e>(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
@@ -36,9 +37,16 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
     in_list_affinity: Option<&str>,
     resolver: &Resolver<'_>,
 ) -> crate::Result<()> {
-    let table = tables
-        .find_table_by_identifier(&seek_index.table_name)
-        .or_else(|| tables.find_table_by_table_name(&seek_index.table_name))
+    // An automatic index names the base table, which an alias can hide.
+    let joined_tables = tables.joined_tables();
+    let joined_table = joined_tables
+        .iter()
+        .find(|t| t.identifier == seek_index.table_name)
+        .or_else(|| {
+            joined_tables
+                .iter()
+                .find(|t| t.table.legacy_name() == seek_index.table_name)
+        })
         .ok_or_else(|| {
             crate::LimboError::InternalError(format!(
                 "seek index {} is on table {}, which is not in the query",
@@ -46,6 +54,7 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
                 seek_index.table_name
             ))
         })?;
+    let table = &joined_table.table;
     for (i, key) in keys.into_iter().enumerate() {
         let idx_col_pos = idx_col_offset + i;
         if idx_col_pos >= seek_index.columns.len() {
@@ -60,16 +69,13 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         let read_as = match key {
             Some(key) => {
                 crate::translate::expr::read_untyped_operand_as(key, resolver.schema(), || {
-                    index_column_value_type(table, idx_col, resolver)
+                    index_column_value_type(joined_table, tables, seek_index, idx_col_pos, resolver)
                 })?
             }
             None => None,
         };
         if let Some(resolved) = read_as {
             crate::translate::expr::emit_untyped_operand_store(program, &resolved, reg, resolver)?;
-            if idx_col.expression().is_some() {
-                crate::translate::expr::emit_decode(program, &resolved, reg, resolver)?;
-            }
             continue;
         }
         if let Some(affinities) = in_list_affinity {
@@ -123,28 +129,20 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
 
 /// The type of the values the index column holds, as a scan reads them.
 fn index_column_value_type(
-    table: &Table,
-    idx_col: &IndexColumn,
+    table: &JoinedTable,
+    tables: &TableReferences,
+    index: &Index,
+    pos: usize,
     resolver: &Resolver<'_>,
 ) -> crate::Result<ExprType> {
-    match idx_col.expression() {
+    match index.bound_key_expr(pos) {
         Some(expr) => {
-            let btree = table.btree().ok_or_else(|| {
-                crate::LimboError::InternalError(format!(
-                    "expression index on {}, which is not a B-tree table",
-                    table.name()
-                ))
-            })?;
-            crate::translate::index::expression_type(
-                expr,
-                &btree,
-                resolver.schema(),
-                resolver.catalog.symbol_table,
-            )
+            let expr = bound_to_table(expr, table.internal_id);
+            Ok(type_of(&expr, &TypeEnv::new(Some(tables), resolver)))
         }
         None => Ok(column_type(
-            index_table_column(table, idx_col)?,
-            table.is_strict(),
+            index_table_column(&table.table, &index.columns[pos])?,
+            table.table.is_strict(),
             resolver.schema(),
         )),
     }
@@ -202,7 +200,7 @@ pub(super) struct SeekEmitter<'a, 'plan> {
 }
 
 impl<'a, 'plan> SeekEmitter<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn new(
         program: &'a mut ProgramBuilder,
         tables: &'a TableReferences,

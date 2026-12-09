@@ -11,7 +11,7 @@ use crate::{
     schema::{BTreeTable, Column, ColumnLayout, Index, PseudoCursorType, Schema, Table, Trigger},
     translate::{
         collate::CollationSeq,
-        emitter::{MaterializedColumnRef, TransactionMode},
+        emitter::{MaterializedColumnRef, Resolver, TransactionMode},
         plan::{ColumnMask, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
@@ -101,9 +101,7 @@ impl CursorKey {
             return false;
         }
         match (self.index.as_ref(), other.index.as_ref()) {
-            (Some(self_index), Some(other_index)) => self_index
-                .name
-                .eq_ignore_ascii_case(other_index.name.as_str()),
+            (Some(self_index), Some(other_index)) => self_index.name.is(other_index.name.as_str()),
             (None, None) => true,
             _ => false,
         }
@@ -133,13 +131,12 @@ enum DmlColumnRegisters {
     },
     Indexed {
         column_regs: Vec<usize>,
+        rowid_reg: Option<usize>,
     },
 }
 
 /// Which form the registers of a row being written hold. A custom-type column
-/// holds either the value the user sees or the value ENCODE produced, and an
-/// expression that reads the column, such as a generated column `val * 2`,
-/// must see the user's value. Reading a stored value therefore runs DECODE.
+/// holds either the value the user wrote or the value ENCODE produced.
 #[derive(Clone, Debug)]
 pub enum DmlRowForm {
     /// Every column holds the user's value, as before ENCODE in INSERT.
@@ -194,6 +191,7 @@ impl DmlColumnContext {
 
     pub fn from_column_reg_mapping<'a>(
         pairs: impl Iterator<Item = (&'a Column, usize)>,
+        rowid_reg: Option<usize>,
         form: DmlRowForm,
     ) -> Self {
         let mut rowid_alias_col = None;
@@ -205,7 +203,10 @@ impl DmlColumnContext {
             }
         }
         Self {
-            registers: DmlColumnRegisters::Indexed { column_regs },
+            registers: DmlColumnRegisters::Indexed {
+                column_regs,
+                rowid_reg,
+            },
             rowid_alias_col,
             form,
         }
@@ -240,7 +241,15 @@ impl DmlColumnContext {
                     layout.to_register(*base_reg, col_idx)
                 }
             }
-            DmlColumnRegisters::Indexed { column_regs } => column_regs[col_idx],
+            DmlColumnRegisters::Indexed { column_regs, .. } => column_regs[col_idx],
+        }
+    }
+
+    /// The register of the row's rowid, when the statement gave one.
+    pub fn rowid_reg(&self) -> Option<usize> {
+        match &self.registers {
+            DmlColumnRegisters::Layout { rowid_reg, .. } => Some(*rowid_reg),
+            DmlColumnRegisters::Indexed { rowid_reg, .. } => *rowid_reg,
         }
     }
 }
@@ -326,10 +335,6 @@ pub struct ProgramBuilder {
     /// Registry of materialized CTEs, keyed by cte_id.
     /// Used to share materialized data across multiple CTE references via OpenDup.
     materialized_ctes: HashMap<usize, MaterializedCteInfo>,
-    /// Stack of CTE names currently being planned. Used to detect circular
-    /// references in non-recursive CTEs and to prevent fallthrough to schema
-    /// resolution for same-named tables/views.
-    ctes_being_defined: Vec<String>,
     /// Stack of views currently being expanded, keyed by `(database_id, name)`
     /// so a view is distinguished from a same-named view in another attached or
     /// temp schema. Used to detect self-referential views.
@@ -340,6 +345,8 @@ pub struct ProgramBuilder {
     capture_data_changes_info: Option<CaptureDataChangesInfo>,
     /// Whether the main database uses MVCC journal mode, set once at translation time from the connection.
     mvcc_enabled: bool,
+    /// The rules that compare the names of schema objects, columns and scopes in the statement.
+    ident_rules: &'static dyn crate::schema::ident::IdentRules,
     // TODO: when we support multiple dbs, this should be a write mask to track which DBs need to be written
     txn_mode: TransactionMode,
     /// Set of database IDs that need write transactions (for attached databases).
@@ -353,7 +360,7 @@ pub struct ProgramBuilder {
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
     cursor_overrides: Vec<(CursorKey, CursorID)>,
-    /// Maps identifier names to registers for custom type encode/decode expressions.
+    /// Maps identifier names to registers for custom type encode expressions.
     /// When set, `Expr::Id("value")` resolves to the register holding the input value,
     /// and type parameter names resolve to registers holding their concrete values.
     pub id_register_overrides: HashMap<String, usize>,
@@ -402,13 +409,8 @@ pub struct ProgramBuilder {
     /// `union_value()` constructs a *new* value — the SQL syntax doesn't reference
     /// the target column, so the type must come from the INSERT/UPDATE/UPSERT context.
     ///
-    /// This follows the same save/restore pattern as `id_register_overrides`
-    /// (ENCODE/DECODE context).
-    /// Callers must save with `.take()`, set the new value, translate the expression,
-    /// then restore the saved value. For nested unions (union-in-union), the
-    /// `UnionValueFunc` handler in expr.rs saves/restores this to the inner union
-    /// type before translating the value argument.
-    pub(crate) target_union_type: Option<Arc<crate::schema::TypeDef>>,
+    /// Only [Self::with_target_union_type] changes it.
+    target_union_type: Option<Arc<crate::schema::TypeDef>>,
     /// Whether the schema this program was translated against has any
     /// materialized views at all, set once by `epilogue()`. A schema change
     /// bumps the schema cookie, which forces a reprepare (see
@@ -432,13 +434,13 @@ impl ProgramBuilderFlags {
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
     const HAS_STATEMENT_CONFLICT: u16 = 1 << 5;
-    const SUPPRESS_CUSTOM_TYPE_DECODE: u16 = 1 << 6;
     const SUPPRESS_COLUMN_DEFAULT: u16 = 1 << 7;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
     const READS_STORED_VALUES: u16 = 1 << 9;
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
+    const CHECKS_EXISTING_ROWS: u16 = 1 << 13;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -545,20 +547,7 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// When set, a custom-type column is read in its stored form, without
-    /// DECODE. Set when an ORDER BY key is such a column, so the sorter
-    /// compares stored values.
-    pub const fn suppress_custom_type_decode(self) -> bool {
-        self.get(Self::SUPPRESS_CUSTOM_TYPE_DECODE)
-    }
-    #[inline]
-    pub const fn set_suppress_custom_type_decode(&mut self, v: bool) {
-        self.set(Self::SUPPRESS_CUSTOM_TYPE_DECODE, v)
-    }
-
-    #[inline]
-    /// When set, a custom-type column is read as its stored value, without
-    /// DECODE, and an array result stays a record blob instead of becoming
+    /// When set, an array result stays a record blob instead of becoming
     /// display text. Engine-internal statements (e.g. VACUUM's table copy)
     /// write these values back to storage as they are.
     pub const fn reads_stored_values(self) -> bool {
@@ -582,9 +571,16 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// Whether reading a custom-type column runs its DECODE.
-    pub const fn decodes_custom_type_columns(self) -> bool {
-        !self.suppress_custom_type_decode() && !self.reads_stored_values()
+    /// If this flag is true, the statement checks constraints against the rows
+    /// that a table already has. ALTER TABLE ADD CONSTRAINT, CREATE INDEX and
+    /// REINDEX do this. Such a statement writes no new row, so a row that
+    /// breaks a constraint was in the table before the statement.
+    pub const fn checks_existing_rows(self) -> bool {
+        self.get(Self::CHECKS_EXISTING_ROWS)
+    }
+    #[inline]
+    pub const fn set_checks_existing_rows(&mut self, v: bool) {
+        self.set(Self::CHECKS_EXISTING_ROWS, v)
     }
 
     #[inline]
@@ -797,22 +793,31 @@ macro_rules! emit_explain {
 }
 
 impl ProgramBuilder {
-    /// Register an `ast::Variable` in the parameter list. Returns the
+    /// Register an `ast::Parameter` in the parameter list. Returns the
     /// `NonZeroUsize` index for use in `Insn::Variable`.
-    // Translation registers each variable of a statement two times, and a
-    // multirow INSERT can have thousands of variables.
+    // Translation registers each parameter of a statement two times, and a
+    // multirow INSERT can have thousands of parameters.
     #[inline]
-    pub fn register_variable(&mut self, variable: &ast::Variable) -> NonZeroUsize {
-        let index = usize::try_from(variable.index.get())
-            .expect("u32 variable index must fit into usize")
+    pub fn register_parameter(&mut self, parameter: &ast::Parameter) -> NonZeroUsize {
+        let index = usize::try_from(parameter.index.get())
+            .expect("u32 parameter index must fit into usize")
             .try_into()
-            .expect("variable index must be non-zero");
-        if let Some(name) = variable.name.as_deref() {
-            self.parameters.push_named_at(name, index);
-        } else if variable.numbered {
-            self.parameters.push_numbered(index);
-        } else {
-            self.parameters.push_index(index);
+            .expect("parameter index must be non-zero");
+        match &parameter.kind {
+            ast::ParameterKind::Named(name) => {
+                self.parameters.push_named_at(name.as_ref(), index);
+            }
+            ast::ParameterKind::Numbered => {
+                self.parameters.push_numbered(index);
+            }
+            ast::ParameterKind::Anonymous => {
+                self.parameters.push_index(index);
+            }
+            ast::ParameterKind::CallerColumn { .. } => {
+                unreachable!(
+                    "a statement does not bind a column of its caller: the Param opcode reads it"
+                )
+            }
         }
         index
     }
@@ -831,11 +836,13 @@ impl ProgramBuilder {
 
     pub fn new(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             None,
@@ -853,6 +860,7 @@ impl ProgramBuilder {
     /// than the level of the program that fires the trigger.
     pub fn new_for_trigger(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         trigger: Arc<Trigger>,
@@ -861,6 +869,7 @@ impl ProgramBuilder {
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             Some(trigger),
@@ -882,6 +891,7 @@ impl ProgramBuilder {
     /// program executes.
     pub fn new_for_subprogram(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         mvcc_enabled: bool,
@@ -889,6 +899,7 @@ impl ProgramBuilder {
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             None,
@@ -899,9 +910,10 @@ impl ProgramBuilder {
     }
 
     #[turso_macros::trace_stack]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn _new(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         trigger: Option<Arc<Trigger>>,
@@ -934,6 +946,7 @@ impl ProgramBuilder {
             start_offset: BranchOffset::Placeholder,
             capture_data_changes_info,
             mvcc_enabled,
+            ident_rules,
             txn_mode: TransactionMode::None,
             write_databases: BitSet::default(),
             read_databases: BitSet::default(),
@@ -954,7 +967,6 @@ impl ProgramBuilder {
             subquery_result_regs: HashMap::default(),
             next_cte_id: 0,
             materialized_ctes: HashMap::default(),
-            ctes_being_defined: Vec::new(),
             views_being_expanded: Vec::new(),
             next_subquery_eqp_id: 1,
             target_union_type: None,
@@ -997,49 +1009,8 @@ impl ProgramBuilder {
         self.materialized_ctes.insert(cte_id, info);
     }
 
-    /// Mark a CTE name as currently being planned. While on the stack,
-    /// `parse_table` will reject references to this name with "circular
-    /// reference" instead of falling through to schema resolution.
-    pub fn push_cte_being_defined(&mut self, name: String) {
-        self.ctes_being_defined.push(name);
-    }
-
-    /// Remove the most recently pushed CTE name after planning completes.
-    pub fn pop_cte_being_defined(&mut self) {
-        self.ctes_being_defined.pop();
-    }
-
-    /// Check whether a name refers to a CTE currently being planned.
-    pub fn is_cte_being_defined(&self, name: &str) -> bool {
-        self.ctes_being_defined.iter().any(|n| n == name)
-    }
-
-    /// Hide CTEs being defined whose names an inner WITH clause redefines:
-    /// the inner definitions shadow the outer names for that lexical scope,
-    /// so references to them are not circular. Returns the hidden names for
-    /// [Self::unmask_shadowed_ctes_being_defined].
-    pub fn mask_shadowed_ctes_being_defined(&mut self, shadowing_names: &[String]) -> Vec<String> {
-        let mut masked = Vec::new();
-        self.ctes_being_defined.retain(|name| {
-            if shadowing_names.contains(name) {
-                masked.push(name.clone());
-                false
-            } else {
-                true
-            }
-        });
-        masked
-    }
-
-    /// Restore names hidden by [Self::mask_shadowed_ctes_being_defined] when
-    /// their shadowing scope ends. Membership is all that matters for the
-    /// circular-reference check, so restore order is irrelevant.
-    pub fn unmask_shadowed_ctes_being_defined(&mut self, masked: Vec<String>) {
-        self.ctes_being_defined.extend(masked);
-    }
-
-    /// Expand a view with circular-reference tracking and without the caller's
-    /// CTE context. Restore both stacks even when expansion returns an error.
+    /// Expand a view with circular-reference tracking. Restore the stack even
+    /// when expansion returns an error.
     pub fn with_view_expansion<T>(
         &mut self,
         database_id: usize,
@@ -1058,15 +1029,39 @@ impl ProgramBuilder {
         // push
         self.views_being_expanded
             .push((database_id, name.to_owned()));
-        let saved_ctes = std::mem::take(&mut self.ctes_being_defined);
 
         // expand
         let result = expand(self);
 
         // pop
-        self.ctes_being_defined = saved_ctes;
         self.views_being_expanded.pop();
 
+        result
+    }
+
+    /// The union type that `union_value()` resolves its tags against.
+    pub(crate) fn target_union_type(&self) -> Option<&Arc<crate::schema::TypeDef>> {
+        self.target_union_type.as_ref()
+    }
+
+    /// Runs `f` while `union_value()` resolves its tags against the type named
+    /// `type_name` in `schema`. If that type is not a union type, `union_value()`
+    /// fails in `f`. After `f`, also when `f` fails, the earlier type applies
+    /// again, because a nested `union_value()` is in an expression that can
+    /// still use the outer type.
+    pub(crate) fn with_target_union_type<T>(
+        &mut self,
+        schema: &Schema,
+        type_name: &str,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let union_type = schema
+            .get_type_def_unchecked(type_name)
+            .filter(|td| td.is_union())
+            .cloned();
+        let earlier = std::mem::replace(&mut self.target_union_type, union_type);
+        let result = f(self);
+        self.target_union_type = earlier;
         result
     }
 
@@ -1223,6 +1218,10 @@ impl ProgramBuilder {
         self.mvcc_enabled
     }
 
+    pub fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+        self.ident_rules
+    }
+
     pub fn set_mvcc_enabled(&mut self, enabled: bool) {
         self.mvcc_enabled = enabled;
     }
@@ -1240,8 +1239,11 @@ impl ProgramBuilder {
     pub fn extend(&mut self, opts: &ProgramBuilderOpts) {
         let needed = self.insns.len() + opts.approx_num_insns;
         if needed > self.insns.capacity() {
-            // At least double the capacity, as `Vec::reserve` does.
-            self.move_insns_to_capacity(needed.max(2 * self.insns.capacity()));
+            // At least double the capacity, as `Vec::reserve` does. Round up
+            // to a power of two, as `reserve_insns` does, so that an estimate
+            // that is a little too small often needs no doubling. Each
+            // doubling copies all the instructions.
+            self.move_insns_to_capacity(needed.next_power_of_two().max(2 * self.insns.capacity()));
         }
         self.cursor_ref.reserve(opts.num_cursors);
         self.label_to_resolved_offset
@@ -1578,6 +1580,7 @@ impl ProgramBuilder {
             expr,
             alias: Some(col_name),
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
             values_condition_type: None,
         });
@@ -1606,6 +1609,8 @@ impl ProgramBuilder {
             if self.halt_may_abort(*err_code, *on_error) {
                 self.emitted_abort = true;
             }
+        } else if matches!(insn, Insn::FkRestrict { .. }) {
+            self.emitted_abort = true;
         }
         if let Insn::Column {
             cursor_id,
@@ -2488,17 +2493,20 @@ impl ProgramBuilder {
         self.write_databases.set(crate::MAIN_DB_ID)
     }
 
-    /// Begin a write operation on a specific database (for attached databases).
+    /// Starts a write on `database_id`. Returns the schema cookie of the database
+    /// at prepare time. The `Transaction` instruction of the epilogue compares
+    /// this cookie with the cookie in the database file.
     pub fn begin_write_on_database(
         &mut self,
         database_id: usize,
-        schema_cookie: u32,
-    ) -> Result<(), alloc::TryReserveError> {
+        resolver: &Resolver,
+    ) -> Result<u32, alloc::TryReserveError> {
+        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         self.txn_mode = TransactionMode::Write;
         self.write_databases.set(database_id)?;
         self.write_database_cookies
             .insert(database_id, schema_cookie);
-        Ok(())
+        Ok(schema_cookie)
     }
 
     pub fn begin_read_operation(&mut self) -> Result<(), alloc::TryReserveError> {
@@ -2509,21 +2517,23 @@ impl ProgramBuilder {
         self.read_databases.set(crate::MAIN_DB_ID)
     }
 
-    /// Begin a read operation on a specific attached database.
-    /// This ensures a Transaction instruction is emitted for the attached pager
-    /// so that a WAL read lock is acquired.
+    /// Starts a read on `database_id`. The epilogue then emits a `Transaction`
+    /// instruction for the pager of this database, so that the read gets a WAL
+    /// read lock. Returns the schema cookie of the database at prepare time,
+    /// which that instruction compares with the cookie in the database file.
     pub fn begin_read_on_database(
         &mut self,
         database_id: usize,
-        schema_cookie: u32,
-    ) -> Result<(), alloc::TryReserveError> {
+        resolver: &Resolver,
+    ) -> Result<u32, alloc::TryReserveError> {
+        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         if matches!(self.txn_mode, TransactionMode::None) {
             self.txn_mode = TransactionMode::Read;
         }
         self.read_databases.set(database_id)?;
         self.read_database_cookies
             .insert(database_id, schema_cookie);
-        Ok(())
+        Ok(schema_cookie)
     }
 
     pub const fn begin_concurrent_operation(&mut self) {
@@ -2844,6 +2854,17 @@ impl ProgramBuilder {
 
         self.parameters.list.dedup();
 
+        // The estimates of the translation reserve room for more instructions
+        // than most programs have. A prepared program can stay in a statement
+        // cache for a long time, so free the room that it does not use when
+        // that room is more than half of the list. A shrink is a `realloc`,
+        // which copies the list with allocators such as mimalloc. Thus only a
+        // list of at most 128 instructions (8 KiB) shrinks: the copy of a
+        // longer list made the prepare of large queries 5% slower.
+        if self.insns.len() <= 128 && self.insns.capacity() > 2 * self.insns.len() {
+            self.insns.shrink_to_fit();
+        }
+
         self.explain.build_ephemeral_cursors(&self.insns);
         let destroys_btree = self
             .insns
@@ -2882,6 +2903,7 @@ impl ProgramBuilder {
             )),
             is_multi_write: self.flags.is_multi_write(),
             hides_constraint_values: self.flags.hides_constraint_values(),
+            checks_existing_rows: self.flags.checks_existing_rows(),
             trigger: self.trigger.take(),
             is_subprogram: self.flags.is_subprogram(),
             has_materialized_views: self.has_materialized_views,
@@ -2935,8 +2957,12 @@ mod tests {
 
     #[test]
     fn cursor_override_scope_restores_prior_mapping_after_error() {
-        let mut builder =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(3, 0, 0));
+        let mut builder = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(3, 0, 0),
+        );
         let table_id = TableInternalId::default();
         let table_key = CursorKey::table(table_id);
         let main_cursor = builder.alloc_cursor_id_keyed(table_key.clone(), CursorType::Sorter);

@@ -175,7 +175,7 @@ expect @tursopg error {
 }
 
 # C-13: time '12:34:56.789': raw value, inside json_build_object
-@compat-gap "type:time"
+@compat-gap "function:json_build_object"
 test time-with-milliseconds-raw-and-in-json-build-object {
     CREATE TABLE t (v time);
     INSERT INTO t VALUES ('12:34:56.789');
@@ -184,7 +184,7 @@ test time-with-milliseconds-raw-and-in-json-build-object {
 expect {
     12:34:56.789|{"v" : "12:34:56.789"}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-14: timetz '12:34:56+02': raw value, inside json_build_object
@@ -240,7 +240,7 @@ expect {
 expect @tursopg error {}
 
 # C-18: interval '1 day 2 hours': raw value, inside json_build_object
-@compat-gap "type:interval"
+@compat-gap "function:json_build_object"
 test interval-raw-and-in-json-build-object {
     CREATE TABLE t (v interval);
     INSERT INTO t VALUES ('1 day 2 hours');
@@ -249,11 +249,11 @@ test interval-raw-and-in-json-build-object {
 expect {
     1 day 02:00:00|{"v" : "1 day 02:00:00"}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-19: interval '90 minutes': raw value, inside json_build_object
-@compat-gap "type:interval"
+@compat-gap "function:json_build_object"
 test interval-90-minutes-raw-value-inside-json-build {
     CREATE TABLE t (v interval);
     INSERT INTO t VALUES ('90 minutes');
@@ -262,7 +262,7 @@ test interval-90-minutes-raw-value-inside-json-build {
 expect {
     01:30:00|{"v" : "01:30:00"}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-20: json '{"b": 2,  "a":1}': raw value, inside json_build_object
@@ -385,7 +385,7 @@ expect {
 expect @tursopg error {}
 
 # C-29: char(3) 'ab': raw value, inside json_build_object
-@compat-gap "type:bpchar"
+@compat-gap "function:json_build_object"
 test char-3-ab-raw-value-inside-json-build-object {
     CREATE TABLE t (v char(3));
     INSERT INTO t VALUES ('ab');
@@ -394,11 +394,11 @@ test char-3-ab-raw-value-inside-json-build-object {
 expect {
     ab |{"v" : "ab "}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-30: real 'NaN': raw value, inside json_build_object
-@compat-gap "type:float4"
+@compat-gap "function:json_build_object"
 test real-nan-raw-value-inside-json-build-object {
     CREATE TABLE t (v real);
     INSERT INTO t VALUES ('NaN');
@@ -407,11 +407,11 @@ test real-nan-raw-value-inside-json-build-object {
 expect {
     NaN|{"v" : "NaN"}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-31: numeric 'NaN': raw value, inside json_build_object
-@compat-gap "type:numeric"
+@compat-gap "function:json_build_object"
 test numeric-nan-raw-value-inside-json-build-object {
     CREATE TABLE t (v numeric);
     INSERT INTO t VALUES ('NaN');
@@ -420,11 +420,11 @@ test numeric-nan-raw-value-inside-json-build-object {
 expect {
     NaN|{"v" : "NaN"}
 }
-@sqlstate 0A000
+@sqlstate 42883
 expect @tursopg error {}
 
 # C-32: double precision 'Infinity': raw value, inside json_build_object
-@compat-gap "type:float8"
+@compat-gap "function:json_build_object"
 test double-precision-infinity-raw-value-inside-json {
     CREATE TABLE t (v double precision);
     INSERT INTO t VALUES ('Infinity');
@@ -485,18 +485,6 @@ expect {
 @sqlstate 42883
 expect @tursopg error {}
 
-# C-44: row_to_json of whole row
-@setup t_b_n_ts_j_jb_arr_u_with_rows
-@compat-gap "function:row_to_json"
-test row-to-json-of-whole-row {
-    SELECT row_to_json(t) FROM t;
-}
-expect {
-    {"b":true,"n":1.50,"ts":"2026-10-08T12:00:00+00:00","j":{"x": 1},"jb":{"y": 2},"arr":["a"],"u":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"}
-}
-@sqlstate 42703
-expect @tursopg error {}
-
 # C-45: text[] output of an element with a newline
 @compat-gap "type:_text"
 test text-output-of-an-element-with-a-newline {
@@ -515,7 +503,7 @@ expect @tursopg {
 
 # json_object(key, value) with two arguments is a SQLite function. PostgreSQL
 # has no such function and errors. tursopg runs SQLite's function and writes the
-# timestamptz in its stored form, without the T and the offset.
+# timestamptz as the number it is stored as.
 @compat-gap "function:json_object"
 test json-object-two-arguments-of-timestamptz {
     CREATE TABLE t (ts timestamptz);
@@ -525,12 +513,12 @@ test json-object-two-arguments-of-timestamptz {
 @sqlstate 42883
 expect error {}
 expect @tursopg {
-    {"ts":"2026-10-08 12:00:00.123456"}
+    {"ts":844776000123456}
 }
 
 # json_group_array is a SQLite aggregate. PostgreSQL has no such function and
-# errors. tursopg runs SQLite's aggregate and writes the timestamptz in its
-# stored form.
+# errors. tursopg runs SQLite's aggregate and writes the timestamptz as the
+# number it is stored as.
 @compat-gap "function:json_group_array"
 test json-group-array-of-timestamptz {
     CREATE TABLE t (ts timestamptz);
@@ -540,7 +528,7 @@ test json-group-array-of-timestamptz {
 @sqlstate 42883
 expect error {}
 expect @tursopg {
-    ["2026-10-08 12:00:00.123456"]
+    [844776000123456]
 }
 
 # json_object(keys text[], values text[]) is PostgreSQL's json_object.

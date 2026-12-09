@@ -1,0 +1,64 @@
+# Which names of the enclosing query a subquery or a CTE body can read.
+# Each test is the PostgreSQL rule. SQLite accepts each of these statements.
+
+@database :memory:
+
+setup outer_and_inner {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 2), (3, 4), (5, 0);
+    CREATE TABLE s (c int, d int);
+    INSERT INTO s VALUES (1, 9), (3, 8);
+}
+
+# PostgreSQL finds a result alias only in a GROUP BY or ORDER BY term that
+# is only a name, so a subquery cannot read the alias of an enclosing query.
+@setup outer_and_inner
+test where-subquery-cannot-read-an-outer-result-alias {
+    SELECT a AS x FROM t WHERE EXISTS (SELECT 1 FROM s WHERE c = x);
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test having-subquery-cannot-read-an-outer-result-alias {
+    SELECT a AS x FROM t GROUP BY a HAVING EXISTS (SELECT 1 FROM s WHERE c = x);
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test nested-subquery-cannot-read-an-outer-result-alias {
+    SELECT a AS x FROM t WHERE EXISTS (SELECT 1 FROM s WHERE c IN (SELECT x));
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test subquery-reads-an-outer-column-with-an-alias {
+    SELECT a AS x FROM t WHERE EXISTS (SELECT 1 FROM s WHERE c = a) ORDER BY x;
+}
+expect {
+    1
+    3
+}
+
+# PostgreSQL binds a CTE body where the WITH clause is, so the body of a CTE
+# of UPDATE or DELETE cannot read the target table.
+@setup outer_and_inner
+test update-cte-body-cannot-read-the-target-table {
+    WITH q AS (SELECT a * 10 AS z) UPDATE t SET b = (SELECT z FROM q);
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test delete-cte-body-cannot-read-the-target-table {
+    WITH q AS (SELECT a * 10 AS z) DELETE FROM t WHERE b IN (SELECT z FROM q);
+}
+@sqlstate 42703
+expect error {
+}

@@ -847,41 +847,28 @@ expect {
     2
 }
 
-# `=` compares the values a DECODE returns and ORDER BY sorts the stored
-# values. v = 2 matches the stored '2.0' and '2', so it does not give v one
-# value, and ORDER BY v puts '2' first as it does without the WHERE term.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test orderby_column_fixed_by_equality_of_decoded_values_rows {
-    CREATE TYPE tnum BASE text ENCODE CAST(value AS text) DECODE CAST(value AS real) OPERATOR '<';
-    CREATE TABLE m(id INTEGER PRIMARY KEY, v tnum) STRICT;
-    INSERT INTO m VALUES (1, '2.0'), (2, '2'), (3, '3');
-    SELECT id FROM m ORDER BY v, id;
-    SELECT id FROM m WHERE v = 2 ORDER BY v, id;
-    SELECT id FROM m WHERE v IS 2 ORDER BY v, id;
-    SELECT id FROM m WHERE v = 2 ORDER BY v DESC, id;
+# A name inside a larger ORDER BY term is a table column before it is an alias.
+@cross-check-integrity
+test orderby_expression_reads_column_before_alias {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 5);
+    SELECT a, -b AS b FROM t ORDER BY b + 0;
 }
 expect {
-    2
-    1
-    3
-    2
-    1
-    2
-    1
-    1
-    2
+    3|-5
+    1|-10
+    2|-20
 }
 
-# A type whose DECODE is `value` compares its stored values, so v = 'b' gives v
-# one value and ORDER BY v needs no sort.
-@skip-if sqlite "SQLite doesn't support custom types"
-@requires custom_types "uses custom types"
-test orderby_column_fixed_by_equality_of_stored_values_no_sorter {
-    CREATE TYPE tsame BASE text DECODE value OPERATOR '<';
-    CREATE TABLE s(id INTEGER PRIMARY KEY, v tsame) STRICT;
-    EXPLAIN QUERY PLAN SELECT id FROM s WHERE v = 'b' ORDER BY v, id;
+# A term that is only a name, ignoring COLLATE, is an alias before it is a column.
+@cross-check-integrity
+test orderby_name_with_collate_reads_alias_before_column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 5);
+    SELECT a, -b AS b FROM t ORDER BY b COLLATE nocase;
 }
 expect {
-    1|0|0|SCAN s
+    2|-20
+    1|-10
+    3|-5
 }

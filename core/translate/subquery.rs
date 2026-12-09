@@ -1,20 +1,18 @@
 use crate::schema::ident::Ident;
 use std::sync::Arc;
 
-use crate::alloc::TursoSliceExt;
+use crate::alloc::{TryClone, TursoSliceExt};
 use crate::translate::expr_context::ExprContext;
 
 use crate::ast::{self, SortOrder, SubqueryType, TableInternalId};
 use rustc_hash::FxHashMap as HashMap;
 
 use super::{
-    emitter::{OperationMode, Resolver, RowValueSubquery, RowValueSubqueryColumn, TranslateCtx},
-    plan::{Aggregate, Operation, QueryDestination, Search, SelectPlan},
-    planner::{resolve_window_and_aggregate_functions, TableMask},
-    select::first_aggregate_without_over_clause,
+    emitter::{OperationMode, Resolver, TranslateCtx},
+    plan::{Operation, QueryDestination, Search, SelectPlan},
+    planner::TableMask,
 };
 use crate::translate::expr::comparison_affinity;
-use crate::translate::expr::expr_type::query_column_type;
 use crate::turso_assert;
 use crate::{
     alloc::TursoIteratorExt,
@@ -33,18 +31,15 @@ use crate::{
             EqpDetail, EqpJoin, EqpSubquery, EqpSubqueryExec,
         },
         expr::{
-            check_custom_types, get_expr_affinity, unwrap_parens, walk_expr, walk_expr_mut,
-            WalkControl,
+            bind_names_and_subqueries, get_expr_affinity, unwrap_parens, walk_expr, walk_expr_mut,
+            BindScope, QueryBindContext, WalkControl,
         },
-        insert::expr_contains_subquery,
         optimizer::optimize_select_plan,
         plan::{
             plan_has_outer_scope_dependency, plan_is_correlated, ColumnUsedMask, EvalAt, JoinInfo,
-            JoinOrderMember, JoinedTable, NonFromClauseSubquery, OuterQueryReference, Plan,
-            SubqueryEvalPhase, SubqueryOrigin, SubqueryPosition, SubqueryState, TableReferences,
-            WhereTerm,
+            JoinOrderMember, JoinedTable, NonFromClauseSubquery, Plan, SubqueryEvalPhase,
+            SubqueryOrigin, SubqueryState, TableReferences,
         },
-        select::prepare_select_plan,
     },
     types::Value,
     util::parse_signed_number,
@@ -234,173 +229,67 @@ pub(crate) fn mark_shared_cte_materialization_requirements(
     }
 }
 
-// Compute query plans for subqueries occurring in any position other than the FROM clause.
-// This includes the WHERE clause, HAVING clause, GROUP BY clause, ORDER BY clause, LIMIT clause, and OFFSET clause.
-/// The AST expression containing the subquery ([ast::Expr::Exists], [ast::Expr::Subquery], [ast::Expr::InSelect]) is replaced with a [ast::Expr::SubqueryResult] expression.
-/// The [ast::Expr::SubqueryResult] expression contains the subquery ID, the left-hand side expression (only applicable to IN subqueries), the NOT IN flag (only applicable to IN subqueries), and the subquery type.
-/// The computed plans are stored in the [NonFromClauseSubquery] structs on the [SelectPlan], and evaluated at the appropriate time during the translation of the main query.
-/// The appropriate time is determined by whether the subquery is correlated or uncorrelated;
-/// if it is uncorrelated, it can be evaluated as early as possible, but if it is correlated, it must be evaluated after all of its dependencies from the
-/// outer query are 'in scope', i.e. their cursors are open and rewound.
+/// Plans the subqueries in the FROM subqueries of `plan`, and then the
+/// subqueries that the clauses of `plan` bound, in the order of the
+/// clauses: WHERE, GROUP BY, HAVING, the result columns, ORDER BY, LIMIT,
+/// OFFSET and the rows of VALUES. Each [ast::Expr::SubqueryResult] gets the registers or the cursor of
+/// its subquery. A correlated subquery is evaluated after the tables of the
+/// outer query that it reads are open; an uncorrelated one as early as its
+/// clause allows. A bound subquery that no clause reads any more, as in an
+/// ORDER BY that the planner dropped, is not planned.
 #[turso_macros::trace_stack]
 pub fn plan_subqueries_from_select_plan(
     program: &mut ProgramBuilder,
     plan: &mut SelectPlan,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
 ) -> Result<()> {
-    // Common-subexpression elimination for scalar subqueries shared by GROUP BY and the SELECT
-    // list (e.g. `SELECT (subq) AS rs ... GROUP BY rs`, where the GROUP BY term is a copy of the
-    // result column): plan and evaluate the subquery once instead of once per use.
-    //
-    // The set of shared subqueries is computed up front, independent of the order the clause passes
-    // below run, so correctness does not hinge on GROUP BY being processed before the SELECT list.
-    // Whichever pass reaches a shared subquery first registers it in `cse_map`; the other reuses
-    // that registration. Shared subqueries are registered at the GROUP BY eval phase (the earliest
-    // phase among their uses), so the single evaluation is ready for whichever clause reads it.
-    let shared_subqueries: Vec<ast::Expr> = match &plan.group_by {
-        Some(group_by) => {
-            let in_group_by = collect_scalar_subqueries(group_by.exprs.iter())?;
-            if in_group_by.is_empty() {
-                Vec::new()
-            } else {
-                let in_select =
-                    collect_scalar_subqueries(plan.result_columns.iter().map(|c| &c.expr))?;
-                in_group_by
-                    .into_iter()
-                    .filter(|g| in_select.contains(g))
-                    .collect()
-            }
-        }
-        None => Vec::new(),
-    };
-    let mut cse_map: Vec<(ast::Expr, ast::Expr)> = Vec::new();
-    let mut same_query_map: Vec<(ast::Expr, TableInternalId, SubqueryOrigin)> = Vec::new();
-    // WHERE
-    {
-        crate::stack::trace_stack!("select_where");
-        let aggregates_moved_before_where = resolver.count_aggregates_moved_from_subqueries();
-        plan_subqueries_from_where_terms(
-            program,
-            &mut plan.non_from_clause_subqueries,
-            &mut plan.table_references,
-            &mut plan.where_clause,
-            resolver,
-            connection,
-            SubqueryOrigin::SelectWhere,
-            &mut cse_map,
-            &mut same_query_map,
-        )?;
-        // A subquery in WHERE moves an aggregate of this query's columns up to
-        // this query, but this query cannot compute an aggregate in WHERE. ON
-        // clauses and table-valued function arguments are WHERE terms too.
-        if let Some(func) = resolver.aggregate_moved_from_subqueries(aggregates_moved_before_where)
-        {
-            crate::bail_parse_error!("misuse of aggregate: {}()", func);
-        }
-    }
-
-    // GROUP BY
-    if let Some(group_by) = &mut plan.group_by {
-        {
-            crate::stack::trace_stack!("select_group_by");
-            plan_subqueries_with_outer_query_access(
-                program,
-                &mut plan.non_from_clause_subqueries,
-                &mut plan.table_references,
-                resolver,
-                group_by.exprs.iter_mut(),
-                connection,
-                SubqueryPosition::GroupBy,
-                SubqueryOrigin::SelectGroupBy,
-                SubqueryPosition::GroupBy.allow_correlated(),
-                &mut cse_map,
-                &mut same_query_map,
-                &shared_subqueries,
-            )?;
-        }
-        if let Some(having) = group_by.having.as_mut() {
-            crate::stack::trace_stack!("select_having");
-            plan_subqueries_with_outer_query_access(
-                program,
-                &mut plan.non_from_clause_subqueries,
-                &mut plan.table_references,
-                resolver,
-                having.iter_mut(),
-                connection,
-                SubqueryPosition::Having,
-                SubqueryOrigin::SelectHaving,
-                SubqueryPosition::Having.allow_correlated(),
-                &mut cse_map,
-                &mut same_query_map,
-                &[],
-            )?;
-        }
-    }
-
-    // Result columns
-    {
-        crate::stack::trace_stack!("select_result_columns");
-        plan_subqueries_with_outer_query_access(
-            program,
-            &mut plan.non_from_clause_subqueries,
-            &mut plan.table_references,
-            resolver,
-            plan.result_columns.iter_mut().map(|c| &mut c.expr),
-            connection,
-            SubqueryPosition::ResultColumn,
-            SubqueryOrigin::SelectList,
-            SubqueryPosition::ResultColumn.allow_correlated(),
-            &mut cse_map,
-            &mut same_query_map,
-            &shared_subqueries,
-        )?;
-    }
-
-    // ORDER BY
-    {
-        crate::stack::trace_stack!("select_order_by");
-        plan_subqueries_with_outer_query_access(
-            program,
-            &mut plan.non_from_clause_subqueries,
-            &mut plan.table_references,
-            resolver,
-            plan.order_by.iter_mut().map(|(expr, _, _)| &mut **expr),
-            connection,
-            SubqueryPosition::OrderBy,
-            SubqueryOrigin::SelectOrderBy,
-            SubqueryPosition::OrderBy.allow_correlated(),
-            &mut cse_map,
-            &mut same_query_map,
-            &[],
-        )?;
-    }
-
-    plan_limit_offset_subqueries(
+    plan_from_clause_subqueries(program, &mut plan.table_references, resolver)?;
+    let mut bound = std::mem::take(&mut plan.non_from_clause_subqueries);
+    let SelectPlan {
+        table_references,
+        where_clause,
+        group_by,
+        result_columns,
+        order_by,
+        limit,
+        offset,
+        non_from_clause_subqueries,
+        aggregates,
+        values,
+        ..
+    } = plan;
+    let exprs = where_clause
+        .iter_mut()
+        .map(|t| &mut t.expr)
+        .chain(group_by.iter_mut().flat_map(|g| {
+            g.exprs
+                .iter_mut()
+                .chain(g.having.iter_mut().flat_map(|h| h.iter_mut()))
+        }))
+        .chain(result_columns.iter_mut().map(|c| &mut c.expr))
+        .chain(order_by.iter_mut().map(|(e, _, _)| &mut **e))
+        .chain(limit.iter_mut().map(|e| &mut **e))
+        .chain(offset.iter_mut().map(|e| &mut **e))
+        .chain(values.iter_mut().flatten().map(|e| &mut **e))
+        // The aggregates of enclosing queries are not in this query's
+        // expressions, and the copies in the list must get the same
+        // registers as the expressions they were copied from.
+        .chain(aggregates.iter_mut().flat_map(|a| {
+            a.args
+                .iter_mut()
+                .chain(a.filter_expr.iter_mut())
+                .chain(std::iter::once(&mut a.original_expr))
+        }));
+    plan_bound_subqueries(
         program,
-        &mut plan.non_from_clause_subqueries,
-        &mut plan.table_references,
+        exprs,
+        &mut bound,
+        non_from_clause_subqueries,
+        table_references,
         resolver,
-        connection,
-        plan.limit.as_deref_mut(),
-        plan.offset.as_deref_mut(),
-        &mut cse_map,
-        &mut same_query_map,
     )?;
 
-    // Recollect aggregates after all subquery planning.
-    // This is necessary because:
-    // 1. Aggregates are collected with cloned expressions before subquery planning modifies them
-    //    (e.g., EXISTS -> SubqueryResult), causing stale args in aggregates.
-    // 2. ORDER BY may be cleared for single-row aggregates AFTER aggregates were collected from it,
-    //    leaving orphaned aggregates with unprocessed subqueries in their args.
-    // Recollecting from the current state of result_columns, HAVING, and ORDER BY ensures
-    // aggregates have updated expressions and excludes aggregates from cleared ORDER BY.
-    if !plan.aggregates.is_empty() {
-        recollect_aggregates(plan, resolver)?;
-    }
-
-    assign_select_subquery_eval_phases(plan, resolver)?;
+    assign_select_subquery_eval_phases(plan)?;
     mark_shared_cte_materialization_requirements(
         &mut plan.table_references,
         &mut plan.non_from_clause_subqueries,
@@ -413,938 +302,598 @@ pub fn plan_subqueries_from_select_plan(
     Ok(())
 }
 
-/// Compute query plans for subqueries in a LIMIT/OFFSET pair.
-///
-/// A compound SELECT's LIMIT/OFFSET applies to the compound as a whole instead of to any single
-/// arm, so it is planned by [crate::translate::select::prepare_select_plan_from_arms] rather than
-/// by [plan_subqueries_from_select_plan].
-#[allow(clippy::too_many_arguments)]
-#[turso_macros::trace_stack]
-pub(crate) fn plan_limit_offset_subqueries(
+/// Plans the bound subqueries that `exprs` read, in the order that `exprs`
+/// read them, and moves them from `bound` to `planned`. Each
+/// [ast::Expr::SubqueryResult] gets the registers or the cursor of its
+/// subquery.
+pub(crate) fn plan_bound_subqueries<'e>(
     program: &mut ProgramBuilder,
-    out_subqueries: &mut Vec<NonFromClauseSubquery>,
-    referenced_tables: &mut TableReferences,
+    exprs: impl Iterator<Item = &'e mut ast::Expr>,
+    bound: &mut Vec<NonFromClauseSubquery>,
+    planned: &mut Vec<NonFromClauseSubquery>,
+    table_references: &mut TableReferences,
     resolver: &Resolver,
-    connection: &Arc<Connection>,
-    limit: Option<&mut ast::Expr>,
-    offset: Option<&mut ast::Expr>,
-    cse_map: &mut Vec<(ast::Expr, ast::Expr)>,
-    same_query_map: &mut Vec<(ast::Expr, TableInternalId, SubqueryOrigin)>,
 ) -> Result<()> {
-    // LIMIT and OFFSET cannot reference columns from the outer query
-    let get_outer_query_refs = |_: &TableReferences| Ok(crate::alloc::try_vec![]?);
-    let mut subquery_parser = get_subquery_parser(
-        program,
-        out_subqueries,
-        referenced_tables,
-        resolver,
-        connection,
-        &get_outer_query_refs,
-        SubqueryPosition::LimitOffset,
-        SubqueryOrigin::SelectLimitOffset,
-        false,
-        cse_map,
-        same_query_map,
-        &[],
-    );
-    // Limit
-    if let Some(limit) = limit {
-        crate::stack::trace_stack!("select_limit");
-        walk_expr_mut(limit, &mut subquery_parser)?;
+    // Only an expression that reads a subquery of `bound` or `planned` is
+    // changed. Without these subqueries, the walks of `exprs` have no effect.
+    if bound.is_empty() && planned.is_empty() {
+        return Ok(());
     }
-    // Offset
-    if let Some(offset) = offset {
-        crate::stack::trace_stack!("select_offset");
-        walk_expr_mut(offset, &mut subquery_parser)?;
+    let exprs: Vec<&mut ast::Expr> = exprs.collect();
+    // The subqueries in the subqueries that `exprs` read are planned first, in
+    // the order that they were bound, before the subqueries that contain
+    // them.
+    let mut read_ids = Vec::new();
+    for expr in exprs.iter() {
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
+                read_ids.push(*subquery_id);
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    for subquery in bound.iter_mut() {
+        if !read_ids.contains(&subquery.internal_id) {
+            continue;
+        }
+        let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state else {
+            unreachable!("a bound subquery has a plan");
+        };
+        plan_subqueries_of_query(program, plan, resolver)?;
+    }
+    for expr in exprs {
+        walk_expr_mut(expr, &mut |e: &mut ast::Expr| {
+            plan_subquery_result(program, e, bound, planned, table_references, resolver)
+        })?;
     }
     Ok(())
 }
 
-/// Compute query plans for subqueries in a DML statement's WHERE clause.
-/// This is used by DELETE and UPDATE statements which only have subqueries in the WHERE clause.
-/// Similar to [plan_subqueries_from_select_plan] but only handles the WHERE clause
-/// since these statements don't have GROUP BY, ORDER BY, or result column subqueries.
-#[turso_macros::trace_stack]
-pub fn plan_subqueries_from_where_clause(
+fn plan_subquery_result(
     program: &mut ProgramBuilder,
-    non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
+    expr: &mut ast::Expr,
+    bound: &mut Vec<NonFromClauseSubquery>,
+    planned: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
-    where_clause: &mut [WhereTerm],
     resolver: &Resolver,
-    connection: &Arc<Connection>,
-) -> Result<()> {
-    plan_subqueries_from_where_terms(
-        program,
-        non_from_clause_subqueries,
-        table_references,
-        where_clause,
-        resolver,
-        connection,
-        SubqueryOrigin::DmlWhere,
-        &mut Vec::new(),
-        &mut Vec::new(),
-    )?;
-
-    update_column_used_masks(table_references, non_from_clause_subqueries)?;
-    Ok(())
-}
-
-/// Compute query plans for subqueries in WHERE terms. A subquery in an ON
-/// condition cannot name the tables that the condition cannot name, so each run
-/// of terms that hide the same tables is planned together.
-#[allow(clippy::too_many_arguments)]
-fn plan_subqueries_from_where_terms(
-    program: &mut ProgramBuilder,
-    out_subqueries: &mut Vec<NonFromClauseSubquery>,
-    table_references: &mut TableReferences,
-    where_clause: &mut [WhereTerm],
-    resolver: &Resolver,
-    connection: &Arc<Connection>,
-    origin: SubqueryOrigin,
-    cse_map: &mut Vec<(ast::Expr, ast::Expr)>,
-    same_query_map: &mut Vec<(ast::Expr, TableInternalId, SubqueryOrigin)>,
-) -> Result<()> {
-    let mut start = 0;
-    while start < where_clause.len() {
-        let hidden_tables = table_references
-            .tables_hidden_from_term(where_clause[start].origin)
-            .to_vec();
-        let end = where_clause[start..]
-            .iter()
-            .position(|term| table_references.tables_hidden_from_term(term.origin) != hidden_tables)
-            .map_or(where_clause.len(), |len| start + len);
-        plan_subqueries_with_outer_query_access_except(
+) -> Result<WalkControl> {
+    let ast::Expr::SubqueryResult {
+        subquery_id,
+        lhs,
+        query_type,
+        ..
+    } = expr
+    else {
+        return Ok(WalkControl::Continue);
+    };
+    // The comparison of an IN needs the affinity of a scalar subquery on its
+    // left side, so that one is planned first.
+    if let Some(lhs) = lhs.as_deref_mut() {
+        walk_expr_mut(lhs, &mut |e: &mut ast::Expr| {
+            plan_subquery_result(program, e, bound, planned, table_references, resolver)
+        })?;
+    }
+    if let Some(index) = bound.iter().position(|s| s.internal_id == *subquery_id) {
+        let mut subquery = bound.remove(index);
+        plan_bound_subquery(
             program,
-            out_subqueries,
+            &mut subquery,
+            lhs.as_deref(),
             table_references,
             resolver,
-            where_clause[start..end].iter_mut().map(|t| &mut t.expr),
-            connection,
-            SubqueryPosition::Where,
-            origin,
-            SubqueryPosition::Where.allow_correlated(),
-            cse_map,
-            same_query_map,
-            &[],
-            &hidden_tables,
         )?;
-        start = end;
+        planned.push(subquery);
+    }
+    if let Some(subquery) = planned.iter().find(|s| s.internal_id == *subquery_id) {
+        turso_assert!(
+            !matches!(query_type, SubqueryType::RowValue { column: 1.., .. }),
+            "a row value is split into its columns only after it is planned"
+        );
+        *query_type = subquery.query_type.clone();
+    }
+    Ok(WalkControl::SkipChildren)
+}
+
+/// Plans a bound subquery and gives it the registers or the cursor of its
+/// result. `lhs` is the left side of an IN subquery. `referenced_tables` are
+/// the tables of the query that contains the subquery.
+fn plan_bound_subquery(
+    program: &mut ProgramBuilder,
+    subquery: &mut NonFromClauseSubquery,
+    lhs: Option<&ast::Expr>,
+    referenced_tables: &TableReferences,
+    resolver: &Resolver,
+) -> Result<()> {
+    let SubqueryState::Unevaluated { plan: Some(plan) } = &mut subquery.state else {
+        unreachable!("a bound subquery has a plan");
+    };
+    // EXISTS only checks whether a row comes out, so SQLite drops the ORDER BY
+    // of a compound (select.c, "dropping superfluous ORDER BY"). Each arm
+    // drops its own in finish_select_plan.
+    if let (SubqueryType::Exists { .. }, Plan::CompoundSelect { order_by, .. }) =
+        (&subquery.query_type, &mut **plan)
+    {
+        *order_by = None;
+    }
+    // A subquery that reads an aggregate of an enclosing query, such as a
+    // copy of the alias of count(*), reads no column of it but still gets a
+    // new value for each row of that query.
+    let correlated = plan_has_outer_scope_dependency(plan) || subquery.reads_aggregate.is_some();
+    if correlated {
+        match subquery.origin {
+            SubqueryOrigin::SelectLimitOffset => crate::bail_parse_error!(
+                "correlated subqueries in LIMIT/OFFSET clause are not supported yet"
+            ),
+            SubqueryOrigin::ExprWithoutFromClause => crate::bail_parse_error!(
+                "correlated subqueries in WHERE clause are not supported yet"
+            ),
+            _ => {}
+        }
+    }
+    if !correlated || subquery.origin.is_write_statement() {
+        optimize_subquery_plan(plan, resolver)?;
+    }
+    subquery.query_type = match subquery.query_type {
+        SubqueryType::Exists { .. } => {
+            let result_reg = program.alloc_register();
+            set_select_plan_destination(
+                plan,
+                &QueryDestination::ExistsSubqueryResult { result_reg },
+            );
+            SubqueryType::Exists { result_reg }
+        }
+        SubqueryType::RowValue { .. } => finish_row_value_subquery_plan(program, plan, resolver),
+        SubqueryType::In { .. } => finish_in_subquery_plan(
+            program,
+            plan,
+            subquery.internal_id,
+            lhs.expect("an IN subquery has a left side"),
+            referenced_tables,
+            resolver,
+        )?,
+    };
+    subquery.correlated = correlated;
+    Ok(())
+}
+
+/// Plans the subqueries of the expressions of the bound query `plan`. A
+/// subquery of an expression is only bound with its query, and its own
+/// subqueries are planned here, when its query plans it. So a subquery in a
+/// clause that its query drops is never planned, as SQLite generates no code
+/// for it.
+pub(crate) fn plan_subqueries_of_query(
+    program: &mut ProgramBuilder,
+    plan: &mut Plan,
+    resolver: &Resolver,
+) -> Result<()> {
+    let Plan::CompoundSelect {
+        left,
+        right_most,
+        limit,
+        offset,
+        ..
+    } = plan
+    else {
+        return match plan {
+            Plan::Select(plan) => plan_subqueries_from_select_plan(program, plan, resolver),
+            Plan::RecursiveCte(cte) => {
+                plan_subqueries_of_query(program, &mut cte.initial_query, resolver)?;
+                plan_subqueries_of_query(program, &mut cte.recursive_query, resolver)
+            }
+            Plan::CompoundSelect { .. } | Plan::Delete(_) | Plan::Update(_) => {
+                unreachable!("only a SELECT, a compound SELECT or a recursive CTE is bound")
+            }
+        };
+    };
+    // The rightmost arm holds the subqueries of the LIMIT and OFFSET of the
+    // compound, which its own clauses do not read.
+    let mut ids = Vec::new();
+    for expr in limit.iter().chain(offset.iter()) {
+        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
+            if let ast::Expr::SubqueryResult { subquery_id, .. } = e {
+                ids.push(*subquery_id);
+            }
+            Ok(WalkControl::Continue)
+        })?;
+    }
+    let (mut bound, arm_subqueries) = std::mem::take(&mut right_most.non_from_clause_subqueries)
+        .into_iter()
+        .partition(|s| ids.contains(&s.internal_id));
+    right_most.non_from_clause_subqueries = arm_subqueries;
+    for (arm, _) in left.iter_mut() {
+        plan_subqueries_from_select_plan(program, arm, resolver)?;
+    }
+    plan_subqueries_from_select_plan(program, right_most, resolver)?;
+    plan_bound_subqueries(
+        program,
+        limit.iter_mut().chain(offset.iter_mut()).map(|e| &mut **e),
+        &mut bound,
+        &mut right_most.non_from_clause_subqueries,
+        &mut right_most.table_references,
+        resolver,
+    )
+}
+
+/// Plans the subqueries in the FROM subqueries, CTEs and views of
+/// `table_references`, which are only bound. The innermost layer of the
+/// windows of a SELECT is one of these (see
+/// [crate::translate::window::plan_windows]), so it is planned before the
+/// query that reads it.
+pub(crate) fn plan_from_clause_subqueries(
+    program: &mut ProgramBuilder,
+    table_references: &mut TableReferences,
+    resolver: &Resolver,
+) -> Result<()> {
+    for table in table_references.joined_tables_mut() {
+        let Table::FromClauseSubquery(subquery) = &mut table.table else {
+            continue;
+        };
+        // A copy of an alias value shares its FROM subqueries with the
+        // original. Each copy plans its own subqueries.
+        if crate::sync::Arc::get_mut(subquery).is_none() {
+            *subquery = crate::sync::Arc::new(subquery.as_ref().try_clone()?);
+        }
+        let subquery = crate::sync::Arc::get_mut(subquery).expect("the subquery is not shared");
+        plan_subqueries_of_query(program, &mut subquery.plan, resolver)?;
     }
     Ok(())
 }
 
-/// Compute query plans for subqueries in VALUES expressions.
-/// This is used by INSERT statements with VALUES clauses and SELECT with VALUES.
-/// The VALUES expressions may contain scalar subqueries that need to be planned.
-#[allow(clippy::vec_box)]
-pub fn plan_subqueries_from_values(
+/// Gives a planned scalar or row-value subquery the registers of its result
+/// and stops it after the rows its result needs.
+fn finish_row_value_subquery_plan(
+    program: &mut ProgramBuilder,
+    plan: &mut Plan,
+    resolver: &Resolver,
+) -> SubqueryType {
+    let reg_count = plan.select_result_columns().len();
+    let reg_start = program.alloc_registers(reg_count);
+
+    // An aggregate without GROUP BY returns one row, so it needs no row count.
+    let is_single_row_aggregate = matches!(&plan, Plan::Select(plan)
+        if !plan.aggregates.is_empty()
+            && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
+            && plan.window.is_none());
+    let row_count_reg = (resolver
+        .catalog
+        .dialect
+        .rejects_scalar_subquery_with_several_rows()
+        && !is_single_row_aggregate)
+        .then(|| program.alloc_register());
+    set_select_plan_destination(
+        plan,
+        &QueryDestination::RowValueSubqueryResult {
+            result_reg_start: reg_start,
+            num_regs: reg_count,
+            row_count_reg,
+        },
+    );
+    let limit = plan
+        .select_limit_mut()
+        .expect("a scalar subquery is a SELECT");
+
+    let numeric = |n: i64| Box::new(ast::Expr::Literal(ast::Literal::Numeric(n.to_string())));
+    // When a second row is an error, the subquery stops after the second row:
+    // LIMIT 0 and LIMIT 1 stay, and any other LIMIT (a negative one means no limit)
+    // becomes 2, as `CASE X WHEN 0 THEN 0 WHEN 1 THEN 1 ELSE 2 END`.
+    // Otherwise RowValue subqueries are satisfied after at most 1 row has been returned,
+    // as they are used in comparisons with a scalar or a tuple of scalars like (x,y) = (SELECT ...) or x = (SELECT ...).
+    // Like SQLite, an existing LIMIT X becomes X != 0, with the 0 given NUMERIC
+    // affinity so that a text '0' also means no rows. Integer literals are folded here.
+    if row_count_reg.is_some() {
+        *limit = Some(match limit.take() {
+            None => numeric(2),
+            Some(expr) => match parse_signed_number(&expr) {
+                Ok(Value::Numeric(Numeric::Integer(v))) => {
+                    numeric(if (0..2).contains(&v) { v } else { 2 })
+                }
+                _ => Box::new(ast::Expr::Case {
+                    base: Some(expr),
+                    when_then_pairs: vec![(numeric(0), numeric(0)), (numeric(1), numeric(1))],
+                    else_expr: Some(numeric(2)),
+                }),
+            },
+        });
+    } else {
+        *limit = Some(match limit.take() {
+            None => numeric(1),
+            Some(expr) => match parse_signed_number(&expr) {
+                Ok(Value::Numeric(Numeric::Integer(v))) => numeric((v != 0) as i64),
+                _ => Box::new(ast::Expr::Binary(
+                    expr,
+                    ast::Operator::NotEquals,
+                    Box::new(ast::Expr::cast(
+                        ast::Expr::Literal(ast::Literal::Numeric("0".to_string())),
+                        Some(ast::Type {
+                            name: "NUMERIC".to_string(),
+                            size: None,
+                            array_dimensions: 0,
+                        }),
+                    )),
+                )),
+            },
+        });
+    }
+    SubqueryType::RowValue {
+        result_reg_start: reg_start,
+        num_regs: reg_count,
+        column: 0,
+        row_count_reg,
+    }
+}
+
+/// Gives a planned IN subquery the ephemeral index that its rows go into.
+fn finish_in_subquery_plan(
+    program: &mut ProgramBuilder,
+    plan: &mut Plan,
+    subquery_id: TableInternalId,
+    lhs: &ast::Expr,
+    referenced_tables: &TableReferences,
+    resolver: &Resolver,
+) -> Result<SubqueryType> {
+    let result_columns = plan.select_result_columns();
+    let table_references = plan.select_table_references();
+    // e.g. (x,y) IN (SELECT ...)
+    // or x IN (SELECT ...)
+    let lhs_columns = match unwrap_parens(lhs)? {
+        ast::Expr::Parenthesized(exprs) => either::Left(exprs.iter().map(|e| e.as_ref())),
+        expr => either::Right(core::iter::once(expr)),
+    };
+    let lhs_column_count = lhs_columns.len();
+    if lhs_column_count != result_columns.len() {
+        crate::bail_parse_error!(
+            "sub-select returns {} columns - expected {lhs_column_count}",
+            result_columns.len()
+        );
+    }
+    // "x IN (SELECT y ...)" compares x and y like "x = y" does, so
+    // the ephemeral index uses the collation of that comparison
+    // for its NotFound/Found probes.
+    let mut affinity_chars = String::with_capacity(lhs_column_count);
+    let mut lhs_exprs = Vec::with_capacity(lhs_column_count);
+    for (i, lhs_expr) in lhs_columns.enumerate() {
+        let lhs_affinity = get_expr_affinity(
+            lhs_expr,
+            &ExprContext::new(Some(referenced_tables), resolver),
+        );
+        affinity_chars.push(
+            comparison_affinity(
+                &result_columns[i].expr,
+                lhs_affinity,
+                &ExprContext::new(Some(table_references), resolver),
+            )
+            .aff_mask(),
+        );
+        lhs_exprs.push(lhs_expr);
+    }
+    let in_affinity_str: Arc<String> = Arc::new(affinity_chars);
+
+    let columns = result_columns
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let collation =
+                in_subquery_collation(lhs_exprs[i], Some(referenced_tables), plan, i, resolver)?;
+            Ok::<_, crate::LimboError>(IndexColumn {
+                name: c.name(table_references).unwrap_or("").to_string(),
+                order: SortOrder::Asc,
+                nulls_order: None,
+                pos_in_table: i,
+                collation,
+                explicit_collation: None,
+                default: None,
+                expr: None,
+            })
+        })
+        .try_collect::<Result<crate::alloc::Vec<_>>>()??;
+
+    let ephemeral_index = Arc::new(Index {
+        columns,
+        name: Ident::internal(format!("ephemeral_index_where_sub_{subquery_id}")),
+        table_name: String::new(),
+        ephemeral: true,
+        has_rowid: false,
+        root_page: 0,
+        unique: false,
+        where_clause: None,
+        prefilter: None,
+        index_method: None,
+        on_conflict: None,
+        constraint_name: None,
+        bound: None,
+    });
+
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index.clone()));
+
+    *plan.select_query_destination_mut().unwrap() = QueryDestination::EphemeralIndex {
+        cursor_id,
+        index: ephemeral_index,
+        affinity_str: Some(in_affinity_str.clone()),
+        is_delete: false,
+    };
+    Ok(SubqueryType::In {
+        cursor_id,
+        affinity_str: in_affinity_str,
+    })
+}
+
+/// Binds the names and the subqueries of `exprs`, which are in `clause` of a
+/// statement that is not a SELECT, and plans the subqueries.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn bind_and_plan_subqueries<'a>(
+    program: &mut ProgramBuilder,
+    planned: &mut Vec<NonFromClauseSubquery>,
+    table_references: &mut TableReferences,
+    exprs: impl Iterator<Item = &'a mut ast::Expr>,
+    clause: SubqueryOrigin,
+    scope: &BindScope,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let query = QueryBindContext::default();
+    let scope = BindScope {
+        clause,
+        query: Some(&query),
+        ..*scope
+    };
+    let mut exprs: Vec<&mut ast::Expr> = exprs.collect();
+    for expr in exprs.iter_mut() {
+        bind_names_and_subqueries(
+            expr,
+            Some(table_references),
+            &scope,
+            resolver,
+            program,
+            connection,
+        )?;
+    }
+    plan_bound_subqueries(
+        program,
+        exprs.into_iter(),
+        &mut query.subqueries.take(),
+        planned,
+        table_references,
+        resolver,
+    )?;
+    update_column_used_masks(table_references, planned)
+}
+
+/// Plans the bound subqueries of `exprs`, the WHERE terms, the ON terms of
+/// the FROM clause or the SET values of an UPDATE.
+pub fn plan_bound_update_subqueries<'e>(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
+    table_references: &mut TableReferences,
+    exprs: impl Iterator<Item = &'e mut ast::Expr>,
+    mut bound: Vec<NonFromClauseSubquery>,
+    resolver: &Resolver,
+) -> Result<()> {
+    plan_bound_subqueries(
+        program,
+        exprs,
+        &mut bound,
+        non_from_clause_subqueries,
+        table_references,
+        resolver,
+    )?;
+    update_column_used_masks(table_references, non_from_clause_subqueries)
+}
+
+/// Binds the names and the subqueries of the rows of a VALUES clause. The
+/// subqueries go to `bound`, and are planned with the query.
+#[allow(clippy::vec_box)]
+pub fn bind_subqueries_from_values(
+    program: &mut ProgramBuilder,
+    bound: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     values: &mut [Vec<Box<ast::Expr>>],
+    scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    plan_subqueries_with_outer_query_access(
-        program,
-        non_from_clause_subqueries,
-        table_references,
-        resolver,
-        values.iter_mut().flatten().map(|e| e.as_mut()),
-        connection,
-        SubqueryPosition::ResultColumn, // VALUES are similar to result columns in terms of subquery handling
-        SubqueryOrigin::SelectList,
-        SubqueryPosition::ResultColumn.allow_correlated(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &[],
-    )?;
-
-    update_column_used_masks(table_references, non_from_clause_subqueries)?;
+    let query = QueryBindContext::default();
+    // Like SQLite, a row of VALUES is bound as the result columns of a
+    // SELECT. VALUES computes no aggregate of its own, so only an aggregate
+    // of an enclosing query can be in it.
+    let scope = BindScope {
+        clause: SubqueryOrigin::SelectList,
+        query: Some(&query),
+        allows_aggregates: true,
+        ..*scope
+    };
+    for expr in values.iter_mut().flatten() {
+        bind_names_and_subqueries(
+            expr,
+            Some(table_references),
+            &scope,
+            resolver,
+            program,
+            connection,
+        )?;
+    }
+    bound.extend(query.subqueries.into_inner());
     Ok(())
 }
 
-/// Compute query plans for subqueries in UPDATE SET clause expressions.
-/// This is used by UPDATE statements where SET clause values contain scalar subqueries.
-/// e.g. `UPDATE t SET col = (SELECT max(id) FROM t2)`
-pub fn plan_subqueries_from_update_sets(
-    program: &mut ProgramBuilder,
-    non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
-    table_references: &mut TableReferences,
-    sets: &mut [ast::Set],
-    resolver: &Resolver,
-    connection: &Arc<Connection>,
-) -> Result<()> {
-    plan_subqueries_with_outer_query_access(
-        program,
-        non_from_clause_subqueries,
-        table_references,
-        resolver,
-        sets.iter_mut().map(|set| set.expr.as_mut()),
-        connection,
-        SubqueryPosition::ResultColumn,
-        SubqueryOrigin::DmlSet,
-        SubqueryPosition::ResultColumn.allow_correlated(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &[],
-    )?;
-
-    update_column_used_masks(table_references, non_from_clause_subqueries)?;
-    Ok(())
-}
-
-/// Compute query plans for subqueries in RETURNING expressions.
+/// Binds and plans the subqueries in RETURNING expressions.
 /// This is used by INSERT, UPDATE, and DELETE statements with RETURNING clauses.
-/// RETURNING expressions may contain scalar subqueries that need to be planned.
+/// It refuses a TABLE.* term before it binds the list, so callers never see one.
 #[turso_macros::trace_stack]
 pub fn plan_subqueries_from_returning(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     table_references: &mut TableReferences,
     returning: &mut [ast::ResultColumn],
+    scope: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    // Extract mutable references to expressions from ResultColumn::Expr variants
+    // SQLite resolves the names of the list first, then expands it
+    // (trigger.c, sqlite3ExpandReturning). The expansion refuses TABLE.*,
+    // and its message replaces the message of a name error, as each
+    // sqlite3ErrorMsg replaces the one before it. So the TABLE.* error wins
+    // over every error of binding the list, in any order of the terms.
+    if returning
+        .iter()
+        .any(|rc| matches!(rc, ast::ResultColumn::TableStar(_)))
+    {
+        crate::bail_parse_error!("RETURNING may not use \"TABLE.*\" wildcards");
+    }
     let exprs = returning.iter_mut().filter_map(|rc| match rc {
         ast::ResultColumn::Expr(expr, _) => Some(expr.as_mut()),
-        ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => None,
+        ast::ResultColumn::Star => None,
+        ast::ResultColumn::TableStar(_) => unreachable!("TABLE.* is refused above"),
     });
-
-    plan_subqueries_with_outer_query_access(
-        program,
-        non_from_clause_subqueries,
-        table_references,
-        resolver,
-        exprs,
-        connection,
-        SubqueryPosition::ResultColumn,
-        SubqueryOrigin::DmlReturning,
-        SubqueryPosition::ResultColumn.allow_correlated(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &[],
-    )?;
-
-    update_column_used_masks(table_references, non_from_clause_subqueries)?;
-    Ok(())
-}
-
-/// Compute query plans for subqueries in an UPSERT's DO UPDATE SET values or
-/// WHERE clause, which can reference the row of the target table that
-/// conflicted and the row that failed to insert.
-pub fn plan_subqueries_from_upsert_do_update<'a>(
-    program: &mut ProgramBuilder,
-    non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
-    table_references: &mut TableReferences,
-    exprs: impl Iterator<Item = &'a mut ast::Expr>,
-    origin: SubqueryOrigin,
-    resolver: &Resolver,
-    connection: &Arc<Connection>,
-) -> Result<()> {
-    let position = match origin {
-        SubqueryOrigin::DmlSet => SubqueryPosition::ResultColumn,
-        SubqueryOrigin::DmlWhere => SubqueryPosition::Where,
-        _ => unreachable!("DO UPDATE has only SET values and a WHERE clause"),
+    // SQLite's RETURNING reads the row the statement wrote, from registers,
+    // as a pseudo table (NC_UBaseReg). PostgreSQL's RETURNING reads the FROM
+    // entry of the target.
+    let returned_row: Vec<_> = if resolver.catalog.dialect.returning_uses_table_name() {
+        table_references
+            .joined_tables()
+            .iter()
+            .map(|table| table.internal_id)
+            .collect()
+    } else {
+        Vec::new()
     };
-    plan_subqueries_with_outer_query_access(
+    bind_and_plan_subqueries(
         program,
         non_from_clause_subqueries,
         table_references,
-        resolver,
         exprs,
+        SubqueryOrigin::DmlReturning,
+        &BindScope {
+            pseudo_tables: &returned_row,
+            ..*scope
+        },
+        resolver,
         connection,
-        position,
-        origin,
-        position.allow_correlated(),
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &[],
-    )?;
-
-    update_column_used_masks(table_references, non_from_clause_subqueries)?;
-    Ok(())
+    )
 }
 
-/// Plan subqueries in an expression that has no FROM clause, such as a trigger
-/// WHEN clause or a VACUUM INTO path, so there are no outer query references.
-/// Trigger NEW/OLD references should already be rewritten to Expr::Register.
+/// Binds and plans the subqueries in an expression that has no FROM clause,
+/// such as a trigger WHEN clause or a VACUUM INTO path, so there are no outer
+/// query references. Trigger NEW/OLD references should already be rewritten
+/// to Expr::Register. `root` is the scope that the expression starts from.
 #[turso_macros::trace_stack]
 pub fn plan_subqueries_in_expr_without_from_clause(
     program: &mut ProgramBuilder,
     non_from_clause_subqueries: &mut Vec<NonFromClauseSubquery>,
     expr: &mut ast::Expr,
+    root: &BindScope,
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
-    let mut table_references = TableReferences::new(vec![], vec![]);
-    plan_subqueries_with_outer_query_access(
+    bind_and_plan_subqueries(
         program,
         non_from_clause_subqueries,
-        &mut table_references,
-        resolver,
+        &mut TableReferences::new(vec![], vec![]),
         std::iter::once(expr),
-        connection,
-        SubqueryPosition::Where,
         SubqueryOrigin::ExprWithoutFromClause,
-        false,
-        &mut Vec::new(),
-        &mut Vec::new(),
-        &[],
-    )
-}
-
-/// Compute query plans for subqueries in the WHERE clause and HAVING clause (both of which have access to the outer query scope)
-#[allow(clippy::too_many_arguments)]
-fn plan_subqueries_with_outer_query_access<'a>(
-    program: &mut ProgramBuilder,
-    out_subqueries: &mut Vec<NonFromClauseSubquery>,
-    referenced_tables: &mut TableReferences,
-    resolver: &Resolver,
-    exprs: impl Iterator<Item = &'a mut ast::Expr>,
-    connection: &Arc<Connection>,
-    position: SubqueryPosition,
-    origin: SubqueryOrigin,
-    allow_correlated: bool,
-    cse_map: &mut Vec<(ast::Expr, ast::Expr)>,
-    same_query_map: &mut Vec<(ast::Expr, TableInternalId, SubqueryOrigin)>,
-    shared: &[ast::Expr],
-) -> Result<()> {
-    plan_subqueries_with_outer_query_access_except(
-        program,
-        out_subqueries,
-        referenced_tables,
+        root,
         resolver,
-        exprs,
         connection,
-        position,
-        origin,
-        allow_correlated,
-        cse_map,
-        same_query_map,
-        shared,
-        &[],
     )
-}
-
-/// Like [plan_subqueries_with_outer_query_access], but the subqueries cannot
-/// name the joined tables in `hidden_tables`.
-#[allow(clippy::too_many_arguments)]
-#[turso_macros::trace_stack]
-fn plan_subqueries_with_outer_query_access_except<'a>(
-    program: &mut ProgramBuilder,
-    out_subqueries: &mut Vec<NonFromClauseSubquery>,
-    referenced_tables: &mut TableReferences,
-    resolver: &Resolver,
-    exprs: impl Iterator<Item = &'a mut ast::Expr>,
-    connection: &Arc<Connection>,
-    position: SubqueryPosition,
-    origin: SubqueryOrigin,
-    allow_correlated: bool,
-    cse_map: &mut Vec<(ast::Expr, ast::Expr)>,
-    same_query_map: &mut Vec<(ast::Expr, TableInternalId, SubqueryOrigin)>,
-    shared: &[ast::Expr],
-    hidden_tables: &[TableInternalId],
-) -> Result<()> {
-    let outer_query_refs = |referenced_tables: &TableReferences| {
-        let mut outer_refs = outer_query_refs_for_correlated_subquery(referenced_tables)?;
-        outer_refs.retain(|outer_ref| !hidden_tables.contains(&outer_ref.internal_id));
-        Ok(outer_refs)
-    };
-    // Only custom types and arrays fail the checks below, and without custom
-    // types enabled there are neither.
-    let custom_types_enabled = !resolver.schema().type_registry.is_empty();
-    let mut with_subqueries = Vec::new();
-    {
-        let mut subquery_parser = get_subquery_parser(
-            program,
-            out_subqueries,
-            referenced_tables,
-            resolver,
-            connection,
-            &outer_query_refs,
-            position,
-            origin,
-            allow_correlated,
-            cse_map,
-            same_query_map,
-            shared,
-        );
-        for expr in exprs {
-            let has_subquery = custom_types_enabled && expr_contains_subquery(expr);
-            walk_expr_mut(expr, &mut subquery_parser)?;
-            if has_subquery {
-                let expr: &ast::Expr = expr;
-                with_subqueries.push(expr);
-            }
-        }
-    }
-    // Binding checked these with the types of their subqueries not known yet.
-    // Check them again with those types, as compiling them would, in case
-    // the planner drops them, as in `WHERE 0 AND (SELECT d) COLLATE nocase`.
-    for expr in with_subqueries {
-        check_custom_types(expr, Some(referenced_tables), resolver)?;
-    }
-    Ok(())
-}
-
-/// Most subqueries can reference columns from the outer query,
-/// including nested cases where a subquery inside a subquery references columns from its parent's parent
-/// and so on.
-pub(crate) fn outer_query_refs_for_correlated_subquery(
-    referenced_tables: &TableReferences,
-) -> Result<crate::alloc::Vec<OuterQueryReference>> {
-    let outer_refs = referenced_tables
-        .joined_tables()
-        .iter()
-        .map(|t| {
-            // Extract cte_id from FromClauseSubquery if this is a CTE reference
-            let cte_id = match &t.table {
-                Table::FromClauseSubquery(subq) => subq.cte_id(),
-                _ => None,
-            };
-            let outer_ref = OuterQueryReference {
-                table: t.table.clone(),
-                namespace: t.namespace,
-                identifier: t.identifier.clone(),
-                has_alias: t.has_alias,
-                internal_id: t.internal_id,
-                join_info: t.join_info.clone(),
-                col_used_mask: ColumnUsedMask::default(),
-                cte_select: None,
-                cte_explicit_columns: Vec::new(),
-                cte_id,
-                cte_definition_only: false,
-                rowid_referenced: false,
-                outer_join_may_null_extend: referenced_tables
-                    .outer_join_may_null_extend(t.internal_id),
-                scope_depth: 0,
-            };
-            Ok::<_, crate::LimboError>(outer_ref)
-        })
-        .chain(referenced_tables.outer_query_refs().iter().map(|t| {
-            Ok(OuterQueryReference {
-                table: t.table.clone(),
-                namespace: t.namespace,
-                identifier: t.identifier.clone(),
-                has_alias: t.has_alias,
-                internal_id: t.internal_id,
-                join_info: t.join_info.clone(),
-                col_used_mask: ColumnUsedMask::default(),
-                cte_select: t.cte_select.clone(),
-                cte_explicit_columns: t.cte_explicit_columns.clone(),
-                cte_id: t.cte_id, // Preserve CTE ID from outer query refs
-                cte_definition_only: t.cte_definition_only,
-                rowid_referenced: false,
-                outer_join_may_null_extend: t.outer_join_may_null_extend,
-                scope_depth: t.scope_depth + 1,
-            })
-        }))
-        .try_collect::<Result<crate::alloc::Vec<_>>>()??;
-    Ok(outer_refs)
-}
-
-/// Collect every scalar-subquery (`ast::Expr::Subquery`) node that appears anywhere in `exprs`.
-/// Used to find, up front, the subqueries shared between the GROUP BY clause and the SELECT list
-/// so they can be common-subexpression-eliminated independently of the order the clause passes run.
-fn collect_scalar_subqueries<'a>(
-    exprs: impl Iterator<Item = &'a ast::Expr>,
-) -> Result<Vec<ast::Expr>> {
-    let mut found = Vec::new();
-    for expr in exprs {
-        walk_expr(expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-            if matches!(e, ast::Expr::Subquery(_)) {
-                found.push(e.clone());
-            }
-            Ok(WalkControl::Continue)
-        })?;
-    }
-    Ok(found)
-}
-
-type SubqueryParser<'a> = Box<dyn FnMut(&mut ast::Expr) -> Result<WalkControl> + 'a>;
-
-/// Create a closure that will walk the AST and replace subqueries with [ast::Expr::SubqueryResult] expressions.]
-#[allow(clippy::too_many_arguments)]
-fn get_subquery_parser<'a>(
-    program: &'a mut ProgramBuilder,
-    out_subqueries: &'a mut Vec<NonFromClauseSubquery>,
-    referenced_tables: &'a mut TableReferences,
-    resolver: &'a Resolver,
-    connection: &'a Arc<Connection>,
-    get_outer_query_refs: &'a dyn Fn(
-        &TableReferences,
-    ) -> Result<crate::alloc::Vec<OuterQueryReference>>,
-    position: SubqueryPosition,
-    origin: SubqueryOrigin,
-    allow_correlated: bool,
-    cse_map: &'a mut Vec<(ast::Expr, ast::Expr)>,
-    same_query_map: &'a mut Vec<(ast::Expr, TableInternalId, SubqueryOrigin)>,
-    shared: &'a [ast::Expr],
-) -> SubqueryParser<'a> {
-    let handle_unsupported_correlation =
-        |correlated: bool, position: SubqueryPosition, allow_correlated: bool| -> Result<()> {
-            if correlated && !allow_correlated {
-                crate::bail_parse_error!(
-                    "correlated subqueries in {} clause are not supported yet",
-                    position.name()
-                );
-            }
-            Ok(())
-        };
-
-    Box::new(move |expr: &mut ast::Expr| -> Result<WalkControl> {
-        match expr {
-            ast::Expr::Exists(_) => {
-                let subquery_id = program.table_reference_counter.next();
-                let outer_query_refs = {
-                    crate::stack::trace_stack!("get_outer_refs");
-                    get_outer_query_refs(referenced_tables)
-                }?;
-
-                let result_reg = program.alloc_register();
-                let subquery_type = SubqueryType::Exists { result_reg };
-                let result_expr = ast::Expr::SubqueryResult {
-                    subquery_id,
-                    lhs: None,
-                    not_in: false,
-                    query_type: subquery_type.clone(),
-                };
-                let ast::Expr::Exists(subselect) = ({
-                    crate::stack::trace_stack!("replace_exists_expr");
-                    std::mem::replace(expr, result_expr)
-                }) else {
-                    unreachable!();
-                };
-
-                let mut plan = prepare_select_plan(
-                    *subselect,
-                    resolver,
-                    program,
-                    &outer_query_refs,
-                    QueryDestination::ExistsSubqueryResult { result_reg },
-                    connection,
-                )?;
-                // EXISTS only checks whether a row comes out, so ORDER BY and
-                // DISTINCT cannot change the result and SQLite drops them
-                // (select.c, "dropping superfluous ORDER BY"). Dropping them
-                // here — after the plan is prepared, so name errors in the
-                // ORDER BY still surface — also means their expressions are
-                // never evaluated: an ORDER BY term that would error at
-                // runtime (e.g. an integer overflow) must not fail the query.
-                // LIMIT and OFFSET stay: with DISTINCT gone they count plain
-                // rows, which matches SQLite. An OFFSET after DISTINCT ON
-                // counts groups, as in PostgreSQL, so that pair stays whole.
-                match &mut plan {
-                    Plan::Select(plan) => {
-                        let offset_counts_distinct_on_groups =
-                            plan.offset.is_some() && plan.distinctness.is_distinct_on();
-                        if !offset_counts_distinct_on_groups {
-                            plan.order_by.clear();
-                            plan.distinctness = crate::translate::plan::Distinctness::NonDistinct;
-                        }
-                    }
-                    Plan::CompoundSelect { order_by, .. } => *order_by = None,
-                    _ => unreachable!("prepare_select_plan cannot return Delete/Update"),
-                }
-                let correlated = plan_has_outer_scope_dependency(&plan);
-                handle_unsupported_correlation(correlated, position, allow_correlated)?;
-                if !correlated || origin.is_write_statement() {
-                    optimize_subquery_plan(&mut plan, resolver)?;
-                }
-                out_subqueries.push(NonFromClauseSubquery {
-                    internal_id: subquery_id,
-                    same_query: None,
-                    query_type: subquery_type,
-                    state: SubqueryState::Unevaluated {
-                        plan: Some(Box::new(plan)),
-                    },
-                    correlated,
-                    origin,
-                    eval_phase: origin.phase_floor(),
-                    preferred_eval_after_table: None,
-                });
-                Ok(WalkControl::Continue)
-            }
-            ast::Expr::Subquery(_) => {
-                // CSE: a scalar subquery in `shared` appears in both GROUP BY and the SELECT list,
-                // so plan and evaluate it once. Whichever clause reaches it first registers it in
-                // cse_map; the other reuses that registration. Order-independent: membership in
-                // `shared` is computed up front, so this does not depend on GROUP BY being walked
-                // before the SELECT list.
-                let is_shared = shared.contains(&*expr);
-                if is_shared {
-                    if let Some((_, result)) = cse_map.iter().find(|(k, _)| *k == *expr) {
-                        *expr = result.clone();
-                        return Ok(WalkControl::SkipChildren);
-                    }
-                }
-                let cse_key = is_shared.then(|| expr.clone());
-                // A shared subquery is registered at the GROUP BY eval phase (the earliest among its
-                // uses), so its single evaluation is ready for whichever clause reads it first,
-                // regardless of the order these passes run.
-                let effective_origin = if is_shared {
-                    SubqueryOrigin::SelectGroupBy
-                } else {
-                    origin
-                };
-                let same_query = same_query_map.iter().find_map(|(query, id, query_origin)| {
-                    (*query_origin == effective_origin && *query == *expr).then_some(*id)
-                });
-                let same_query_key = same_query.is_none().then(|| expr.clone());
-                let subquery_id = program.table_reference_counter.next();
-                let outer_query_refs = {
-                    crate::stack::trace_stack!("get_outer_refs");
-                    get_outer_query_refs(referenced_tables)
-                }?;
-
-                let result_expr = ast::Expr::SubqueryResult {
-                    subquery_id,
-                    lhs: None,
-                    not_in: false,
-                    // Placeholder values because the number of columns returned is not known until the plan is prepared.
-                    // These are replaced below after planning.
-                    query_type: SubqueryType::RowValue {
-                        result_reg_start: 0,
-                        num_regs: 0,
-                        row_count_reg: None,
-                    },
-                };
-                let ast::Expr::Subquery(subselect) = ({
-                    crate::stack::trace_stack!("replace_scalar_expr");
-                    std::mem::replace(expr, result_expr)
-                }) else {
-                    unreachable!();
-                };
-                let mut plan = prepare_select_plan(
-                    *subselect,
-                    resolver,
-                    program,
-                    &outer_query_refs,
-                    QueryDestination::Unset,
-                    connection,
-                )?;
-                let correlated = plan_has_outer_scope_dependency(&plan);
-                handle_unsupported_correlation(correlated, position, allow_correlated)?;
-                if !correlated || origin.is_write_statement() {
-                    optimize_subquery_plan(&mut plan, resolver)?;
-                }
-                let reg_count = plan.select_result_columns().len();
-                let reg_start = program.alloc_registers(reg_count);
-
-                // Like SQLite, a compound takes the affinity of its last SELECT.
-                let columns: Vec<_> = plan
-                    .select_result_columns()
-                    .iter()
-                    .enumerate()
-                    .map(|(i, result_col)| RowValueSubqueryColumn {
-                        affinity: get_expr_affinity(
-                            &result_col.expr,
-                            &ExprContext::new(Some(plan.select_table_references()), resolver),
-                        ),
-                        expr_type: query_column_type(&plan, i, resolver),
-                    })
-                    .collect();
-                if let [column] = columns.as_slice() {
-                    referenced_tables.add_scalar_subquery_affinity(subquery_id, column.affinity);
-                }
-                resolver.row_value_subqueries.insert(
-                    subquery_id,
-                    RowValueSubquery {
-                        result_reg_start: reg_start,
-                        columns,
-                    },
-                );
-
-                // An aggregate without GROUP BY returns one row, so it needs no row count.
-                let is_single_row_aggregate = matches!(&plan, Plan::Select(plan)
-                    if !plan.aggregates.is_empty()
-                        && plan.group_by.as_ref().is_none_or(|gb| gb.exprs.is_empty())
-                        && plan.window.is_none());
-                let row_count_reg = (resolver
-                    .catalog
-                    .dialect
-                    .rejects_scalar_subquery_with_several_rows()
-                    && !is_single_row_aggregate)
-                    .then(|| program.alloc_register());
-                set_select_plan_destination(
-                    &mut plan,
-                    &QueryDestination::RowValueSubqueryResult {
-                        result_reg_start: reg_start,
-                        num_regs: reg_count,
-                        row_count_reg,
-                    },
-                );
-                let limit = plan
-                    .select_limit_mut()
-                    .expect("a scalar subquery is a SELECT");
-
-                let numeric =
-                    |n: i64| Box::new(ast::Expr::Literal(ast::Literal::Numeric(n.to_string())));
-                // When a second row is an error, the subquery stops after the second row:
-                // LIMIT 0 and LIMIT 1 stay, and any other LIMIT (a negative one means no limit)
-                // becomes 2, as `CASE X WHEN 0 THEN 0 WHEN 1 THEN 1 ELSE 2 END`.
-                // Otherwise RowValue subqueries are satisfied after at most 1 row has been returned,
-                // as they are used in comparisons with a scalar or a tuple of scalars like (x,y) = (SELECT ...) or x = (SELECT ...).
-                // Like SQLite, an existing LIMIT X becomes X != 0, with the 0 given NUMERIC
-                // affinity so that a text '0' also means no rows. Integer literals are folded here.
-                if row_count_reg.is_some() {
-                    *limit = Some(match limit.take() {
-                        None => numeric(2),
-                        Some(expr) => match parse_signed_number(&expr) {
-                            Ok(Value::Numeric(Numeric::Integer(v))) => {
-                                numeric(if (0..2).contains(&v) { v } else { 2 })
-                            }
-                            _ => Box::new(ast::Expr::Case {
-                                base: Some(expr),
-                                when_then_pairs: vec![
-                                    (numeric(0), numeric(0)),
-                                    (numeric(1), numeric(1)),
-                                ],
-                                else_expr: Some(numeric(2)),
-                            }),
-                        },
-                    });
-                } else {
-                    *limit = Some(match limit.take() {
-                        None => numeric(1),
-                        Some(expr) => match parse_signed_number(&expr) {
-                            Ok(Value::Numeric(Numeric::Integer(v))) => numeric((v != 0) as i64),
-                            _ => Box::new(ast::Expr::Binary(
-                                expr,
-                                ast::Operator::NotEquals,
-                                Box::new(ast::Expr::cast(
-                                    ast::Expr::Literal(ast::Literal::Numeric("0".to_string())),
-                                    Some(ast::Type {
-                                        name: "NUMERIC".to_string(),
-                                        size: None,
-                                        array_dimensions: 0,
-                                    }),
-                                )),
-                            )),
-                        },
-                    });
-                }
-
-                let ast::Expr::SubqueryResult {
-                    subquery_id,
-                    lhs: None,
-                    not_in: false,
-                    query_type:
-                        SubqueryType::RowValue {
-                            result_reg_start,
-                            num_regs,
-                            row_count_reg: expr_row_count_reg,
-                        },
-                } = &mut *expr
-                else {
-                    unreachable!();
-                };
-                *result_reg_start = reg_start;
-                *num_regs = reg_count;
-                *expr_row_count_reg = row_count_reg;
-                let subquery_id = *subquery_id;
-
-                out_subqueries.push(NonFromClauseSubquery {
-                    internal_id: subquery_id,
-                    same_query,
-                    query_type: SubqueryType::RowValue {
-                        result_reg_start: reg_start,
-                        num_regs: reg_count,
-                        row_count_reg,
-                    },
-                    state: SubqueryState::Unevaluated {
-                        plan: Some(Box::new(plan)),
-                    },
-                    correlated,
-                    origin: effective_origin,
-                    eval_phase: effective_origin.phase_floor(),
-                    preferred_eval_after_table: None,
-                });
-                if let Some(key) = cse_key {
-                    cse_map.push((key, expr.clone()));
-                }
-                if let Some(query) = same_query_key {
-                    same_query_map.push((query, subquery_id, effective_origin));
-                }
-                Ok(WalkControl::Continue)
-            }
-            ast::Expr::InSelect {
-                lhs: _lhs,
-                not: _not,
-                rhs: _rhs,
-            } => {
-                let subquery_id = program.table_reference_counter.next();
-                let outer_query_refs = {
-                    crate::stack::trace_stack!("get_outer_refs");
-                    get_outer_query_refs(referenced_tables)
-                }?;
-
-                let ast::Expr::InSelect { mut lhs, not, rhs } = ({
-                    crate::stack::trace_stack!("take_in_select_expr");
-                    std::mem::take(expr)
-                }) else {
-                    unreachable!();
-                };
-                // The walk reaches an IN before its left side, but the comparison
-                // needs the affinity of a scalar subquery there, so plan it first.
-                walk_expr_mut(
-                    &mut lhs,
-                    &mut get_subquery_parser(
-                        &mut *program,
-                        &mut *out_subqueries,
-                        &mut *referenced_tables,
-                        resolver,
-                        connection,
-                        get_outer_query_refs,
-                        position,
-                        origin,
-                        allow_correlated,
-                        &mut *cse_map,
-                        &mut *same_query_map,
-                        shared,
-                    ),
-                )?;
-                let plan = prepare_select_plan(
-                    *rhs,
-                    resolver,
-                    program,
-                    &outer_query_refs,
-                    QueryDestination::Unset,
-                    connection,
-                )?;
-                let mut plan = plan;
-                let correlated = plan_has_outer_scope_dependency(&plan);
-                handle_unsupported_correlation(correlated, position, allow_correlated)?;
-                if !correlated || origin.is_write_statement() {
-                    optimize_subquery_plan(&mut plan, resolver)?;
-                }
-                let result_columns = plan.select_result_columns();
-                let table_references = plan.select_table_references();
-                // e.g. (x,y) IN (SELECT ...)
-                // or x IN (SELECT ...)
-                let lhs_columns = match unwrap_parens(lhs.as_ref())? {
-                    ast::Expr::Parenthesized(exprs) => {
-                        either::Left(exprs.iter().map(|e| e.as_ref()))
-                    }
-                    expr => either::Right(core::iter::once(expr)),
-                };
-                let lhs_column_count = lhs_columns.len();
-                if lhs_column_count != result_columns.len() {
-                    crate::bail_parse_error!(
-                        "sub-select returns {} columns - expected {lhs_column_count}",
-                        result_columns.len()
-                    );
-                }
-                // "x IN (SELECT y ...)" compares x and y like "x = y" does, so
-                // the ephemeral index uses the collation of that comparison
-                // for its NotFound/Found probes.
-                let mut affinity_chars = String::with_capacity(lhs_column_count);
-                let mut lhs_exprs = Vec::with_capacity(lhs_column_count);
-                for (i, lhs_expr) in lhs_columns.enumerate() {
-                    let lhs_affinity = get_expr_affinity(
-                        lhs_expr,
-                        &ExprContext::new(Some(referenced_tables), resolver),
-                    );
-                    affinity_chars.push(
-                        comparison_affinity(
-                            &result_columns[i].expr,
-                            lhs_affinity,
-                            &ExprContext::new(Some(table_references), resolver),
-                        )
-                        .aff_mask(),
-                    );
-                    lhs_exprs.push(lhs_expr);
-                }
-                let in_affinity_str: Arc<String> = Arc::new(affinity_chars);
-
-                // A string literal or parameter on the left is read as the
-                // type of the column it is compared with.
-                resolver.in_subquery_column_types.insert(
-                    subquery_id,
-                    (0..result_columns.len())
-                        .map(|i| query_column_type(&plan, i, resolver))
-                        .collect(),
-                );
-
-                let columns = result_columns
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| {
-                        let collation = in_subquery_collation(
-                            lhs_exprs[i],
-                            Some(referenced_tables),
-                            &plan,
-                            i,
-                            resolver,
-                        )?;
-                        Ok::<_, crate::LimboError>(IndexColumn {
-                            name: c.name(table_references).unwrap_or("").to_string(),
-                            order: SortOrder::Asc,
-                            nulls_order: None,
-                            pos_in_table: i,
-                            collation,
-                            explicit_collation: None,
-                            default: None,
-                            expr: None,
-                        })
-                    })
-                    .try_collect::<Result<crate::alloc::Vec<_>>>()??;
-
-                let ephemeral_index = Arc::new(Index {
-                    columns,
-                    name: Ident::new(format!("ephemeral_index_where_sub_{subquery_id}")),
-                    table_name: String::new(),
-                    ephemeral: true,
-                    has_rowid: false,
-                    root_page: 0,
-                    unique: false,
-                    where_clause: None,
-                    index_method: None,
-                    on_conflict: None,
-                    constraint_name: None,
-                });
-
-                let cursor_id =
-                    program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index.clone()));
-
-                *plan.select_query_destination_mut().unwrap() = QueryDestination::EphemeralIndex {
-                    cursor_id,
-                    index: ephemeral_index,
-                    affinity_str: Some(in_affinity_str.clone()),
-                    is_delete: false,
-                };
-                *expr = ast::Expr::SubqueryResult {
-                    subquery_id,
-                    lhs: Some(lhs),
-                    not_in: not,
-                    query_type: SubqueryType::In {
-                        cursor_id,
-                        affinity_str: in_affinity_str.clone(),
-                    },
-                };
-
-                out_subqueries.push(NonFromClauseSubquery {
-                    internal_id: subquery_id,
-                    same_query: None,
-                    query_type: SubqueryType::In {
-                        cursor_id,
-                        affinity_str: in_affinity_str,
-                    },
-                    state: SubqueryState::Unevaluated {
-                        plan: Some(Box::new(plan)),
-                    },
-                    correlated,
-                    origin,
-                    eval_phase: origin.phase_floor(),
-                    preferred_eval_after_table: None,
-                });
-                Ok(WalkControl::Continue)
-            }
-            _ => Ok(WalkControl::Continue),
-        }
-    })
 }
 
 /// Optimize each SELECT of a subquery plan.
@@ -1362,52 +911,6 @@ fn optimize_subquery_plan(plan: &mut Plan, resolver: &Resolver) -> Result<()> {
         }
         _ => unreachable!("prepare_select_plan cannot return Delete/Update"),
     }
-}
-
-/// Recollect all aggregates after subquery planning.
-///
-/// Aggregates are collected during parsing with cloned expressions. When subquery planning
-/// modifies expressions in place (e.g. replacing EXISTS with SubqueryResult), the aggregate's
-/// cloned original_expr and args become stale. This causes cache misses during translation.
-///
-/// Instead of trying to sync stale clones, this function recollects all aggregates fresh
-/// from the updated expressions in result_columns, HAVING, and ORDER BY.
-fn recollect_aggregates(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
-    let mut new_aggregates: Vec<Aggregate> = Vec::new();
-
-    // Collect from result columns (same order as original collection)
-    for rc in &plan.result_columns {
-        resolve_window_and_aggregate_functions(
-            &rc.expr,
-            resolver,
-            &mut new_aggregates,
-            None,
-            &mut [],
-        )?;
-    }
-
-    // Collect from HAVING
-    if let Some(group_by) = &plan.group_by {
-        if let Some(having) = &group_by.having {
-            for expr in having {
-                resolve_window_and_aggregate_functions(
-                    expr,
-                    resolver,
-                    &mut new_aggregates,
-                    None,
-                    &mut [],
-                )?;
-            }
-        }
-    }
-
-    // Collect from ORDER BY
-    for (expr, _, _) in &plan.order_by {
-        resolve_window_and_aggregate_functions(expr, resolver, &mut new_aggregates, None, &mut [])?;
-    }
-
-    plan.aggregates = new_aggregates;
-    Ok(())
 }
 
 /// We make decisions about when to evaluate expressions or whether to use covering indexes based on
@@ -1817,7 +1320,6 @@ fn from_clause_visit_order(
 /// is in functions that are not inlined, so that their values are not in this
 /// frame while the subquery is emitted.
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
 fn emit_from_clause_table(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
@@ -2434,6 +1936,9 @@ fn new_subquery_translate_ctx<'a>(
     select_plan: &mut SelectPlan,
     t_ctx: &TranslateCtx<'a>,
 ) -> Result<Box<TranslateCtx<'a>>> {
+    // SQLite resolves a FROM clause subquery in the name context that
+    // contains its query (resolve.c, resolveSelectStep), so the subquery is
+    // at the query level of that query for the queries_out of an aggregate.
     let mut metadata = Box::new(TranslateCtx::new(
         program,
         t_ctx.resolver.fork_with_expr_cache(),
@@ -2523,6 +2028,7 @@ fn emit_materialized_subquery_table(
     // needs the subquery's column layout so later Column opcodes can read
     // materialized rows through the normal table-cursor path.
     let ephemeral_table = Arc::new(BTreeTable::new(
+        program.ident_rules(),
         0,
         String::new(),
         crate::alloc::vec![],
@@ -2708,11 +2214,15 @@ pub fn emit_non_from_clause_subquery(
             match plan {
                 Plan::Select(select_plan) => emit_program_for_select_with_resolver(
                     program,
-                    resolver.fork_with_expr_cache(),
+                    resolver.fork_for_subquery(),
                     *select_plan,
                 ),
                 mut compound @ Plan::CompoundSelect { .. } => {
-                    emit_program_for_compound_select(program, resolver, &mut compound)?;
+                    emit_program_for_compound_select(
+                        program,
+                        &resolver.fork_for_subquery(),
+                        &mut compound,
+                    )?;
                     Ok(())
                 }
                 _ => unreachable!("DML plans cannot be subqueries"),
@@ -2750,6 +2260,7 @@ pub fn emit_non_from_clause_subquery(
                 result_reg_start,
                 num_regs,
                 row_count_reg,
+                ..
             } => {
                 for result_reg in *result_reg_start..*result_reg_start + *num_regs {
                     program.emit_insn(Insn::Null {
@@ -2858,7 +2369,7 @@ pub fn emit_non_from_clause_subqueries_for_eval_at(
     )
 }
 
-fn assign_select_subquery_eval_phases(plan: &mut SelectPlan, resolver: &Resolver) -> Result<()> {
+pub(crate) fn assign_select_subquery_eval_phases(plan: &mut SelectPlan) -> Result<()> {
     let has_grouped_output = plan
         .group_by
         .as_ref()
@@ -2889,23 +2400,54 @@ fn assign_select_subquery_eval_phases(plan: &mut SelectPlan, resolver: &Resolver
 
     let mut output_phase_subquery_ids: Vec<ast::TableInternalId> = Vec::new();
     for subquery in plan.non_from_clause_subqueries.iter_mut() {
-        // Code generation finds an aggregate by its register, and a subquery
-        // that runs after this query's aggregation loop would find this
-        // query's register for an aggregate in its WHERE clause. SQLite never
-        // allows an aggregate in a WHERE clause, so reject it here.
-        if let Some(func) = aggregate_in_subquery_where(subquery, resolver) {
-            crate::bail_parse_error!("misuse of aggregate function {}()", func);
-        }
-        // A subquery that reads an aggregate the outer query computes must run
-        // in the outer query's aggregate-output phase, after that aggregate has
-        // been finalized into a register; run earlier, the aggregate expression
-        // inside the subquery has no register to read.
-        if let Some(func) = outer_aggregate_read_by_subquery(subquery, resolver) {
-            // An aggregate's arguments are evaluated for each input row, before
-            // this query has computed the aggregate the subquery reads.
-            if aggregate_subquery_ids.contains(&subquery.internal_id) {
-                crate::bail_parse_error!("misuse of aggregate: {}()", func);
-            }
+        // Binding marks a subquery that reads an aggregate this query computes.
+        // It must run in the aggregate-output phase, after that aggregate has
+        // been finalized into a register.
+        // A subquery in a query that computes no aggregate, or outside the
+        // result columns, ORDER BY and HAVING (sqlite3Select), runs as any
+        // other and finds no value for the aggregate, as in SQLite.
+        let reads_aggregate_of_this_query = subquery
+            .reads_aggregate
+            .as_ref()
+            .is_some_and(|(depth, _)| *depth == 0)
+            && !plan.aggregates.is_empty()
+            && matches!(
+                subquery.origin,
+                SubqueryOrigin::SelectList
+                    | SubqueryOrigin::SelectOrderBy
+                    | SubqueryOrigin::SelectHaving
+            );
+        if reads_aggregate_of_this_query && aggregate_subquery_ids.contains(&subquery.internal_id) {
+            // In the arguments of an aggregate of the same query, the
+            // subquery reads an aggregate that no query computes. SQLite
+            // codes the subquery with the arguments (AggStep), and its code
+            // reports the misuse (expr.c, TK_AGG_FUNCTION). SQLite codes each
+            // aggregate that it computes, also one in an ORDER BY that it
+            // drops or in an EXISTS query.
+            let (_, name) = subquery
+                .reads_aggregate
+                .as_ref()
+                .expect("the subquery reads an aggregate of this query");
+            let error = crate::LimboError::ParseError(format!("misuse of aggregate: {name}()"));
+            let SubqueryState::Unevaluated {
+                plan: Some(subquery_plan),
+            } = &mut subquery.state
+            else {
+                unreachable!("a subquery is planned before its phase is decided");
+            };
+            let held = match subquery_plan.as_mut() {
+                Plan::Select(select) => &mut select.codegen_error,
+                // The first SELECT of a compound is coded first.
+                Plan::CompoundSelect {
+                    left, right_most, ..
+                } => match left.first_mut() {
+                    Some((first, _)) => &mut first.codegen_error,
+                    None => &mut right_most.codegen_error,
+                },
+                _ => unreachable!("a subquery expression is a SELECT or a compound SELECT"),
+            };
+            held.get_or_insert(error);
+        } else if reads_aggregate_of_this_query {
             subquery.eval_phase = if has_grouped_output {
                 SubqueryEvalPhase::GroupedOutput
             } else {
@@ -2968,9 +2510,12 @@ fn assign_select_subquery_eval_phases(plan: &mut SelectPlan, resolver: &Resolver
     // evaluates those after the aggregation loop, in the output step). Mark it
     // so the emitter defers it, instead of taking an arbitrary row's NULL
     // during the scan.
-    for rc in plan.result_columns.iter_mut() {
-        if !rc.contains_aggregates && expr_reads_subquery(&rc.expr, &output_phase_subquery_ids) {
-            rc.contains_aggregates = true;
+    if !output_phase_subquery_ids.is_empty() {
+        for rc in plan.result_columns.iter_mut() {
+            if !rc.contains_aggregates && expr_reads_subquery(&rc.expr, &output_phase_subquery_ids)
+            {
+                rc.contains_aggregates = true;
+            }
         }
     }
 
@@ -3039,78 +2584,5 @@ fn expr_reads_subquery(expr: &ast::Expr, subquery_ids: &[ast::TableInternalId]) 
         }
         Ok(WalkControl::Continue)
     });
-    found
-}
-
-/// The name of an aggregate function, called without an `OVER` clause, in the
-/// WHERE clause of `subquery`. Subqueries nested in that WHERE clause are not
-/// searched: they own their aggregates.
-fn aggregate_in_subquery_where(
-    subquery: &NonFromClauseSubquery,
-    resolver: &Resolver,
-) -> Option<String> {
-    let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
-        return None;
-    };
-    let Plan::Select(select) = plan.as_ref() else {
-        return None;
-    };
-    select.where_clause.iter().find_map(|term| {
-        first_aggregate_without_over_clause(&term.expr, resolver)
-            .expect("walking an expression with an infallible visitor cannot fail")
-            .map(str::to_string)
-    })
-}
-
-/// The name of an aggregate in a result column of the subquery whose value the
-/// outer query computes: a plain aggregate call that is not one of the
-/// subquery's own aggregates, because its argument referenced an outer column
-/// and it was moved to the outer query during resolution. The subquery reads
-/// that aggregate back from the register the outer query finalizes it into.
-///
-/// Window functions (an aggregate name with an `OVER` clause) are computed by
-/// the subquery itself, not the outer query, so they are not counted here even
-/// though they also do not appear in `aggregates`.
-fn outer_aggregate_read_by_subquery(
-    subquery: &NonFromClauseSubquery,
-    resolver: &Resolver,
-) -> Option<String> {
-    // EXISTS only checks whether a row comes out and never evaluates its
-    // result columns, as in SQLite.
-    if matches!(subquery.query_type, SubqueryType::Exists { .. }) {
-        return None;
-    }
-    let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
-        return None;
-    };
-    let Plan::Select(select) = plan.as_ref() else {
-        return None;
-    };
-    let mut found = None;
-    for rc in &select.result_columns {
-        let _ = walk_expr(&rc.expr, &mut |e: &ast::Expr| -> Result<WalkControl> {
-            if let ast::Expr::FunctionCall {
-                name,
-                args,
-                filter_over,
-                ..
-            } = e
-            {
-                let is_plain_aggregate = filter_over.over_clause.is_none()
-                    && matches!(
-                        resolver.resolve_function(name.as_str(), args.len()),
-                        Ok(Some(func)) if func.is_aggregate()
-                    );
-                if is_plain_aggregate && !select.aggregates.iter().any(|a| a.original_expr == *e) {
-                    found = Some(name.as_str().to_string());
-                    return Ok(WalkControl::SkipChildren);
-                }
-            }
-            Ok(WalkControl::Continue)
-        });
-        if found.is_some() {
-            break;
-        }
-    }
     found
 }

@@ -459,6 +459,74 @@ fn test_cdc_failed_op(db: TempDatabase) {
     );
 }
 
+/// With change capture on, a change to a table of an attached database writes
+/// its CDC rows to the main database. The statement must commit them there, and
+/// an INSERT that fails on a constraint must return the constraint error.
+#[test]
+fn test_cdc_insert_into_attached_table() {
+    let db = TempDatabase::builder()
+        .with_opts(turso_core::DatabaseOpts::new().with_attach(true))
+        .build();
+    let aux_dir = tempfile::TempDir::new().unwrap();
+    let aux_path = aux_dir.path().join("aux.db");
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA capture_data_changes_conn('full')")
+        .unwrap();
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))
+        .unwrap();
+    conn.execute("CREATE TABLE aux.t(x UNIQUE)").unwrap();
+    conn.execute("INSERT INTO aux.t VALUES (1)").unwrap();
+
+    let change = |table: &str, id: i64| {
+        vec![
+            Value::Integer(1),
+            Value::Text(table.to_string()),
+            Value::Integer(id),
+        ]
+    };
+    let commit = || vec![Value::Integer(2), Value::Null, Value::Null];
+    let cdc_rows = |conn: &Arc<turso_core::Connection>| {
+        limbo_exec_rows(conn, "SELECT change_type, table_name, id FROM turso_cdc")
+    };
+    // Another connection sees only committed rows.
+    let other = db.connect_limbo();
+    assert_eq!(
+        cdc_rows(&other),
+        vec![
+            change("sqlite_schema", 1),
+            commit(),
+            change("t", 1),
+            commit()
+        ]
+    );
+
+    let err = conn.execute("INSERT INTO aux.t VALUES (1)").unwrap_err();
+    assert_that!(err.to_string()).contains("UNIQUE constraint failed: t.x");
+
+    conn.execute("INSERT INTO aux.t VALUES (2)").unwrap();
+    assert_eq!(
+        limbo_exec_rows(&conn, "SELECT x FROM aux.t ORDER BY x"),
+        vec![vec![Value::Integer(1)], vec![Value::Integer(2)]]
+    );
+    assert_eq!(
+        cdc_rows(&other),
+        vec![
+            change("sqlite_schema", 1),
+            commit(),
+            change("t", 1),
+            commit(),
+            change("t", 2),
+            commit(),
+        ]
+    );
+
+    // In an explicit transaction, COMMIT commits the CDC rows.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO aux.t VALUES (3)").unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(cdc_rows(&other)[6..], [change("t", 3), commit()]);
+}
+
 // TODO: cannot use mvcc because of indexes
 #[turso_macros::test()]
 fn test_cdc_uncaptured_connection(db: TempDatabase) {

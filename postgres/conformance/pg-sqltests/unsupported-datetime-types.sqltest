@@ -17,16 +17,11 @@ expect {
     2024-01-01
 }
 
-@compat-gap "type:interval"
 test interval-cast {
     SELECT '1 day 2 hours'::interval;
 }
 expect {
     1 day 02:00:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "interval" is not supported, except in a timestamp plus or minus an interval literal, such as now\(\) - interval '7 days'
 }
 
 @compat-gap "type:timetz"
@@ -49,16 +44,11 @@ expect {
     2024-01-01
 }
 
-@compat-gap "type:time"
 test localtime-returns-time {
     SELECT localtime IS NOT NULL;
 }
 expect {
     t
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 @compat-gap "type:timetz"

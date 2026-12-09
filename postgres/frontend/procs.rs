@@ -15,13 +15,15 @@ pub(crate) struct Proc {
     pub variadic_type: i64,
     pub arg_types: &'static [i64],
     pub result: i64,
+    pub source: &'static str,
 }
 
 macro_rules! procs {
     ($((
         $oid:literal, $name:literal, $kind:literal, $leakproof:literal, $strict:literal,
         $returns_set:literal, $volatility:literal, $parallel:literal, $cost:literal,
-        $rows:literal, $variadic_type:literal, $arg_types:expr, $result:literal
+        $rows:literal, $variadic_type:literal, $arg_types:expr, $result:literal,
+        $source:literal
     ),)*) => {
         &[$(Proc {
             oid: $oid,
@@ -37,6 +39,7 @@ macro_rules! procs {
             variadic_type: $variadic_type,
             arg_types: $arg_types,
             result: $result,
+            source: $source,
         }),*]
     };
 }
@@ -46,72 +49,281 @@ macro_rules! procs {
 /// provariadic, proargtypes and prorettype.
 #[rustfmt::skip]
 pub(crate) const PROCS: &[Proc] = procs![
-    (1081, "format_type", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[26, 23], 25),
-    (1282, "quote_ident", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25),
-    (1299, "now", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[], 1184),
-    (1387, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26], 25),
-    (1394, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[700], 700),
-    (1395, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 701),
-    (1396, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[20], 20),
-    (1397, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23], 23),
-    (1398, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[21], 21),
-    (1705, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700),
-    (2005, "bytealike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16),
-    (2006, "byteanlike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16),
-    (2011, "byteacat", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 17),
-    (2100, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700),
-    (2101, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 1700),
-    (2102, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 1700),
-    (2103, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700),
-    (2104, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 701),
-    (2105, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701),
-    (2107, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700),
-    (2108, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 20),
-    (2109, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 20),
-    (2110, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700),
-    (2111, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701),
-    (2114, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700),
-    (2115, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 20),
-    (2116, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 23),
-    (2117, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 21),
-    (2118, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[26], 26),
-    (2119, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700),
-    (2120, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701),
-    (2122, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1082], 1082),
-    (2126, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1114], 1114),
-    (2127, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1184], 1184),
-    (2129, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25], 25),
-    (2130, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700),
-    (2131, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 20),
-    (2132, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 23),
-    (2133, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 21),
-    (2134, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[26], 26),
-    (2135, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700),
-    (2136, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701),
-    (2138, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1082], 1082),
-    (2142, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1114], 1114),
-    (2143, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1184], 1184),
-    (2145, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25], 25),
-    (2146, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700),
-    (2147, "count", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[2276], 20),
-    (2154, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700),
-    (2155, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 1700),
-    (2156, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 1700),
-    (2157, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 701),
-    (2158, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701),
-    (2159, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700),
-    (2508, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 16], 25),
-    (2803, "count", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[], 20),
-    (3179, "cardinality", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[2277], 23),
-    (3538, "string_agg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25, 25], 25),
-    (3545, "string_agg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 17),
-    (3810, "pg_is_in_recovery", "f", false, true, false, "v", "s", 1.0, 0.0, 0, &[], 16),
-    (6367, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[21], 17),
-    (6368, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[23], 17),
-    (6369, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[20], 17),
-    (6370, "int2", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 21),
-    (6371, "int4", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23),
-    (6372, "int8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 20),
-    (6395, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17),
-    (6396, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17),
+    (384, "array_to_string", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[2277, 25, 25], 25, "array_to_text_null"),
+    (395, "array_to_string", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[2277, 25], 25, "array_to_text"),
+    (598, "abbrev", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "inet_abbrev"),
+    (599, "abbrev", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[650], 25, "cidr_abbrev"),
+    (605, "set_masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 23], 869, "inet_set_masklen"),
+    (635, "set_masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[650, 23], 650, "cidr_set_masklen"),
+    (683, "network", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "network_network"),
+    (696, "netmask", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_netmask"),
+    (668, "bpchar", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1042, 23, 16], 1042, "bpchar"),
+    (669, "varchar", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1043, 23, 16], 1043, "varchar"),
+    (697, "masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 23, "network_masklen"),
+    (698, "broadcast", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_broadcast"),
+    (699, "host", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "network_host"),
+    (711, "family", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 23, "network_family"),
+    (730, "text", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "network_show"),
+    (870, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "lower"),
+    (871, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "upper"),
+    (877, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 23, 23], 25, "text_substr"),
+    (883, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 23], 25, "text_substr_no_len"),
+    (927, "network_sub", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_sub"),
+    (928, "network_subeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_subeq"),
+    (929, "network_sup", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_sup"),
+    (930, "network_supeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_supeq"),
+    (1081, "format_type", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[26, 23], 25, "format_type"),
+    (1282, "quote_ident", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "quote_ident"),
+    (1299, "now", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[], 1184, "now"),
+    (1317, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 23, "textlen"),
+    (1318, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1042], 23, "bpcharlen"),
+    (1362, "hostmask", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_hostmask"),
+    (1373, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1082], 16, "date_finite"),
+    (1387, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26], 25, "pg_get_constraintdef"),
+    (1389, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1184], 16, "timestamp_finite"),
+    (1390, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186], 16, "interval_finite"),
+    (1394, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "float4abs"),
+    (1395, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "float8abs"),
+    (1396, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[20], 20, "int8abs"),
+    (1397, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23], 23, "int4abs"),
+    (1398, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[21], 21, "int2abs"),
+    (1530, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[601], 701, "lseg_length"),
+    (1531, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[602], 701, "path_length"),
+    (1598, "random", "f", false, true, false, "v", "r", 1.0, 0.0, 0, &[], 701, "drandom"),
+    (1681, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1560], 23, "bitlength"),
+    (1703, "numeric", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700, 23], 1700, "numeric"),
+    (1705, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "numeric_abs"),
+    (1713, "length", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[17, 19], 23, "length_in_encoding"),
+    (1715, "cidr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "inet_to_cidr"),
+    (2005, "bytealike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "bytealike"),
+    (2006, "byteanlike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "byteanlike"),
+    (2010, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23, "byteaoctetlen"),
+    (2011, "byteacat", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 17, "byteacat"),
+    (2048, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114], 16, "timestamp_finite"),
+    (2085, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 23, 23], 17, "bytea_substr"),
+    (2086, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 23], 17, "bytea_substr_no_len"),
+    (2100, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700, "aggregate_dummy"),
+    (2101, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 1700, "aggregate_dummy"),
+    (2102, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 1700, "aggregate_dummy"),
+    (2103, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
+    (2104, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 701, "aggregate_dummy"),
+    (2105, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
+    (2107, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700, "aggregate_dummy"),
+    (2108, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 20, "aggregate_dummy"),
+    (2109, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 20, "aggregate_dummy"),
+    (2110, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "aggregate_dummy"),
+    (2111, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
+    (2114, "sum", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
+    (2115, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 20, "aggregate_dummy"),
+    (2116, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 23, "aggregate_dummy"),
+    (2117, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 21, "aggregate_dummy"),
+    (2118, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[26], 26, "aggregate_dummy"),
+    (2119, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "aggregate_dummy"),
+    (2120, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
+    (2122, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1082], 1082, "aggregate_dummy"),
+    (2126, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1114], 1114, "aggregate_dummy"),
+    (2127, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1184], 1184, "aggregate_dummy"),
+    (2129, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "aggregate_dummy"),
+    (2130, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
+    (2131, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 20, "aggregate_dummy"),
+    (2132, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 23, "aggregate_dummy"),
+    (2133, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 21, "aggregate_dummy"),
+    (2134, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[26], 26, "aggregate_dummy"),
+    (2135, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "aggregate_dummy"),
+    (2136, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
+    (2138, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1082], 1082, "aggregate_dummy"),
+    (2142, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1114], 1114, "aggregate_dummy"),
+    (2143, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1184], 1184, "aggregate_dummy"),
+    (2145, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "aggregate_dummy"),
+    (2146, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
+    (2147, "count", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[2276], 20, "aggregate_dummy"),
+    (2154, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700, "aggregate_dummy"),
+    (2155, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[23], 1700, "aggregate_dummy"),
+    (2156, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[21], 1700, "aggregate_dummy"),
+    (2157, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 701, "aggregate_dummy"),
+    (2158, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
+    (2159, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
+    (2508, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 16], 25, "pg_get_constraintdef_ext"),
+    (2627, "inetnot", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "inetnot"),
+    (2628, "inetand", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 869, "inetand"),
+    (2629, "inetor", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 869, "inetor"),
+    (2630, "inetpl", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 20], 869, "inetpl"),
+    (2631, "int8pl_inet", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[20, 869], 869, ""),
+    (2632, "inetmi_int8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 20], 869, "inetmi_int8"),
+    (2633, "inetmi", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 20, "inetmi"),
+    (2803, "count", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[], 20, "aggregate_dummy"),
+    (3058, "concat", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[2276], 25, "text_concat"),
+    (3059, "concat_ws", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_concat_ws"),
+    (3179, "cardinality", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[2277], 23, "array_cardinality"),
+    (3461, "make_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1114, "make_timestamp"),
+    (3462, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1184, "make_timestamptz"),
+    (3463, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701, 25], 1184, "make_timestamptz_at_timezone"),
+    (3538, "string_agg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25, 25], 25, "aggregate_dummy"),
+    (3539, "format", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_format"),
+    (3540, "format", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[25], 25, "text_format_nv"),
+    (3545, "string_agg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 17, "aggregate_dummy"),
+    (3551, "network_overlap", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_overlap"),
+    (3711, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3614], 23, "tsvector_length"),
+    (3810, "pg_is_in_recovery", "f", false, true, false, "v", "s", 1.0, 0.0, 0, &[], 16, "pg_is_in_recovery"),
+    (3848, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3831], 2283, "range_lower"),
+    (3849, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[3831], 2283, "range_upper"),
+    (4063, "inet_merge", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 650, "inet_merge"),
+    (4071, "inet_same_family", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "inet_same_family"),
+    (4235, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[4537], 2283, "multirange_lower"),
+    (4236, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[4537], 2283, "multirange_upper"),
+    (6367, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[21], 17, "int2_bytea"),
+    (6368, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[23], 17, "int4_bytea"),
+    (6369, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[20], 17, "int8_bytea"),
+    (6370, "int2", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 21, "bytea_int2"),
+    (6371, "int4", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23, "bytea_int4"),
+    (6372, "int8", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 20, "bytea_int8"),
+    (6395, "max", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17, "aggregate_dummy"),
+    (6396, "min", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[17], 17, "aggregate_dummy"),
 ];
+
+/// The `prosrc` of the functions that the frontend implements itself, where
+/// the SQLite function of the same name differs from PostgreSQL's. The
+/// others run the SQLite functions of core.
+const NATIVE_SOURCES: &[&str] = &[
+    "drandom",
+    "text_concat",
+    "text_concat_ws",
+    "text_format",
+    "text_format_nv",
+    "array_to_text",
+    "array_to_text_null",
+];
+
+/// The `prosrc` of the functions that the frontend implements under that
+/// name, and that the resolver chooses the row of.
+const RESOLVED_SOURCES: &[&str] = &[
+    "date_finite",
+    "timestamp_finite",
+    "interval_finite",
+    "make_timestamp",
+    "make_timestamptz",
+    "make_timestamptz_at_timezone",
+];
+
+/// The `prosrc` of the resolved rows that the frontend does not implement.
+pub(crate) const UNIMPLEMENTED_SOURCES: &[&str] = &["make_timestamptz_at_timezone"];
+
+/// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of
+/// any row of `pg_proc`, so that PostgreSQL has no function of that name.
+pub(crate) fn is_internal_name(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            turso_pg_catalog::PG_PROC
+                .iter()
+                .map(|row| row.proname)
+                .collect()
+        });
+    PROCS.iter().any(|proc| proc.source == name) && !NAMES.contains(name)
+}
+
+/// Whether every row of `PROCS` named `name` has one of `RESOLVED_SOURCES`.
+pub(crate) fn is_resolved(name: &str) -> bool {
+    let mut rows = PROCS.iter().filter(|proc| proc.name == name).peekable();
+    rows.peek().is_some() && rows.all(|proc| RESOLVED_SOURCES.contains(&proc.source))
+}
+
+/// Whether the function `name` has a row in `PROCS` whose implementation is a
+/// native function of the frontend.
+pub(crate) fn is_native(name: &str) -> bool {
+    PROCS
+        .iter()
+        .any(|proc| proc.name.eq_ignore_ascii_case(name) && NATIVE_SOURCES.contains(&proc.source))
+}
+
+/// The oid of the schema pg_catalog in `pg_namespace`.
+pub(crate) const PG_CATALOG: turso_pg_catalog::Oid = 11;
+
+/// Whether PostgreSQL has a built-in function `name` and declares each
+/// function of that name STABLE or IMMUTABLE (pg_proc.provolatile), like
+/// `now()` and `current_setting()`: two calls with the same arguments in one
+/// statement return the same value. `random()` and `clock_timestamp()` are
+/// VOLATILE.
+// FIXME(pg-catalog): PostgreSQL's func_volatile reads the row of the one
+// function that the call names, by its oid. The engine knows only the name
+// here, so every function of the name has to be stable. The oid of the
+// function in the call would replace the search by name.
+pub(crate) fn is_stable(name: &str) -> bool {
+    let mut functions = turso_pg_catalog::PG_PROC
+        .iter()
+        .filter(|function| function.pronamespace == PG_CATALOG && function.proname == name)
+        .peekable();
+    functions.peek().is_some() && functions.all(|function| function.provolatile != 'v')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_native_source_is_the_source_of_a_row() {
+        for source in NATIVE_SOURCES {
+            assert!(
+                PROCS.iter().any(|proc| proc.source == *source),
+                "no row has the source {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resolved_function_has_every_row_that_pg_proc_has() {
+        for source in RESOLVED_SOURCES {
+            let name = PROCS
+                .iter()
+                .find(|proc| proc.source == *source)
+                .expect("a resolved source is the source of a row")
+                .name;
+            for row in turso_pg_catalog::PG_PROC
+                .iter()
+                .filter(|row| row.proname == name && row.prokind == 'f')
+            {
+                assert!(
+                    PROCS.iter().any(|proc| proc.oid == i64::from(row.oid)),
+                    "PROCS has no row for {name} with oid {}",
+                    row.oid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_source_of_a_resolved_function_is_an_internal_name_or_its_own_name() {
+        for source in RESOLVED_SOURCES {
+            let row = PROCS
+                .iter()
+                .find(|proc| proc.source == *source)
+                .expect("a resolved source is the source of a row");
+            assert!(
+                is_internal_name(source) || row.name == *source,
+                "{source} is the name of another function in pg_proc"
+            );
+        }
+        assert!(!is_internal_name("isfinite"));
+    }
+
+    #[test]
+    fn every_resolved_source_is_the_source_of_a_row() {
+        for source in RESOLVED_SOURCES {
+            assert!(
+                PROCS.iter().any(|proc| proc.source == *source),
+                "no row has the source {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rows_of_a_name_are_all_native_or_none_is() {
+        for proc in PROCS {
+            assert_eq!(
+                is_native(proc.name),
+                NATIVE_SOURCES.contains(&proc.source),
+                "{} has rows that differ",
+                proc.name
+            );
+        }
+    }
+}

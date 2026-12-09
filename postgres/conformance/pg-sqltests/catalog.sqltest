@@ -794,7 +794,7 @@ expect {
     799
 }
 expect @tursopg {
-    265
+    402
 }
 
 # pg_proc of tursopg does not have the functions of PostgreSQL under their
@@ -1290,7 +1290,7 @@ test pg-type-rows-of-built-in-types {
     FROM pg_type
     WHERE typnamespace = 11 AND ltrim(typname, '_') IN (
         'bool', 'bytea', 'int8', 'int2', 'int4', 'text', 'oid', 'json', 'cidr', 'float4',
-        'float8', 'macaddr', 'inet', 'varchar', 'numeric', 'uuid', 'jsonb'
+        'float8', 'macaddr8', 'macaddr', 'inet', 'varchar', 'numeric', 'uuid', 'jsonb'
     )
     ORDER BY oid;
 }
@@ -1308,6 +1308,8 @@ expect {
     651|_cidr|b|A|f|-1|f|i|x|0|,|650
     700|float4|b|N|f|4|t|i|p|1021|,|0
     701|float8|b|N|t|8|t|d|p|1022|,|0
+    774|macaddr8|b|U|f|8|f|i|p|775|,|0
+    775|_macaddr8|b|A|f|-1|f|i|x|0|,|774
     829|macaddr|b|U|f|6|f|i|p|1040|,|0
     869|inet|b|I|t|-1|f|i|m|1041|,|0
     1000|_bool|b|A|f|-1|f|i|x|0|,|16
@@ -1360,10 +1362,10 @@ expect @tursopg {
 @compat-gap "type:pg_type rows of types tursopg does not support"
 test pg-type-has-no-row-for-a-type-tursopg-does-not-support {
     SELECT count(*) FROM pg_type
-    WHERE typname IN ('time', '_time', 'interval', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
+    WHERE typname IN ('_time', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
 }
 expect {
-    10
+    8
 }
 expect @tursopg {
     0
@@ -1947,6 +1949,15 @@ expect {
     system catalog schema
 }
 
+# initdb adds this comment after the bootstrap, so postgres.bki does not
+# have it.
+test pg-description-has-the-comments-that-initdb-adds {
+    SELECT description FROM pg_description WHERE objoid = 1048 AND classoid = 1255 AND objsubid = 0;
+}
+expect {
+    implementation of = operator
+}
+
 test pg-description-has-builtin-and-user-comments-together {
     CREATE TABLE described (a int, b int);
     COMMENT ON TABLE described IS 'a table of mine';
@@ -1992,19 +2003,45 @@ expect {
     joined_c|third
 }
 
-@skip-if postgres "PostgreSQL replaces the built-in comment of the schema public"
-test comment-on-the-public-schema-is-refused {
+test comment-on-the-public-schema-replaces-its-built-in-comment {
     COMMENT ON SCHEMA public IS 'mine';
+    SELECT description FROM pg_description
+    WHERE objoid = 2200 AND classoid = 2615 AND objsubid = 0;
+    SELECT obj_description(2200, 'pg_namespace');
+    SELECT count(*) FROM pg_description
+    WHERE description IN ('mine', 'standard public schema');
 }
-@sqlstate 0A000
-expect error {COMMENT ON a built-in object is not supported}
+expect {
+    mine
+    mine
+    1
+}
 
-@skip-if postgres "PostgreSQL removes the built-in comment of the schema public"
-test comment-on-the-public-schema-is-null-is-refused {
+test comment-on-the-public-schema-is-null-deletes-its-built-in-comment {
     COMMENT ON SCHEMA public IS NULL;
+    SELECT count(*) FROM pg_description
+    WHERE objoid = 2200 AND classoid = 2615 AND objsubid = 0;
+    SELECT obj_description(2200, 'pg_namespace') IS NULL;
+    COMMENT ON SCHEMA public IS 'back';
+    SELECT obj_description(2200, 'pg_namespace');
 }
-@sqlstate 0A000
-expect error {COMMENT ON a built-in object is not supported}
+expect {
+    0
+    t
+    back
+}
+
+test a-rollback-gives-the-built-in-comment-of-the-public-schema-back {
+    BEGIN;
+    COMMENT ON SCHEMA public IS NULL;
+    SELECT obj_description(2200, 'pg_namespace') IS NULL;
+    ROLLBACK;
+    SELECT obj_description(2200, 'pg_namespace');
+}
+expect {
+    t
+    standard public schema
+}
 
 test obj-description-reads-the-comment-of-the-public-schema {
     SELECT obj_description(oid, 'pg_namespace'), obj_description(oid, 'pg_class')
@@ -2641,6 +2678,52 @@ expect {
     CREATE INDEX idx ON public.indexed USING btree (first DESC, second, third DESC)
 }
 
+test pg-indexdef-shows-null-order-only-when-not-default {
+    CREATE TABLE t (id int PRIMARY KEY, a int);
+    CREATE INDEX i_default ON t (a);
+    CREATE INDEX i_nulls_first ON t (a NULLS FIRST);
+    CREATE INDEX i_nulls_last ON t (a NULLS LAST);
+    CREATE INDEX i_asc ON t (a ASC);
+    CREATE INDEX i_asc_nulls_first ON t (a ASC NULLS FIRST);
+    CREATE INDEX i_asc_nulls_last ON t (a ASC NULLS LAST);
+    CREATE INDEX i_desc ON t (a DESC);
+    CREATE INDEX i_desc_nulls_first ON t (a DESC NULLS FIRST);
+    CREATE INDEX i_desc_nulls_last ON t (a DESC NULLS LAST);
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_default';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_nulls_last';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_asc_nulls_last';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc_nulls_first';
+    SELECT indexdef FROM pg_indexes WHERE indexname = 'i_desc_nulls_last';
+}
+expect {
+    CREATE INDEX i_default ON public.t USING btree (a)
+    CREATE INDEX i_nulls_first ON public.t USING btree (a NULLS FIRST)
+    CREATE INDEX i_nulls_last ON public.t USING btree (a)
+    CREATE INDEX i_asc ON public.t USING btree (a)
+    CREATE INDEX i_asc_nulls_first ON public.t USING btree (a NULLS FIRST)
+    CREATE INDEX i_asc_nulls_last ON public.t USING btree (a)
+    CREATE INDEX i_desc ON public.t USING btree (a DESC)
+    CREATE INDEX i_desc_nulls_first ON public.t USING btree (a DESC)
+    CREATE INDEX i_desc_nulls_last ON public.t USING btree (a DESC NULLS LAST)
+}
+
+# tursopg builds the index of a PRIMARY KEY or UNIQUE constraint with NULLs
+# first, where PostgreSQL puts them last. Its definition does not show that
+# yet: it shows no NULL order, as PostgreSQL does.
+test pg-indexdef-of-a-constraint-index-shows-no-null-order {
+    CREATE TABLE t (a int PRIMARY KEY, b int UNIQUE, c int NOT NULL UNIQUE);
+    SELECT substr(indexdef, strpos(indexdef, ' ON ') + 4) FROM pg_indexes WHERE tablename = 't' ORDER BY 1;
+}
+expect {
+    public.t USING btree (a)
+    public.t USING btree (b)
+    public.t USING btree (c)
+}
+
 # A relation's oid is stable: it comes from a stored catalog row, not from
 # the relation's position among sorted names. Raw oid values differ between
 # engines, so the tests compare through joins.
@@ -3086,4 +3169,14 @@ test pg-type-reports-a-not-null-domain-as-typnotnull {
 expect {
     dn|f
     dnn|t
+}
+
+# The primary key index of a table with an integer primary key is on the
+# search path, so its regclass text has no schema name.
+test regclass-of-integer-primary-key-index-has-no-schema {
+    CREATE TABLE t (id int PRIMARY KEY, v text);
+    SELECT indexrelid::regclass::text FROM pg_index WHERE indrelid = 't'::regclass;
+}
+expect {
+    t_pkey
 }

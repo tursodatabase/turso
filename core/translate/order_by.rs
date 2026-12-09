@@ -52,19 +52,6 @@ fn result_column_custom_type_info<'a>(
     }
 }
 
-/// For a sort key that is a column of a custom type with a DECODE, returns
-/// the type: the sort key holds the column's stored form, so that the sorter
-/// compares stored values. An array of the type holds the values of its
-/// elements instead, as it does everywhere outside its column.
-fn sort_key_stored_form_type(
-    expr: &ast::Expr,
-    referenced_tables: &TableReferences,
-    schema: &Schema,
-) -> Option<std::sync::Arc<crate::schema::TypeDef>> {
-    let (column, type_def) = result_column_custom_type_info(expr, referenced_tables, schema)?;
-    (!column.is_array() && type_def.decode().is_some()).then_some(type_def)
-}
-
 // Metadata for handling ORDER BY operations
 #[derive(Debug)]
 pub struct SortMetadata {
@@ -88,7 +75,7 @@ pub struct EmitOrderBy;
 
 impl EmitOrderBy {
     /// Initialize resources needed for ORDER BY processing
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn init(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
@@ -104,11 +91,13 @@ impl EmitOrderBy {
             if let Some((col, type_def)) =
                 result_column_custom_type_info(expr, referenced_tables, t_ctx.resolver.schema())
             {
-                if col.type_ordering().is_none() && !type_def.is_sortable() {
+                if col.type_ordering().is_none()
+                    && !t_ctx.resolver.schema().type_is_sortable(&type_def)
+                {
                     crate::bail_parse_error!(
-                        "cannot ORDER BY column '{}' of type '{}': type does not declare OPERATOR '<'",
+                        "cannot ORDER BY column '{}' of type '{}': type has no order",
                         col.name.as_deref().unwrap_or("?"),
-                        type_def.name
+                        type_def.display_name()
                     );
                 }
             }
@@ -174,7 +163,7 @@ impl EmitOrderBy {
                 ))?;
             }
             let index = Arc::new(Index {
-                name: Ident::new(index_name),
+                name: Ident::internal(index_name),
                 table_name: String::new(),
                 ephemeral: true,
                 root_page: 0,
@@ -182,9 +171,11 @@ impl EmitOrderBy {
                 unique: false,
                 has_rowid: false,
                 where_clause: None,
+                prefilter: None,
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             });
             program.alloc_cursor_id(CursorType::BTreeIndex(index))
         } else {
@@ -348,7 +339,7 @@ impl EmitOrderBy {
         // We emit the columns in SELECT order, not sorter order (sorter always has the sort keys first).
         // This is tracked in sort_metadata.remappings.
         let start_reg = t_ctx.reg_result_cols_start.unwrap();
-        for (i, rc) in result_columns.iter().enumerate() {
+        for i in 0..result_columns.len() {
             let reg = start_reg + i;
             let remapping = remappings
                 .get(i)
@@ -356,34 +347,6 @@ impl EmitOrderBy {
 
             let column_idx = remapping.orderby_sorter_idx;
             program.emit_column_or_rowid(cursor_id, column_idx, reg);
-
-            // Deduplicated columns share a sort key slot, which stores the encoded
-            // (on-disk) value (decode was suppressed during sorter insert). Apply
-            // DECODE now so the result set contains human-readable values.
-            if remapping.deduplicated {
-                if let Some(type_def) = sort_key_stored_form_type(
-                    &rc.expr,
-                    &plan.table_references,
-                    t_ctx.resolver.schema(),
-                ) {
-                    if let Some(decode) = type_def.decode() {
-                        let skip_label = program.allocate_label();
-                        program.emit_insn(Insn::IsNull {
-                            reg,
-                            target_pc: skip_label,
-                        });
-                        super::expr::emit_conversion(
-                            program,
-                            &type_def,
-                            "DECODE",
-                            decode,
-                            reg,
-                            &t_ctx.resolver,
-                        )?;
-                        program.preassign_label_to_next_insn(skip_label);
-                    }
-                }
-            }
         }
 
         // Decode array blobs to JSON text for display, after extracting from sorter
@@ -469,26 +432,13 @@ impl EmitOrderBy {
                     extra_amount: 0,
                 });
             } else {
-                // Sort keys of custom type columns hold stored values. Suppress
-                // decode so the sorter compares them with SQLite's comparison or
-                // the built-in type's own order (numeric).
-                let is_custom =
-                    sort_key_stored_form_type(expr, &plan.table_references, resolver.schema())
-                        .is_some();
-                if is_custom {
-                    program.flags.set_suppress_custom_type_decode(true);
-                }
-                let result = translate_expr(
+                translate_expr(
                     program,
                     Some(&plan.table_references),
                     expr,
                     key_reg,
                     resolver,
-                );
-                if is_custom {
-                    program.flags.set_suppress_custom_type_decode(false);
-                }
-                result?;
+                )?;
             }
         }
 

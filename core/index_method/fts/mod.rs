@@ -2756,19 +2756,23 @@ fn read_segment_identities(
             segment_id.uuid_string()
         ))
     })?;
-    let by_position = (0..max_doc)
-        .map(|position| {
-            hi.first(position)
-                .zip(lo.first(position))
-                .map(|(hi, lo)| DocumentIdentity::new((u128::from(hi) << 64) | u128::from(lo)))
-                .ok_or_else(|| {
-                    LimboError::Corrupt(format!(
-                        "FTS segment {} document {position} has no identity",
-                        segment_id.uuid_string()
-                    ))
-                })
-        })
-        .collect::<Result<Vec<_>>>()?;
+    // A `collect` into a `Result` cannot reserve the exact number of
+    // documents, so the list grew by doubling.
+    let mut by_position = Vec::new();
+    by_position.try_reserve_exact(max_doc as usize)?;
+    for position in 0..max_doc {
+        let identity = hi
+            .first(position)
+            .zip(lo.first(position))
+            .map(|(hi, lo)| DocumentIdentity::new((u128::from(hi) << 64) | u128::from(lo)))
+            .ok_or_else(|| {
+                LimboError::Corrupt(format!(
+                    "FTS segment {} document {position} has no identity",
+                    segment_id.uuid_string()
+                ))
+            })?;
+        by_position.push(identity);
+    }
     Ok(SegmentIdentities::new(by_position))
 }
 

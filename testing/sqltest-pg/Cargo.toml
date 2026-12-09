@@ -20,4 +20,5 @@ tempfile = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 # Turns on the SQL functions that the tursopg server also has.
 turso_core = { workspace = true, default-features = true, features = ["fs", "fts"] }
-turso_pg = { workspace = true }
+# The tests create triggers with test_assign (see turso_pg_parser).
+turso_pg = { workspace = true, features = ["test_assign"] }

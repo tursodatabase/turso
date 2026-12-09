@@ -12,8 +12,9 @@
 //! namespace has an id, and the schema of its database keeps its
 //! objects apart from the objects of the other namespaces by that id. On
 //! disk, an object of a namespace is stored under a name that starts
-//! with `__turso_ns<id>_`, and the namespace exists while its row in
-//! `__turso_internal_namespaces` exists, so creating and dropping one is
+//! with `__turso_ns<id>_`, and the namespace exists while its row exists
+//! in the table that the catalog of the dialect stores namespaces in, so
+//! creating and dropping one is
 //! DDL of its database: it is part of the transaction, other
 //! connections see it when the schema changes, and the schema has the
 //! namespaces whenever it is loaded. Only the schema loader and the code
@@ -100,6 +101,11 @@ pub fn demangle_name(supports_namespaces: bool, mangled: &str) -> (NamespaceId, 
     }
 }
 
+/// Whether `name` starts with the prefix of a mangled name.
+pub fn has_mangled_prefix(name: &str) -> bool {
+    name.starts_with(MANGLED_NAME_PREFIX)
+}
+
 /// Whether the engine stores an object under `name` for its own use or, in
 /// a database that supports namespaces, for a namespace, so that a
 /// user may not name an object so.
@@ -107,7 +113,7 @@ pub fn is_reserved_object_name(supports_namespaces: bool, name: &str) -> bool {
     crate::schema::RESERVED_TABLE_PREFIXES
         .iter()
         .any(|prefix| name.starts_with(prefix))
-        || (supports_namespaces && name.starts_with(MANGLED_NAME_PREFIX))
+        || (supports_namespaces && has_mangled_prefix(name))
 }
 
 /// A name that qualifies object names in SQL and the namespace it refers
@@ -277,6 +283,26 @@ impl Qualifiers {
             .map(|namespace| namespace.database_id())
     }
 
+    /// The targets of [`Self::search_order`]. Without a search path, this
+    /// does not copy the names of the databases, which the order of each
+    /// compiled statement does not need.
+    pub fn search_order_targets(&self, search_path: Option<&[String]>) -> Vec<NamespaceRef> {
+        if search_path.is_some() {
+            return self
+                .search_order(search_path)
+                .into_iter()
+                .map(|namespace| namespace.target)
+                .collect();
+        }
+        let mut order = vec![NamespaceRef::root_of(MAIN_DB_ID)];
+        order.extend(
+            self.attached_databases()
+                .into_iter()
+                .map(|namespace| namespace.target),
+        );
+        order
+    }
+
     /// The namespaces that a name without a namespace is looked up in, in
     /// order. The first one is where CREATE puts an object whose name has
     /// no namespace. Temp is not in the list: it comes before the list when
@@ -313,10 +339,18 @@ impl Qualifiers {
 #[cfg(test)]
 mod tests {
     use super::{
-        demangle_name, is_reserved_object_name, mangle_name, NamespaceId, NamespaceRef, Qualifier,
-        Qualifiers,
+        demangle_name, has_mangled_prefix, is_reserved_object_name, mangle_name, NamespaceId,
+        NamespaceRef, Qualifier, Qualifiers,
     };
     use crate::{MAIN_DB_ID, TEMP_DB_ID};
+
+    #[test]
+    fn the_prefix_of_a_mangled_name_is_found_without_its_id() {
+        assert!(has_mangled_prefix("__turso_ns17_t"));
+        assert!(has_mangled_prefix("__turso_nst"));
+        assert!(!has_mangled_prefix("sqlite_t"));
+        assert!(!has_mangled_prefix("t"));
+    }
 
     #[test]
     fn the_root_of_a_database_is_namespace_zero_of_that_database() {
@@ -353,6 +387,20 @@ mod tests {
             names_of(&namespaces.search_order(None)),
             vec!["main", "app", "other"]
         );
+    }
+
+    #[test]
+    fn the_search_order_targets_are_the_targets_of_the_search_order() {
+        let namespaces = namespaces_with_app_and_other();
+        let search_path = names(&["missing", "other", "main", "app", "other", "temp"]);
+        for search_path in [None, Some(search_path.as_slice())] {
+            let targets: Vec<_> = namespaces
+                .search_order(search_path)
+                .into_iter()
+                .map(|namespace| namespace.target)
+                .collect();
+            assert_eq!(namespaces.search_order_targets(search_path), targets);
+        }
     }
 
     #[test]

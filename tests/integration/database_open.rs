@@ -2127,15 +2127,12 @@ fn location_page_codec_round_trips_wal_checkpoint_and_overflow_pages() {
 fn schema_is_the_same_after_open_and_after_it_is_read_again() {
     let temp_dir = tempfile::TempDir::new().unwrap();
     let path = temp_dir.path().join("schema_read_again.db");
-    let opts = DatabaseOpts::new()
-        .with_custom_types(true)
-        .with_encryption(true);
+    let opts = DatabaseOpts::new().with_encryption(true);
     {
         let db = crate::common::TempDatabase::new_with_existent_with_opts(&path, opts);
         let conn = db.connect_limbo();
         for sql in [
-            "CREATE TYPE rev BASE text ENCODE string_reverse(value) OPERATOR '<'",
-            "CREATE TABLE prices (id INTEGER PRIMARY KEY, name TEXT UNIQUE, label rev) STRICT",
+            "CREATE TABLE prices (id INTEGER PRIMARY KEY, name TEXT UNIQUE, label TEXT) STRICT",
             "CREATE INDEX prices_label ON prices (label)",
             "CREATE VIEW first_price AS SELECT id, name FROM prices WHERE id < 2",
             "CREATE SEQUENCE ids START WITH 5 INCREMENT BY 2",
@@ -2153,7 +2150,7 @@ fn schema_is_the_same_after_open_and_after_it_is_read_again() {
     conn.force_reparse_schema_without_publish().unwrap();
     let after_reading_again = schema_report(&conn);
 
-    for name in ["rev", "prices_label", "cake", "ids"] {
+    for name in ["prices_label", "cake", "ids"] {
         assert!(
             after_open.iter().any(|line| line.contains(name)),
             "{name} is missing from the schema report: {after_open:#?}"
@@ -2162,8 +2159,7 @@ fn schema_is_the_same_after_open_and_after_it_is_read_again() {
     assert_eq!(after_open, after_reading_again);
 }
 
-/// What the connection reports about its tables, indexes, views, custom
-/// types and sequences.
+/// What the connection reports about its tables, indexes, views and sequences.
 fn schema_report(conn: &Arc<Connection>) -> Vec<String> {
     let mut report = Vec::new();
     for sql in [
@@ -2171,7 +2167,6 @@ fn schema_report(conn: &Arc<Connection>) -> Vec<String> {
         "SELECT * FROM pragma_index_list('prices')",
         "SELECT * FROM pragma_index_info('prices_label')",
         "SELECT * FROM pragma_table_xinfo('first_price')",
-        "SELECT name, sql FROM sqlite_turso_types ORDER BY name",
         "SELECT id, name, label FROM prices ORDER BY label",
         "SELECT id, name FROM first_price ORDER BY id",
     ] {

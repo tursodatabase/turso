@@ -29,11 +29,18 @@ turso_parser = { workspace = true }
 turso_macros = { workspace = true }
 turso_ext = { workspace = true, features = ["core_only"] }
 turso_pg_catalog = { workspace = true }
+turso_pg_typing = { workspace = true }
 turso_pg_parser = { workspace = true }
 turso_sqlite = { workspace = true }
 
 [dev-dependencies]
+pg_query = { workspace = true }
+turso_pg_client = { workspace = true }
 turso_core = { workspace = true, features = ["allocation_metric", "io_memory_yield", "test_helper"] }
+
+[features]
+# See the feature with the same name in turso_pg_parser.
+test_assign = ["turso_pg_parser/test_assign"]
 
 [lints]
 workspace = true

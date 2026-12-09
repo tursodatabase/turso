@@ -4125,3 +4125,10 @@ test json_tree_over_null_column {
 expect {
     2
 }
+
+test json_arrow_shift_true_is_integer_one {
+    SELECT '{"a": true}' ->> 'a', typeof('{"a": true}' ->> 'a')
+}
+expect {
+    1|integer
+}

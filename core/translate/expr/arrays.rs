@@ -238,13 +238,36 @@ pub(super) fn emit_array_encode_as(
     target: ArrayEncodeTarget,
 ) -> Result<()> {
     if let Some(resolved) = resolved {
-        if resolved.has_encode_or_coerce() || resolved.is_domain() {
+        let dialect_converts_elements =
+            crate::translate::emitter::new_values::element_assignment_cast(
+                &ast::Expr::register(reg),
+                col,
+                resolver,
+            )?
+            .is_some();
+        if resolved.has_encode_or_coerce() || resolved.is_domain() || dialect_converts_elements {
             emit_array_leaf_loop(
                 program,
                 reg,
                 col.array_dimensions(),
                 ArrayInput::Text(&target),
                 |program, leaf_reg| {
+                    if let Some(converted) =
+                        crate::translate::emitter::new_values::element_assignment_cast(
+                            &ast::Expr::register(leaf_reg),
+                            col,
+                            resolver,
+                        )?
+                    {
+                        translate_expr_no_constant_opt(
+                            program,
+                            None,
+                            &converted,
+                            leaf_reg,
+                            resolver,
+                            NoConstantOptReason::RegisterReuse,
+                        )?;
+                    }
                     emit_store_value(
                         program,
                         resolved,
@@ -304,42 +327,11 @@ fn emit_element_domain_constraints(
         params: col.ty_params.clone(),
     }
     .type_name();
-    let decoded_reg = program.alloc_register();
-    program.emit_insn(Insn::Copy {
-        src_reg: leaf_reg,
-        dst_reg: decoded_reg,
-        extra_amount: 0,
-    });
-    emit_decode(program, resolved, decoded_reg, resolver)?;
-    emit_domain_cast_constraints(program, resolved, &element_type, decoded_reg, resolver)
-}
-
-/// Emit bytecode that turns the array an array column `col` stores, in `reg`,
-/// into the array it reads as: the element type's DECODE runs on each leaf
-/// element. The array stays a record-format BLOB.
-pub(crate) fn emit_array_decode(
-    program: &mut ProgramBuilder,
-    reg: usize,
-    col: &Column,
-    resolver: &Resolver,
-) -> Result<()> {
-    let Some(resolved) = resolve_array_element_type(col, resolver)? else {
-        return Ok(());
-    };
-    if resolved.decode_returns_value_unchanged() {
-        return Ok(());
-    }
-    emit_array_leaf_loop(
-        program,
-        reg,
-        col.array_dimensions(),
-        ArrayInput::Blob,
-        |program, leaf_reg| emit_decode(program, &resolved, leaf_reg, resolver),
-    )
+    emit_domain_cast_constraints(program, resolved, &element_type, leaf_reg, resolver)
 }
 
 /// The custom type of the elements of array column `col`, or None when they
-/// are of a plain type such as INTEGER, which has no ENCODE or DECODE.
+/// are of a plain type such as INTEGER, which has no ENCODE.
 fn resolve_array_element_type(
     col: &Column,
     resolver: &Resolver,
@@ -403,44 +395,6 @@ pub(crate) fn emit_custom_type_encode_columns(
             Coerce::WithArgs(&col.ty_params),
             resolver,
         )?;
-    }
-    Ok(())
-}
-
-/// Emit decode expressions for columns with custom types in a contiguous register range.
-/// Used by the UPSERT path to decode values that were read from disk (encoded) so that
-/// WHERE/SET expressions in DO UPDATE see user-facing values.
-///
-/// If `only_columns` is `Some`, only decode columns whose index is in the set.
-pub(crate) fn emit_custom_type_decode_columns(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    columns: &[Column],
-    start_reg: usize,
-    only_columns: Option<&ColumnMask>,
-    layout: &ColumnLayout,
-) -> Result<()> {
-    for (i, col) in columns.iter().enumerate() {
-        if let Some(filter) = only_columns {
-            if !filter.get(i) {
-                continue;
-            }
-        }
-
-        let reg = layout.to_register(start_reg, i);
-
-        if col.is_array() {
-            emit_array_decode(program, reg, col, resolver)?;
-            continue;
-        }
-
-        let type_name = &col.ty_str;
-        if type_name.is_empty() {
-            continue;
-        }
-        if let Ok(Some(resolved)) = resolver.schema().resolve_type_unchecked(type_name) {
-            emit_decode(program, &resolved, reg, resolver)?;
-        }
     }
     Ok(())
 }

@@ -16,7 +16,7 @@ use turso_core::schema::BTreeTable;
 use turso_core::Connection;
 use turso_core::{walk_expr_mut, WalkControl};
 use turso_pg_parser::quote_identifier;
-use turso_pg_parser::translator::role_keyword;
+use turso_pg_parser::role_keyword::RoleKeyword;
 
 use crate::catalog::{pg_type_oid, regclass_text};
 use crate::functions::quote_literal;
@@ -75,7 +75,7 @@ fn enum_type_name(conn: &Connection, declared_type: &str) -> Option<String> {
     let schema = conn.current_schema();
     let type_def = schema.get_type_def_unchecked(declared_type)?;
     type_def.enum_values()?;
-    crate::catalog::custom_type_name(conn, crate::catalog::user_type_oid(&type_def.name))
+    crate::catalog::custom_type_name(conn, crate::catalog::user_type_oid(type_def.stored_name()))
 }
 
 /// FIXME(pg-catalog): This recomputes the PostgreSQL type of each printed expression by hand: it hand-codes the implicit pg_cast entries among smallint, integer, bigint and numeric (`number_rank`), and finds a boolean constant by the shape `CAST(1 AS boolean)` that the translator lowers `true` to. The typed expression tree of the binder, with its implicit casts from pg_cast, replaces this.
@@ -315,6 +315,19 @@ impl Printer<'_> {
             ast::Expr::Cast {
                 expr,
                 type_name: Some(type_name),
+            } if type_name.name.eq_ignore_ascii_case("numeric") => match expr.as_ref() {
+                ast::Expr::Literal(ast::Literal::String(quoted)) => {
+                    let text = unquote(quoted)?;
+                    match text.strip_prefix('-') {
+                        Some(positive) => signed_number_text(true, positive),
+                        None => signed_number_text(false, &text),
+                    }
+                }
+                _ => None,
+            },
+            ast::Expr::Cast {
+                expr,
+                type_name: Some(type_name),
             } if type_name.name.eq_ignore_ascii_case("boolean") => match expr.as_ref() {
                 ast::Expr::Literal(ast::Literal::Numeric(value)) if value == "1" => {
                     Some(Printed::new("true", PgType::Boolean))
@@ -373,6 +386,7 @@ impl Printer<'_> {
                 order_by,
                 within_group,
                 filter_over,
+                schema_expr: _,
             } if order_by.is_empty()
                 && within_group.is_empty()
                 && filter_over.filter_clause.is_none()
@@ -614,13 +628,10 @@ impl Printer<'_> {
         ))
     }
 
-    /// A role keyword, or one of the functions whose argument types this
-    /// module knows. PostgreSQL casts the arguments of other functions to
-    /// their parameter types, which are not known here.
+    /// One of the functions whose argument types this module knows.
+    /// PostgreSQL casts the arguments of other functions to their parameter
+    /// types, which are not known here.
     fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Option<Printed> {
-        if args.is_empty() {
-            return role_keyword(name).map(|keyword| Printed::new(keyword, PgType::Name));
-        }
         let args = args
             .iter()
             .map(|arg| self.expr(arg))
@@ -724,6 +735,9 @@ fn literal_text(literal: &ast::Literal) -> Option<Printed> {
         )),
         ast::Literal::True => Some(Printed::constant("true", PgType::Boolean)),
         ast::Literal::False => Some(Printed::constant("false", PgType::Boolean)),
+        ast::Literal::Keyword(word) => {
+            RoleKeyword::from_word(word).map(|keyword| Printed::new(keyword.as_str(), PgType::Name))
+        }
         _ => None,
     }
 }
@@ -786,7 +800,7 @@ fn signed_number_text(negative: bool, value: &str) -> Option<Printed> {
 }
 
 /// The text of an engine string literal, which keeps its quotes.
-fn unquote(quoted: &str) -> Option<String> {
+pub(crate) fn unquote(quoted: &str) -> Option<String> {
     let inner = quoted.strip_prefix('\'')?.strip_suffix('\'')?;
     Some(inner.replace("''", "'"))
 }
@@ -798,9 +812,9 @@ mod tests {
 
     fn table() -> BTreeTable {
         BTreeTable::from_stored_sql(
-            &crate::catalog::PostgresDialect,
-            "CREATE TABLE t (id INT, owner TEXT, published BOOLEAN, n BIGINT, \
-             v VARCHAR(10), \"Weird Col\" INT, price NUMERIC)",
+            &crate::catalog::PostgresDialect::default(),
+            "CREATE TABLE t (id int4, owner TEXT, published BOOLEAN, n BIGINT, \
+             v VARCHAR(10), \"Weird Col\" int4, price NUMERIC)",
             2,
             false,
         )
@@ -832,9 +846,9 @@ mod tests {
     #[test]
     fn conditions_print_as_postgres_prints_them() {
         for (stored, expected) in [
-            ("\"owner\" = current_user ()", "(owner = CURRENT_USER)"),
+            ("\"owner\" = `CURRENT_USER`", "(owner = CURRENT_USER)"),
             (
-                "\"owner\" = (SELECT current_user () current_user)",
+                "\"owner\" = (SELECT `CURRENT_USER` \"current_user\")",
                 "(owner = ( SELECT CURRENT_USER AS \"current_user\"))",
             ),
             ("CAST (1 AS boolean)", "true"),
@@ -864,7 +878,7 @@ mod tests {
                 "((owner ~~ 'a%'::text) AND (owner !~~ 'b_'::text))",
             ),
             (
-                "(session_user () = \"owner\") AND (\"id\" BETWEEN 1 AND 3) AND (\"price\" > 1.5)",
+                "(`SESSION_USER` = \"owner\") AND (\"id\" BETWEEN 1 AND 3) AND (\"price\" > 1.5)",
                 "((SESSION_USER = owner) AND ((id >= 1) AND (id <= 3)) AND (price > 1.5))",
             ),
             (
@@ -875,7 +889,7 @@ mod tests {
                 "(COALESCE (\"id\", 0) = 0) AND (\"owner\" IN ('a', 'b')) AND (\"id\" NOT IN (1))",
                 "((COALESCE(id, 0) = 0) AND (owner = ANY (ARRAY['a'::text, 'b'::text])) AND (id <> 1))",
             ),
-            ("current_user () = 'x'", "(CURRENT_USER = 'x'::name)"),
+            ("`CURRENT_USER` = 'x'", "(CURRENT_USER = 'x'::name)"),
             ("\"id\" = 2147483648", "(id = '2147483648'::bigint)"),
             ("\"id\" > - 0", "(id > 0)"),
             ("\"price\" > - 0.0", "(price > 0.0)"),
@@ -905,12 +919,12 @@ mod tests {
             ("'a''b'", "VARCHAR(10)", "'a''b'::character varying"),
             ("7", "BIGINT", "7"),
             ("7", "NUMERIC(10, 2)", "7"),
-            ("-1", "INT", "'-1'::integer"),
+            ("-1", "int4", "'-1'::integer"),
             ("1.5", "NUMERIC(10, 2)", "1.5"),
             ("3000000000", "BIGINT", "'3000000000'::bigint"),
             ("CAST (1 AS boolean)", "BOOLEAN", "true"),
-            ("1 + 2", "INT", "(1 + 2)"),
-            ("current_user ()", "TEXT", "CURRENT_USER"),
+            ("1 + 2", "int4", "(1 + 2)"),
+            ("`CURRENT_USER`", "TEXT", "CURRENT_USER"),
             ("\"id\" - (1 - \"n\")", "BIGINT", "(id - (1 - n))"),
             ("\"v\"", "TEXT", "v"),
         ] {

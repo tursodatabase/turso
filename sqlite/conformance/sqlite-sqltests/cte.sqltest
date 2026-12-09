@@ -1883,3 +1883,107 @@ test correlated-materialized-cte-first-read-in-having-of-where-exists {
 expect {
     0
 }
+
+# =============================================================================
+# A CTE is found by name through the WITH clauses around the query that names
+# it, and its body sees the tables of the query that names it, as in SQLite.
+# =============================================================================
+
+setup cte_scope_tables {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+}
+
+test cte-body-reads-column-of-from-subquery-of-query-that-names-it {
+    WITH c AS (SELECT x) SELECT (SELECT * FROM c) FROM (SELECT 1 x);
+}
+expect {
+    1
+}
+
+@setup cte_scope_tables
+test cte-body-reads-column-of-outer-table {
+    WITH c AS (SELECT a*10 AS z) SELECT a, (SELECT z FROM c) FROM t ORDER BY a;
+}
+expect {
+    1|10
+    2|20
+}
+
+@setup cte_scope_tables
+test materialized-cte-body-reads-column-of-outer-table {
+    WITH c AS MATERIALIZED (SELECT a*10 AS z) SELECT a, (SELECT z FROM c) FROM t ORDER BY a;
+}
+expect {
+    1|10
+    2|20
+}
+
+@setup cte_scope_tables
+test cte-body-star-reads-column-of-outer-table {
+    WITH c AS (SELECT a) SELECT (SELECT * FROM c) FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+}
+
+test cte-in-from-cannot-read-column-of-table-to-its-left {
+    WITH c AS (SELECT x) SELECT * FROM (SELECT 1 x) JOIN c;
+}
+expect error {
+    no such column: x
+}
+
+test inner-cte-shadows-outer-cte-of-same-name {
+    WITH c AS (SELECT 1 v) SELECT (WITH c AS (SELECT 2 v) SELECT v FROM c) FROM c;
+}
+expect {
+    2
+}
+
+test cte-body-reads-inner-cte-of-same-name {
+    WITH c AS (WITH c AS (SELECT 5 v) SELECT v FROM c) SELECT v FROM c;
+}
+expect {
+    5
+}
+
+test ctes-that-read-each-other-are-circular {
+    WITH a AS (SELECT * FROM b), b AS (SELECT * FROM a) SELECT * FROM a;
+}
+expect error {
+    circular reference: a
+}
+
+test non-recursive-cte-that-reads-itself-is-circular {
+    WITH c AS (SELECT * FROM c) SELECT * FROM c;
+}
+expect error {
+    circular reference: c
+}
+
+@setup cte_scope_tables
+test cte-read-in-from-and-in-from-subquery {
+    WITH c AS (SELECT a FROM t) SELECT * FROM c, (SELECT count(*) FROM c) ORDER BY a;
+}
+expect {
+    1|2
+    2|2
+}
+
+test recursive-cte-read-only-by-scalar-subquery {
+    WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM r WHERE n<3) SELECT (SELECT group_concat(n) FROM r);
+}
+expect {
+    1,2,3
+}
+
+@setup cte_scope_tables
+test cte-of-delete-read-by-where-subquery {
+    WITH c AS (SELECT 1 v) DELETE FROM t WHERE a IN (SELECT v FROM c);
+    SELECT * FROM t;
+}
+expect {
+    2|20
+}

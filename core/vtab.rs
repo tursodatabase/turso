@@ -33,6 +33,8 @@ pub struct VirtualTable {
     // Whether this virtual table is safe to use from within triggers and views.
     // Corresponds to SQLite's SQLITE_VTAB_INNOCUOUS flag.
     pub innocuous: bool,
+    /// The rules that compare the names of the columns.
+    pub(crate) ident_rules: &'static dyn crate::schema::ident::IdentRules,
 }
 
 impl VirtualTable {
@@ -50,7 +52,10 @@ impl VirtualTable {
     /// Wrap an `InternalVirtualTable` implementation so it can appear in a
     /// `Schema`'s catalog. The table's `name()` becomes the catalog name and
     /// its `columns()` give the column metadata.
-    pub(crate) fn wrap_internal_table<T>(table: T) -> crate::Result<Arc<VirtualTable>>
+    pub(crate) fn wrap_internal_table<T>(
+        table: T,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
+    ) -> crate::Result<Arc<VirtualTable>>
     where
         T: InternalVirtualTable + 'static,
     {
@@ -61,6 +66,7 @@ impl VirtualTable {
             &columns,
             VTabKind::TableValuedFunction,
             Arc::new(RwLock::new(table)),
+            ident_rules,
         )?))
     }
 
@@ -73,6 +79,7 @@ impl VirtualTable {
         columns: &[ast::ColumnDefinition],
         kind: VTabKind,
         table: Arc<RwLock<dyn InternalVirtualTable>>,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
     ) -> crate::Result<Self> {
         Ok(VirtualTable {
             name,
@@ -83,6 +90,7 @@ impl VirtualTable {
             vtab_id: 0,
             is_droppable: false,
             innocuous: true,
+            ident_rules,
         })
     }
 
@@ -133,6 +141,7 @@ impl VirtualTable {
             vtab_id: 0,
             is_droppable: false,
             innocuous: module.is_some_and(|module| module.implementation.innocuous()),
+            ident_rules: dialect.ident_rules(),
         };
         Ok(Arc::new(vtab))
     }
@@ -176,6 +185,7 @@ impl VirtualTable {
             vtab_id: VTAB_ID_COUNTER.fetch_add(1, Ordering::Acquire),
             is_droppable: true,
             innocuous: module.is_some_and(|module| module.implementation.innocuous()),
+            ident_rules: dialect.ident_rules(),
         };
         Ok(Arc::new(vtab))
     }

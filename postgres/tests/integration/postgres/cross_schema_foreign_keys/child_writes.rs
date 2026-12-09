@@ -97,11 +97,6 @@ fn update_of_a_foreign_key_to_a_missing_parent_fails(db: TempDatabase) {
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
 }
 
-// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
-// SQLite and no DETAIL. PostgreSQL gives the message
-// insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
-// and the DETAIL
-// Key (user_id)=(99) is not present in table "users".
 #[turso_macros::test]
 fn insert_of_several_rows_with_one_missing_parent_stores_none(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and profile 10 of user 1 in `public`.
@@ -113,19 +108,20 @@ fn insert_of_several_rows_with_one_missing_parent_stores_none(db: TempDatabase) 
         .execute("INSERT INTO profiles VALUES (11, 1), (12, 99), (13, 2)")
         .unwrap_err();
 
-    // THEN: the insert fails and stores none of the three rows. The error
-    // does not name the foreign key or the missing key.
+    // THEN: the insert fails, names the foreign key and the missing key, and
+    // stores none of the three rows.
     assert_eq!(error.sqlstate, "23503");
-    assert_eq!(error.message, "FOREIGN KEY constraint failed");
-    assert_eq!(error.detail, None);
+    assert_eq!(
+        error.message,
+        r#"insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey""#
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (user_id)=(99) is not present in table "users"."#)
+    );
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
 }
 
-// Not a gap: tursopg gives the PostgreSQL SQLSTATE. It gives the message of
-// SQLite and no DETAIL. PostgreSQL gives the message
-// insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey"
-// and the DETAIL
-// Key (user_id)=(99) is not present in table "users".
 #[turso_macros::test]
 fn insert_from_a_query_with_one_missing_parent_stores_none(db: TempDatabase) {
     // GIVEN: users 1 and 2 in `auth`, and a staging table with a profile of
@@ -142,11 +138,17 @@ fn insert_from_a_query_with_one_missing_parent_stores_none(db: TempDatabase) {
         .execute("INSERT INTO profiles SELECT id, user_id FROM staging")
         .unwrap_err();
 
-    // THEN: the insert fails and copies none of the rows. The error does not
-    // name the foreign key or the missing key.
+    // THEN: the insert fails, names the foreign key and the missing key, and
+    // copies none of the rows.
     assert_eq!(error.sqlstate, "23503");
-    assert_eq!(error.message, "FOREIGN KEY constraint failed");
-    assert_eq!(error.detail, None);
+    assert_eq!(
+        error.message,
+        r#"insert or update on table "profiles" violates foreign key constraint "profiles_user_id_fkey""#
+    );
+    assert_eq!(
+        error.detail.as_deref(),
+        Some(r#"Key (user_id)=(99) is not present in table "users"."#)
+    );
     assert_eq!(rows(&conn, "SELECT id, user_id FROM profiles"), "10|1");
 }
 
