@@ -2203,6 +2203,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                     self.tx_id,
                     self.connection.as_ref(),
                     self.db_id,
+                    self.did_commit_schema_change,
                 );
             }
         }
@@ -3936,12 +3937,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         != Some(tx_header.schema_cookie.get());
                 self.did_commit_schema_change = schema_did_change;
                 if schema_did_change {
-                    if self.db_id == crate::MAIN_DB_ID {
-                        let schema = self.connection.schema.read().clone();
-                        self.connection.db.update_schema_if_newer(schema);
-                    } else {
-                        self.connection.publish_database_schema(self.db_id);
-                    }
+                    self.connection.publish_committed_schema(self.db_id);
                 }
                 // Guard the global_header write against out-of-order
                 // completion. An exclusive tx can bypass `pager_commit_lock`
@@ -7522,11 +7518,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             )
     }
 
-    fn cleanup_dropped_commit(&self, tx_id: TxID, connection: &Connection, db_id: usize) {
+    fn cleanup_dropped_commit(
+        &self,
+        tx_id: TxID,
+        connection: &Connection,
+        db_id: usize,
+        schema_did_change: bool,
+    ) {
         let tx_state = self.txs.get(&tx_id).map(|tx| {
             let tx = tx.value();
             match tx.state.load() {
                 TransactionState::Preparing(end_ts) if tx.log_appended.load(Ordering::Acquire) => {
+                    // The commit stopped before `EndCommitLogicalLog`, which
+                    // publishes the schema of a DDL commit. The log record is
+                    // written, so the DDL is committed: publish its schema here,
+                    // before its rows become visible. Otherwise the database
+                    // schema has no object for the new sqlite_schema rows.
+                    if schema_did_change {
+                        connection.publish_committed_schema(db_id);
+                    }
                     tx.state.store(TransactionState::Committed(end_ts));
                     TransactionState::Committed(end_ts)
                 }

@@ -2389,6 +2389,15 @@ impl Connection {
         self.db.update_schema_if_newer(schema);
     }
 
+    /// Publishes the schema of a committed DDL transaction on `db_id` to the database.
+    pub(crate) fn publish_committed_schema(&self, db_id: usize) {
+        if db_id == MAIN_DB_ID {
+            self.publish_schema_if_newer();
+        } else {
+            self.publish_database_schema(db_id);
+        }
+    }
+
     /// Publish the connection's current schema snapshot after pages were
     /// replaced outside normal SQL commit ordering.
     ///

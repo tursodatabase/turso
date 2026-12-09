@@ -12547,6 +12547,53 @@ fn mvcc_bug_repro_dropped_committed_delete_rewrites_all_tombstone_txids() {
         .expect("later public writer must not conflict on a stale removed tombstone TxID");
 }
 
+/// A CREATE INDEX statement is dropped after its log record is written. The
+/// drop commits the transaction, so the database schema must contain the
+/// index. Otherwise a blocking checkpoint finds the index row in sqlite_schema
+/// but no index in the schema, and panics.
+#[test]
+fn test_dropped_create_index_after_log_write_publishes_schema() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+
+    let setup = db.connect();
+    setup
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    setup.execute("INSERT INTO t VALUES (1, 'a')").unwrap();
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    let conn = db.connect();
+    let log_written = FixedYieldInjector::new([CommitYieldPoint::LogRecordMarkedWritten.point()]);
+    conn.set_yield_injector(Some(log_written.clone()));
+    let mut create = conn.prepare("CREATE INDEX idx_t_v ON t(v)").unwrap();
+    for _ in 0..10_000 {
+        match create.step().unwrap() {
+            StepResult::IO | StepResult::Yield if log_written.is_empty() => break,
+            StepResult::IO | StepResult::Yield => {}
+            other => panic!("CREATE INDEX ended before LogRecordMarkedWritten: {other:?}"),
+        }
+    }
+    assert!(log_written.is_empty());
+    conn.set_yield_injector(None);
+    drop(create);
+
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+
+    let reader = db.connect();
+    assert_eq!(
+        get_rows(
+            &reader,
+            "SELECT name FROM sqlite_schema WHERE type = 'index'"
+        ),
+        vec![vec![Value::build_text("idx_t_v")]]
+    );
+    assert_eq!(
+        get_rows(&reader, "SELECT id FROM t INDEXED BY idx_t_v WHERE v = 'a'"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    assert_integrity_ok(&reader);
+}
+
 #[test]
 fn rolled_back_insert_leaves_no_dirty_key() {
     let db = MvccTestDbNoConn::new_with_random_db_passive();
