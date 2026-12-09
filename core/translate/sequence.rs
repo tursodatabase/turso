@@ -1047,8 +1047,7 @@ pub fn translate_create_sequence(
 ) -> Result<()> {
     let namespace = resolver.resolve_namespace_for_create(seq_name)?;
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    let schema_cookie = program.begin_write_on_database(database_id, resolver)?;
 
     let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let mangled_seq_name = resolver.mangle_name(namespace, &normalized_name);
@@ -1266,8 +1265,7 @@ pub fn translate_drop_sequence(
         ));
     }
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    let schema_cookie = program.begin_write_on_database(database_id, resolver)?;
 
     let dropped = emit_drop_sequence(program, resolver, connection, namespace, &normalized_name)?;
     if !dropped {
@@ -1602,8 +1600,7 @@ pub fn translate_alter_sequence_owned_by(
     if cmd_context.origin == CmdOrigin::Engine || namespace.database_id != crate::MAIN_DB_ID {
         return Ok(());
     }
-    let schema_cookie = resolver.with_schema(crate::MAIN_DB_ID, |s| s.schema_version);
-    program.begin_write_on_database(crate::MAIN_DB_ID, schema_cookie)?;
+    program.begin_write_on_database(crate::MAIN_DB_ID, resolver)?;
     schema::emit_schema_cookie(resolver, program);
     Ok(())
 }

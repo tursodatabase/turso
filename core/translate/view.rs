@@ -77,8 +77,7 @@ pub fn translate_create_materialized_view(
     }
     let namespace = resolver.resolve_namespace_for_create(view_name)?;
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     let normalized_view_name =
         normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
 
@@ -367,8 +366,7 @@ pub fn translate_create_view(
         resolver.resolve_namespace_for_create(view_name)?
     };
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     let normalized_view_name =
         normalize_ident(resolver.schema().ident_rules(), view_name.name.as_str());
 
@@ -476,8 +474,7 @@ pub fn translate_drop_view(
         )));
     };
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     // Check if view exists: regular, materialized, or a broken sqlite_schema
     // row whose stored SQL failed to parse at load time. Broken views have no

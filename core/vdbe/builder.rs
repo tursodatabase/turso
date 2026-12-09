@@ -11,7 +11,7 @@ use crate::{
     schema::{BTreeTable, Column, ColumnLayout, Index, PseudoCursorType, Schema, Table, Trigger},
     translate::{
         collate::CollationSeq,
-        emitter::{MaterializedColumnRef, TransactionMode},
+        emitter::{MaterializedColumnRef, Resolver, TransactionMode},
         plan::{ColumnMask, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
@@ -409,13 +409,8 @@ pub struct ProgramBuilder {
     /// `union_value()` constructs a *new* value — the SQL syntax doesn't reference
     /// the target column, so the type must come from the INSERT/UPDATE/UPSERT context.
     ///
-    /// This follows the same save/restore pattern as `id_register_overrides`
-    /// (ENCODE context).
-    /// Callers must save with `.take()`, set the new value, translate the expression,
-    /// then restore the saved value. For nested unions (union-in-union), the
-    /// `UnionValueFunc` handler in expr.rs saves/restores this to the inner union
-    /// type before translating the value argument.
-    pub(crate) target_union_type: Option<Arc<crate::schema::TypeDef>>,
+    /// Only [Self::with_target_union_type] changes it.
+    target_union_type: Option<Arc<crate::schema::TypeDef>>,
     /// Whether the schema this program was translated against has any
     /// materialized views at all, set once by `epilogue()`. A schema change
     /// bumps the schema cookie, which forces a reprepare (see
@@ -1041,6 +1036,32 @@ impl ProgramBuilder {
         // pop
         self.views_being_expanded.pop();
 
+        result
+    }
+
+    /// The union type that `union_value()` resolves its tags against.
+    pub(crate) fn target_union_type(&self) -> Option<&Arc<crate::schema::TypeDef>> {
+        self.target_union_type.as_ref()
+    }
+
+    /// Runs `f` while `union_value()` resolves its tags against the type named
+    /// `type_name` in `schema`. If that type is not a union type, `union_value()`
+    /// fails in `f`. After `f`, also when `f` fails, the earlier type applies
+    /// again, because a nested `union_value()` is in an expression that can
+    /// still use the outer type.
+    pub(crate) fn with_target_union_type<T>(
+        &mut self,
+        schema: &Schema,
+        type_name: &str,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let union_type = schema
+            .get_type_def_unchecked(type_name)
+            .filter(|td| td.is_union())
+            .cloned();
+        let earlier = std::mem::replace(&mut self.target_union_type, union_type);
+        let result = f(self);
+        self.target_union_type = earlier;
         result
     }
 
@@ -2472,17 +2493,20 @@ impl ProgramBuilder {
         self.write_databases.set(crate::MAIN_DB_ID)
     }
 
-    /// Begin a write operation on a specific database (for attached databases).
+    /// Starts a write on `database_id`. Returns the schema cookie of the database
+    /// at prepare time. The `Transaction` instruction of the epilogue compares
+    /// this cookie with the cookie in the database file.
     pub fn begin_write_on_database(
         &mut self,
         database_id: usize,
-        schema_cookie: u32,
-    ) -> Result<(), alloc::TryReserveError> {
+        resolver: &Resolver,
+    ) -> Result<u32, alloc::TryReserveError> {
+        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         self.txn_mode = TransactionMode::Write;
         self.write_databases.set(database_id)?;
         self.write_database_cookies
             .insert(database_id, schema_cookie);
-        Ok(())
+        Ok(schema_cookie)
     }
 
     pub fn begin_read_operation(&mut self) -> Result<(), alloc::TryReserveError> {
@@ -2493,21 +2517,23 @@ impl ProgramBuilder {
         self.read_databases.set(crate::MAIN_DB_ID)
     }
 
-    /// Begin a read operation on a specific attached database.
-    /// This ensures a Transaction instruction is emitted for the attached pager
-    /// so that a WAL read lock is acquired.
+    /// Starts a read on `database_id`. The epilogue then emits a `Transaction`
+    /// instruction for the pager of this database, so that the read gets a WAL
+    /// read lock. Returns the schema cookie of the database at prepare time,
+    /// which that instruction compares with the cookie in the database file.
     pub fn begin_read_on_database(
         &mut self,
         database_id: usize,
-        schema_cookie: u32,
-    ) -> Result<(), alloc::TryReserveError> {
+        resolver: &Resolver,
+    ) -> Result<u32, alloc::TryReserveError> {
+        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         if matches!(self.txn_mode, TransactionMode::None) {
             self.txn_mode = TransactionMode::Read;
         }
         self.read_databases.set(database_id)?;
         self.read_database_cookies
             .insert(database_id, schema_cookie);
-        Ok(())
+        Ok(schema_cookie)
     }
 
     pub const fn begin_concurrent_operation(&mut self) {

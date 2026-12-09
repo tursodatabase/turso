@@ -2001,7 +2001,7 @@ fn translate_function_call_expr(
                     // union_value('tag', val): resolve the tag against the
                     // target column's union type. The target is set by
                     // INSERT/UPDATE/UPSERT before translating the value.
-                    let Some(ref union_td) = program.target_union_type else {
+                    let Some(union_td) = program.target_union_type().cloned() else {
                         return Err(crate::LimboError::ParseError(
                                     "union_value() can only be used in INSERT/UPDATE targeting a union-typed column".to_string()
                                 ));
@@ -2013,21 +2013,23 @@ fn translate_function_call_expr(
                             union_td.display_name()
                         )));
                     };
-                    // If the variant's type is itself a union, set
-                    // target_union_type so nested union_value() resolves
-                    // against the inner union type, not the outer one.
-                    let inner_union_td = resolver
-                        .schema()
-                        .get_type_def_unchecked(&variant.type_name)
-                        .filter(|td| td.is_union())
-                        .cloned();
-                    let prev = program.target_union_type.take();
-                    program.target_union_type = inner_union_td;
+                    // If the variant's type is itself a union, a nested
+                    // union_value() resolves against the inner union type,
+                    // not the outer one.
                     let value_reg = program.alloc_register();
-                    let result =
-                        translate_expr(program, referenced_tables, &args[1], value_reg, resolver);
-                    program.target_union_type = prev;
-                    result?;
+                    program.with_target_union_type(
+                        resolver.schema(),
+                        &variant.type_name,
+                        |program| {
+                            translate_expr(
+                                program,
+                                referenced_tables,
+                                &args[1],
+                                value_reg,
+                                resolver,
+                            )
+                        },
+                    )?;
                     program.emit_insn(Insn::UnionPack {
                         tag_index,
                         value_reg,

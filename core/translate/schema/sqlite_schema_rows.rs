@@ -623,8 +623,8 @@ fn emit_delete_temp_triggers_on_table(
         });
 
         if !trigger_names_to_drop.is_empty() {
-            let temp_schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
-            program.begin_write_on_database(crate::TEMP_DB_ID, temp_schema_cookie)?;
+            let temp_schema_cookie =
+                program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?;
             let temp_cursor = open_sqlite_schema_for_write(program, resolver, crate::TEMP_DB_ID);
             // Hoist the literal trigger names + `"trigger"` type
             // string into constant registers before the loop.

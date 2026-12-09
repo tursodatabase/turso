@@ -320,16 +320,14 @@ pub fn translate_pragma(
     match mode {
         TransactionMode::None => {}
         TransactionMode::Read => {
-            let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-            program.begin_read_on_database(database_id, schema_cookie)?;
+            program.begin_read_on_database(database_id, resolver)?;
             program.begin_read_operation()?;
         }
         TransactionMode::Write => {
             if query_only {
                 bail_parse_error!("Cannot execute write statement in query_only mode")
             }
-            let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-            program.begin_write_on_database(database_id, schema_cookie)?;
+            program.begin_write_on_database(database_id, resolver)?;
             program.begin_write_operation()?;
         }
         TransactionMode::Concurrent => {

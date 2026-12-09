@@ -775,22 +775,11 @@ fn emit_trigger_program_call(
     // must acquire any attached/temp database transactions the trigger body needs
     // before OP_Program enters the subprogram.
     for db_id in &subprogram_prepared.write_databases {
-        if db_id == crate::MAIN_DB_ID {
-            program.begin_write_operation()?;
-        } else {
-            let schema_cookie = resolver.with_schema(db_id, |s| s.schema_version);
-            program.begin_write_on_database(db_id, schema_cookie)?;
-        }
+        program.begin_write_on_database(db_id, resolver)?;
     }
     for db_id in &subprogram_prepared.read_databases {
-        if subprogram_prepared.write_databases.get(db_id) {
-            continue;
-        }
-        if db_id == crate::MAIN_DB_ID {
-            program.begin_read_operation()?;
-        } else {
-            let schema_cookie = resolver.with_schema(db_id, |s| s.schema_version);
-            program.begin_read_on_database(db_id, schema_cookie)?;
+        if !subprogram_prepared.write_databases.get(db_id) {
+            program.begin_read_on_database(db_id, resolver)?;
         }
     }
 

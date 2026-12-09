@@ -854,17 +854,6 @@ fn emit_update_column_values<'a>(
 
                     program.emit_null(target_reg, None);
                 } else {
-                    // Save/restore target_union_type so union_value() resolves tags
-                    // against this column's union type. See ProgramBuilder::target_union_type.
-                    let union_td = t_ctx
-                        .resolver
-                        .schema()
-                        .get_type_def_unchecked(&table_column.ty_str)
-                        .filter(|td| td.is_union())
-                        .cloned();
-                    let prev_union = program.target_union_type.take();
-                    program.target_union_type = union_td;
-
                     // Columns with custom type encode must not have their
                     // SET expressions hoisted as constants. See the doc
                     // comment on NoConstantOptReason::CustomTypeEncode.
@@ -875,35 +864,39 @@ fn emit_update_column_values<'a>(
                         .ok()
                         .flatten()
                         .is_some_and(|r| r.has_encode_or_coerce());
-                    let translate_result = if has_custom_encode {
-                        translate_expr_no_constant_opt(
-                            program,
-                            Some(table_references),
-                            expr,
-                            target_reg,
-                            &t_ctx.resolver,
-                            NoConstantOptReason::CustomTypeEncode,
-                        )
-                    } else if columns_modified_by_triggers.get(idx) {
-                        translate_expr_no_constant_opt(
-                            program,
-                            Some(table_references),
-                            expr,
-                            target_reg,
-                            &t_ctx.resolver,
-                            NoConstantOptReason::TriggerAssignment,
-                        )
-                    } else {
-                        translate_expr(
-                            program,
-                            Some(table_references),
-                            expr,
-                            target_reg,
-                            &t_ctx.resolver,
-                        )
-                    };
-                    program.target_union_type = prev_union;
-                    translate_result?;
+                    program.with_target_union_type(
+                        t_ctx.resolver.schema(),
+                        &table_column.ty_str,
+                        |program| {
+                            if has_custom_encode {
+                                translate_expr_no_constant_opt(
+                                    program,
+                                    Some(table_references),
+                                    expr,
+                                    target_reg,
+                                    &t_ctx.resolver,
+                                    NoConstantOptReason::CustomTypeEncode,
+                                )
+                            } else if columns_modified_by_triggers.get(idx) {
+                                translate_expr_no_constant_opt(
+                                    program,
+                                    Some(table_references),
+                                    expr,
+                                    target_reg,
+                                    &t_ctx.resolver,
+                                    NoConstantOptReason::TriggerAssignment,
+                                )
+                            } else {
+                                translate_expr(
+                                    program,
+                                    Some(table_references),
+                                    expr,
+                                    target_reg,
+                                    &t_ctx.resolver,
+                                )
+                            }
+                        },
+                    )?;
                     if table_column.notnull() && !skip_notnull_checks {
                         emit_notnull_constraint_check(
                             program,

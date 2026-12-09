@@ -661,27 +661,18 @@ pub fn emit_upsert(
                     new_rowid_reg = Some(r);
                     continue;
                 }
-                // Save/restore target_union_type so union_value() resolves tags
-                // against this column's union type. See ProgramBuilder::target_union_type.
                 let col = &table.columns()[*col_idx];
-                let union_td = resolver
-                    .schema()
-                    .get_type_def_unchecked(&col.ty_str)
-                    .filter(|td| td.is_union())
-                    .cloned();
-                let prev_union = program.target_union_type.take();
-                program.target_union_type = union_td;
                 let set_value_reg = layout.to_register(new_start, *col_idx);
-                let translate_result = translate_expr_no_constant_opt(
-                    program,
-                    Some(&do_update.tables),
-                    expr,
-                    set_value_reg,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                );
-                program.target_union_type = prev_union;
-                translate_result?;
+                program.with_target_union_type(resolver.schema(), &col.ty_str, |program| {
+                    translate_expr_no_constant_opt(
+                        program,
+                        Some(&do_update.tables),
+                        expr,
+                        set_value_reg,
+                        resolver,
+                        NoConstantOptReason::RegisterReuse,
+                    )
+                })?;
                 // A key is checked here in every dialect: the rowid is read from this
                 // register right below, and a NULL must fail as a NULL.
                 if !defers_notnull_checks || col.is_rowid_alias() {

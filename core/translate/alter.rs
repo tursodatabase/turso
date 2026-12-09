@@ -545,8 +545,7 @@ pub fn translate_alter_table(
     }
     let namespace = resolver.resolve_existing_table(&qualified_name)?;
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
     let table_name = qualified_name.name.as_str();
     let mangled_table_name = resolver.mangle_name(
@@ -1327,9 +1326,7 @@ pub fn translate_alter_table(
             }
 
             let temp_schema_version = if !temp_triggers_to_rewrite.is_empty() {
-                let schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
-                program.begin_write_on_database(crate::TEMP_DB_ID, schema_cookie)?;
-                Some(schema_cookie)
+                Some(program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?)
             } else {
                 None
             };
@@ -1815,9 +1812,7 @@ pub fn translate_alter_table(
                     .iter()
                     .any(|view| view.namespace.database_id == crate::TEMP_DB_ID);
             let temp_schema_version = if has_temp_rewrites {
-                let schema_cookie = resolver.with_schema(crate::TEMP_DB_ID, |s| s.schema_version);
-                program.begin_write_on_database(crate::TEMP_DB_ID, schema_cookie)?;
-                Some(schema_cookie)
+                Some(program.begin_write_on_database(crate::TEMP_DB_ID, resolver)?)
             } else {
                 None
             };
@@ -2525,8 +2520,7 @@ fn translate_alter_owner(
         owner: &owner,
     };
 
-    let schema_cookie = resolver.with_schema(crate::MAIN_DB_ID, |s| s.schema_version);
-    program.begin_write_on_database(crate::MAIN_DB_ID, schema_cookie)?;
+    program.begin_write_on_database(crate::MAIN_DB_ID, resolver)?;
     let cmd_context = CmdContext::new(connection, resolver, namespace.database_id);
     resolver
         .catalog
