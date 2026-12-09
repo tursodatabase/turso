@@ -398,7 +398,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         ast::Expr::Binary(lhs, op, rhs) => {
             let name = comparison_symbol(op)
                 .or_else(|| binary_symbol(op))
-                .or_else(|| distinct_from_symbol(op, rhs));
+                .or_else(|| distinct_from_symbol(op));
             let Some(name) = name else {
                 return (vec![lhs.as_mut(), rhs.as_mut()], Vec::new());
             };
@@ -549,6 +549,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::TypedCall { .. }
         | ast::Expr::Id(_)
         | ast::Expr::IsNull(_)
+        | ast::Expr::BooleanTest { .. }
         | ast::Expr::Like { .. }
         | ast::Expr::Literal(_)
         | ast::Expr::TypedConst { .. }
@@ -617,12 +618,9 @@ fn comparison_symbol(op: &ast::Operator) -> Option<&'static str> {
     })
 }
 
-/// `=` for `IS` and `IS NOT`, which is how `IS [NOT] DISTINCT FROM` reads. A
-/// truth test such as `x IS TRUE` compares nothing, so no operator is chosen.
-fn distinct_from_symbol(op: &ast::Operator, rhs: &ast::Expr) -> Option<&'static str> {
-    let is_distinct_from =
-        matches!(op, ast::Operator::Is | ast::Operator::IsNot) && truth_test_rhs(rhs).is_none();
-    is_distinct_from.then_some("=")
+/// `=` for `IS` and `IS NOT`, which is how `IS [NOT] DISTINCT FROM` reads.
+fn distinct_from_symbol(op: &ast::Operator) -> Option<&'static str> {
+    matches!(op, ast::Operator::Is | ast::Operator::IsNot).then_some("=")
 }
 
 /// Whether `expr` is a hidden column, such as the argument of a table

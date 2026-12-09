@@ -1123,7 +1123,27 @@ impl WriteSql for Expr {
             }
             Self::IsNull(sub_expr) => {
                 sub_expr.write_sql(s, context)?;
-                s.keyword("ISNULL")
+                s.keyword("IS")?;
+                s.keyword("NULL")
+            }
+            Self::BooleanTest { expr, not, value } => {
+                expr.write_sql(s, context)?;
+                s.keyword("IS")?;
+                if *not {
+                    s.keyword("NOT")?;
+                }
+                // FIXME(pg-stored-sql): the SQL of a view, an index and a
+                // table that ALTER rebuilds is stored as SQLite text, also in
+                // the PostgreSQL frontend, and the SQLite parser has no
+                // UNKNOWN. UNKNOWN is the NULL boolean, so `x IS UNKNOWN` is
+                // written as `x IS NULL`, which reads back as a null test.
+                // When the PostgreSQL frontend stores PostgreSQL text, this
+                // writes UNKNOWN.
+                s.keyword(match value {
+                    TruthValue::True => "TRUE",
+                    TruthValue::False => "FALSE",
+                    TruthValue::Unknown => "NULL",
+                })
             }
             Self::Like {
                 lhs,
@@ -1156,7 +1176,9 @@ impl WriteSql for Expr {
             Self::Name(name) => name.write_sql(s, context),
             Self::NotNull(sub_expr) => {
                 sub_expr.write_sql(s, context)?;
-                s.keyword("NOTNULL")
+                s.keyword("IS")?;
+                s.keyword("NOT")?;
+                s.keyword("NULL")
             }
             Self::Parenthesized(exprs) => {
                 s.punct("(")?;

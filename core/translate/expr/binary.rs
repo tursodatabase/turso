@@ -515,6 +515,7 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::InSelect { .. }
         | Expr::InTable { .. }
         | Expr::IsNull(_)
+        | Expr::BooleanTest { .. }
         | Expr::Like { .. }
         | Expr::Literal(_)
         | Expr::TypedConst { .. }

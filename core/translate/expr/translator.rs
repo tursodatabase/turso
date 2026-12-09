@@ -189,6 +189,9 @@ fn translate_expr_by_kind(
     resolver: &Resolver,
 ) -> Result<usize> {
     match expr {
+        ast::Expr::IsNull(_) | ast::Expr::NotNull(_) | ast::Expr::BooleanTest { .. } => {
+            translate_test_expr(program, referenced_tables, expr, target_register, resolver)
+        }
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
@@ -256,9 +259,6 @@ fn translate_expr_by_kind(
         ast::Expr::InTable { .. } => {
             crate::bail_parse_error!("Table expression is not supported in this position")
         }
-        ast::Expr::IsNull(_) => {
-            translate_is_null_expr(program, referenced_tables, expr, target_register, resolver)
-        }
         ast::Expr::Like { .. } => {
             translate_like_expr(program, referenced_tables, expr, target_register, resolver)
         }
@@ -289,9 +289,6 @@ fn translate_expr_by_kind(
         ),
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")
-        }
-        ast::Expr::NotNull(_) => {
-            translate_not_null_expr(program, referenced_tables, expr, target_register, resolver)
         }
         ast::Expr::Parenthesized(_) => translate_parenthesized_expr(
             program,
@@ -661,22 +658,6 @@ fn translate_binary_expr(
     let ast::Expr::Binary(e1, op, e2) = expr else {
         unreachable!("translate_binary_expr expects Expr::Binary");
     };
-    // Handle IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE specially.
-    // These use truth semantics (only non-zero numbers are truthy) rather than equality.
-    if matches!(op, ast::Operator::Is | ast::Operator::IsNot) {
-        if let Some(is_true_literal) = truth_test_rhs(e2) {
-            return translate_truth_test_expr(
-                program,
-                referenced_tables,
-                e1,
-                *op == ast::Operator::IsNot,
-                is_true_literal,
-                target_register,
-                resolver,
-            );
-        }
-    }
-
     if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
     {
         if result_reg != target_register {
@@ -699,29 +680,6 @@ fn translate_binary_expr(
         resolver,
         BinaryEmitMode::Value,
     )?;
-    Ok(target_register)
-}
-
-#[inline(never)]
-fn translate_truth_test_expr(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    operand: &ast::Expr,
-    is_not: bool,
-    is_true_literal: bool,
-    target_register: usize,
-    resolver: &Resolver,
-) -> Result<usize> {
-    let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, operand, reg, resolver)?;
-    // For NULL: IS variants return 0, IS NOT variants return 1
-    // For non-NULL: IS TRUE/IS NOT FALSE return truthy, IS FALSE/IS NOT TRUE return !truthy
-    program.emit_insn(Insn::IsTrue {
-        reg,
-        dest: target_register,
-        null_value: is_not,
-        invert: is_not == is_true_literal,
-    });
     Ok(target_register)
 }
 
@@ -2875,33 +2833,75 @@ fn translate_in_list_expr(
     Ok(result_reg)
 }
 
+/// A null test (`x IS [NOT] NULL`, `x IS [NOT] UNKNOWN`) or a truth test
+/// (`x IS [NOT] TRUE`, `x IS [NOT] FALSE`).
 #[inline(never)]
-fn translate_is_null_expr(
+fn translate_test_expr(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     expr: &ast::Expr,
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let ast::Expr::IsNull(expr) = expr else {
-        unreachable!("translate_is_null_expr expects Expr::IsNull");
+    let Some((operand, is_null)) = null_test(expr) else {
+        let (operand, not, is_true_literal) =
+            truth_test(expr).expect("a test that is not a null test is a truth test");
+        return translate_truth_test_expr(
+            program,
+            referenced_tables,
+            operand,
+            not,
+            is_true_literal,
+            target_register,
+            resolver,
+        );
     };
     let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, expr, reg, resolver)?;
+    translate_expr(program, referenced_tables, operand, reg, resolver)?;
     program.emit_insn(Insn::Integer {
         value: 1,
         dest: target_register,
     });
     let label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: label,
+    program.emit_insn(if is_null {
+        Insn::IsNull {
+            reg,
+            target_pc: label,
+        }
+    } else {
+        Insn::NotNull {
+            reg,
+            target_pc: label,
+        }
     });
     program.emit_insn(Insn::Integer {
         value: 0,
         dest: target_register,
     });
     program.preassign_label_to_next_insn(label);
+    Ok(target_register)
+}
+
+#[inline(never)]
+fn translate_truth_test_expr(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    operand: &ast::Expr,
+    is_not: bool,
+    is_true_literal: bool,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let reg = program.alloc_register();
+    translate_expr(program, referenced_tables, operand, reg, resolver)?;
+    // For NULL: IS variants return 0, IS NOT variants return 1
+    // For non-NULL: IS TRUE/IS NOT FALSE return truthy, IS FALSE/IS NOT TRUE return !truthy
+    program.emit_insn(Insn::IsTrue {
+        reg,
+        dest: target_register,
+        null_value: is_not,
+        invert: is_not == is_true_literal,
+    });
     Ok(target_register)
 }
 
@@ -2928,36 +2928,6 @@ fn translate_like_expr(
             dest: target_register,
         });
     }
-    Ok(target_register)
-}
-
-#[inline(never)]
-fn translate_not_null_expr(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    expr: &ast::Expr,
-    target_register: usize,
-    resolver: &Resolver,
-) -> Result<usize> {
-    let ast::Expr::NotNull(expr) = expr else {
-        unreachable!("translate_not_null_expr expects Expr::NotNull");
-    };
-    let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, expr, reg, resolver)?;
-    program.emit_insn(Insn::Integer {
-        value: 1,
-        dest: target_register,
-    });
-    let label = program.allocate_label();
-    program.emit_insn(Insn::NotNull {
-        reg,
-        target_pc: label,
-    });
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: target_register,
-    });
-    program.preassign_label_to_next_insn(label);
     Ok(target_register)
 }
 

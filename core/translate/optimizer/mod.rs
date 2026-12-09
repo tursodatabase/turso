@@ -1051,6 +1051,7 @@ fn wrapper_reads_only_aggregate(result_expr: &Expr, aggregate: &Expr) -> Result<
                     | Expr::InList { .. }
                     | Expr::IsNull(..)
                     | Expr::NotNull(..)
+                    | Expr::BooleanTest { .. }
                     | Expr::Like { .. }
             )
         {
@@ -4334,7 +4335,7 @@ impl Optimizable for ast::Expr {
             }
             Expr::InSelect { .. } => false,
             Expr::InTable { .. } => false,
-            Expr::IsNull(..) => true,
+            Expr::IsNull(..) | Expr::BooleanTest { .. } => true,
             Expr::Like {
                 op: ast::LikeOperator::Regexp,
                 ..
@@ -4466,7 +4467,7 @@ impl Optimizable for ast::Expr {
                 false // might be constant, too annoying to check subqueries etc. implement later
             }
             Expr::InTable { .. } => false,
-            Expr::IsNull(expr) => expr.is_constant(resolver),
+            Expr::IsNull(expr) | Expr::BooleanTest { expr, .. } => expr.is_constant(resolver),
             Expr::Like {
                 lhs, rhs, escape, ..
             } => {
