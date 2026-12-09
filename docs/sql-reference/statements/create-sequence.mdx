@@ -238,10 +238,13 @@ each get a fresh value, and matches PostgreSQL's "burnt value" semantics for
 this case. If another connection changes the sequence while the inner
 transaction runs, the inner transaction gets a write-write conflict, at a write
 or at its commit. It then starts again, up to a bounded number of retries, and
-the outer transaction continues. A conflict at a write does not start it again
-if another connection changed the schema after the outer transaction started,
-for example with `DROP TABLE` or `ALTER TABLE ... RENAME`: the statement fails
-with the conflict and the outer transaction rolls back. For autocommit, `BEGIN`, `BEGIN IMMEDIATE`,
+the outer transaction continues. If another connection changed the schema
+after the outer transaction started, for example with `DROP TABLE` or
+`ALTER TABLE ... RENAME`, an `INSERT`, `UPDATE` or `DELETE` that needs a value
+fails with a schema conflict before the inner transaction writes, and the outer
+transaction rolls back. The outer transaction could not commit anyway. A
+read-only outer transaction, such as one that only runs `SELECT nextval(..)`,
+continues. For autocommit, `BEGIN`, `BEGIN IMMEDIATE`,
 and `BEGIN DEFERRED`, the outer holds the exclusive lock and the inner write
 runs inline — under those modes a `ROLLBACK` un-burns the value (SQLite-like).
 

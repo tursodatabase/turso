@@ -14803,7 +14803,7 @@ pub(crate) const SEQUENCE_INNER_TX_RETRY_BUDGET: u32 = 100;
 /// cross-process), so any value emitted-then-rolled-back was never
 /// observed by a live reader; re-emission after rollback is acceptable.
 pub fn op_sequence_begin_inner_tx(
-    _program: &Program,
+    program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
@@ -14880,6 +14880,23 @@ pub fn op_sequence_begin_inner_tx(
         retry_pc: state.pc,
         cursors: Vec::new(),
     });
+    // The statement was compiled for the schema of the outer tx. If another
+    // connection changed the schema after the outer tx started, for example
+    // renamed or dropped the AUTOINCREMENT table, the inner tx would write the
+    // sequence under the old name and commit it on its own. A statement that
+    // changes rows makes the outer tx unable to commit after a schema change
+    // (its commit fails with SchemaConflict), so fail before the inner tx
+    // writes. The error path rolls back the inner tx and the outer tx. A
+    // read-only outer tx, as for `SELECT nextval(..)`, can still commit, so
+    // it continues.
+    if program.change_cnt_on {
+        if let Some((outer_id, _)) = outer_tx {
+            let cookie = |tx_id| mv_store.with_header(|h| h.schema_cookie.get(), Some(&tx_id));
+            if cookie(outer_id)? != cookie(inner_tx_id)? {
+                return Err(LimboError::SchemaConflict.into());
+            }
+        }
+    }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
 }

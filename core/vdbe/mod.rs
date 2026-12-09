@@ -3517,9 +3517,9 @@ impl Program {
     /// same after a conflict at the commit of the inner tx, and both use one
     /// retry budget.
     ///
-    /// Returns false if there is no pending inner tx, the retry budget is used
-    /// up, or the schema changed after the outer tx started. The statement
-    /// then fails, and `abort` rolls back the outer tx too, as before.
+    /// Returns false if there is no pending inner tx or the retry budget is
+    /// used up. The statement then fails, and `abort` rolls back the outer tx
+    /// too, as before.
     #[cold]
     #[inline(never)]
     fn retry_sequence_inner_tx(
@@ -3541,18 +3541,6 @@ impl Program {
         let mv_store = connection
             .mv_store_for_db(db)
             .expect("a sequence inner tx exists only in MVCC mode");
-        // The statement was compiled for the schema of the outer tx. After a
-        // schema change, for example a DROP TABLE or a rename of the table, a
-        // new inner tx would commit a sequence value under the old name. The
-        // outer tx cannot commit anyway: its commit fails with SchemaConflict.
-        let outer_schema_cookie = saved_outer.and_then(|(outer_tx_id, _)| {
-            mv_store
-                .with_header(|header| header.schema_cookie.get(), Some(&outer_tx_id))
-                .ok()
-        });
-        if outer_schema_cookie.is_none() || outer_schema_cookie != mv_store.global_schema_cookie() {
-            return false;
-        }
         turso_assert!(
             connection.get_mv_tx_for_db(db).map(|(tx_id, _)| tx_id) == Some(pending.inner_tx_id),
             "a pending sequence inner tx must be the current tx of the connection"
