@@ -5,6 +5,7 @@
 //! a space.
 
 use super::format_parser::{self, index_seq_search};
+use super::ordinal::ordinal_suffix;
 use crate::error::sqlstate_error;
 use crate::functions::{
     pg_scalar_function, pg_stored_value_function, resolved_function, to_char_arguments,
@@ -14,10 +15,7 @@ use turso_core::{
     numeric_function, stored_numeric_text, Numeric, NumericFunction, OpenOptions, Register, Result,
     Value,
 };
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_INVALID_TEXT_REPRESENTATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-    SQLSTATE_SYNTAX_ERROR,
-};
+use turso_pg_parser::sqlstate::{SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_SYNTAX_ERROR};
 
 const F_DECIMAL: u32 = 1 << 1;
 const F_LDECIMAL: u32 = 1 << 2;
@@ -876,33 +874,6 @@ impl Processor {
         }
         self.num_curr += 1;
     }
-}
-
-/// `get_th`: `ST`, `ND`, `RD` or `TH` for the digits of `number`.
-fn ordinal_suffix(number: &[u8], upper: bool) -> Result<&'static str> {
-    let last = number.last().copied().unwrap_or(0);
-    if !last.is_ascii_digit() {
-        return Err(sqlstate_error(
-            SQLSTATE_INVALID_TEXT_REPRESENTATION,
-            format!("\"{}\" is not a number", String::from_utf8_lossy(number)),
-            None,
-        ));
-    }
-    let last = if number.len() > 1 && number[number.len() - 2] == b'1' {
-        0
-    } else {
-        last
-    };
-    Ok(match (last, upper) {
-        (b'1', true) => "ST",
-        (b'1', false) => "st",
-        (b'2', true) => "ND",
-        (b'2', false) => "nd",
-        (b'3', true) => "RD",
-        (b'3', false) => "rd",
-        (_, true) => "TH",
-        (_, false) => "th",
-    })
 }
 
 /// `get_last_relevant_decnum`: the position of the last digit after the

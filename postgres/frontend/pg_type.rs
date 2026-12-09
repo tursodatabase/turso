@@ -28,6 +28,7 @@ mod numeric_operators;
 mod oid;
 mod oid_alias;
 mod operator_function;
+mod ordinal;
 mod pseudo;
 mod regclass;
 mod regtype;
