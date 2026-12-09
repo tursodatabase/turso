@@ -1416,6 +1416,99 @@ expect {
     4|
 }
 
+# An IN in the ON clause of a LEFT JOIN is a key column of the seek.
+@setup in_key_join
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-left-join-on-clause {
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (1, 2);
+}
+expect {
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING COVERING INDEX li_ab (a=? AND b=?) LEFT-JOIN
+}
+
+# An IN subquery in the ON clause of a LEFT JOIN is a key column of the seek.
+@setup in_key_join
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-left-join-on-clause-subquery {
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (SELECT v FROM lk);
+}
+expect {
+    1|0|0|LIST SUBQUERY 1
+    4|1|0|SCAN lk
+    11|0|0|SCAN lo
+    12|0|0|SEARCH li USING COVERING INDEX li_ab (a=? AND b=?) LEFT-JOIN
+}
+
+# Two IN columns in the ON clause of a LEFT JOIN, and a second LEFT JOIN.
+@setup in_key_join
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-left-join-two-in-columns {
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a IN (1, 2) AND li.b IN (1, 3);
+    EXPLAIN QUERY PLAN SELECT lo.id, li.id, l2.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (1, 2) LEFT JOIN li AS l2 ON l2.a = li.b AND l2.b IN (2, 3);
+}
+expect {
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING COVERING INDEX li_ab (a=? AND b=?) LEFT-JOIN
+    1|0|0|SCAN lo
+    2|0|0|SEARCH li USING COVERING INDEX li_ab (a=? AND b=?) LEFT-JOIN
+    3|0|0|SEARCH l2 USING COVERING INDEX li_ab (a=? AND b=?) LEFT-JOIN
+}
+
+# An outer row with no match gets one row of NULL values, after all of the IN values.
+@setup in_key_join
+test in-key-left-join-null-row-after-in-values {
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a IN (1, 2, NULL) AND li.b IN (lo.k, 3) ORDER BY lo.id, li.id;
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (SELECT v FROM lk) WHERE li.id IS NULL OR li.b > 1 ORDER BY lo.id, li.id;
+    SELECT lo.id, count(li.id) FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN () GROUP BY lo.id ORDER BY lo.id;
+}
+expect {
+    1|10
+    1|12
+    1|13
+    1|16
+    2|11
+    2|12
+    2|13
+    3|12
+    3|13
+    4|12
+    4|13
+    1|12
+    2|13
+    3|
+    4|
+    1|0
+    2|0
+    3|0
+    4|0
+}
+
+# LEFT JOIN with IN keys, with a backward scan and with a second LEFT JOIN.
+# SQLite 3.50.4 and 3.54.0 give an extra row 3|14|1 for the first query, but
+# lo.k is NULL in row 3, so no li row can match. SQLite 3.55.0 gives these rows.
+@setup in_key_join
+@skip-if sqlite "SQLite before 3.55 gives an extra row 3|14|1 for a NULL join key"
+test in-key-left-join-desc-and-nested {
+    SELECT lo.id, li.id, li.b FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (3, 1) ORDER BY lo.id DESC, li.b DESC;
+    SELECT lo.id, li.id, l2.id FROM lo LEFT JOIN li ON li.a = lo.k AND li.b IN (1, 2) LEFT JOIN li AS l2 ON l2.a = li.b AND l2.b IN (2, 3) ORDER BY lo.id, li.id, l2.id;
+}
+expect {
+    4||
+    3||
+    2|13|3
+    2|16|1
+    1|12|3
+    1|10|1
+    1|10|11
+    1|10|12
+    1|11|13
+    2|16|11
+    2|16|12
+    3||
+    4||
+}
+
 # UPDATE of rows found with an IN key.
 @setup in_key_dml
 test in-key-update {
@@ -1872,4 +1965,22 @@ expect {
     r|c2|d9
     r|c1|d8
     p|c4|d3
+}
+
+# The first IN of the key has no values. The NULL row of the LEFT JOIN still
+# steps the cursor of each IN column, so each cursor is open before the loops.
+@setup in_key_join
+test in-key-left-join-empty-first-in {
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a IN (SELECT k FROM lo WHERE k > 100) AND li.b IN (2, 3) ORDER BY lo.id;
+    SELECT lo.id, li.id FROM lo LEFT JOIN li ON li.a IN (SELECT k FROM lo WHERE k < 3) AND li.b IN (SELECT k FROM lo WHERE k > 100) ORDER BY lo.id;
+}
+expect {
+    1|
+    2|
+    3|
+    4|
+    1|
+    2|
+    3|
+    4|
 }
