@@ -4182,6 +4182,16 @@ impl SeekOp {
     }
 }
 
+/// Why a cursor seeks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeekPurpose {
+    /// The statement reads from the position of the seek.
+    Read,
+    /// The seek positions the cursor for a write, such as the seek of IdxDelete, so it is
+    /// not a read of the transaction.
+    Write,
+}
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum SeekKey<'a> {
     TableRowId(i64),
