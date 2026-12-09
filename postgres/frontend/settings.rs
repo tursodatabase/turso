@@ -14,7 +14,8 @@ pub(crate) enum SettingScope {
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
     prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
-    /// The transaction state of the session. A SET of `transaction_isolation` needs it.
+    /// The transaction state of the session. SET and SHOW of `transaction_isolation`
+    /// need it.
     tx: Arc<crate::statement::PgTxState>,
 }
 
@@ -472,12 +473,13 @@ impl ConfigParameter {
             Self::DefaultTransactionIsolation => {
                 pg_isolation_name(conn.default_transaction_isolation()).to_owned()
             }
-            // A PostgreSQL statement outside a transaction block runs at the default level.
-            Self::TransactionIsolation if conn.get_auto_commit() => {
-                pg_isolation_name(conn.default_transaction_isolation()).to_owned()
-            }
             Self::TransactionIsolation => {
-                pg_isolation_name(conn.transaction_isolation()).to_owned()
+                let level = match conn.context::<PgSessionState>() {
+                    Some(state) => crate::session::transaction_isolation(conn, &state.tx),
+                    None if conn.get_auto_commit() => conn.default_transaction_isolation(),
+                    None => conn.transaction_isolation(),
+                };
+                pg_isolation_name(level).to_owned()
             }
             Self::Fixed(parameter) => parameter.value.to_owned(),
         }

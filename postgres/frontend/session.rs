@@ -293,18 +293,47 @@ impl PgConnection {
     pub fn query_runner<'a>(&'a self, sql: &'a [u8]) -> PgQueryRunner<'a> {
         PgQueryRunner::new(&self.inner, sql)
     }
+
+    /// Marks the statements that run until the result is dropped as the statements
+    /// of one batch.
+    pub fn start_query_batch(&self) -> QueryBatch {
+        QueryBatch::start(&self.inner)
+    }
+}
+
+/// The statements of one simple query, or of the extended-protocol messages up to
+/// Sync. PostgreSQL runs the statements of a batch outside a transaction block in
+/// one implicit transaction. The batch ends when this value is dropped.
+pub struct QueryBatch(Option<Arc<PgTxState>>);
+
+impl QueryBatch {
+    /// A batch inside another one is part of it, and does not end it.
+    fn start(conn: &PgConnectionInner) -> Self {
+        let level = conn.conn.transaction_isolation();
+        Self(conn.tx.batch_started(level).then(|| Arc::clone(&conn.tx)))
+    }
+}
+
+impl Drop for QueryBatch {
+    fn drop(&mut self) {
+        if let Some(tx) = &self.0 {
+            tx.batch_ended();
+        }
+    }
 }
 
 pub struct PgQueryRunner<'a> {
     conn: &'a Arc<PgConnectionInner>,
     stmts: Vec<String>,
     index: usize,
+    _batch: QueryBatch,
 }
 
 impl<'a> PgQueryRunner<'a> {
     fn new(conn: &'a Arc<PgConnectionInner>, sql: &'a [u8]) -> Self {
         let sql = str::from_utf8(sql).unwrap_or("");
         Self {
+            _batch: QueryBatch::start(conn),
             conn,
             stmts: split_statements(sql)
                 .unwrap_or_else(|_| vec![sql.trim().to_string()])
@@ -444,6 +473,19 @@ fn prepare_statement_inner(
     let conn = Arc::clone(&pg_conn.conn);
     let tx = Arc::clone(&pg_conn.tx);
     let role = tx_role(translated.cmd.stmt());
+    // FIXME(pg-implicit-tx): In PostgreSQL the BEGIN joins the implicit transaction of
+    // the batch, fails at its level check, and leaves no transaction open. Turso
+    // refuses the BEGIN before it begins a transaction. Implicit transaction blocks
+    // would replace this check.
+    if let (TxRole::Begin, Some(level)) = (role, isolation) {
+        if pg_conn.conn.get_auto_commit()
+            && tx
+                .implicit_transaction()
+                .is_some_and(|implicit| implicit.snapshot && implicit.level != level)
+        {
+            return Err(isolation_after_query_error());
+        }
+    }
     let post_run = tx_state_post_run(pg_conn, translated.cmd.stmt(), role, isolation);
 
     if translated.prereqs.is_empty() && translated.postreqs.is_empty() {
@@ -776,7 +818,8 @@ fn check_prepare(pg_conn: &Arc<PgConnectionInner>, stmt: &PgPrepareStmt) -> Resu
 /// execute-time outcome, and error replacements that depend on it.
 ///
 /// A non-nested BEGIN applies its access mode in the VDBE, and its post_run
-/// applies its isolation level. A nested BEGIN fails in core, but PostgreSQL
+/// applies the level of the implicit transaction that the block replaces and
+/// then the isolation level that the BEGIN names. A nested BEGIN fails in core, but PostgreSQL
 /// warns, keeps the transaction, and still applies the isolation level and
 /// the access mode, so its post_run applies them and replaces the error. A
 /// COMMIT or ROLLBACK outside a transaction block warns and succeeds in
@@ -799,6 +842,13 @@ fn tx_state_post_run(
             };
             Arc::new(move |result: crate::Result<()>| match result {
                 Ok(()) => {
+                    // The block keeps the level of the implicit transaction that it
+                    // replaces.
+                    if let Some(implicit) = tx.implicit_transaction() {
+                        if implicit.level != conn.transaction_isolation() {
+                            conn.set_transaction_isolation(implicit.level)?;
+                        }
+                    }
                     tx.transaction_began();
                     if let Some(level) = isolation {
                         apply_tx_isolation(&conn, &tx, level)?;
@@ -2393,17 +2443,36 @@ pub(crate) fn change_tx_isolation(
     if !conn.get_auto_commit() {
         return apply_tx_isolation(conn, tx, level);
     }
-    // FIXME(pg-implicit-tx): PostgreSQL runs a simple query of several statements in one
+    // FIXME(pg-implicit-tx): PostgreSQL runs a batch of several statements in one
     // implicit transaction block, and a change of the level there applies to the
     // statements after it. Turso runs each statement in its own transaction and does
     // not know if more statements follow, so it refuses the change. Implicit
     // transaction blocks would replace this refusal.
-    if level == conn.transaction_isolation() {
+    if level == transaction_isolation(conn, tx) {
         return Ok(());
+    }
+    if tx
+        .implicit_transaction()
+        .is_some_and(|implicit| implicit.snapshot)
+    {
+        return Err(isolation_after_query_error());
     }
     Err(not_supported(
         "a change of the isolation level outside a transaction block",
     ))
+}
+
+/// The level of the running transaction: the transaction block, or the implicit
+/// transaction of a batch, which keeps the level that it began with. A statement
+/// outside a batch and outside a block runs at the default level.
+pub(crate) fn transaction_isolation(conn: &Connection, tx: &PgTxState) -> IsolationLevel {
+    if !conn.get_auto_commit() {
+        return conn.transaction_isolation();
+    }
+    tx.implicit_transaction().map_or_else(
+        || conn.default_transaction_isolation(),
+        |implicit| implicit.level,
+    )
 }
 
 /// Sets the isolation level of the current transaction block, as `SET TRANSACTION
@@ -2418,11 +2487,7 @@ fn apply_tx_isolation(conn: &Connection, tx: &PgTxState, level: IsolationLevel) 
         return Ok(());
     }
     if tx.query_started() {
-        return Err(sqlstate_error(
-            SQLSTATE_ACTIVE_SQL_TRANSACTION,
-            "SET TRANSACTION ISOLATION LEVEL must be called before any query",
-            None,
-        ));
+        return Err(isolation_after_query_error());
     }
     if tx.inside_savepoint() {
         return Err(sqlstate_error(
@@ -2439,6 +2504,14 @@ fn apply_tx_isolation(conn: &Connection, tx: &PgTxState, level: IsolationLevel) 
         not_supported("a change of the isolation level after SAVEPOINT, RELEASE or ROLLBACK TO")
     })?;
     Ok(())
+}
+
+fn isolation_after_query_error() -> LimboError {
+    sqlstate_error(
+        SQLSTATE_ACTIVE_SQL_TRANSACTION,
+        "SET TRANSACTION ISOLATION LEVEL must be called before any query",
+        None,
+    )
 }
 
 /// Converts a level name that the parser accepted.

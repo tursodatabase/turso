@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 use turso_core::{ConnectOpts, Database, StatementTimes, Value, WallClockInstant};
 use turso_pg::{
-    split_statements, sql_parse_error, sqlstate_error, type_input, PgConnection,
+    split_statements, sql_parse_error, sqlstate_error, type_input, PgConnection, QueryBatch,
     StatementResultKind, TransactionState,
 };
 use turso_pg_parser::cmdtag::CommandTag;
@@ -156,6 +156,7 @@ impl TursoPgHandler {
         let message_times = Arc::new(MessageTimes {
             conn: conn.clone(),
             implicit_transaction_start: Mutex::new(None),
+            batch: Mutex::new(None),
         });
         Self {
             conn,
@@ -340,6 +341,15 @@ impl TursoPgHandler {
                 ))
                 .await?;
         }
+        // PostgreSQL runs a Query message before Sync in the implicit transaction of
+        // the extended-protocol messages, and ends that transaction with the query.
+        let _batch = self
+            .message_times
+            .batch
+            .lock()
+            .expect("the lock is not held across a panic")
+            .take()
+            .unwrap_or_else(|| conn.start_query_batch());
         for sql in statements {
             match parse_copy_to_stdout(&sql).map_err(parse_error)? {
                 Some(copy) => copy_to_stdout(client, conn, &copy).await?,
@@ -555,12 +565,15 @@ impl ExtendedQueryHandler for TursoPgHandler {
 /// `now()` and `statement_timestamp()` report. PostgreSQL takes the time of
 /// a statement from the time it received the client message, and an
 /// implicit transaction starts with the first message after the previous
-/// Sync.
+/// Sync. The batch of that implicit transaction starts and ends at the same
+/// messages, so it is kept here too.
 struct MessageTimes {
     conn: PgConnection,
     /// The first extended-protocol message since the last Sync or the end
     /// of a transaction block.
     implicit_transaction_start: Mutex<Option<WallClockInstant>>,
+    /// The batch of the extended-protocol messages since the last Sync.
+    batch: Mutex<Option<QueryBatch>>,
 }
 
 impl MessageTimes {
@@ -574,6 +587,10 @@ impl MessageTimes {
     }
 
     fn extended_message_received(&self) -> CommandTimesGuard<'_> {
+        self.batch
+            .lock()
+            .expect("the lock is not held across a panic")
+            .get_or_insert_with(|| self.conn.start_query_batch());
         let now = self.conn.inner().current_time_wall_clock();
         let transaction = *self
             .implicit_transaction_start
@@ -588,6 +605,10 @@ impl MessageTimes {
 
     fn sync_received(&self) {
         self.transaction_ended();
+        *self
+            .batch
+            .lock()
+            .expect("the lock is not held across a panic") = None;
     }
 
     /// The next message starts a new transaction, as after COMMIT or
@@ -1401,6 +1422,62 @@ mod tests {
         assert_eq!(messages.last().unwrap().1, b"I");
         let messages = query_messages(&mut client, "SELECT v FROM command_results WHERE false");
         assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), b"TCZ");
+    }
+
+    #[test]
+    fn isolation_change_after_query_of_same_simple_query_fails() {
+        let (mut client, _) = copy_test_client();
+        let messages = query_messages(&mut client, "SELECT 1; BEGIN ISOLATION LEVEL SERIALIZABLE");
+        assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), b"TDCEZ");
+        assert!(
+            messages[3].1.windows(6).any(|field| field == b"C25001"),
+            "{:?}",
+            String::from_utf8_lossy(&messages[3].1)
+        );
+        assert_eq!(messages.last().unwrap().1, b"I");
+    }
+
+    #[test]
+    fn isolation_change_after_query_before_sync_fails() {
+        let (mut client, _) = copy_test_client();
+        send_extended(&mut client, "SELECT 1");
+        send_extended(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        let events = sync_and_read(&mut client);
+        assert_eq!(error_sqlstate(&events), Some("25001"), "{events:?}");
+        assert!(matches!(
+            events.last(),
+            Some(BackendEvent::ReadyForQuery(b'I'))
+        ));
+        // Sync ends the implicit transaction, so the next BEGIN takes the level.
+        send_extended(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        send_extended(&mut client, "SHOW transaction_isolation");
+        let rows = data_rows(&sync_and_read(&mut client));
+        assert_eq!(rows, [[Some("serializable".to_owned())]]);
+    }
+
+    #[test]
+    fn query_message_before_sync_ends_the_implicit_transaction() {
+        let (mut client, _) = copy_test_client();
+        send_extended(&mut client, "SELECT 1");
+        let mut query = b"SELECT 2".to_vec();
+        query.push(0);
+        client.write_message(b'Q', &query).unwrap();
+        send_extended(&mut client, "BEGIN ISOLATION LEVEL SERIALIZABLE");
+        send_extended(&mut client, "SHOW transaction_isolation");
+        client.write_message(b'S', b"").unwrap();
+        // One ReadyForQuery ends the Query message and one the Sync.
+        let mut events = Vec::new();
+        while events
+            .iter()
+            .filter(|event| matches!(event, BackendEvent::ReadyForQuery(_)))
+            .count()
+            < 2
+        {
+            events.push(client.read_event().unwrap());
+        }
+        assert_eq!(error_sqlstate(&events), None, "{events:?}");
+        let rows = data_rows(&events);
+        assert_eq!(rows.last().unwrap(), &[Some("serializable".to_owned())]);
     }
 
     #[test]
