@@ -430,6 +430,10 @@ impl DialectTyping for TestDialect {
         Ok(())
     }
 
+    fn boolean(&self) -> Option<turso_core::ast::DialectType> {
+        None
+    }
+
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
         assert_eq!(function, TestDialect::MAX);
         FunctionInfo {

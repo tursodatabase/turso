@@ -17,6 +17,13 @@ pub trait DialectTyping {
     /// them.
     fn type_expr(&self, expr: &mut ast::Expr, context: &dyn ast::TypingContext) -> Result<()>;
 
+    /// The type of IS NULL, IS NOT NULL, a boolean test (such as IS TRUE),
+    /// IS [NOT] DISTINCT FROM (the binary IS), NOT, AND and OR, whatever
+    /// their arguments are, or None. In PostgreSQL it is boolean: exprType
+    /// gives BOOLOID for a NullTest, a BooleanTest, a DistinctExpr and a
+    /// BoolExpr.
+    fn boolean(&self) -> Option<ast::DialectType>;
+
     /// What the engine knows of `function` (its pg_proc row in PostgreSQL).
     /// The engine calls it only with functions of typed calls that this
     /// dialect wrote.
