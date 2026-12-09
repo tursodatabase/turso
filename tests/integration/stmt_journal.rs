@@ -289,6 +289,41 @@ fn update_composite_unique_partial_cols(tmp_db: TempDatabase) -> anyhow::Result<
     Ok(())
 }
 
+/// UPDATE with composite unique index — an equality and an IN on the key
+/// columns. The search seeks once for each IN value → multi-row.
+#[turso_macros::test(init_sql = "CREATE TABLE t (a NOT NULL, b, c);")]
+fn update_composite_unique_in_key(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE UNIQUE INDEX idx_bc ON t(b, c)")?;
+    assert!(needs_stmt_journal(
+        &conn,
+        "UPDATE t SET a = 1 WHERE b = 1 AND c IN (2, 3)"
+    ));
+    Ok(())
+}
+
+/// An UPDATE that seeks a composite unique index with an IN key changes more
+/// than one row. When it fails on its second row inside a transaction, the
+/// change of its first row must be undone.
+#[turso_macros::test(
+    init_sql = "CREATE TABLE t (id INTEGER PRIMARY KEY, b, c, v UNIQUE, UNIQUE (b, c));"
+)]
+fn update_in_key_failure_in_tx_rolls_back_rows(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("INSERT INTO t VALUES (1, 1, 3, 10), (2, 1, 2, 20), (3, 1, 1, 30)")?;
+    conn.execute("BEGIN")?;
+    // The first row gets v = 15. The second row cannot get it too.
+    let result = conn.execute("UPDATE t SET v = 15 WHERE b = 1 AND c IN (1, 3)");
+    assert!(
+        result.is_err(),
+        "UPDATE should fail with a UNIQUE violation"
+    );
+    conn.execute("COMMIT")?;
+    let rows = query_rows(&conn, "SELECT id, v FROM t ORDER BY id");
+    assert_eq!(rows, vec!["1|10", "2|20", "3|30"]);
+    Ok(())
+}
+
 // ──────────────────────────────────────────────────────────
 // DELETE
 // ──────────────────────────────────────────────────────────
