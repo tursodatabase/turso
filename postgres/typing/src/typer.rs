@@ -170,6 +170,13 @@ impl Typer<'_> {
                         left: Some(left_type.id.0),
                         right: right_type.id.0,
                     })?;
+                // FIXME(pg-catalog): the engine's IS gives the result of
+                // DistinctExpr only when the `=` of the operand types is the
+                // engine's `=`, which holds for the integer types. Before
+                // the typer accepts a type whose `=` differs, such as text
+                // with a collation, replace the binary IS with a typed node
+                // that keeps the `=` function (DistinctExpr.opfuncid), and
+                // teach the optimizer to read that node as it reads IS.
                 if self.catalog.comparison(equals.oid) != Some(ast::Operator::Equals) {
                     return Err(Unsupported::NotImplemented);
                 }

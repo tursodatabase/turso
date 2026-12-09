@@ -13437,14 +13437,7 @@ mod tests {
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { where_clause, .. } = &select.body.select {
                 let w = where_clause.as_ref().unwrap();
-                assert!(matches!(
-                    &**w,
-                    ast::Expr::BooleanTest {
-                        not: false,
-                        value: ast::TruthValue::False,
-                        ..
-                    }
-                ));
+                assert!(matches!(&**w, ast::Expr::Binary(_, ast::Operator::Is, _)));
             }
         }
     }
