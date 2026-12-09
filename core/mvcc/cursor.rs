@@ -5,6 +5,7 @@ use crate::types::IOResultOr;
 use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
+use crate::mvcc::database::read_set::{CursorReadRanges, OpenRange};
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
     RowKey, RowVersions, SortableIndexKey, TxSharedState,
@@ -587,6 +588,10 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// The work counters of the statement that opened the cursor.
     /// See [`crate::vdbe::metrics::CursorWork`].
     work: CursorWorkHandle,
+    /// The key ranges that the cursor read, when its transaction records them. None when
+    /// it does not: then a seek, a rewind, an existence probe and an insert test only
+    /// this field. The box keeps the cursor small.
+    read_ranges: Option<Box<CursorReadRanges>>,
 }
 
 pub enum NextRowidResult {
@@ -632,6 +637,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         } else {
             db.get_table_id_from_root_page_at(root_page_or_table_id, snapshot.begin_ts)
         };
+        let read_ranges = Self::open_read_ranges(&tx_shared, table_id);
         Ok(Self {
             db,
             #[cfg(any(test, injected_yields))]
@@ -662,7 +668,19 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             tx_shared,
             mvcc_peek_tx_writes: 0,
             work: new_cursor_work_handle(),
+            read_ranges,
         })
+    }
+
+    /// The ranges that a new cursor of the table `table_id` records, if its transaction
+    /// records its reads.
+    fn open_read_ranges(
+        tx_shared: &TxSharedState,
+        table_id: MVTableId,
+    ) -> Option<Box<CursorReadRanges>> {
+        let check = tx_shared.read_tracking.range_check()?;
+        tx_shared.read_set.lock().cursor_opened(table_id, check);
+        Some(Box::new(CursorReadRanges::new(check)))
     }
 
     /// Counts the work of this cursor in `work`, the counters of the statement that opens it.
@@ -1047,15 +1065,29 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         // seek() sets current_pos only when it is done, so a call that continues the
         // seek after IO uses the same key.
         let key = row_id.row_id.clone();
+        let reads_without_range = self
+            .read_ranges
+            .as_ref()
+            .is_some_and(|ranges| !matches!(&ranges.open, Some(open) if open.dir == dir));
+        if self.state.is_none() && reads_without_range {
+            // The walk continues from a row where no range of this direction is open: after
+            // an existence probe, after a write, or when the walk turns.
+            self.close_read_range();
+            self.open_read_range(Bound::Included(key.clone()), dir);
+        }
         let op = match dir {
             IterationDirection::Forwards => SeekOp::GT,
             IterationDirection::Backwards => SeekOp::LT,
         };
         return_if_io!(match &key {
-            RowKey::Int(rowid) => CursorTrait::seek(self, SeekKey::TableRowId(*rowid), op),
-            RowKey::Record(record) => {
-                CursorTrait::seek(self, SeekKey::IndexKey(record.key.clone()), op)
+            RowKey::Int(rowid) => {
+                self.seek_inner(SeekKey::TableRowId(*rowid), op, SeekRange::Continue)
             }
+            RowKey::Record(record) => self.seek_inner(
+                SeekKey::IndexKey(record.key.clone()),
+                op,
+                SeekRange::Continue,
+            ),
         });
         self.invalidate_record();
         Ok(IOResult::Done(()))
@@ -1088,6 +1120,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// Puts both heads before the first entry of their source in `dir`.
     fn start_at_edge(&mut self, dir: IterationDirection) -> Result<()> {
+        if self.read_ranges.is_some() {
+            self.close_read_range();
+            self.open_read_range(Bound::Unbounded, dir);
+        }
         self.reset_dual_peek();
         self.position_mvcc_head(Bound::Unbounded, dir, None)
     }
@@ -1889,6 +1925,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> Drop for MvccLazyCur
         // while paused at an op_new_rowid IO yield. end_new_rowid is a no-op
         // when creating_new_rowid is false, so this is safe in every case.
         self.end_new_rowid();
+        self.flush_read_ranges();
     }
 }
 
@@ -1960,7 +1997,30 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     }
 
     fn seek(&mut self, seek_key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
-        self.seek_inner(seek_key, op)
+        self.seek_inner(seek_key, op, SeekRange::Start)
+    }
+
+    fn seek_for(
+        &mut self,
+        seek_key: SeekKey<'_>,
+        op: SeekOp,
+        purpose: SeekPurpose,
+    ) -> IOResultOr<SeekResult> {
+        if purpose == SeekPurpose::Read {
+            return self.seek(seek_key, op);
+        }
+        let result = return_if_io!(self.seek_inner(seek_key, op, SeekRange::Write));
+        if self
+            .read_ranges
+            .as_ref()
+            .is_some_and(|ranges| ranges.open.is_none())
+        {
+            // A step reads from the new position, so it must start a range there. A step
+            // that is not next to the heads seeks past the current row, and that seek
+            // starts the range.
+            self.heads_dir = None;
+        }
+        Ok(IOResult::Done(result))
     }
 
     /// Insert a row into the table or index.
@@ -2024,6 +2084,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
             matches!(&self.current_pos, CursorPosition::Loaded { row_id, .. } if *row_id == row.id);
         if !on_same_row {
             self.heads_dir = None;
+            self.close_read_range();
         }
         self.current_pos = CursorPosition::Loaded {
             row_id: row.id.clone(),
@@ -2122,13 +2183,25 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
 
     fn exists(&mut self, key: &Value) -> IOResultOr<bool> {
         if self.state.is_none() {
-            self.reset_dual_peek();
-            self.invalidate_record();
-            self.set_null_flag(false);
             let int_key = match key {
                 Value::Numeric(crate::numeric::Numeric::Integer(i)) => i,
                 _ => unreachable!("btree tables are indexed by integers!"),
             };
+            if self.read_ranges.is_some() {
+                // The probe reads one key, so it records a point and leaves no range open.
+                // It clears the heads (reset_dual_peek below), so a step after it seeks
+                // past the row, and that seek starts a range.
+                self.close_read_range();
+                let point = RowKey::Int(*int_key);
+                self.add_read_range(
+                    Bound::Included(point.clone()),
+                    Bound::Included(point),
+                    IterationDirection::Forwards,
+                );
+            }
+            self.reset_dual_peek();
+            self.invalidate_record();
+            self.set_null_flag(false);
             let inclusive = true;
 
             // Check MVCC first. This is a point existence probe, so it is
@@ -2391,10 +2464,16 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
 }
 
 impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock, A> {
-    /// The body of [`CursorTrait::seek`].
-    fn seek_inner(&mut self, seek_key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
+    /// The body of [`CursorTrait::seek`]. `range` tells what the seek does to the range
+    /// that the cursor reads now, if the cursor records its reads.
+    fn seek_inner(
+        &mut self,
+        seek_key: SeekKey<'_>,
+        op: SeekOp,
+        range: SeekRange,
+    ) -> IOResultOr<SeekResult> {
         if self.state.is_none() {
-            if let Some(result) = return_if_io!(self.start_seek(&seek_key, op)) {
+            if let Some(result) = return_if_io!(self.start_seek(&seek_key, op, range)) {
                 return Ok(IOResult::Done(result));
             }
         }
@@ -2456,8 +2535,30 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// The start of a seek. It returns the result when a fast path finds the row, and
     /// otherwise positions the MvStore head and sets the state of the seek.
-    fn start_seek(&mut self, seek_key: &SeekKey<'_>, op: SeekOp) -> IOResultOr<Option<SeekResult>> {
+    fn start_seek(
+        &mut self,
+        seek_key: &SeekKey<'_>,
+        op: SeekOp,
+        range: SeekRange,
+    ) -> IOResultOr<Option<SeekResult>> {
+        // The key of the seek. The seek makes it at most once, because an index key is an
+        // allocation.
+        let mut key = None;
+        // The start of the range that the seek reads, if the cursor records its reads.
+        let mut range_start = None;
+        if range == SeekRange::Start && self.read_ranges.is_some() {
+            // The end of the open range can be the bound of the last equality seek, so
+            // the range ends before the bound is dropped.
+            self.close_read_range();
+            let start_key = self.seek_row_key(seek_key)?;
+            range_start = Some(seek_start(start_key.clone(), op));
+            key = Some(start_key);
+        }
         let stays_on_current_row = op.eq_only() && self.current_row_is_only_match(seek_key)?;
+        if range == SeekRange::Write && !stays_on_current_row {
+            // The write moves the cursor away from the walk of the open range.
+            self.close_read_range();
+        }
         self.drop_eq_bound_unless_kept();
         // Skip the seek and short-circuit to SeekResult::Found if the following are true:
         //
@@ -2496,7 +2597,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             self.set_null_flag(false);
             true
         } else {
-            let key = self.seek_row_key(seek_key)?;
+            let key = match key {
+                Some(key) => key,
+                None => self.seek_row_key(seek_key)?,
+            };
             if op.eq_only() && self.seek_parked_btree_head(seek_key, &key, op)? {
                 true
             } else {
@@ -2510,6 +2614,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 false
             }
         };
+        // The range opens only after the calls that can fail. After an error, the cursor
+        // is still at the row before the seek, and a range open from the seek key could
+        // end at that row before it starts.
+        if let Some(start) = range_start {
+            self.open_read_range(start, direction);
+        }
         if found {
             return Ok(IOResult::Done(Some(SeekResult::Found)));
         }
@@ -2545,6 +2655,74 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 .is_some()
         })
     }
+
+    /// Ends the range that the cursor reads now, at the position of the cursor.
+    fn close_read_range(&mut self) {
+        let Some(OpenRange { start, dir }) = self
+            .read_ranges
+            .as_deref_mut()
+            .and_then(|ranges| ranges.open.take())
+        else {
+            return;
+        };
+        let end = if self.state.is_some() {
+            // A seek or a walk waited on IO, and the statement stopped it. The walk could
+            // have passed any key.
+            Bound::Unbounded
+        } else {
+            match &self.current_pos {
+                CursorPosition::Loaded { row_id, .. } => Bound::Included(row_id.row_id.clone()),
+                // The walk stopped at the bound of an equality seek, or at the edge.
+                CursorPosition::BeforeFirst | CursorPosition::End => match &self.eq_bound {
+                    Some(bound) => Bound::Included(bound.key.clone()),
+                    None => Bound::Unbounded,
+                },
+            }
+        };
+        self.add_read_range(start, end, dir);
+    }
+
+    /// Starts the range that a walk in `dir` from `start` reads. The caller ended the open
+    /// range.
+    #[spec(requires: self.read_ranges.as_deref().is_none_or(|ranges| ranges.open.is_none()))]
+    fn open_read_range(&mut self, start: Bound<RowKey>, dir: IterationDirection) {
+        if let Some(ranges) = self.read_ranges.as_deref_mut() {
+            ranges.open = Some(OpenRange { start, dir });
+        }
+    }
+
+    /// Adds a range that the cursor read. A cursor with more ranges than it keeps records
+    /// the whole table and stops recording.
+    fn add_read_range(
+        &mut self,
+        start: Bound<RowKey>,
+        end: Bound<RowKey>,
+        dir: IterationDirection,
+    ) {
+        let Some(ranges) = self.read_ranges.as_deref_mut() else {
+            return;
+        };
+        if !ranges.push(start, end, dir) {
+            let ranges = self
+                .read_ranges
+                .take()
+                .expect("the cursor records its reads");
+            let mut read_set = self.tx_shared.read_set.lock();
+            read_set.read_whole_table(self.table_id, ranges.check);
+            read_set.cursor_closed(self.table_id, *ranges);
+        }
+    }
+
+    /// Moves the ranges of the cursor to its transaction, and stops recording.
+    fn flush_read_ranges(&mut self) {
+        self.close_read_range();
+        if let Some(ranges) = self.read_ranges.take() {
+            self.tx_shared
+                .read_set
+                .lock()
+                .cursor_closed(self.table_id, *ranges);
+        }
+    }
 }
 
 impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for MvccLazyCursor<Clock, A> {
@@ -2557,6 +2735,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for MvccLazyCursor<Clock
             .field("btree_cursor", &())
             .finish()
     }
+}
+
+/// What a seek of a cursor that records its reads does to the range that the cursor
+/// reads now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SeekRange {
+    /// The seek reads from its key: it ends the open range and starts a range at the key.
+    Start,
+    /// The seek continues the walk of the open range.
+    Continue,
+    /// The seek positions the cursor for a write, which is not a read. If the seek moves
+    /// the cursor, it ends the open range.
+    Write,
 }
 
 /// The first key that a seek with `op` at `key` can return, as a bound in the direction of
