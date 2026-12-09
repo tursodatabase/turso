@@ -167,25 +167,81 @@ pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
     pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(parse_error)
 }
 
-/// Parses a CREATE TABLE or ALTER TABLE statement, but does not truncate the
-/// engine names of its relations. The statement is the stored text of a table,
-/// or a statement with foreign keys that name their tables by engine name.
-pub fn parse_stored_table(sql: &str) -> Result<ParseResult, ParseError> {
+/// Parses the stored text of a table, a view or an index, or an ALTER TABLE
+/// statement, but does not truncate the engine names of its relations. The
+/// statement is stored text, or a statement with foreign keys that name their
+/// tables by engine name.
+pub fn parse_stored_definition(sql: &str) -> Result<ParseResult, ParseError> {
     let mut parsed = parse(sql)?;
     for raw in &mut parsed.protobuf.stmts {
         let Some(node) = raw.stmt.as_mut() else {
             continue;
         };
-        if let Some(NodeEnum::CreateStmt(create)) = &mut node.node {
-            if let Some(relation) = create.relation.as_mut() {
-                restore_engine_name(sql, relation)?;
+        match &mut node.node {
+            Some(NodeEnum::CreateStmt(create)) => {
+                if let Some(relation) = create.relation.as_mut() {
+                    restore_engine_name(sql, relation)?;
+                }
             }
+            Some(NodeEnum::ViewStmt(view)) => {
+                if let Some(relation) = view.view.as_mut() {
+                    restore_engine_name(sql, relation)?;
+                }
+            }
+            Some(NodeEnum::CreateTableAsStmt(create)) => {
+                if let Some(relation) = create.into.as_mut().and_then(|into| into.rel.as_mut()) {
+                    restore_engine_name(sql, relation)?;
+                }
+            }
+            Some(NodeEnum::IndexStmt(index)) => {
+                if names::is_mangled_name(&index.idxname) {
+                    let range = index_name_range(sql, index)?;
+                    index.idxname = turso_ast::Name::from_string(&sql[range])
+                        .as_str()
+                        .to_string();
+                }
+                if let Some(relation) = index.relation.as_mut() {
+                    restore_engine_name(sql, relation)?;
+                }
+            }
+            _ => {}
         }
         // A session writes an engine name at each table that
         // `foreign_key_tables` finds. The same walk finds the names here.
         visit_foreign_key_tables(node, &mut |table| restore_engine_name(sql, table))?;
     }
     Ok(parsed)
+}
+
+/// The byte range of the name of the index that the CREATE INDEX statement
+/// `index`, parsed from `sql`, creates. The name is the token before the ON
+/// that comes before the table.
+fn index_name_range(
+    sql: &str,
+    index: &pg_query::protobuf::IndexStmt,
+) -> Result<std::ops::Range<usize>, ParseError> {
+    use pg_query::protobuf::Token;
+
+    let relation = index
+        .relation
+        .as_ref()
+        .ok_or_else(|| ParseError::internal_error("CREATE INDEX has no table"))?;
+    let scan = pg_query::scan(sql).map_err(|e| ParseError::PgQuery(e.into()))?;
+    let tokens: Vec<_> = scan
+        .tokens
+        .iter()
+        .take_while(|token| token.start < relation.location)
+        .collect();
+    let on = tokens
+        .iter()
+        .rposition(|token| token.token == Token::On as i32)
+        .ok_or_else(|| ParseError::internal_error("CREATE INDEX has no ON before its table"))?;
+    let name = on
+        .checked_sub(1)
+        .map(|position| tokens[position])
+        .filter(|token| token.token == Token::Ident as i32)
+        .ok_or_else(|| ParseError::internal_error("CREATE INDEX has no name before ON"))?;
+    Ok(name.start as usize..name.end as usize)
 }
 
 /// Puts back the engine name of `relation` from `sql` if pg_query truncated
@@ -448,6 +504,168 @@ pub fn name_create_table(sql: &str, name: &str) -> Result<String, ParseError> {
     name_at(sql, relation.location as usize, name)
 }
 
+/// `sql`, a CREATE VIEW or CREATE MATERIALIZED VIEW statement, with its view
+/// named `name` and no schema.
+pub fn name_create_view(sql: &str, name: &str) -> Result<String, ParseError> {
+    use pg_query::NodeRef;
+
+    let parse_result = parse(sql)?;
+    let nodes = parse_result.protobuf.nodes();
+    let relation = match nodes.first() {
+        Some((NodeRef::ViewStmt(view), ..)) => view.view.as_ref(),
+        Some((NodeRef::CreateTableAsStmt(create), ..)) => {
+            create.into.as_ref().and_then(|into| into.rel.as_ref())
+        }
+        _ => None,
+    }
+    .ok_or_else(|| ParseError::internal_error("not a CREATE VIEW statement"))?;
+    name_at(sql, relation.location as usize, name)
+}
+
+/// `sql`, a CREATE VIEW or CREATE MATERIALIZED VIEW statement, with a
+/// schema in front of each table of the query that has none.
+/// `schema_of(table)` gives the schema; a table that it gives none for, and a
+/// name of a CTE of the statement, are left as written.
+pub fn qualify_view_tables(
+    sql: &str,
+    schema_of: impl Fn(&str) -> Option<String>,
+) -> Result<String, ParseError> {
+    use pg_query::NodeRef;
+
+    let parse_result = parse(sql)?;
+    let nodes = parse_result.protobuf.nodes();
+    let view_location = match nodes.first() {
+        Some((NodeRef::ViewStmt(view), ..)) => view.view.as_ref(),
+        Some((NodeRef::CreateTableAsStmt(create), ..)) => {
+            create.into.as_ref().and_then(|into| into.rel.as_ref())
+        }
+        _ => None,
+    }
+    .ok_or_else(|| ParseError::internal_error("not a CREATE VIEW statement"))?
+    .location;
+    let ctes: Vec<&str> = nodes
+        .iter()
+        .filter_map(|(node, ..)| match node {
+            NodeRef::CommonTableExpr(cte) => Some(cte.ctename.as_str()),
+            _ => None,
+        })
+        .collect();
+    let mut qualified: Vec<(usize, String)> = nodes
+        .iter()
+        .filter_map(|(node, ..)| match node {
+            NodeRef::RangeVar(table)
+                if table.location != view_location
+                    && table.schemaname.is_empty()
+                    && table.catalogname.is_empty()
+                    && !ctes.contains(&table.relname.as_str()) =>
+            {
+                Some((table.location as usize, schema_of(&table.relname)?))
+            }
+            _ => None,
+        })
+        .collect();
+    // The names are qualified from the end, so that the offsets of the
+    // names before them stay valid.
+    qualified.sort_by_key(|(location, _)| std::cmp::Reverse(*location));
+    Ok(qualified
+        .into_iter()
+        .fold(sql.to_string(), |sql, (location, schema)| {
+            qualify_name_at(&sql, location, &schema)
+        }))
+}
+
+/// `sql`, a CREATE INDEX statement, with its index named `index` and its
+/// table named `table`, both with no schema.
+pub fn name_create_index_and_table(
+    sql: &str,
+    index: &str,
+    table: &str,
+) -> Result<String, ParseError> {
+    use pg_query::NodeRef;
+
+    let parse_result = parse(sql)?;
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::IndexStmt(statement), ..)) = nodes.first() else {
+        return Err(ParseError::internal_error("not a CREATE INDEX statement"));
+    };
+    let relation = statement
+        .relation
+        .as_ref()
+        .ok_or_else(|| ParseError::internal_error("CREATE INDEX has no table"))?;
+    let name = index_name_range(sql, statement)?;
+    // The table comes after the index name, so its offset changes first.
+    let sql = name_at(sql, relation.location as usize, table)?;
+    Ok(format!(
+        "{}{}{}",
+        &sql[..name.start],
+        quote_identifier(index),
+        &sql[name.end..]
+    ))
+}
+
+/// `stored`, the stored CREATE TABLE text of a table, changed as `alter`,
+/// an ALTER TABLE statement on the table, changes the table. The result is
+/// the text of PostgreSQL's parse tree of the changed statement. `alter` adds
+/// a column or a constraint, or drops a column. A dropped column takes with it
+/// the FOREIGN KEY constraints of the table on the column, as in PostgreSQL.
+pub fn alter_stored_table(stored: &str, alter: &str) -> Result<String, ParseError> {
+    use pg_query::protobuf::{node::Node, AlterTableType, ConstrType};
+
+    let mut table = parse_stored_definition(stored)?;
+    let Some(Node::CreateStmt(create)) = table
+        .protobuf
+        .stmts
+        .first_mut()
+        .and_then(|raw| raw.stmt.as_mut())
+        .and_then(|stmt| stmt.node.as_mut())
+    else {
+        return Err(ParseError::internal_error("not a CREATE TABLE statement"));
+    };
+    let alter = parse_stored_definition(alter)?;
+    let Some((pg_query::NodeRef::AlterTableStmt(statement), ..)) =
+        alter.protobuf.nodes().first().cloned()
+    else {
+        return Err(ParseError::internal_error("not an ALTER TABLE statement"));
+    };
+    let [command] = statement.cmds.as_slice() else {
+        return Err(ParseError::internal_error(
+            "ALTER TABLE does not have one subcommand",
+        ));
+    };
+    let Some(Node::AlterTableCmd(command)) = &command.node else {
+        return Err(ParseError::internal_error("not an ALTER TABLE subcommand"));
+    };
+    match AlterTableType::try_from(command.subtype) {
+        Ok(AlterTableType::AtAddColumn | AlterTableType::AtAddConstraint) => {
+            let element = command
+                .def
+                .as_deref()
+                .ok_or_else(|| ParseError::internal_error("ALTER TABLE ADD has nothing to add"))?;
+            create.table_elts.push(element.clone());
+        }
+        Ok(AlterTableType::AtDropColumn) => {
+            let names_column = |node: &pg_query::protobuf::Node| matches!(&node.node, Some(Node::String(name)) if name.sval == command.name);
+            create.table_elts.retain(|element| match &element.node {
+                Some(Node::ColumnDef(column)) => column.colname != command.name,
+                Some(Node::Constraint(constraint)) => {
+                    constraint.contype != ConstrType::ConstrForeign as i32
+                        || !constraint.fk_attrs.iter().any(names_column)
+                }
+                _ => true,
+            });
+        }
+        _ => {
+            return Err(ParseError::internal_error(
+                "the ALTER TABLE subcommand does not change the stored table",
+            ))
+        }
+    }
+    table
+        .protobuf
+        .deparse(pg_query::DeparseOptions::default())
+        .map_err(|e| ParseError::PgQuery(e.into()))
+}
+
 /// The schema, if the statement names one, and the name of the table that
 /// a CREATE TABLE statement creates.
 pub fn create_table_name(parse_result: &ParseResult) -> Option<(Option<String>, String)> {
@@ -525,7 +743,7 @@ pub struct ForeignKeyTable {
 /// The tables that the foreign keys of a CREATE TABLE or ALTER TABLE
 /// statement refer to, in the order they are written. This function does not
 /// change `parse_result`. It takes it as mutable only because it shares its
-/// walk with `parse_stored_table`, which changes names.
+/// walk with `parse_stored_definition`, which changes names.
 pub fn foreign_key_tables(parse_result: &mut ParseResult) -> Vec<ForeignKeyTable> {
     let mut tables = Vec::new();
     for stmt in &mut parse_result.protobuf.stmts {
@@ -546,7 +764,7 @@ pub fn foreign_key_tables(parse_result: &mut ParseResult) -> Vec<ForeignKeyTable
 
 /// Calls `visit` for the table of each foreign key in `node`. This function is
 /// the only list of the nodes that can hold a foreign key. `foreign_key_tables`
-/// and `parse_stored_table` must find the same tables, else a long parent name
+/// and `parse_stored_definition` must find the same tables, else a long parent name
 /// stays truncated and a foreign key can refer to the wrong table.
 fn visit_foreign_key_tables<E>(
     node: &mut pg_query::protobuf::Node,
@@ -1085,7 +1303,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_stored_table_keeps_long_foreign_key_tables_of_alter_table() {
+    fn parse_stored_definition_keeps_long_foreign_key_tables_of_alter_table() {
         // The engine name of a table has its namespace in front of the name. So
         // the engine name can have more than the 63 bytes that PostgreSQL
         // allows in a name.
@@ -1095,10 +1313,112 @@ mod tests {
             format!("ALTER TABLE t ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES \"{name}\""),
             format!("ALTER TABLE t ADD COLUMN a int REFERENCES {name}"),
         ] {
-            let tables = foreign_key_tables(&mut parse_stored_table(&sql).unwrap());
+            let tables = foreign_key_tables(&mut parse_stored_definition(&sql).unwrap());
             let names: Vec<&str> = tables.iter().map(|table| table.name.as_str()).collect();
             assert_eq!(names, [name.as_str()], "{sql}");
         }
+    }
+
+    #[test]
+    fn parse_stored_definition_keeps_long_names_of_views_and_indexes() {
+        let view = format!("__turso_ns1_{}", "v".repeat(60));
+        let index = format!("__turso_ns1_{}", "i".repeat(60));
+        let table = format!("__turso_ns1_{}", "t".repeat(60));
+
+        let sql = format!("CREATE VIEW {view} AS SELECT 1");
+        let parsed = parse_stored_definition(&sql).unwrap();
+        let Some((pg_query::NodeRef::ViewStmt(statement), ..)) =
+            parsed.protobuf.nodes().first().cloned()
+        else {
+            panic!("{sql}");
+        };
+        assert_eq!(statement.view.as_ref().unwrap().relname, view);
+
+        let sql = format!("CREATE INDEX {index} ON {table} ((a IS UNKNOWN))");
+        let parsed = parse_stored_definition(&sql).unwrap();
+        let Some((pg_query::NodeRef::IndexStmt(statement), ..)) =
+            parsed.protobuf.nodes().first().cloned()
+        else {
+            panic!("{sql}");
+        };
+        assert_eq!(statement.idxname, index);
+        assert_eq!(statement.relation.as_ref().unwrap().relname, table);
+    }
+
+    #[test]
+    fn name_create_view_names_the_view_only() {
+        assert_eq!(
+            name_create_view("CREATE VIEW s.v AS SELECT * FROM s.v2", "__turso_ns2_v").unwrap(),
+            "CREATE VIEW __turso_ns2_v AS SELECT * FROM s.v2"
+        );
+        assert_eq!(
+            name_create_view("CREATE MATERIALIZED VIEW m AS SELECT 1", "__turso_ns1_m").unwrap(),
+            "CREATE MATERIALIZED VIEW __turso_ns1_m AS SELECT 1"
+        );
+    }
+
+    #[test]
+    fn qualify_view_tables_leaves_ctes_and_qualified_tables() {
+        let schema_of = |table: &str| (table != "u").then(|| format!("s_{table}"));
+        assert_eq!(
+            qualify_view_tables(
+                "CREATE VIEW t AS WITH c AS (SELECT * FROM t) \
+                 SELECT * FROM c, x.t, u, \"T\" WHERE EXISTS (SELECT 1 FROM t)",
+                schema_of,
+            )
+            .unwrap(),
+            "CREATE VIEW t AS WITH c AS (SELECT * FROM s_t.t) \
+             SELECT * FROM c, x.t, u, \"s_T\".\"T\" WHERE EXISTS (SELECT 1 FROM s_t.t)"
+        );
+    }
+
+    #[test]
+    fn name_create_index_and_table_names_both() {
+        for (sql, expected) in [
+            (
+                "CREATE INDEX i ON s.t (a) WHERE a IS UNKNOWN",
+                "CREATE INDEX __turso_ns2_i ON __turso_ns2_t (a) WHERE a IS UNKNOWN",
+            ),
+            (
+                "CREATE UNIQUE INDEX \"On\" ON ONLY t USING btree ((a + 1))",
+                "CREATE UNIQUE INDEX __turso_ns2_i ON ONLY __turso_ns2_t USING btree ((a + 1))",
+            ),
+            (
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS i ON t (a)",
+                "CREATE INDEX CONCURRENTLY IF NOT EXISTS __turso_ns2_i ON __turso_ns2_t (a)",
+            ),
+        ] {
+            assert_eq!(
+                name_create_index_and_table(sql, "__turso_ns2_i", "__turso_ns2_t").unwrap(),
+                expected,
+                "{sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn alter_stored_table_changes_the_stored_text() {
+        let stored = "CREATE TABLE __turso_ns1_t (a int, b boolean, \
+                      c int REFERENCES __turso_ns1_p, FOREIGN KEY (a, c) REFERENCES __turso_ns1_p)";
+        for (alter, expected) in [
+            (
+                "ALTER TABLE t ADD COLUMN d int DEFAULT 7",
+                "CREATE TABLE __turso_ns1_t (a int, b boolean, c int REFERENCES __turso_ns1_p, \
+                 FOREIGN KEY (a, c) REFERENCES __turso_ns1_p, d int DEFAULT 7)",
+            ),
+            (
+                "ALTER TABLE t ADD CONSTRAINT b_c CHECK (b IS NOT UNKNOWN)",
+                "CREATE TABLE __turso_ns1_t (a int, b boolean, c int REFERENCES __turso_ns1_p, \
+                 FOREIGN KEY (a, c) REFERENCES __turso_ns1_p, CONSTRAINT b_c CHECK (b IS NOT UNKNOWN))",
+            ),
+            (
+                "ALTER TABLE t DROP COLUMN c",
+                "CREATE TABLE __turso_ns1_t (a int, b boolean)",
+            ),
+        ] {
+            assert_eq!(alter_stored_table(stored, alter).unwrap(), expected, "{alter}");
+        }
+        assert!(alter_stored_table(stored, "ALTER TABLE t RENAME COLUMN a TO z").is_err());
     }
 
     #[test]

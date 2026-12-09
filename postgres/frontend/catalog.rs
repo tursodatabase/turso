@@ -212,7 +212,8 @@ impl Dialect for PostgresDialect {
             return Ok(table);
         };
 
-        let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
+        let parse_result =
+            turso_pg_parser::parse_stored_definition(raw_sql).map_err(sql_parse_error)?;
         let translator =
             turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
         let stmt = translator
@@ -244,7 +245,8 @@ impl Dialect for PostgresDialect {
             return canonical_table_sql_ast(self, sql);
         };
 
-        let parse_result = turso_pg_parser::parse_stored_table(raw_sql).map_err(sql_parse_error)?;
+        let parse_result =
+            turso_pg_parser::parse_stored_definition(raw_sql).map_err(sql_parse_error)?;
         let translator =
             turso_pg_parser::translator::PostgreSQLTranslator::new().with_source_text(raw_sql);
         let stmt = translator

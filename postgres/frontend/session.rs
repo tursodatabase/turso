@@ -1744,7 +1744,7 @@ fn name_foreign_key_tables<'a>(
     }
     // An engine name can be longer than PostgreSQL's identifier limit, where
     // `parse` cuts a name.
-    let parse_result = turso_pg_parser::parse_stored_table(&sql).map_err(sql_parse_error)?;
+    let parse_result = turso_pg_parser::parse_stored_definition(&sql).map_err(sql_parse_error)?;
     Ok((Cow::Owned(sql), parse_result))
 }
 
