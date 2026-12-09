@@ -5556,6 +5556,124 @@ fn failed_wal_header_write_during_checkpoint_pager_commit_keeps_later_commits() 
     );
 }
 
+/// A dropped auto-checkpoint that stops while its pager commit waits for I/O rolls back in
+/// memory, but its WAL frames are in the file, and the next open reads them. CREATE TABLE must
+/// not get the table id `-root_page` of a root page that such a checkpoint wrote.
+#[test]
+fn dropping_checkpoint_during_pager_commit_keeps_table_ids_below_its_root_pages() {
+    use crate::queued_io::{QueuedIo, QueuedIoOpKind};
+
+    let queue = Arc::new(QueuedIo::new());
+    let mut db = MvccTestDbNoConn::new_with_random_db_and_io(queue.clone(), DatabaseOpts::new());
+    let setup = db.connect();
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    setup
+        .execute("CREATE TABLE a(id INTEGER PRIMARY KEY, v BLOB)")
+        .unwrap();
+    for id in 0..20 {
+        setup
+            .execute(format!("INSERT INTO a VALUES ({id}, randomblob(2000))"))
+            .unwrap();
+    }
+    // The data pages of `a` come after its root page, so the root page of the next table
+    // has a larger number than the next table ids.
+    setup.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    setup
+        .execute("CREATE TABLE b(id INTEGER PRIMARY KEY)")
+        .unwrap();
+
+    let ckpt_conn = db.connect();
+    ckpt_conn
+        .execute("PRAGMA mvcc_checkpoint_threshold = 0")
+        .unwrap();
+    let park = FixedYieldInjector::new([CheckpointYieldPoint::BeforePagerCommit.point()]);
+    ckpt_conn.set_yield_injector(Some(park.clone()));
+    let mut delayed = ckpt_conn.prepare("INSERT INTO b VALUES (1)").unwrap();
+    let io = ckpt_conn.get_pager().io.clone();
+    let mut parked = false;
+    for _ in 0..200_000 {
+        match delayed.step().unwrap() {
+            turso_core::StepResult::Yield | turso_core::StepResult::IO => {
+                if park.is_empty() {
+                    parked = true;
+                    break;
+                }
+                io.step().unwrap();
+            }
+            turso_core::StepResult::Done => break,
+            other => panic!("unexpected checkpoint step: {other:?}"),
+        }
+    }
+    ckpt_conn.set_yield_injector(None);
+    assert!(
+        parked,
+        "auto-checkpoint should park before its pager commit"
+    );
+    // Run the pager commit until its WAL frames are in the file and it waits for the WAL
+    // sync.
+    let records_before_commit = queue.records().len();
+    loop {
+        match delayed.step().unwrap() {
+            turso_core::StepResult::IO => {}
+            turso_core::StepResult::Yield => continue,
+            other => panic!("pager commit should wait for the WAL sync: {other:?}"),
+        }
+        let frames_written = queue.records()[records_before_commit..]
+            .iter()
+            .any(|record| {
+                record.event.kind == QueuedIoOpKind::Pwritev && record.event.path.ends_with("-wal")
+            });
+        let pending = queue.pending_events();
+        if frames_written
+            && pending
+                .iter()
+                .any(|event| event.kind == QueuedIoOpKind::Sync && event.path.ends_with("-wal"))
+        {
+            break;
+        }
+        assert!(!pending.is_empty(), "pager commit waits for no I/O");
+        queue.step_one().unwrap();
+    }
+    drop(delayed);
+
+    setup
+        .execute("PRAGMA mvcc_checkpoint_threshold = -1")
+        .unwrap();
+    for i in 0..40 {
+        setup
+            .execute(format!("CREATE TABLE c{i}(id INTEGER PRIMARY KEY)"))
+            .unwrap();
+        setup
+            .execute(format!("INSERT INTO c{i} VALUES ({i})"))
+            .unwrap();
+    }
+    drop(ckpt_conn);
+    drop(setup);
+
+    db.restart();
+    let conn = db.connect();
+    assert_eq!(
+        get_rows(&conn, "SELECT count(*) FROM a"),
+        vec![vec![Value::from_i64(20)]]
+    );
+    assert_eq!(
+        get_rows(&conn, "SELECT id FROM b"),
+        vec![vec![Value::from_i64(1)]]
+    );
+    for i in 0..40 {
+        assert_eq!(
+            get_rows(&conn, &format!("SELECT id FROM c{i}")),
+            vec![vec![Value::from_i64(i)]]
+        );
+    }
+    assert_eq!(
+        get_rows(&conn, "PRAGMA integrity_check"),
+        vec![vec![Value::build_text("ok")]]
+    );
+}
+
 #[test]
 fn commit_between_checkpoint_snapshot_and_collection_survives_restart() {
     use turso_core::StepResult;
