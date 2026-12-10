@@ -123,8 +123,8 @@ theorem linked_ge : ∀ {p : Nat} {T : List Frame}, linked p T → (∀ f ∈ T,
     intro f hf
     rcases List.mem_cons.1 hf with rfl | hf
     · exact le_of_eq hl.1.symm
-    · have h1 := linked_ge hl.2 (fun y hy => hs y (.inr hy)) f hf
-      have h2 := hs x (.inl rfl)
+    · have h1 := linked_ge hl.2 (fun y hy => hs y (List.mem_cons_of_mem _ hy)) f hf
+      have h2 := hs x List.mem_cons_self
       have h3 := hl.1
       omega
 
@@ -175,10 +175,13 @@ theorem TI_norm {sc} {s : Sys} {B g P X W} (h : Norm s B g P X W) (hne : flat P 
   · rcases Nat.eq_zero_or_pos k with rfl | hk0
     · simpa using hX
     · have hne' : J.take k ≠ [] := by
-        intro h; rw [List.take_eq_nil_iff] at h; omega
+        intro h; rw [List.take_eq_nil_iff] at h
+        rcases h with h | h
+        · omega
+        · subst h; simp at hkJ; omega
       obtain ⟨f, hf⟩ := List.exists_mem_of_ne_nil _ hne'
       have hX0 : X = [] := by
-        rcases X.eq_nil_or_ne_nil with h0 | h0
+        by_cases h0 : X = []
         · exact h0
         · have hq := lastSeq_drop (p := 0) (n := (flat P).length) (l := A)
             (by have := List.length_pos_iff.2 h0; omega)
