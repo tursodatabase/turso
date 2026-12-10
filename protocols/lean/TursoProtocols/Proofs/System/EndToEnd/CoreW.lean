@@ -104,7 +104,7 @@ theorem G_s4 {sc z} {s : Sys} {B g P} {i tx} (hgd : GoodScripts sc) (hG : G sc z
     have hlen := len_write (nf := nf) hle
     refine G_wf hG hpg hi hw hown (a := lmx s i) (by rw [h2]) hle (lmx_le_wtop _) hn hnv hns'
       (Nat.le_add_right _ _) rfl (by show _ = _ ++ s.wal.drop (lmx s i + nf.length); rw [hnl])
-      rfl rfl rfl rfl rfl rfl rfl (List.prefix_refl _) rfl rfl rfl (fun _ => rfl) hin
+      rfl rfl rfl rfl rfl rfl rfl (List.prefix_refl _) hG.wok rfl rfl rfl (fun _ => rfl) hin
       (by simp [wtop, hr2', hnl, h2]) (.s5 r h1 ?_ hr2' ?_ ?_)
     · refine Eq.trans (lmx_upd _ i _ ?_ (fun _ => rfl)) (Eq.trans (lmx_upd _ i _ ?_ (fun _ => rfl)) h2)
       · rw [length_upd]; exact hi
@@ -121,7 +121,7 @@ theorem G_s4 {sc z} {s : Sys} {B g P} {i tx} (hgd : GoodScripts sc) (hG : G sc z
 theorem G_c5 {sc z} {s : Sys} {B g P} {i tx} (hgd : GoodScripts sc) (hG : G sc z s B g P)
     (hw : s.writer = some i) (hown : ∀ op ∈ s.ops, op.owner ≠ i) (hin : InS sc tx)
     (h1 : lmx s i = mf s + tx.spill.length) (h2 : mf s + tx.spill.length ≤ s.wal.length)
-    (h3 : NormIf s B g P (segS tx) []) :
+    (h3 : NormIf s B g P (segS tx) []) (h4 : tx.spill = [] ∨ tx.undo = false) :
     G sc z (coreStep gateOpts s i tx false
       ⟨.ReserveRange (u32 1) (u32 tx.pages.length), commitCfg, none, 0#u32, none⟩).2 B g P := by
   have hi := (hG.wtr i hw).1
@@ -143,7 +143,10 @@ theorem G_c5 {sc z} {s : Sys} {B g P} {i tx} (hgd : GoodScripts sc) (hG : G sc z
     have hlen := len_write (nf := nf) hle
     refine G_wf hG hpg hi hw hown (a := lmx s i) (by rw [h1]; omega) hle (lmx_le_wtop _) hn hnv hns'
       (Nat.le_add_right _ _) rfl (by show _ = _ ++ s.wal.drop (lmx s i + nf.length); rw [hnl])
-      rfl rfl rfl rfl rfl rfl rfl (List.prefix_append _ _) rfl rfl rfl (fun _ => rfl) hin
+      rfl rfl rfl rfl rfl rfl rfl (List.prefix_append _ _) (fun a ha => by
+        rcases List.mem_append.1 ha with ha | ha
+        · exact hG.wok a ha
+        · exact ⟨tx, hin, (List.mem_singleton.1 ha).symm, h4⟩) rfl rfl rfl (fun _ => rfl) hin
       (by simp [wtop, hr2', hnl, h1]) (.c6 r ?_ hr2' ?_ ?_)
     · refine Eq.trans (lmx_upd _ i _ ?_ (fun _ => rfl)) (Eq.trans (lmx_upd _ i _ ?_ (fun _ => rfl)) h1)
       · rw [length_upd]; exact hi

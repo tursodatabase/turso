@@ -575,7 +575,7 @@ theorem wst_begin {s : Sys} {B g P i tx} (hl : lmx s i = mf s) (hle : mf s ≤ s
   · have h0 : segS tx = [] := by simp [segS, seg, he]
     simp only [he, List.isEmpty_nil, Bool.not_true, ↓reduceIte, newCore_commit]
     exact .c1 (by rw [he, List.length_nil, Nat.add_zero]; exact hl)
-      (by rw [he, List.length_nil, Nat.add_zero]; exact hle) (h0 ▸ hn)
+      (by rw [he, List.length_nil, Nat.add_zero]; exact hle) (h0 ▸ hn) (.inl he)
   · have he' : tx.spill.isEmpty = false := by simpa using he
     simp only [he', Bool.not_false, Bool.false_eq_true, ↓reduceIte, newCore_append]
     exact .s1 he hl hn

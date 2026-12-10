@@ -138,7 +138,8 @@ theorem G_wf {sc z} {s V : Sys} {B g P} {i : Nat} {f : Conn → Conn} {tx sp c b
     (hc : V.conns = s.conns) (hwal : V.wal = s.wal.take a ++ nf ++ s.wal.drop (a + nf.length))
     (ho : V.ops = s.ops) (hdd : V.dbDur = s.dbDur) (hdv : V.dbVol = s.dbVol)
     (hm : V.maxFrame = s.maxFrame) (hnb : V.nbackfill = s.nbackfill) (hwr : V.writer = s.writer)
-    (hak : V.acked = s.acked) (hwt : s.written <+: V.written) (hck : V.ckW = s.ckW)
+    (hak : V.acked = s.acked) (hwt : s.written <+: V.written)
+    (hwk : ∀ a ∈ V.written, ∃ t, InS sc t ∧ t.id = a ∧ (t.spill = [] ∨ t.undo = false)) (hck : V.ckW = s.ckW)
     (hcl : V.ckptLock = s.ckptLock) (hsl : V.slotW = s.slotW)
     (hgs : ∀ k, (f k).script = k.script) (hin : InS sc tx)
     (htop : wtop { f (s.conn i) with job := .core tx sp c b } ≤ a + nf.length)
@@ -183,6 +184,7 @@ theorem G_wf {sc z} {s V : Sys} {B g P} {i : Nat} {f : Conn → Conn} {tx sp c b
     gen := by rw [hmV, htk _ ha1]; exact hG.gen
     wnew := ?_
     wr := hG.wr.trans hwt
+    wok := hwk
     vlen := by show V.dbVol.length = V.dbDur.length; rw [hdd, hdv]; exact hG.vlen
     db := ⟨k, j, by show V.nbackfill ≤ k; rw [hnb]; exact d1, d2, by unfold TgtLe; rw [hmV, show u.marks = s.marks from hmk, show u.slotR = s.slotR from hsr]; exact d3,
       by show DbPP _ _ _ _ V.dbDur V.dbVol; rw [hdd, hdv]; exact d4,

@@ -1453,6 +1453,7 @@ theorem G_restart {sc z} {s : Sys} {B g P} {i : Nat} {J : Job} {wl : List Frame}
         have : s.writer = some w := hw'
         rw [hwn] at this; cases this
       wr := by rw [List.append_nil]; exact hG.wr
+      wok := hG.wok
       vlen := hG.vlen
       db := ⟨0, 0, le_refl _, le_refl _, ⟨Nat.zero_le _, fun _ _ _ _ => Nat.zero_le _⟩,
         DbPP.of_exact le_rfl hd hv, fun _ _ _ => hv, fun n hn => ?_⟩
