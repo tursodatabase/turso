@@ -417,6 +417,15 @@ property SavepointCommitted (scripts : List (List Tx)) (pages errs ckpts : Nat) 
       ((s.wal.take s.maxFrame.val).filter (fun f => f.val == t.id)).map (·.page) = t.spill ++ t.pages
     s.wal.length < 2^32 → ∃ S : List Tx, recover s = dbAfter pages S ∧ (t.id ∈ s.acked → t ∈ S)
 
+/-- A witness for `SavepointCommitted`: a run reaches a state where a
+transaction that rolled back to a savepoint is acked, and the page of its
+dropped append run is not a page that it writes. -/
+property SavepointReachable
+  ensures
+    ∃ (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat) (s : Sys) (t : Tx),
+      GoodScripts scripts ∧ Reach scripts pages errs ckpts reads s ∧
+      InS scripts t ∧ t.undone ≠ [] ∧ (∀ p ∈ t.undone, p ∉ t.writes) ∧ t.id ∈ s.acked
+
 /-- A witness for `RollbackHidden`: a run reaches a state where a transaction
 rolled back after its spill, no transaction holds the write lock, and a spill
 frame of the transaction is still in the WAL. -/
