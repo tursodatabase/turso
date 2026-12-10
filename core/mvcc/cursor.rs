@@ -2397,6 +2397,35 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     }
 
     fn count(&mut self) -> IOResultOr<usize> {
+        // Fast path: a per-table counter of present rows in the latest committed
+        // state. It is only valid at the latest committed snapshot; older
+        // snapshots and not-yet-initialized tables use the row-by-row path
+        // below (which seeds the counter when it is at the latest snapshot).
+        //
+        // The row-by-row path is always safe: it uses the MVCC-aware rewind, so
+        // it never reads a synthetic MVCC root page with a negative page index
+        // (which the raw b-tree count would).
+        let is_latest = self.snapshot.begin_ts
+            >= self
+                .db
+                .last_committed_tx_ts
+                .load(std::sync::atomic::Ordering::Acquire);
+        if self.count_state.is_none() && is_latest {
+            if let Some(&count) = self.db.table_row_counts.read().get(&self.table_id) {
+                return Ok(IOResult::Done(count as usize));
+            }
+            // Not initialized yet. With no un-checkpointed MVCC rows the b-tree
+            // count is exact and O(1); otherwise fall through and seed from the
+            // row-by-row result.
+            if self.db.rows.is_empty() {
+                let count = return_if_io!(self.btree_cursor.count());
+                self.db
+                    .table_row_counts
+                    .write()
+                    .insert(self.table_id, count as u64);
+                return Ok(IOResult::Done(count));
+            }
+        }
         loop {
             let state = self.count_state;
             match state {

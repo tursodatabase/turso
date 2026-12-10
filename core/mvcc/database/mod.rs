@@ -4834,7 +4834,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// The timestamp of the last committed transaction.
     /// If there are two concurrent BEGIN (non-CONCURRENT) transactions, and one tries to promote
     /// to exclusive, it will abort if another transaction committed after its begin timestamp.
-    last_committed_tx_ts: AtomicU64,
+    pub(crate) last_committed_tx_ts: AtomicU64,
     /// `end_ts` of the most recent tx whose header was written into
     /// `global_header`. Used to gate header writes at both
     /// `EndCommitLogicalLog` and `FinalizeCommit` so an older commit
@@ -4845,6 +4845,13 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// deadlock.
     last_global_header_ts: AtomicU64,
     table_id_to_last_rowid: RwLock<HashMap<MVTableId, Arc<RowidAllocator>>>,
+    /// Per-table count of present (non-deleted) rows visible in the latest
+    /// committed state (B-tree-resident + un-checkpointed). An absent entry
+    /// means the count has not been initialized for that table yet, and
+    /// `count()` must use the row-by-row slow path (which then seeds the entry).
+    /// Updated on commit (insert/delete of a present row); unchanged by
+    /// checkpoint (rows move to the B-tree but the total is the same).
+    pub(crate) table_row_counts: RwLock<HashMap<MVTableId, u64>>,
     /// Per-sequence first value not guaranteed safe to read past based only on
     /// durable/current sequence state. Active allocations can lower this.
     sequence_watermarks: Mutex<HashMap<String, i64>>,
@@ -5024,6 +5031,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             last_committed_tx_ts: AtomicU64::new(0),
             last_global_header_ts: AtomicU64::new(0),
             table_id_to_last_rowid: RwLock::new(HashMap::default()),
+            table_row_counts: RwLock::new(HashMap::default()),
             sequence_watermarks: Mutex::new(HashMap::default()),
             sequence_allocations: Mutex::new(HashMap::default()),
             live_version_count_approx: AtomicUsize::new(0),
@@ -7606,6 +7614,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
+    /// Whether the row identified by `chain` is present (non-deleted) as of
+    /// committed timestamp `ts`: the newest version whose begin timestamp is
+    /// `<= ts` carries row data (`data.is_some()`). Index rows always have
+    /// `data == None`, so they never count as present.
+    fn chain_present_at(&self, chain: &RowVersionChain<A>, ts: u64) -> bool {
+        let mut best: Option<(u64, bool)> = None;
+        for v in chain.iter() {
+            let begin = self.resolve_begin_timestamp(&v.begin());
+            if begin <= ts {
+                let present = v.data.is_some();
+                if best.is_none_or(|(b, _)| begin >= b) {
+                    best = Some((begin, present));
+                }
+            }
+        }
+        best.is_some_and(|(_, present)| present)
+    }
+
     /// Rewrite every live row version in `tx_id`'s write set that still
     /// references the TxID to the committed timestamp `end_ts`.
     ///
@@ -7622,11 +7648,27 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             matches!(tx_entry.value().state.load(), TransactionState::Committed(ts) if ts == end_ts),
             "rewrite_live_versions_for_committed_tx requires a committed transaction state"
         );
+        let prev_ts = self.last_committed_tx_ts.load(Ordering::Acquire);
         let write_set = tx_entry.value().write_set.lock();
-        for (_id, row_versions) in write_set.iter() {
+        let mut deltas: Vec<(MVTableId, i64)> = Vec::new();
+        for (id, row_versions) in write_set.iter() {
             let mut row_versions = row_versions.write();
+            let before = self.chain_present_at(&row_versions, prev_ts);
             for row_version in row_versions.iter_mut() {
                 row_version.rewrite_txid_to_timestamp(tx_id, end_ts);
+            }
+            let after = self.chain_present_at(&row_versions, end_ts);
+            if before != after {
+                deltas.push((id.table_id, if after { 1 } else { -1 }));
+            }
+        }
+        drop(write_set);
+        if !deltas.is_empty() {
+            let mut counts = self.table_row_counts.write();
+            for (table_id, delta) in deltas {
+                if let Some(count) = counts.get_mut(&table_id) {
+                    *count = (*count as i64 + delta) as u64;
+                }
             }
         }
     }
