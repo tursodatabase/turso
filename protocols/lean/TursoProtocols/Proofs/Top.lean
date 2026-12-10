@@ -10,6 +10,8 @@ import TursoProtocols.Proofs.System.WitnessRestart
 import TursoProtocols.Proofs.System.WitnessSpill
 import TursoProtocols.Proofs.System.WitnessRollback
 import TursoProtocols.Proofs.System.EndToEnd.Rollback
+import TursoProtocols.Proofs.System.EndToEnd.CacheFind
+import TursoProtocols.Proofs.System.WitnessCache
 import TursoProtocols.Proofs.CommitRefines
 import TursoProtocols.Proofs.System.EndToEnd.NoPanicTop
 import TursoProtocols.Proofs.System.EndToEnd.NoPanicNP
@@ -30,6 +32,9 @@ theorem durable_reach_holds : Props.DurableReach :=
 
 theorem rollback_hidden_holds : Props.RollbackHidden :=
   fun _ _ _ _ _ _ _ hgd h ht hs hu => rollback_hidden hgd h ht hs hu
+
+theorem cache_find_wal_holds : Props.CacheFindWal :=
+  fun _ _ _ _ _ _ _ _ _ hgd h hhi => cache_find_wal hgd h hhi
 
 theorem fsync_ok_durable_holds : Props.FsyncOkDurable :=
   fun _ _ _ _ _ _ _ _ hr hx hok => fsync_ok_durable hr hx hok
