@@ -437,6 +437,9 @@ theorem updConn_mono (s : Sys) (i f) : Mono s (s.updConn i f) := Mono.refl s
 
 theorem ckptEnd_mono (s : Sys) (i ret ok) : Mono s (ckptEnd s i ret ok) := Mono.refl s
 
+theorem rollbackTx_mono (s : Sys) (i) : Mono s (rollbackTx s i).2 := by
+  unfold rollbackTx; split <;> exact Mono.refl s
+
 theorem writeFrames_mono (s : Sys) (first pages v commit) :
     Mono s (writeFrames s first pages v commit) := by
   unfold writeFrames
@@ -564,7 +567,9 @@ theorem coreStep_mono (o : Opts) (s : Sys) (i tx sp c) : Mono s (coreStep o s i 
   · rename_i h; exact (hk (Result.match.isOk.1 h)).trans (effect_mono _ _ _ _ _ _)
   · rename_i h
     split
-    · exact (hk (Result.match.isOk.1 h)).trans (Mono.refl _)
+    · split
+      · exact (hk (Result.match.isOk.1 h)).trans (rollbackTx_mono _ _)
+      · exact (hk (Result.match.isOk.1 h)).trans (Mono.refl _)
     · exact (hk (Result.match.isOk.1 h)).trans ⟨by simp [Lost], rfl, id, by simp⟩
   · rename_i h; exact (hk (Result.match.isOk.1 h)).trans ⟨by simp [Lost], rfl, id, by simp⟩
   · exact Mono.refl s
@@ -685,8 +690,8 @@ theorem gate_reach {scripts : List (List Tx)} {pages errs ckpts : Nat} {reads : 
   | tail _ hn ih => obtain ⟨l, hl⟩ := hn; exact succs_gate _ ih _ hl
 
 theorem coreStep_label (o : Opts) (s : Sys) (i tx sp c j) : (coreStep o s i tx sp c).1 ≠ .kcheck j := by
-  unfold coreStep
-  split <;> (try split) <;> simp
+  unfold coreStep rollbackTx
+  split <;> (try split) <;> (try split) <;> (try split) <;> simp
 
 theorem wckStep_label (o : Opts) (s : Sys) (i c ret j) : (wckStep o s i c ret).1 ≠ .kcheck j := by
   unfold wckStep

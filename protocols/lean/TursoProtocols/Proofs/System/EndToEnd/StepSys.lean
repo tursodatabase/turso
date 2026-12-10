@@ -99,29 +99,98 @@ theorem G_ops {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P)
 theorem Norm.written {s : Sys} {B g P X W} (h : Norm s B g P X W) : s.written = ids (B ++ P) ++ W := by
   obtain ⟨_, _, _, _, _, _, _, h⟩ := h; exact h
 
-/-- The frames of this generation and then the frames of the earlier ones:
-recovery stops at the first old frame, because its `prev` is below `g`. -/
+/-- The longest prefix of `J` whose frames continue the links of `A`. -/
+theorem link_ext (J : List Frame) : ∀ (A : List Frame), linked 0 A →
+    ∃ k ≤ J.length, linked 0 (A ++ J.take k) ∧
+      ∀ h : k < J.length, J[k].prev ≠ Durability.lastSeq 0 (A ++ J.take k) := by
+  induction J with
+  | nil => intro A hA; exact ⟨0, le_rfl, by simpa using hA, fun h => absurd h (by simp)⟩
+  | cons f J ih =>
+    intro A hA
+    by_cases hf : f.prev = Durability.lastSeq 0 A
+    · have hA' : linked 0 (A ++ [f]) := (linked_append 0 A [f]).2 ⟨hA, hf, trivial⟩
+      obtain ⟨k, hk, h1, h2⟩ := ih (A ++ [f]) hA'
+      refine ⟨k + 1, by simp; omega, by simpa using h1, fun h => ?_⟩
+      have := h2 (by simp at h; omega)
+      simpa using this
+    · exact ⟨0, by simp, by simpa using hA, fun _ => by simpa using hf⟩
+
+/-- In a linked chain, each frame links to a frame at or after `p`. -/
+theorem linked_ge : ∀ {p : Nat} {T : List Frame}, linked p T → (∀ f ∈ T, f.prev < f.seq) →
+    ∀ f ∈ T, p ≤ f.prev
+  | _, [], _, _ => by simp
+  | p, x :: T, hl, hs => by
+    intro f hf
+    rcases List.mem_cons.1 hf with rfl | hf
+    · exact le_of_eq hl.1.symm
+    · have h1 := linked_ge hl.2 (fun y hy => hs y (.inr hy)) f hf
+      have h2 := hs x (.inl rfl)
+      have h3 := hl.1
+      omega
+
+theorem lastSeq_drop {p n : Nat} {l : List Frame} (h : n < l.length) :
+    Durability.lastSeq p l ∈ (l.drop n).map (·.seq) := by
+  rw [lastSeq_eq p l (by omega)]
+  refine List.mem_map.2 ⟨_, ?_, rfl⟩
+  rw [List.mem_drop_iff_getElem]
+  exact ⟨l.length - 1 - n, by omega, by congr 1; omega⟩
+
+/-- The frames of this generation and then stale frames: recovery reads the
+frames of `A` and maybe some stale frames that link to them. Those are not
+commit frames, and they link only when no frame of `X` is in `A`. -/
 theorem TI_norm {sc} {s : Sys} {B g P X W} (h : Norm s B g P X W) (hne : flat P ++ X ≠ [])
     (hseq : ∀ f ∈ s.wal, f.prev < f.seq)
     (hdur : ∀ f ∈ s.wal.take (flat P).length, f.st = .durable)
     (hX : (∀ x ∈ X, x.2.2 = false) ∨ ∃ F, X = segs F ∧ InS sc F ∧ ids (B ++ P) ++ [F.id] <+: s.written) :
     TI sc s B g P := by
   obtain ⟨A, J, he, hc, hk, hA, hJ, -⟩ := h
-  have eA : s.wal.take A.length = A := by rw [he]; simp
   have hAne : A ≠ [] := by rintro rfl; exact hne hc.symm
-  refine ⟨A.length, X, B, P, rfl, by rw [he]; simp, by rw [eA]; exact hc, by rw [eA]; exact hk, hdur,
-    fun hl => .inr ?_, .inl rfl, hX⟩
-  have hJm : s.wal[A.length] ∈ J := by
-    have h1 : s.wal.drop A.length = J := by rw [he]; simp
-    have h2 : s.wal[A.length] ∈ s.wal.drop A.length := by
-      rw [List.mem_iff_getElem]; exact ⟨0, by simp; omega, by simp⟩
-    exact h1 ▸ h2
-  obtain ⟨f, hf, hls⟩ := lastSeq_mem (p := 0) hAne
-  rw [eA, hls]
-  have := (hseq _ (List.getElem_mem hl))
-  have := hJ _ hJm
-  have := hA f hf
-  omega
+  have hAl : A.length = (flat P).length + X.length := by
+    have := congrArg List.length hc; simpa using this
+  obtain ⟨k, hkJ, hlk, hstop⟩ := link_ext J A hk
+  have eT : s.wal.take (A.length + k) = A ++ J.take k := by
+    rw [he, List.take_append]; simp
+  have hT : ∀ f ∈ J.take k, Durability.lastSeq 0 A ≤ f.prev :=
+    linked_ge ((linked_append 0 A _).1 hlk).2
+      (fun f hf => hseq f (by rw [he]; exact List.mem_append_right _ (List.mem_of_mem_take hf)))
+  obtain ⟨fl, hfl, hls⟩ := lastSeq_mem (p := 0) hAne
+  have hTc : ∀ f ∈ J.take k,
+      f.commit = false ∧ ∀ q ∈ (A.drop (flat P).length).map (·.seq), f.seq < q := by
+    intro f hf
+    have h1 := hT f hf
+    have h2 := hseq f (by rw [he]; exact List.mem_append_right _ (List.mem_of_mem_take hf))
+    have h3 := hA fl hfl
+    rcases hJ f (List.mem_of_mem_take hf) with h4 | h4
+    · omega
+    · exact h4
+  refine ⟨A.length + k, X ++ (J.take k).map cnt, B, P, rfl, ?_, ?_, by rw [eT]; exact hlk, hdur,
+    fun hl => .inr ?_, .inl rfl, ?_⟩
+  · rw [he, List.length_append]; omega
+  · rw [eT, List.map_append, hc, List.append_assoc]
+  · have hkl : k < J.length := by rw [he, List.length_append] at hl; omega
+    have e : s.wal[A.length + k] = J[k] := by
+      rw [List.getElem_of_eq he hl, List.getElem_append_right (by omega)]
+      simp
+    rw [eT, e]; exact hstop hkl
+  · rcases Nat.eq_zero_or_pos k with rfl | hk0
+    · simpa using hX
+    · have hne' : J.take k ≠ [] := by
+        intro h; rw [List.take_eq_nil_iff] at h; omega
+      obtain ⟨f, hf⟩ := List.exists_mem_of_ne_nil _ hne'
+      have hX0 : X = [] := by
+        rcases X.eq_nil_or_ne_nil with h0 | h0
+        · exact h0
+        · have hq := lastSeq_drop (p := 0) (n := (flat P).length) (l := A)
+            (by have := List.length_pos_iff.2 h0; omega)
+          have h1 := (hTc f hf).2 _ hq
+          have h2 := hT f hf
+          have h3 := hseq f (by rw [he]; exact List.mem_append_right _ (List.mem_of_mem_take hf))
+          omega
+      left
+      intro x hx
+      rw [hX0, List.nil_append] at hx
+      obtain ⟨f, hf, rfl⟩ := List.mem_map.1 hx
+      exact (hTc f hf).1
 
 theorem WSt.waiting {s : Sys} {B g P i tx sp c} (h : WSt s B g P i tx sp c true) :
     Norm s B g P (segs tx) [tx.id] := by

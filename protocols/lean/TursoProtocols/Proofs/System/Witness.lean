@@ -31,7 +31,7 @@ theorem step0 {o : Opts} {s t : Sys} (x : Label × Sys) (ht : x.2 = t)
     (hx : (succs o s)[0]? = some x) : Step o s t :=
   step_of x ht hx
 
-def tx1 : Tx := ⟨1, [], [0]⟩
+def tx1 : Tx := ⟨1, [], [0], false⟩
 def r1 : FrameRange := ⟨1#u64, 1#u64⟩
 
 theorem e_begin (s : Sys) (i : Nat) (tx : Tx) (h : tx.spill = []) :
@@ -186,7 +186,7 @@ theorem e_rb1 (s : Sys) (r ls : Nat)
   rw [crs_mark1]
   simp
 
-def tx2 : Tx := ⟨2, [], [0]⟩
+def tx2 : Tx := ⟨2, [], [0], false⟩
 def r2 : FrameRange := ⟨2#u64, 2#u64⟩
 
 theorem add11 : (1#u64 : U64) + 1#u64 = ok 2#u64 := rfl

@@ -378,6 +378,20 @@ def effect (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCore) (e : Effec
   | .Checkpoint => ckptStart s i (.Passive none) (some (tx, c))
   | _ => setCore s (complete c .Ok) false
 
+/-- Connection `i` rolls back its write transaction (`Pager::rollback_tx`).
+`WalFile::rollback` runs the extracted `wal_rollback.plan` with no savepoint:
+the WAL position of the connection goes back to the committed max frame. Then
+`end_write_tx` releases the write lock. The frames that the transaction wrote
+stay in the WAL above the committed max frame. The model has no checksums and
+no WAL header, so the checksum and the generation of the position are 0. -/
+leaf rollbackTx (rust := "core/storage/pager.rs:3940-3966 rollback_tx" "core/storage/wal.rs:4539-4596 rollback")
+    (s : Sys) (i : Nat) : Label × Sys :=
+  match (wal_rollback.plan ⟨s.maxFrame, (0#u32, 0#u32), 0#u32⟩ none).match with
+  | .ok (.Ok p) =>
+    (.core i "rollback", { s with writer := none }.updConn i fun k =>
+      { k with job := .idle, script := k.script.drop 1, localMax := p.max_frame })
+  | _ => (.panic i, s)
+
 /-- One `step_once` of the core of connection `i`. -/
 def coreStep (o : Opts) (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCore) : Label × Sys :=
   match (CommitCore.step_once inst c { s with cur := i }).match with
@@ -385,7 +399,8 @@ def coreStep (o : Opts) (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCor
   | .ok (some (.Emit e), c', s') => (.core i (reprStr e), effect s' i tx sp c' e)
   | .ok (some (.Done _), _, s') =>
     if sp then
-      (.core i "spill done", setJob s' i (.core tx false (newCore commitCfg) false))
+      if tx.undo then rollbackTx s' i
+      else (.core i "spill done", setJob s' i (.core tx false (newCore commitCfg) false))
     else
       (.core i "ACK", { s' with acked := s'.acked ++ [tx.id] }.updConn i fun k =>
         { k with job := .idle, script := k.script.drop 1 })

@@ -65,6 +65,9 @@ structure Tx where
   spill : List Nat
   /-- Pages that go out with the commit. -/
   pages : List Nat
+  /-- After the spill, the connection runs `ROLLBACK` in place of the commit
+  (`rollbackTx` in Model.lean). It has no effect when `spill` is empty. -/
+  undo : Bool := false
   deriving BEq, Hashable, Repr
 
 /-- All the pages that the transaction writes. -/
