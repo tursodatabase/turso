@@ -1,0 +1,393 @@
+# Real trigger functions, in the forms that applications use. Each test uses
+# several features, and its label names the main feature that it needs.
+#
+# tursopg has no PL/pgSQL yet. Each gap test has a `@compat-gap` label: its
+# default `expect` block is the answer of PostgreSQL 18, and its
+# `expect @tursopg` block is the current answer of tursopg. When tursopg gives
+# the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
+# only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+
+@database :memory:
+
+# Keep the locked rows. The BEFORE DELETE trigger returns NULL for a locked
+# row, so the DELETE skips it, and it returns OLD for the other rows.
+@compat-gap "syntax:plpgsql-return"
+test ignore-deletes {
+    CREATE TABLE settings (name text PRIMARY KEY, value text, locked boolean);
+    INSERT INTO settings VALUES ('theme', 'dark', true), ('lang', 'en', false), ('tz', 'UTC', true);
+    CREATE FUNCTION keep_locked() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF OLD.locked THEN
+            RETURN NULL;
+        END IF;
+        RETURN OLD;
+    END $$;
+    CREATE TRIGGER settings_keep_locked BEFORE DELETE ON settings FOR EACH ROW EXECUTE FUNCTION keep_locked();
+    DELETE FROM settings;
+    SELECT name FROM settings ORDER BY name;
+}
+expect {
+    theme
+    tz
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Keep the time of the last change of each row.
+@compat-gap "syntax:plpgsql-assignment"
+test set-updated-at {
+    CREATE TABLE posts (id int PRIMARY KEY, title text, updated_at timestamptz);
+    INSERT INTO posts VALUES (1, 'a', '2000-01-01 00:00:00+00');
+    CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.updated_at := now();
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER posts_set_updated_at BEFORE UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+    UPDATE posts SET title = 'b';
+    SELECT title, updated_at > '2000-01-01 00:00:00+00' FROM posts;
+}
+expect {
+    b|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Change updated_at only when an UPDATE changes a value. The second UPDATE
+# writes the title that the row already has.
+@compat-gap "syntax:trigger-when"
+test set-updated-at-when-row-changes {
+    CREATE TABLE posts (id int PRIMARY KEY, title text, updated_at timestamptz);
+    INSERT INTO posts VALUES (1, 'a', '2000-01-01 00:00:00+00'), (2, 'b', '2000-01-01 00:00:00+00');
+    CREATE FUNCTION set_updated_at() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.updated_at := now();
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER posts_set_updated_at BEFORE UPDATE ON posts FOR EACH ROW
+        WHEN (OLD.* IS DISTINCT FROM NEW.*) EXECUTE FUNCTION set_updated_at();
+    UPDATE posts SET title = 'c' WHERE id = 1;
+    UPDATE posts SET title = 'b' WHERE id = 2;
+    SELECT id, title, updated_at > '2000-01-01 00:00:00+00' FROM posts ORDER BY id;
+}
+expect {
+    1|c|t
+    2|b|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Store each email address in lowercase, so that a search for the lowercase
+# address finds it.
+@compat-gap "syntax:plpgsql-assignment"
+test lowercase-email {
+    CREATE TABLE users (id int PRIMARY KEY, email text UNIQUE);
+    CREATE FUNCTION lowercase_email() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.email := lower(NEW.email);
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER users_lowercase_email BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION lowercase_email();
+    INSERT INTO users VALUES (1, 'Ann@Example.com');
+    SELECT id, email FROM users WHERE email = 'ann@example.com';
+}
+expect {
+    1|ann@example.com
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Keep the creation time when an UPDATE tries to change it.
+@compat-gap "syntax:plpgsql-assignment"
+test keep-created-at {
+    CREATE TABLE posts (id int PRIMARY KEY, title text, created_at timestamptz);
+    INSERT INTO posts VALUES (1, 'a', '2000-01-01 00:00:00+00');
+    CREATE FUNCTION keep_created_at() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.created_at := OLD.created_at;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER posts_keep_created_at BEFORE UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION keep_created_at();
+    UPDATE posts SET title = 'b', created_at = '2020-01-01 00:00:00+00';
+    SELECT title, created_at = '2000-01-01 00:00:00+00' FROM posts;
+}
+expect {
+    b|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Refuse to delete rows that other records must keep.
+@compat-gap "syntax:plpgsql-raise"
+test refuse-deletes {
+    CREATE TABLE invoices (id int PRIMARY KEY, total int);
+    INSERT INTO invoices VALUES (1, 100);
+    CREATE FUNCTION refuse_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        RAISE EXCEPTION 'invoice % cannot be deleted', OLD.id USING HINT = 'Cancel the invoice instead.';
+    END $$;
+    CREATE TRIGGER invoices_refuse_delete BEFORE DELETE ON invoices FOR EACH ROW EXECUTE FUNCTION refuse_delete();
+    DELETE FROM invoices WHERE id = 1;
+}
+@sqlstate P0001
+expect error {
+    invoice 1 cannot be deleted
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Refuse a row that breaks a rule, with the SQLSTATE of a CHECK constraint.
+@compat-gap "syntax:plpgsql-if"
+test validate-row {
+    CREATE TABLE products (id int PRIMARY KEY, price numeric);
+    CREATE FUNCTION check_price() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.price < 0 THEN
+            RAISE EXCEPTION 'price must not be negative: %', NEW.price USING ERRCODE = 'check_violation';
+        END IF;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER products_check_price BEFORE INSERT ON products FOR EACH ROW EXECUTE FUNCTION check_price();
+    INSERT INTO products VALUES (1, 10);
+    INSERT INTO products VALUES (2, -5);
+}
+@sqlstate 23514
+expect error {
+    price must not be negative: -5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# One function sets the timestamps for INSERT and for UPDATE. Schemas often
+# use one BEFORE INSERT OR UPDATE trigger for this. tursopg refuses a trigger
+# for two events (see unsupported.sqltest), so this test uses two triggers.
+@compat-gap "syntax:plpgsql-trigger-variables"
+test one-function-for-insert-and-update {
+    CREATE TABLE posts (id int PRIMARY KEY, title text, created_at timestamptz, updated_at timestamptz);
+    CREATE FUNCTION set_timestamps() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF TG_OP = 'INSERT' THEN
+            NEW.created_at := now();
+        ELSE
+            NEW.created_at := OLD.created_at;
+        END IF;
+        NEW.updated_at := now();
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER posts_set_timestamps_on_insert BEFORE INSERT ON posts FOR EACH ROW EXECUTE FUNCTION set_timestamps();
+    CREATE TRIGGER posts_set_timestamps_on_update BEFORE UPDATE ON posts FOR EACH ROW EXECUTE FUNCTION set_timestamps();
+    INSERT INTO posts (id, title, created_at) VALUES (1, 'a', '2000-01-01 00:00:00+00');
+    UPDATE posts SET title = 'b', created_at = '2000-01-01 00:00:00+00';
+    SELECT title, created_at > '2000-01-01 00:00:00+00', updated_at >= created_at FROM posts;
+}
+expect {
+    b|t|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Record each change of status in a history table. The WHEN condition skips
+# an UPDATE that keeps the same status.
+@compat-gap "syntax:plpgsql-sql-statement"
+test record-status-changes {
+    CREATE TABLE orders (id int PRIMARY KEY, status text);
+    CREATE TABLE order_status_history (order_id int, old_status text, new_status text);
+    INSERT INTO orders VALUES (1, 'new'), (2, 'new');
+    CREATE FUNCTION record_status_change() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO order_status_history VALUES (NEW.id, OLD.status, NEW.status);
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER orders_record_status_change AFTER UPDATE OF status ON orders FOR EACH ROW
+        WHEN (OLD.status IS DISTINCT FROM NEW.status) EXECUTE FUNCTION record_status_change();
+    UPDATE orders SET status = 'paid' WHERE id = 1;
+    UPDATE orders SET status = 'new' WHERE id = 2;
+    UPDATE orders SET status = 'shipped' WHERE id = 1;
+    SELECT order_id, old_status, new_status FROM order_status_history ORDER BY order_id, new_status;
+}
+expect {
+    1|new|paid
+    1|paid|shipped
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Copy the price of the product into the order item. A later change of the
+# product price does not change the order.
+@compat-gap "syntax:plpgsql-select-into"
+test copy-price-from-product {
+    CREATE TABLE products (id int PRIMARY KEY, price int);
+    CREATE TABLE order_items (order_id int, product_id int, price int);
+    INSERT INTO products VALUES (1, 10), (2, 25);
+    CREATE FUNCTION copy_price() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        SELECT price INTO NEW.price FROM products WHERE id = NEW.product_id;
+        RETURN NEW;
+    END $$;
+    CREATE TRIGGER order_items_copy_price BEFORE INSERT ON order_items FOR EACH ROW EXECUTE FUNCTION copy_price();
+    INSERT INTO order_items (order_id, product_id) VALUES (1, 1), (1, 2);
+    UPDATE products SET price = 99 WHERE id = 1;
+    SELECT product_id, price FROM order_items ORDER BY product_id;
+}
+expect {
+    1|10
+    2|25
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Refuse an order with more than 10 items. The AFTER triggers run after the
+# whole INSERT, so the trigger of its first row already sees 13 items.
+@compat-gap "syntax:trigger-after-row"
+test check-order-size {
+    CREATE TABLE order_items (order_id int, qty int);
+    CREATE FUNCTION check_order_size() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF (SELECT sum(qty) FROM order_items WHERE order_id = NEW.order_id) > 10 THEN
+            RAISE EXCEPTION 'adding % items makes order % too large', NEW.qty, NEW.order_id;
+        END IF;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER order_items_check_size AFTER INSERT ON order_items FOR EACH ROW EXECUTE FUNCTION check_order_size();
+    INSERT INTO order_items VALUES (1, 4), (1, 4);
+    INSERT INTO order_items VALUES (1, 2), (1, 3);
+}
+@sqlstate P0001
+expect error {
+    adding 2 items makes order 1 too large
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Write a row to an audit log for each change. Schemas often use one AFTER
+# INSERT OR UPDATE OR DELETE trigger for this. tursopg refuses a trigger for
+# several events, so this test uses three triggers.
+@compat-gap "syntax:plpgsql-sql-statement"
+test audit-log {
+    CREATE TABLE accounts (id int PRIMARY KEY, balance int);
+    CREATE TABLE audit_log (table_name text, operation text, row_id int);
+    CREATE FUNCTION audit() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF TG_OP = 'DELETE' THEN
+            INSERT INTO audit_log VALUES (TG_TABLE_NAME, TG_OP, OLD.id);
+        ELSE
+            INSERT INTO audit_log VALUES (TG_TABLE_NAME, TG_OP, NEW.id);
+        END IF;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER accounts_audit_insert AFTER INSERT ON accounts FOR EACH ROW EXECUTE FUNCTION audit();
+    CREATE TRIGGER accounts_audit_update AFTER UPDATE ON accounts FOR EACH ROW EXECUTE FUNCTION audit();
+    CREATE TRIGGER accounts_audit_delete AFTER DELETE ON accounts FOR EACH ROW EXECUTE FUNCTION audit();
+    INSERT INTO accounts VALUES (1, 100), (2, 50);
+    UPDATE accounts SET balance = balance - 10 WHERE id = 1;
+    DELETE FROM accounts WHERE id = 2;
+    SELECT table_name, operation, row_id FROM audit_log ORDER BY row_id, operation;
+}
+expect {
+    accounts|INSERT|1
+    accounts|UPDATE|1
+    accounts|DELETE|2
+    accounts|INSERT|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Keep the number of comments in the row of each post.
+@compat-gap "syntax:plpgsql-sql-statement"
+test counter-cache {
+    CREATE TABLE posts (id int PRIMARY KEY, comment_count int DEFAULT 0);
+    CREATE TABLE comments (id int PRIMARY KEY, post_id int);
+    INSERT INTO posts (id) VALUES (1), (2);
+    CREATE FUNCTION count_comment() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF TG_OP = 'INSERT' THEN
+            UPDATE posts SET comment_count = comment_count + 1 WHERE id = NEW.post_id;
+        ELSE
+            UPDATE posts SET comment_count = comment_count - 1 WHERE id = OLD.post_id;
+        END IF;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER comments_count_insert AFTER INSERT ON comments FOR EACH ROW EXECUTE FUNCTION count_comment();
+    CREATE TRIGGER comments_count_delete AFTER DELETE ON comments FOR EACH ROW EXECUTE FUNCTION count_comment();
+    INSERT INTO comments VALUES (1, 1), (2, 1), (3, 2);
+    DELETE FROM comments WHERE id = 1;
+    SELECT id, comment_count FROM posts ORDER BY id;
+}
+expect {
+    1|1
+    2|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Make a profile row for each new user.
+@compat-gap "syntax:plpgsql-sql-statement"
+test profile-for-new-user {
+    CREATE TABLE users (id int PRIMARY KEY, name text);
+    CREATE TABLE profiles (user_id int PRIMARY KEY REFERENCES users (id), bio text DEFAULT '');
+    CREATE FUNCTION create_profile() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        INSERT INTO profiles (user_id) VALUES (NEW.id);
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER users_create_profile AFTER INSERT ON users FOR EACH ROW EXECUTE FUNCTION create_profile();
+    INSERT INTO users VALUES (1, 'ann'), (2, 'bob');
+    SELECT u.name, p.bio = '' FROM users u JOIN profiles p ON p.user_id = u.id ORDER BY u.name;
+}
+expect {
+    ann|t
+    bob|t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Mark a row as deleted, and keep it.
+@compat-gap "syntax:plpgsql-sql-statement"
+test soft-delete {
+    CREATE TABLE items (id int PRIMARY KEY, deleted boolean DEFAULT false);
+    INSERT INTO items (id) VALUES (1), (2);
+    CREATE FUNCTION soft_delete() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        UPDATE items SET deleted = true WHERE id = OLD.id;
+        RETURN NULL;
+    END $$;
+    CREATE TRIGGER items_soft_delete BEFORE DELETE ON items FOR EACH ROW EXECUTE FUNCTION soft_delete();
+    DELETE FROM items WHERE id = 1;
+    SELECT id, deleted FROM items ORDER BY id;
+}
+expect {
+    1|t
+    2|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
