@@ -101,14 +101,14 @@ pub fn try_extract_prepare(
     let parameter_count = stmt.argtypes.len();
     let query = stmt
         .query
-        .as_ref()
-        .and_then(|node| node.node.as_ref())
+        .as_deref()
         .ok_or_else(|| ParseError::internal_error("PREPARE has no query"))?;
-    let query = query
-        .deparse(pg_query::DeparseOptions::default())
-        .map_err(|error| {
-            ParseError::not_supported(format!("this statement in PREPARE: {error}"))
-        })?;
+    let query = crate::copy_parse_tree(query)?
+        .node
+        .ok_or_else(|| ParseError::internal_error("PREPARE has no query"))?;
+    let query = crate::deparse_statement(query).map_err(|error| {
+        ParseError::not_supported(format!("this statement in PREPARE: {error}"))
+    })?;
     let mut parameters = parameters_of(&query)?;
     if parameters
         .iter()
