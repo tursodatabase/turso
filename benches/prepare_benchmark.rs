@@ -261,6 +261,19 @@ fn agg_window_functions(bencher: Bencher) {
 
 // --- Subqueries ------------------------------------------------------------
 
+// A scalar subquery in the result column of a scalar subquery, at each level.
+// The planner plans each level with a call of its own functions, so this
+// measures the cost of each level of nested query.
+#[turso_macros::divan_bench_single_call(args = [4, 16, 64])]
+fn subquery_scalar_nested(bencher: Bencher, depth: usize) {
+    let sql = format!(
+        "SELECT {}age{} FROM users",
+        "(SELECT ".repeat(depth),
+        ")".repeat(depth)
+    );
+    bench_prepare(bencher, &sql);
+}
+
 #[turso_macros::divan_bench_single_call]
 fn subquery_scalar_correlated(bencher: Bencher) {
     bench_prepare(
