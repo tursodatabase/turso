@@ -407,6 +407,13 @@ These are errors with SQLSTATE `0A000`:
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
   statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
+- A parameter with a `DEFAULT`, and a `VARIADIC` parameter. tursopg first
+  makes the checks of PostgreSQL: a `VARIADIC` parameter that is not an
+  array or not the last input parameter, and a `DEFAULT` in a place where
+  PostgreSQL does not allow one, get `42P13`, as in PostgreSQL. A trigger
+  function with a `VARIADIC` array parameter also gets `42P13` when
+  `check_function_bodies` is on. A `DEFAULT NULL` of a type that cannot
+  take NULL, such as `trigger`, gets the error of PostgreSQL.
 - A function whose compilation looks up an object, such as a variable of a
   type in a schema other than `pg_catalog` and `public`, or a result type
   written with `%TYPE`.

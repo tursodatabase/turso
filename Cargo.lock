@@ -7525,6 +7525,7 @@ dependencies = [
  "thiserror 2.0.16",
  "turso_ast",
  "turso_pg_catalog",
+ "turso_pg_typing",
 ]
 
 [[package]]

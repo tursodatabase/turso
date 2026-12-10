@@ -196,6 +196,49 @@ expect @tursopg error {
     a BEGIN ATOMIC function body is not supported
 }
 
+# The validator of SQL functions refuses a pseudo-type after the look for an
+# existing function. tursopg cannot analyze a RETURN or BEGIN ATOMIC body, or
+# look up a setting of SET, before the look. It gives the error of the
+# validator in place of its refusal, which is the error of PostgreSQL when
+# the body and the options are valid.
+test return-function-body-with-a-parameter-of-a-pseudo-type {
+    CREATE FUNCTION f(a cstring) RETURNS int LANGUAGE sql RETURN 1;
+}
+@sqlstate 42P13
+expect error {
+    SQL functions cannot have arguments of type cstring
+}
+
+test begin-atomic-function-body-with-a-result-of-a-pseudo-type {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE sql BEGIN ATOMIC SELECT 1; END;
+}
+@sqlstate 42P13
+expect error {
+    SQL functions cannot return type trigger
+}
+
+test set-option-in-a-function-with-a-parameter-of-a-pseudo-type {
+    CREATE FUNCTION f(a cstring) RETURNS int LANGUAGE sql SET work_mem = '64kB' AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    SQL functions cannot have arguments of type cstring
+}
+
+# PostgreSQL gives the error of a RETURN body that does not analyze first.
+@compat-gap "syntax:create-function"
+test return-function-body-with-an-unknown-column-and-a-parameter-of-a-pseudo-type {
+    CREATE FUNCTION f(a cstring) RETURNS int LANGUAGE sql RETURN nosuch;
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" does not exist
+}
+@sqlstate 42P13
+expect @tursopg error {
+    SQL functions cannot have arguments of type cstring
+}
+
 test function-without-body {
     CREATE FUNCTION one() RETURNS int LANGUAGE sql;
 }
@@ -5467,6 +5510,249 @@ test variadic-parameter-with-the-name-of-another-parameter-errors {
 @sqlstate 42P13
 expect error {
     parameter name "a" used more than once
+}
+
+# PostgreSQL checks each parameter in turn: a VARIADIC parameter, then its
+# name. It refuses a pseudo-type for a function in SQL after the list.
+test variadic-parameter-that-is-not-an-array-errors {
+    CREATE FUNCTION f(VARIADIC a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+# name has an element type, but not the subscript handler of arrays, so
+# PostgreSQL's get_element_type finds no element type.
+test variadic-parameter-of-type-name-errors {
+    CREATE FUNCTION f(VARIADIC a name) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+@compat-gap "syntax:create-function"
+test variadic-parameter-of-type-oidvector {
+    CREATE FUNCTION f(VARIADIC a oidvector) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+test variadic-parameter-of-a-polymorphic-type-that-is-not-an-array-errors {
+    CREATE FUNCTION f(VARIADIC a anyelement) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+test input-parameter-after-a-variadic-parameter-errors {
+    CREATE FUNCTION f(VARIADIC a int[], b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be the last input parameter
+}
+
+test variadic-parameter-of-a-pseudo-type-errors {
+    CREATE FUNCTION f(VARIADIC a cstring) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+test variadic-parameter-after-a-parameter-of-a-pseudo-type-errors {
+    CREATE FUNCTION f(a cstring, VARIADIC b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+test parameter-name-used-twice-after-a-parameter-of-a-pseudo-type-errors {
+    CREATE FUNCTION f(a cstring, a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    parameter name "a" used more than once
+}
+
+test default-of-an-out-parameter-errors {
+    CREATE FUNCTION f(OUT a int DEFAULT 1) LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    only input parameters can have default values
+}
+
+test parameter-without-default-after-one-with-default-errors {
+    CREATE FUNCTION f(a int DEFAULT 1, b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    input parameters after one with a default value must also have defaults
+}
+
+test parameter-without-default-after-a-null-default-errors {
+    CREATE FUNCTION f(a int DEFAULT NULL, b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    input parameters after one with a default value must also have defaults
+}
+
+# PostgreSQL converts a NULL default with the input function of the type
+# when that function is not strict. The input function of a pseudo-type
+# such as trigger refuses every value. NULL cannot become internal, nor
+# anyenum, which needs an enum type. It can become the other polymorphic
+# types.
+test parameter-with-a-null-default-of-type-trigger-errors {
+    CREATE FUNCTION f(a trigger DEFAULT NULL, b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 0A000
+expect error {
+    cannot accept a value of type trigger
+}
+
+test parameter-with-a-null-default-of-type-tsm-handler-errors {
+    CREATE FUNCTION f(a tsm_handler DEFAULT NULL) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+}
+@sqlstate 0A000
+expect error {
+    cannot accept a value of type tsm_handler
+}
+
+test parameter-with-a-null-default-of-type-internal-errors {
+    CREATE FUNCTION f(a internal DEFAULT NULL, b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42804
+expect error {
+    argument of DEFAULT must be type internal, not type unknown
+}
+
+test parameter-with-a-null-default-of-type-anyenum-errors {
+    CREATE FUNCTION f(a anyenum DEFAULT NULL, b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42804
+expect error {
+    argument of DEFAULT must be type anyenum, not type unknown
+}
+
+test parameter-without-default-after-a-null-default-of-type-anyelement-errors {
+    CREATE FUNCTION f(a anyelement DEFAULT NULL, b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    input parameters after one with a default value must also have defaults
+}
+
+test parameter-without-default-after-a-null-default-of-type-record-errors {
+    CREATE FUNCTION f(a record DEFAULT NULL, b int) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+}
+@sqlstate 42P13
+expect error {
+    input parameters after one with a default value must also have defaults
+}
+
+# PostgreSQL computes a default before it checks the next parameter, and
+# fails for this one. tursopg cannot compute it, so it refuses it there.
+@compat-gap "syntax:create-function"
+test parameter-without-default-after-a-default-that-does-not-compute {
+    CREATE FUNCTION f(a int DEFAULT 'x', b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "x"
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# PostgreSQL refuses a SETOF parameter right after it reads the type, before
+# the checks of a VARIADIC parameter.
+test setof-parameter-errors {
+    CREATE FUNCTION f(a setof int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    functions cannot accept set arguments
+}
+
+test variadic-setof-parameter-errors {
+    CREATE FUNCTION f(VARIADIC a setof int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    functions cannot accept set arguments
+}
+
+# PostgreSQL looks up the type of a parameter before its other checks, and
+# fails when the table or the column of a %TYPE does not exist. tursopg
+# cannot look up a %TYPE, so it checks no more SETOF, VARIADIC or DEFAULT
+# rules from there.
+@compat-gap "syntax:create-function"
+test variadic-parameter-of-a-column-type-that-is-not-an-array {
+    CREATE TABLE t (x int);
+    CREATE FUNCTION f(VARIADIC a t.x%TYPE, b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test parameter-of-the-column-type-of-a-missing-table-before-a-parameter-without-default {
+    CREATE FUNCTION f(a nosuch.x%TYPE DEFAULT NULL, b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P01
+expect error {
+    relation "nosuch" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "syntax:create-function"
+test parameter-of-a-missing-column-type-before-a-setof-parameter {
+    CREATE TABLE t (x int);
+    CREATE FUNCTION f(a t.nocol%TYPE, b SETOF int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42703
+expect error {
+    column "nocol" of relation "t" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+# PostgreSQL's validator of SQL functions refuses a result of a pseudo-type
+# after the checks of the statement, such as ROWS.
+test rows-before-a-result-of-a-pseudo-type-errors {
+    CREATE FUNCTION f(a int) RETURNS cstring LANGUAGE sql ROWS 5 AS 'SELECT 1';
+}
+@sqlstate 22023
+expect error {
+    ROWS is not applicable when function does not return a set
+}
+
+# PostgreSQL refuses a parameter of a pseudo-type in a function in SQL in
+# its validator, after the checks of the statement, such as ROWS.
+test rows-before-a-parameter-of-a-pseudo-type-errors {
+    CREATE FUNCTION f(a cstring) RETURNS int LANGUAGE sql ROWS 5 AS 'SELECT 1';
+}
+@sqlstate 22023
+expect error {
+    ROWS is not applicable when function does not return a set
 }
 
 # A parameter without a name does not count.

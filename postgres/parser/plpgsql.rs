@@ -17,9 +17,9 @@ use pg_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmtReturn, ResTar
 use crate::grammar_error::{grammar_error, known_error, matches_format, KnownError};
 use crate::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_ERROR_IN_ASSIGNMENT, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_COLUMN_REFERENCE, SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    SQLSTATE_NULL_VALUE_NOT_ALLOWED, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR,
-    SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_NULL_VALUE_NOT_ALLOWED,
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use crate::ParseError;
 
@@ -253,14 +253,15 @@ impl CompileError {
     // errors of CREATE FUNCTION itself (functioncmds.c and its copy in
     // pg_query_parse_plpgsql.c), the errors of the PL/pgSQL compiler
     // (pl_comp.c, pl_gram.y), and the errors of the core grammar and scanner
-    // (gram.y, scan.l), which the compiler uses for the SQL of the body. Every
-    // other error is an error of the compiler with syntax_error. A message of
-    // the compiler that has two SQLSTATEs does not tell which one PostgreSQL
-    // gives, so it gets feature_not_supported. The tables also have the hints
-    // of these errors. grammar_error gives the errors of the core grammar and
-    // scanner, as for the parser of a statement. An error of libpg_query that
-    // holds its SQLSTATE, its hint and the step that raised it would replace
-    // the tables.
+    // (gram.y, scan.l), which the compiler uses for the SQL of the body.
+    // tursopg checks VARIADIC parameters and defaults before it uses the result
+    // of libpg_query, so their errors are not in the tables. Every other error
+    // is an error of the compiler with syntax_error. A message of the compiler
+    // that has two SQLSTATEs does not tell which one PostgreSQL gives, so it
+    // gets feature_not_supported. The tables also have the hints of these
+    // errors. grammar_error gives the errors of the core grammar and scanner,
+    // as for the parser of a statement. An error of libpg_query that holds its
+    // SQLSTATE, its hint and the step that raised it would replace the tables.
     pub(crate) fn into_parse_error(self, body: &str, check_function_bodies: bool) -> ParseError {
         let message = match self {
             CompileError::Compiler(message) => message,
@@ -302,15 +303,21 @@ impl CompileError {
                 ),
             );
         }
-        if COMPILE_ERRORS_WITH_TWO_SQLSTATES.contains(&message.as_str()) {
-            return ParseError::not_supported(format!(
-                "a PL/pgSQL function that gets this compile error is not supported: {message}"
-            ));
-        }
-        known_error(COMPILE_ERRORS, &message)
-            .or_else(|| grammar_error(body, &message))
-            .unwrap_or_else(|| ParseError::sqlstate(SQLSTATE_SYNTAX_ERROR, message))
+        compiler_error(message, body)
     }
+}
+
+/// The error of PostgreSQL for a function with the body `body` that the
+/// PL/pgSQL compiler refuses with the message `message`.
+pub(crate) fn compiler_error(message: String, body: &str) -> ParseError {
+    if COMPILE_ERRORS_WITH_TWO_SQLSTATES.contains(&message.as_str()) {
+        return ParseError::not_supported(format!(
+            "a PL/pgSQL function that gets this compile error is not supported: {message}"
+        ));
+    }
+    known_error(COMPILE_ERRORS, &message)
+        .or_else(|| grammar_error(body, &message))
+        .unwrap_or_else(|| ParseError::sqlstate(SQLSTATE_SYNTAX_ERROR, message))
 }
 
 /// The error of CREATE FUNCTION itself with the message `message`, and not
@@ -352,19 +359,15 @@ const BODY_TYPE_ERROR: &str = "type \"%s\" does not exist";
 /// check_function_bodies is off. function_body gives the errors for a missing
 /// body, two bodies and an inline body before libpg_query runs, so they are not
 /// in the table. The copy of CREATE FUNCTION in libpg_query cannot look up a
-/// type, so it refuses each VARIADIC parameter. Its errors for VARIADIC are not
-/// in the table: tursopg refuses a VARIADIC parameter before it compiles the
-/// function.
+/// type, so it refuses each VARIADIC parameter, and it does not compute a
+/// default. Its errors for SETOF and VARIADIC parameters and for defaults are
+/// not in the table: tursopg checks them before it compiles the function.
 #[rustfmt::skip]
 const DEFINITION_ERRORS: &[KnownError] = &[
     ("type %s does not exist", SQLSTATE_UNDEFINED_OBJECT, None),
     ("SQL function cannot accept shell type %s", SQLSTATE_INVALID_FUNCTION_DEFINITION, None),
     ("SQL function cannot return shell type %s", SQLSTATE_INVALID_FUNCTION_DEFINITION, None),
     ("type modifier cannot be specified for shell type \"%s\"", SQLSTATE_SYNTAX_ERROR, None),
-    ("functions cannot accept set arguments", SQLSTATE_INVALID_FUNCTION_DEFINITION, None),
-    ("only input parameters can have default values", SQLSTATE_INVALID_FUNCTION_DEFINITION, None),
-    ("cannot use table references in parameter default value", SQLSTATE_INVALID_COLUMN_REFERENCE, None),
-    ("input parameters after one with a default value must also have defaults", SQLSTATE_INVALID_FUNCTION_DEFINITION, None),
     ("function result type must be %s because of OUT parameters", SQLSTATE_INVALID_FUNCTION_DEFINITION, None),
     ("function result type must be specified", SQLSTATE_INVALID_FUNCTION_DEFINITION, None),
 ];

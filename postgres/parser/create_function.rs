@@ -11,17 +11,18 @@ use crate::cmdtag::CommandTag;
 use crate::names::extract_key_columns;
 use crate::plpgsql::CompileError;
 use crate::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_TOO_MANY_ARGUMENTS,
-    SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
+    SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_SYNTAX_ERROR,
+    SQLSTATE_TOO_MANY_ARGUMENTS, SQLSTATE_UNDEFINED_OBJECT,
 };
 use crate::{FunctionTypeUse, ParseError};
 use pg_query::protobuf::{
-    node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
+    a_const, node::Node, CreateFunctionStmt, DefElem, FunctionParameter, FunctionParameterMode,
     PLpgSqlFunction, TypeName, VariableSetKind,
 };
 use pg_query::NodeEnum;
 use std::collections::HashMap;
+use turso_pg_typing::{resolve, Builtins, Catalog};
 
 /// The largest number of parameters of a function, which PostgreSQL has as
 /// the build constant FUNC_MAX_ARGS.
@@ -48,14 +49,33 @@ pub(crate) fn check_create_function(
     }
     let options = function_options(&stmt.options)?;
     let language = function_language(&options, stmt)?;
-    let is_sql = language == "sql";
     let parameters = function_parameters(stmt)?;
     let mut parameter_types = Vec::with_capacity(parameters.len());
+    let mut after_column_type = false;
     for (position, parameter) in parameters.iter().enumerate() {
-        parameter_types.push(check_parameter_type(parameter, is_sql)?);
+        let class = check_parameter_type(parameter)?;
+        // PostgreSQL looks up the type of each parameter before its other
+        // checks, and fails when the table or the column of a %TYPE does
+        // not exist. tursopg cannot look up a %TYPE, and refuses it after
+        // the loop. So it checks the SETOF, VARIADIC and DEFAULT rules only
+        // for the parameters before the first %TYPE.
+        // FIXME(pg-catalog): The check of the names also runs after a %TYPE,
+        // so it gives 42P13 where PostgreSQL fails at the lookup of a column
+        // that does not exist. A lookup of the column in pg_attribute would
+        // give the error of PostgreSQL, or the type, and then all checks
+        // could run after a %TYPE.
+        after_column_type |= class == TypeClass::ColumnType;
+        if !after_column_type {
+            check_setof_parameter(parameter)?;
+            check_variadic_parameter(parameter, &class, &parameters[..position])?;
+        }
         check_parameter_name(parameter, &parameters[..position])?;
+        if !after_column_type {
+            check_parameter_default(parameter, &parameters[..position])?;
+        }
+        parameter_types.push(class);
     }
-    let result_type = check_result_type(stmt, &parameters, &parameter_types, is_sql)?;
+    let result_type = check_result_type(stmt, &parameters, &parameter_types)?;
     let returns_set = stmt.return_type.as_ref().is_some_and(|t| t.setof);
     if options.contains_key("rows") && !returns_set {
         return Err(ParseError::sqlstate(
@@ -72,9 +92,25 @@ pub(crate) fn check_create_function(
         ));
     }
     let body = function_body(&options, stmt, &language)?;
-    // PostgreSQL looks up these options before it looks for an existing
-    // function, and tursopg cannot look them up.
-    check_lookup_options(&stmt.options)?;
+    // tursopg refuses the options that PostgreSQL looks up, and a RETURN or
+    // BEGIN ATOMIC body, before the look for an existing function, because
+    // it cannot do what PostgreSQL does with them before the look. When the
+    // validator of SQL functions refuses a pseudo-type of the function after
+    // the look, PostgreSQL gives that error unless these steps fail first,
+    // and tursopg gives it in place of its refusal.
+    // FIXME(pg-catalog): tursopg guesses that the lookups and the analysis
+    // of the body succeed. A lookup of the options and an analysis of the
+    // body with the types of pg_type and pg_proc would give the error of
+    // PostgreSQL in all cases.
+    let refuse_before_look = |refusal: ParseError| {
+        if language != "sql" {
+            return refusal;
+        }
+        check_sql_types(result_type.as_ref(), &parameter_types)
+            .err()
+            .unwrap_or(refusal)
+    };
+    check_lookup_options(&stmt.options).map_err(refuse_before_look)?;
     if language == "plpgsql" {
         // The copy of PostgreSQL's CREATE FUNCTION in libpg_query gives the
         // errors that the checks above do not give, such as a result type
@@ -97,8 +133,9 @@ pub(crate) fn check_create_function(
             compiled,
             body,
             &options,
-            result_type.as_ref(),
+            &parameters,
             &parameter_types,
+            result_type.as_ref(),
             check_function_bodies,
         )
         .err());
@@ -108,9 +145,15 @@ pub(crate) fn check_create_function(
     // analyze such a body, so it refuses it before it looks.
     match stmt.sql_body.as_ref().and_then(|body| body.node.as_ref()) {
         Some(Node::ReturnStmt(_)) => {
-            return Err(ParseError::not_supported("a RETURN function body"))
+            return Err(refuse_before_look(ParseError::not_supported(
+                "a RETURN function body",
+            )))
         }
-        Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
+        Some(_) => {
+            return Err(refuse_before_look(ParseError::not_supported(
+                "a BEGIN ATOMIC function body",
+            )))
+        }
         None => {}
     }
     let signature = check_signature_features(&parameters, &parameter_types, result_type.as_ref());
@@ -154,6 +197,9 @@ fn check_sql_function(
     signature: Result<(), ParseError>,
 ) -> Result<(), ParseError> {
     let is_sql = language == "sql";
+    if is_sql {
+        check_sql_types(result_type, parameter_types)?;
+    }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
         _ => None,
@@ -170,8 +216,8 @@ fn check_sql_function(
         check_body_statements(statements)?;
     }
     signature?;
-    for class in parameter_types {
-        check_parameter_features(class)?;
+    for (parameter, class) in parameters.iter().zip(parameter_types) {
+        check_parameter_features(parameter, class)?;
     }
     if let Some(class) = result_type {
         check_result_features(stmt, class)?;
@@ -183,13 +229,15 @@ fn check_sql_function(
 /// function in PL/pgSQL, which the compiler gave as `compiled`, then the
 /// error for the first feature that tursopg does not support. Ok for a
 /// trigger function that tursopg can define.
+#[expect(clippy::too_many_arguments)]
 fn check_plpgsql_function(
     stmt: &CreateFunctionStmt,
     compiled: Result<PLpgSqlFunction, CompileError>,
     body: &str,
     options: &HashMap<&str, &DefElem>,
-    result_type: Option<&TypeClass>,
+    parameters: &[&FunctionParameter],
     parameter_types: &[TypeClass],
+    result_type: Option<&TypeClass>,
     check_function_bodies: bool,
 ) -> Result<(), ParseError> {
     // PostgreSQL's plpgsql_validator refuses the pseudo-types that PL/pgSQL
@@ -219,10 +267,34 @@ fn check_plpgsql_function(
             }
         }
     }
+    let pseudo_result = match result_type {
+        Some(TypeClass::Pseudo(name)) => Some(name.as_str()),
+        _ => None,
+    };
+    // FIXME(pg-catalog): libpg_query cannot look up the element type of an
+    // array type, so it refuses each VARIADIC parameter. Here tursopg gives
+    // the error of PostgreSQL's compiler for a trigger function or an event
+    // trigger function with arguments (pl_comp.c), and refuses the other
+    // functions with a VARIADIC parameter. A libpg_query that looks up the
+    // element type would compile these functions and give the errors.
+    if parameters
+        .iter()
+        .any(|parameter| parameter.mode() == FunctionParameterMode::FuncParamVariadic)
+    {
+        let arguments_error = match pseudo_result {
+            Some("trigger") => Some("trigger functions cannot have declared arguments"),
+            Some("event_trigger") => Some("event trigger functions cannot have declared arguments"),
+            _ => None,
+        };
+        if let (Some(message), true) = (arguments_error, check_function_bodies) {
+            return Err(crate::plpgsql::compiler_error(message.to_string(), body));
+        }
+        return Err(ParseError::not_supported("a VARIADIC parameter"));
+    }
     let function = compiled.map_err(|error| error.into_parse_error(body, check_function_bodies))?;
 
     // PostgreSQL accepts the statement from here on.
-    if !matches!(result_type, Some(TypeClass::Pseudo(name)) if name == "trigger") {
+    if pseudo_result != Some("trigger") {
         return Err(ParseError::not_supported(
             "a PL/pgSQL function that does not return trigger",
         ));
@@ -349,21 +421,14 @@ fn function_parameters(stmt: &CreateFunctionStmt) -> Result<Vec<&FunctionParamet
         .collect()
 }
 
-/// The class of a parameter's type, or PostgreSQL's error for a type that a
-/// parameter cannot have.
-fn check_parameter_type(
-    parameter: &FunctionParameter,
-    is_sql: bool,
-) -> Result<TypeClass, ParseError> {
+/// The class of a parameter's type, or the error for a type that is not
+/// built in, which only a caller with a connection can tell.
+fn check_parameter_type(parameter: &FunctionParameter) -> Result<TypeClass, ParseError> {
     let type_name = parameter
         .arg_type
         .as_ref()
         .ok_or_else(|| ParseError::internal_error("function parameter without a type"))?;
     match classify_type(type_name)? {
-        TypeClass::Pseudo(name) if is_sql => Err(ParseError::sqlstate(
-            SQLSTATE_INVALID_FUNCTION_DEFINITION,
-            format!("SQL functions cannot have arguments of type {name}"),
-        )),
         TypeClass::NotBuiltIn { schema, name } => Err(ParseError::UnresolvedFunctionType {
             schema,
             name,
@@ -375,6 +440,199 @@ fn check_parameter_type(
     }
 }
 
+/// Raises PostgreSQL's error for a SETOF parameter.
+fn check_setof_parameter(parameter: &FunctionParameter) -> Result<(), ParseError> {
+    if parameter.arg_type.as_ref().is_some_and(|t| t.setof) {
+        return Err(ParseError::sqlstate(
+            SQLSTATE_INVALID_FUNCTION_DEFINITION,
+            "functions cannot accept set arguments".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Raises the errors of PostgreSQL's interpret_function_parameter_list for
+/// a VARIADIC parameter, for `parameter`, whose type is `class`, after the
+/// parameters `earlier`: an input parameter after a VARIADIC parameter, and
+/// a VARIADIC parameter whose type is not an array.
+fn check_variadic_parameter(
+    parameter: &FunctionParameter,
+    class: &TypeClass,
+    earlier: &[&FunctionParameter],
+) -> Result<(), ParseError> {
+    let invalid = |message: &str| {
+        ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message.to_string())
+    };
+    let mode = parameter.mode();
+    let follows_variadic = earlier
+        .iter()
+        .any(|earlier| earlier.mode() == FunctionParameterMode::FuncParamVariadic);
+    if follows_variadic && is_input(mode) {
+        return Err(invalid(
+            "VARIADIC parameter must be the last input parameter",
+        ));
+    }
+    if mode != FunctionParameterMode::FuncParamVariadic {
+        return Ok(());
+    }
+    // PostgreSQL accepts anyarray, anycompatiblearray, "any" and each type
+    // that has an element type (get_element_type).
+    let is_array = match class {
+        TypeClass::Array(_) => true,
+        TypeClass::Polymorphic(name) => matches!(name.as_str(), "anyarray" | "anycompatiblearray"),
+        TypeClass::Pseudo(name) => name == "\"any\"" || name.ends_with("[]"),
+        TypeClass::Base => {
+            let type_name = parameter
+                .arg_type
+                .as_ref()
+                .expect("check_parameter_type refuses a parameter without a type");
+            let names = extract_key_columns(&type_name.names)?;
+            names
+                .last()
+                .is_some_and(|name| has_element_type(name.as_str()))
+        }
+        TypeClass::ColumnType => {
+            unreachable!("check_create_function checks no VARIADIC rule from a %TYPE on")
+        }
+        TypeClass::NotBuiltIn { .. } => {
+            unreachable!("check_parameter_type refuses a type that is not built in")
+        }
+    };
+    if !is_array {
+        return Err(invalid("VARIADIC parameter must be an array"));
+    }
+    Ok(())
+}
+
+/// Whether the built-in type `name` has an element type, as PostgreSQL's
+/// get_element_type finds it. int2vector and oidvector are such types, and
+/// name and point are not.
+fn has_element_type(name: &str) -> bool {
+    Builtins.type_oid(name).is_some_and(|oid| {
+        resolve::get_element_type(&Builtins, i64::from(oid)) != resolve::INVALID_OID
+    })
+}
+
+/// Raises the errors of PostgreSQL's interpret_function_parameter_list for
+/// the DEFAULT of `parameter`, after the parameters `earlier`: a DEFAULT of
+/// an output parameter, and an input parameter without a DEFAULT after one
+/// with a DEFAULT. PostgreSQL computes the default between these checks.
+fn check_parameter_default(
+    parameter: &FunctionParameter,
+    earlier: &[&FunctionParameter],
+) -> Result<(), ParseError> {
+    let invalid = |message: &str| {
+        ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message.to_string())
+    };
+    match (&parameter.defexpr, is_input(parameter.mode())) {
+        (Some(_), false) => Err(invalid("only input parameters can have default values")),
+        // FIXME(pg-catalog): PostgreSQL computes the default here, and fails
+        // for a default that it cannot compute or convert to the type of the
+        // parameter, such as 'x' for an integer parameter. tursopg knows only
+        // that NULL, and an integer constant for a number type, compute. It
+        // refuses any other default here, before the checks of the later
+        // parameters. An expression tree that carries PostgreSQL types, with
+        // the casts of pg_cast, would compute the default.
+        (Some(default), true) if !default_computes(default, parameter)? => Err(
+            ParseError::not_supported("a function parameter with a DEFAULT"),
+        ),
+        (None, true) if earlier.iter().any(|earlier| earlier.defexpr.is_some()) => Err(invalid(
+            "input parameters after one with a default value must also have defaults",
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Whether PostgreSQL surely computes `default` as a value of the type of
+/// `parameter`: NULL, or an integer constant for a number type without a
+/// type modifier. Gives the error of PostgreSQL for a NULL that it cannot
+/// convert to the type of the parameter.
+fn default_computes(
+    default: &pg_query::protobuf::Node,
+    parameter: &FunctionParameter,
+) -> Result<bool, ParseError> {
+    let Some(Node::AConst(constant)) = &default.node else {
+        return Ok(false);
+    };
+    let type_name = parameter
+        .arg_type
+        .as_ref()
+        .expect("check_parameter_type refuses a parameter without a type");
+    let names = extract_key_columns(&type_name.names)?;
+    let name = names.last().map(String::as_str);
+    if constant.isnull {
+        if let (Some(name), true) = (name, type_name.array_bounds.is_empty()) {
+            check_null_default(name)?;
+        }
+        return Ok(true);
+    }
+    let is_number = matches!(
+        name,
+        Some("int4" | "int8" | "numeric" | "float4" | "float8")
+    );
+    Ok(is_number
+        && type_name.typmods.is_empty()
+        && type_name.array_bounds.is_empty()
+        && matches!(constant.val, Some(a_const::Val::Ival(_))))
+}
+
+/// Raises the error of PostgreSQL for a NULL default of a parameter of the
+/// built-in type `name`. PostgreSQL converts NULL with the input function of
+/// the type when that function is not strict, as pg_proc says, and the input
+/// function of a pseudo-type such as trigger refuses every value.
+/// PostgreSQL does not convert NULL, which has the type unknown, to internal
+/// at all. Nor does it convert NULL to anyenum: its check of the polymorphic
+/// types needs an enum type for anyenum, and unknown is not one
+/// (check_generic_type_consistency).
+fn check_null_default(name: &str) -> Result<(), ParseError> {
+    if matches!(name, "internal" | "anyenum") {
+        return Err(ParseError::sqlstate(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!("argument of DEFAULT must be type {name}, not type unknown"),
+        ));
+    }
+    let input = Builtins
+        .type_oid(name)
+        .and_then(turso_pg_catalog::PgType::by_oid)
+        .map(|row| row.typinput);
+    let is_strict = input
+        .and_then(turso_pg_catalog::PgProc::by_oid)
+        .is_none_or(|row| row.proisstrict);
+    if !is_strict {
+        return Err(ParseError::sqlstate(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("cannot accept a value of type {name}"),
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a result and then a parameter of a pseudo-type in a function in
+/// SQL, as PostgreSQL's validator of SQL functions does after the look for
+/// an existing function.
+fn check_sql_types(
+    result_type: Option<&TypeClass>,
+    parameter_types: &[TypeClass],
+) -> Result<(), ParseError> {
+    if let Some(TypeClass::Pseudo(name)) = result_type {
+        if !matches!(name.as_str(), "record" | "void") {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_INVALID_FUNCTION_DEFINITION,
+                format!("SQL functions cannot return type {name}"),
+            ));
+        }
+    }
+    for class in parameter_types {
+        if let TypeClass::Pseudo(name) = class {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_INVALID_FUNCTION_DEFINITION,
+                format!("SQL functions cannot have arguments of type {name}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// The class of the result type, or PostgreSQL's error for a function
 /// without a result type or with a type that a result cannot have. A
 /// function with OUT parameters can leave out its result type.
@@ -382,7 +640,6 @@ fn check_result_type(
     stmt: &CreateFunctionStmt,
     parameters: &[&FunctionParameter],
     parameter_types: &[TypeClass],
-    is_sql: bool,
 ) -> Result<Option<TypeClass>, ParseError> {
     let invalid =
         |message: String| ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message);
@@ -412,9 +669,6 @@ fn check_result_type(
         TypeClass::Pseudo(name) if name == "internal" => Err(invalid(
             "unsafe use of pseudo-type \"internal\"".to_string(),
         )),
-        TypeClass::Pseudo(name) if is_sql && !matches!(name.as_str(), "record" | "void") => {
-            Err(invalid(format!("SQL functions cannot return type {name}")))
-        }
         TypeClass::NotBuiltIn { schema, name } => Err(ParseError::UnresolvedFunctionType {
             schema,
             name,
@@ -428,6 +682,13 @@ fn check_result_type(
         }),
         class => Ok(Some(class)),
     }
+}
+
+fn is_input(mode: FunctionParameterMode) -> bool {
+    !matches!(
+        mode,
+        FunctionParameterMode::FuncParamOut | FunctionParameterMode::FuncParamTable
+    )
 }
 
 fn is_output(mode: FunctionParameterMode) -> bool {
@@ -541,20 +802,9 @@ fn check_parameter_name(
     if parameter.name.is_empty() {
         return Ok(());
     }
-    let is_input_only = |parameter: &FunctionParameter| {
-        matches!(
-            parameter.mode(),
-            FunctionParameterMode::FuncParamIn
-                | FunctionParameterMode::FuncParamDefault
-                | FunctionParameterMode::FuncParamVariadic
-        )
-    };
-    let is_output_only = |parameter: &FunctionParameter| {
-        matches!(
-            parameter.mode(),
-            FunctionParameterMode::FuncParamOut | FunctionParameterMode::FuncParamTable
-        )
-    };
+    let is_input_only =
+        |parameter: &FunctionParameter| is_input(parameter.mode()) && !is_output(parameter.mode());
+    let is_output_only = |parameter: &FunctionParameter| !is_input(parameter.mode());
     let used = earlier.iter().any(|earlier| {
         earlier.name == parameter.name
             && !(is_input_only(parameter) && is_output_only(earlier))
@@ -571,8 +821,8 @@ fn check_parameter_name(
 
 /// Refuses the parts of the signature of a function that tursopg cannot read
 /// as PostgreSQL does before it looks for an existing function: a parameter
-/// that is not an input parameter, a VARIADIC parameter, a DEFAULT, which
-/// PostgreSQL computes, and a type written with %TYPE.
+/// that is not an input parameter, a DEFAULT, which PostgreSQL computes, and
+/// a type written with %TYPE.
 fn check_signature_features(
     parameters: &[&FunctionParameter],
     parameter_types: &[TypeClass],
@@ -589,11 +839,9 @@ fn check_signature_features(
             FunctionParameterMode::FuncParamTable => {
                 return Err(ParseError::not_supported("RETURNS TABLE"))
             }
-            FunctionParameterMode::FuncParamVariadic => {
-                return Err(ParseError::not_supported("a VARIADIC parameter"))
-            }
             FunctionParameterMode::FuncParamIn
             | FunctionParameterMode::FuncParamDefault
+            | FunctionParameterMode::FuncParamVariadic
             | FunctionParameterMode::Undefined => {}
         }
         if parameter.defexpr.is_some() {
@@ -613,7 +861,13 @@ fn check_signature_features(
     Ok(())
 }
 
-fn check_parameter_features(class: &TypeClass) -> Result<(), ParseError> {
+fn check_parameter_features(
+    parameter: &FunctionParameter,
+    class: &TypeClass,
+) -> Result<(), ParseError> {
+    if parameter.mode() == FunctionParameterMode::FuncParamVariadic {
+        return Err(ParseError::not_supported("a VARIADIC parameter"));
+    }
     match class {
         TypeClass::Base => Ok(()),
         TypeClass::Polymorphic(name) => Err(ParseError::not_supported(format!(
