@@ -104,6 +104,11 @@ impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
     /// Computes `value` and converts it to the type of `column`. Then it
     /// writes the value into the NEW row of the statement, so that a later
     /// read of the column, in this body or after it, reads the new value.
+    #[turso_macros::funnel(
+        id = "new-row-write",
+        bans = ["Insn::SetParam { $$$ }"],
+        scope = ["core/translate/**/*.rs"],
+    )]
     pub(crate) fn write_new(&mut self, column: Column, value: &ast::Expr) -> Result<()> {
         let Column(index) = column;
         let parameter = {
