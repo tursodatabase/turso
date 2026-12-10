@@ -1181,6 +1181,8 @@ pub struct ProgramState {
     pre_op_registers: Option<Box<[String]>>,
     pub(crate) result_row: Option<Row>,
     last_compare: Option<std::cmp::Ordering>,
+    /// The pending DeferredSeek of each cursor. Empty until the first
+    /// DeferredSeek of the statement, because most statements have none.
     deferred_seeks: Vec<Option<DeferredSeekState>>,
     /// Indicate whether a coroutine has ended for a given yield register.
     /// If an element is present, it means the coroutine with the given register number has ended.
@@ -1397,7 +1399,7 @@ impl ProgramState {
             pre_op_registers: None,
             result_row: None,
             last_compare: None,
-            deferred_seeks: vec![None; max_cursors],
+            deferred_seeks: Vec::new(),
             ended_coroutine: vec![],
             once: SmallVec::<[u32; 4]>::new(),
             execution_state: ProgramExecutionState::Init,
@@ -1571,7 +1573,9 @@ impl ProgramState {
             if !self.cursor_seqs.is_empty() {
                 self.cursor_seqs.resize(max_cursors, 0);
             }
-            self.deferred_seeks.resize(max_cursors, None);
+            if !self.deferred_seeks.is_empty() {
+                self.deferred_seeks.resize(max_cursors, None);
+            }
         }
         self.result_row = None;
         if let Some(max_registers) = max_registers {
@@ -1668,6 +1672,22 @@ impl ProgramState {
         self.pending_cdc_info = None;
         self.subprogram_stmt_cache.clear();
         self.pending_fresh_tx = None;
+    }
+
+    /// The pending DeferredSeek of cursor `cursor_id`. The first call makes a
+    /// slot for each cursor of the program.
+    fn deferred_seek_mut(&mut self, cursor_id: CursorID) -> &mut Option<DeferredSeekState> {
+        if self.deferred_seeks.is_empty() {
+            self.deferred_seeks.resize(self.cursors.len(), None);
+        }
+        &mut self.deferred_seeks[cursor_id]
+    }
+
+    /// Cancels the pending DeferredSeek of cursor `cursor_id`, if there is one.
+    fn cancel_deferred_seek(&mut self, cursor_id: CursorID) {
+        if let Some(deferred_seek) = self.deferred_seeks.get_mut(cursor_id) {
+            *deferred_seek = None;
+        }
     }
 
     /// The sequence counter of cursor `cursor_id`. The first call makes a
