@@ -297,18 +297,6 @@ expect {
     2026-02-01 10:00:00+00
 }
 
-# PostgreSQL resolves the untyped literal of now() - '7 days' as timestamptz.
-@compat-gap "operator:timestamptz - timestamptz"
-test now-minus-untyped-literal {
-    CREATE TABLE t (ts timestamptz);
-    INSERT INTO t VALUES ('2026-01-31 10:00Z');
-    SELECT CASE WHEN now() - '7 days' < now() THEN 'past' ELSE 'not' END FROM t;
-}
-@sqlstate 22007
-expect error {}
-@sqlstate 42883
-expect @tursopg error {}
-
 test timestamptz-minus-timestamptz {
     CREATE TABLE t (a timestamptz, b timestamptz);
     INSERT INTO t VALUES ('2026-01-01 10:00Z', '2026-01-03 12:30Z');

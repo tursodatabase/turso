@@ -61,6 +61,14 @@ pub(crate) struct Operator {
 /// `~~` is LIKE, and always has a function of the frontend that runs it: see
 /// `choose_like`.
 pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
+    let choice = choose_operator_for(op, operands)?;
+    if let OperatorChoice::Chosen(chosen) = &choice {
+        read_string_literals(operands, chosen)?;
+    }
+    Ok(choice)
+}
+
+fn choose_operator_for(op: &str, operands: &[OperandType]) -> Result<OperatorChoice> {
     check_enum_operands(op, operands)?;
     if matches!(op, "~~" | "~~*") {
         return choose_like(op, operands);
@@ -158,6 +166,32 @@ pub(crate) fn choose_operator(op: &str, operands: &[OperandType]) -> Result<Oper
         cast_operands: vec![],
         function: operator_function(op, &[ty, ty]),
     }))
+}
+
+/// Reads each string literal that the chosen operator takes as a type with
+/// the INPUT of the type, so that a literal that is not a value of the type
+/// fails when the operator is chosen, before an operator above this one is
+/// chosen for the result. A literal that the INPUT cannot read yet, such as
+/// `now`, is left to the engine.
+fn read_string_literals(operands: &[OperandType], chosen: &ChosenOperator) -> Result<()> {
+    for (operand, wanted) in operands.iter().zip(&chosen.operands) {
+        let OperandType::StringLiteral(literal) = operand else {
+            continue;
+        };
+        if wanted.array_dimensions > 0 {
+            continue;
+        }
+        let input = pg_type_oid(&wanted.name).and_then(crate::pg_type::type_input);
+        if let Some(input) = input {
+            match input(None, literal) {
+                Err(error) if crate::error::sqlstate(&error) != SQLSTATE_FEATURE_NOT_SUPPORTED => {
+                    return Err(error)
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fails with 42883 when an operand is an enum and the operator has no row for it. An enum has the
@@ -2689,7 +2723,7 @@ mod tests {
 
     #[test]
     fn an_untyped_literal_next_to_a_time_type_is_resolved_as_postgres_resolves_it() {
-        let literal = || OperandType::StringLiteral("1 day".to_string());
+        let literal = |text: &str| OperandType::StringLiteral(text.to_string());
         let choice = |op: &str, operands: &[OperandType]| {
             choose_operator(op, operands).map(|choice| match choice {
                 OperatorChoice::Chosen(chosen) => Some((
@@ -2706,22 +2740,23 @@ mod tests {
         };
         let names = |left: &str, right: &str| vec![left.to_string(), right.to_string()];
         assert_eq!(
-            choice("+", &[registered("timestamp"), literal()]).unwrap(),
+            choice("+", &[registered("timestamp"), literal("1 day")]).unwrap(),
             Some((2066, names("timestamp", "interval"), vec![false, true]))
         );
         assert_eq!(
-            choice("+", &[literal(), registered("timestamptz")]).unwrap(),
+            choice("+", &[literal("1 day"), registered("timestamptz")]).unwrap(),
             Some((2554, names("interval", "timestamptz"), vec![true, false]))
         );
         assert_eq!(
-            choice("-", &[registered("timestamp"), literal()]).unwrap(),
+            choice("-", &[registered("timestamp"), literal("2026-01-01")]).unwrap(),
             Some((2067, names("timestamp", "timestamp"), vec![false, true]))
         );
         assert_eq!(
-            choice("*", &[registered("interval"), literal()]).unwrap(),
+            choice("*", &[registered("interval"), literal("2")]).unwrap(),
             Some((1583, names("interval", "float8"), vec![false, true]))
         );
-        let error = choice("+", &[registered("date"), literal()]).expect_err("two rows take it");
+        let error =
+            choice("+", &[registered("date"), literal("1 day")]).expect_err("two rows take it");
         assert!(error
             .to_string()
             .contains("operator is not unique: date + unknown"));
