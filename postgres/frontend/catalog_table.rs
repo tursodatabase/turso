@@ -155,9 +155,9 @@ pub(crate) struct Catalog {
     /// and its rowid.
     table: BTreeTable,
     /// For each column, the INPUT of its type when the type does not store
-    /// text. The built-in rows and the stored table hold a value of such a
-    /// type as PostgreSQL prints it, and the overlay gives the value that
-    /// the type stores.
+    /// text. The built-in rows hold a value of such a type as PostgreSQL
+    /// prints it, and the overlay gives the value that the type stores, as
+    /// the stored table holds it.
     inputs: Vec<Option<TextInput>>,
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
@@ -326,19 +326,6 @@ impl Catalog {
     /// before it gets here.
     pub(crate) fn insert_statements(&self, row: &[Value]) -> Result<Vec<String>> {
         assert_eq!(row.len(), self.column_count(), "a row of {}", self.name());
-        // The stored table is not STRICT, so an INSERT statement gives a
-        // value the affinity of the declared type of its column. A column
-        // such as `name` has the affinity NUMERIC, which makes the text
-        // `12` a number. Only `text` is known to keep a text here. Bytecode
-        // of a `CatalogWriter` writes a row with a text in another column.
-        for (value, column) in row.iter().zip(self.table.columns()) {
-            assert!(
-                !matches!(value, Value::Text(_)) || column.ty_str.eq_ignore_ascii_case("text"),
-                "an INSERT statement changes a text in the column {:?} of {}",
-                column.name,
-                self.name()
-            );
-        }
         let key = self.key_values(row)?;
         let mut statements = self.tombstone_statements(&key)?;
         let values: Vec<String> = row
@@ -455,8 +442,8 @@ impl Catalog {
         )
     }
 
-    /// Changes the values of `row`, as the built-in rows and the stored
-    /// table hold them, to the values that the types of the overlay store.
+    /// Changes the values of `row`, a built-in row, to the values that the
+    /// types of the columns store.
     fn convert_row(&self, row: &mut [Value]) -> Result<()> {
         for (value, input) in row.iter_mut().zip(&self.inputs) {
             if let (Value::Text(text), Some(input)) = (&*value, input) {
@@ -542,11 +529,14 @@ impl VirtualTableModule for CatalogVTab {
 
     /// The `CREATE TABLE` statement of the overlay: the columns of the
     /// stored table and the column `tableoid` after them. The overlay is
-    /// STRICT, so that its columns have the types that they name.
+    /// STRICT, as the stored table is, so that its columns have the types
+    /// that they name.
     fn schema(&self, _args: &[Value]) -> Result<String> {
-        let mut create_sql = self.0.table.to_sql();
-        create_sql.truncate(create_sql.len() - 1);
-        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN) STRICT"))
+        let create_sql = self.0.table.to_sql();
+        let columns = create_sql
+            .strip_suffix(") STRICT")
+            .expect("the stored table of a catalog is STRICT");
+        Ok(format!("{columns}, tableoid INTEGER HIDDEN) STRICT"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -904,7 +894,6 @@ impl CatalogCursor {
                             self.catalog.name()
                         ))
                     })?;
-                self.catalog.convert_row(&mut values)?;
                 self.row = values;
                 self.current = Current::Stored(rowid);
                 Ok(IOResult::Done(true))
@@ -983,7 +972,7 @@ mod tests {
             [
                 "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
                  classoid INTEGER NOT NULL, objsubid int4 NOT NULL, \
-                 description text NOT NULL)",
+                 description text NOT NULL) STRICT",
                 "CREATE UNIQUE INDEX pg_description_o_c_o_index \
                  ON pg_description (objoid, classoid, objsubid)",
             ]

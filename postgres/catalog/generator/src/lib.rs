@@ -82,12 +82,11 @@
 //! | `timestamptz`, `pg_lsn`, `anyarray`, `_pg_statistic`, `pg_ndistinct`, `pg_dependencies`, `pg_mcv_list` | `TEXT` |
 //! | `bytea`                                           | `BLOB`      |
 //!
-//! The stored table of a catalog is not STRICT, so a type name there is
-//! only a name: the table holds each value as the built-in rows write it
-//! (see below). An array is `TEXT` and not an array type such as `oid[]`,
-//! because core has arrays only in STRICT tables. An `oid` is `INTEGER`
-//! for now (see `column_type` of `sql.rs`). A `regproc` holds the oid of a
-//! function, as PostgreSQL stores it.
+//! The table is STRICT, so a column has the type that it names, and holds
+//! the values that the type stores. An array is `TEXT` for now, and not an
+//! array type such as `oid[]`. An `oid` is `INTEGER` for now (see
+//! `column_type` of `sql.rs`). A `regproc` holds the oid of a function, as
+//! PostgreSQL stores it.
 
 //!
 //! # The built-in rows of a catalog
