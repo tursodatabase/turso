@@ -79,8 +79,13 @@ theorem G_publish {sc z} {s : Sys} {B g P} {i tx r} (hG : G sc z s B g P) (hw : 
     simp only [List.length_map, List.length_append, hsg, hG.lenP] at this
     omega
   have eA : s.wal.take (lmx s i) = A := by rw [he, ← hAl]; simp
+  have hAd : A.drop (flat (P ++ [tx])).length = [] := by
+    apply List.drop_eq_nil_of_le
+    have := congrArg List.length hc
+    rw [flat_snoc]; simp only [List.length_map, List.length_append] at this ⊢; omega
   have hN : Norm u B g (P ++ [tx]) [] [] :=
-    ⟨A, J, he, by rw [flat_snoc, List.append_nil]; exact hc, hk, hA, hJ,
+    ⟨A, J, he, by rw [flat_snoc, List.append_nil]; exact hc, hk, hA,
+      fun f hf => by rw [hAd]; exact (hJ f hf).imp_right fun h => ⟨h.1, fun _ hq => by simp at hq⟩,
       by show s.written = _; rw [hwr]; simp [ids]⟩
   have hck := ckW_false hG hw
   have hgj : ∀ j, guardOf (u.conn j).job = guardOf (s.conn j).job := fun j => by
@@ -207,7 +212,13 @@ theorem G_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) (hG 
   | s7 r h1 h2 h3 h4 =>
     exact ⟨P, List.prefix_refl _, by rw [e_s7]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s8 r h1 (hl.trans h2) h3 h4)⟩
   | s8 r h1 h2 h3 h4 =>
-    exact ⟨P, List.prefix_refl _, by rw [e_s8]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c1 (hl.trans h2) h3 h4)⟩
+    refine ⟨P, List.prefix_refl _, ?_⟩
+    cases hu : tx.undo
+    · rw [e_s8 _ _ _ _ hu]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c1 (hl.trans h2) h3 h4)
+    · rw [e_s8u _ _ _ _ hu]
+      exact G_release (s := { s with cur := i }) hG1 hi hw hown
+        (fun hs => (h4 hs).drop_x (seg_nocommit _ _)) (fun _ h => List.mem_of_mem_drop h) trivial
+        (fun _ _ => trivial) rfl rfl
   | c1 h1 h2 h3 =>
     exact ⟨P, List.prefix_refl _, by rw [e_c1]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c2 (hl.trans h1) h2 h3)⟩
   | c2 h1 h2 h3 =>

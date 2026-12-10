@@ -77,7 +77,7 @@ theorem spill_ack_reachable_holds : TursoProtocols.Props.SpillAckReachable := by
     refine .head (step0 _ (e_s5 _ 0 tS r1) rfl) ?_
     refine .head (step0 _ (e_s6 _ 0 tS r1) rfl) ?_
     refine .head (step0 _ (e_s7 _ 0 tS r1) rfl) ?_
-    refine .head (step0 _ (e_s8 _ 0 tS r1) rfl) ?_
+    refine .head (step0 _ (e_s8 _ 0 tS r1 rfl) rfl) ?_
     refine .head (step0 _ (e_c1 _ 0 tS) rfl) ?_
     refine .head (step0 _ (e_c2 _ 0 tS) rfl) ?_
     refine .head (step0 _ (e_c3 _ 0 tS) rfl) ?_
