@@ -8,6 +8,8 @@
 //!   - in_on_second_column : SELECT d FROM pk4 WHERE a = ? AND b IN (10 values) AND c = ?
 //!   - in_on_two_columns : SELECT d FROM pk4 WHERE a IN (2 values) AND b = ? AND c IN (10 values)
 //!   - in_subquery_after_eq_prefix : SELECT d FROM pk4 WHERE a = ? AND b = ? AND c IN (SELECT c FROM keys)
+//!   - in_filter_after_analyze : SELECT d FROM pk4 WHERE a = ? AND b IN (10 values) AND c IN (10 values)
+//!     AND d IN (10 values), after ANALYZE
 //!
 //! Each call of the measured closure binds a different key, steps the prepared
 //! statement to the end and resets it. The keys are spread over the table, so the
@@ -24,6 +26,11 @@
 //! index entries with that prefix. The expected plans show which columns Turso seeks.
 //! Each `in_*` lookup returns at most 20 rows, so the time shows how many index
 //! entries the search reads, and not the cost to return the rows.
+//!
+//! in_filter_after_analyze runs ANALYZE first. Each `(a, b, c)` prefix has one row,
+//! so SQLite does not seek once for each value of the `IN` on `d`: it reads the row
+//! of each `(a, b, c)` and uses the `IN` on `d` as a filter. This benchmark returns
+//! 100 rows.
 //!
 //! The `in_*` benchmarks make `PK4_LOOKUPS` different lookups before the
 //! measurement, check the number of rows of each one, and then run them in turn.
@@ -193,6 +200,26 @@ fn in_subquery_after_eq_prefix(bencher: Bencher) {
     );
 }
 
+#[turso_macros::divan_bench]
+fn in_filter_after_analyze(bencher: Bencher) {
+    bench_in_with_setup(
+        bencher,
+        "ANALYZE",
+        "SELECT d FROM pk4 WHERE a = ?1 \
+         AND b IN (?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         AND c IN (?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21) \
+         AND d IN ('d', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm')",
+        &["SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)"],
+        IN_VALUES * IN_VALUES,
+        |n| {
+            let mut params = vec![pk4_a(n, 0)];
+            params.extend((0..IN_VALUES).map(|i| pk4_b(n, i)));
+            params.extend((0..IN_VALUES).map(|i| pk4_c(n, i)));
+            params
+        },
+    );
+}
+
 fn bench_point(bencher: Bencher, sql: &str, expected_plan: &[&str]) {
     let (db, conn) = seed_database();
     assert_plan(&db, &conn, sql, expected_plan);
@@ -248,7 +275,22 @@ fn bench_in(
     rows: i64,
     params: impl Fn(i64) -> Vec<Value>,
 ) {
+    bench_in_with_setup(bencher, "", sql, expected_plan, rows, params);
+}
+
+/// Runs `sql` on `pk4` as [bench_in] does, after it runs `setup` on `pk4`.
+fn bench_in_with_setup(
+    bencher: Bencher,
+    setup: &str,
+    sql: &str,
+    expected_plan: &[&str],
+    rows: i64,
+    params: impl Fn(i64) -> Vec<Value>,
+) {
     let (db, conn) = seed_pk4_database();
+    if !setup.is_empty() {
+        execute(&db, &conn, setup);
+    }
     assert_plan(&db, &conn, sql, expected_plan);
     let mut stmt = conn.prepare(sql).unwrap();
     // Make the parameters before the measurement, so that the measurement does
