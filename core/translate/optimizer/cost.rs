@@ -79,6 +79,7 @@ impl std::ops::Deref for Cost {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IndexInfo {
     pub unique: bool,
+    pub ephemeral: bool,
     pub column_count: usize,
     /// Whether the index satisfies the query without table lookups.
     /// True for genuinely covering indexes and for multi-index branches
@@ -286,12 +287,14 @@ pub(crate) fn index_access_is_unique_point_lookup(
     let index_info = match index {
         Some(index) => IndexInfo {
             unique: index.unique,
+            ephemeral: index.ephemeral,
             column_count: index.columns.len(),
             covering: false,
             rows_per_leaf_page: 0.0,
         },
         None => IndexInfo {
             unique: true,
+            ephemeral: false,
             column_count: 1,
             covering: false,
             rows_per_leaf_page: 0.0,
@@ -377,7 +380,7 @@ pub(crate) fn estimate_rows_per_seek(
         }
     }
 
-    if let Some(rows) = default_rows_for_first_column_of_unique_key(
+    if let Some(rows) = default_rows_for_first_column_of_index(
         index_info,
         constraints,
         usable_constraint_refs,
@@ -411,31 +414,54 @@ pub(crate) fn estimate_rows_per_seek(
 /// uses for a one-column prefix.
 const DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX: f64 = 10.0;
 
-/// Rows per seek with `=` on only the first column of a unique index with
-/// several columns, such as a composite primary key, when ANALYZE has no
-/// stats. Returns `None` for any other seek.
+/// Rows per seek with `=` on only the first column of an index when ANALYZE
+/// has no stats. Returns `None` for any other seek.
 ///
-/// The per-column estimate for that column is a fixed fraction of the table,
-/// so `l_orderkey = ?` on TPC-H's PRIMARY KEY (l_orderkey, l_linenumber)
-/// estimates thousands of rows of a 6M-row lineitem table, where the first
-/// key column usually matches a few rows. Like SQLite, the estimate is 10
-/// rows, times the selectivity of any range constraint on the next column.
-/// Longer prefixes keep the product of the per-column estimates, which
-/// includes the factor of every column that leads no index.
-fn default_rows_for_first_column_of_unique_key(
+/// SQLite's `sqlite3DefaultRowEst()` gives the first column of *any* index a
+/// flat 10-row estimate. Turso applies that default in two cases:
+///
+///  * the first column of a unique index with several columns, such as a
+///    composite primary key. The per-column estimate for that column is a
+///    fixed fraction of the table, so `l_orderkey = ?` on TPC-H's PRIMARY KEY
+///    (l_orderkey, l_linenumber) estimates thousands of rows of a 6M-row
+///    lineitem table, where the first key column usually matches a few rows.
+///  * a join column of any index. For the inner table of a nested-loop join,
+///    the join key is probed once per outer row, so the first-column default
+///    is the right order of magnitude. Without this, a non-unique index on the
+///    join column is estimated at `sel_eq * rows` (e.g. ~100 rows of a 100k
+///    table) and loses to a unique index that happens to constrain a constant
+///    first column, even though that constant index matches the whole table.
+///    SQLite picks the join index here; matching its estimate lets the
+///    residual-output tie-break in `choose_best_btree_candidate` do the same.
+///
+/// The estimate is 10 rows, times the selectivity of any range constraint on
+/// the next column. Longer prefixes keep the product of the per-column
+/// estimates, which includes the factor of every column that leads no index.
+fn default_rows_for_first_column_of_index(
     index_info: IndexInfo,
     constraints: &[Constraint],
     usable_constraint_refs: &[RangeConstraintRef],
     base_row_count: RowCountEstimate,
 ) -> Option<f64> {
-    if !index_info.unique || index_info.column_count < 2 {
-        return None;
-    }
     let eq_prefix_len = usable_constraint_refs
         .iter()
         .take_while(|cref| cref.eq.is_some())
         .count();
     if eq_prefix_len != 1 {
+        return None;
+    }
+    // The leading equality constrains the first column of the index. Apply the
+    // flat default to a unique composite key, or to any real index whose
+    // leading equality is a join predicate (the inner table of a nested-loop
+    // join). Ephemeral/build indexes are excluded so hash-join-vs-build-index
+    // cost decisions keep their existing estimates.
+    let leading_eq_is_join_predicate = usable_constraint_refs[0]
+        .eq
+        .as_ref()
+        .is_some_and(|eq| !constraints[eq.constraint_pos].lhs_mask.is_empty());
+    let is_unique_composite_key = index_info.unique && index_info.column_count >= 2;
+    let is_real_join_index = !index_info.ephemeral && leading_eq_is_join_predicate;
+    if !is_unique_composite_key && !is_real_join_index {
         return None;
     }
     let range_selectivity: f64 = usable_constraint_refs[1..]
@@ -650,6 +676,7 @@ mod tests {
     fn covering_index() -> IndexInfo {
         IndexInfo {
             unique: false,
+            ephemeral: false,
             column_count: 2,
             covering: true,
             rows_per_leaf_page: 100.0,
