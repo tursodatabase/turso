@@ -289,15 +289,18 @@ fn emit_delete_rowset(
             db: table_ref.namespace.database_id,
         });
 
-        // Open all indexes for writing (needed for DELETE)
+        // Open all indexes for writing (needed for DELETE). IdxDelete finds its
+        // cursor by key, so reuse the cursor that InitLoop or the RowSet plan
+        // already has for each index. OpenWrite then keeps the open cursor
+        // instead of allocating one that nothing uses.
         let write_indices: Vec<_> = resolver.with_schema(table_ref.namespace.database_id, |s| {
             s.get_indices(table_ref.namespace.id, table_ref.table.name())
                 .cloned()
                 .collect()
         });
         for index in &write_indices {
-            let index_cursor_id = program.alloc_cursor_index(
-                Some(CursorKey::index(table_ref.internal_id, index.clone())),
+            let index_cursor_id = program.alloc_cursor_index_if_not_exists(
+                CursorKey::index(table_ref.internal_id, index.clone()),
                 index,
             )?;
             program.emit_insn(Insn::OpenWrite {

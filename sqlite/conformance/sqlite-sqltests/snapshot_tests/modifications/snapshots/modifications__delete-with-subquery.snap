@@ -50,8 +50,8 @@ addr  opcode            p1  p2  p3  p4            p5  comment
   26  Next               0  18   0                 0
   27  Close              1   0   0                 0
   28  OpenWrite          1   5   0                 0  root=5; iDb=0
-  29  OpenWrite          5  13   0                 0  root=13; iDb=0
-  30  OpenWrite          6  12   0                 0  root=12; iDb=0
+  29  OpenWrite          2  13   0                 0  root=13; iDb=0
+  30  OpenWrite          3  12   0                 0  root=12; iDb=0
   31    RowSetRead       1  41   9                 0
   32    NotExists        1  40   9                 0
   33    Column           1   2  10                 0  r[10]=orders.product_id

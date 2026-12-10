@@ -30,7 +30,7 @@ addr  opcode          p1  p2  p3  p4          p5  comment
   12  Next             1   7   0               1
   13  Close            1   0   0               0
   14  OpenWrite        1   2   0               0  root=2; iDb=0
-  15  OpenWrite        3   3   0               0  root=3; iDb=0
+  15  OpenWrite        2   3   0               0  root=3; iDb=0
   16    RowSetRead     1  31   6               0
   17    NotExists      1  30   6               0
   18    RowId          1   7   0               0  r[7]=t1.rowid
