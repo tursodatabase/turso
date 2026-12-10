@@ -745,3 +745,48 @@ test to-timestamp-of-timestamp {
 @sqlstate 42883
 expect error {}
 
+test now-minus-untyped-literal {
+    CREATE TABLE t (ts timestamptz);
+    INSERT INTO t VALUES ('2026-01-31 10:00Z');
+    SELECT CASE WHEN now() - '7 days' < now() THEN 'past' ELSE 'not' END FROM t;
+}
+@sqlstate 22007
+expect error {}
+
+test operator-reads-a-literal-as-timestamptz {
+    SELECT timestamptz '2026-01-01+00' - 'not a time';
+}
+@sqlstate 22007
+expect error {}
+
+test operator-reads-a-literal-as-date {
+    SELECT date '2026-01-01' = 'not a date';
+}
+@sqlstate 22007
+expect error {}
+
+test operator-reads-a-literal-as-integer {
+    SELECT 1 = 'abc';
+}
+@sqlstate 22P02
+expect error {}
+
+test timestamp-minus-a-date-literal {
+    SELECT timestamp '2026-01-02' - '2026-01-01' = interval '1 day';
+}
+expect {
+    t
+}
+
+test operator-reads-a-literal-on-the-left {
+    SELECT 'not a time' - timestamptz '2026-01-01+00';
+}
+@sqlstate 22007
+expect error {}
+
+test operator-leaves-now-to-the-engine {
+    SELECT 'now'::timestamptz - 'now' < interval '1 minute';
+}
+expect {
+    t
+}
