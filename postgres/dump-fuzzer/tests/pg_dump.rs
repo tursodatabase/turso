@@ -83,7 +83,12 @@ impl Server {
             "pg_dump failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
-        String::from_utf8(output.stdout).unwrap()
+        let dump = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !dump.contains("__turso"),
+            "the dump names an internal object:\n{dump}"
+        );
+        dump
     }
 }
 
@@ -167,6 +172,7 @@ fn dump_of_a_bigserial_table_keeps_every_table_and_the_next_value() {
     assert!(dump.contains("CREATE TABLE public.t "));
     assert!(dump.contains("CREATE TABLE public.other "));
     assert!(dump.contains("setval('public.t_id_seq', 2, true)"));
+    assert!(dump.contains("DEFAULT nextval('public.t_id_seq'::regclass)"));
 }
 
 #[test]
@@ -188,4 +194,94 @@ fn dump_writes_sequences_of_other_schemas() {
         "SELECT nextval('app.counter')",
     ]);
     assert!(dump.contains("setval('app.counter', 7, true)"));
+}
+
+fn reference_psql(dsn: &str, database: &str, args: &[&str]) -> String {
+    let mut url = url::Url::parse(dsn).unwrap();
+    url.set_path(&format!("/{database}"));
+    let output = Command::new(tool("PSQL", "psql"))
+        .args([
+            "-X",
+            "-At",
+            "--no-password",
+            "--set",
+            "ON_ERROR_STOP=1",
+            "--dbname",
+        ])
+        .arg(url.as_str())
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "psql {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+#[ignore = "needs tursopg, psql, pg_dump and PG_DSN; run by make test-pgdump"]
+fn dump_of_serial_and_sequence_tables_restores_into_postgres() {
+    let dsn = std::env::var("PG_DSN").expect("PG_DSN names the PostgreSQL server");
+    let server = Server::start();
+    for statement in [
+        "CREATE TABLE t (id bigserial PRIMARY KEY, title text)",
+        "CREATE TABLE other (id integer PRIMARY KEY)",
+        "INSERT INTO t (title) VALUES ('a'), ('b')",
+        "CREATE TABLE small (id smallserial PRIMARY KEY, n serial)",
+        "INSERT INTO small DEFAULT VALUES",
+        "CREATE SEQUENCE manual START 5",
+        "CREATE TABLE manual_default (id bigint DEFAULT nextval('manual'), w int)",
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.s (id serial PRIMARY KEY)",
+        "CREATE TABLE ident (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text)",
+        "INSERT INTO ident (v) VALUES ('x'), ('y')",
+    ] {
+        server.execute(statement);
+    }
+    let dump = server.dump();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("dump.sql");
+    fs::write(&file, dump).unwrap();
+
+    let database = format!("restore_{}", std::process::id());
+    reference_psql(
+        &dsn,
+        "postgres",
+        &["--command", &format!("CREATE DATABASE \"{database}\"")],
+    );
+    let restored = std::panic::catch_unwind(|| {
+        reference_psql(&dsn, &database, &["--file", file.to_str().unwrap()]);
+        reference_psql(
+            &dsn,
+            &database,
+            &[
+                "--command",
+                "INSERT INTO t (title) VALUES ('c') RETURNING id",
+                "--command",
+                "INSERT INTO small DEFAULT VALUES RETURNING id, n",
+                "--command",
+                "INSERT INTO manual_default (w) VALUES (1) RETURNING id",
+                "--command",
+                "INSERT INTO app.s DEFAULT VALUES RETURNING id",
+                "--command",
+                "INSERT INTO ident (v) VALUES ('z') RETURNING id",
+            ],
+        )
+    });
+    reference_psql(
+        &dsn,
+        "postgres",
+        &[
+            "--command",
+            &format!("DROP DATABASE \"{database}\" WITH (FORCE)"),
+        ],
+    );
+    let output = restored.unwrap();
+    let lines: Vec<_> = output
+        .lines()
+        .filter(|line| !line.starts_with("INSERT"))
+        .collect();
+    assert_eq!(lines, ["3", "2|2", "5", "1", "3"]);
 }

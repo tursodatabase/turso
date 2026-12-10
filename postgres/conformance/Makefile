@@ -126,7 +126,7 @@ build-dump-fuzzer:
 
 test-pgdump: build-tursopg build-dump-fuzzer
 	cd $(ROOT_DIR) && cargo test $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer
-	cd $(ROOT_DIR) && TURSOPG_BINARY="$(TURSOPG)" cargo test $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer --test pg_dump -- --ignored
+	./with-postgres.sh sh -c 'cd $(ROOT_DIR) && TURSOPG_BINARY="$(TURSOPG)" cargo test $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer --test pg_dump -- --ignored'
 	@for fixture in $(or $(FILE),$(wildcard pgdump/*.sql)); do \
 		./with-postgres.sh "$(PGDUMP_FUZZER)" --binary "$(TURSOPG)" --output pgdump/results replay "$$fixture" || exit $$?; \
 	done

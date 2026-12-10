@@ -658,3 +658,41 @@ test sequence-relation-star {
 expect {
     3|0|f
 }
+
+test serial-default-prints-the-sequence-as-regclass {
+    CREATE TABLE def_serial (id bigserial PRIMARY KEY);
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'def_serial'::regclass;
+}
+expect {
+    nextval('def_serial_id_seq'::regclass)
+}
+
+test default-nextval-prints-the-sequence-as-regclass {
+    CREATE SEQUENCE def_manual;
+    CREATE TABLE def_manual_table (id bigint DEFAULT nextval('def_manual'));
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'def_manual_table'::regclass;
+}
+expect {
+    nextval('def_manual'::regclass)
+}
+
+test default-nextval-prints-the-schema-outside-the-search-path {
+    CREATE SCHEMA def_ns;
+    CREATE TABLE def_ns.t (id serial);
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'def_ns.t'::regclass;
+}
+expect {
+    nextval('def_ns.t_id_seq'::regclass)
+}
+
+test default-depends-normally-on-the-sequence-it-calls {
+    CREATE TABLE dep_serial (id serial PRIMARY KEY);
+    SELECT c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_serial'::regclass;
+}
+expect {
+    dep_serial_id_seq|n
+}
