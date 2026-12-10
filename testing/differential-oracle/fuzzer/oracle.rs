@@ -806,6 +806,11 @@ pub fn transaction_ended(
 /// of (table, parent) when `rowids` leaves the rowids out: the order of the
 /// rows is not defined, and the engines may number the foreign keys (the
 /// fkid column) differently.
+///
+/// A foreign key whose parent key has no unique index makes the check of
+/// its whole database fail with "foreign key mismatch". When both engines
+/// fail the check of a database, each of its tables is checked on its own,
+/// so that only the tables with such a foreign key go unchecked.
 pub fn foreign_key_violations_differ(
     turso_conn: &Arc<turso_core::Connection>,
     sqlite_conn: &rusqlite::Connection,
@@ -813,21 +818,58 @@ pub fn foreign_key_violations_differ(
 ) -> Option<String> {
     for db in ["main", "temp", "aux"] {
         let sql = format!("PRAGMA {db}.foreign_key_check");
-        let turso =
-            foreign_key_violations(DifferentialOracle::execute_turso(turso_conn, &sql), rowids);
-        let sqlite = foreign_key_violations(
-            DifferentialOracle::execute_sqlite(sqlite_conn, &sql),
-            rowids,
-        );
-        let same = match (&turso, &sqlite) {
-            (Err(_), Err(_)) => true,
-            _ => turso == sqlite,
-        };
-        if !same {
-            return Some(format!("  {sql}\n  Turso: {turso:?}\n  SQLite: {sqlite:?}"));
+        match compare_violation_checks(turso_conn, sqlite_conn, &sql, rowids) {
+            ViolationChecks::Same => {}
+            ViolationChecks::Differ(diff) => return Some(diff),
+            ViolationChecks::BothFailed => {
+                // SQLite is the reference for the tables. A replay can lack
+                // the `aux` database, and a database that does not exist has
+                // no tables to check.
+                let Ok(tables) = SchemaIntrospector::get_table_info_sqlite(sqlite_conn, Some(db))
+                else {
+                    continue;
+                };
+                for (table, _) in tables {
+                    let sql = format!("PRAGMA {db}.foreign_key_check(\"{table}\")");
+                    if let ViolationChecks::Differ(diff) =
+                        compare_violation_checks(turso_conn, sqlite_conn, &sql, rowids)
+                    {
+                        return Some(diff);
+                    }
+                }
+            }
         }
     }
     None
+}
+
+/// How the violations that one foreign key check reports on the two engines
+/// compare.
+enum ViolationChecks {
+    Same,
+    /// Both engines failed the check. The error messages are not compared,
+    /// because the engines word the same error differently.
+    BothFailed,
+    /// A description of the difference.
+    Differ(String),
+}
+
+/// Run the foreign key check `sql` on both engines and compare the
+/// violations that they report.
+fn compare_violation_checks(
+    turso_conn: &Arc<turso_core::Connection>,
+    sqlite_conn: &rusqlite::Connection,
+    sql: &str,
+    rowids: HiddenRowids,
+) -> ViolationChecks {
+    let turso = foreign_key_violations(DifferentialOracle::execute_turso(turso_conn, sql), rowids);
+    let sqlite =
+        foreign_key_violations(DifferentialOracle::execute_sqlite(sqlite_conn, sql), rowids);
+    match (&turso, &sqlite) {
+        (Err(_), Err(_)) => ViolationChecks::BothFailed,
+        _ if turso == sqlite => ViolationChecks::Same,
+        _ => ViolationChecks::Differ(format!("  {sql}\n  Turso: {turso:?}\n  SQLite: {sqlite:?}")),
+    }
 }
 
 /// The sorted (table, rowid, parent) values of each `PRAGMA
@@ -1957,6 +1999,40 @@ mod tests {
             |rowids| foreign_key_violations_differ(&turso_conn, &sqlite_conn, rowids).is_some();
         assert!(violations_differ(HiddenRowids::Compare));
         assert!(!violations_differ(HiddenRowids::Ignore));
+    }
+
+    #[test]
+    fn a_foreign_key_mismatch_leaves_the_other_tables_checked() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-fk-mismatch.db");
+        // The key of `c` loses its unique parent key, so the check of the
+        // whole database fails on both engines. Foreign keys are off, so
+        // that the orphan row below can be written.
+        let setup = [
+            "PRAGMA foreign_keys = OFF",
+            "CREATE TABLE p(a INTEGER)",
+            "CREATE UNIQUE INDEX pa ON p(a)",
+            "CREATE TABLE c(x INTEGER REFERENCES p(a))",
+            "DROP INDEX pa",
+            "CREATE TABLE q(id INTEGER PRIMARY KEY)",
+            "CREATE TABLE d(y INTEGER REFERENCES q(id))",
+        ];
+        for sql in setup {
+            DifferentialOracle::execute_turso(&turso_conn, sql);
+            DifferentialOracle::execute_sqlite(&sqlite_conn, sql);
+        }
+        assert!(
+            foreign_key_violations_differ(&turso_conn, &sqlite_conn, HiddenRowids::Compare)
+                .is_none()
+        );
+
+        // An orphan row in `d`, which only Turso has.
+        DifferentialOracle::execute_turso(&turso_conn, "INSERT INTO d VALUES (1)");
+        let diff = foreign_key_violations_differ(&turso_conn, &sqlite_conn, HiddenRowids::Compare);
+        assert!(
+            diff.as_deref()
+                .is_some_and(|diff| diff.contains("foreign_key_check(\"d\")")),
+            "{diff:?}"
+        );
     }
 
     /// SQLite returns the bytes of a surrogate code point. Turso returns

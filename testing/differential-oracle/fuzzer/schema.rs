@@ -101,7 +101,7 @@ impl SchemaIntrospector {
     /// Get table names and their stored CREATE TABLE statements from a
     /// SQLite connection. If `db_name` is Some, queries that attached
     /// database; otherwise queries `sqlite_master`.
-    fn get_table_info_sqlite(
+    pub(crate) fn get_table_info_sqlite(
         conn: &rusqlite::Connection,
         db_name: Option<&str>,
     ) -> Result<Vec<(String, Option<String>)>> {
