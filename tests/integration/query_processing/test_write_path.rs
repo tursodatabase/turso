@@ -609,7 +609,7 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
     )?;
     conn.execute("CREATE TABLE plain_parent(id INTEGER PRIMARY KEY)")?;
     conn.execute(
-        "CREATE TABLE plain_child(id INTEGER PRIMARY KEY, \
+        "CREATE TABLE plain_child(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, \
          a INTEGER REFERENCES plain_parent(id) ON DELETE NO ACTION, \
          b INTEGER REFERENCES plain_parent(id) ON DELETE RESTRICT)",
     )?;
@@ -641,9 +641,11 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
         "id = 1 + (random() & 1)"
     ));
     // Like SQLite, a DELETE from any parent or child table collects the rowids
-    // first, also for NO ACTION and RESTRICT keys.
+    // first, also for NO ACTION and RESTRICT keys, unless the WHERE clause
+    // finds at most one row.
     assert!(delete_uses_rowset(&conn, "plain_parent", "id > 5"));
     assert!(delete_uses_rowset(&conn, "plain_child", "id > 5"));
+    assert!(!delete_uses_rowset(&conn, "plain_child", "u = 5"));
     assert!(!delete_uses_rowset(&conn, "no_fks", "id > 5"));
 
     conn.execute("INSERT INTO parent(id) VALUES (1), (2)")?;

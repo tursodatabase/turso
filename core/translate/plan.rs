@@ -1279,10 +1279,14 @@ pub enum DmlSafetyReason {
     /// The index method cursor does not materialize results up front,
     /// so writes could invalidate the live iterator.
     IndexMethodNotMaterialized,
+    /// A foreign key that references the target table has an ON UPDATE or ON DELETE
+    /// action (CASCADE, SET NULL or SET DEFAULT), and the statement can change its
+    /// parent key. The action can write the target table while the scan is open.
     FkCascade,
-    /// Foreign key constraints are on, and the UPDATE changes a child key or a parent
-    /// key, or the DELETE removes rows of a child or parent table. SQLite then collects
-    /// the rowids first and writes the rows in rowid order.
+    /// Foreign key constraints are on, the WHERE clause can find more than one row, and
+    /// the UPDATE changes a child key or a parent key, or the DELETE removes rows of a
+    /// child or parent table. SQLite then collects the rowids first and writes the rows
+    /// in rowid order.
     ForeignKeyChange,
 }
 

@@ -1,4 +1,4 @@
-use crate::ast::{self, Expr, QualifiedName, ResultColumn, TriggerEvent, With};
+use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, TriggerEvent, With};
 use crate::namespace::NamespaceRef;
 use crate::schema::Table;
 use crate::security::policy::Command;
@@ -463,23 +463,40 @@ fn record_delete_optimizer_safety(
         .joined_tables()
         .first()
         .expect("DELETE should have one target table");
-    // When foreign key constraints are on and the table is the child or the
-    // parent of a foreign key, SQLite collects the rowids first and deletes the
-    // rows in rowid order instead of in the order of the scan
-    // (sqlite3FkRequired in fkey.c, bComplex in delete.c). The order decides
-    // whether a self-referencing RESTRICT key fails: it fails when a parent row
-    // goes before a row that references it. Also, FK actions fire after the
-    // row is deleted and can change the rows that the scan visits. A rowid
-    // equality search never steps to a next row, so it keeps the scan.
-    if connection.foreign_keys_enabled()
-        && !matches!(table.op, Operation::Search(Search::RowidEq { .. }))
-        && table.btree().is_some_and(|bt| {
-            resolver.with_schema(table.namespace.database_id, |s| {
-                s.has_foreign_keys(table.namespace.id, bt.name.as_str())
-            })
-        })
-    {
-        plan.safety.require(DmlSafetyReason::ForeignKeyChange);
+    if connection.foreign_keys_enabled() {
+        if let Some(bt) = table.btree() {
+            if !table.op.affects_max_1_row() {
+                // When foreign key constraints are on and the table is the child
+                // or the parent of a foreign key, SQLite collects the rowids first
+                // and deletes the rows in rowid order instead of in the order of
+                // the scan, unless the WHERE clause finds at most one row
+                // (sqlite3FkRequired in fkey.c, bComplex in delete.c). The order
+                // decides whether a self-referencing RESTRICT key fails: it fails
+                // when a parent row goes before a row that references it.
+                if resolver.with_schema(table.namespace.database_id, |s| {
+                    s.has_foreign_keys(table.namespace.id, bt.name.as_str())
+                }) {
+                    plan.safety.require(DmlSafetyReason::ForeignKeyChange);
+                }
+            } else if !matches!(table.op, Operation::Search(Search::RowidEq { .. })) {
+                // FK actions fire after the row is deleted and can write the
+                // target table while the scan is open. A unique index search
+                // still steps to a next index entry, so it can then visit a row
+                // that an action wrote. A rowid equality search never steps to a
+                // next row, so it keeps the scan.
+                let has_fk_actions = resolver
+                    .with_schema(table.namespace.database_id, |s| {
+                        s.resolved_fks_referencing(table.namespace.id, bt.name.as_str())
+                    })?
+                    .iter()
+                    .any(|fk_ref| {
+                        !matches!(fk_ref.fk.on_delete, RefAct::NoAction | RefAct::Restrict)
+                    });
+                if has_fk_actions {
+                    plan.safety.require(DmlSafetyReason::FkCascade);
+                }
+            }
+        }
     }
     // SQLite treats RETURNING as a trigger (delete.c), so unless the WHERE clause
     // finds at most one row, it collects the rowids into a RowSet first and then
