@@ -2327,8 +2327,12 @@ fn try_prepare_special(
     parse_result: &turso_pg_parser::ParseResult,
     mut result_kind: StatementResultKind,
 ) -> Result<Option<crate::Statement>> {
-    let Some(stmt) =
-        frontend_stmt(sql, parse_result).map_err(|e| translation_error(&pg_conn.conn, e))?
+    let Some(stmt) = frontend_stmt(
+        sql,
+        parse_result,
+        crate::settings::check_function_bodies(&pg_conn.conn),
+    )
+    .map_err(|e| translation_error(&pg_conn.conn, e))?
     else {
         return Ok(None);
     };

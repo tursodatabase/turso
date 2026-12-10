@@ -781,7 +781,7 @@ Upgrade is not supported.
 | ALTER TABLE / ENABLE REPLICA TRIGGER/RULE | ❌ Not supported | |
 | BEGIN ATOMIC function bodies | ❌ Not supported | |
 | CALL syntax for executing procedures | ❌ Not supported | |
-| CREATE FUNCTION | 🟡 Partial | Only `LANGUAGE sql` functions that return one value and whose body, given with `AS`, is one `SELECT` of one expression without `FROM`: the function is inlined where it is called, so it cannot return a set, modify data, call itself or have a subquery in its body. Not supported: `SECURITY DEFINER`, `STRICT` with parameters, `SET`, `SUPPORT`, `TRANSFORM`, `WINDOW`, parameter defaults, `OUT` and `VARIADIC` parameters, polymorphic and array types, a function with the name and number of arguments of a built-in function of tursopg or PostgreSQL, a function in `pg_catalog` or `information_schema`, and two functions of a schema with the same name and number of arguments. Only a superuser creates, replaces and drops functions; every role may call one. See MANUAL.md |
+| CREATE FUNCTION | 🟡 Partial | Only `LANGUAGE sql` functions that return one value and whose body, given with `AS`, is one `SELECT` of one expression without `FROM`: the function is inlined where it is called, so it cannot return a set, modify data, call itself or have a subquery in its body. Also trigger functions in `LANGUAGE plpgsql` whose body only returns NEW, OLD or NULL. Not supported: `SECURITY DEFINER`, `STRICT` with parameters, `SET`, `SUPPORT`, `TRANSFORM`, `WINDOW`, parameter defaults, `OUT` and `VARIADIC` parameters, polymorphic and array types, a function with the name and number of arguments of a built-in function of tursopg or PostgreSQL, a function in `pg_catalog` or `information_schema`, and two functions of a schema with the same name and number of arguments. Only a superuser creates, replaces and drops functions; every role may call one. See MANUAL.md |
 | DROP FUNCTION | 🟡 Partial | The argument list selects a function by the names of the types of its parameters, without their schema. The drop fails with `2BP01` for a built-in function of PostgreSQL, and while a default, a `CHECK` constraint or a view calls the function. `CASCADE` fails with `0A000` when an object calls the function, because tursopg cannot drop that object too. See MANUAL.md |
 | Column level triggers | ❌ Not supported | |
 | CREATE PROCEDURE syntax for SQL stored procedures | ❌ Not supported | |
@@ -802,7 +802,7 @@ Upgrade is not supported.
 
 | Feature | Status | Notes |
 |---------|--------|-------|
-| Procedural languages (PL/pgSQL, PL/Python, ...) | ❌ Not supported | CREATE FUNCTION in a language other than `sql` and DO are rejected with an error |
+| Procedural languages (PL/pgSQL, PL/Python, ...) | 🟡 Partial | Only trigger functions in PL/pgSQL whose body only returns NEW, OLD or NULL. tursopg cannot run them as triggers yet. CREATE FUNCTION of other PL/pgSQL functions, in other languages, and DO are rejected with an error. See MANUAL.md |
 | CASE in pl/pgsql | ❌ Not supported | |
 | CONTINUE statement for PL/pgSQL | ❌ Not supported | |
 | CREATE TRANSFORM | ❌ Not supported | |
@@ -814,7 +814,7 @@ Upgrade is not supported.
 | IN/OUT/INOUT parameters for pl/pgsql and PL/SQL | ❌ Not supported | |
 | Named parameters | ❌ Not supported | Named arguments in calls, such as `jsonb_path_exists(j, p, silent => true)`, are rejected |
 | Non-superuser language creation | ❌ Not supported | |
-| pl/pgsql installed by default | ❌ Not supported | |
+| pl/pgsql installed by default | 🟡 Partial | `pg_language` lists `plpgsql`. `pg_extension` does not list it |
 | Polymorphic functions | ❌ Not supported | |
 | Python 3 support for pl/python | ❌ Not supported | |
 | Qualified function parameters | ❌ Not supported | |

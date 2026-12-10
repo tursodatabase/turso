@@ -11155,12 +11155,13 @@ pub enum FrontendStmt {
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
-/// it is translated.
+/// it is translated. `check_function_bodies` is the setting of the session.
 pub fn frontend_stmt(
     sql: &str,
     parse_result: &ParseResult,
+    check_function_bodies: bool,
 ) -> Result<Option<FrontendStmt>, ParseError> {
-    if let Some(stmt) = try_extract_create_function(sql, parse_result)? {
+    if let Some(stmt) = try_extract_create_function(sql, parse_result, check_function_bodies)? {
         return Ok(Some(FrontendStmt::CreateFunction(Box::new(stmt))));
     }
     if let Some(stmt) = crate::prepared::try_extract_prepare(parse_result)? {
@@ -11214,37 +11215,48 @@ pub fn frontend_stmt(
     Ok(None)
 }
 
-/// A CREATE FUNCTION statement for a function written in SQL.
+/// A CREATE FUNCTION statement for a function in SQL, or for a trigger
+/// function in PL/pgSQL.
 #[derive(Debug, Clone)]
 pub struct PgCreateFunctionStmt {
     /// The schema the statement names, None when it names none.
     pub schema: Option<String>,
     pub name: String,
     pub or_replace: bool,
-    pub definition: SqlFunctionDefinition,
+    pub definition: FunctionDefinition,
     /// The statement's own text, which is what the frontend stores.
     pub sql: String,
 }
 
-/// What a `CREATE FUNCTION ... LANGUAGE sql` statement defines, apart from
-/// the function's name.
+/// What a CREATE FUNCTION statement defines, apart from the function's
+/// name.
 #[derive(Debug, Clone)]
-pub struct SqlFunctionDefinition {
+pub struct FunctionDefinition {
     pub parameters: Vec<SqlFunctionParameter>,
     /// The return type as PostgreSQL names it, such as `uuid` or `int4`.
     pub return_type: String,
     pub volatility: FunctionVolatility,
     /// The body as written, PostgreSQL's `pg_proc.prosrc`.
     pub source: String,
-    /// The expression that the body selects, cast to the return type. A
-    /// parameter is in it as written: `$1` as a variable, a name as a column.
-    pub body: ast::Expr,
+    pub body: FunctionBody,
     pub hints: FunctionPlannerHints,
     /// The name and number of arguments of each call that the body writes
     /// with the schema pg_catalog, as
     /// [`TranslateResult::catalog_qualified_calls`] has them for a
     /// statement.
     pub catalog_qualified_calls: Vec<(String, usize)>,
+}
+
+/// What the body of a function is, by the language of the function.
+#[derive(Debug, Clone)]
+pub enum FunctionBody {
+    /// The body of a function in SQL: the expression that the body selects,
+    /// cast to the return type. A parameter is in it as written: `$1` as a
+    /// variable, a name as a column.
+    Sql(ast::Expr),
+    /// The body of a trigger function in PL/pgSQL. PostgreSQL runs such a
+    /// function only as a trigger.
+    PlpgsqlTrigger,
 }
 
 /// What CREATE FUNCTION says about how the planner may treat a function.
@@ -11303,18 +11315,20 @@ impl FunctionVolatility {
 
 /// The CREATE FUNCTION statement of `parse_result`, whose text is `sql`, or
 /// None if the statement is another kind. Errors for a function that
-/// tursopg cannot define: only a function in the SQL language, whose body
-/// is one SELECT of one expression without FROM, can be inlined where it is
-/// called.
+/// tursopg cannot define. tursopg defines a function in the SQL language
+/// whose body is one SELECT of one expression without FROM, which it inlines
+/// where it is called, and a trigger function in PL/pgSQL.
+/// `check_function_bodies` is the setting of the session.
 pub fn try_extract_create_function(
     sql: &str,
     parse_result: &ParseResult,
+    check_function_bodies: bool,
 ) -> Result<Option<PgCreateFunctionStmt>, ParseError> {
     let nodes = parse_result.protobuf.nodes();
     let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
         return Ok(None);
     };
-    crate::create_function::check_create_function(create)?;
+    crate::create_function::check_create_function(create, sql, check_function_bodies)?;
     let (schema, name) = match extract_key_columns(&create.funcname)?.as_slice() {
         [name] => (None, name.clone()),
         [schema, name] => (Some(schema.clone()), name.clone()),
@@ -11344,7 +11358,7 @@ pub fn try_extract_create_function(
             "an uppercase letter in the function or schema name of CREATE FUNCTION",
         ));
     }
-    let definition = sql_function_definition(create)?;
+    let definition = function_definition(create)?;
     Ok(Some(PgCreateFunctionStmt {
         schema,
         name,
@@ -11358,9 +11372,7 @@ pub fn try_extract_create_function(
 /// defines, without its schema, and what the statement defines. The
 /// frontend stores the statement's text and reads the definition back from
 /// it.
-pub fn parse_sql_function_definition(
-    sql: &str,
-) -> Result<(String, SqlFunctionDefinition), ParseError> {
+pub fn parse_function_definition(sql: &str) -> Result<(String, FunctionDefinition), ParseError> {
     let parse_result = crate::parse(sql)?;
     let nodes = parse_result.protobuf.nodes();
     let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
@@ -11371,16 +11383,16 @@ pub fn parse_sql_function_definition(
     let name = extract_key_columns(&create.funcname)?
         .pop()
         .ok_or_else(|| ParseError::internal_error("a function without a name"))?;
-    Ok((name, sql_function_definition(create)?))
+    Ok((name, function_definition(create)?))
 }
 
 /// What `create` defines. Gives an internal error for a part of the
 /// statement that it cannot read. For the statement of a user,
 /// [`crate::create_function::check_create_function`] reports such a part
 /// first, with the error of PostgreSQL.
-fn sql_function_definition(
+fn function_definition(
     create: &pg_query::protobuf::CreateFunctionStmt,
-) -> Result<SqlFunctionDefinition, ParseError> {
+) -> Result<FunctionDefinition, ParseError> {
     use pg_query::protobuf::node::Node;
 
     let parameters = create
@@ -11405,6 +11417,7 @@ fn sql_function_definition(
     };
     let return_type_name = written_type_name(return_type)?;
     let mut source = None;
+    let mut is_plpgsql = false;
     let mut volatility = FunctionVolatility::Volatile;
     let mut hints = FunctionPlannerHints::default();
     for option in &create.options {
@@ -11413,6 +11426,7 @@ fn sql_function_definition(
         };
         match option.defname.as_str() {
             "as" => source = Some(function_source(option)?),
+            "language" => is_plpgsql = def_elem_string_val(option).as_deref() == Some("plpgsql"),
             "volatility" => {
                 volatility = match def_elem_string_val(option).as_deref() {
                     Some("immutable") => FunctionVolatility::Immutable,
@@ -11446,8 +11460,18 @@ fn sql_function_definition(
     }
     let source = source.ok_or_else(|| ParseError::internal_error("a function without a body"))?;
     let translator = PostgreSQLTranslator::new();
-    let body = translator.translate_function_body(&source, return_type)?;
-    Ok(SqlFunctionDefinition {
+    let body = if is_plpgsql {
+        // check_create_function refuses the other functions in PL/pgSQL.
+        if return_type_name != "trigger" || !parameters.is_empty() {
+            return Err(ParseError::internal_error(
+                "a function in PL/pgSQL that is not a trigger function",
+            ));
+        }
+        FunctionBody::PlpgsqlTrigger
+    } else {
+        FunctionBody::Sql(translator.translate_function_body(&source, return_type)?)
+    };
+    Ok(FunctionDefinition {
         parameters,
         return_type: return_type_name,
         volatility,
@@ -12547,25 +12571,27 @@ mod tests {
     fn frontend_stmt_names_each_kind_the_frontend_runs() {
         let kind = |sql: &str| {
             let parsed = crate::parse(sql).unwrap();
-            frontend_stmt(sql, &parsed).unwrap().map(|stmt| match stmt {
-                FrontendStmt::Set(_) => "set",
-                FrontendStmt::SetTransaction => "set transaction",
-                FrontendStmt::Show(_) => "show",
-                FrontendStmt::ResetAll => "reset all",
-                FrontendStmt::DiscardAll => "discard all",
-                FrontendStmt::CreateSchema(_) => "create schema",
-                FrontendStmt::DropSchema(_) => "drop schema",
-                FrontendStmt::DropRelations(_) => "drop relations",
-                FrontendStmt::CreateFunction(_) => "create function",
-                FrontendStmt::DropFunction(_) => "drop function",
-                FrontendStmt::RefreshMatview(_) => "refresh matview",
-                FrontendStmt::CommentOn(_) => "comment on",
-                FrontendStmt::Grant(_) => "grant",
-                FrontendStmt::CopyFrom(_) => "copy from",
-                FrontendStmt::CopyTo(_) => "copy to",
-                FrontendStmt::Prepare(_) => "prepare",
-                FrontendStmt::Deallocate(_) => "deallocate",
-            })
+            frontend_stmt(sql, &parsed, true)
+                .unwrap()
+                .map(|stmt| match stmt {
+                    FrontendStmt::Set(_) => "set",
+                    FrontendStmt::SetTransaction => "set transaction",
+                    FrontendStmt::Show(_) => "show",
+                    FrontendStmt::ResetAll => "reset all",
+                    FrontendStmt::DiscardAll => "discard all",
+                    FrontendStmt::CreateSchema(_) => "create schema",
+                    FrontendStmt::DropSchema(_) => "drop schema",
+                    FrontendStmt::DropRelations(_) => "drop relations",
+                    FrontendStmt::CreateFunction(_) => "create function",
+                    FrontendStmt::DropFunction(_) => "drop function",
+                    FrontendStmt::RefreshMatview(_) => "refresh matview",
+                    FrontendStmt::CommentOn(_) => "comment on",
+                    FrontendStmt::Grant(_) => "grant",
+                    FrontendStmt::CopyFrom(_) => "copy from",
+                    FrontendStmt::CopyTo(_) => "copy to",
+                    FrontendStmt::Prepare(_) => "prepare",
+                    FrontendStmt::Deallocate(_) => "deallocate",
+                })
         };
         for (sql, want) in [
             ("SET search_path TO app", "set"),

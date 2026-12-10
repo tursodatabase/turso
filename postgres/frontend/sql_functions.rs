@@ -1,17 +1,21 @@
-//! Functions that users define with `CREATE FUNCTION ... LANGUAGE sql`.
+//! Functions that users define with `CREATE FUNCTION ... LANGUAGE sql`, and
+//! trigger functions that users define in PL/pgSQL.
 //!
 //! [`crate::function_catalog`] stores them. CREATE FUNCTION and DROP
 //! FUNCTION are checked here, with what PostgreSQL checks, and then run as
 //! the engine's statements of the same name, which the frontend's catalog
 //! stores.
 //!
-//! The engine never calls such a function. The body is one SELECT of one
-//! expression. The engine asks the dialect, through
+//! The engine never calls such a function. The body of a function in SQL is
+//! one SELECT of one expression. The engine asks the dialect, through
 //! [`turso_core::Dialect::resolve_sql_function`], for the function that a
 //! call names, and compiles the body's expression in place of the call,
 //! with the arguments in place of the parameters. PostgreSQL does the same
 //! with simple SQL functions. It means that `user_id = auth.uid()` can use
 //! an index on `user_id`.
+//!
+//! PostgreSQL runs a trigger function only as a trigger. A call of one in
+//! SQL fails when it runs.
 
 use std::sync::Arc;
 
@@ -31,15 +35,16 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_PARAMETER,
 };
 use turso_pg_parser::translator::{
-    parse_sql_function_definition, qualified_function_name, split_function_name,
-    FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt, PgDropFunctionStmt,
-    PgFunctionTarget, SqlFunctionDefinition, SqlFunctionParameter,
+    parse_function_definition, qualified_function_name, split_function_name, FunctionBody,
+    FunctionDefinition, FunctionPlannerHints, FunctionVolatility, PgCreateFunctionStmt,
+    PgDropFunctionStmt, PgFunctionTarget, SqlFunctionParameter,
 };
 
 use crate::error::{not_supported, sqlstate_error};
 use crate::schema_state;
 
-/// A function that a user defined in SQL.
+/// A function that a user defined in SQL, or a trigger function that a user
+/// defined in PL/pgSQL.
 #[derive(Debug)]
 pub(crate) struct SqlFunction {
     pub(crate) oid: i64,
@@ -64,12 +69,21 @@ pub(crate) struct Definition {
     pub(crate) volatility: FunctionVolatility,
     /// The body as written.
     pub(crate) source: String,
-    /// The expression of the body, cast to the return type, with the
-    /// variable `$n`, cast to the type of parameter n, wherever the body
-    /// reads that parameter by number or by name.
-    body: ast::Expr,
+    /// For a function in SQL, the expression of the body, cast to the
+    /// return type, with the variable `$n`, cast to the type of parameter
+    /// n, wherever the body reads that parameter by number or by name.
+    pub(crate) body: FunctionBody,
     pub(crate) hints: FunctionPlannerHints,
 }
+
+/// The internal function that a call of a trigger function calls. It fails
+/// when it runs. It is not deterministic, so the engine does not compute it
+/// before the statement reaches it. Its name has the schema pg_catalog, which
+/// the translator never writes in a call: it writes a call of a function of
+/// pg_catalog without the schema. A user cannot define a function in
+/// pg_catalog either. So a statement cannot call the internal function, and a
+/// user can define a function of any name.
+pub(crate) const TRIGGER_FUNCTION_CALL: &str = "pg_catalog.trigger_function_call";
 
 /// [`turso_core::Dialect::resolve_sql_function`] for the PostgreSQL
 /// frontend.
@@ -103,18 +117,25 @@ pub(crate) fn resolve_sql_function(
         Some(_) => name.to_string(),
         None => qualified_function_name(function.schema_name(scope.schema)?, function_name),
     };
-    // translate_function_body casts the body to the return type.
-    let ast::Expr::Cast {
-        type_name: Some(return_type),
-        ..
-    } = &definition.body
-    else {
-        unreachable!("the body of function {name} is not a cast to its return type");
+    let return_type = match &definition.body {
+        // translate_function_body casts the body to the return type.
+        FunctionBody::Sql(ast::Expr::Cast {
+            type_name: Some(return_type),
+            ..
+        }) => return_type.clone(),
+        FunctionBody::Sql(_) => {
+            unreachable!("the body of function {name} is not a cast to its return type")
+        }
+        FunctionBody::PlpgsqlTrigger => ast::Type {
+            name: definition.return_type.clone(),
+            size: None,
+            array_dimensions: 0,
+        },
     };
     Ok(Some(turso_core::SqlFunction {
         qualified_name,
-        return_type: return_type.clone(),
-        body: definition.body.clone(),
+        return_type,
+        body: definition.call_body(),
     }))
 }
 
@@ -184,6 +205,9 @@ fn find_function<'a>(
 ) -> turso_core::Result<Option<&'a Arc<SqlFunction>>> {
     let (schema_name, function_name) = split_function_name(name);
     let namespaces = match schema_name {
+        // A user cannot define a function in pg_catalog, which has the
+        // internal functions of tursopg, such as TRIGGER_FUNCTION_CALL.
+        Some("pg_catalog") => return Ok(None),
         Some(schema_name) => {
             match schema_namespace(schema_name, scope.qualifiers.get(schema_name)) {
                 Ok(namespace) => vec![namespace],
@@ -324,7 +348,7 @@ pub(crate) fn create_statement(
             }
         }
     }
-    let body = Box::new(definition.body.clone());
+    let body = Box::new(definition.call_body());
     crate::session::session_state(conn)?.keep_created_function(&stmt.sql, definition);
     Ok(ast::Stmt::CreateFunction {
         or_replace: stmt.or_replace,
@@ -345,7 +369,7 @@ pub(crate) fn created_definition(conn: &Connection, sql: &str) -> turso_core::Re
     {
         return Ok(definition);
     }
-    let (_, parsed) = parse_sql_function_definition(sql)
+    let (_, parsed) = parse_function_definition(sql)
         .map_err(|error| LimboError::ParseError(error.to_string()))?;
     Definition::new(parsed)
 }
@@ -904,7 +928,7 @@ impl SqlFunction {
         argument_count: usize,
         sql: &str,
     ) -> Self {
-        let definition = parse_sql_function_definition(sql)
+        let definition = parse_function_definition(sql)
             .map_err(|error| {
                 LimboError::Corrupt(format!(
                     "the stored definition of function {name} cannot be read: {error}"
@@ -1021,17 +1045,39 @@ impl SqlFunction {
 
 impl Definition {
     /// Checks the definition that a CREATE FUNCTION statement gives and
-    /// numbers the parameters that the body reads by name.
-    fn new(parsed: SqlFunctionDefinition) -> turso_core::Result<Self> {
-        let SqlFunctionDefinition {
+    /// numbers the parameters that the body of a function in SQL reads by
+    /// name.
+    fn new(parsed: FunctionDefinition) -> turso_core::Result<Self> {
+        let FunctionDefinition {
             parameters,
             return_type,
             volatility,
             source,
-            mut body,
+            body,
             hints,
             catalog_qualified_calls: _,
         } = parsed;
+        let body = match body {
+            FunctionBody::Sql(body) => FunctionBody::Sql(Self::sql_body(body, &parameters)?),
+            FunctionBody::PlpgsqlTrigger => FunctionBody::PlpgsqlTrigger,
+        };
+        Ok(Self {
+            parameters,
+            return_type,
+            volatility,
+            source,
+            body,
+            hints,
+        })
+    }
+
+    /// The expression `body` of a function in SQL with `parameters`, with
+    /// each parameter that it reads in the form that [`Definition::body`]
+    /// says.
+    fn sql_body(
+        mut body: ast::Expr,
+        parameters: &[SqlFunctionParameter],
+    ) -> turso_core::Result<ast::Expr> {
         // The body reads a parameter as its argument cast to the type of
         // the parameter.
         // FIXME(pg-catalog): The cast is where the body reads the parameter, so an argument for a parameter that the body does not read is not checked against the type of the parameter: `f('abc')` for an int parameter that the body does not read gives no error. An expression tree that carries PostgreSQL types would check each argument against pg_proc.proargtypes, as PostgreSQL does when it analyzes the call.
@@ -1078,21 +1124,38 @@ impl Definition {
             }
             Ok(WalkControl::Continue)
         })?;
-        Ok(Self {
-            parameters,
-            return_type,
-            volatility,
-            source,
-            body,
-            hints,
-        })
+        Ok(body)
     }
 
-    /// Compiles the body with NULL for every argument, so that CREATE
-    /// FUNCTION reports a body that names a function or table that does not
-    /// exist, as PostgreSQL does.
+    /// The expression that a call of the function computes. A call of a
+    /// trigger function fails when it runs, as in PostgreSQL.
+    fn call_body(&self) -> ast::Expr {
+        match &self.body {
+            FunctionBody::Sql(body) => body.clone(),
+            FunctionBody::PlpgsqlTrigger => ast::Expr::FunctionCall {
+                name: ast::Name::exact(TRIGGER_FUNCTION_CALL.to_string()),
+                distinctness: None,
+                args: vec![],
+                order_by: vec![],
+                within_group: vec![],
+                filter_over: ast::FunctionTail {
+                    filter_clause: None,
+                    over_clause: None,
+                },
+                schema_expr: Default::default(),
+            },
+        }
+    }
+
+    /// Compiles the body of a function in SQL with NULL for every argument,
+    /// so that CREATE FUNCTION reports a body that names a function or table
+    /// that does not exist, as PostgreSQL does. The parser compiled the body
+    /// of a trigger function with the PL/pgSQL compiler of PostgreSQL.
     fn check_body_compiles(&self, conn: &Arc<Connection>) -> turso_core::Result<()> {
-        let mut body = self.body.clone();
+        let FunctionBody::Sql(body) = &self.body else {
+            return Ok(());
+        };
+        let mut body = body.clone();
         walk_expr_mut(&mut body, &mut |expr| {
             if matches!(expr, ast::Expr::Parameter(_)) {
                 *expr = ast::Expr::Literal(ast::Literal::Null);

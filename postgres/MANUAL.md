@@ -275,8 +275,9 @@ can use an index on `tenant`.
 Because of this, some things that PostgreSQL accepts are errors with
 SQLSTATE `0A000`:
 
-- A language other than `sql`, and a body written with `RETURN` or
-  `BEGIN ATOMIC`.
+- A language other than `sql` and `plpgsql`, and a body written with
+  `RETURN` or `BEGIN ATOMIC`. In `plpgsql`, only trigger functions are
+  supported (see the next section).
 - A body that is not one `SELECT` of one expression: one with `FROM`,
   several statements, or `INSERT`, `UPDATE` or `DELETE`.
 - A subquery in the body, such as `SELECT (SELECT max(id) FROM t)`. A body
@@ -352,7 +353,8 @@ SQLSTATE `42809`, as in PostgreSQL, because the function is not an
 aggregate or window function.
 
 The body is checked when the function is created: a function, table or
-column that it names has to exist. The value that the body selects is cast
+column that it names has to exist. This is also so when
+`check_function_bodies` is off, where PostgreSQL does not check the body. The value that the body selects is cast
 to the return type, also where PostgreSQL would report that the types do
 not match. A length or scale in the return type or in the type of a
 parameter, as in `varchar(2)` or `numeric(5,1)`, has no effect, as in
@@ -375,6 +377,44 @@ a function. Every role may call a function, and the body runs with the
 privileges of the caller.
 
 Functions are listed in `pg_proc`. Creating a function can be rolled back.
+
+### `CREATE FUNCTION ... LANGUAGE plpgsql` — define a trigger function
+
+```sql
+CREATE [ OR REPLACE ] FUNCTION name () RETURNS trigger
+    LANGUAGE plpgsql
+    AS $$ BEGIN RETURN NEW; END $$
+```
+
+Defines a trigger function in PL/pgSQL. When the function is created,
+tursopg compiles its body with the PL/pgSQL compiler of PostgreSQL. A body
+that does not compile gets the error of PostgreSQL, such as `42601` for a
+syntax error. With `check_function_bodies` off, PostgreSQL does not compile
+the body and accepts the function. tursopg needs the compiled body, so then
+a body that does not compile gets `0A000`.
+
+The body can only return `NEW`, `OLD` or `NULL`. tursopg cannot run a
+trigger function yet: `CREATE TRIGGER ... EXECUTE FUNCTION` is not
+supported. As in PostgreSQL, a call of a trigger function in SQL fails with
+`0A000` when the call runs.
+
+These are errors with SQLSTATE `0A000`:
+
+- A function in `plpgsql` that does not return `trigger`, and
+  `RETURNS SETOF trigger`.
+- A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
+  statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
+- `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
+- A parameter with a `DEFAULT`, and a `VARIADIC` parameter. A trigger
+  function with a `VARIADIC` array parameter gets `42P13`, as in
+  PostgreSQL.
+- A function whose compilation looks up an object, such as a variable of a
+  type in a schema other than `pg_catalog` and `public`, or a result type
+  written with `%TYPE`.
+
+A trigger function is listed in `pg_proc`, with the language `plpgsql`.
+`DROP FUNCTION` and `CREATE OR REPLACE FUNCTION` work as they do for a
+function in SQL.
 
 ### `DROP FUNCTION` — remove a function
 

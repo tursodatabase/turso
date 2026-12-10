@@ -83,7 +83,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a PL/pgSQL function that does not return trigger is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -4959,6 +4959,91 @@ test variadic-parameter-with-the-name-of-another-parameter-errors {
 @sqlstate 42P13
 expect error {
     parameter name "a" used more than once
+}
+
+# PostgreSQL checks each parameter in turn: a VARIADIC parameter, then its
+# name. It refuses a pseudo-type for a function in SQL after the list.
+test variadic-parameter-that-is-not-an-array-errors {
+    CREATE FUNCTION f(VARIADIC a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+test variadic-parameter-of-a-polymorphic-type-that-is-not-an-array-errors {
+    CREATE FUNCTION f(VARIADIC a anyelement) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+test input-parameter-after-a-variadic-parameter-errors {
+    CREATE FUNCTION f(VARIADIC a int[], b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be the last input parameter
+}
+
+test variadic-parameter-of-a-pseudo-type-errors {
+    CREATE FUNCTION f(VARIADIC a cstring) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+test variadic-parameter-after-a-parameter-of-a-pseudo-type-errors {
+    CREATE FUNCTION f(a cstring, VARIADIC b int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+test parameter-name-used-twice-after-a-parameter-of-a-pseudo-type-errors {
+    CREATE FUNCTION f(a cstring, a int) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42P13
+expect error {
+    parameter name "a" used more than once
+}
+
+# cstring[] is a base type in PostgreSQL, and record[] is a pseudo-type.
+@compat-gap "syntax:create-function"
+test cstring-array-parameter {
+    CREATE FUNCTION f(a cstring[]) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT proname FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function parameter of array type cstring\[\] is not supported
+}
+
+@compat-gap "syntax:create-function"
+test cstring-array-result {
+    CREATE FUNCTION f() RETURNS cstring[] LANGUAGE sql AS 'SELECT NULL::cstring[]';
+    SELECT proname FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function result of array type cstring\[\] is not supported
+}
+
+test array-of-a-pseudo-type-that-does-not-exist {
+    CREATE FUNCTION f(a trigger[]) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42704
+expect error {
+    type trigger\[\] does not exist
 }
 
 # A parameter without a name does not count.

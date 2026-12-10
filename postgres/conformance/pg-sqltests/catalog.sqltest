@@ -454,14 +454,19 @@ expect {
     pg_is_in_recovery|internal|0|2612
 }
 
-@skip-if postgres "PostgreSQL has the plpgsql language"
-test pg-object-dump-language-discovery-is-empty {
+# pg_dump finds the procedural languages. It does not dump plpgsql, whose oid
+# is below FirstNormalObjectId. initdb gives plpgsql and its handlers their
+# oids, which differ between installations, so the test shows only how they
+# compare.
+test pg-object-dump-language-discovery {
     SET search_path TO '';
-    SELECT tableoid, oid, lanname, lanpltrusted, lanplcallfoid, laninline,
-           lanvalidator, lanacl, acldefault('l', lanowner) AS acldefault, lanowner
+    SELECT tableoid, oid < 16384, lanname, lanpltrusted, lanplcallfoid <> 0, laninline <> 0,
+           lanvalidator <> 0, lanacl, acldefault('l', lanowner) AS acldefault, lanowner
     FROM pg_language WHERE lanispl ORDER BY oid;
 }
-expect {}
+expect {
+    2612|t|plpgsql|t|t|t|t||{=U/postgres,postgres=U/postgres}|10
+}
 
 @skip-if postgres "PostgreSQL fills these catalogs, and only a superuser can read pg_subscription"
 test pg-object-unsupported-catalogs-are-empty {

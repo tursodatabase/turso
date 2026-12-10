@@ -4379,8 +4379,7 @@ dependencies = [
 [[package]]
 name = "pg_query"
 version = "18.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "457bfe74085c505ecaf5468416450969e2e52a66d26bc1a4b2f6944a2daee73f"
+source = "git+https://github.com/tursodatabase/pg_query.rs?rev=aeb4756c306ac644df0852dcdaf76ad41ead9b97#aeb4756c306ac644df0852dcdaf76ad41ead9b97"
 dependencies = [
  "bindgen 0.66.1",
  "cc",

@@ -23,7 +23,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 # tgtype has a bit for ROW, BEFORE and each event.
@@ -43,7 +43,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 @compat-gap "syntax:catalog"
@@ -59,7 +59,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 @compat-gap "function:pg_get_triggerdef"
@@ -74,7 +74,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 @compat-gap "function:pg_get_triggerdef"
@@ -89,7 +89,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 @compat-gap "function:pg_get_triggerdef"
@@ -105,7 +105,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 @compat-gap "syntax:catalog"
@@ -122,7 +122,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 # action_order counts the triggers of the same event and timing, in name order.
@@ -142,7 +142,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 @compat-gap "syntax:catalog"
@@ -157,7 +157,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 # The trigger query of psql \d, with the table name in place of its oid.
@@ -186,7 +186,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 # The trigger query of pg_dump, with names in place of oids.
@@ -210,5 +210,5 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }

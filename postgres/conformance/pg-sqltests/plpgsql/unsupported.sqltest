@@ -31,7 +31,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-loop"
@@ -54,7 +54,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-loop"
@@ -80,7 +80,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a DECLARE section in a PL/pgSQL function is not supported
 }
 
 # Other PL/pgSQL statements
@@ -106,7 +106,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a nested block in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-execute"
@@ -127,7 +127,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    EXECUTE in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-cursor"
@@ -158,7 +158,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a DECLARE section in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-get-diagnostics"
@@ -183,7 +183,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a DECLARE section in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-assert"
@@ -203,7 +203,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    ASSERT in a PL/pgSQL function is not supported
 }
 
 # tursopg refuses the levels below EXCEPTION until its server can send
@@ -225,7 +225,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    RAISE in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-raise"
@@ -245,7 +245,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    RAISE in a PL/pgSQL function is not supported
 }
 
 # Kinds of triggers
@@ -268,7 +268,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 # Without FOR EACH, a trigger fires once for each statement.
@@ -290,7 +290,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:trigger-transition-table"
@@ -311,7 +311,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:trigger-truncate"
@@ -332,7 +332,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:trigger-events"
@@ -353,7 +353,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 # A trigger name is unique for each table in PostgreSQL. tursopg keeps the
@@ -378,7 +378,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:trigger-instead-of"
@@ -424,7 +424,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    IF in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:create-constraint-trigger"
@@ -446,7 +446,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    IF in a PL/pgSQL function is not supported
 }
 
 # Statements that change a trigger
@@ -469,7 +469,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 @compat-gap "syntax:alter-table"
@@ -489,5 +489,5 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }

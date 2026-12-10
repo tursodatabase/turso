@@ -4,6 +4,8 @@ use std::sync::{Arc, Mutex};
 use turso_core::security::roles::RoleId;
 use turso_core::{Connection, ConnectionHooks, SavepointMemo};
 
+use crate::functions::parse_bool;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
     Session,
@@ -384,7 +386,15 @@ pub(crate) enum ConfigParameter {
     SearchPath,
     Role,
     ApplicationName,
+    /// Whether CREATE FUNCTION compiles the body of a function in PL/pgSQL
+    /// and reports its errors, as in PostgreSQL. It is on by default.
+    CheckFunctionBodies,
     Fixed(&'static FixedParameter),
+}
+
+/// The value of check_function_bodies in the session of `conn`.
+pub(crate) fn check_function_bodies(conn: &Connection) -> bool {
+    ConfigParameter::CheckFunctionBodies.get(conn) == "on"
 }
 
 pub(crate) enum Parameter<'a> {
@@ -399,6 +409,8 @@ pub(crate) fn find_parameter(name: &str) -> Option<Parameter<'_>> {
         ConfigParameter::Role
     } else if name.eq_ignore_ascii_case("application_name") {
         ConfigParameter::ApplicationName
+    } else if name.eq_ignore_ascii_case("check_function_bodies") {
+        ConfigParameter::CheckFunctionBodies
     } else if let Some(parameter) = FIXED_PARAMETERS
         .iter()
         .find(|parameter| parameter.name.eq_ignore_ascii_case(name))
@@ -426,6 +438,19 @@ impl ConfigParameter {
                 });
                 Ok(value.unwrap_or_default().to_owned())
             }
+            Self::CheckFunctionBodies => {
+                let value = value
+                    .map(|value| match parse_bool(value) {
+                        Some(true) => Ok("on"),
+                        Some(false) => Ok("off"),
+                        None => Err(requires_boolean_error(self.name())),
+                    })
+                    .transpose()?;
+                crate::session::session_state(conn)?.mutate(conn, |settings| {
+                    settings.set(self.name(), value.map(str::to_owned), scope);
+                });
+                Ok(value.unwrap_or(CHECK_FUNCTION_BODIES_DEFAULT).to_owned())
+            }
             Self::Fixed(parameter) => {
                 if let Some(value) = value {
                     parameter.validate(value)?;
@@ -447,6 +472,10 @@ impl ConfigParameter {
                 .context::<PgSessionState>()
                 .and_then(|state| state.setting(self.name()))
                 .unwrap_or_default(),
+            Self::CheckFunctionBodies => conn
+                .context::<PgSessionState>()
+                .and_then(|state| state.setting(self.name()))
+                .unwrap_or_else(|| CHECK_FUNCTION_BODIES_DEFAULT.to_owned()),
             Self::Fixed(parameter) => parameter.value.to_owned(),
         }
     }
@@ -456,6 +485,7 @@ impl ConfigParameter {
             Self::SearchPath => "search_path",
             Self::Role => "role",
             Self::ApplicationName => "application_name",
+            Self::CheckFunctionBodies => "check_function_bodies",
             Self::Fixed(parameter) => parameter.name,
         }
     }
@@ -470,6 +500,10 @@ impl ConfigParameter {
         )
     }
 }
+
+/// The value of check_function_bodies in a session that did not set it, as
+/// in PostgreSQL.
+const CHECK_FUNCTION_BODIES_DEFAULT: &str = "on";
 
 pub(crate) struct FixedParameter {
     name: &'static str,
@@ -492,9 +526,10 @@ impl FixedParameter {
         let valid = match self.validation {
             FixedValidation::Exact => value_trimmed.eq_ignore_ascii_case(self.value),
             FixedValidation::Identifier => value == self.value,
-            FixedValidation::Bool(expected) => {
-                crate::functions::parse_pg_bool(value_trimmed) == Some(expected)
-            }
+            FixedValidation::Bool(expected) => match parse_bool(value) {
+                Some(parsed) => parsed == expected,
+                None => return Err(requires_boolean_error(self.name)),
+            },
             FixedValidation::DateStyle => {
                 let parts: Vec<_> = value_trimmed.split(',').map(str::trim).collect();
                 matches!(parts.as_slice(), [style] if style.eq_ignore_ascii_case("iso") || style.eq_ignore_ascii_case("mdy"))
@@ -520,6 +555,16 @@ impl FixedParameter {
             ))
         }
     }
+}
+
+/// PostgreSQL's error for a value of the Boolean setting `name` that
+/// [`parse_bool`] does not read.
+fn requires_boolean_error(name: &str) -> turso_core::LimboError {
+    crate::error::sqlstate_error(
+        turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!("parameter \"{name}\" requires a Boolean value"),
+        None,
+    )
 }
 
 // These fixed settings are mainly compatibility stubs for pg_dump, including
@@ -579,11 +624,6 @@ const FIXED_PARAMETERS: &[FixedParameter] = &[
     },
     FixedParameter {
         name: "quote_all_identifiers",
-        value: "off",
-        validation: FixedValidation::Bool(false),
-    },
-    FixedParameter {
-        name: "check_function_bodies",
         value: "off",
         validation: FixedValidation::Bool(false),
     },

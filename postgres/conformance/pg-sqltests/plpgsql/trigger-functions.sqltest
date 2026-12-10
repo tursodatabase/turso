@@ -1,15 +1,15 @@
 # Trigger functions in PL/pgSQL: CREATE, REPLACE and DROP FUNCTION, and the
 # errors that PostgreSQL gives when it compiles or calls one.
 #
-# tursopg has no PL/pgSQL yet. Each gap test has a `@compat-gap` label: its
-# default `expect` block is the answer of PostgreSQL 18, and its
-# `expect @tursopg` block is the current answer of tursopg. When tursopg gives
-# the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
-# only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+# tursopg supports trigger functions whose body only returns NEW, OLD or
+# NULL. A gap test has a `@compat-gap` label: its default `expect` block is
+# the answer of PostgreSQL 18, and its `expect @tursopg` block is the current
+# answer of tursopg. When tursopg gives the PostgreSQL answer, the tursopg run
+# fails with "gap fixed". Then delete only `@compat-gap` and the
+# `expect @tursopg` block, and keep the test.
 
 @database :memory:
 
-@compat-gap "syntax:create-function"
 test plpgsql-trigger-function {
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     SELECT proname, prorettype::regtype FROM pg_proc WHERE proname = 'keep_row';
@@ -17,12 +17,7 @@ test plpgsql-trigger-function {
 expect {
     keep_row|trigger
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
-@compat-gap "syntax:create-function"
 test plpgsql-trigger-function-language {
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     SELECT l.lanname FROM pg_proc p JOIN pg_language l ON l.oid = p.prolang WHERE p.proname = 'keep_row';
@@ -30,12 +25,7 @@ test plpgsql-trigger-function-language {
 expect {
     plpgsql
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
-@compat-gap "syntax:create-function"
 test plpgsql-trigger-function-in-schema {
     CREATE SCHEMA app;
     CREATE FUNCTION app.keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -44,12 +34,7 @@ test plpgsql-trigger-function-in-schema {
 expect {
     app|keep_row
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
-@compat-gap "syntax:create-function"
 test replace-plpgsql-trigger-function {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$BEGIN RETURN NULL; END$$;
@@ -58,12 +43,7 @@ test replace-plpgsql-trigger-function {
 expect {
     BEGIN RETURN NULL; END
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
-@compat-gap "syntax:create-function"
 test drop-plpgsql-trigger-function {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     DROP FUNCTION f();
@@ -72,13 +52,8 @@ test drop-plpgsql-trigger-function {
 expect {
     0
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
 # A function cannot be replaced by one of another return type.
-@compat-gap "syntax:create-function"
 test replace-trigger-function-with-other-return-type {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     CREATE OR REPLACE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
@@ -87,14 +62,9 @@ test replace-trigger-function-with-other-return-type {
 expect error {
     cannot change return type of existing function
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
 # Compile errors. PostgreSQL compiles the body when CREATE FUNCTION runs.
 
-@compat-gap "syntax:create-function"
 test trigger-function-with-arguments {
     CREATE FUNCTION f(int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
 }
@@ -102,12 +72,7 @@ test trigger-function-with-arguments {
 expect error {
     trigger functions cannot have declared arguments
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
-@compat-gap "syntax:create-function"
 test plpgsql-syntax-error {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW END $$;
 }
@@ -115,12 +80,7 @@ test plpgsql-syntax-error {
 expect error {
     syntax error at end of input
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
-@compat-gap "syntax:create-function"
 test plpgsql-raise-with-too-few-parameters {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'a % b %', 1; END $$;
 }
@@ -128,12 +88,7 @@ test plpgsql-raise-with-too-few-parameters {
 expect error {
     too few parameters specified for RAISE
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
-@compat-gap "syntax:create-function"
 test plpgsql-assignment-to-constant {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x CONSTANT int := 1; BEGIN x := 2; RETURN NEW; END $$;
 }
@@ -141,12 +96,7 @@ test plpgsql-assignment-to-constant {
 expect error {
     variable "x" is declared CONSTANT
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
-@compat-gap "syntax:create-function"
 test plpgsql-not-null-variable-without-default {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x int NOT NULL; BEGIN RETURN NEW; END $$;
 }
@@ -154,15 +104,9 @@ test plpgsql-not-null-variable-without-default {
 expect error {
     variable "x" must have a default value, since it's declared NOT NULL
 }
-@sqlstate 0A000
-expect @tursopg error {
-    LANGUAGE plpgsql is not supported
-}
 
-# PostgreSQL runs a trigger function only as a trigger, so the call fails.
-# tursopg refuses CREATE FUNCTION before the call, with the same SQLSTATE.
-# The gap lints compare only the SQLSTATE of an error, so this test has no
-# `@compat-gap`.
+# PostgreSQL runs a trigger function only as a trigger. A call fails when it
+# runs.
 test call-trigger-function {
     CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
     SELECT f();
@@ -171,7 +115,619 @@ test call-trigger-function {
 expect error {
     trigger functions can only be called as triggers
 }
+
+# A call that does not run gives no error.
+test call-trigger-function-that-does-not-run {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT 'called', f() WHERE false;
+}
+expect {
+}
+
+# PostgreSQL gives the type trigger to a CASE or a COALESCE with a call of a
+# trigger function, also when the call does not run. A value cannot have this
+# type.
+@compat-gap "function:trigger-function-call"
+test trigger-function-call-in-case {
+    CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT 1, CASE WHEN false THEN g() END;
+}
+@sqlstate 0A000
+expect error {
+    cannot accept a value of type trigger
+}
+expect @tursopg {
+    1|
+}
+
+@compat-gap "function:trigger-function-call"
+test trigger-function-call-in-coalesce {
+    CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT coalesce(1, g());
+}
+@sqlstate 42804
+expect error {
+    COALESCE types integer and trigger cannot be matched
+}
+expect @tursopg {
+    1
+}
+
+test trigger-function-options {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql STRICT IMMUTABLE LEAKPROOF PARALLEL SAFE COST 5 AS $$ BEGIN RETURN NEW; END $$;
+    SELECT proisstrict, provolatile, proleakproof, proparallel, procost FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    t|i|t|s|5
+}
+
+# initdb gives plpgsql and its handlers their oids, which differ between
+# installations, so the test shows only how they compare.
+test plpgsql-language {
+    SELECT oid < 16384, lanname, lanowner, lanispl, lanpltrusted, lanplcallfoid <> 0,
+           laninline <> 0, lanvalidator <> 0
+    FROM pg_language WHERE lanname = 'plpgsql';
+}
+expect {
+    t|plpgsql|10|t|t|t|t|t
+}
+
+# The parameters of a function in PL/pgSQL. PostgreSQL checks a VARIADIC
+# parameter and computes a default before the PL/pgSQL compiler runs.
+
+test trigger-function-with-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a int[]) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    trigger functions cannot have declared arguments
+}
+
+test plpgsql-variadic-argument-that-is-not-an-array {
+    CREATE FUNCTION f(VARIADIC a int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+test plpgsql-variadic-argument-that-is-not-last {
+    CREATE FUNCTION f(VARIADIC a int[], b int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be the last input parameter
+}
+
+# The VARIADIC parameter comes before the parameter with its name.
+test plpgsql-variadic-argument-before-a-name-used-twice {
+    CREATE FUNCTION f(VARIADIC a int, a int[]) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+# PostgreSQL checks the VARIADIC parameter before it computes the default of
+# the parameter before it.
+test plpgsql-variadic-argument-after-a-default {
+    CREATE FUNCTION f(a int DEFAULT 1, VARIADIC b int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+# int2vector and cstring[] have an element type.
+test trigger-function-with-int2vector-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a int2vector) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    trigger functions cannot have declared arguments
+}
+
+test trigger-function-with-cstring-array-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a cstring[]) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    trigger functions cannot have declared arguments
+}
+
+test plpgsql-record-array-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a record[]) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 0A000
+expect error {
+    PL/pgSQL functions cannot accept type record\[\]
+}
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-with-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a int[]) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+    SELECT f(1, 2);
+}
+expect {
+    1
+}
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a VARIADIC parameter is not supported
+}
+
+# tursopg cannot compute a default as PostgreSQL does.
+@compat-gap "syntax:create-function"
+test trigger-function-with-default-argument {
+    CREATE FUNCTION f(a int DEFAULT 1) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    trigger functions cannot have declared arguments
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function parameter with a DEFAULT is not supported
+}
+
+test plpgsql-default-with-subquery {
+    CREATE FUNCTION f(a int DEFAULT (SELECT 1)) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in DEFAULT expression
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function parameter with a DEFAULT is not supported
+}
+
+# With check_function_bodies off, PostgreSQL does not compile the body, and
+# accepts a body that does not compile. tursopg needs the compiled body to
+# define the function. The checks of CREATE FUNCTION itself still run.
+
+test trigger-function-with-check-function-bodies-off {
+    SET check_function_bodies = off;
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT proname FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    f
+}
+
+@compat-gap "syntax:create-function"
+test syntax-error-with-check-function-bodies-off {
+    SET check_function_bodies = off;
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a PL/pgSQL function that does not compile is not supported when check_function_bodies is off: syntax error at end of input
+}
+
+@compat-gap "syntax:create-function"
+test trigger-function-arguments-with-check-function-bodies-off {
+    SET check_function_bodies = off;
+    CREATE FUNCTION f(int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a PL/pgSQL function that does not compile is not supported when check_function_bodies is off: trigger functions cannot have declared arguments
+}
+
+test out-parameter-with-check-function-bodies-off {
+    SET check_function_bodies = off;
+    CREATE FUNCTION f(OUT x int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    function result type must be integer because of OUT parameters
+}
+
+# PostgreSQL's CREATE FUNCTION checks the body before the PL/pgSQL compiler
+# runs.
+
+test plpgsql-function-with-two-as-items {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$, 'x';
+}
+@sqlstate 42P13
+expect error {
+    only one AS item needed for language "plpgsql"
+}
+
+test plpgsql-function-with-sql-body {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql RETURN 1;
+}
+@sqlstate 42P13
+expect error {
+    inline SQL function body only valid for language SQL
+}
+
+# The PL/pgSQL validator refuses the pseudo-types that PL/pgSQL cannot pass.
+
+test plpgsql-function-returning-cstring {
+    CREATE FUNCTION f() RETURNS cstring LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+}
+@sqlstate 0A000
+expect error {
+    PL/pgSQL functions cannot return type cstring
+}
+
+test plpgsql-function-with-cstring-argument {
+    CREATE FUNCTION f(cstring) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 0A000
+expect error {
+    PL/pgSQL functions cannot accept type cstring
+}
+
+# More compile errors, with other SQLSTATEs.
+
+test trigger-function-with-out-parameter {
+    CREATE FUNCTION f(OUT x int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    function result type must be integer because of OUT parameters
+}
+
+test plpgsql-return-next-in-trigger-function {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEXT NEW; END $$;
+}
+@sqlstate 42804
+expect error {
+    cannot use RETURN NEXT in a non-SETOF function
+}
+
+test plpgsql-unknown-exception-condition {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; EXCEPTION WHEN nosuch THEN RETURN NULL; END $$;
+}
+@sqlstate 42704
+expect error {
+    unrecognized exception condition "nosuch"
+}
+
+test plpgsql-variable-of-pseudo-type {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x trigger; BEGIN RETURN NEW; END $$;
+}
+@sqlstate 0A000
+expect error {
+    variable "x" has pseudo-type trigger
+}
+
+# Functions and bodies that PostgreSQL accepts and tursopg does not support
+# yet.
+
+@compat-gap "syntax:create-function"
+test trigger-function-returning-setof {
+    CREATE FUNCTION f() RETURNS SETOF trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT proretset FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    RETURNS SETOF is not supported
+}
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-returning-column-type {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS t.a%TYPE LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+    SELECT f();
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    %TYPE in a function result type is not supported
+}
+
+@compat-gap "syntax:create-function"
+test security-definer-trigger-function {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER AS $$ BEGIN RETURN NEW; END $$;
+    SELECT prosecdef FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    SECURITY DEFINER in CREATE FUNCTION is not supported
+}
+
+@compat-gap "syntax:create-function"
+test window-trigger-function {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql WINDOW AS $$ BEGIN RETURN NEW; END $$;
+    SELECT prokind FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    w
+}
+@sqlstate 0A000
+expect @tursopg error {
+    WINDOW in CREATE FUNCTION is not supported
+}
+
+@compat-gap "syntax:create-function"
+test trigger-function-with-transform {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql TRANSFORM FOR TYPE int AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42704
+expect error {
+    transform for type integer language "plpgsql" does not exist
+}
+@sqlstate 0A000
+expect @tursopg error {
+    TRANSFORM in CREATE FUNCTION is not supported
+}
+
+@compat-gap "syntax:plpgsql-return"
+test plpgsql-return-of-expression {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN (NEW); END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a RETURN of a value other than NEW, OLD or NULL in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test plpgsql-nested-block {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN BEGIN RETURN NEW; END; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a nested block in a PL/pgSQL function is not supported
+}
+
+# The compiler of libpg_query cannot look up a schema other than pg_catalog
+# and public.
+@compat-gap "syntax:plpgsql-declare"
+test plpgsql-variable-of-type-in-other-schema {
+    CREATE SCHEMA app;
+    CREATE TABLE app.t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ DECLARE x app.t; BEGIN RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a PL/pgSQL function that needs a catalog lookup to compile is not supported
+}
+
+# A call of a trigger function runs an internal function of tursopg, whose
+# name has the schema pg_catalog. A statement cannot call it, and a user can
+# define a function of any name.
+test user-function-with-the-name-of-the-old-internal-function {
+    CREATE FUNCTION __turso_call_trigger_function() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT __turso_call_trigger_function();
+}
+expect {
+    1
+}
+
+test user-function-with-the-name-of-the-internal-function {
+    CREATE FUNCTION trigger_function_call() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    SELECT trigger_function_call();
+}
+expect {
+    2
+}
+
+test trigger-function-call-next-to-a-user-function-of-the-internal-name {
+    CREATE FUNCTION trigger_function_call() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT f();
+}
+@sqlstate 0A000
+expect error {
+    trigger functions can only be called as triggers
+}
+
+test call-of-the-internal-function-with-its-schema {
+    SELECT pg_catalog.trigger_function_call();
+}
+@sqlstate 42883
+expect error {
+    function pg_catalog.trigger_function_call\(\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: trigger_function_call
+}
+
+# PL/pgSQL statements that tursopg does not run yet. PostgreSQL compiles
+# them when CREATE FUNCTION runs.
+
+@compat-gap "syntax:plpgsql-loop"
+test plpgsql-loop {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN LOOP EXIT; END LOOP; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LOOP in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-loop"
+test plpgsql-while {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN WHILE false LOOP END LOOP; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    WHILE in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-loop"
+test plpgsql-for-over-integers {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN FOR i IN 1..2 LOOP END LOOP; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    FOR with an integer loop variable in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-loop"
+test plpgsql-for-over-select {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN FOR NEW IN SELECT * FROM t LOOP END LOOP; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    FOR over SELECT rows in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-execute"
+test plpgsql-for-over-execute {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN FOR NEW IN EXECUTE 'SELECT * FROM t' LOOP END LOOP; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    FOR over an EXECUTE statement in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-loop"
+test plpgsql-foreach {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN FOREACH NEW.a IN ARRAY ARRAY[1] LOOP END LOOP; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    FOREACH over an array in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-loop"
+test plpgsql-exit-from-block {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ <<b>> BEGIN EXIT b; RETURN NEW; END b $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    EXIT in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-get-diagnostics"
+test plpgsql-get-diagnostics {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN GET DIAGNOSTICS NEW.a = ROW_COUNT; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    GET DIAGNOSTICS in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-call"
+test plpgsql-call {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN CALL p(); RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    CALL in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-call"
+test plpgsql-do {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN DO 'BEGIN END'; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DO in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-transaction"
+test plpgsql-commit {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN COMMIT; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    COMMIT in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-transaction"
+test plpgsql-rollback {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN ROLLBACK; RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    ROLLBACK in a PL/pgSQL function is not supported
+}
+
+@compat-gap "syntax:plpgsql-exception"
+test plpgsql-exception-section {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; EXCEPTION WHEN others THEN RETURN NULL; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    an EXCEPTION section in a PL/pgSQL function is not supported
 }

@@ -310,6 +310,139 @@ expect {
     content
 }
 
+test check-function-bodies-is-on-by-default {
+    SHOW check_function_bodies;
+}
+expect {
+    on
+}
+
+test set-check-function-bodies {
+    SET check_function_bodies = off;
+    SHOW check_function_bodies;
+    RESET check_function_bodies;
+    SHOW check_function_bodies;
+    SELECT set_config('check_function_bodies', 'no', false);
+    SET check_function_bodies TO DEFAULT;
+    SHOW check_function_bodies;
+}
+expect {
+    off
+    on
+    off
+    on
+}
+
+test check-function-bodies-requires-a-boolean {
+    SET check_function_bodies = maybe;
+}
+@sqlstate 22023
+expect error {
+    parameter "check_function_bodies" requires a Boolean value
+}
+
+# A Boolean setting takes a prefix of true, false, yes or no, a prefix of on
+# or off with two letters or more, 1 or 0, in any case. Unlike the input of
+# the type boolean, it takes no spaces.
+test check-function-bodies-takes-the-spellings-of-a-boolean {
+    SELECT set_config('check_function_bodies', 'ON', false), set_config('check_function_bodies', 'Of', false),
+           set_config('check_function_bodies', 't', false), set_config('check_function_bodies', '0', false),
+           set_config('check_function_bodies', 'yes', false), set_config('check_function_bodies', 'TRU', false),
+           set_config('check_function_bodies', 'n', false), set_config('check_function_bodies', '1', false);
+}
+expect {
+    on|off|on|off|on|on|off|on
+}
+
+test check-function-bodies-refuses-a-leading-space {
+    SET check_function_bodies = ' on';
+}
+@sqlstate 22023
+expect error {
+    parameter "check_function_bodies" requires a Boolean value
+}
+
+test check-function-bodies-refuses-a-trailing-space {
+    SELECT set_config('check_function_bodies', 'off ', false);
+}
+@sqlstate 22023
+expect error {
+    parameter "check_function_bodies" requires a Boolean value
+}
+
+test check-function-bodies-refuses-a-tab {
+    SELECT set_config('check_function_bodies', E'on\t', false);
+}
+@sqlstate 22023
+expect error {
+    parameter "check_function_bodies" requires a Boolean value
+}
+
+test set-local-check-function-bodies-refuses-a-space {
+    BEGIN;
+    SET LOCAL check_function_bodies = 'yes ';
+}
+@sqlstate 22023
+expect error {
+    parameter "check_function_bodies" requires a Boolean value
+}
+
+test check-function-bodies-refuses-one-letter-of-on {
+    SET check_function_bodies = 'o';
+}
+@sqlstate 22023
+expect error {
+    parameter "check_function_bodies" requires a Boolean value
+}
+
+test check-function-bodies-refuses-a-longer-word {
+    SET check_function_bodies = 'truex';
+}
+@sqlstate 22023
+expect error {
+    parameter "check_function_bodies" requires a Boolean value
+}
+
+test check-function-bodies-refuses-2 {
+    SET check_function_bodies = 2;
+}
+@sqlstate 22023
+expect error {
+    parameter "check_function_bodies" requires a Boolean value
+}
+
+# The fixed Boolean settings read their value in the same way.
+test synchronize-seqscans-takes-a-prefix {
+    SELECT set_config('synchronize_seqscans', 'Of', false);
+}
+expect {
+    off
+}
+
+test synchronize-seqscans-refuses-a-space {
+    SET synchronize_seqscans = ' off';
+}
+@sqlstate 22023
+expect error {
+    parameter "synchronize_seqscans" requires a Boolean value
+}
+
+test standard-conforming-strings-refuses-a-space {
+    SET standard_conforming_strings = ' on';
+}
+@sqlstate 22023
+expect error {
+    parameter "standard_conforming_strings" requires a Boolean value
+}
+
+test row-security-refuses-a-space {
+    SELECT set_config('row_security', 'off ', false);
+}
+@sqlstate 22023
+expect error {
+    parameter "row_security" requires a Boolean value
+}
+
 test builtin-invalid-datestyle-function {
     SELECT set_config('datestyle', 'bogus', true);
 }

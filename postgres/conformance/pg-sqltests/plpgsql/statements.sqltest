@@ -28,7 +28,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-assignment"
@@ -46,7 +46,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-assignment"
@@ -62,7 +62,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-assignment"
@@ -78,7 +78,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-assignment"
@@ -94,7 +94,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 # PostgreSQL finds the missing column when the function runs.
@@ -111,7 +111,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 # A statement that changes no row does not run the function.
@@ -128,7 +128,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 # The constraints apply to the row that the trigger returns.
@@ -145,7 +145,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 # PostgreSQL runs the triggers of an event in the byte order of their names.
@@ -168,7 +168,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 # A rename does not change the text of a function.
@@ -186,7 +186,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-assignment"
@@ -202,7 +202,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-assignment"
@@ -219,7 +219,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 # RAISE
@@ -237,7 +237,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    RAISE in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-raise"
@@ -253,7 +253,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    RAISE in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-raise"
@@ -269,7 +269,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    RAISE in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-raise"
@@ -285,7 +285,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    RAISE in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-raise"
@@ -301,7 +301,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    RAISE in a PL/pgSQL function is not supported
 }
 
 # IF
@@ -334,7 +334,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    IF in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-if"
@@ -358,7 +358,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    IF in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-if"
@@ -384,7 +384,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    IF in a PL/pgSQL function is not supported
 }
 
 # The TG_ variables
@@ -413,7 +413,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    IF in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-trigger-variables"
@@ -435,7 +435,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an assignment in a PL/pgSQL function is not supported
 }
 
 # CASE
@@ -464,7 +464,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CASE in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-case"
@@ -491,7 +491,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CASE in a PL/pgSQL function is not supported
 }
 
 # A CASE without ELSE fails when no WHEN matches, when the function runs.
@@ -514,7 +514,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CASE in a PL/pgSQL function is not supported
 }
 
 # Variables and blocks
@@ -540,7 +540,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a DECLARE section in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-declare"
@@ -564,7 +564,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a DECLARE section in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-declare"
@@ -592,7 +592,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a DECLARE section in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-declare"
@@ -616,7 +616,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a DECLARE section in a PL/pgSQL function is not supported
 }
 
 # SELECT INTO, PERFORM and FOUND
@@ -647,7 +647,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a DECLARE section in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-select-into"
@@ -672,7 +672,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-select-into"
@@ -696,7 +696,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-select-into"
@@ -719,7 +719,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-perform"
@@ -745,7 +745,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    PERFORM in a PL/pgSQL function is not supported
 }
 
 # SQL statements
@@ -765,7 +765,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-sql-statement"
@@ -784,7 +784,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-sql-statement"
@@ -804,7 +804,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
 
 @compat-gap "syntax:plpgsql-sql-statement"
@@ -821,5 +821,5 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    an SQL statement in a PL/pgSQL function is not supported
 }
