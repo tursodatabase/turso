@@ -828,6 +828,11 @@ pub fn plan_subqueries_from_returning(
     resolver: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
+    // A statement without RETURNING has nothing to bind. Return before the
+    // list of the returned row is made, as most statements have no RETURNING.
+    if returning.is_empty() {
+        return Ok(());
+    }
     // SQLite resolves the names of the list first, then expands it
     // (trigger.c, sqlite3ExpandReturning). The expansion refuses TABLE.*,
     // and its message replaces the message of a name error, as each
