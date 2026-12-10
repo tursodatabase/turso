@@ -1,0 +1,778 @@
+//! Finds the lowest visibility of each changed item.
+//!
+//! An item must be visible in each module that uses it. A use from another
+//! crate needs `pub`. The bounds from the signatures of other items and from
+//! re-exports can make the needed visibility wider. Thus the lowest
+//! visibility is the visibility of the deepest module that contains the item
+//! and all of these modules.
+//!
+//! The `dead_code` lint of `rustc` does not report an item that other crates
+//! can reach. If code outside tests does not use such an item, a lower
+//! visibility makes `rustc` report it. Thus the tool does not lower the
+//! visibility of the item, or of the containers and modules that make it
+//! reachable. This is also true for the variants, the fields of variants and
+//! the methods of traits, which have the visibility of their container.
+//!
+//! The builds do not compile all code: for example code for other platforms,
+//! doctests, exported macros, and packages that the cargo arguments exclude.
+//! The tool knows only the names in this code. It does not report an item
+//! that this code can use, and it keeps the visibility of the holders of the
+//! item.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::diff::Changed;
+use crate::facts::{Bound, Facts, Item, Key, Module, Vis};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Finding {
+    /// The item can have a lower visibility: `new`, which is empty for a
+    /// private item.
+    Narrow { item: Key, new: String },
+    /// The item has more visibility than its uses need, but with a lower
+    /// visibility, `rustc` reports it as unused.
+    Unused { item: Key, usage: Usage },
+    /// The item has `keep_visibility`, but its uses need its visibility.
+    UnusedMarker { item: Key, needed: String },
+}
+
+/// How much the code uses an item, for the `dead_code` lint of `rustc`. Each
+/// variant is more use than the variants above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Usage {
+    /// No code uses the item.
+    None,
+    /// Code writes the field, but does not read it.
+    Written,
+    /// Only tests use the item.
+    Tests,
+    /// `rustc` counts a use of the item.
+    Used,
+}
+
+/// Finds the changed items that have more visibility than their uses need, and
+/// the changed `keep_visibility` attributes that have no effect.
+pub(crate) fn find(facts: &Facts, changed: &Changed) -> Vec<Finding> {
+    let tree = Tree {
+        modules: &facts.modules,
+    };
+    let usages = usages(facts, &tree);
+    let unknown = unknown_items(facts, &tree);
+    // The tool does not change the visibility of an item that has the
+    // visibility of its container.
+    let changed: BTreeMap<&Key, &Item> = facts
+        .items
+        .iter()
+        .filter(|(_, item)| !item.inherited && is_changed(item, changed))
+        .collect();
+    // The tool lowers the visibility of an item only if `rustc` counts a use
+    // of the item.
+    let narrowed: BTreeSet<&Key> = changed
+        .iter()
+        .filter(|(&key, item)| {
+            item.marker.is_none() && !unknown.contains(key) && usages[key] == Usage::Used
+        })
+        .map(|(&key, _)| key)
+        .collect();
+    let holders = holder_bounds(facts, &tree, &usages, &unknown);
+    let needed = needed_visibilities(facts, &tree, &changed, &narrowed, &holders);
+    let mut findings = Vec::new();
+    for (&key, item) in &changed {
+        let needed = &needed[key];
+        let narrower = tree.is_narrower(needed, &item.vis);
+        let item_key = key.clone();
+        match (&item.marker, narrower) {
+            (Some(_), false) => {
+                let needed = tree.text(&item.home, &item.vis);
+                findings.push(Finding::UnusedMarker {
+                    item: item_key,
+                    needed,
+                });
+            }
+            (None, true) if unknown.contains(key) => {}
+            (None, true) if narrowed.contains(key) => {
+                let new = tree.text(&item.home, needed);
+                findings.push(Finding::Narrow {
+                    item: item_key,
+                    new,
+                });
+            }
+            (None, true) => findings.push(Finding::Unused {
+                item: item_key,
+                usage: usages[key],
+            }),
+            (Some(_), true) | (None, false) => {}
+        }
+    }
+    // In the order of the source.
+    findings.sort_by_key(|finding| {
+        let (Finding::Narrow { item, .. }
+        | Finding::Unused { item, .. }
+        | Finding::UnusedMarker { item, .. }) = finding;
+        let item = &facts.items[item];
+        (item.file.clone(), item.vis_bytes.0)
+    });
+    findings
+}
+
+/// The usage of each item. A use in a test of the crate does not count if a
+/// build without `cfg(test)` also has the item: in that build, `rustc` reports
+/// the item.
+fn usages<'a>(facts: &'a Facts, tree: &Tree<'_>) -> BTreeMap<&'a Key, Usage> {
+    // `rustc` does not report modules.
+    let mut usages: BTreeMap<&Key, Usage> = facts
+        .items
+        .iter()
+        .map(|(key, item)| {
+            let used = item.always_used || facts.modules.contains_key(key);
+            (key, if used { Usage::Used } else { Usage::None })
+        })
+        .collect();
+    for u in &facts.uses {
+        let (Some(item), Some(usage)) = (facts.items.get(&u.item), usages.get_mut(&u.item)) else {
+            continue;
+        };
+        let same_crate = tree.root(&u.module) == tree.root(&item.home);
+        let this = if !u.counts {
+            Usage::None
+        } else if !u.reads {
+            Usage::Written
+        } else if u.in_test_build && item.in_normal_build && same_crate {
+            Usage::Tests
+        } else {
+            Usage::Used
+        };
+        *usage = (*usage).max(this);
+    }
+    usages
+}
+
+/// The items that code which the builds do not compile can use. Such code of
+/// a crate can use the items of the crate. It can also use the items that
+/// other crates reach in the libraries of its package and of the packages that
+/// its package depends on. Doctests and exported macros are code of other
+/// crates.
+fn unknown_items<'a>(facts: &'a Facts, tree: &Tree<'_>) -> BTreeSet<&'a Key> {
+    // The names in such code that can use a library from other crates, by the
+    // package of the library.
+    let mut outside: BTreeMap<&str, BTreeSet<&String>> = BTreeMap::new();
+    for krate in facts.crates.values() {
+        let packages = facts.packages.get(&krate.dir).into_iter().flatten();
+        for package in packages.chain([&krate.dir]) {
+            let names = krate.unseen.iter().chain(&krate.external);
+            outside.entry(package).or_default().extend(names);
+        }
+    }
+    let unknown = |item: &Item| {
+        let Some(krate) = facts.crates.get(tree.root(&item.home)) else {
+            return false;
+        };
+        let outside = outside
+            .get(krate.dir.as_str())
+            .filter(|_| krate.library && item.reachable);
+        item.names.iter().any(|name| {
+            krate.unseen.contains(name) || outside.is_some_and(|outside| outside.contains(name))
+        })
+    };
+    facts
+        .items
+        .iter()
+        .filter(|(_, item)| unknown(item))
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// The bounds from items to their holders: the container of the item, and the
+/// modules that contain it. An item is reachable only where its holders are
+/// visible.
+///
+/// An item with `keep_visibility` needs its visibility, so its holders need
+/// this visibility too. So does an item that code which the builds do not
+/// compile can use. Other crates must keep the reach of an item that `rustc`
+/// does not count as used, or `rustc` reports it.
+fn holder_bounds(
+    facts: &Facts,
+    tree: &Tree<'_>,
+    usages: &BTreeMap<&Key, Usage>,
+    unknown: &BTreeSet<&Key>,
+) -> BTreeSet<Bound> {
+    let mut bounds = BTreeSet::new();
+    for (key, item) in &facts.items {
+        // The path of a `pub use` is a use too, so a re-exported item does not
+        // need its holders.
+        let at_least = if item.marker.is_some() || unknown.contains(key) {
+            item.vis.clone()
+        } else if item.reachable && usages[key] != Usage::Used {
+            Vis::Public
+        } else {
+            continue;
+        };
+        let mut home = &item.home;
+        if let Some(container) = &item.container {
+            bounds.insert(Bound {
+                item: container.clone(),
+                at_least: at_least.clone(),
+                from: None,
+            });
+            home = facts
+                .items
+                .get(container)
+                .map_or(home, |container| &container.home);
+        }
+        for module in tree.ancestors(home) {
+            bounds.insert(Bound {
+                item: module.clone(),
+                at_least: at_least.clone(),
+                from: None,
+            });
+        }
+    }
+    bounds
+}
+
+/// Returns true if the branch changed the declaration of the item, or its
+/// `keep_visibility` attribute.
+fn is_changed(item: &Item, changed: &Changed) -> bool {
+    changed.touches(&item.file, item.head_lines)
+        || item
+            .marker
+            .as_ref()
+            .is_some_and(|marker| changed.touches(&item.file, marker.lines))
+}
+
+/// The visibility that each changed item needs. A bound from the signature of
+/// an item that the tool narrows depends on the new visibility of that item.
+fn needed_visibilities<'a>(
+    facts: &Facts,
+    tree: &Tree<'_>,
+    changed: &BTreeMap<&'a Key, &'a Item>,
+    narrowed: &BTreeSet<&Key>,
+    holders: &BTreeSet<Bound>,
+) -> BTreeMap<&'a Key, Vis> {
+    let mut needed: BTreeMap<&Key, Vis> = changed
+        .iter()
+        .map(|(&key, item)| (key, Vis::In(item.home.clone())))
+        .collect();
+    for u in &facts.uses {
+        if let Some(vis) = needed.get_mut(&u.item) {
+            *vis = tree.wider(vis, &Vis::In(u.module.clone()));
+        }
+    }
+    // Visibilities only become wider, so this loop ends.
+    loop {
+        let mut again = false;
+        for bound in facts.bounds.iter().chain(holders) {
+            if !needed.contains_key(&bound.item) {
+                continue;
+            }
+            let mut at_least = bound.at_least.clone();
+            let from = bound.from.as_ref().filter(|from| narrowed.contains(from));
+            if let Some(from_needed) = from.and_then(|from| needed.get(from)) {
+                at_least = tree.narrower(&at_least, from_needed);
+            }
+            let current = needed
+                .get_mut(&bound.item)
+                .expect("the item has a needed visibility");
+            let wider = tree.wider(current, &at_least);
+            if &wider != current {
+                *current = wider;
+                again = true;
+            }
+        }
+        if !again {
+            return needed;
+        }
+    }
+}
+
+/// The module tree of all crates.
+struct Tree<'a> {
+    modules: &'a BTreeMap<Key, Module>,
+}
+
+impl Tree<'_> {
+    /// The crate root of a module.
+    fn root<'k>(&'k self, module: &'k Key) -> &'k Key {
+        self.ancestors(module)
+            .pop()
+            .expect("a module is its own first ancestor")
+    }
+
+    /// The visibility that includes both visibilities. Modules in different
+    /// crates need `pub`.
+    fn wider(&self, a: &Vis, b: &Vis) -> Vis {
+        let (Vis::In(a), Vis::In(b)) = (a, b) else {
+            return Vis::Public;
+        };
+        let a_ancestors = self.ancestors(a);
+        match self
+            .ancestors(b)
+            .into_iter()
+            .find(|m| a_ancestors.contains(m))
+        {
+            Some(common) => Vis::In(common.clone()),
+            None => Vis::Public,
+        }
+    }
+
+    /// The smaller of two visibilities of one item. One of them includes the
+    /// other, because both include the module of the item.
+    fn narrower(&self, a: &Vis, b: &Vis) -> Vis {
+        match (a, b) {
+            (Vis::Public, other) | (other, Vis::Public) => other.clone(),
+            (Vis::In(x), Vis::In(y)) if self.is_ancestor(x, y) => b.clone(),
+            _ => a.clone(),
+        }
+    }
+
+    /// Returns true if `needed` is smaller than `current`.
+    fn is_narrower(&self, needed: &Vis, current: &Vis) -> bool {
+        match (needed, current) {
+            (Vis::Public, _) => false,
+            (Vis::In(_), Vis::Public) => true,
+            (Vis::In(needed), Vis::In(current)) => {
+                needed != current && self.is_ancestor(current, needed)
+            }
+        }
+    }
+
+    /// The source text for a visibility of an item in the module `home`.
+    fn text(&self, home: &Key, vis: &Vis) -> String {
+        let Vis::In(module) = vis else {
+            return "pub".to_string();
+        };
+        let parent = self.modules.get(module).and_then(|m| m.parent.as_ref());
+        if module == home {
+            String::new()
+        } else if parent.is_none() {
+            "pub(crate)".to_string()
+        } else if self.modules.get(home).and_then(|m| m.parent.as_ref()) == Some(module) {
+            "pub(super)".to_string()
+        } else {
+            let mut names: Vec<&str> = self
+                .ancestors(module)
+                .iter()
+                .map(|m| self.modules[*m].name.as_str())
+                .collect();
+            names.pop();
+            names.reverse();
+            format!("pub(in crate::{})", names.join("::"))
+        }
+    }
+
+    fn is_ancestor(&self, ancestor: &Key, module: &Key) -> bool {
+        self.ancestors(module).contains(&ancestor)
+    }
+
+    /// The module and its ancestors, up to the crate root. An unknown module
+    /// has no ancestors.
+    fn ancestors<'k>(&'k self, module: &'k Key) -> Vec<&'k Key> {
+        let mut out = vec![module];
+        let mut current = module;
+        while let Some(parent) = self.modules.get(current).and_then(|m| m.parent.as_ref()) {
+            assert!(
+                !out.contains(&parent),
+                "the module tree has a cycle at {parent}"
+            );
+            out.push(parent);
+            current = parent;
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facts::{Crate, Marker, Use};
+
+    /// A crate `a` with the modules `a::m` and `a::m::n`, and a crate `b`.
+    fn facts() -> Facts {
+        let mut facts = Facts::default();
+        let modules = [
+            ("a", None, "crate"),
+            ("a::m", Some("a"), "m"),
+            ("a::m::n", Some("a::m"), "n"),
+            ("b", None, "crate"),
+        ];
+        for (key, parent, name) in modules {
+            let module = Module {
+                parent: parent.map(str::to_string),
+                name: name.to_string(),
+            };
+            facts.modules.insert(key.to_string(), module);
+        }
+        facts
+    }
+
+    /// Adds an item that other crates cannot reach.
+    fn add_item(facts: &mut Facts, key: &str, home: &str, vis: Vis, line: usize) {
+        let item = Item {
+            desc: format!("function `{key}`"),
+            names: vec![key.to_string()],
+            home: home.to_string(),
+            vis,
+            file: "a.rs".to_string(),
+            vis_bytes: (0, 3),
+            head_lines: (line, line),
+            marker: None,
+            container: None,
+            reachable: false,
+            in_normal_build: true,
+            always_used: false,
+            inherited: false,
+        };
+        facts.items.insert(key.to_string(), item);
+    }
+
+    /// Adds a use that reads the item, in a build without `cfg(test)`.
+    fn add_use(facts: &mut Facts, item: &str, module: &str) {
+        add_use_in(facts, item, module, true, false);
+    }
+
+    /// Adds a use that `rustc` counts.
+    fn add_use_in(facts: &mut Facts, item: &str, module: &str, reads: bool, in_test_build: bool) {
+        let (item, module) = (item.to_string(), module.to_string());
+        facts.uses.insert(Use {
+            item,
+            module,
+            reads,
+            counts: true,
+            in_test_build,
+        });
+    }
+
+    /// Adds a use that `rustc` does not count, such as a path in a pattern.
+    fn add_uncounted_use(facts: &mut Facts, item: &str, module: &str) {
+        let (item, module) = (item.to_string(), module.to_string());
+        facts.uses.insert(Use {
+            item,
+            module,
+            reads: true,
+            counts: false,
+            in_test_build: false,
+        });
+    }
+
+    fn in_(module: &str) -> Vis {
+        Vis::In(module.to_string())
+    }
+
+    fn narrow(item: &str, new: &str) -> Finding {
+        Finding::Narrow {
+            item: item.to_string(),
+            new: new.to_string(),
+        }
+    }
+
+    fn unused(item: &str, usage: Usage) -> Finding {
+        Finding::Unused {
+            item: item.to_string(),
+            usage,
+        }
+    }
+
+    fn all_lines() -> Changed {
+        let mut changed = Changed::default();
+        changed.add("a.rs", (1, 1000));
+        changed
+    }
+
+    #[test]
+    fn finds_the_deepest_module_of_all_uses() {
+        let mut facts = facts();
+        add_item(&mut facts, "private", "a::m::n", Vis::Public, 1);
+        add_use(&mut facts, "private", "a::m::n");
+        add_item(&mut facts, "super", "a::m::n", Vis::Public, 2);
+        add_use(&mut facts, "super", "a::m");
+        add_item(&mut facts, "crate", "a::m::n", Vis::Public, 3);
+        add_use(&mut facts, "crate", "a");
+        add_use(&mut facts, "crate", "a::m");
+        add_item(&mut facts, "in", "a::m::n", in_("a"), 4);
+        add_use(&mut facts, "in", "a::m::n");
+        add_item(&mut facts, "in-use", "a::m::n", Vis::Public, 4);
+        add_use(&mut facts, "in-use", "a::m");
+        add_item(&mut facts, "other crate", "a::m", Vis::Public, 6);
+        add_use(&mut facts, "other crate", "b");
+        add_item(&mut facts, "same", "a::m", in_("a::m"), 7);
+        add_use(&mut facts, "same", "a::m");
+        add_item(&mut facts, "unchanged", "a::m", Vis::Public, 2000);
+        add_use(&mut facts, "unchanged", "a::m");
+        let findings = find(&facts, &all_lines());
+        let expected = vec![
+            narrow("crate", "pub(crate)"),
+            narrow("in", ""),
+            narrow("in-use", "pub(super)"),
+            narrow("private", ""),
+            narrow("super", "pub(super)"),
+        ];
+        assert_eq!(findings, expected);
+    }
+
+    #[test]
+    fn writes_pub_in_for_a_module_above_the_parent() {
+        let mut facts = facts();
+        facts.modules.insert(
+            "a::m::n::o".into(),
+            Module {
+                parent: Some("a::m::n".into()),
+                name: "o".into(),
+            },
+        );
+        add_item(&mut facts, "x", "a::m::n::o", Vis::Public, 1);
+        add_use(&mut facts, "x", "a::m");
+        assert_eq!(
+            find(&facts, &all_lines()),
+            vec![narrow("x", "pub(in crate::m)")]
+        );
+    }
+
+    #[test]
+    fn bounds_make_the_visibility_wider() {
+        let mut facts = facts();
+        // `t` is a type in the signature of `f`, which is reachable as `pub`.
+        add_item(&mut facts, "t", "a::m", Vis::Public, 1);
+        facts.bounds.insert(Bound {
+            item: "t".into(),
+            at_least: Vis::Public,
+            from: Some("f".into()),
+        });
+        // `u` is a type in the signature of `g`, and `g` becomes private.
+        add_item(&mut facts, "u", "a::m::n", Vis::Public, 2);
+        add_item(&mut facts, "g", "a::m::n", Vis::Public, 3);
+        let bound = Bound {
+            item: "u".into(),
+            at_least: Vis::Public,
+            from: Some("g".into()),
+        };
+        facts.bounds.insert(bound);
+        // `v` is re-exported with `pub(crate) use`.
+        add_item(&mut facts, "v", "a::m", Vis::Public, 4);
+        facts.bounds.insert(Bound {
+            item: "v".into(),
+            at_least: in_("a"),
+            from: None,
+        });
+        for (item, module) in [
+            ("t", "a::m"),
+            ("u", "a::m::n"),
+            ("g", "a::m::n"),
+            ("v", "a"),
+        ] {
+            add_use(&mut facts, item, module);
+        }
+        let findings = find(&facts, &all_lines());
+        let expected = vec![narrow("g", ""), narrow("u", ""), narrow("v", "pub(crate)")];
+        assert_eq!(findings, expected);
+    }
+
+    #[test]
+    fn reports_markers_that_have_no_effect() {
+        let mut facts = facts();
+        add_item(&mut facts, "kept", "a::m", Vis::Public, 1);
+        add_item(&mut facts, "needed", "a::m", Vis::Public, 2);
+        add_use(&mut facts, "needed", "b");
+        for key in ["kept", "needed"] {
+            let marker = Some(Marker {
+                bytes: (0, 1),
+                lines: (900, 900),
+            });
+            facts.items.get_mut(key).unwrap().marker = marker;
+        }
+        let expected = vec![Finding::UnusedMarker {
+            item: "needed".into(),
+            needed: "pub".into(),
+        }];
+        assert_eq!(find(&facts, &all_lines()), expected);
+        // A change to the marker line alone also checks the item.
+        let mut changed = Changed::default();
+        changed.add("a.rs", (900, 900));
+        assert_eq!(find(&facts, &changed), expected);
+    }
+
+    #[test]
+    fn reports_the_items_that_rustc_would_report_as_unused() {
+        let mut facts = facts();
+        add_item(&mut facts, "no uses", "a::m", Vis::Public, 1);
+        add_item(&mut facts, "tested", "a::m", Vis::Public, 2);
+        add_use_in(&mut facts, "tested", "a", true, true);
+        // Only a build with `cfg(test)` has this item.
+        add_item(&mut facts, "test helper", "a::m", Vis::Public, 3);
+        facts.items.get_mut("test helper").unwrap().in_normal_build = false;
+        add_use_in(&mut facts, "test helper", "a", true, true);
+        add_item(&mut facts, "tested by b", "a::m", Vis::Public, 4);
+        add_use_in(&mut facts, "tested by b", "b", true, true);
+        add_item(&mut facts, "field", "a::m", Vis::Public, 5);
+        add_use_in(&mut facts, "field", "a", false, false);
+        // For example a function with `#[no_mangle]`.
+        add_item(&mut facts, "exported", "a::m", Vis::Public, 6);
+        facts.items.get_mut("exported").unwrap().always_used = true;
+        add_item(&mut facts, "pattern", "a::m", Vis::Public, 7);
+        add_uncounted_use(&mut facts, "pattern", "a");
+        let findings = find(&facts, &all_lines());
+        let expected = vec![
+            narrow("exported", ""),
+            unused("field", Usage::Written),
+            unused("no uses", Usage::None),
+            unused("pattern", Usage::None),
+            narrow("test helper", "pub(crate)"),
+            unused("tested", Usage::Tests),
+        ];
+        assert_eq!(findings, expected);
+    }
+
+    #[test]
+    fn keeps_the_containers_of_members_that_have_no_use() {
+        let mut facts = facts();
+        add_item(&mut facts, "e", "a::m", Vis::Public, 1);
+        add_use(&mut facts, "e", "a");
+        // A variant of `e`. Only a pattern uses it.
+        add_item(&mut facts, "v", "a::m", Vis::Public, 2);
+        let variant = facts.items.get_mut("v").unwrap();
+        variant.container = Some("e".into());
+        variant.reachable = true;
+        variant.inherited = true;
+        add_uncounted_use(&mut facts, "v", "a");
+        // With a lower visibility of `e`, `rustc` reports `v`. The tool does
+        // not report `v`, because `v` has the visibility of `e`.
+        assert_eq!(find(&facts, &all_lines()), vec![]);
+        add_use(&mut facts, "v", "a");
+        assert_eq!(find(&facts, &all_lines()), vec![narrow("e", "pub(crate)")]);
+    }
+
+    #[test]
+    fn keeps_the_holders_of_reachable_items_that_have_no_use() {
+        let mut facts = facts();
+        // The modules `a::m` and `a::m::n` are items too.
+        add_item(&mut facts, "a::m", "a", Vis::Public, 1);
+        add_item(&mut facts, "a::m::n", "a::m", Vis::Public, 2);
+        add_item(&mut facts, "s", "a::m::n", Vis::Public, 3);
+        for item in ["a::m", "a::m::n", "s"] {
+            add_use(&mut facts, item, "a");
+        }
+        let lowered = vec![
+            narrow("a::m", ""),
+            narrow("a::m::n", "pub(crate)"),
+            narrow("s", "pub(crate)"),
+        ];
+        assert_eq!(find(&facts, &all_lines()), lowered);
+
+        // Other crates reach the field `f` of `s`, but no code reads it.
+        add_item(&mut facts, "f", "a::m::n", Vis::Public, 2000);
+        let field = facts.items.get_mut("f").unwrap();
+        field.container = Some("s".into());
+        field.reachable = true;
+        add_use_in(&mut facts, "f", "a", false, false);
+        assert_eq!(find(&facts, &all_lines()), vec![]);
+        // A use of the field removes the need.
+        add_use(&mut facts, "f", "a");
+        assert_eq!(find(&facts, &all_lines()), lowered);
+    }
+
+    #[test]
+    fn keeps_the_holders_of_items_with_keep_visibility() {
+        let mut facts = facts();
+        add_item(&mut facts, "a::m", "a", Vis::Public, 1);
+        add_item(&mut facts, "a::m::n", "a::m", Vis::Public, 2);
+        for module in ["a::m", "a::m::n"] {
+            add_use(&mut facts, module, "a");
+        }
+        add_item(&mut facts, "kept", "a::m::n", in_("a"), 2000);
+        facts.items.get_mut("kept").unwrap().marker = Some(Marker {
+            bytes: (0, 1),
+            lines: (1999, 1999),
+        });
+        // `kept` must stay visible in the crate, so `a::m::n` must too.
+        assert_eq!(
+            find(&facts, &all_lines()),
+            vec![narrow("a::m", ""), narrow("a::m::n", "pub(crate)")]
+        );
+        facts.items.get_mut("kept").unwrap().vis = Vis::Public;
+        assert_eq!(find(&facts, &all_lines()), vec![]);
+    }
+
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
+    }
+
+    #[test]
+    fn skips_the_items_that_unseen_code_can_use() {
+        let mut facts = facts();
+        let items = [
+            ("own", 1),
+            ("other", 2),
+            ("reached", 3),
+            ("doc", 4),
+            ("far", 5),
+        ];
+        for (key, line) in items {
+            add_item(&mut facts, key, "a::m", Vis::Public, line);
+            add_use(&mut facts, key, "a::m");
+        }
+        add_item(&mut facts, "unused", "a::m", Vis::Public, 6);
+        for key in ["reached", "doc", "far"] {
+            facts.items.get_mut(key).unwrap().reachable = true;
+        }
+        let a = Crate {
+            dir: "pa".into(),
+            library: true,
+            unseen: names(&["own", "unused"]),
+            external: names(&["doc"]),
+        };
+        // The package of `b` depends on the package of `a`, but code of `b`
+        // can only use the items of `a` that other crates reach.
+        let b = Crate {
+            dir: "pb".into(),
+            library: false,
+            unseen: names(&["other", "reached"]),
+            external: BTreeSet::new(),
+        };
+        // The package of `c` does not depend on the package of `a`.
+        let c = Crate {
+            dir: "pc".into(),
+            library: false,
+            unseen: names(&["far"]),
+            external: BTreeSet::new(),
+        };
+        facts.crates = [("a".into(), a), ("b".into(), b), ("c".into(), c)].into();
+        facts.packages.insert("pb".into(), names(&["pa"]));
+        facts.packages.insert("pc".into(), BTreeSet::new());
+        assert_eq!(
+            find(&facts, &all_lines()),
+            vec![narrow("far", ""), narrow("other", "")]
+        );
+        // Other crates cannot use a binary.
+        facts.crates.get_mut("a").unwrap().library = false;
+        assert_eq!(
+            find(&facts, &all_lines()),
+            vec![
+                narrow("doc", ""),
+                narrow("far", ""),
+                narrow("other", ""),
+                narrow("reached", "")
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_the_holders_of_items_that_unseen_code_can_use() {
+        let mut facts = facts();
+        add_item(&mut facts, "a::m", "a", Vis::Public, 1);
+        add_item(&mut facts, "a::m::n", "a::m", Vis::Public, 2);
+        for module in ["a::m", "a::m::n"] {
+            add_use(&mut facts, module, "a");
+        }
+        add_item(&mut facts, "f", "a::m::n", Vis::Public, 2000);
+        add_use(&mut facts, "f", "a::m::n");
+        assert_eq!(
+            find(&facts, &all_lines()),
+            vec![narrow("a::m", ""), narrow("a::m::n", "pub(crate)")]
+        );
+        let a = Crate {
+            unseen: names(&["f"]),
+            ..Crate::default()
+        };
+        facts.crates.insert("a".into(), a);
+        assert_eq!(find(&facts, &all_lines()), vec![]);
+    }
+}
