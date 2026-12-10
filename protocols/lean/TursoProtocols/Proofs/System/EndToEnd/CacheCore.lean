@@ -276,4 +276,91 @@ theorem cache_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) 
   | c13 => rw [e_c13]; exact cache_rb h _
   | c14 => rw [e_c14]; exact cache_relc h hw hj rfl
 
+theorem page_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') : w'.map (·.page) = w.map (·.page) := by
+  have := congrArg (List.map Prod.fst) (cnt_sameF h)
+  simpa [List.map_map, cnt, Function.comp_def] using this
+
+/-- Each step of the gated system keeps `CacheOk`. -/
+theorem cache_step {sc z} {s : Sys} {B g P} (hgd : GoodScripts sc) (hG : G sc z s B g P) (h : CacheOk s) :
+    ∀ x ∈ succs gateOpts s, CacheOk x.2 := by
+  intro x hx
+  unfold succs at hx
+  simp only [List.mem_append, List.mem_flatMap, List.mem_range] at hx
+  rcases hx with (⟨i, hi, hx⟩ | ⟨j, hj, hx⟩) | hx
+  rotate_right
+  · simp only [rdrSuccs, List.mem_flatMap, List.mem_range] at hx
+    obtain ⟨r, hr, hx⟩ := hx
+    split at hx
+    · split at hx
+      · simp at hx
+      · rw [List.mem_singleton] at hx; subst hx; exact cache_rload h r
+    · rw [List.mem_singleton] at hx; subst hx; exact cache_rbegin h hG.guard r _ _ _
+    · rw [List.mem_singleton] at hx; subst hx; exact cache_rend h r _
+  swap
+  · generalize hop : s.ops.getD j ⟨0, 0, none⟩ = op at hx
+    simp only [gateOpts] at hx
+    split at hx
+    · rcases List.mem_append.1 hx with hx | hx
+      · by_cases he : s.errs > 0
+        · simp only [he, ite_true, List.mem_singleton] at hx
+          subst hx
+          exact h.same_conn (page_sameF (sameF_dropVolatile s.wal)) rfl rfl rfl rfl fun _ _ => rfl
+        · simp [he] at hx
+      · by_cases hgf : (s.ops.all fun x => x.res.isNone) = true
+        · by_cases hsf : s.syncFailed = true
+          · simp only [hgf, hsf, Bool.not_true, Bool.false_eq_true, ite_false, ite_true, List.mem_singleton] at hx
+            subst hx
+            exact cache_dlv h j op false
+          · by_cases hep : s.errPending = true
+            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+                List.mem_singleton] at hx
+              subst hx
+              exact h.same_conn rfl rfl rfl rfl rfl fun _ _ => rfl
+            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+                List.mem_singleton] at hx
+              subst hx
+              exact h.same_conn (page_sameF (sameF_makeDurable s.wal op.upto)) rfl rfl rfl rfl fun _ _ => rfl
+        · simp [hgf] at hx
+    · rw [List.mem_singleton] at hx
+      subst hx
+      exact cache_dlv h j op _
+  rcases hjob : (s.conn i).job with _ | ⟨tx, sp, c, _ | _⟩ | ⟨c, _ | _, ret⟩ | ⟨c, ret⟩ <;>
+    simp only [hjob] at hx
+  · have hw : s.writer ≠ some i := not_writer_of_job hG (by simp [hjob])
+    rcases List.mem_append.1 hx with hx | hx
+    · rcases hscr : (s.conn i).script with _ | ⟨tx, rest⟩ <;> rw [hscr] at hx
+      · simp at hx
+      · cases hwn : s.writer <;> cases hck : s.ckW <;> simp [hwn, hck] at hx
+        subst hx
+        exact cache_begin h tx hi hwn
+    · by_cases hc : s.ckpts > 0
+      · simp only [hc, ite_true] at hx
+        obtain ⟨m, hm, rfl⟩ := List.mem_map.1 hx
+        exact (h.same_conn (s' := { s with ckpts := s.ckpts - 1 }) rfl rfl rfl rfl rfl fun _ _ => rfl).fr hw
+          (fr_ckptStart _ i m none)
+      · simp [hc] at hx
+  · rw [List.mem_singleton] at hx
+    subst hx
+    by_cases hw : s.writer = some i
+    · exact cache_wcore hgd hG h hw hjob
+    · exact h.fr hw (fr_ncore hG hi hw hjob)
+  · simp at hx
+  · rw [List.mem_singleton] at hx
+    subst hx
+    exact h.fr (not_writer_of_job hG (by simp [hjob])) (fr_wck s i c ret)
+  · simp at hx
+  · exact cache_pck hG h hi (not_writer_of_job hG (by simp [hjob])) hjob x hx
+
+/-- Each reachable state of the gated system satisfies `CacheOk`. -/
+theorem cache_reach {scripts : List (List Tx)} {pages errs ckpts : Nat} {reads : List Nat} {s : Sys}
+    (hgd : GoodScripts scripts)
+    (h : Relation.ReflTransGen (Step gateOpts) (init scripts pages errs ckpts reads) s) :
+    CacheOk s ∧ ∃ B g P, G scripts (List.replicate pages 0) s B g P := by
+  induction h with
+  | refl => exact ⟨CacheOk_init scripts pages errs ckpts reads, [], 0, [], G_init scripts pages errs ckpts reads⟩
+  | tail hr hn ih =>
+    obtain ⟨hc, B, g, P, hP⟩ := ih
+    obtain ⟨l, hl⟩ := hn
+    exact ⟨cache_step hgd hP hc _ hl, step_keeps hgd _ B g P _ (gate_reach hr) hP hl⟩
+
 end TursoProtocols.System.EndToEnd
