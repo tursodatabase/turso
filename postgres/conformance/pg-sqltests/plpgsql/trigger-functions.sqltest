@@ -172,6 +172,56 @@ expect {
     t|plpgsql|10|t|t|t|t|t
 }
 
+# With check_function_bodies off, PostgreSQL does not compile the body, and
+# accepts a body that does not compile. tursopg needs the compiled body to
+# define the function. The checks of CREATE FUNCTION itself still run.
+
+test trigger-function-with-check-function-bodies-off {
+    SET check_function_bodies = off;
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT proname FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    f
+}
+
+@compat-gap "syntax:create-function"
+test syntax-error-with-check-function-bodies-off {
+    SET check_function_bodies = off;
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a PL/pgSQL function that does not compile is not supported when check_function_bodies is off: syntax error at end of input
+}
+
+@compat-gap "syntax:create-function"
+test trigger-function-arguments-with-check-function-bodies-off {
+    SET check_function_bodies = off;
+    CREATE FUNCTION f(int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT count(*) FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a PL/pgSQL function that does not compile is not supported when check_function_bodies is off: trigger functions cannot have declared arguments
+}
+
+test out-parameter-with-check-function-bodies-off {
+    SET check_function_bodies = off;
+    CREATE FUNCTION f(OUT x int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    function result type must be integer because of OUT parameters
+}
+
 # PostgreSQL's CREATE FUNCTION checks the body before the PL/pgSQL compiler
 # runs.
 

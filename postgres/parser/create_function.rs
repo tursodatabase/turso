@@ -24,7 +24,8 @@ use std::collections::HashMap;
 
 /// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
 /// the error for the first feature that tursopg does not support. Ok when
-/// tursopg can define the function of `stmt`.
+/// tursopg can define the function of `stmt`, whose text is `sql`, with the
+/// setting check_function_bodies of the session.
 /// The largest number of parameters of a function, which PostgreSQL has as
 /// the build constant FUNC_MAX_ARGS.
 const FUNC_MAX_ARGS: usize = 100;
@@ -32,6 +33,7 @@ const FUNC_MAX_ARGS: usize = 100;
 pub(crate) fn check_create_function(
     stmt: &CreateFunctionStmt,
     sql: &str,
+    check_function_bodies: bool,
 ) -> Result<(), ParseError> {
     if stmt.is_procedure {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
@@ -66,7 +68,14 @@ pub(crate) fn check_create_function(
     }
     let body = function_body(&options, stmt, &language)?;
     if language == "plpgsql" {
-        return check_plpgsql_function(stmt, sql, &options, result_type.as_ref(), &parameter_types);
+        return check_plpgsql_function(
+            stmt,
+            sql,
+            &options,
+            result_type.as_ref(),
+            &parameter_types,
+            check_function_bodies,
+        );
     }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
@@ -107,6 +116,7 @@ fn check_plpgsql_function(
     options: &HashMap<&str, &DefElem>,
     result_type: Option<&TypeClass>,
     parameter_types: &[TypeClass],
+    check_function_bodies: bool,
 ) -> Result<(), ParseError> {
     // PostgreSQL's plpgsql_validator refuses the pseudo-types that PL/pgSQL
     // cannot pass, before it compiles the function.
@@ -141,7 +151,7 @@ fn check_plpgsql_function(
     if result_type == Some(&TypeClass::ColumnType) {
         return Err(ParseError::not_supported("%TYPE in a function result type"));
     }
-    let function = crate::plpgsql::compile(sql)?;
+    let function = crate::plpgsql::compile(sql, check_function_bodies)?;
 
     // PostgreSQL accepts the statement from here on.
     if !matches!(result_type, Some(TypeClass::Pseudo(name)) if name == "trigger") {

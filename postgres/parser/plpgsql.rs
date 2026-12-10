@@ -16,17 +16,22 @@ use pg_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmtReturn};
 
 use crate::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_ERROR_IN_ASSIGNMENT, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_NULL_VALUE_NOT_ALLOWED,
-    SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_INVALID_COLUMN_REFERENCE, SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    SQLSTATE_NULL_VALUE_NOT_ALLOWED, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR,
+    SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use crate::ParseError;
 
 /// The parse tree of the PL/pgSQL function that the CREATE FUNCTION
 /// statement `sql` defines, from the PL/pgSQL compiler of PostgreSQL. The
-/// error of the compiler for a function that does not compile.
-pub(crate) fn compile(sql: &str) -> Result<PLpgSqlFunction, ParseError> {
-    let result = pg_query::parse_plpgsql_protobuf(sql).map_err(compile_error)?;
+/// error of the compiler for a function that does not compile, as
+/// `check_function_bodies` says (see [`compile_error`]).
+pub(crate) fn compile(
+    sql: &str,
+    check_function_bodies: bool,
+) -> Result<PLpgSqlFunction, ParseError> {
+    let result = pg_query::parse_plpgsql_protobuf(sql)
+        .map_err(|error| compile_error(error, check_function_bodies))?;
     let mut functions = result.functions.into_iter();
     let (Some(function), None) = (functions.next(), functions.next()) else {
         return Err(ParseError::internal_error(
@@ -156,17 +161,23 @@ fn statement_name(statement: &Statement) -> &'static str {
     }
 }
 
-/// The error of PostgreSQL for a function that the PL/pgSQL compiler
-/// refuses.
+/// The error of PostgreSQL for a function that the checks of CREATE
+/// FUNCTION or the PL/pgSQL compiler refuse. PostgreSQL does not compile the
+/// body when check_function_bodies is off, and then accepts a body that does
+/// not compile. tursopg needs the parse tree to define the function, so it
+/// refuses such a body with feature_not_supported.
 // FIXME(pg-sqlstate): libpg_query gives the message of an error, but not
-// its SQLSTATE. So the SQLSTATE comes from the message: the table below has
-// each error of the PL/pgSQL compiler of PostgreSQL 18 (pl_comp.c,
-// pl_gram.y) that does not have the SQLSTATE syntax_error, and every other
-// error gets syntax_error. "loop variable of loop over rows must be a record
+// its SQLSTATE. So the SQLSTATE comes from the message. The two tables
+// below have each error of PostgreSQL 18 that libpg_query can give for a
+// PL/pgSQL function and that does not have the SQLSTATE syntax_error: the
+// errors of CREATE FUNCTION itself (functioncmds.c and its copy in
+// pg_query_parse_plpgsql.c), and the errors of the PL/pgSQL compiler
+// (pl_comp.c, pl_gram.y). Every other error is an error of the compiler
+// with syntax_error. "loop variable of loop over rows must be a record
 // variable or list of scalar variables" has two SQLSTATEs in pl_gram.y, so
-// it gets syntax_error. An error of libpg_query that holds its SQLSTATE would
-// replace the table.
-fn compile_error(error: pg_query::Error) -> ParseError {
+// it gets syntax_error. An error of libpg_query that holds its SQLSTATE and
+// the step that raised it would replace the tables.
+fn compile_error(error: pg_query::Error, check_function_bodies: bool) -> ParseError {
     let message = match error {
         pg_query::Error::Parse(message) => message,
         other => return ParseError::internal_error(other.to_string()),
@@ -178,16 +189,41 @@ fn compile_error(error: pg_query::Error) -> ParseError {
             "a PL/pgSQL function that needs a catalog lookup to compile",
         );
     }
-    let sqlstate = COMPILE_ERROR_SQLSTATES
-        .iter()
-        .find(|(format, _)| matches_format(&message, format))
-        .map_or(SQLSTATE_SYNTAX_ERROR, |(_, sqlstate)| *sqlstate);
-    if message == "trigger functions cannot have declared arguments" {
-        return ParseError::sqlstate(sqlstate, message).with_hint(
-            "The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.",
+    let find = |table: &[(&str, &'static str)]| {
+        table
+            .iter()
+            .find(|(format, _)| matches_format(&message, format))
+            .map(|(_, sqlstate)| *sqlstate)
+    };
+    if let Some(sqlstate) = find(DEFINITION_ERROR_SQLSTATES) {
+        return ParseError::sqlstate(sqlstate, message);
+    }
+    if !check_function_bodies {
+        return ParseError::sqlstate(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "a PL/pgSQL function that does not compile is not supported when \
+                 check_function_bodies is off: {message}"
+            ),
         );
     }
-    ParseError::sqlstate(sqlstate, message)
+    if message == "trigger functions cannot have declared arguments" {
+        return trigger_arguments_error();
+    }
+    ParseError::sqlstate(
+        find(COMPILE_ERROR_SQLSTATES).unwrap_or(SQLSTATE_SYNTAX_ERROR),
+        message,
+    )
+}
+
+/// The error of PostgreSQL for a trigger function with arguments, which the
+/// PL/pgSQL compiler refuses.
+pub(crate) fn trigger_arguments_error() -> ParseError {
+    ParseError::sqlstate(
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+        "trigger functions cannot have declared arguments",
+    )
+    .with_hint("The arguments of the trigger can be accessed through TG_NARGS and TG_ARGV instead.")
 }
 
 /// Whether `message` is a message that the format `format` of PostgreSQL's
@@ -210,6 +246,74 @@ fn matches_format(message: &str, format: &str) -> bool {
     }
     rest.ends_with(last)
 }
+
+/// The errors of CREATE FUNCTION of PostgreSQL 18 that libpg_query gives,
+/// with their SQLSTATE, by the format of their message. PostgreSQL gives
+/// them also when check_function_bodies is off.
+const DEFINITION_ERROR_SQLSTATES: &[(&str, &str)] = &[
+    ("type %s does not exist", SQLSTATE_UNDEFINED_OBJECT),
+    ("type \"%s\" does not exist", SQLSTATE_UNDEFINED_OBJECT),
+    (
+        "SQL function cannot accept shell type %s",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "SQL function cannot return shell type %s",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "type modifier cannot be specified for shell type \"%s\"",
+        SQLSTATE_SYNTAX_ERROR,
+    ),
+    (
+        "functions cannot accept set arguments",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "VARIADIC parameter must be the last input parameter",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "VARIADIC parameter must be an array",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "parameter name \"%s\" used more than once",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "only input parameters can have default values",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "cannot use table references in parameter default value",
+        SQLSTATE_INVALID_COLUMN_REFERENCE,
+    ),
+    (
+        "input parameters after one with a default value must also have defaults",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "function result type must be %s because of OUT parameters",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "function result type must be specified",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "no function body specified",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "duplicate function body specified",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+    (
+        "inline SQL function body only valid for language SQL",
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+    ),
+];
 
 /// The errors of the PL/pgSQL compiler of PostgreSQL 18 that do not have the
 /// SQLSTATE syntax_error, by the format of their message.
@@ -246,34 +350,6 @@ const COMPILE_ERROR_SQLSTATES: &[(&str, &str)] = &[
         "event trigger functions cannot have declared arguments",
         SQLSTATE_INVALID_FUNCTION_DEFINITION,
     ),
-    (
-        "parameter name \"%s\" used more than once",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
-        "SQL function cannot return shell type %s",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
-        "function result type must be %s because of OUT parameters",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
-        "function result type must be specified",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
-        "no function body specified",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
-        "duplicate function body specified",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
-        "inline SQL function body only valid for language SQL",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
     ("type \"%s\" is only a shell", SQLSTATE_UNDEFINED_OBJECT),
     (
         "could not find array type for data type %s",
@@ -284,7 +360,6 @@ const COMPILE_ERROR_SQLSTATES: &[(&str, &str)] = &[
         SQLSTATE_UNDEFINED_OBJECT,
     ),
     ("variable \"%s\" does not exist", SQLSTATE_UNDEFINED_OBJECT),
-    ("type \"%s\" does not exist", SQLSTATE_UNDEFINED_OBJECT),
     ("type %s is not composite", SQLSTATE_WRONG_OBJECT_TYPE),
     (
         "collations are not supported by type %s",

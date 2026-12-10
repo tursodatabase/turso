@@ -310,6 +310,37 @@ expect {
     content
 }
 
+test check-function-bodies-is-on-by-default {
+    SHOW check_function_bodies;
+}
+expect {
+    on
+}
+
+test set-check-function-bodies {
+    SET check_function_bodies = off;
+    SHOW check_function_bodies;
+    RESET check_function_bodies;
+    SHOW check_function_bodies;
+    SELECT set_config('check_function_bodies', 'no', false);
+    SET check_function_bodies TO DEFAULT;
+    SHOW check_function_bodies;
+}
+expect {
+    off
+    on
+    off
+    on
+}
+
+test check-function-bodies-requires-a-boolean {
+    SET check_function_bodies = maybe;
+}
+@sqlstate 22023
+expect error {
+    parameter "check_function_bodies" requires a Boolean value
+}
+
 test builtin-invalid-datestyle-function {
     SELECT set_config('datestyle', 'bogus', true);
 }

@@ -11155,12 +11155,13 @@ pub enum FrontendStmt {
 }
 
 /// The statement of `parse_result` if the frontend runs it itself, `None` if
-/// it is translated.
+/// it is translated. `check_function_bodies` is the setting of the session.
 pub fn frontend_stmt(
     sql: &str,
     parse_result: &ParseResult,
+    check_function_bodies: bool,
 ) -> Result<Option<FrontendStmt>, ParseError> {
-    if let Some(stmt) = try_extract_create_function(sql, parse_result)? {
+    if let Some(stmt) = try_extract_create_function(sql, parse_result, check_function_bodies)? {
         return Ok(Some(FrontendStmt::CreateFunction(Box::new(stmt))));
     }
     if let Some(stmt) = crate::prepared::try_extract_prepare(parse_result)? {
@@ -11314,18 +11315,20 @@ impl FunctionVolatility {
 
 /// The CREATE FUNCTION statement of `parse_result`, whose text is `sql`, or
 /// None if the statement is another kind. Errors for a function that
-/// tursopg cannot define: only a function in the SQL language, whose body
-/// is one SELECT of one expression without FROM, can be inlined where it is
-/// called.
+/// tursopg cannot define. tursopg defines a function in the SQL language
+/// whose body is one SELECT of one expression without FROM, which it inlines
+/// where it is called, and a trigger function in PL/pgSQL.
+/// `check_function_bodies` is the setting of the session.
 pub fn try_extract_create_function(
     sql: &str,
     parse_result: &ParseResult,
+    check_function_bodies: bool,
 ) -> Result<Option<PgCreateFunctionStmt>, ParseError> {
     let nodes = parse_result.protobuf.nodes();
     let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
         return Ok(None);
     };
-    crate::create_function::check_create_function(create, sql)?;
+    crate::create_function::check_create_function(create, sql, check_function_bodies)?;
     let (schema, name) = match extract_key_columns(&create.funcname)?.as_slice() {
         [name] => (None, name.clone()),
         [schema, name] => (Some(schema.clone()), name.clone()),
@@ -12568,25 +12571,27 @@ mod tests {
     fn frontend_stmt_names_each_kind_the_frontend_runs() {
         let kind = |sql: &str| {
             let parsed = crate::parse(sql).unwrap();
-            frontend_stmt(sql, &parsed).unwrap().map(|stmt| match stmt {
-                FrontendStmt::Set(_) => "set",
-                FrontendStmt::SetTransaction => "set transaction",
-                FrontendStmt::Show(_) => "show",
-                FrontendStmt::ResetAll => "reset all",
-                FrontendStmt::DiscardAll => "discard all",
-                FrontendStmt::CreateSchema(_) => "create schema",
-                FrontendStmt::DropSchema(_) => "drop schema",
-                FrontendStmt::DropRelations(_) => "drop relations",
-                FrontendStmt::CreateFunction(_) => "create function",
-                FrontendStmt::DropFunction(_) => "drop function",
-                FrontendStmt::RefreshMatview(_) => "refresh matview",
-                FrontendStmt::CommentOn(_) => "comment on",
-                FrontendStmt::Grant(_) => "grant",
-                FrontendStmt::CopyFrom(_) => "copy from",
-                FrontendStmt::CopyTo(_) => "copy to",
-                FrontendStmt::Prepare(_) => "prepare",
-                FrontendStmt::Deallocate(_) => "deallocate",
-            })
+            frontend_stmt(sql, &parsed, true)
+                .unwrap()
+                .map(|stmt| match stmt {
+                    FrontendStmt::Set(_) => "set",
+                    FrontendStmt::SetTransaction => "set transaction",
+                    FrontendStmt::Show(_) => "show",
+                    FrontendStmt::ResetAll => "reset all",
+                    FrontendStmt::DiscardAll => "discard all",
+                    FrontendStmt::CreateSchema(_) => "create schema",
+                    FrontendStmt::DropSchema(_) => "drop schema",
+                    FrontendStmt::DropRelations(_) => "drop relations",
+                    FrontendStmt::CreateFunction(_) => "create function",
+                    FrontendStmt::DropFunction(_) => "drop function",
+                    FrontendStmt::RefreshMatview(_) => "refresh matview",
+                    FrontendStmt::CommentOn(_) => "comment on",
+                    FrontendStmt::Grant(_) => "grant",
+                    FrontendStmt::CopyFrom(_) => "copy from",
+                    FrontendStmt::CopyTo(_) => "copy to",
+                    FrontendStmt::Prepare(_) => "prepare",
+                    FrontendStmt::Deallocate(_) => "deallocate",
+                })
         };
         for (sql, want) in [
             ("SET search_path TO app", "set"),
