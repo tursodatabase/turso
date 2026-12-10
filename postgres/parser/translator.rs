@@ -3778,6 +3778,9 @@ impl PostgreSQLTranslator {
         join_expr: &pg_query::protobuf::JoinExpr,
         joins: &mut Vec<ast::JoinedSelectTable>,
     ) -> Result<ast::SelectTable, ParseError> {
+        // A chain of joins is a tree with one level for each join, and this
+        // function recurses one time for each level.
+        self.check_stack_depth()?;
         if join_expr.alias.is_some() {
             return Err(
                 ParseError::not_supported("an alias on a parenthesized JOIN")
