@@ -673,7 +673,7 @@ fn a_scan_reads_a_stored_table_of_many_pages(db: TempDatabase) {
     assert_eq!(
         texts(
             &conn,
-            "SELECT sum(objoid - 100000) FROM pg_description WHERE objoid >= 100000"
+            "SELECT sum(objoid::bigint - 100000) FROM pg_description WHERE objoid >= 100000"
         ),
         [(COMMENTS * (COMMENTS - 1) / 2).to_string()]
     );
