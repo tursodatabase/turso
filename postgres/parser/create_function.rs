@@ -137,12 +137,15 @@ fn check_plpgsql_function(
     }
     // PostgreSQL's plpgsql_validator refuses the pseudo-types that PL/pgSQL
     // cannot pass, before it compiles the function.
+    // FIXME(pg-catalog): the pseudo-types that a PL/pgSQL function can return
+    // or take are found by name. PostgreSQL compares the oids of the types
+    // with TRIGGEROID, EVENT_TRIGGEROID, RECORDOID and VOIDOID. A lookup in
+    // pg_type replaces the names.
     if let Some(TypeClass::Pseudo(name)) = result_type {
         if !matches!(
             name.as_str(),
             "trigger" | "event_trigger" | "record" | "void"
-        ) && is_pseudo_type(name)
-        {
+        ) {
             return Err(ParseError::sqlstate(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
                 format!("PL/pgSQL functions cannot return type {name}"),
@@ -151,7 +154,7 @@ fn check_plpgsql_function(
     }
     for class in parameter_types {
         if let TypeClass::Pseudo(name) = class {
-            if name != "record" && is_pseudo_type(name) {
+            if name != "record" {
                 return Err(ParseError::sqlstate(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
                     format!("PL/pgSQL functions cannot accept type {name}"),
@@ -210,13 +213,6 @@ fn check_transform_and_window(options: &HashMap<&str, &DefElem>) -> Result<(), P
         return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
     }
     Ok(())
-}
-
-/// Whether the type that [`classify_type`] classifies as a pseudo-type
-/// under `name` is a pseudo-type in PostgreSQL. The array type `cstring[]`
-/// is a base type there, and `record[]` is a pseudo-type.
-fn is_pseudo_type(name: &str) -> bool {
-    !name.ends_with("[]") || name == "record[]"
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or
@@ -776,11 +772,17 @@ fn classify_type(type_name: &TypeName) -> Result<TypeClass, ParseError> {
     if type_name.array_bounds.is_empty() {
         return Ok(class.unwrap_or(not_built_in));
     }
-    // PostgreSQL has arrays of base types and of some pseudo-types, such as
-    // record[], but not of polymorphic types.
+    // PostgreSQL has arrays of base types and of two pseudo-types, but not of
+    // polymorphic types.
+    // FIXME(pg-catalog): the arrays of pseudo-types are written here.
+    // PostgreSQL has _cstring, which is a base type, and _record, which is a
+    // pseudo-type (pg_type.typtype). A lookup in pg_type replaces the names.
     Ok(match class {
         Some(TypeClass::Base) => TypeClass::Array(type_name_text(type_name)?),
-        Some(TypeClass::Pseudo(name)) => {
+        Some(TypeClass::Pseudo(name)) if name == "cstring" => {
+            TypeClass::Array(type_name_text(type_name)?)
+        }
+        Some(TypeClass::Pseudo(name)) if name == "record" => {
             TypeClass::Pseudo(name + &"[]".repeat(type_name.array_bounds.len()))
         }
         _ => not_built_in,

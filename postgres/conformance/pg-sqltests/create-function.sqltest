@@ -5011,6 +5011,41 @@ expect error {
     parameter name "a" used more than once
 }
 
+# cstring[] is a base type in PostgreSQL, and record[] is a pseudo-type.
+@compat-gap "syntax:create-function"
+test cstring-array-parameter {
+    CREATE FUNCTION f(a cstring[]) RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT proname FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function parameter of array type cstring\[\] is not supported
+}
+
+@compat-gap "syntax:create-function"
+test cstring-array-result {
+    CREATE FUNCTION f() RETURNS cstring[] LANGUAGE sql AS 'SELECT NULL::cstring[]';
+    SELECT proname FROM pg_proc WHERE proname = 'f';
+}
+expect {
+    f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function result of array type cstring\[\] is not supported
+}
+
+test array-of-a-pseudo-type-that-does-not-exist {
+    CREATE FUNCTION f(a trigger[]) RETURNS int LANGUAGE sql AS 'SELECT 1';
+}
+@sqlstate 42704
+expect error {
+    type trigger\[\] does not exist
+}
+
 # A parameter without a name does not count.
 test parameter-name-used-twice-after-a-parameter-without-a-name-errors {
     CREATE FUNCTION und(int, a int, a text) RETURNS int LANGUAGE sql AS 'SELECT 1';

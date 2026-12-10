@@ -324,10 +324,6 @@ const COMPILE_ERROR_SQLSTATES: &[(&str, &str)] = &[
         SQLSTATE_FEATURE_NOT_SUPPORTED,
     ),
     (
-        "trigger functions cannot have declared arguments",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
         "event trigger functions cannot have declared arguments",
         SQLSTATE_INVALID_FUNCTION_DEFINITION,
     ),
