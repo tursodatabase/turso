@@ -2314,9 +2314,9 @@ impl Connection {
                     .sync(pager.get_sync_type())
                     .and_then(|c| pager.io.wait_for_completion(c));
                 if let Err(err) = &synced {
-                    assert!(
+                    crate::storage::pager::assert_sync_error_may_retry(
                         self.get_data_sync_retry(),
-                        "fsync error (data_sync_retry=off): {err:?}"
+                        err,
                     );
                 }
                 synced.err()

@@ -76,8 +76,8 @@ use crate::{
         insn::{IdxInsertFlags, Insn, SavepointOp},
     },
     CaptureDataChangesInfo, CdcVersion, CheckpointMode, Clock, Completion, ConnectOpts, Connection,
-    Database, DatabaseStorage, Double, IOExt, MonotonicInstant, MvCursor, OpenFlags, QueryMode,
-    Statement, TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
+    Database, DatabaseStorage, Double, IOExt, MvCursor, OpenFlags, QueryMode, Statement,
+    TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
 };
 use crate::{
     error::{
@@ -4815,7 +4815,8 @@ pub fn op_transaction_inner(
             OpTransactionState::Start => {
                 let conn = connection.clone();
                 let mut started_secondary_tx = false;
-                if write && conn.is_readonly(*db) {
+                if write && (conn.is_readonly(*db) || (statement_writes_db && conn.is_query_only()))
+                {
                     return Err(LimboError::ReadOnly.into());
                 }
                 let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
@@ -11815,11 +11816,8 @@ impl<'a> StatementClock<'a> {
     }
 }
 
+#[turso_macros::delegate(to = *self.io)]
 impl Clock for StatementClock<'_> {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.io.current_time_monotonic()
-    }
-
     fn current_time_wall_clock(&self) -> WallClockInstant {
         let now = self
             .now

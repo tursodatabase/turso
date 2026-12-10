@@ -134,6 +134,7 @@ impl<T: chrono::TimeZone> From<chrono::DateTime<T>> for WallClockInstant {
     }
 }
 
+#[turso_macros::delegatable(module = crate::io::clock)]
 pub trait Clock {
     /// Monotonic time for timeout checking and elapsed time measurement.
     /// Cheap on real systems (reads TSC), controllable in simulation.

@@ -1740,7 +1740,8 @@ fn hex_upper(bytes: &[u8]) -> String {
     hex
 }
 
-pub(crate) fn push_hex_upper(out: &mut String, bytes: &[u8]) {
+/// Appends the upper-case hex digits of `bytes` to `out`.
+pub fn push_hex_upper(out: &mut String, bytes: &[u8]) {
     for &byte in bytes {
         // One `push_str` copies both digits. A `push` of each digit as a
         // `char` tests the length of its UTF-8 form each time.

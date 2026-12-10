@@ -7570,7 +7570,6 @@ dependencies = [
  "rusqlite",
  "serial_test",
  "similar-asserts",
- "sql_generation",
  "tempfile",
  "test-log",
  "tokio",

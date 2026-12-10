@@ -11194,14 +11194,9 @@ fn busy_from_log_tx_does_not_block_subsequent_commit(group_commit: bool) {
 /// finishes.
 #[test]
 fn logical_log_offset_advances_only_after_on_log_write_complete() {
-    use turso_core::io::FileSyncType;
     use turso_core::mvcc;
-    use turso_core::mvcc::database::{LogRecord, RowVersion};
-    use turso_core::mvcc::persistent_storage::logical_log::{LogHeader, OnSerializationComplete};
     use turso_core::mvcc::persistent_storage::DurableStorage;
-    use turso_core::storage::sqlite3_ondisk::DatabaseHeader;
-    use turso_core::EncryptionContext;
-    use turso_core::{CheckpointResult, File, Result, IO};
+    use turso_core::{Result, IO};
 
     #[derive(Debug)]
     struct DeferredOnLogWriteCompleteStorage {
@@ -11229,34 +11224,8 @@ fn logical_log_offset_advances_only_after_on_log_write_complete() {
             self.advances.load(Ordering::Acquire)
         }
     }
+    #[turso_macros::delegate(to = *self.inner)]
     impl DurableStorage for DeferredOnLogWriteCompleteStorage {
-        fn serialize_row_version(
-            &self,
-            log_record: &mut LogRecord,
-            row_id: &RowID,
-            row_version: &RowVersion,
-            portable_extension: Option<&[u8]>,
-        ) -> Result<()> {
-            self.inner
-                .serialize_row_version(log_record, row_id, row_version, portable_extension)
-        }
-        fn serialize_database_header(
-            &self,
-            log_record: &mut LogRecord,
-            header: &DatabaseHeader,
-        ) -> Result<()> {
-            self.inner.serialize_database_header(log_record, header)
-        }
-        fn log_tx(
-            &self,
-            m: LogRecord,
-            c: OnSerializationComplete<'_>,
-        ) -> Result<(Completion, u64)> {
-            self.inner.log_tx(m, c)
-        }
-        fn upgrade_header_for_log_tx(&self, m: &LogRecord) -> Result<Option<Completion>> {
-            self.inner.upgrade_header_for_log_tx(m)
-        }
         fn on_log_write_complete(&self) -> Result<Completion> {
             if self.arm.swap(false, Ordering::AcqRel) {
                 let c = Completion::new_wait();
@@ -11265,66 +11234,12 @@ fn logical_log_offset_advances_only_after_on_log_write_complete() {
             }
             self.inner.on_log_write_complete()
         }
-        fn sync(&self, t: FileSyncType) -> Result<Completion> {
-            self.inner.sync(t)
-        }
-        fn update_header(&self) -> Result<Completion> {
-            self.inner.update_header()
-        }
-        fn truncate(
-            &self,
-            checkpointed_through_ts: u64,
-        ) -> Result<(
-            Completion,
-            turso_core::mvcc::persistent_storage::LogicalLogTruncateOutcome,
-        )> {
-            self.inner.truncate(checkpointed_through_ts)
-        }
-        fn finish_truncate(&self) {
-            self.inner.finish_truncate()
-        }
-        fn reset_to_fresh_header(&self) -> Result<Completion> {
-            self.inner.reset_to_fresh_header()
-        }
-        fn get_logical_log_file(&self) -> Arc<dyn File> {
-            self.inner.get_logical_log_file()
-        }
-        fn logical_log_offset(&self) -> u64 {
-            self.inner.logical_log_offset()
-        }
-        fn should_checkpoint(&self) -> bool {
-            self.inner.should_checkpoint()
-        }
-        fn set_checkpoint_threshold(&self, t: i64) {
-            self.inner.set_checkpoint_threshold(t)
-        }
-        fn checkpoint_threshold(&self) -> i64 {
-            self.inner.checkpoint_threshold()
-        }
         fn advance_logical_log_offset_after_success(&self, b: u64) -> Result<()> {
             if self.pending.lock().as_ref().is_some_and(|c| !c.finished()) {
                 panic!("logical log offset advanced before on_log_write_complete finished");
             }
             self.advances.fetch_add(1, Ordering::AcqRel);
             self.inner.advance_logical_log_offset_after_success(b)
-        }
-        fn discard_pending_log_write(&self) -> Result<()> {
-            self.inner.discard_pending_log_write()
-        }
-        fn restore_logical_log_state_after_recovery(&self, o: u64, c: u32) {
-            self.inner.restore_logical_log_state_after_recovery(o, c)
-        }
-        fn set_header(&self, h: LogHeader) {
-            self.inner.set_header(h)
-        }
-        fn on_checkpoint_start(&self) -> Result<()> {
-            self.inner.on_checkpoint_start()
-        }
-        fn on_checkpoint_end(&self, r: Result<&CheckpointResult>) -> Result<()> {
-            self.inner.on_checkpoint_end(r)
-        }
-        fn encryption_ctx(&self) -> Option<EncryptionContext> {
-            self.inner.encryption_ctx()
         }
     }
 
