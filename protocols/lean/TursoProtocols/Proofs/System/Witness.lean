@@ -33,13 +33,13 @@ theorem step0 {o : Opts} {s t : Sys} (x : Label × Sys) (ht : x.2 = t)
     (hx : (succs o s)[0]? = some x) : Step o s t :=
   step_of x ht hx
 
-def tx1 : Tx := ⟨1, [], [0], false⟩
+def tx1 : Tx := ⟨1, [], [0], false, []⟩
 def r1 : FrameRange := ⟨1#u64, 1#u64⟩
 
-theorem e_begin (s : Sys) (i : Nat) (tx : Tx) (h : tx.spill = []) :
+theorem e_begin (s : Sys) (i : Nat) (tx : Tx) (h : tx.spill = []) (hd : tx.undone = []) :
     (Label.begin i, beginTx s i tx).2 =
-      { (s.updConn i fun k => { k with localMax := s.maxFrame, job := .core tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false }) with writer := some i } := by
-  simp [beginTx, h, newCore_commit]
+      { (s.updConn i fun k => { k with localMax := s.maxFrame, job := .core tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false, svp := none }) with writer := some i } := by
+  simp [beginTx, h, hd, newCore_commit]
 
 theorem add01 : (0#u64 : U64) + 1#u64 = ok 1#u64 := rfl
 theorem add01' : (0#u64 : U64) + core.convert.num.FromU64U32.from (u32 1) = ok 1#u64 := rfl
@@ -193,7 +193,7 @@ theorem e_rb1 (s : Sys) (r ls : Nat)
   rw [crs_mark1]
   simp
 
-def tx2 : Tx := ⟨2, [], [0], false⟩
+def tx2 : Tx := ⟨2, [], [0], false, []⟩
 def r2 : FrameRange := ⟨2#u64, 2#u64⟩
 
 theorem add11 : (1#u64 : U64) + 1#u64 = ok 2#u64 := rfl
