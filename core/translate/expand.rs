@@ -1952,7 +1952,9 @@ fn add_schema_table(
             resolver,
             connection,
             namespace,
-            &table.name.key(),
+            // The key borrows the name when the name is already in its key
+            // form, so the usual check, which returns at once, copies nothing.
+            &table.name.rules().key(table.name.as_str()),
             ast::Privilege::Select,
             || Object::Table(table.name.key()),
         )?;

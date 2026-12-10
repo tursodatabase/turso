@@ -1314,7 +1314,8 @@ fn bind_id(
     let Some(referenced_tables) = referenced_tables else {
         crate::bail_parse_error!("no such column: {}", id.as_str());
     };
-    let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+    // The key borrows the name when the name is already in its key form.
+    let normalized_id = resolver.schema().ident_rules().key(id.as_str());
 
     let alias = find_result_column_by_alias(
         resolver.schema().ident_rules(),
@@ -1479,8 +1480,9 @@ fn bind_qualified(
     let Some(referenced_tables) = referenced_tables else {
         crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
     };
-    let normalized_table_name = normalize_ident(resolver.schema().ident_rules(), tbl.as_str());
-    let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+    // The keys borrow the names when the names are already in their key form.
+    let normalized_table_name = resolver.schema().ident_rules().key(tbl.as_str());
+    let normalized_id = resolver.schema().ident_rules().key(id.as_str());
 
     let qualified_match = resolve_qualified_name(
         referenced_tables,

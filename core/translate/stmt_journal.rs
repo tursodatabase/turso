@@ -272,7 +272,12 @@ pub(crate) fn set_update_stmt_journal_flags(
         &btree_table,
         connection,
     );
-    let has_fks = table_has_fks(connection, resolver, namespace, &btree_table.name.key());
+    let has_fks = table_has_fks(
+        connection,
+        resolver,
+        namespace,
+        &btree_table.name.rules().key(btree_table.name.as_str()),
+    );
 
     let or_conflict = plan.or_conflict.unwrap_or(ResolveType::Abort);
     let has_statement_conflict = plan.or_conflict.is_some();
