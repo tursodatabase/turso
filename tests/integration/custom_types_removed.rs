@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::dialect::{Dialect, DialectChecks, DialectTyping};
+use turso_core::dialect::Dialect;
 use turso_core::{
     ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags, PlatformIO, SessionRole, IO,
 };
@@ -10,75 +10,8 @@ struct CustomTypesDialect;
 
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for CustomTypesDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "custom-types"
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {

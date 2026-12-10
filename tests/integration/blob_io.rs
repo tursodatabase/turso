@@ -7,7 +7,7 @@ use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::roles::RoleId;
-use turso_core::{Dialect, DialectChecks, DialectTyping};
+use turso_core::Dialect;
 use turso_sqlite::SqliteDialect;
 
 use turso_core::ast::Privilege;
@@ -877,79 +877,8 @@ struct SecretTableDialect;
 
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for SecretTableDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn name(&self) -> &'static str {
         "secret-table-test"
-    }
-
-    fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse(sql)
-    }
-
-    fn parse_internal(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
-        turso_sqlite::SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
-        turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
     }
 
     fn role_has_privilege(

@@ -978,76 +978,8 @@ mod tests {
 
     #[turso_macros::delegate(to = DialectThatCannotParse)]
     impl Dialect for RowSecurityInSchemasWithState {
-        fn fires_triggers_in_name_order(&self) -> bool {
-            false
-        }
-
-        fn trigger_assign_function(&self) -> Option<&'static str> {
-            None
-        }
-
-        fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
-            crate::schema::ident::SqliteIdentRules::get()
-        }
-
-        fn is_value_keyword(&self, _word: &str) -> bool {
-            false
-        }
-
-        fn is_constant_that_cannot_fail(&self, _expr: &ast::Expr) -> bool {
-            false
-        }
-
-        fn resolve_sql_function(
-            &self,
-            _scope: &crate::dialect::FunctionScope<'_>,
-            _name: &str,
-            _argument_count: usize,
-        ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
-            Ok(None)
-        }
-
-        fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
-            false
-        }
-
-        fn type_of(
-            &self,
-            expr: &crate::ast::Expr,
-            typer: &crate::dialect::ExprTyper,
-        ) -> crate::dialect::ExprType {
-            crate::translate::expr::expr_type::type_of_for_tests(expr, typer)
-        }
-
         fn name(&self) -> &'static str {
             "row-security-in-schemas-with-state"
-        }
-
-        fn parse(&self, sql: &str) -> crate::Result<(Option<ast::Cmd>, usize)> {
-            DialectThatCannotParse.parse(sql)
-        }
-
-        fn parse_internal(&self, sql: &str) -> crate::Result<(Option<ast::Cmd>, usize)> {
-            DialectThatCannotParse.parse_internal(sql)
-        }
-
-        fn parse_internal_column_definition(
-            &self,
-            sql: &str,
-        ) -> crate::Result<ast::ColumnDefinition> {
-            DialectThatCannotParse.parse_internal_column_definition(sql)
-        }
-
-        fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-            Arc::new(DialectThatCannotParse)
-        }
-
-        fn checks(&self) -> &dyn crate::dialect::DialectChecks {
-            &DialectThatCannotParse
-        }
-
-        fn typing(&self) -> &dyn crate::dialect::DialectTyping {
-            &DialectThatCannotParse
         }
 
         fn table_rls_enabled(&self, schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {

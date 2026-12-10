@@ -5,12 +5,11 @@
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
-use turso_core::ast::{Cmd, ColumnDefinition, CreateTableBody, QualifiedName, Stmt, TypeParam};
+use turso_core::ast::TypeParam;
 use turso_core::dialect::Dialect;
-use turso_core::schema::{BTreeTable, SchemaBuilder};
+use turso_core::schema::SchemaBuilder;
 use turso_core::types::{Conversion, Order, Type};
-use turso_core::{Connection, DialectChecks, DialectTyping, Func, Result, Value};
-use turso_sqlite::SqliteDialect;
+use turso_core::{Connection, Result, Value};
 
 /// The SQLite dialect, with the trigger command
 /// `SELECT test_assign('column', value)` read as `NEW.column := value`.
@@ -21,35 +20,6 @@ struct AssignDialect {
 
 #[turso_macros::delegate(to = turso_sqlite::SqliteDialect)]
 impl Dialect for AssignDialect {
-    fn fires_triggers_in_name_order(&self) -> bool {
-        false
-    }
-
-    fn is_value_keyword(&self, _word: &str) -> bool {
-        false
-    }
-
-    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
-        false
-    }
-
-    fn resolve_sql_function(
-        &self,
-        _scope: &turso_core::FunctionScope<'_>,
-        _name: &str,
-        _argument_count: usize,
-    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
-        Ok(None)
-    }
-
-    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
-        false
-    }
-
-    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
-        turso_core::schema::ident::SqliteIdentRules::get()
-    }
-
     fn name(&self) -> &'static str {
         if self.custom_types {
             "test-assign-custom-types"
@@ -72,65 +42,8 @@ impl Dialect for AssignDialect {
         }
     }
 
-    fn type_of(
-        &self,
-        expr: &turso_core::ast::Expr,
-        typer: &turso_core::dialect::ExprTyper,
-    ) -> turso_core::dialect::ExprType {
-        turso_sqlite::sqlite_type_of(expr, typer)
-    }
-
     fn trigger_assign_function(&self) -> Option<&'static str> {
         Some("test_assign")
-    }
-
-    fn parse(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse(sql)
-    }
-
-    fn parse_internal(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
-        SqliteDialect.parse_internal(sql)
-    }
-
-    fn parse_internal_column_definition(&self, sql: &str) -> Result<ColumnDefinition> {
-        SqliteDialect.parse_internal_column_definition(sql)
-    }
-
-    fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-        Arc::new(SqliteDialect)
-    }
-
-    fn checks(&self) -> &dyn DialectChecks {
-        &SqliteDialect
-    }
-
-    fn typing(&self) -> &dyn DialectTyping {
-        &SqliteDialect
-    }
-
-    fn parse_table_sql(&self, sql: &str, root_page: i64) -> Result<BTreeTable> {
-        SqliteDialect.parse_table_sql(sql, root_page)
-    }
-
-    fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt> {
-        SqliteDialect.parse_table_sql_ast(sql)
-    }
-
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
-        SqliteDialect.table_sql_for_replay(sql)
-    }
-
-    fn format_table_sql(
-        &self,
-        input: &str,
-        tbl_name: &QualifiedName,
-        body: &CreateTableBody,
-    ) -> Result<String> {
-        SqliteDialect.format_table_sql(input, tbl_name, body)
-    }
-
-    fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        SqliteDialect.resolve_function(name, arg_count)
     }
 }
 
