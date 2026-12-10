@@ -1153,7 +1153,8 @@ pub struct ProgramState {
     /// cursors have no database id.
     cursor_databases: Vec<Option<usize>>,
     /// Immutable execution/storage context captured when each index-method
-    /// cursor is first opened for this statement.
+    /// cursor is first opened for this statement. Empty until the first
+    /// index-method cursor opens, because most statements have none.
     pub(crate) index_method_contexts:
         Vec<Option<std::sync::Arc<crate::index_method::IndexMethodContext>>>,
     /// Index-method cursors explicitly closed by bytecode after their
@@ -1384,7 +1385,7 @@ impl ProgramState {
             pc: 0,
             cursors,
             cursor_databases,
-            index_method_contexts: vec![None; max_cursors],
+            index_method_contexts: Vec::new(),
             closed_index_method_cursors: Vec::new(),
             index_method_finalize_cursor: 0,
             index_method_finalize_subprogram_keys: None,
@@ -1567,7 +1568,6 @@ impl ProgramState {
         if let Some(max_cursors) = max_cursors {
             self.cursors.resize_with(max_cursors, || None);
             self.cursor_databases.resize(max_cursors, None);
-            self.index_method_contexts.resize_with(max_cursors, || None);
             if !self.cursor_seqs.is_empty() {
                 self.cursor_seqs.resize(max_cursors, 0);
             }
@@ -1580,13 +1580,9 @@ impl ProgramState {
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
         self.cursor_databases.fill(None);
-        for (cursor, context) in self
-            .cursors
-            .iter_mut()
-            .zip(self.index_method_contexts.iter_mut())
-        {
-            if let (Some(Cursor::IndexMethod(cursor)), Some(context)) =
-                (cursor.as_mut(), context.as_ref())
+        for (cursor_id, cursor) in self.cursors.iter_mut().enumerate() {
+            if let (Some(Cursor::IndexMethod(cursor)), Some(Some(context))) =
+                (cursor.as_mut(), self.index_method_contexts.get(cursor_id))
             {
                 cursor.close(context);
             }
@@ -1597,8 +1593,8 @@ impl ProgramState {
                 Some(Cursor::Dyn(cursor, ..)) => cursor.recycle(),
                 _ => {}
             }
-            *context = None;
         }
+        self.index_method_contexts.clear();
         if !self.closed_index_method_cursors.is_empty() {
             // for performance reasons
             for (mut cursor, context) in self.closed_index_method_cursors.drain(..) {
