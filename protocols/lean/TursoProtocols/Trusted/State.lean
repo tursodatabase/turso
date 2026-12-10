@@ -68,6 +68,11 @@ structure Tx where
   /-- After the spill, the connection runs `ROLLBACK` in place of the commit
   (`rollbackTx` in Model.lean). It has no effect when `spill` is empty. -/
   undo : Bool := false
+  /-- Pages that the transaction writes after a savepoint and then drops with a
+  rollback to that savepoint (`ROLLBACK TO`). After the spill, the connection
+  takes a savepoint, writes these pages as an append run, rolls back to the
+  savepoint, and then commits `pages`. With `[]`, there is no savepoint. -/
+  undone : List Nat := []
   deriving BEq, Hashable, Repr
 
 /-- All the pages that the transaction writes. -/
@@ -111,6 +116,9 @@ structure Conn where
   localMax : Std.U64
   /-- The connection wrote frames that no successful fsync covered (`WalFile.dirty`). -/
   dirty : Bool
+  /-- The WAL position of the open savepoint (`SavepointWalPos`): the max frame
+  and the generation (`checkpoint_seq`). The model has no checksums. -/
+  svp : Option (Std.U64 × Std.U32) := none
   deriving BEq, Hashable, Repr
 
 /-- The read transaction of a reader connection (`WalFile::begin_read_tx` ..
@@ -243,7 +251,7 @@ def setAt {α} (l : List α) (i : Nat) (f : α → α) : List α :=
 
 /-- Writer connection `i`. -/
 def Sys.conn (s : Sys) (i : Nat) : Conn :=
-  s.conns.getD i ⟨[], .idle, ⟨0⟩, false⟩
+  s.conns.getD i ⟨[], .idle, ⟨0⟩, false, none⟩
 
 /-- The state `s` with `f` applied to writer connection `i`. -/
 def Sys.updConn (s : Sys) (i : Nat) (f : Conn → Conn) : Sys :=

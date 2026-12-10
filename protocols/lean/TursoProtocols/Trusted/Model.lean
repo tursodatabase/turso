@@ -361,7 +361,8 @@ leaf pckStep (rust := "core/storage/pager.rs:5071-5154 PagerCkptStep")
 /-- Handles effect `e` that the core of connection `i` emitted. -/
 def effect (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCore) (e : Effect) : Sys :=
   let setCore (s : Sys) (c : CommitCore) (w : Bool) := setJob s i (.core tx sp c w)
-  let pages := if sp then tx.spill else tx.pages
+  -- An append run after a savepoint writes the pages that the rollback drops.
+  let pages := if sp then (if (s.conn i).svp.isSome then tx.undone else tx.spill) else tx.pages
   match e with
   | .ReadDbSize => setCore s (complete c (.DbSize (u32 1))) false
   | .LoadDirtyPages => setCore s (complete c (.Pages (u32 pages.length))) false
@@ -398,6 +399,33 @@ leaf rollbackTx (rust := "core/storage/pager.rs:3940-3966 rollback_tx" "core/sto
       { k with job := .idle, script := k.script.drop 1, localMax := p.max_frame })
   | _ => (.panic i, s)
 
+/-- The WAL position that a savepoint records (`SavepointWalPos`): the local
+max frame of the connection and the WAL generation. Rust records it only when
+the connection holds the write lock; the model takes a savepoint only in a write
+transaction. `get_checkpoint_seq` reads the generation of the connection; the
+writer holds the write lock, so the model reads the shared generation `gen`. -/
+leaf savepointPos (rust := "core/storage/pager.rs:2865-2885 open_savepoint_with_kind"
+    "core/storage/wal.rs:4506 get_max_frame" "core/storage/wal.rs:4498 get_checkpoint_seq")
+    (s : Sys) (k : Conn) : Std.U64 × Std.U32 :=
+  (k.localMax, u32 s.gen)
+
+/-- Connection `i` rolls back to its savepoint `sv` (`Pager::rollback_to_snapshot`).
+`WalFile::rollback` runs the extracted `wal_rollback.plan` with the savepoint
+position: the WAL position of the connection goes back to the savepoint, and
+`rollback_cache` drops the frames above it from the frame cache. The frames stay
+in the WAL. Then the transaction continues with the commit run of `pages`. The
+assertion of `rollback_to_snapshot` (the max frame did not go back behind the
+savepoint) is a panic. -/
+leaf rollbackSavepoint (rust := "core/storage/pager.rs:2931-3040 rollback_to_snapshot"
+    "core/storage/wal.rs:4539-4596 rollback" "core/storage/wal.rs:4590 rollback_cache")
+    (s : Sys) (i : Nat) (tx : Tx) (sv : Std.U64 × Std.U32) : Label × Sys :=
+  if (s.conn i).localMax.val < sv.1.val then (.panic i, s) else
+  match (wal_rollback.plan ⟨s.maxFrame, (0#u32, 0#u32), u32 s.gen⟩ (some ⟨sv.1, (0#u32, 0#u32), sv.2⟩)).match with
+  | .ok (.Ok p) =>
+    (.core i "rollback to savepoint", setJob ((rollbackCache s p.max_frame.val).updConn i fun k =>
+      { k with localMax := p.max_frame, svp := none }) i (.core tx false (newCore commitCfg) false))
+  | _ => (.panic i, s)
+
 /-- One `step_once` of the core of connection `i`. -/
 def coreStep (o : Opts) (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCore) : Label × Sys :=
   match (CommitCore.step_once inst c { s with cur := i }).match with
@@ -405,8 +433,13 @@ def coreStep (o : Opts) (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCor
   | .ok (some (.Emit e), c', s') => (.core i (reprStr e), effect s' i tx sp c' e)
   | .ok (some (.Done _), _, s') =>
     if sp then
-      if tx.undo then rollbackTx s' i "rollback"
-      else (.core i "spill done", setJob s' i (.core tx false (newCore commitCfg) false))
+      match (s'.conn i).svp with
+      | some sv => rollbackSavepoint s' i tx sv
+      | none =>
+        if tx.undo then rollbackTx s' i "rollback"
+        else if tx.undone.isEmpty then (.core i "spill done", setJob s' i (.core tx false (newCore commitCfg) false))
+        else (.core i "savepoint", setJob (s'.updConn i fun k => { k with svp := some (savepointPos s' k) }) i
+          (.core tx true (newCore appendCfg) false))
     else
       (.core i "ACK", { s' with acked := s'.acked ++ [tx.id] }.updConn i fun k =>
         { k with job := .idle, script := k.script.drop 1 })
@@ -419,9 +452,12 @@ def coreStep (o : Opts) (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCor
 
 /-- Connection `i` takes the write lock and starts `tx`. -/
 def beginTx (s : Sys) (i : Nat) (tx : Tx) : Sys :=
-  let cfg := if tx.spill.isEmpty then commitCfg else appendCfg
-  let job := Job.core tx (!tx.spill.isEmpty) (newCore cfg) false
+  -- With no spill, the savepoint is at the start of the transaction.
+  let sv := tx.spill.isEmpty && !tx.undone.isEmpty
+  let cfg := if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg
+  let job := Job.core tx (!(tx.spill.isEmpty && tx.undone.isEmpty)) (newCore cfg) false
   let s := s.updConn i fun k => { k with localMax := s.maxFrame, job }
+  let s := s.updConn i fun k => { k with svp := if sv then some (savepointPos s k) else none }
   { s with writer := some i }
 
 /-- The modes of a standalone checkpoint. -/
@@ -538,7 +574,7 @@ def succs (o : Opts) (s : Sys) : List (Label × Sys) :=
 /-- The initial state. `reads`: the number of read transactions of each reader
 connection. -/
 def init (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat := []) : Sys :=
-  { conns := scripts.map fun sc => ⟨sc, .idle, ⟨0⟩, false⟩, wal := [], seq := 0, ops := [],
+  { conns := scripts.map fun sc => ⟨sc, .idle, ⟨0⟩, false, none⟩, wal := [], seq := 0, ops := [],
     errPending := false, errs, dbDur := List.replicate pages 0,
     dbVol := List.replicate pages none, maxFrame := ⟨0⟩, nbackfill := 0, syncFailed := false,
     writer := none, ckptLock := false, ckW := false, marks := restartMarks,
@@ -595,7 +631,8 @@ The conditions:
 - no transaction has the id 0, so a page that a transaction wrote is different
   from a page of the empty database. -/
 def GoodScripts (sc : List (List Tx)) : Prop :=
-  (∀ l ∈ sc, ∀ t ∈ l, t.pages ≠ [] ∧ t.spill.length < 2 ^ 32 ∧ t.pages.length < 2 ^ 32) ∧
+  (∀ l ∈ sc, ∀ t ∈ l, t.pages ≠ [] ∧ t.spill.length < 2 ^ 32 ∧ t.pages.length < 2 ^ 32 ∧
+    t.undone.length < 2 ^ 32) ∧
   (sc.flatMap ids).Nodup ∧
   ∀ l ∈ sc, ∀ t ∈ l, t.id ≠ 0
 
