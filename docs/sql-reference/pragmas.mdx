@@ -671,7 +671,11 @@ freelist only for `sqlite_schema`. A view name gives `ok`. Another name gives th
 
 In an auto-vacuum database, as in SQLite, the pointer map pages are not reported as
 never used, and a pointer map page that a B-tree uses is reported as
-`Page N: pointer map referenced`.
+`Page N: pointer map referenced`. A check of the full database also compares the
+header with the B-trees, as SQLite does. In an auto-vacuum database, the largest root
+page in the header must be the largest root page of the B-trees (`max rootpage (N)
+disagrees with header (M)`). In a database without auto-vacuum, the incremental-vacuum
+flag in the header must be zero (`incremental_vacuum enabled with a max rootpage of zero`).
 
 For custom index methods, this checks the structure of their backing B-trees.
 It does not compare their custom records with table rows as it does for ordinary indexes.

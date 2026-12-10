@@ -1496,6 +1496,149 @@ fn test_autovacuum_incremental_pointer_map_pages() {
     assert_eq!(turso, sqlite);
 }
 
+/// Writes `value` at `offset` in the header of the SQLite database at `path`, and
+/// returns what SQLite and Turso report for `PRAGMA integrity_check`.
+#[cfg(not(feature = "checksum"))]
+fn integrity_check_after_header_write(
+    path: &std::path::Path,
+    offset: u64,
+    value: u32,
+) -> (Vec<String>, Vec<String>) {
+    integrity_check_after_header_writes(path, &[(offset, value)], "integrity_check")
+}
+
+/// Writes each `(offset, value)` as a big-endian u32 into the header, then runs
+/// `PRAGMA <pragma>` in SQLite and in Turso and returns both results.
+#[cfg(not(feature = "checksum"))]
+fn integrity_check_after_header_writes(
+    path: &std::path::Path,
+    writes: &[(u64, u32)],
+    pragma: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut file = OpenOptions::new().write(true).open(path).unwrap();
+    for (offset, value) in writes {
+        file.seek(SeekFrom::Start(*offset)).unwrap();
+        file.write_all(&value.to_be_bytes()).unwrap();
+    }
+    file.sync_all().unwrap();
+    drop(file);
+
+    let sqlite_conn = rusqlite::Connection::open(path).unwrap();
+    let sqlite_rows = sqlite_conn
+        .prepare(&format!("PRAGMA {pragma}"))
+        .unwrap()
+        .query_map([], |row| row.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    drop(sqlite_conn);
+
+    let opts = turso_core::DatabaseOpts::new().with_autovacuum(true);
+    let db = TempDatabase::new_with_existent_with_opts(path, opts);
+    let conn = db.connect_limbo();
+    let turso_rows = conn
+        .pragma_query(pragma)
+        .unwrap()
+        .into_iter()
+        .flatten()
+        .map(|value| value.to_string())
+        .collect();
+    (sqlite_rows, turso_rows)
+}
+
+/// In an auto-vacuum database, the largest root page in the header (offset 52)
+/// must be the largest root page of the b-trees.
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_integrity_check_largest_root_page_mismatch() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("test.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA auto_vacuum=FULL; CREATE TABLE t(x); CREATE TABLE u(x);")
+        .unwrap();
+    drop(conn);
+
+    let (sqlite, turso) = integrity_check_after_header_write(&path, 52, 9);
+    assert_eq!(
+        sqlite,
+        vec!["*** in database main ***\nmax rootpage (4) disagrees with header (9)"]
+    );
+    assert_eq!(turso, sqlite);
+}
+
+/// In a database without auto-vacuum, the incremental-vacuum flag in the header
+/// (offset 64) must be zero.
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_integrity_check_incremental_vacuum_without_autovacuum() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("test.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    drop(conn);
+
+    let (sqlite, turso) = integrity_check_after_header_write(&path, 64, 1);
+    assert_eq!(
+        sqlite,
+        vec!["*** in database main ***\nincremental_vacuum enabled with a max rootpage of zero"]
+    );
+    assert_eq!(turso, sqlite);
+}
+
+/// SQLite walks the freelist before it checks the header fields, so a freelist
+/// error comes first, also when the error limit lets only one error through.
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_integrity_check_freelist_error_before_header_field_error() {
+    // Header offsets: 32 is the first freelist trunk page, 36 is the freelist
+    // count and 64 is the incremental-vacuum flag.
+    let header_error = "incremental_vacuum enabled with a max rootpage of zero";
+    for pragma in ["integrity_check", "integrity_check(1)"] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t(x);").unwrap();
+        drop(conn);
+
+        let (sqlite, turso) =
+            integrity_check_after_header_writes(&path, &[(36, 3), (64, 1)], pragma);
+        let freelist_error = "Freelist: size is 0 but should be 3";
+        let expected = if pragma == "integrity_check" {
+            format!("*** in database main ***\n{freelist_error}\n{header_error}")
+        } else {
+            format!("*** in database main ***\n{freelist_error}")
+        };
+        assert_eq!(sqlite, vec![expected], "{pragma}");
+        assert_eq!(turso, sqlite, "{pragma}");
+    }
+
+    // The leaf page of table t is the freelist trunk page. Turso words some of
+    // the errors differently from SQLite, so only the order is compared.
+    for pragma in ["integrity_check", "integrity_check(1)"] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE t(x);").unwrap();
+        drop(conn);
+
+        let (_, turso) =
+            integrity_check_after_header_writes(&path, &[(32, 2), (36, 1), (64, 1)], pragma);
+        let lines: Vec<&str> = turso[0].lines().skip(1).collect();
+        assert!(lines[0].starts_with("Freelist: "), "{pragma}: {lines:?}");
+        if pragma == "integrity_check" {
+            let header_idx = lines.iter().position(|line| *line == header_error).unwrap();
+            assert!(
+                lines[..header_idx]
+                    .iter()
+                    .all(|line| line.starts_with("Freelist: ")),
+                "{lines:?}"
+            );
+        } else {
+            assert_eq!(lines.len(), 1, "{lines:?}");
+        }
+    }
+}
+
 // =============================================================================
 // ERROR CASE TESTS: UniqueViolation
 // =============================================================================
