@@ -9,7 +9,9 @@
 #[cfg(not(feature = "checksum"))]
 use asserting::prelude::*;
 
-use crate::common::{ExecRows, TempDatabase};
+#[cfg(not(feature = "checksum"))]
+use crate::common::ExecRows;
+use crate::common::TempDatabase;
 #[cfg(not(feature = "checksum"))]
 use std::fs::OpenOptions;
 #[cfg(not(feature = "checksum"))]
@@ -257,41 +259,6 @@ fn test_integrity_check_healthy_strict_table() {
     )
     .unwrap();
     assert_eq!(run_integrity_check(&conn), "ok");
-}
-
-#[test]
-fn test_integrity_check_strict_custom_types() {
-    let db = TempDatabase::builder()
-        .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100 DEFAULT 0")
-        .unwrap();
-    conn.execute("CREATE TABLE t(amount cents) STRICT").unwrap();
-    conn.execute("INSERT INTO t VALUES (5)").unwrap();
-    let rows: Vec<(i64,)> = conn.exec_rows("SELECT amount FROM t");
-    assert_eq!(rows, vec![(5,)]);
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(run_quick_check(&conn), "ok");
-}
-
-#[test]
-fn test_integrity_check_strict_custom_type_arrays() {
-    let db = TempDatabase::builder()
-        .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100 DEFAULT 0")
-        .unwrap();
-    conn.execute("CREATE TABLE t(amounts cents[], numbers INTEGER[]) STRICT")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES (ARRAY[5, 7], ARRAY[1, 2])")
-        .unwrap();
-    let rows: Vec<(String, String)> =
-        conn.exec_rows("SELECT typeof(amounts), typeof(numbers) FROM t");
-    assert_eq!(rows, vec![("blob".to_string(), "blob".to_string())]);
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(run_quick_check(&conn), "ok");
 }
 
 #[test]

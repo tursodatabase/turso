@@ -1,0 +1,51 @@
+@database :memory:
+
+# An automatic index can leave out the rows that a WHERE term of one table
+# rejects. That term can have a parameter, a NEW column of a trigger, or
+# CURRENT_DATE, which a partial index cannot have. The planner must not
+# refuse it with the rules of a partial index WHERE clause.
+
+setup tuw {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, 30);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5), (6), (2);
+    CREATE TABLE w(p, q);
+    INSERT INTO w VALUES (1, 5), (2, 6), (3, 7);
+}
+
+@setup tuw
+test autoindex-prefilter-trigger-new-column {
+    CREATE TABLE log(v);
+    CREATE TRIGGER tr AFTER INSERT ON w BEGIN
+        INSERT INTO log SELECT x FROM u WHERE EXISTS (SELECT 1 FROM w WHERE q = u.x AND p <= new.p);
+    END;
+    INSERT INTO w VALUES (2, 9);
+    SELECT v FROM log ORDER BY v;
+}
+expect {
+    5
+    6
+}
+
+@setup tuw
+test autoindex-prefilter-trigger-scalar-subquery-alias {
+    CREATE TABLE log(v, k);
+    CREATE TRIGGER tr AFTER UPDATE ON t BEGIN
+        INSERT INTO log SELECT new.a, (SELECT count(*) FROM u WHERE EXISTS (SELECT 1 FROM w WHERE q = u.x AND p <= new.a)) AS k FROM w WHERE k > 0 LIMIT 1;
+    END;
+    UPDATE t SET b = b + 1 WHERE a = 2;
+    SELECT v, k FROM log;
+}
+expect {
+    2|2
+}
+
+@setup tuw
+test autoindex-prefilter-current-date {
+    SELECT x FROM u WHERE EXISTS (SELECT 1 FROM w WHERE q = u.x AND p <= CURRENT_DATE) ORDER BY x;
+}
+expect {
+    5
+    6
+}

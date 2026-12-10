@@ -73,10 +73,7 @@ pub struct Opts {
     pub readonly: bool,
     #[clap(long, help = "Enable experimental views feature")]
     pub experimental_views: bool,
-    #[clap(
-        long,
-        help = "Enable experimental custom types (CREATE TYPE / DROP TYPE)"
-    )]
+    #[clap(long, help = "Removed: custom types are not supported in SQLite mode")]
     pub experimental_custom_types: bool,
     #[clap(short = 't', long, help = "specify output file for log traces")]
     pub tracing_output: Option<String>,

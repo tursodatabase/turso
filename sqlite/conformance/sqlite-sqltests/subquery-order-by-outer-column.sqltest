@@ -1,0 +1,119 @@
+@database :memory:
+
+# SQLite binds the ORDER BY and the GROUP BY of a query without the
+# enclosing queries (resolve.c, resolveSelectStep: "The ORDER BY and GROUP BY
+# clauses may not refer to terms in outer queries"). A subquery's ORDER BY or
+# GROUP BY that names a column of an enclosing query is an error. PostgreSQL
+# accepts it. A result alias or a column number names a result column, which
+# can read the enclosing queries.
+
+setup outer-and-inner {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    CREATE TABLE u(c);
+    INSERT INTO u VALUES (10), (20);
+}
+
+@setup outer-and-inner
+test scalar-subquery-order-by-outer-column-is-an-error {
+    SELECT (SELECT c FROM u ORDER BY t.a) FROM t;
+}
+expect error {
+    no such column: t.a
+}
+
+@setup outer-and-inner
+test scalar-subquery-order-by-unqualified-outer-column-is-an-error {
+    SELECT (SELECT c FROM u ORDER BY a) FROM t;
+}
+expect error {
+    no such column: a
+}
+
+@setup outer-and-inner
+test subquery-in-a-subquery-order-by-cannot-read-the-outer-query {
+    SELECT (SELECT c FROM u ORDER BY 1 + (SELECT t.a)) FROM t;
+}
+expect error {
+    no such column: t.a
+}
+
+@setup outer-and-inner
+test exists-order-by-aggregate-of-an-outer-column-is-an-error {
+    SELECT a FROM t WHERE EXISTS (SELECT c FROM u ORDER BY sum(t.a));
+}
+expect error {
+    no such column: t.a
+}
+
+@setup outer-and-inner
+test in-subquery-order-by-outer-column-is-an-error {
+    SELECT a FROM t WHERE a IN (SELECT c FROM u ORDER BY t.a);
+}
+expect error {
+    no such column: t.a
+}
+
+# The ORDER BY can still read a result column of its own query that reads
+# the outer query.
+@setup outer-and-inner
+test subquery-order-by-alias-of-an-outer-column {
+    SELECT (SELECT t.a + c AS x FROM u ORDER BY x DESC) FROM t;
+}
+expect {
+    21
+    22
+    23
+}
+
+# In a trigger, NEW and OLD are not an enclosing query.
+@setup outer-and-inner
+test trigger-subquery-order-by-reads-new {
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN
+        INSERT INTO log SELECT c FROM u ORDER BY new.a * c DESC LIMIT 1;
+        INSERT INTO log SELECT (SELECT c FROM u ORDER BY new.a * c LIMIT 1);
+    END;
+    INSERT INTO t VALUES (-1);
+    SELECT x FROM log;
+}
+expect {
+    10
+    20
+}
+
+@setup outer-and-inner
+test subquery-group-by-outer-column-is-an-error {
+    SELECT (SELECT count(*) FROM u GROUP BY t.a) FROM t;
+}
+expect error {
+    no such column: t.a
+}
+
+@setup outer-and-inner
+test subquery-group-by-alias-of-an-outer-column {
+    SELECT (SELECT t.a AS x FROM u GROUP BY x) FROM t ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup outer-and-inner
+test subquery-group-by-column-number-of-an-outer-column {
+    SELECT (SELECT t.a FROM u GROUP BY 1) FROM t ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup outer-and-inner
+test exists-group-by-aggregate-of-an-outer-column-is-an-error {
+    SELECT a FROM t WHERE EXISTS (SELECT 1 FROM u GROUP BY sum(t.a));
+}
+expect error {
+    no such column: t.a
+}

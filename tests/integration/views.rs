@@ -3,6 +3,7 @@ use super::common::{ExecRows, TempDatabase};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use turso_core::namespace::NamespaceId;
+use turso_core::schema::ident::SqliteIdentRules;
 use turso_core::schema::view::{extract_view_columns, referenced_tables};
 use turso_core::ConnectOpts;
 use turso_core::SessionRole;
@@ -147,7 +148,7 @@ fn referenced_tables_finds_a_table_named_with_a_schema_next_to_a_cte_of_its_name
 }
 
 fn tables_read_by(sql: &str) -> Vec<(Option<String>, String)> {
-    let mut tables = referenced_tables(&select(sql));
+    let mut tables = referenced_tables(SqliteIdentRules::get(), &select(sql));
     tables.sort();
     tables
 }

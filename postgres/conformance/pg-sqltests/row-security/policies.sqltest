@@ -397,7 +397,7 @@ test policy-with-over-on-scalar-function-is-rejected {
     CREATE POLICY p ON rp_docs_tail_2 USING (lower(owner) OVER () = 'bob');
 }
 expect error {
-    lower may not be used as a window function
+    lower\(\) may not be used as a window function
 }
 
 @skip-if postgres "PostgreSQL says ORDER BY specified, but lower is not an aggregate function"

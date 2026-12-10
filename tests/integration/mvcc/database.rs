@@ -10163,34 +10163,6 @@ fn test_drop_recreate_indexed_table_many_inserts_restart() {
     }
 }
 
-/// What this test checks: CREATE TYPE (which writes to __turso_internal_types,
-/// not sqlite_schema) is visible to a second connection under MVCC.
-/// Why this matters: The commit phase must detect schema changes even when no
-/// rows are written to sqlite_schema. Without the fix, did_commit_schema_change
-/// stayed false and the second connection never reloaded the schema.
-#[test]
-fn test_create_type_visible_to_second_connection_under_mvcc() {
-    let db =
-        MvccTestDbNoConn::new_with_random_db_with_opts(DatabaseOpts::new().with_custom_types(true));
-
-    // conn1: define a custom type
-    let conn1 = db.connect();
-    conn1
-        .execute("CREATE TYPE my_uint(value any) BASE text ENCODE my_uint_enc(value) DECODE CAST(my_uint_dec(value) AS text)")
-        .unwrap();
-    conn1.close().unwrap();
-
-    // conn2: the type should be visible without reopening the database
-    let conn2 = db.connect();
-    let rows = get_rows(
-        &conn2,
-        "SELECT name FROM sqlite_turso_types WHERE name LIKE 'my_uint%'",
-    );
-    assert_eq!(rows.len(), 1, "CREATE TYPE should be visible to conn2");
-    assert_eq!(rows[0][0].to_string(), "my_uint(value any)");
-    conn2.close().unwrap();
-}
-
 /// Dropped roots that are still live roots must not be walked twice.
 #[test]
 fn test_integrity_check_ignores_dropped_root_that_is_live_after_recovery() {
@@ -11854,6 +11826,58 @@ fn test_auto_rowid_after_negative_explicit_rowid_uses_next_negative() {
     assert_eq!(rows[0][1].to_string(), "manual");
     assert_eq!(rows[1][0].as_int().unwrap(), -4);
     assert_eq!(rows[1][1].to_string(), "auto");
+}
+
+/// An uncommitted explicit negative rowid of another transaction must raise the
+/// rowid allocator, as a positive rowid does. Otherwise automatic rowids reuse it.
+#[test]
+fn test_auto_rowid_skips_concurrent_uncommitted_negative_rowid() {
+    // The positive case passes. The negative case must behave the same way.
+    for (base, explicit) in [(10, 12), (-10, -8)] {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn1 = db.connect();
+        let conn2 = db.connect();
+
+        conn1
+            .execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+            .unwrap();
+        conn1
+            .execute(format!("INSERT INTO t(id, v) VALUES({base}, 'base')"))
+            .unwrap();
+
+        conn2.execute("BEGIN CONCURRENT").unwrap();
+        conn2
+            .execute(format!(
+                "INSERT INTO t(id, v) VALUES({explicit}, 'explicit')"
+            ))
+            .unwrap();
+
+        conn1.execute("INSERT INTO t(v) VALUES('auto1')").unwrap();
+        conn1.execute("INSERT INTO t(v) VALUES('auto2')").unwrap();
+
+        let commit = conn2.execute("COMMIT");
+        let rows = get_rows(&conn1, "SELECT id, v FROM t ORDER BY id");
+        assert!(
+            commit.is_ok(),
+            "explicit rowid {explicit}: commit failed with {commit:?}, rows {rows:?}"
+        );
+        assert_eq!(rows.len(), 4, "{rows:?}");
+    }
+}
+
+/// When the only row has rowid i64::MIN, the next automatic rowid is i64::MIN + 1,
+/// as in SQLite.
+#[test]
+fn test_auto_rowid_after_min_rowid() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let conn = db.connect();
+    conn.execute("CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)")
+        .unwrap();
+    conn.execute("INSERT INTO t(id, v) VALUES(-9223372036854775808, 'min')")
+        .unwrap();
+    conn.execute("INSERT INTO t(v) VALUES('auto')").unwrap();
+    let rows = get_rows(&conn, "SELECT id FROM t WHERE v = 'auto'");
+    assert_eq!(rows[0][0].as_int(), Some(i64::MIN + 1), "{rows:?}");
 }
 
 /// A passive checkpoint must not panic when collecting or writing a user-data tombstone

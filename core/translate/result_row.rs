@@ -27,7 +27,7 @@ use super::{
 /// - all result columns
 /// - result row (or if a subquery, yields to the parent query)
 /// - limit
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_select_result(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -69,17 +69,6 @@ pub fn emit_select_result(
 
     let start_reg = reg_result_cols_start;
 
-    // For EXISTS subqueries, we usually only need to determine whether any row exists, not
-    // the row's column values. The result is simply writing `1` to the result register.
-    //
-    // Important: SELECT DISTINCT deduplication reads the result registers as its key. So for
-    // EXISTS(SELECT DISTINCT ...), we must still evaluate the result expressions; otherwise the
-    // dedup key is uninitialized and EXISTS can incorrectly evaluate to false.
-    let skip_column_eval = matches!(
-        plan.query_destination,
-        QueryDestination::ExistsSubqueryResult { .. }
-    ) && !matches!(plan.distinctness, Distinctness::Distinct { .. });
-
     // For compound selects (UNION, UNION ALL, etc.), multiple subselects may share the same
     // result column registers. If constants are moved to the init section, they can be
     // overwritten by subsequent subselects before being used.
@@ -97,50 +86,46 @@ pub fn emit_select_result(
             | QueryDestination::RecursiveCteQueue { .. }
     );
 
-    if !skip_column_eval {
-        for (i, rc) in plan.result_columns.iter().enumerate().filter(|(_, rc)| {
-            // For aggregate queries, we handle columns differently; example: select id, first_name, sum(age) from users limit 1;
-            // 1. Columns with aggregates (e.g., sum(age)) are computed in each iteration of aggregation
-            // 2. Non-aggregate columns (e.g., id, first_name) are only computed once in the first iteration
-            // This filter ensures we only emit expressions for non aggregate columns once,
-            // preserving previously calculated values while updating aggregate results
-            // For all other queries where reg_nonagg_emit_once_flag is none we do nothing.
-            reg_nonagg_emit_once_flag.is_some() && rc.contains_aggregates
-                || reg_nonagg_emit_once_flag.is_none()
-        }) {
-            let reg = start_reg + i;
-            if disable_constant_opt {
-                translate_expr_no_constant_opt(
-                    program,
-                    Some(&plan.table_references),
-                    &rc.expr,
-                    reg,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
-            } else {
-                translate_expr(
-                    program,
-                    Some(&plan.table_references),
-                    &rc.expr,
-                    reg,
-                    resolver,
-                )?;
-            }
+    // The binder makes each EXISTS result column NULL unless it holds a window
+    // call. SQLite codes no column for SRT_Exists, so do not code these NULLs.
+    // A DISTINCT key reads every column register, so it keeps them.
+    let skip_null_columns = !has_distinct
+        && matches!(
+            plan.query_destination,
+            QueryDestination::ExistsSubqueryResult { .. }
+        );
+    for (i, rc) in plan.result_columns.iter().enumerate().filter(|(_, rc)| {
+        if skip_null_columns && matches!(rc.expr, ast::Expr::Literal(ast::Literal::Null)) {
+            return false;
         }
-    }
-
-    // Emit ArrayDecode for result columns that produce array blobs.
-    // Array values are stored as record-format blobs internally; decode
-    // them to JSON text for user-facing display.
-    if !skip_column_eval {
-        emit_array_decode_for_results(
-            program,
-            &plan.result_columns,
-            &plan.table_references,
-            start_reg,
-            resolver,
-        )?;
+        // For aggregate queries, we handle columns differently; example: select id, first_name, sum(age) from users limit 1;
+        // 1. Columns with aggregates (e.g., sum(age)) are computed in each iteration of aggregation
+        // 2. Non-aggregate columns (e.g., id, first_name) are only computed once in the first iteration
+        // This filter ensures we only emit expressions for non aggregate columns once,
+        // preserving previously calculated values while updating aggregate results
+        // For all other queries where reg_nonagg_emit_once_flag is none we do nothing.
+        reg_nonagg_emit_once_flag.is_some() && rc.contains_aggregates
+            || reg_nonagg_emit_once_flag.is_none()
+    }) {
+        let reg = start_reg + i;
+        if disable_constant_opt {
+            translate_expr_no_constant_opt(
+                program,
+                Some(&plan.table_references),
+                &rc.expr,
+                reg,
+                resolver,
+                NoConstantOptReason::RegisterReuse,
+            )?;
+        } else {
+            translate_expr(
+                program,
+                Some(&plan.table_references),
+                &rc.expr,
+                reg,
+                resolver,
+            )?;
+        }
     }
 
     // Handle SELECT DISTINCT deduplication
@@ -279,7 +264,17 @@ pub fn emit_columns_to_destination(
             program.constant_span_end_all();
             let record_reg = program.alloc_register();
             match rowid_mode {
-                super::plan::EphemeralRowidMode::FromResultColumns => {
+                super::plan::EphemeralRowidMode::FromResultColumns { skip_null_key } => {
+                    let key_reg = start_reg + (num_columns - 1);
+                    let skip_row = skip_null_key.then(|| {
+                        // No target row matches a NULL rowid.
+                        let skip_row = program.allocate_label();
+                        program.emit_insn(Insn::IsNull {
+                            reg: key_reg,
+                            target_pc: skip_row,
+                        });
+                        skip_row
+                    });
                     // For single-column case (RowidOnly materialization), we still need to
                     // create a record containing the rowid so it can be read back later.
                     if num_columns == 1 {
@@ -287,7 +282,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.to_ascii_lowercase()),
+                            index_name: Some(table.name.key()),
                             affinity_str: None,
                         });
                     } else if num_columns > 1 {
@@ -295,19 +290,22 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns - 1),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.to_ascii_lowercase()),
+                            index_name: Some(table.name.key()),
                             affinity_str: None,
                         });
                     }
                     program.emit_insn(Insn::Insert {
                         cursor: *table_cursor_id,
-                        key_reg: start_reg + (num_columns - 1),
+                        key_reg,
                         record_reg,
                         flag: InsertFlags::new()
                             .require_seek()
                             .is_ephemeral_table_insert(),
-                        table_name: table.name.to_ascii_lowercase(),
+                        table_name: table.name.key(),
                     });
+                    if let Some(skip_row) = skip_row {
+                        program.preassign_label_to_next_insn(skip_row);
+                    }
                 }
                 super::plan::EphemeralRowidMode::Auto => {
                     if num_columns > 0 {
@@ -315,7 +313,7 @@ pub fn emit_columns_to_destination(
                             start_reg: to_u32(start_reg),
                             count: to_u32(num_columns),
                             dest_reg: to_u32(record_reg),
-                            index_name: Some(table.name.to_ascii_lowercase()),
+                            index_name: Some(table.name.key()),
                             affinity_str: None,
                         });
                     }
@@ -330,7 +328,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.to_ascii_lowercase(),
+                        table_name: table.name.key(),
                     });
                 }
             }
@@ -381,7 +379,7 @@ pub fn emit_columns_to_destination(
                                 start_reg: to_u32(start_reg),
                                 count: to_u32(num_columns),
                                 dest_reg: to_u32(record_reg),
-                                index_name: Some(table.name.to_ascii_lowercase()),
+                                index_name: Some(table.name.key()),
                                 affinity_str: None,
                             });
                             record_reg
@@ -398,7 +396,7 @@ pub fn emit_columns_to_destination(
                         key_reg: rowid_reg,
                         record_reg,
                         flag: InsertFlags::new().is_ephemeral_table_insert(),
-                        table_name: table.name.to_ascii_lowercase(),
+                        table_name: table.name.key(),
                     });
                 }
                 RecursiveCteQueue::Ordered { index, sort_keys } => {
@@ -574,28 +572,31 @@ pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offs
     });
 }
 
-/// Emit ArrayDecode for result columns that produce array record blobs.
-/// Array values are stored as record-format blobs internally; this converts
-/// them to JSON text for user-facing display, just before ResultRow.
-pub(crate) fn emit_array_decode_for_results(
-    program: &mut ProgramBuilder,
-    result_columns: &[ResultSetColumn],
+/// How each result column is shown to the client when it is an array: arrays are stored as record
+/// blobs, and ResultRow writes them as text with the OUTPUT of the element type. A column that is not
+/// an array has None. The SELECTs of a compound query give one type to each column together, so a
+/// column is an array when any of them says so, as a NULL in one of them does not.
+pub(crate) fn array_decode_for_results(
+    branches: &[&[ResultSetColumn]],
     table_references: &TableReferences,
-    start_reg: usize,
     resolver: &Resolver,
-) -> Result<()> {
-    if program.flags.reads_stored_values() {
-        return Ok(());
-    }
+) -> Vec<Option<Option<crate::types::TextOutput>>> {
     let env = TypeEnv::new(Some(table_references), resolver);
-    for (i, rc) in result_columns.iter().enumerate() {
-        let ty = type_of(&rc.expr, &env);
-        if ty.is_array() {
-            program.emit_insn(Insn::ArrayDecode {
-                reg: start_reg + i,
-                element_output: ty.element_output(resolver.schema()),
-            });
-        }
+    let width = branches.first().map_or(0, |columns| columns.len());
+    let decode: Vec<_> = (0..width)
+        .map(|column| {
+            branches.iter().find_map(|columns| {
+                let rc = columns.get(column)?;
+                let ty = rc
+                    .values_type
+                    .clone()
+                    .unwrap_or_else(|| type_of(&rc.expr, &env));
+                ty.is_array().then(|| ty.element_output(resolver.schema()))
+            })
+        })
+        .collect();
+    if decode.iter().all(Option::is_none) {
+        return Vec::new();
     }
-    Ok(())
+    decode
 }

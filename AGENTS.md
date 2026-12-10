@@ -36,13 +36,26 @@ A release build takes several times longer than a debug build and doubles the si
   .sqltest test.
 - Databases and sidecar files that older Turso versions wrote open in newer versions,
   except for files written by features listed in `docs/sql-reference/experimental-features.mdx`.
+- The PostgreSQL frontend and all PostgreSQL-specific code have no backward-compatibility
+  guarantee. A change can break databases, catalog tables, SQL behavior or APIs that only
+  the PostgreSQL frontend uses. Do not add migration code or compatibility shims for them,
+  and do not report such breaks as problems in reviews.
 - If a change alters SQL or CLI behavior that users can see, update the matching page in
   `docs/sql-reference/` in the same commit.
 - `bindings/rust` and `serverless/rust` have the same public API. When you change the API
   of one, make the same change to the other in the same commit.
 - When behavior differs between the SQLite frontend and the PostgreSQL frontend, add a
-  method to the `Dialect` trait in `core/dialect/`. The default implementation
-  matches SQLite. `PostgresDialect` overrides it.
+  method to the `Dialect` trait in `core/dialect/`. A method that accepts or refuses a
+  statement goes in the `DialectChecks` trait instead and returns `Result<()>`, not a
+  `bool`. Methods of `Dialect` and `DialectChecks` have no default implementations and
+  no fallbacks: declare a new method without a body, and implement it explicitly in
+  every dialect, so that each dialect decides it. The defaults that `Dialect` still has
+  are older; do not copy them. `scripts/lint/run.sh` refuses a default in
+  `DialectChecks` and a `Dialect` default that only returns `Ok(())`. It cannot see a
+  check written as a `bool`.
+- A read-only open of a database is not relevant for the PostgreSQL frontend at this
+  time. Do not add code or tests for a case that only a read-only open shows, and do not
+  report such a case as a problem in reviews.
 - Put PostgreSQL code in `postgres/`.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).
@@ -55,6 +68,11 @@ A release build takes several times longer than a debug build and doubles the si
   new one, such as `FIXME(pg-search-path)`. Check each PostgreSQL fact in the
   comment against PostgreSQL itself, for example with a catalog query.
 - For an impossible state, use an assertion.
+- When a function has a precondition, a postcondition or an invariant that a comment
+  states, write it as a spec with `#[turso_macros::spec(requires: .., ensures: ..)]`.
+  Specs run only with `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
+  A spec must not change state. Put `#[cfg(anodized_panic)]` on a helper that only specs
+  call.
 - Index inserts, deletes and conflict resolution happen in the same order as in SQLite.
   Compare the `EXPLAIN` output of both.
 - A new third-party dependency gets its license file in `licenses/` and an entry in

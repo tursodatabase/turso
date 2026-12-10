@@ -605,7 +605,10 @@ pub struct TursoDatabaseOpenState {
     db_file: Option<Arc<dyn DatabaseStorage>>,
     opts: Option<DatabaseOpts>,
     open_flags: OpenFlags,
-    open_db_state: OpenDbAsyncState,
+    /// The state of [Database::open_async]. It is large, and the database keeps
+    /// this struct for as long as it is open, so the state is boxed when the
+    /// open starts and dropped when the open is done.
+    open_db_state: Option<Box<OpenDbAsyncState>>,
 }
 
 impl Default for TursoDatabaseOpenState {
@@ -622,7 +625,7 @@ impl TursoDatabaseOpenState {
             db_file: None,
             opts: None,
             open_flags: OpenFlags::default(),
-            open_db_state: OpenDbAsyncState::new(),
+            open_db_state: None,
         }
     }
 }
@@ -1056,8 +1059,11 @@ impl TursoDatabase {
                         .db_opts(opts)
                         .encryption(self.config.encryption.clone())
                         .page_codec(self.config.page_codec.clone());
+                    let open_db_state = state
+                        .open_db_state
+                        .get_or_insert_with(|| Box::new(OpenDbAsyncState::new()));
                     match Database::open_async(
-                        &mut state.open_db_state,
+                        open_db_state,
                         io.clone(),
                         &self.config.path,
                         &options,
@@ -1065,6 +1071,7 @@ impl TursoDatabase {
                         IOResult::Done(db) => {
                             let mut inner_db = self.db.lock().unwrap();
                             *inner_db = Some(db);
+                            state.open_db_state = None;
                             state.phase = TursoDatabaseOpenPhase::Done;
                             return Ok(IOResult::Done(()));
                         }
@@ -1247,7 +1254,7 @@ impl TursoConnection {
             .materialized_view_chosen_value_collations(view_name)?)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn register_external_scalar_function(
         &self,
         name: String,
@@ -1280,7 +1287,7 @@ impl TursoConnection {
         result_code_to_result(result, "register external scalar function")
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn register_external_aggregate_function(
         &self,
         name: String,

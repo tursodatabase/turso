@@ -1,2 +1,3 @@
 tag: REL_18_4
 commit: f5cc81719e6da4cbdb1f797c48b693e91018153a
+image: mirror.gcr.io/library/postgres@sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636

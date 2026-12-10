@@ -8,8 +8,6 @@
 
 use std::ops::Range;
 
-use turso_core::Value;
-
 use crate::Oid;
 
 /// A system catalog of PostgreSQL: its SQL and its built-in rows. The
@@ -29,11 +27,46 @@ pub trait CatalogTable: 'static {
     const CREATE_SQL: &'static str;
     /// The `CREATE INDEX` statements of the catalog, in SQLite syntax.
     const INDEX_SQL: &'static [&'static str];
-    /// The columns that have the type `name` in PostgreSQL. `CREATE_SQL`
-    /// declares them TEXT.
-    const NAME_COLUMNS: &'static [&'static str];
+    /// The type of each column in PostgreSQL, as `postgres.bki` names it
+    /// (`name`, `oidvector`, `_oid` for `oid[]`), in the order of the
+    /// columns of `CREATE_SQL`. `CREATE_SQL` declares SQLite types, so this
+    /// is where the PostgreSQL type of a column is.
+    const COLUMN_TYPES: &'static [&'static str];
+    /// The object that a row belongs to. None for a catalog without `oid`
+    /// whose rows the generator gave no object, which has no built-in rows.
+    const OBJECT: Option<RowObject>;
     /// The built-in rows of the catalog.
     const ROWS: &'static dyn BuiltinRows;
+}
+
+/// The object that a row of a catalog belongs to, by the columns of the row.
+/// A row with an `oid` is its own object. A row without one belongs to the
+/// object that it describes: a comment to the object with the comment, a
+/// column to its relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RowObject {
+    pub catalog: ObjectCatalog,
+    /// The position of the column with the oid of the object.
+    pub oid_column: usize,
+}
+
+/// Where the catalog of the object of a row is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectCatalog {
+    /// The catalog with this oid, for every row.
+    Fixed(Oid),
+    /// The catalog whose oid is in the column at this position.
+    Column(usize),
+}
+
+/// Where a built-in row writes its values, one call for each column in
+/// column order. The user of the crate chooses how a value is stored.
+pub trait RowSink {
+    fn null(&mut self);
+    fn integer(&mut self, value: i64);
+    fn real(&mut self, value: f64);
+    fn text(&mut self, value: &'static str);
+    fn text_owned(&mut self, value: String);
 }
 
 /// A catalog with its SQL and its built-in rows.
@@ -67,10 +100,10 @@ pub trait BuiltinRows: Send + Sync {
         self.len() == 0
     }
 
-    /// Writes the values of the row at `index`, in column order, to the end
-    /// of `out`. The caller gives an empty `out`. When the table has an
-    /// `INTEGER PRIMARY KEY` column, the value of that column is an integer.
-    fn row(&self, index: usize, out: &mut Vec<Value>);
+    /// Writes the values of the row at `index`, in column order, to `out`.
+    /// When the table has an `INTEGER PRIMARY KEY` column, the value of that
+    /// column is an integer.
+    fn row(&self, index: usize, out: &mut dyn RowSink);
 
     /// The position of the `INTEGER PRIMARY KEY` column in a row, or None
     /// when the table has no such column.
@@ -79,6 +112,17 @@ pub trait BuiltinRows: Send + Sync {
     /// The index of the row whose rowid is `rowid`, or None when no row has
     /// it, so that `WHERE oid = ...` does not scan.
     fn find(&self, rowid: i64) -> Option<usize>;
+
+    /// Whether the row at `index` belongs to a pinned object, as
+    /// [`is_pinned_object`](crate::is_pinned_object) says. The object of a
+    /// row with an `oid` is the row. A row without one belongs to the
+    /// object that it describes: a comment to the object with the comment,
+    /// a column to its relation, a dependency to the object that depends.
+    ///
+    /// PostgreSQL refuses only to drop a pinned object. It lets a statement
+    /// change one: `COMMENT ON SCHEMA pg_catalog` works. A pinned row is
+    /// thus not a row that no statement can write.
+    fn is_pinned(&self, index: usize) -> bool;
 
     /// Changes when the rows change.
     fn version(&self) -> u32;

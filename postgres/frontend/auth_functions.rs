@@ -1,7 +1,14 @@
-use crate::functions::{invalid_json, pg_scalar_function, unsupported_unicode_escape, Uuid};
-use crate::pg_type::canonical_uuid;
+use crate::functions::{
+    invalid_json, jsonb_text, pg_scalar_function, unsupported_unicode_escape, Jsonb, Uuid,
+};
+use crate::pg_type::uuid_bytes;
 use turso_core::native_ext::FunctionArity;
 use turso_core::{Connection, OpenOptions, Result};
+
+/// The schema of the functions of this module. The functions exist in a
+/// database that has no such schema, so a call of a function of the schema
+/// is not an error for the missing schema.
+pub(crate) const SCHEMA: &str = "auth";
 
 pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     options
@@ -11,7 +18,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
             false,
             |context, _| {
                 claim(context.connection, "request.jwt.claim.sub", "sub")?
-                    .map(|sub| canonical_uuid(&sub).map(Uuid))
+                    .map(|sub| uuid_bytes(&sub).map(Uuid))
                     .transpose()
             },
         ))
@@ -43,14 +50,15 @@ fn claim(conn: &Connection, setting_name: &str, claim_name: &str) -> Result<Opti
     })
 }
 
-fn jwt(conn: &Connection) -> Result<Option<String>> {
+/// The claims as `jsonb`, the result type of `auth.jwt()`, so a jsonb column
+/// can take it as its DEFAULT.
+fn jwt(conn: &Connection) -> Result<Option<Jsonb>> {
     let Some(claims) =
         setting(conn, "request.jwt.claim").or_else(|| setting(conn, "request.jwt.claims"))
     else {
         return Ok(None);
     };
-    parse_claims(&claims)?;
-    Ok(Some(claims))
+    Ok(Some(Jsonb(jsonb_text(&claims)?)))
 }
 
 fn setting(conn: &Connection, name: &str) -> Option<String> {

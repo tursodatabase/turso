@@ -157,7 +157,7 @@ impl std::fmt::Debug for Value {
 }
 
 #[repr(C)]
-pub struct TextValue {
+struct TextValue {
     _type: TextSubtype,
     text: *const u8,
     len: u32,
@@ -270,11 +270,11 @@ impl std::fmt::Debug for Blob {
 }
 
 impl Blob {
-    pub fn new(data: *const u8, size: u64) -> Self {
+    fn new(data: *const u8, size: u64) -> Self {
         Self { data, size }
     }
 
-    pub fn as_bytes(&self) -> &[u8] {
+    fn as_bytes(&self) -> &[u8] {
         if self.data.is_null() {
             return &[];
         }

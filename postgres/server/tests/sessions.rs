@@ -108,8 +108,8 @@ fn refusal_hint_reaches_the_client() {
         ),
         (
             // Refused by the frontend, after translation.
-            "SELECT date_trunc('month', DATE '2020-02-03')",
-            "Cast the value to timestamptz: date_trunc(unit, d::timestamptz).",
+            "SELECT date_trunc('month', TIMESTAMPTZ '2020-02-03 00:00:00+00', 'UTC')",
+            "Leave out the time zone argument; the session time zone is UTC.",
         ),
     ] {
         let fields = error_fields(&mut client, sql);
@@ -157,6 +157,32 @@ fn computed_bytea_is_described_as_bytea() {
             "SELECT x FROM (SELECT v::bytea || v::bytea AS x FROM t1) s"
         ),
         vec![BYTEA_OID]
+    );
+}
+
+/// A "char" value is described as "char", whether it is a column, a cast or a
+/// column of a catalog, and is sent as its character.
+#[test]
+fn char_values_are_described_as_char() {
+    const CHAR_OID: u32 = 18;
+    let server = TestServer::start();
+    let mut client = server.connect();
+    query(&mut client, "CREATE TABLE t1 (c \"char\")");
+    query(&mut client, "INSERT INTO t1 VALUES ('r')");
+    assert_eq!(
+        column_type_oids(&mut client, "SELECT c, 'a'::\"char\" FROM t1"),
+        vec![CHAR_OID, CHAR_OID]
+    );
+    assert_eq!(
+        column_type_oids(
+            &mut client,
+            "SELECT relkind FROM pg_class WHERE relname = 't1'"
+        ),
+        vec![CHAR_OID]
+    );
+    assert_eq!(
+        column_type_oids(&mut client, "SELECT c FROM (SELECT c FROM t1) s"),
+        vec![CHAR_OID]
     );
 }
 

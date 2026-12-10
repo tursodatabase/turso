@@ -159,7 +159,7 @@ impl Time {
         Self { inner: dt }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn time_date(
         year: i32,
         month: i32,

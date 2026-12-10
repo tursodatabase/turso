@@ -40,12 +40,13 @@ fn resolve_analyze_targets(
 ) -> Result<(NamespaceRef, Vec<AnalyzeTarget>)> {
     match target_opt {
         Some(target) => {
-            let normalized = normalize_ident(target.name.as_str());
+            let normalized = normalize_ident(resolver.schema().ident_rules(), target.name.as_str());
 
             // If db_name is specified, resolve to that database
             if let Some(db_name) = &target.namespace {
                 let namespace = resolver.resolve_namespace(target)?;
-                let db_normalized = normalize_ident(db_name.as_str());
+                let db_normalized =
+                    normalize_ident(resolver.schema().ident_rules(), db_name.as_str());
 
                 // "ANALYZE db.table" — the name part is the table/index
                 // But first check if the name is actually a database name too (shouldn't be with db_name set)
@@ -148,13 +149,9 @@ fn find_index_target(
     resolver: &CatalogContext,
 ) -> Option<AnalyzeTarget> {
     resolver.with_schema(namespace.database_id, |schema| {
-        schema.indexes(namespace.id).find_map(|index| {
-            if !index.name.eq_ignore_ascii_case(name) {
-                return None;
-            }
-            let table = schema.get_btree_table(namespace.id, &index.table_name)?;
-            Some((table, Some(index.clone())))
-        })
+        let index = schema.get_index_by_name(namespace.id, name)?;
+        let table = schema.get_btree_table(namespace.id, &index.table_name)?;
+        Some((table, Some(index.clone())))
     })
 }
 
@@ -170,8 +167,7 @@ pub fn translate_analyze(
     // Register a write transaction for the target database so that the
     // epilogue emits a Transaction instruction (which starts the MVCC
     // exclusive transaction required by OpenWrite on sqlite_schema).
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
     program.begin_write_operation()?;
 
     // This is emitted early because SQLite does, and thus generated VDBE matches a bit closer.
@@ -293,8 +289,7 @@ pub fn translate_analyze(
         // older Turso version wrote has the normalized names, so the deletes
         // find the rows of both spellings.
         let mangled_table_name = resolver.mangle_name(namespace, target_table.name.as_str());
-        let normalized_table_name =
-            resolver.mangle_name(namespace, &target_table.name.to_ascii_lowercase());
+        let normalized_table_name = resolver.mangle_name(namespace, &target_table.name.key());
         let target_tbl_reg = program.alloc_register();
         program.emit_insn(Insn::String8 {
             value: normalized_table_name.clone(),
@@ -328,7 +323,7 @@ pub fn translate_analyze(
                 dest: idx_col_reg,
                 default: None,
             });
-            let normalized_index_name = idx.name.to_ascii_lowercase();
+            let normalized_index_name = idx.name.key();
             let target_idx_reg = program.alloc_register();
             program.emit_insn(Insn::String8 {
                 value: normalized_index_name.clone(),
@@ -538,11 +533,7 @@ fn emit_index_stats(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(reg_chng),
         dest: crate::vdbe::insn::to_u32(reg_accum),
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatInit),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatInit), 1),
     });
 
     // Labels for control flow
@@ -627,11 +618,7 @@ fn emit_index_stats(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(reg_accum),
         dest: crate::vdbe::insn::to_u32(reg_accum),
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatPush),
-            arg_count: 2,
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatPush), 2),
     });
 
     // Next iteration
@@ -648,11 +635,7 @@ fn emit_index_stats(
         constant_mask: 0,
         start_reg: crate::vdbe::insn::to_u32(reg_accum),
         dest: crate::vdbe::insn::to_u32(reg_stat),
-        func: FuncCtx {
-            func: Func::Scalar(ScalarFunc::StatGet),
-            arg_count: 1,
-            collation: CollationSeq::BINARY,
-        },
+        func: FuncCtx::new(Func::Scalar(ScalarFunc::StatGet), 1),
     });
 
     // Skip insert if stat is NULL (empty index)

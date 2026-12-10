@@ -822,6 +822,19 @@ expect {
     2|'bar'
 }
 
+# A double-quoted name inside an expression of a one-row VALUES is a string too.
+@backend cli
+@setup dqs_dml
+@cross-check-integrity
+test double-quote-string-in-values-expression {
+    CREATE TABLE dq_expr (a TEXT, b TEXT);
+    INSERT INTO dq_expr VALUES ("abc" || 'x', upper("abc"));
+    SELECT a, b FROM dq_expr;
+}
+expect {
+    abcx|ABC
+}
+
 # Tests verifying error when DQS is disabled
 setup dqs_dml_off {
     .dbconfig dqs_dml off

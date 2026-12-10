@@ -1,5 +1,4 @@
 pub mod cte;
-pub mod custom_types;
 pub mod expression_index;
 #[cfg(all(feature = "fts", not(target_family = "wasm")))]
 pub mod fts;
@@ -2858,7 +2857,7 @@ mod fuzz_tests {
     pub fn table_index_mutation_fuzz(db: TempDatabase) {
         let is_mvcc = db.enable_mvcc;
         /// Format a nice diff between two result sets for better error messages
-        #[allow(clippy::too_many_arguments)]
+        #[expect(clippy::too_many_arguments)]
         fn format_rows_diff(
             sqlite_rows: &[Vec<Value>],
             limbo_rows: &[Vec<Value>],

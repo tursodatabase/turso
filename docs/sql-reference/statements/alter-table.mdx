@@ -211,6 +211,8 @@ A column cannot be dropped if any of the following conditions are true:
 | The table has only one column | Cannot drop the last remaining column |
 | The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
 
+When more than one view reads the column, the error names the first of them in the order of their rows in `sqlite_schema`.
+
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
 ### Examples
@@ -270,6 +272,49 @@ A `STORED` generated column cannot be altered, and neither can a column that a `
 CREATE TABLE orders (id INTEGER PRIMARY KEY, total TEXT NOT NULL);
 
 ALTER TABLE orders ALTER COLUMN total TO amount REAL NOT NULL CHECK (amount >= 0);
+```
+
+## ADD CONSTRAINT (PostgreSQL frontend)
+
+The PostgreSQL frontend accepts PostgreSQL's `ADD CONSTRAINT` for a `UNIQUE`, `FOREIGN KEY` or `CHECK` constraint. The SQLite syntax does not have this form.
+
+```sql
+ALTER TABLE [ONLY] table-name ADD [CONSTRAINT constraint-name] UNIQUE (column-name [, ...]);
+ALTER TABLE [ONLY] table-name ADD [CONSTRAINT constraint-name]
+    FOREIGN KEY (column-name [, ...]) REFERENCES parent-table [(column-name [, ...])]
+    [ON DELETE action] [ON UPDATE action];
+ALTER TABLE [ONLY] table-name ADD [CONSTRAINT constraint-name] CHECK (expression);
+```
+
+Before the constraint is added, the rows of the table are checked. If a row violates the constraint, the statement fails with the error that PostgreSQL gives (SQLSTATE `23505`, `23503` or `23514`), and the table does not change. The rows are checked against a new foreign key also when foreign key checks are off for writes, because PostgreSQL always checks them. After the statement, each write to the table must obey a new `UNIQUE` or `CHECK` constraint. A write is checked against a new foreign key only when foreign key checks are on, as for a foreign key of `CREATE TABLE`: they are off by default (see [Foreign Key Constraints](/docs/sql-reference/statements/create-table#foreign-key-constraints)), but PostgreSQL always checks them.
+
+A constraint without a name gets the name that PostgreSQL gives it: `<table>_<columns>_key` for `UNIQUE`, `<table>_<columns>_fkey` for `FOREIGN KEY`, and `<table>_<column>_check` for a `CHECK` constraint that uses one column (`<table>_check` for other `CHECK` constraints). If the schema already uses the name, a number is added to it, as in `t_s_key1`. The name is chosen when the statement is prepared, so a prepared statement that runs again keeps that name, and its second run fails with SQLSTATE `42710`, where PostgreSQL chooses the next free name. The index of a `UNIQUE` constraint gets the name of the constraint. `pg_constraint` and `pg_get_constraintdef` show the new constraint as they show a constraint of `CREATE TABLE`.
+
+A `UNIQUE` constraint takes the columns that `CREATE INDEX` takes. Thus a `json` column or a column of a domain over `json` fails with SQLSTATE `42704`, as in PostgreSQL, and a `jsonb` column fails with SQLSTATE `42601`, where PostgreSQL accepts it. The expression of a `CHECK` constraint follows the rules of `CREATE TABLE`.
+
+A `FOREIGN KEY` constraint must reference a table and columns that can be its key, as in `CREATE TABLE`: a foreign key to a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns without a `PRIMARY KEY` or `UNIQUE` constraint, or a different number of columns than the foreign key has, fails with the error that PostgreSQL gives. The types of the key columns are not checked: PostgreSQL refuses key columns that it cannot compare (SQLSTATE `42804`), but Turso adds the constraint. As in PostgreSQL, a role that is not a superuser needs the `REFERENCES` privilege on the table that the foreign key references, or the statement fails with SQLSTATE `42501`.
+
+### Restrictions
+
+These forms fail with SQLSTATE `0A000` (feature not supported):
+
+- `ADD PRIMARY KEY`, `ADD EXCLUDE` and `ADD CONSTRAINT ... NOT NULL`
+- `NOT VALID`, `USING INDEX`, and the constraint options that `CREATE TABLE` does not support either, such as `DEFERRABLE`
+- A `UNIQUE` constraint on the columns of another `UNIQUE` or `PRIMARY KEY` constraint of the table
+- A `FOREIGN KEY` constraint that names the columns of a `UNIQUE` constraint in another order than the constraint, as in `CREATE TABLE`
+- A `CHECK` constraint whose expression, or an argument of `NOT`, `AND` or `OR` in it, is a string constant that is a boolean, such as `CHECK ('t')`. Write `true` or `false` instead.
+
+`DROP CONSTRAINT` is not supported.
+
+### Example
+
+```sql
+CREATE TABLE owners (id int PRIMARY KEY);
+CREATE TABLE pets (id int PRIMARY KEY, owner_id int, name text);
+
+ALTER TABLE pets ADD UNIQUE (name);                            -- pets_name_key
+ALTER TABLE pets ADD FOREIGN KEY (owner_id) REFERENCES owners; -- pets_owner_id_fkey
+ALTER TABLE pets ADD CONSTRAINT name_not_empty CHECK (name <> '');
 ```
 
 ## Examples

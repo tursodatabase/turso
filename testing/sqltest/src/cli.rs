@@ -350,7 +350,7 @@ pub async fn run(flavor: &dyn Flavor) -> ExitCode {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn run_tests(
     flavor: &dyn Flavor,
     paths: Vec<PathBuf>,

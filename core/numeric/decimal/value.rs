@@ -53,7 +53,7 @@ impl std::str::FromStr for Decimal {
 impl Decimal {
     /// Reads the text of a number. With `allow_special`, also `NaN`,
     /// `Infinity` and `-Infinity`.
-    pub(super) fn parse(text: &str, allow_special: bool) -> crate::Result<Self> {
+    pub(crate) fn parse(text: &str, allow_special: bool) -> crate::Result<Self> {
         let invalid = || LimboError::InvalidTextRepresentation(text.to_string());
         let bytes = text.as_bytes();
         let start = skip_spaces(bytes, 0);
@@ -184,12 +184,16 @@ impl Ord for Decimal {
 }
 
 impl Decimal {
-    /// The numeric value of an integer, a real, or text such as `1.5`.
-    pub(crate) fn from_value(value: &Value) -> crate::Result<Self> {
+    /// The numeric value of an integer, a real, text such as `1.5`, or a
+    /// stored numeric. With `postgres`, text may be `NaN` or an infinity, and a
+    /// blob is a stored numeric.
+    pub(crate) fn from_value_with(value: &Value, postgres: bool) -> crate::Result<Self> {
+        let (allow_special, stored_form) = (postgres, postgres);
         match value {
             Value::Numeric(Numeric::Integer(i)) => Ok(Self::from_i64(*i)),
             Value::Numeric(Numeric::Float(f)) => Self::from_f64(f64::from(*f)),
-            Value::Text(text) => text.as_str().parse(),
+            Value::Text(text) => Self::parse(text.as_str(), allow_special),
+            Value::Blob(blob) if stored_form => Self::from_blob(blob),
             Value::Blob(_) => Err(LimboError::Constraint(
                 "invalid input syntax for type numeric: a blob is not a number".to_string(),
             )),
@@ -702,7 +706,7 @@ mod tests {
             assert!(Decimal::parse(input, true).is_ok(), "{input:?}");
             for error in [
                 Decimal::from_str(input).unwrap_err(),
-                Decimal::from_value(&Value::from_text(input)).unwrap_err(),
+                Decimal::from_value_with(&Value::from_text(input), false).unwrap_err(),
             ] {
                 assert!(
                     matches!(&error, LimboError::InvalidTextRepresentation(text) if text == input),
@@ -711,7 +715,7 @@ mod tests {
             }
         }
         for (real, text) in [(f64::INFINITY, "inf"), (f64::NEG_INFINITY, "-inf")] {
-            let error = Decimal::from_value(&Value::from_f64(real)).unwrap_err();
+            let error = Decimal::from_value_with(&Value::from_f64(real), false).unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("invalid input syntax for type numeric: \"{text}\"")

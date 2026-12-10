@@ -12,8 +12,8 @@ default = ["simd"]
 simd = ["turso_core/simd"]
 
 [dependencies]
-turso_sqlite = { path = "../../sqlite/frontend", version = "0.9.0-pre.8" }
-turso_core = { path = "../../core", version = "0.9.0-pre.8", default-features = false, features = [
+turso_sqlite = { path = "../../sqlite/frontend", version = "0.9.0-pre.9" }
+turso_core = { path = "../../core", version = "0.9.0-pre.9", default-features = false, features = [
     "baseline",
     "conn_raw_api",
 ] }
@@ -40,7 +40,7 @@ libc = { version = "0.2.172" }
 getrandom = { workspace = true, features = ["wasm_js"] }
 
 [dev-dependencies]
-turso_core = { path = "../../core", version = "0.9.0-pre.8", default-features = false, features = ["io_memory_yield"] }
+turso_core = { path = "../../core", version = "0.9.0-pre.9", default-features = false, features = ["io_memory_yield"] }
 ctor = "0.4.2"
 tempfile = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }

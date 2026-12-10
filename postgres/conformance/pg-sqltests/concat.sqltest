@@ -1,0 +1,78 @@
+# concat() and concat_ws() write each argument with the output function of its type.
+
+@database :memory:
+
+test concat-writes-a-boolean-as-t-and-f {
+    SELECT concat(true, 'x', false);
+}
+expect {
+    txf
+}
+
+test concat-writes-floats-with-their-output-function {
+    SELECT concat(1e20::float8, 'x', 1.5::float4, 'y', 100::float8);
+}
+expect {
+    1e+20x1.5y100
+}
+
+test concat-leaves-out-null-arguments {
+    SELECT concat('a', NULL, 'b');
+}
+expect {
+    ab
+}
+
+test concat-of-only-nulls-is-the-empty-string {
+    SELECT concat(NULL, NULL) = '';
+}
+expect {
+    t
+}
+
+test concat-writes-arrays-as-array-literals {
+    SELECT concat(ARRAY[1,2], 'x', ARRAY['a b', 'c']);
+}
+expect {
+    {1,2}x{"a b",c}
+}
+
+test concat-writes-json-and-jsonb-as-their-types-do {
+    SELECT concat('{"a":1}'::jsonb, '{"a":1}'::json);
+}
+expect {
+    {"a": 1}{"a":1}
+}
+
+test concat-with-no-arguments-does-not-exist {
+    SELECT concat();
+}
+@sqlstate 42883
+expect error {}
+
+test concat-ws-puts-the-separator-between-non-null-arguments {
+    SELECT concat_ws(',', 'a', NULL, '', 'b');
+}
+expect {
+    a,,b
+}
+
+test concat-ws-with-a-null-separator-is-null {
+    SELECT concat_ws(NULL, 'a', 'b') IS NULL;
+}
+expect {
+    t
+}
+
+test concat-ws-writes-arguments-with-their-output-function {
+    SELECT concat_ws(',', true, 1.5::float4, ARRAY['a','b'], NULL);
+}
+expect {
+    t,1.5,{a,b}
+}
+
+test concat-ws-with-only-the-separator-does-not-exist {
+    SELECT concat_ws(',');
+}
+@sqlstate 42883
+expect error {}

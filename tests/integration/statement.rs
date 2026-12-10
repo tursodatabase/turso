@@ -335,7 +335,7 @@ fn test_expanded_sql() {
     // Unbound parameters render as NULL; markers inside string
     // literals and comments are untouched.
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT NULL, NULL, ':nm' /* ? */, -- ?\nNULL"
     );
 
@@ -346,19 +346,19 @@ fn test_expanded_sql() {
     stmt.bind_at(3.try_into().unwrap(), Value::from_slice(&[1, 2]).unwrap())
         .unwrap();
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT 42, 'it''s', ':nm' /* ? */, -- ?\nx'0102'"
     );
 
     // Bindings survive reset; clear_bindings reverts them to NULL.
     stmt.reset().unwrap();
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT 42, 'it''s', ':nm' /* ? */, -- ?\nx'0102'"
     );
     stmt.clear_bindings();
     assert_eq!(
-        stmt.expanded_sql(),
+        turso_sqlite::expanded_sql(&stmt),
         "SELECT NULL, NULL, ':nm' /* ? */, -- ?\nNULL"
     );
 
@@ -371,7 +371,7 @@ fn test_expanded_sql() {
         .unwrap();
     stmt.bind_at(4.try_into().unwrap(), Value::from_i64(9))
         .unwrap();
-    assert_eq!(stmt.expanded_sql(), "SELECT 7, 'x', 7, 9");
+    assert_eq!(turso_sqlite::expanded_sql(&stmt), "SELECT 7, 'x', 7, 9");
 }
 
 #[test]
@@ -381,7 +381,10 @@ fn a_bound_nan_is_null() {
     for bits in [0x7ff8_0000_0000_0000u64, 0xfff8_0000_0000_0001] {
         stmt.bind_at(1.try_into().unwrap(), Value::from_f64(f64::from_bits(bits)))
             .unwrap();
-        assert_eq!(stmt.expanded_sql(), "SELECT NULL, typeof(NULL)");
+        assert_eq!(
+            turso_sqlite::expanded_sql(&stmt),
+            "SELECT NULL, typeof(NULL)"
+        );
         assert_eq!(
             stmt.run_collect_rows().unwrap(),
             vec![vec![Value::Null, Value::build_text("null")]]
@@ -409,7 +412,10 @@ fn test_tcl_style_parameter_names_bind_and_expand() {
     stmt.bind_at(y, Value::build_text("two")).unwrap();
     stmt.bind_at(k, Value::from_i64(3)).unwrap();
 
-    assert_eq!(stmt.expanded_sql(), "SELECT 1, 'two', 3, 1, '$::x'");
+    assert_eq!(
+        turso_sqlite::expanded_sql(&stmt),
+        "SELECT 1, 'two', 3, 1, '$::x'"
+    );
     let rows = stmt.run_collect_rows().unwrap();
     assert_eq!(
         rows,

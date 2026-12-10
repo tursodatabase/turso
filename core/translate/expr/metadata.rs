@@ -1,5 +1,4 @@
 use super::*;
-use crate::translate::expression_index::normalize_expr_for_index_matching;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConditionMetadata {
@@ -7,6 +6,20 @@ pub struct ConditionMetadata {
     pub jump_target_when_true: BranchOffset,
     pub jump_target_when_false: BranchOffset,
     pub jump_target_when_null: BranchOffset,
+}
+
+impl ConditionMetadata {
+    /// Whether a NULL result takes the jump of the condition. It does when the
+    /// NULL target is the jump target, as with SQLite's SQLITE_JUMPIFNULL.
+    /// Otherwise a NULL result goes to the next instruction.
+    pub(super) fn null_jumps(&self) -> bool {
+        let jump_target = if self.jump_if_condition_is_true {
+            self.jump_target_when_true
+        } else {
+            self.jump_target_when_false
+        };
+        self.jump_target_when_null == jump_target
+    }
 }
 
 #[inline(never)]
@@ -36,7 +49,7 @@ pub(super) fn translate_between_expr(
     between_resolver.enable_expr_to_reg_cache();
     for idx in 0..lhs_len {
         let component = row_value_component_expr(lhs, idx)?.into_owned();
-        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx, false);
+        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
     }
 
     let (lower_expr, upper_expr, combine_op) = build_between_terms(
@@ -113,13 +126,13 @@ pub(super) fn emit_cond_jump(
         program.emit_insn(Insn::If {
             reg,
             target_pc: cond_meta.jump_target_when_true,
-            jump_if_null: false,
+            jump_if_null: cond_meta.null_jumps(),
         });
     } else {
         program.emit_insn(Insn::IfNot {
             reg,
             target_pc: cond_meta.jump_target_when_false,
-            jump_if_null: true,
+            jump_if_null: cond_meta.null_jumps(),
         });
     }
 }
@@ -186,27 +199,6 @@ macro_rules! expect_arguments_max {
     }};
 }
 
-/// Translate a function that is desugared into a dedicated variadic-argument instruction.
-/// Evaluates all args into consecutive registers, then emits the instruction.
-/// The instruction must have fields `start_reg`, `count`, and `dest`.
-///
-/// Used by: Array (MakeArray), struct_pack (also MakeArray).
-macro_rules! translate_variadic_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     $Insn:ident) => {{
-        let start_reg = $program.alloc_registers($args.len());
-        for (i, arg) in $args.iter().enumerate() {
-            translate_expr($program, $referenced_tables, arg, start_reg + i, $resolver)?;
-        }
-        $program.emit_insn(Insn::$Insn {
-            start_reg,
-            count: $args.len(),
-            dest: $dest,
-        });
-        Ok($dest)
-    }};
-}
-
 /// Translate a function that is desugared into a dedicated fixed-argument instruction.
 /// Evaluates each arg into its own register, then emits the instruction using a
 /// caller-provided expression that can reference the allocated registers by index.
@@ -265,11 +257,10 @@ pub(super) fn try_emit_expression_index_value(
     if program.has_table_cursor_override(table.internal_id) {
         return Ok(false);
     }
-    let normalized = normalize_expr_for_index_matching(expr, table, referenced_tables);
     if !table
         .expression_index_usages
         .iter()
-        .any(|usage| exprs_are_equivalent(&usage.normalized_expr, &normalized))
+        .any(|usage| exprs_are_equivalent(&usage.expr, expr))
     {
         return Ok(false);
     }

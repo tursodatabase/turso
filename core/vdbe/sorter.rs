@@ -13,6 +13,8 @@ use std::rc::Rc;
 use crate::alloc::vec;
 use crate::alloc::*;
 use crate::io::TempFile;
+#[cfg(anodized_panic)]
+use crate::types::compare_immutable_iter;
 use crate::types::{cmp_in_column, IOCompletions, ValueIterator};
 use crate::{
     error::LimboError,
@@ -190,7 +192,6 @@ pub struct Sorter {
 }
 
 impl Sorter {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         order: &[SortOrder],
         collations: Vec<CollationSeq>,
@@ -244,6 +245,14 @@ impl Sorter {
     }
 
     // We do the sorting here since this is what is called by the SorterSort instruction
+    #[turso_macros::spec(
+        captures: (matches!(self.sort_state, SortState::Start) && self.chunks.is_empty())
+            .then_some(self.records.len()) as in_memory_rows,
+        ensures: |out| !matches!(out, Ok(IOResult::Done(_))) || in_memory_rows.is_none_or(|rows| {
+            self.records.len() + usize::from(self.current.is_some()) == rows
+                && records_in_order(self.records.iter().rev())
+        }),
+    )]
     pub fn sort(&mut self) -> IOResultOr<()> {
         loop {
             match self.sort_state {
@@ -297,6 +306,9 @@ impl Sorter {
     }
 
     #[allow(clippy::should_implement_trait)]
+    #[turso_macros::spec(
+        ensures: |out| !matches!(out, Ok(IOResult::Done(_))) || self.current_precedes_rest(),
+    )]
     pub fn next(&mut self) -> IOResultOr<()> {
         if self.chunks.is_empty() {
             match self.records.pop() {
@@ -343,6 +355,36 @@ impl Sorter {
             }
         }
         Ok(IOResult::Done(()))
+    }
+
+    /// Returns true when no record that the sorter can return after the current record sorts
+    /// before it. In memory, this is the next record to pop. In a merge, these are the heads of
+    /// the chunks in the heap. Only the specs use this function.
+    #[cfg(anodized_panic)]
+    fn current_precedes_rest(&self) -> bool {
+        let Some(current) = self.current.as_ref() else {
+            return true;
+        };
+        let current = current.get_payload();
+        let not_after = |other: &[u8]| {
+            let (Ok(a), Ok(b)) = (ValueIterator::new(current), ValueIterator::new(other)) else {
+                return true;
+            };
+            !matches!(
+                compare_immutable_iter(a, b, &self.index_key_info),
+                Ok(Ordering::Greater)
+            )
+        };
+        if self.chunks.is_empty() {
+            // SAFETY: the arena is reset only when `records` is empty.
+            self.records
+                .last()
+                .is_none_or(|next| not_after(unsafe { next.as_ref() }.payload()))
+        } else {
+            self.chunk_heap.iter().all(|(head, _)| {
+                head.0.deserialization_error.is_some() || not_after(head.0.record.get_payload())
+            })
+        }
     }
 
     pub const fn record(&self) -> Option<&ImmutableRecord> {
@@ -505,6 +547,14 @@ impl Sorter {
         }
     }
 
+    #[turso_macros::spec(
+        captures: [self.chunks.len() as chunks0, self.records.is_empty() as empty0],
+        ensures: |out| match out {
+            Ok(Some(_)) => self.records.is_empty() && self.chunks.len() == chunks0 + 1,
+            Ok(None) => empty0 && self.chunks.len() == chunks0,
+            Err(_) => true,
+        },
+    )]
     fn flush(&mut self) -> Result<Option<Completion>> {
         if self.records.is_empty() {
             // Dummy completion to not complicate logic handling
@@ -815,6 +865,14 @@ impl SortedChunk {
         Ok(Some(c))
     }
 
+    #[turso_macros::spec(requires: [
+        records_in_order(records.iter()),
+        record_size_lengths.len() == records.len(),
+        // SAFETY: the caller keeps the arena of `records` alive.
+        chunk_size == records.iter().zip(&record_size_lengths)
+            .map(|(r, len)| len + unsafe { r.as_ref() }.payload().len())
+            .sum::<usize>(),
+    ])]
     fn write(
         &mut self,
         records: &[NonNull<ArenaSortableRecord>],
@@ -964,6 +1022,7 @@ impl ArenaSortableRecord {
 
 impl Ord for ArenaSortableRecord {
     #[inline]
+    #[turso_macros::spec(ensures: |out| *out == self.full_cmp(other))]
     fn cmp(&self, other: &Self) -> Ordering {
         match self.norm_key.cmp(&other.norm_key) {
             Ordering::Equal if self.norm_decisive && other.norm_decisive => Ordering::Equal,
@@ -986,6 +1045,17 @@ impl PartialEq for ArenaSortableRecord {
 }
 
 impl Eq for ArenaSortableRecord {}
+
+/// Returns true when each record is not greater than the next one by the full key comparison.
+/// Only the specs use this function.
+#[cfg(anodized_panic)]
+fn records_in_order<'a>(records: impl Iterator<Item = &'a NonNull<ArenaSortableRecord>>) -> bool {
+    // SAFETY: the callers pass records whose arena is not reset.
+    let records: Vec<&ArenaSortableRecord> = records.map(|r| unsafe { r.as_ref() }).collect();
+    records
+        .windows(2)
+        .all(|pair| pair[0].full_cmp(pair[1]) != Ordering::Greater)
+}
 
 /// Heap-allocated record for external merge sort. Used when records are read
 /// back from chunk files. Normal Drop semantics apply.
@@ -1066,6 +1136,11 @@ impl BoxedSortableRecord {
 
 impl Ord for BoxedSortableRecord {
     #[inline]
+    #[turso_macros::spec(ensures: |out| {
+        self.deserialization_error.is_some()
+            || other.deserialization_error.is_some()
+            || *out == self.full_cmp(other)
+    })]
     fn cmp(&self, other: &Self) -> Ordering {
         if self.deserialization_error.is_some() || other.deserialization_error.is_some() {
             return Ordering::Equal;

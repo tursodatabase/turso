@@ -14,8 +14,8 @@ use crate::numeric::decimal::{
     numeric_check_stored, numeric_compare, numeric_compare_operands, numeric_hash,
 };
 use crate::numeric::Numeric;
+use crate::types::array_text::{parse_text_array_of_texts_value, parse_text_array_value};
 use crate::types::AsValueRef;
-use crate::vdbe::array::{parse_text_array_of_texts_value, parse_text_array_value};
 use crate::vdbe::array_value::ArrayValue;
 use crate::{Value, ValueRef};
 
@@ -111,6 +111,7 @@ static STORED_VECTOR_DEF: OrderingDef = OrderingDef {
 };
 
 impl TypeOrdering {
+    /// The numbers of a numeric. A text operand may be `NaN` or an infinity.
     pub const fn numeric() -> Self {
         Self(Kind::Defined(&NUMERIC_DEF))
     }
@@ -272,7 +273,12 @@ impl<'a> ArraySortKey<'a> {
             ValueRef::Numeric(_) => None,
         };
         match array {
-            Some(array) => Self::Elements(ArrayElements(array, length_first)),
+            Some(array) => match (array.leaves(), array.shape()) {
+                (Ok(leaves), Ok(shape)) => {
+                    Self::Elements(ArrayElements(array, leaves, shape, length_first))
+                }
+                _ => Self::Other(value),
+            },
             None => Self::Other(value),
         }
     }
@@ -284,9 +290,9 @@ impl Hash for ArraySortKey<'_> {
             Self::Null => 0u8.hash(state),
             Self::Elements(array) => {
                 1u8.hash(state);
-                array.0.elements.len().hash(state);
-                array.0.lower_bound.hash(state);
-                for element in &array.0.elements {
+                array.1.len().hash(state);
+                array.2.hash(state);
+                for element in &array.1 {
                     hash_sqlite_value(element.as_value_ref(), state);
                 }
             }
@@ -299,10 +305,10 @@ impl Hash for ArraySortKey<'_> {
 }
 
 /// Arrays compared as PostgreSQL's `array_cmp` does: element by element, then
-/// by length, then by lower bound. A NULL element is greater than any other
+/// by length, then by the number of dimensions, then by lower bound. A NULL element is greater than any other
 /// element and equal to another NULL. Other elements compare in SQLite's
 /// order.
-struct ArrayElements(ArrayValue, bool);
+struct ArrayElements(ArrayValue, Vec<Value>, Vec<(i32, usize)>, bool);
 
 impl PartialEq for ArrayElements {
     fn eq(&self, other: &Self) -> bool {
@@ -320,20 +326,27 @@ impl PartialOrd for ArrayElements {
 
 impl Ord for ArrayElements {
     fn cmp(&self, other: &Self) -> Ordering {
-        let by_length = if self.1 {
-            self.0.elements.len().cmp(&other.0.elements.len())
+        let by_length = if self.3 {
+            self.1.len().cmp(&other.1.len())
         } else {
             Ordering::Equal
         };
         by_length
             .then_with(|| {
-                self.0
-                    .elements
+                self.1
                     .iter()
                     .map(null_last_key)
-                    .cmp(other.0.elements.iter().map(null_last_key))
+                    .cmp(other.1.iter().map(null_last_key))
             })
-            .then(self.0.lower_bound.cmp(&other.0.lower_bound))
+            .then(self.0.dimensions.cmp(&other.0.dimensions))
+            .then_with(|| {
+                let lengths =
+                    |key: &Self| key.2.iter().map(|(_, length)| *length).collect::<Vec<_>>();
+                let bounds = |key: &Self| key.2.iter().map(|(lower, _)| *lower).collect::<Vec<_>>();
+                lengths(self)
+                    .cmp(&lengths(other))
+                    .then_with(|| bounds(self).cmp(&bounds(other)))
+            })
     }
 }
 
@@ -429,6 +442,7 @@ mod tests {
 
     fn array_with_bound(lower_bound: i32, elements: &[i64]) -> Value {
         ArrayValue {
+            dimensions: 1,
             lower_bound,
             elements: elements.iter().map(|element| int(*element)).collect(),
         }

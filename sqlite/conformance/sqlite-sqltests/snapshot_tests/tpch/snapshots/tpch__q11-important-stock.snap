@@ -53,7 +53,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode               p1   p2   p3  p4                                          p5  comment
-   0  Init                  0  248    0                                               0  Start at 248
+   0  Init                  0  246    0                                               0  Start at 246
    1  OpenEphemeral         0    1    0                                               0  cursor=0 is_table=true
    2  OpenRead              1    5    0  k(7,B,B,B,B,B,B,B)                           0  table=supplier, root=5, iDb=0
    3  OpenRead              2    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
@@ -71,236 +71,234 @@ addr  opcode               p1   p2   p3  p4                                     
   15  Next                  3    7    0                                               0
   16  HashBuildFinalize     3    0    0                                               0
   17  HashProbeInit         3    0    0                                               0
-  18  Rewind                1   42    0                                               0  Rewind table supplier
+  18  Rewind                1   41    0                                               0  Rewind table supplier
   19    Column              1    3   15                                               0  r[15]=supplier.S_NATIONKEY
   20    Affinity           15    1    0                                               0  r[15..16] = C
-  21    Filter              3   41   15                                               1  if !bloom_filter(r[15..16]) goto 41
+  21    Filter              3   40   15                                               1  if !bloom_filter(r[15..16]) goto 40
   22    RowId               1   18    0                                               0  r[18]=supplier.rowid
   23    Integer             0   19    0                                               0  r[19]=0
-  24    HashProbe           3   15    1  r[20]=41 payload=r[16]..r[17]                0
+  24    HashProbe           3   15    1  r[20]=40 payload=r[16]..r[17]                0
   25    Column              1    3   22                                               0  r[22]=supplier.S_NATIONKEY
-  26    Copy               16   23    0                                               0  r[23]=r[16]
-  27    Ne                 22   23   38  Binary                                       0  if r[22]!=r[23] goto 38
-  28    RowId               1    2    0                                               0  r[2]=supplier.rowid
-  29    RowId               1    3    0                                               0  r[3]=supplier.rowid
-  30    Column              1    3    4                                               0  r[4]=supplier.S_NATIONKEY
-  31    RowId               1    5    0                                               0  r[5]=supplier.rowid
-  32    Copy               16    6    0                                               0  r[6]=r[16]
-  33    Copy               17    7    0                                               0  r[7]=r[17]
-  34    Copy               20    8    0                                               0  r[8]=r[20]
-  35    MakeRecord          2    7   24                                               0  r[24]=mkrec(r[2..8]); for hash_build_input_t8
-  36    NewRowid            0   25    0                                               0  r[25]=rowid
-  37    Insert              0   24   25  hash_build_input_t8                          4  intkey=r[25] data=r[24]
-  38    IfPos              19   49    0                                               0  r[19]>0 -> r[19]-=0, goto 49
-  39    HashNext            3   20   41   payload=r[16]..r[17]                        0
-  40    Goto                0   25    0                                               0
-  41  Next                  1   19    0                                               0
-  42  HashGraceInit         3    0   54                                               0  hash_table_id=3
-  43  Integer               1   19    0                                               0  r[19]=1
-  44  HashGraceLoadPart     3    0   53                                               0  hash_table_id=3
-  45  HashGraceNextProbe    3   15   51                                               0  hash_table_id=3 keys=r[15]..r[15] probe_rowid_dest=r[18]
-  46  SeekRowid             1   18   45                                               0  if (r[18]!=cursor 1 for table supplier.rowid) goto 45
-  47  HashProbe             3   15    1  r[20]=45 payload=r[16]..r[17]                0
-  48  Goto                  0   25    0                                               0
-  49  HashNext              3   20   45   payload=r[16]..r[17]                        0
-  50  Goto                  0   25    0                                               0
-  51  HashGraceAdvPart      3    0   53                                               0  hash_table_id=3
-  52  Goto                  0   44    0                                               0
-  53  Integer               0   19    0                                               0  r[19]=0
-  54  SorterOpen            4    1    0  k(1,-B)                                      0  cursor=4
-  55  Null                  0   34    0                                               0  r[34]=NULL
-  56  SorterOpen            5    3    0  k(1,-B)                                      0  cursor=5
-  57  Integer               0   31    0                                               0  r[31]=0; clear group by abort flag
-  58  Null                  0   32    0                                               0  r[32]=NULL; initialize group by comparison registers to NULL
-  59  Gosub                39  237    0                                               0  ; go to clear accumulator subroutine
-  60  OpenRead              7    6    0  k(6,B,B,B,B,B)                               0  table=partsupp, root=6, iDb=0
-  61  OpenRead              2    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
-  62  Once                 71    0    0                                               0  goto 71
-  63  Rewind                0   70    0                                               0  Rewind  ephemeral(hash_build_input_t8)
-  64    Column              0    0   40                                               0  r[40]=ephemeral(hash_build_input_t8).key_0
-  65    Affinity           40    1    0                                               0  r[40..41] = C
-  66    ColumnRange         0    1   41  6                                            0  r[41..46]=ephemeral(hash_build_input_t8).payload_0..payload_5
-  67    HashBuild           0   40    1  r=[2] budget=67108864 payload=r[41]..r[46]   0
-  68    FilterAdd           0   40    1                                               0  bloom_filter_add(r[40..41])
-  69  Next                  0   64    0                                               0
-  70  HashBuildFinalize     2    0    0                                               0
-  71  HashProbeInit         2    0    0                                               0
-  72  Rewind                7   88    0                                               0  Rewind table partsupp
-  73    Column              7    1   47                                               0  r[47]=partsupp.PS_SUPPKEY
-  74    Affinity           47    1    0                                               0  r[47..48] = C
-  75    Filter              0   87   47                                               1  if !bloom_filter(r[47..48]) goto 87
-  76    RowId               7   54    0                                               0  r[54]=partsupp.rowid
-  77    Integer             0   55    0                                               0  r[55]=0
-  78    HashProbe           2   47    1  r[56]=87 payload=r[48]..r[53]                0
-  79    Column              7    0   36                                               0  r[36]=partsupp.PS_PARTKEY
-  80    Column              7    3   37                                               0  r[37]=partsupp.PS_SUPPLYCOST
-  81    Column              7    2   38                                               0  r[38]=partsupp.PS_AVAILQTY
-  82    MakeRecord         36    3   35                                               0  r[35]=mkrec(r[36..38])
-  83    SorterInsert        5   35    0  0                                            0  key=r[35]
-  84    IfPos              55   95    0                                               0  r[55]>0 -> r[55]-=0, goto 95
-  85    HashNext            2   56   87   payload=r[48]..r[53]                        0
-  86    Goto                0   79    0                                               0
-  87  Next                  7   73    0                                               0
-  88  HashGraceInit         2    0  100                                               0  hash_table_id=2
-  89  Integer               1   55    0                                               0  r[55]=1
-  90  HashGraceLoadPart     2    0   99                                               0  hash_table_id=2
-  91  HashGraceNextProbe    2   47   97                                               0  hash_table_id=2 keys=r[47]..r[47] probe_rowid_dest=r[54]
-  92  SeekRowid             7   54   91                                               0  if (r[54]!=cursor 7 for table partsupp.rowid) goto 91
-  93  HashProbe             2   47    1  r[56]=91 payload=r[48]..r[53]                0
-  94  Goto                  0   79    0                                               0
-  95  HashNext              2   56   91   payload=r[48]..r[53]                        0
-  96  Goto                  0   79    0                                               0
-  97  HashGraceAdvPart      2    0   99                                               0  hash_table_id=2
-  98  Goto                  0   90    0                                               0
-  99  Integer               0   55    0                                               0  r[55]=0
- 100  HashClose             2    0    0                                               0
- 101  OpenPseudo            6   35    3                                               0  3 columns in r[35]
- 102  SorterSort            5  118    0                                               0
- 103    SorterData          5   35    6                                               0  r[35]=data
- 104    Column              6    0   57                                               0  r[57]=pseudo.column 0
- 105    Compare            32   57    1  k(1, Binary)                                 0  r[32..32]==r[57..57]
- 106    Jump              107  111  107                                               0  ; start new group if comparison is not equal
- 107    Gosub              29  122    0                                               0  ; check if ended group had data, and output if so
- 108    Move               57   32    1                                               0  r[32..32]=r[57..57]
- 109    IfPos              31  240    0                                               0  r[31]>0 -> r[31]-=0, goto 240; check abort flag
- 110    Gosub              39  237    0                                               0  ; goto clear accumulator subroutine
- 111    ColumnRange         6    1   58  2                                            0  r[58..59]=pseudo.column 1..column 2
- 112    Multiply           58   59   60                                               0  r[60]=r[58]*r[59]
- 113    AggStep             0   60   34  sum                                          0  accum=r[34] step(r[60])
- 114    If                 30  116    0                                               0  if r[30] goto 116; don't emit group columns if continuing existing group
- 115    Column              6    0   33                                               0  r[33]=pseudo.column 0
- 116    Integer             1   30    0                                               0  r[30]=1; indicate data in accumulator
- 117  SorterNext            5  103    0                                               0
- 118  Gosub                29  122    0                                               0  ; emit row for final group
- 119  Goto                  0  240    0                                               0  ; group by finished
- 120  Integer               1   31    0                                               0  r[31]=1
- 121  Return               29    0    0                                               0
- 122  IfPos                30  124    0                                               0  r[30]>0 -> r[30]-=0, goto 124; output group by row subroutine start
- 123  Return               29    0    0                                               0
- 124  AggFinal              0   34    0  sum                                          0  accum=r[34]
- 125  Once                230    0    0                                               0  goto 230
- 126  BeginSubrtn          61    0    0                                               0  r[61]=NULL
- 127  Null                  0    1    0                                               0  r[1]=NULL
- 128  OpenEphemeral         9    1    0                                               0  cursor=9 is_table=true
- 129  OpenRead             10    5    0  k(7,B,B,B,B,B,B,B)                           0  table=supplier, root=5, iDb=0
- 130  OpenRead             11    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
- 131  Once                145    0    0                                               0  goto 145
- 132  OpenRead             12    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
- 133  Rewind               12  144    0                                               0  Rewind table nation
- 134    Column             12    1   71                                               0  r[71]=nation.N_NAME
- 135    String8             0   72    0  ARGENTINA                                    0  r[72]='ARGENTINA'
- 136    Ne                 71   72  143  Binary                                       0  if r[71]!=r[72] goto 143
- 137    RowId              12   69    0                                               0  r[69]=nation.rowid
- 138    Affinity           69    1    0                                               0  r[69..70] = C
- 139    RowId              12   73    0                                               0  r[73]=nation.rowid
- 140    Column             12    1   74                                               0  r[74]=nation.N_NAME
- 141    HashBuild          12   69    1  r=[7] budget=67108864 payload=r[73]..r[74]   0
- 142    FilterAdd          12   69    1                                               0  bloom_filter_add(r[69..70])
- 143  Next                 12  134    0                                               0
- 144  HashBuildFinalize     7    0    0                                               0
- 145  HashProbeInit         7    0    0                                               0
- 146  Rewind               10  170    0                                               0  Rewind table supplier
- 147    Column             10    3   75                                               0  r[75]=supplier.S_NATIONKEY
- 148    Affinity           75    1    0                                               0  r[75..76] = C
- 149    Filter             12  169   75                                               1  if !bloom_filter(r[75..76]) goto 169
- 150    RowId              10   78    0                                               0  r[78]=supplier.rowid
- 151    Integer             0   79    0                                               0  r[79]=0
- 152    HashProbe           7   75    1  r[80]=169 payload=r[76]..r[77]               0
- 153    Column             10    3   82                                               0  r[82]=supplier.S_NATIONKEY
- 154    Copy               76   83    0                                               0  r[83]=r[76]
- 155    Ne                 82   83  166  Binary                                       0  if r[82]!=r[83] goto 166
- 156    RowId              10   62    0                                               0  r[62]=supplier.rowid
- 157    RowId              10   63    0                                               0  r[63]=supplier.rowid
- 158    Column             10    3   64                                               0  r[64]=supplier.S_NATIONKEY
- 159    RowId              10   65    0                                               0  r[65]=supplier.rowid
- 160    Copy               76   66    0                                               0  r[66]=r[76]
- 161    Copy               77   67    0                                               0  r[67]=r[77]
- 162    Copy               80   68    0                                               0  r[68]=r[80]
- 163    MakeRecord         62    7   84                                               0  r[84]=mkrec(r[62..68]); for hash_build_input_t9
- 164    NewRowid            9   85    0                                               0  r[85]=rowid
- 165    Insert              9   84   85  hash_build_input_t9                          4  intkey=r[85] data=r[84]
- 166    IfPos              79  177    0                                               0  r[79]>0 -> r[79]-=0, goto 177
- 167    HashNext            7   80  169   payload=r[76]..r[77]                        0
- 168    Goto                0  153    0                                               0
- 169  Next                 10  147    0                                               0
- 170  HashGraceInit         7    0  182                                               0  hash_table_id=7
- 171  Integer               1   79    0                                               0  r[79]=1
- 172  HashGraceLoadPart     7    0  181                                               0  hash_table_id=7
- 173  HashGraceNextProbe    7   75  179                                               0  hash_table_id=7 keys=r[75]..r[75] probe_rowid_dest=r[78]
- 174  SeekRowid            10   78  173                                               0  if (r[78]!=cursor 10 for table supplier.rowid) goto 173
- 175  HashProbe             7   75    1  r[80]=173 payload=r[76]..r[77]               0
- 176  Goto                  0  153    0                                               0
- 177  HashNext              7   80  173   payload=r[76]..r[77]                        0
- 178  Goto                  0  153    0                                               0
- 179  HashGraceAdvPart      7    0  181                                               0  hash_table_id=7
- 180  Goto                  0  172    0                                               0
- 181  Integer               0   79    0                                               0  r[79]=0
- 182  Null                  0   87    0                                               0  r[87]=NULL
- 183  Integer               1   88    0                                               0  r[88]=1; LIMIT counter
- 184  IfNot                88  229    0                                               0  if !r[88] goto 229
- 185  OpenRead             13    6    0  k(6,B,B,B,B,B)                               0  table=partsupp, root=6, iDb=0
- 186  OpenRead             11    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
- 187  Once                196    0    0                                               0  goto 196
- 188  Rewind                9  195    0                                               0  Rewind  ephemeral(hash_build_input_t9)
- 189    Column              9    0   89                                               0  r[89]=ephemeral(hash_build_input_t9).key_0
- 190    Affinity           89    1    0                                               0  r[89..90] = C
- 191    ColumnRange         9    1   90  6                                            0  r[90..95]=ephemeral(hash_build_input_t9).payload_0..payload_5
- 192    HashBuild           9   89    1  r=[6] budget=67108864 payload=r[90]..r[95]   0
- 193    FilterAdd           9   89    1                                               0  bloom_filter_add(r[89..90])
- 194  Next                  9  189    0                                               0
- 195  HashBuildFinalize     6    0    0                                               0
- 196  HashProbeInit         6    0    0                                               0
- 197  Rewind               13  212    0                                               0  Rewind table partsupp
- 198    Column             13    1   96                                               0  r[96]=partsupp.PS_SUPPKEY
- 199    Affinity           96    1    0                                               0  r[96..97] = C
- 200    Filter              9  211   96                                               1  if !bloom_filter(r[96..97]) goto 211
- 201    RowId              13  103    0                                               0  r[103]=partsupp.rowid
- 202    Integer             0  104    0                                               0  r[104]=0
- 203    HashProbe           6   96    1  r[105]=211 payload=r[97]..r[102]             0
- 204    Column             13    3  107                                               0  r[107]=partsupp.PS_SUPPLYCOST
- 205    Column             13    2  108                                               0  r[108]=partsupp.PS_AVAILQTY
- 206    Multiply          107  108  106                                               0  r[106]=r[107]*r[108]
- 207    AggStep             0  106   87  sum                                          0  accum=r[87] step(r[106])
- 208    IfPos             104  219    0                                               0  r[104]>0 -> r[104]-=0, goto 219
- 209    HashNext            6  105  211   payload=r[97]..r[102]                       0
- 210    Goto                0  204    0                                               0
- 211  Next                 13  198    0                                               0
- 212  HashGraceInit         6    0  224                                               0  hash_table_id=6
- 213  Integer               1  104    0                                               0  r[104]=1
- 214  HashGraceLoadPart     6    0  223                                               0  hash_table_id=6
- 215  HashGraceNextProbe    6   96  221                                               0  hash_table_id=6 keys=r[96]..r[96] probe_rowid_dest=r[103]
- 216  SeekRowid            13  103  215                                               0  if (r[103]!=cursor 13 for table partsupp.rowid) goto 215
- 217  HashProbe             6   96    1  r[105]=215 payload=r[97]..r[102]             0
- 218  Goto                  0  204    0                                               0
- 219  HashNext              6  105  215   payload=r[97]..r[102]                       0
- 220  Goto                  0  204    0                                               0
- 221  HashGraceAdvPart      6    0  223                                               0  hash_table_id=6
- 222  Goto                  0  214    0                                               0
- 223  Integer               0  104    0                                               0  r[104]=0
- 224  AggFinal              0   87    0  sum                                          0  accum=r[87]
- 225  Real                  0  109    0  0.0001                                       0  r[109]=0.0001
- 226  Multiply             87  109   86                                               0  r[86]=r[87]*r[109]
- 227  Copy                 86    1    0                                               0  r[1]=r[86]
- 228  DecrJumpZero         88  229    0                                               0  if (--r[88]==0) goto 229
- 229  Return               61    0    1                                               0
- 230  Copy                  1  111    0                                               0  r[111]=r[1]
- 231  Le                   34  111  123  Binary                                       0  if r[34]<=r[111] goto 123
- 232  Copy                 34  112    0                                               0  r[112]=r[34]
- 233  Copy                 33  113    0                                               0  r[113]=r[33]
- 234  MakeRecord          112    2   28                                               0  r[28]=mkrec(r[112..113])
- 235  SorterInsert          4   28    0  0                                            0  key=r[28]
- 236  Return               29    0    0                                               0
- 237  Null                  0   33   34                                               0  r[33..34]=NULL; clear accumulator subroutine start
- 238  Integer               0   30    0                                               0  r[30]=0
- 239  Return               39    0    0                                               0
- 240  OpenPseudo           15   28    2                                               0  2 columns in r[28]
- 241  SorterSort            4  247    0                                               0
- 242    SorterData          4   28   15                                               0  r[28]=data
- 243    Column             15    1   26                                               0  r[26]=pseudo.column 1
- 244    Column             15    0   27                                               0  r[27]=pseudo.column 0
- 245    ResultRow          26    2    0                                               0  output=r[26..27]
- 246  SorterNext            4  242    0                                               0
- 247  Halt                  0    0    0                                               0
- 248  Transaction           0    1    8                                               0  iDb=0 tx_mode=Read
- 249  String8               0   12    0  ARGENTINA                                    0  r[12]='ARGENTINA'
- 250  Goto                  0    1    0                                               0
+  26    Ne                 22   16   37  Binary                                       0  if r[22]!=r[16] goto 37
+  27    RowId               1    2    0                                               0  r[2]=supplier.rowid
+  28    RowId               1    3    0                                               0  r[3]=supplier.rowid
+  29    Column              1    3    4                                               0  r[4]=supplier.S_NATIONKEY
+  30    RowId               1    5    0                                               0  r[5]=supplier.rowid
+  31    Copy               16    6    0                                               0  r[6]=r[16]
+  32    Copy               17    7    0                                               0  r[7]=r[17]
+  33    Copy               20    8    0                                               0  r[8]=r[20]
+  34    MakeRecord          2    7   23                                               0  r[23]=mkrec(r[2..8]); for hash_build_input_t8
+  35    NewRowid            0   24    0                                               0  r[24]=rowid
+  36    Insert              0   23   24  hash_build_input_t8                          4  intkey=r[24] data=r[23]
+  37    IfPos              19   48    0                                               0  r[19]>0 -> r[19]-=0, goto 48
+  38    HashNext            3   20   40   payload=r[16]..r[17]                        0
+  39    Goto                0   25    0                                               0
+  40  Next                  1   19    0                                               0
+  41  HashGraceInit         3    0   53                                               0  hash_table_id=3
+  42  Integer               1   19    0                                               0  r[19]=1
+  43  HashGraceLoadPart     3    0   52                                               0  hash_table_id=3
+  44  HashGraceNextProbe    3   15   50                                               0  hash_table_id=3 keys=r[15]..r[15] probe_rowid_dest=r[18]
+  45  SeekRowid             1   18   44                                               0  if (r[18]!=cursor 1 for table supplier.rowid) goto 44
+  46  HashProbe             3   15    1  r[20]=44 payload=r[16]..r[17]                0
+  47  Goto                  0   25    0                                               0
+  48  HashNext              3   20   44   payload=r[16]..r[17]                        0
+  49  Goto                  0   25    0                                               0
+  50  HashGraceAdvPart      3    0   52                                               0  hash_table_id=3
+  51  Goto                  0   43    0                                               0
+  52  Integer               0   19    0                                               0  r[19]=0
+  53  SorterOpen            4    1    0  k(1,-B)                                      0  cursor=4
+  54  Null                  0   33    0                                               0  r[33]=NULL
+  55  SorterOpen            5    3    0  k(1,-B)                                      0  cursor=5
+  56  Integer               0   30    0                                               0  r[30]=0; clear group by abort flag
+  57  Null                  0   31    0                                               0  r[31]=NULL; initialize group by comparison registers to NULL
+  58  Gosub                38  235    0                                               0  ; go to clear accumulator subroutine
+  59  OpenRead              7    6    0  k(6,B,B,B,B,B)                               0  table=partsupp, root=6, iDb=0
+  60  OpenRead              2    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
+  61  Once                 70    0    0                                               0  goto 70
+  62  Rewind                0   69    0                                               0  Rewind  ephemeral(hash_build_input_t8)
+  63    Column              0    0   39                                               0  r[39]=ephemeral(hash_build_input_t8).key_0
+  64    Affinity           39    1    0                                               0  r[39..40] = C
+  65    ColumnRange         0    1   40  6                                            0  r[40..45]=ephemeral(hash_build_input_t8).payload_0..payload_5
+  66    HashBuild           0   39    1  r=[2] budget=67108864 payload=r[40]..r[45]   0
+  67    FilterAdd           0   39    1                                               0  bloom_filter_add(r[39..40])
+  68  Next                  0   63    0                                               0
+  69  HashBuildFinalize     2    0    0                                               0
+  70  HashProbeInit         2    0    0                                               0
+  71  Rewind                7   87    0                                               0  Rewind table partsupp
+  72    Column              7    1   46                                               0  r[46]=partsupp.PS_SUPPKEY
+  73    Affinity           46    1    0                                               0  r[46..47] = C
+  74    Filter              0   86   46                                               1  if !bloom_filter(r[46..47]) goto 86
+  75    RowId               7   53    0                                               0  r[53]=partsupp.rowid
+  76    Integer             0   54    0                                               0  r[54]=0
+  77    HashProbe           2   46    1  r[55]=86 payload=r[47]..r[52]                0
+  78    Column              7    0   35                                               0  r[35]=partsupp.PS_PARTKEY
+  79    Column              7    3   36                                               0  r[36]=partsupp.PS_SUPPLYCOST
+  80    Column              7    2   37                                               0  r[37]=partsupp.PS_AVAILQTY
+  81    MakeRecord         35    3   34                                               0  r[34]=mkrec(r[35..37])
+  82    SorterInsert        5   34    0  0                                            0  key=r[34]
+  83    IfPos              54   94    0                                               0  r[54]>0 -> r[54]-=0, goto 94
+  84    HashNext            2   55   86   payload=r[47]..r[52]                        0
+  85    Goto                0   78    0                                               0
+  86  Next                  7   72    0                                               0
+  87  HashGraceInit         2    0   99                                               0  hash_table_id=2
+  88  Integer               1   54    0                                               0  r[54]=1
+  89  HashGraceLoadPart     2    0   98                                               0  hash_table_id=2
+  90  HashGraceNextProbe    2   46   96                                               0  hash_table_id=2 keys=r[46]..r[46] probe_rowid_dest=r[53]
+  91  SeekRowid             7   53   90                                               0  if (r[53]!=cursor 7 for table partsupp.rowid) goto 90
+  92  HashProbe             2   46    1  r[55]=90 payload=r[47]..r[52]                0
+  93  Goto                  0   78    0                                               0
+  94  HashNext              2   55   90   payload=r[47]..r[52]                        0
+  95  Goto                  0   78    0                                               0
+  96  HashGraceAdvPart      2    0   98                                               0  hash_table_id=2
+  97  Goto                  0   89    0                                               0
+  98  Integer               0   54    0                                               0  r[54]=0
+  99  HashClose             2    0    0                                               0
+ 100  OpenPseudo            6   34    3                                               0  3 columns in r[34]
+ 101  SorterSort            5  117    0                                               0
+ 102    SorterData          5   34    6                                               0  r[34]=data
+ 103    Column              6    0   56                                               0  r[56]=pseudo.column 0
+ 104    Compare            31   56    1  k(1, Binary)                                 0  r[31..31]==r[56..56]
+ 105    Jump              106  110  106                                               0  ; start new group if comparison is not equal
+ 106    Gosub              28  121    0                                               0  ; check if ended group had data, and output if so
+ 107    Move               56   31    1                                               0  r[31..31]=r[56..56]
+ 108    IfPos              30  238    0                                               0  r[30]>0 -> r[30]-=0, goto 238; check abort flag
+ 109    Gosub              38  235    0                                               0  ; goto clear accumulator subroutine
+ 110    ColumnRange         6    1   57  2                                            0  r[57..58]=pseudo.column 1..column 2
+ 111    Multiply           57   58   59                                               0  r[59]=r[57]*r[58]
+ 112    AggStep             0   59   33  sum                                          0  accum=r[33] step(r[59])
+ 113    If                 29  115    0                                               0  if r[29] goto 115; don't emit group columns if continuing existing group
+ 114    Column              6    0   32                                               0  r[32]=pseudo.column 0
+ 115    Integer             1   29    0                                               0  r[29]=1; indicate data in accumulator
+ 116  SorterNext            5  102    0                                               0
+ 117  Gosub                28  121    0                                               0  ; emit row for final group
+ 118  Goto                  0  238    0                                               0  ; group by finished
+ 119  Integer               1   30    0                                               0  r[30]=1
+ 120  Return               28    0    0                                               0
+ 121  IfPos                29  123    0                                               0  r[29]>0 -> r[29]-=0, goto 123; output group by row subroutine start
+ 122  Return               28    0    0                                               0
+ 123  AggFinal              0   33    0  sum                                          0  accum=r[33]
+ 124  Once                228    0    0                                               0  goto 228
+ 125  BeginSubrtn          60    0    0                                               0  r[60]=NULL
+ 126  Null                  0    1    0                                               0  r[1]=NULL
+ 127  OpenEphemeral         9    1    0                                               0  cursor=9 is_table=true
+ 128  OpenRead             10    5    0  k(7,B,B,B,B,B,B,B)                           0  table=supplier, root=5, iDb=0
+ 129  OpenRead             11    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
+ 130  Once                144    0    0                                               0  goto 144
+ 131  OpenRead             12    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
+ 132  Rewind               12  143    0                                               0  Rewind table nation
+ 133    Column             12    1   70                                               0  r[70]=nation.N_NAME
+ 134    String8             0   71    0  ARGENTINA                                    0  r[71]='ARGENTINA'
+ 135    Ne                 70   71  142  Binary                                       0  if r[70]!=r[71] goto 142
+ 136    RowId              12   68    0                                               0  r[68]=nation.rowid
+ 137    Affinity           68    1    0                                               0  r[68..69] = C
+ 138    RowId              12   72    0                                               0  r[72]=nation.rowid
+ 139    Column             12    1   73                                               0  r[73]=nation.N_NAME
+ 140    HashBuild          12   68    1  r=[7] budget=67108864 payload=r[72]..r[73]   0
+ 141    FilterAdd          12   68    1                                               0  bloom_filter_add(r[68..69])
+ 142  Next                 12  133    0                                               0
+ 143  HashBuildFinalize     7    0    0                                               0
+ 144  HashProbeInit         7    0    0                                               0
+ 145  Rewind               10  168    0                                               0  Rewind table supplier
+ 146    Column             10    3   74                                               0  r[74]=supplier.S_NATIONKEY
+ 147    Affinity           74    1    0                                               0  r[74..75] = C
+ 148    Filter             12  167   74                                               1  if !bloom_filter(r[74..75]) goto 167
+ 149    RowId              10   77    0                                               0  r[77]=supplier.rowid
+ 150    Integer             0   78    0                                               0  r[78]=0
+ 151    HashProbe           7   74    1  r[79]=167 payload=r[75]..r[76]               0
+ 152    Column             10    3   81                                               0  r[81]=supplier.S_NATIONKEY
+ 153    Ne                 81   75  164  Binary                                       0  if r[81]!=r[75] goto 164
+ 154    RowId              10   61    0                                               0  r[61]=supplier.rowid
+ 155    RowId              10   62    0                                               0  r[62]=supplier.rowid
+ 156    Column             10    3   63                                               0  r[63]=supplier.S_NATIONKEY
+ 157    RowId              10   64    0                                               0  r[64]=supplier.rowid
+ 158    Copy               75   65    0                                               0  r[65]=r[75]
+ 159    Copy               76   66    0                                               0  r[66]=r[76]
+ 160    Copy               79   67    0                                               0  r[67]=r[79]
+ 161    MakeRecord         61    7   82                                               0  r[82]=mkrec(r[61..67]); for hash_build_input_t9
+ 162    NewRowid            9   83    0                                               0  r[83]=rowid
+ 163    Insert              9   82   83  hash_build_input_t9                          4  intkey=r[83] data=r[82]
+ 164    IfPos              78  175    0                                               0  r[78]>0 -> r[78]-=0, goto 175
+ 165    HashNext            7   79  167   payload=r[75]..r[76]                        0
+ 166    Goto                0  152    0                                               0
+ 167  Next                 10  146    0                                               0
+ 168  HashGraceInit         7    0  180                                               0  hash_table_id=7
+ 169  Integer               1   78    0                                               0  r[78]=1
+ 170  HashGraceLoadPart     7    0  179                                               0  hash_table_id=7
+ 171  HashGraceNextProbe    7   74  177                                               0  hash_table_id=7 keys=r[74]..r[74] probe_rowid_dest=r[77]
+ 172  SeekRowid            10   77  171                                               0  if (r[77]!=cursor 10 for table supplier.rowid) goto 171
+ 173  HashProbe             7   74    1  r[79]=171 payload=r[75]..r[76]               0
+ 174  Goto                  0  152    0                                               0
+ 175  HashNext              7   79  171   payload=r[75]..r[76]                        0
+ 176  Goto                  0  152    0                                               0
+ 177  HashGraceAdvPart      7    0  179                                               0  hash_table_id=7
+ 178  Goto                  0  170    0                                               0
+ 179  Integer               0   78    0                                               0  r[78]=0
+ 180  Null                  0   85    0                                               0  r[85]=NULL
+ 181  Integer               1   86    0                                               0  r[86]=1; LIMIT counter
+ 182  IfNot                86  227    0                                               0  if !r[86] goto 227
+ 183  OpenRead             13    6    0  k(6,B,B,B,B,B)                               0  table=partsupp, root=6, iDb=0
+ 184  OpenRead             11    2    0  k(4,B,B,B,B)                                 0  table=nation, root=2, iDb=0
+ 185  Once                194    0    0                                               0  goto 194
+ 186  Rewind                9  193    0                                               0  Rewind  ephemeral(hash_build_input_t9)
+ 187    Column              9    0   87                                               0  r[87]=ephemeral(hash_build_input_t9).key_0
+ 188    Affinity           87    1    0                                               0  r[87..88] = C
+ 189    ColumnRange         9    1   88  6                                            0  r[88..93]=ephemeral(hash_build_input_t9).payload_0..payload_5
+ 190    HashBuild           9   87    1  r=[6] budget=67108864 payload=r[88]..r[93]   0
+ 191    FilterAdd           9   87    1                                               0  bloom_filter_add(r[87..88])
+ 192  Next                  9  187    0                                               0
+ 193  HashBuildFinalize     6    0    0                                               0
+ 194  HashProbeInit         6    0    0                                               0
+ 195  Rewind               13  210    0                                               0  Rewind table partsupp
+ 196    Column             13    1   94                                               0  r[94]=partsupp.PS_SUPPKEY
+ 197    Affinity           94    1    0                                               0  r[94..95] = C
+ 198    Filter              9  209   94                                               1  if !bloom_filter(r[94..95]) goto 209
+ 199    RowId              13  101    0                                               0  r[101]=partsupp.rowid
+ 200    Integer             0  102    0                                               0  r[102]=0
+ 201    HashProbe           6   94    1  r[103]=209 payload=r[95]..r[100]             0
+ 202    Column             13    3  105                                               0  r[105]=partsupp.PS_SUPPLYCOST
+ 203    Column             13    2  106                                               0  r[106]=partsupp.PS_AVAILQTY
+ 204    Multiply          105  106  104                                               0  r[104]=r[105]*r[106]
+ 205    AggStep             0  104   85  sum                                          0  accum=r[85] step(r[104])
+ 206    IfPos             102  217    0                                               0  r[102]>0 -> r[102]-=0, goto 217
+ 207    HashNext            6  103  209   payload=r[95]..r[100]                       0
+ 208    Goto                0  202    0                                               0
+ 209  Next                 13  196    0                                               0
+ 210  HashGraceInit         6    0  222                                               0  hash_table_id=6
+ 211  Integer               1  102    0                                               0  r[102]=1
+ 212  HashGraceLoadPart     6    0  221                                               0  hash_table_id=6
+ 213  HashGraceNextProbe    6   94  219                                               0  hash_table_id=6 keys=r[94]..r[94] probe_rowid_dest=r[101]
+ 214  SeekRowid            13  101  213                                               0  if (r[101]!=cursor 13 for table partsupp.rowid) goto 213
+ 215  HashProbe             6   94    1  r[103]=213 payload=r[95]..r[100]             0
+ 216  Goto                  0  202    0                                               0
+ 217  HashNext              6  103  213   payload=r[95]..r[100]                       0
+ 218  Goto                  0  202    0                                               0
+ 219  HashGraceAdvPart      6    0  221                                               0  hash_table_id=6
+ 220  Goto                  0  212    0                                               0
+ 221  Integer               0  102    0                                               0  r[102]=0
+ 222  AggFinal              0   85    0  sum                                          0  accum=r[85]
+ 223  Real                  0  107    0  0.0001                                       0  r[107]=0.0001
+ 224  Multiply             85  107   84                                               0  r[84]=r[85]*r[107]
+ 225  Copy                 84    1    0                                               0  r[1]=r[84]
+ 226  DecrJumpZero         86  227    0                                               0  if (--r[86]==0) goto 227
+ 227  Return               60    0    1                                               0
+ 228  Copy                  1  109    0                                               0  r[109]=r[1]
+ 229  Le                   33  109  122  Binary                                       0  if r[33]<=r[109] goto 122
+ 230  Copy                 33  110    0                                               0  r[110]=r[33]
+ 231  Copy                 32  111    0                                               0  r[111]=r[32]
+ 232  MakeRecord          110    2   27                                               0  r[27]=mkrec(r[110..111])
+ 233  SorterInsert          4   27    0  0                                            0  key=r[27]
+ 234  Return               28    0    0                                               0
+ 235  Null                  0   32   33                                               0  r[32..33]=NULL; clear accumulator subroutine start
+ 236  Integer               0   29    0                                               0  r[29]=0
+ 237  Return               38    0    0                                               0
+ 238  OpenPseudo           15   27    2                                               0  2 columns in r[27]
+ 239  SorterSort            4  245    0                                               0
+ 240    SorterData          4   27   15                                               0  r[27]=data
+ 241    Column             15    1   25                                               0  r[25]=pseudo.column 1
+ 242    Column             15    0   26                                               0  r[26]=pseudo.column 0
+ 243    ResultRow          25    2    0                                               0  output=r[25..26]
+ 244  SorterNext            4  240    0                                               0
+ 245  Halt                  0    0    0                                               0
+ 246  Transaction           0    1    8                                               0  iDb=0 tx_mode=Read
+ 247  String8               0   12    0  ARGENTINA                                    0  r[12]='ARGENTINA'
+ 248  Goto                  0    1    0                                               0
