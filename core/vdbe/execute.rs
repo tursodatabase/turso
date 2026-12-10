@@ -16861,7 +16861,19 @@ pub fn op_integrity_check(
             }
             // As in SQLite, the freelist count and the header fields are checked when
             // the freelist walk ends, before the first b-tree.
-            let walking_freelist = freelist_trunk_page > 0 && check_freelist;
+            let mut walking_freelist = freelist_trunk_page > 0 && check_freelist;
+            // As in SQLite's checkRef, a trunk page past the end of the file is
+            // reported and not read.
+            if walking_freelist && freelist_trunk_page as usize > db_size as usize {
+                crate::with_btree_allocation_site!(
+                    IntegrityCheck,
+                    errors.try_push(IntegrityCheckError::FreelistPointerOutOfRange {
+                        page_id: 1,
+                        pointer: i64::from(freelist_trunk_page),
+                    })
+                )?;
+                walking_freelist = false;
+            }
             if walking_freelist {
                 integrity_check_state.start(
                     freelist_trunk_page as i64,

@@ -1585,6 +1585,26 @@ fn test_integrity_check_incremental_vacuum_without_autovacuum() {
     assert_eq!(turso, sqlite);
 }
 
+/// A first freelist trunk page in the header (offset 32) past the end of the file
+/// is reported as SQLite does, and is not read.
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_integrity_check_freelist_trunk_page_past_end_of_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("test.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    drop(conn);
+
+    let (sqlite, turso) =
+        integrity_check_after_header_writes(&path, &[(32, 100), (36, 1)], "integrity_check");
+    assert_eq!(
+        sqlite,
+        vec!["*** in database main ***\nFreelist: invalid page number 100"]
+    );
+    assert_eq!(turso, sqlite);
+}
+
 /// SQLite walks the freelist before it checks the header fields, so a freelist
 /// error comes first, also when the error limit lets only one error through.
 #[cfg(not(feature = "checksum"))]
