@@ -396,6 +396,27 @@ property RollbackHidden (scripts : List (List Tx)) (pages errs ckpts : Nat) (rea
     ∀ (n : Nat) (h : n < s.wal.length), n < s.maxFrame.val → s.wal[n].val ≠ t.id
     s.wal.length < 2^32 → ∃ S : List Tx, recover s = dbAfter pages S ∧ t ∉ S
 
+/-- Rollback to a savepoint: a transaction writes `spill`, takes a savepoint,
+writes `undone`, rolls back to the savepoint and commits `pages`. The frames of
+the transaction below `maxFrame` hold the pages of `spill` and then of `pages`,
+or there is no such frame (a checkpoint copied them and reset the WAL). So no
+frame below `maxFrame` holds a page of the append run that the rollback drops,
+and a reader that reads up to `maxFrame` or less does not see it. Recovery gives
+the database after the writes `spill ++ pages` of the transactions, and an acked
+transaction is one of them. -/
+property SavepointCommitted (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat)
+    (s : Sys) (t : Tx)
+  requires
+    GoodScripts scripts
+    ((scripts.flatMap id).map fun t => t.pages.length + t.spill.length).sum < 2 ^ 32
+    Reach scripts pages errs ckpts reads s
+    InS scripts t
+    t.undone ≠ []
+  ensures
+    (s.wal.take s.maxFrame.val).filter (fun f => f.val == t.id) = [] ∨
+      ((s.wal.take s.maxFrame.val).filter (fun f => f.val == t.id)).map (·.page) = t.spill ++ t.pages
+    s.wal.length < 2^32 → ∃ S : List Tx, recover s = dbAfter pages S ∧ (t.id ∈ s.acked → t ∈ S)
+
 /-- A witness for `RollbackHidden`: a run reaches a state where a transaction
 rolled back after its spill, no transaction holds the write lock, and a spill
 frame of the transaction is still in the WAL. -/

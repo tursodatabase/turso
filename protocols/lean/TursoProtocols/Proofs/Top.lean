@@ -16,6 +16,7 @@ import TursoProtocols.Proofs.CommitRefines
 import TursoProtocols.Proofs.System.EndToEnd.NoPanicTop
 import TursoProtocols.Proofs.System.EndToEnd.NoPanicNP
 import TursoProtocols.Proofs.System.EndToEnd.NoPanicCk
+import TursoProtocols.Proofs.System.EndToEnd.Savepoint
 
 /-! # The proofs of the properties in `Trusted/Props.lean`
 
