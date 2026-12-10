@@ -2024,12 +2024,22 @@ fn emit_notnulls(
                 .filter(|(column, _)| !column.is_virtual_generated())
                 .map(|(_, reg)| reg)
                 .collect();
-            let all_names: Vec<String> = insertion
+            let mut row_names = insertion
                 .col_mappings
                 .iter()
                 .filter(|m| !m.column.is_virtual_generated())
-                .filter_map(|m| m.column.name.clone())
-                .collect();
+                .filter_map(|m| m.column.name.as_ref())
+                .peekable();
+            // The values are the row when the row has a named column. Only a
+            // dialect that shows them in errors reads their names, below, so
+            // the other dialects keep no copy of the names.
+            let row_col_names = row_names.peek().is_some().then(|| {
+                if resolver.catalog.dialect.constraint_errors_show_values() {
+                    row_names.cloned().collect()
+                } else {
+                    Vec::new()
+                }
+            });
             let col_name = column_mapping
                 .column
                 .name
@@ -2043,7 +2053,7 @@ fn emit_notnulls(
                 table_name: ctx.table.name.as_str().to_string(),
                 column_names: vec![col_name],
                 violation_regs: all_regs,
-                row_col_names: all_names,
+                row_col_names,
                 foreign_key: None,
             };
             // HaltIfNull runs for every row, so jump over the decode of the

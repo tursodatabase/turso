@@ -527,7 +527,11 @@ pub struct ConstraintInfo {
     pub table_name: String,
     pub column_names: Vec<String>,
     pub violation_regs: Vec<usize>,
-    pub row_col_names: Vec<String>,
+    /// `Some` when `violation_regs` hold the values of the whole row, and not
+    /// the values of a key. The list names the columns of these values only
+    /// for a dialect that shows them in errors: only the code that outputs
+    /// these values reads the names.
+    pub row_col_names: Option<Vec<String>>,
     pub foreign_key: Option<crate::ForeignKeyViolation>,
 }
 
@@ -545,7 +549,7 @@ impl ConstraintInfo {
             table_name: table.to_string(),
             column_names: cols,
             violation_regs: regs,
-            row_col_names: vec![],
+            row_col_names: None,
             foreign_key: None,
         }
     }
@@ -563,7 +567,7 @@ impl ConstraintInfo {
             table_name: table.name.key(),
             column_names: index.columns.iter().map(|col| col.name.clone()).collect(),
             violation_regs: regs,
-            row_col_names: vec![],
+            row_col_names: None,
             foreign_key: None,
         }
     }
@@ -576,7 +580,7 @@ impl ConstraintInfo {
             table_name: table.to_string(),
             column_names: vec![col],
             violation_regs: vec![],
-            row_col_names: vec![],
+            row_col_names: None,
             foreign_key: None,
         }
     }
@@ -594,7 +598,7 @@ impl ConstraintInfo {
             table_name: table.to_string(),
             column_names: vec![],
             violation_regs: regs,
-            row_col_names: row_names,
+            row_col_names: (!row_names.is_empty()).then_some(row_names),
             foreign_key: None,
         }
     }
@@ -614,7 +618,7 @@ impl ConstraintInfo {
             table_name: child_table.to_string(),
             column_names: cols,
             violation_regs: regs,
-            row_col_names: vec![],
+            row_col_names: None,
             foreign_key: Some(crate::ForeignKeyViolation::MissingParent { parent_table }),
         }
     }

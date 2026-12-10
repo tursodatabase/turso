@@ -4170,7 +4170,7 @@ fn build_constraint_violation_error(
                 .iter()
                 .map(|&reg| state.registers[reg].get_value().clone())
                 .collect();
-            violation.row_values = !info.row_col_names.is_empty();
+            violation.row_values = info.row_col_names.is_some();
         }
         violation.foreign_key.clone_from(&info.foreign_key);
         violation.existing_row = program.checks_existing_rows;

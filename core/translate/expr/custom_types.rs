@@ -1092,10 +1092,9 @@ pub(crate) fn emit_constraint_values_output(
     if !resolver.catalog.dialect.constraint_errors_show_values() {
         return Ok(());
     }
-    let names = if info.row_col_names.is_empty() {
-        &info.column_names
-    } else {
-        &info.row_col_names
+    let names = match &info.row_col_names {
+        Some(names) if !names.is_empty() => names,
+        _ => &info.column_names,
     };
     for (i, name) in names.iter().enumerate() {
         let Some((_, column)) = table.get_column(name) else {
