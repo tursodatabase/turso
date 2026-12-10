@@ -5471,7 +5471,7 @@ pub type StepResult = vdbe::StepResult;
 /// Each map is in an [Arc], so that a connection shares the maps of the
 /// built-in symbols of its database. A change to a map copies it first, with
 /// [Arc::make_mut], so that the change is visible only to its owner.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SymbolTable {
     pub functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
     /// The functions that typed calls run, by the id the dialect registered
@@ -5517,6 +5517,25 @@ pub fn resolve_ext_path(extpath: &str) -> Result<std::path::PathBuf> {
         })
     } else {
         Ok(path.to_path_buf())
+    }
+}
+
+impl Default for SymbolTable {
+    /// A table with no symbols. Each new table shares the same empty maps, so
+    /// it allocates nothing: a change copies a map first, with
+    /// [Arc::make_mut].
+    fn default() -> Self {
+        static EMPTY: crate::sync::LazyLock<SymbolTable> =
+            crate::sync::LazyLock::new(|| SymbolTable {
+                functions: Arc::default(),
+                functions_by_id: Arc::default(),
+                collations: Arc::default(),
+                vtabs: Arc::default(),
+                vtab_modules: Arc::default(),
+                index_methods: Arc::default(),
+                table_overlays: Arc::default(),
+            });
+        EMPTY.clone()
     }
 }
 
