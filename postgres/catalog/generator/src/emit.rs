@@ -508,7 +508,7 @@ declare unique index pg_namespace_oid_index 2685 on pg_namespace using btree(oid
         emit_catalog(&mut code, &catalogs[0]).unwrap();
         assert!(code.contains(
             "pub const CREATE_SQL: &'static str = \"CREATE TABLE pg_namespace(oid INTEGER PRIMARY KEY, \
-             nspname name NOT NULL, nspacl TEXT)\";"
+             nspname name NOT NULL, nspacl TEXT) STRICT\";"
         ));
         assert!(code.contains("pub const INDEX_SQL: &'static [&'static str] = &[];"));
     }

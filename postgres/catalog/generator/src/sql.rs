@@ -41,7 +41,13 @@ impl TableSql {
                 format!("{} {column_type} NOT NULL", field.name)
             });
         }
-        let create_sql = format!("CREATE TABLE {}({})", catalog.name, columns.join(", "));
+        // The table is STRICT, so that each column has the type that it
+        // names and holds the values that the type stores.
+        let create_sql = format!(
+            "CREATE TABLE {}({}) STRICT",
+            catalog.name,
+            columns.join(", ")
+        );
 
         let mut index_sql = Vec::with_capacity(catalog.indexes.len());
         for index in &catalog.indexes {
@@ -77,8 +83,7 @@ impl TableSql {
 /// name in PostgreSQL. Any other type has a SQLite type that holds the
 /// value as the built-in rows write it.
 ///
-/// An array is TEXT, because core has arrays only in STRICT tables, and the
-/// stored table of a catalog is not STRICT.
+/// An array has the column type of its element and `[]`.
 fn column_type(bki_type: &str) -> Option<&'static str> {
     Some(match bki_type {
         // FIXME(registered-types): The frontend registers `oid`, but a
@@ -99,11 +104,17 @@ fn column_type(bki_type: &str) -> Option<&'static str> {
         "int2vector" => "int2vector",
         "oidvector" => "oidvector",
         // FIXME(registered-types): The frontend does not register these
-        // types, or has no array of them in a table that is not STRICT.
-        // Each one gets its name here when the frontend has it.
+        // types. Each one gets its name here when the frontend has it.
         "regproc" | "xid" => "INTEGER",
         "pg_node_tree" => "TEXT",
-        "_oid" | "_int2" | "_float4" | "_char" | "_text" | "_aclitem" => "TEXT",
+        // An oid is an INTEGER, as above.
+        "_oid" => "INTEGER[]",
+        "_int2" => "int2[]",
+        "_float4" => "float4[]",
+        "_char" => "\"char\"[]",
+        "_text" => "text[]",
+        // An array of a type that the frontend does not register.
+        "_aclitem" => "TEXT",
         "timestamptz" | "pg_lsn" | "anyarray" | "_pg_statistic" | "pg_ndistinct"
         | "pg_dependencies" | "pg_mcv_list" => "TEXT",
         "bytea" => "BLOB",
@@ -147,7 +158,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
             sql.create_sql,
             "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
              casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, castcontext \"char\" NOT NULL, \
-             castmethod \"char\" NOT NULL)"
+             castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
             sql.index_sql,
@@ -182,7 +193,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
             sql.create_sql,
             "CREATE TABLE pg_proc(oid INTEGER NOT NULL, proname name NOT NULL, \
              procost float4 NOT NULL, prosecdef bool NOT NULL, proargtypes oidvector NOT NULL, \
-             proargnames TEXT, proargdefaults TEXT, probin text)"
+             proargnames text[], proargdefaults TEXT, probin text) STRICT"
         );
         assert!(sql.index_sql.is_empty());
     }
@@ -217,11 +228,11 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
             ("pg_node_tree", "TEXT"),
             ("oidvector", "oidvector"),
             ("int2vector", "int2vector"),
-            ("_oid", "TEXT"),
-            ("_int2", "TEXT"),
-            ("_float4", "TEXT"),
-            ("_char", "TEXT"),
-            ("_text", "TEXT"),
+            ("_oid", "INTEGER[]"),
+            ("_int2", "int2[]"),
+            ("_float4", "float4[]"),
+            ("_char", "\"char\"[]"),
+            ("_text", "text[]"),
             ("_aclitem", "TEXT"),
             ("timestamptz", "TEXT"),
             ("pg_lsn", "TEXT"),

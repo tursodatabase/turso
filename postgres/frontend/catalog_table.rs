@@ -60,6 +60,7 @@ use turso_pg_catalog::{
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 use turso_sqlite::SqliteDialect;
 
+use crate::casts::CastType;
 use crate::catalog_writer::CatalogWriter;
 use crate::error::sqlstate_error;
 use crate::schema_init::TableInit;
@@ -154,11 +155,8 @@ pub(crate) struct Catalog {
     /// The catalog as core reads its `CREATE TABLE`: its name, its columns
     /// and its rowid.
     table: BTreeTable,
-    /// For each column, the INPUT of its type when the type does not store
-    /// text. The built-in rows and the stored table hold a value of such a
-    /// type as PostgreSQL prints it, and the overlay gives the value that
-    /// the type stores.
-    inputs: Vec<Option<TextInput>>,
+    /// For each column, how the overlay reads a value of a built-in row.
+    readers: Vec<BuiltinReader>,
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
@@ -192,11 +190,7 @@ impl Catalog {
             "{} has a type for each column",
             C::NAME
         );
-        let inputs = table
-            .columns()
-            .iter()
-            .map(|column| crate::pg_type::input_of_type_that_stores_no_text(&column.ty_str))
-            .collect();
+        let readers = table.columns().iter().map(BuiltinReader::of).collect();
         let key = C::ROWS.key_columns();
         assert!(
             (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
@@ -235,7 +229,7 @@ impl Catalog {
             .collect();
         let mut catalog = Self {
             table,
-            inputs,
+            readers,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
             object,
@@ -326,19 +320,6 @@ impl Catalog {
     /// before it gets here.
     pub(crate) fn insert_statements(&self, row: &[Value]) -> Result<Vec<String>> {
         assert_eq!(row.len(), self.column_count(), "a row of {}", self.name());
-        // The stored table is not STRICT, so an INSERT statement gives a
-        // value the affinity of the declared type of its column. A column
-        // such as `name` has the affinity NUMERIC, which makes the text
-        // `12` a number. Only `text` is known to keep a text here. Bytecode
-        // of a `CatalogWriter` writes a row with a text in another column.
-        for (value, column) in row.iter().zip(self.table.columns()) {
-            assert!(
-                !matches!(value, Value::Text(_)) || column.ty_str.eq_ignore_ascii_case("text"),
-                "an INSERT statement changes a text in the column {:?} of {}",
-                column.name,
-                self.name()
-            );
-        }
         let key = self.key_values(row)?;
         let mut statements = self.tombstone_statements(&key)?;
         let values: Vec<String> = row
@@ -455,13 +436,11 @@ impl Catalog {
         )
     }
 
-    /// Changes the values of `row`, as the built-in rows and the stored
-    /// table hold them, to the values that the types of the overlay store.
-    fn convert_row(&self, row: &mut [Value]) -> Result<()> {
-        for (value, input) in row.iter_mut().zip(&self.inputs) {
-            if let (Value::Text(text), Some(input)) = (&*value, input) {
-                *value = input(None, text.as_str())?;
-            }
+    /// Changes the values of `row`, a built-in row, to the values that the
+    /// types of the columns store.
+    fn convert_row(&self, connection: &Arc<Connection>, row: &mut [Value]) -> Result<()> {
+        for (value, reader) in row.iter_mut().zip(&self.readers) {
+            reader.read(connection, value)?;
         }
         Ok(())
     }
@@ -480,6 +459,55 @@ impl Catalog {
                 })
             })
             .collect()
+    }
+}
+
+/// How the overlay reads a value of a column of a built-in row. A built-in
+/// row holds a value as PostgreSQL prints it, and the overlay gives the
+/// value that the type of the column stores, as the stored table holds it.
+#[derive(Clone, Copy)]
+enum BuiltinReader {
+    /// The type stores the value as the row holds it.
+    AsHeld,
+    /// The INPUT of the type reads the text of the value.
+    Input(TextInput),
+    /// The column is an array of this type. A cast from text to the array
+    /// reads the text of the value.
+    Array(CastType),
+}
+
+impl BuiltinReader {
+    fn of(column: &Column) -> Self {
+        if column.is_array() {
+            let element = crate::catalog::pg_type_oid(&column.ty_str)
+                .and_then(crate::catalog::pg_type_name)
+                .and_then(CastType::from_name)
+                .unwrap_or_else(|| panic!("no cast gives an array of {}", column.ty_str));
+            return Self::Array(element);
+        }
+        match crate::pg_type::input_of_type_that_stores_no_text(&column.ty_str) {
+            Some(input) => Self::Input(input),
+            None => Self::AsHeld,
+        }
+    }
+
+    /// Changes `value` of a built-in row to the value that the type stores.
+    fn read(self, connection: &Arc<Connection>, value: &mut Value) -> Result<()> {
+        let Value::Text(text) = &*value else {
+            return Ok(());
+        };
+        *value = match self {
+            Self::AsHeld => return Ok(()),
+            Self::Input(input) => input(None, text.as_str())?,
+            Self::Array(element) => crate::cast_planning::convert_array(
+                connection,
+                value,
+                CastType::Text,
+                element,
+                None,
+            )?,
+        };
+        Ok(())
     }
 }
 
@@ -542,11 +570,14 @@ impl VirtualTableModule for CatalogVTab {
 
     /// The `CREATE TABLE` statement of the overlay: the columns of the
     /// stored table and the column `tableoid` after them. The overlay is
-    /// STRICT, so that its columns have the types that they name.
+    /// STRICT, as the stored table is, so that its columns have the types
+    /// that they name.
     fn schema(&self, _args: &[Value]) -> Result<String> {
-        let mut create_sql = self.0.table.to_sql();
-        create_sql.truncate(create_sql.len() - 1);
-        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN) STRICT"))
+        let create_sql = self.0.table.to_sql();
+        let columns = create_sql
+            .strip_suffix(") STRICT")
+            .expect("the stored table of a catalog is STRICT");
+        Ok(format!("{columns}, tableoid INTEGER HIDDEN) STRICT"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -879,7 +910,7 @@ impl CatalogCursor {
         if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
             self.row.clear();
             self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
-            self.catalog.convert_row(&mut self.row)?;
+            self.catalog.convert_row(&self.conn, &mut self.row)?;
             self.current = Current::Builtin(index);
             return Ok(IOResult::Done(true));
         }
@@ -904,7 +935,6 @@ impl CatalogCursor {
                             self.catalog.name()
                         ))
                     })?;
-                self.catalog.convert_row(&mut values)?;
                 self.row = values;
                 self.current = Current::Stored(rowid);
                 Ok(IOResult::Done(true))
@@ -974,6 +1004,18 @@ mod tests {
     use super::*;
     use turso_pg_catalog::PgCollation;
 
+    fn connection() -> crate::PgConnection {
+        let (io, db) = crate::open_database(
+            ":memory:",
+            None,
+            turso_core::OpenFlags::default(),
+            turso_core::DatabaseOpts::new(),
+        )
+        .unwrap();
+        drop(io);
+        crate::PgConnection::connect(&db).unwrap()
+    }
+
     #[test]
     fn the_stored_table_has_the_name_the_columns_and_the_indexes_of_the_catalog() {
         let description = Catalog::of::<PgDescription>();
@@ -983,7 +1025,7 @@ mod tests {
             [
                 "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
                  classoid INTEGER NOT NULL, objsubid int4 NOT NULL, \
-                 description text NOT NULL)",
+                 description text NOT NULL) STRICT",
                 "CREATE UNIQUE INDEX pg_description_o_c_o_index \
                  ON pg_description (objoid, classoid, objsubid)",
             ]
@@ -1045,7 +1087,10 @@ mod tests {
             Value::from_text("i"),
             Value::from_text("{postgres=r/postgres}"),
         ];
-        catalog::<PgInitPrivs>().convert_row(&mut row).unwrap();
+        let connection = connection();
+        catalog::<PgInitPrivs>()
+            .convert_row(connection.inner(), &mut row)
+            .unwrap();
         assert_eq!(row[3], Value::from_i64(i64::from(b'i')));
         assert_eq!(row[4], Value::from_text("{postgres=r/postgres}"));
 
@@ -1054,8 +1099,55 @@ mod tests {
         let indkey = index.columns().iter().position(|c| *c == "indkey").unwrap();
         let mut row = vec![Value::Null; index.column_count()];
         row[indkey] = Value::from_text("1 3");
-        index.convert_row(&mut row).unwrap();
+        index.convert_row(connection.inner(), &mut row).unwrap();
         assert_eq!(row[indkey], crate::pg_type::int2vector_value(&[1, 3]));
+    }
+
+    /// The overlay gives an array of a built-in row as core stores it,
+    /// with each element as the type of the elements stores it.
+    #[test]
+    fn the_overlay_gives_the_arrays_that_core_stores() {
+        let elements = |value: &Value| match value {
+            Value::Blob(blob) => turso_core::ArrayValue::decode(blob).unwrap().elements,
+            other => panic!("{other:?} is not a stored array"),
+        };
+        let connection = connection();
+        let proc = Catalog::of::<turso_pg_catalog::PgProc>();
+        let column = |name| proc.columns().iter().position(|c| *c == name).unwrap();
+        let mut converted = 0;
+        for index in 0..proc.rows.len() {
+            let mut row = Vec::new();
+            proc.rows.row(index, &mut ValueRow(&mut row));
+            proc.convert_row(connection.inner(), &mut row).unwrap();
+            for name in [
+                "proallargtypes",
+                "protrftypes",
+                "proargmodes",
+                "proargnames",
+            ] {
+                let value = &row[column(name)];
+                assert!(matches!(value, Value::Null | Value::Blob(_)), "{name}");
+            }
+            let modes = &row[column("proargmodes")];
+            if *modes == Value::Null {
+                continue;
+            }
+            converted += 1;
+            if let types @ Value::Blob(_) = &row[column("proallargtypes")] {
+                assert_eq!(elements(types).len(), elements(modes).len());
+                assert!(elements(types).iter().all(|oid| oid.as_int().is_some()));
+            }
+            let mode = |byte: u8| Value::from_i64(i64::from(byte));
+            assert!(elements(modes)
+                .iter()
+                .all(|m| [b'i', b'o', b'b', b'v', b't'].map(mode).contains(m)));
+            if let names @ Value::Blob(_) = &row[column("proargnames")] {
+                assert!(elements(names)
+                    .iter()
+                    .all(|name| matches!(name, Value::Text(_))));
+            }
+        }
+        assert!(converted > 100, "{converted} rows have argument modes");
     }
 
     #[test]
