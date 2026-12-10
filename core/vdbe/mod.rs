@@ -2483,7 +2483,7 @@ impl ExplainState {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct PreparedProgram {
     pub max_registers: usize,
     pub insns: Vec<Insn>,
@@ -2509,7 +2509,7 @@ pub struct PreparedProgram {
     /// Whether the statement needs to be wrapped in a statement subtransaction
     /// when run as part of an interactive (non-autocommit) transaction.
     /// See `crate::vdbe::builder::ProgramBuilder::is_multi_write` and [crate::vdbe::builder::ProgramBuilder::may_abort] for more details.
-    pub needs_stmt_subtransactions: Arc<AtomicBool>,
+    pub needs_stmt_subtransactions: AtomicBool,
     /// Whether the statement may write more than one row; see
     /// `crate::vdbe::builder::ProgramBuilder::is_multi_write`.
     pub is_multi_write: bool,
