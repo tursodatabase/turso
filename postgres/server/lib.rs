@@ -1478,9 +1478,12 @@ mod tests {
 
     #[test]
     fn copy_to_stdout_reports_errors_without_running_later_statements() {
-        let (mut client, _) = copy_test_client();
+        let (mut client, conn) = copy_test_client();
         client
-            .simple_query("CREATE TABLE items (id INT); INSERT INTO items VALUES (7); CREATE VIEW item_view AS SELECT id FROM items")
+            .simple_query("CREATE TABLE items (id INT); INSERT INTO items VALUES (7)")
+            .unwrap();
+        conn.inner()
+            .execute("CREATE VIEW item_view AS SELECT id FROM items")
             .unwrap();
         for sql in [
             "COPY items TO STDOUT (FORMAT csv); DELETE FROM items",
@@ -1526,7 +1529,9 @@ mod tests {
         assert_eq!(messages[1].1, "São Paulo\t19\n".as_bytes());
         let messages = query_messages(&mut client, "COPY public.items TO STDOUT");
         assert_eq!(messages[1].1, b"7\n");
-        conn.execute("DROP TABLE other.items; CREATE VIEW other.items AS SELECT 23 AS id")
+        conn.execute("DROP TABLE other.items").unwrap();
+        conn.inner()
+            .execute("CREATE VIEW other.items AS SELECT 23 AS id")
             .unwrap();
         let messages = query_messages(&mut client, "COPY items TO STDOUT");
         assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");

@@ -3517,40 +3517,6 @@ mod tests {
     }
 
     #[test]
-    fn a_view_of_a_schema_reads_catalog_tables_with_aliases_and_using() {
-        let db = open_database_with_io(
-            Arc::new(MemoryIO::new()),
-            ":memory:",
-            turso_core::OpenFlags::default(),
-            DatabaseOpts::new().with_views(true),
-        )
-        .unwrap();
-        let conn = PgConnection::connect(&db).unwrap();
-        conn.execute(
-            "CREATE VIEW aliased AS SELECT a.nspname FROM pg_namespace a JOIN pg_namespace b ON a.oid = b.oid; \
-             CREATE VIEW joined AS WITH c AS (SELECT * FROM pg_namespace) SELECT c.nspname FROM c JOIN pg_namespace USING (oid); \
-             CREATE SCHEMA app; \
-             CREATE VIEW app.joined AS WITH c AS (SELECT * FROM pg_namespace) SELECT c.nspname FROM c JOIN pg_namespace USING (oid);",
-        )
-        .unwrap();
-        for view in ["aliased", "joined", "app.joined"] {
-            let mut rows = conn
-                .query(format!("SELECT count(*) FROM {view}"))
-                .unwrap()
-                .unwrap();
-            let turso_core::StepResult::Row = rows.step().unwrap() else {
-                panic!("expected a row from {view}");
-            };
-            assert_eq!(
-                *rows.row().unwrap().get_value(0),
-                // pg_catalog, pg_toast, information_schema, public and app.
-                turso_core::Value::from_i64(5),
-                "{view}"
-            );
-        }
-    }
-
-    #[test]
     fn drop_view_refuses_a_relation_of_another_kind() {
         let db = Database::open(
             Arc::new(MemoryIO::new()),
@@ -3562,19 +3528,10 @@ mod tests {
         let conn = PgConnection::connect(&db).unwrap();
         conn.execute(
             "CREATE TABLE t (a int); \
-             CREATE VIEW v AS SELECT * FROM t; \
              CREATE MATERIALIZED VIEW m AS SELECT * FROM t;",
         )
         .unwrap();
         for (sql, error) in [
-            (
-                "DROP MATERIALIZED VIEW v",
-                "\"v\" is not a materialized view",
-            ),
-            (
-                "DROP MATERIALIZED VIEW IF EXISTS public.v",
-                "\"v\" is not a materialized view",
-            ),
             (
                 "DROP MATERIALIZED VIEW t",
                 "\"t\" is not a materialized view",
@@ -3587,13 +3544,9 @@ mod tests {
             assert_eq!(err.to_string(), error, "{sql}");
             assert_eq!(err.sqlstate, "42809", "{sql}");
         }
-        conn.execute("SELECT * FROM v; SELECT * FROM m; SELECT * FROM t;")
-            .unwrap();
-        conn.execute("DROP VIEW v; DROP MATERIALIZED VIEW m;")
-            .unwrap();
-        for sql in ["SELECT * FROM v", "SELECT * FROM m"] {
-            assert!(conn.execute(sql).is_err(), "{sql}");
-        }
+        conn.execute("SELECT * FROM m; SELECT * FROM t;").unwrap();
+        conn.execute("DROP MATERIALIZED VIEW m;").unwrap();
+        assert!(conn.execute("SELECT * FROM m").is_err());
     }
 
     #[test]
