@@ -268,9 +268,6 @@ fn keep_to_what_tursopg_handles(policy: &mut Policy) {
     select.compound_probability = 0.0;
     select.having_probability = 0.0;
     select.subquery_where_probability = 0.0;
-    // When several source rows match a target row, PostgreSQL updates it
-    // from any one of them, so the engines may differ without a bug.
-    policy.update_config.from_probability = 0.0;
 }
 
 /// Trait abstracting SQL generation backends.
@@ -441,8 +438,14 @@ impl SqlGenBackend {
         // in a different order. Both results are allowed, but the final tables
         // do not match.
         policy.update_config.or_ignore_probability = 0.0;
-        // Boost UPDATE FROM coverage
-        policy.update_config.from_probability = 0.4;
+        // Boost UPDATE FROM coverage in SQLite. In PostgreSQL, when several
+        // source rows match a target row, the row is updated from any one of
+        // them, and no NOT INDEXED fixes which (see below), so the engines
+        // may differ without a bug.
+        policy.update_config.from_probability = match dialect {
+            Dialect::Sqlite => 0.4,
+            Dialect::Postgres => 0.0,
+        };
         policy.update_config.returning_probability = 0.2;
         // An UPDATE ... FROM whose source matches a target row several times
         // uses one of them, chosen by scan order. For a single source table the
@@ -945,6 +948,51 @@ mod tests {
         // the tables after it.
         assert!(drop_table(true).mutates_data);
         assert!(!drop_table(false).mutates_data);
+    }
+
+    #[test]
+    fn postgres_updates_have_no_from_clause() {
+        use sql_gen::ast::Stmt;
+        use sql_gen::generate::stmt::generate_update;
+        use sql_gen::{ColumnDef, Context, DataType, Full, Schema, SqlGen, Table};
+        let table = |name: &str| {
+            Table::new(
+                name,
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("v", DataType::Integer),
+                ],
+            )
+        };
+        let schema = Schema {
+            tables: vec![table("s"), table("t")],
+            ..Default::default()
+        };
+        for profile in [
+            WeightProfile::Balanced,
+            WeightProfile::Writes,
+            WeightProfile::ForeignKeys,
+        ] {
+            let options = SqlGenOptions {
+                profile,
+                foreign_keys: profile.requires_foreign_keys(),
+                dialect: Dialect::Postgres,
+                ..SqlGenOptions::default()
+            };
+            let policy = SqlGenBackend::new_with_options(1, options).policy;
+            let generator: SqlGen<Full> = SqlGen::new(schema.clone(), policy);
+            let mut updates = 0;
+            for seed in 0..200 {
+                let mut ctx = Context::new_with_seed(seed);
+                // When several rows of a FROM clause match a target row,
+                // PostgreSQL updates it from any one of them.
+                if let Ok(Stmt::Update(update)) = generate_update(&generator, &mut ctx) {
+                    assert!(update.from.is_none(), "{profile:?}: {update}");
+                    updates += 1;
+                }
+            }
+            assert!(updates > 150, "{profile:?}: only {updates} UPDATEs");
+        }
     }
 
     #[test]
