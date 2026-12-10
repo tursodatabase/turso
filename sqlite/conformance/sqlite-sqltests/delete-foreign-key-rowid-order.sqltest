@@ -37,3 +37,72 @@ test delete-deferred-restrict-self-reference-fails-when-parent-has-lower-rowid {
 expect error {
     FOREIGN KEY constraint failed
 }
+
+# INDEXED BY makes the scan go in the order of the index, so these tests do not
+# depend on the plan that the cost model picks.
+test delete-indexed-by-restrict-self-reference-fails-when-parent-has-lower-rowid {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER, r INTEGER REFERENCES t(u) ON DELETE RESTRICT);
+    CREATE UNIQUE INDEX t_u ON t(u);
+    INSERT INTO t VALUES (1, 3, NULL), (8, 2, 3);
+    DELETE FROM t INDEXED BY t_u WHERE u > 0;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test delete-indexed-by-restrict-self-reference-passes-when-child-has-lower-rowid {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER, r INTEGER REFERENCES t(u) ON DELETE RESTRICT);
+    CREATE UNIQUE INDEX t_u ON t(u);
+    INSERT INTO t VALUES (1, 3, 2), (8, 2, NULL);
+    DELETE FROM t INDEXED BY t_u WHERE u > 0;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+# The DELETE that an ON DELETE CASCADE action runs on the child table also
+# deletes the rows in rowid order, not in the order of the index on (pid, x).
+test delete-cascade-into-restrict-self-reference-fails-when-parent-has-lower-rowid {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE CASCADE, x INTEGER, u INTEGER UNIQUE, r INTEGER REFERENCES c(u) ON DELETE RESTRICT);
+    CREATE INDEX c_pid_x ON c(pid, x);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1, 2, 3, NULL), (8, 1, 1, 2, 3);
+    DELETE FROM p;
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+test delete-cascade-into-restrict-self-reference-passes-when-child-has-lower-rowid {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    CREATE TABLE c(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE CASCADE, x INTEGER, u INTEGER UNIQUE, r INTEGER REFERENCES c(u) ON DELETE RESTRICT);
+    CREATE INDEX c_pid_x ON c(pid, x);
+    INSERT INTO p VALUES (1);
+    INSERT INTO c VALUES (1, 1, 2, 3, 2), (8, 1, 1, 2, NULL);
+    DELETE FROM p;
+    SELECT count(*) FROM c;
+}
+expect {
+    0
+}
+
+# The order is visible also when the table does not reference itself. Because
+# SQLite finds all rowids before it deletes a row, the WHERE clause fails on
+# the second row before RESTRICT fails on the first row.
+test delete-restrict-parent-reports-where-error-before-restrict {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER);
+    CREATE TABLE c(pid INTEGER REFERENCES p(id) ON DELETE RESTRICT);
+    INSERT INTO p VALUES (1, 5), (2, -9223372036854775808);
+    INSERT INTO c VALUES (1);
+    DELETE FROM p WHERE abs(v) > 0;
+}
+expect error {
+    integer overflow
+}
