@@ -9112,6 +9112,18 @@ impl Column {
         }
     }
 
+    /// The generation expression of a virtual generated column, which an index
+    /// column of this column keeps in [IndexColumn::expr]. None for a stored
+    /// generated column, because an index reads its stored value as it reads
+    /// the value of any other column.
+    #[inline]
+    pub fn virtual_generated_expr(&self) -> Option<&Expr> {
+        match &self.generated_type {
+            GeneratedType::Virtual { expr, .. } => Some(expr.as_ref()),
+            GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
+        }
+    }
+
     #[inline]
     pub fn generated_expr_mut(&mut self) -> Option<&mut Expr> {
         match &mut self.generated_type {

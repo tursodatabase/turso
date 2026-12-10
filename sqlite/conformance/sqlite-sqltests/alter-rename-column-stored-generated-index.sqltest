@@ -1,0 +1,49 @@
+@database :memory:
+
+# After RENAME COLUMN, an index of a STORED generated column stays an index
+# of that column, as when the schema is read again. RENAME COLUMN gave the
+# index column the expression of the generated column, so the index looked
+# like an index of an expression and a query on the column scanned the table.
+
+test rename-column-keeps-the-unique-index-of-a-stored-generated-column {
+    CREATE TABLE t (a INT, g INT GENERATED ALWAYS AS (a * 2) STORED UNIQUE);
+    ALTER TABLE t RENAME COLUMN a TO b;
+    EXPLAIN QUERY PLAN SELECT b FROM t WHERE g = 2;
+}
+expect pattern {
+    SEARCH t USING INDEX sqlite_autoindex_t_1 \(g=\?\)
+}
+
+test rename-column-keeps-the-index-of-a-stored-generated-column {
+    CREATE TABLE t (a INT, g INT GENERATED ALWAYS AS (a * 2) STORED);
+    CREATE INDEX i ON t (g);
+    ALTER TABLE t RENAME COLUMN a TO b;
+    EXPLAIN QUERY PLAN SELECT b FROM t WHERE g = 2;
+}
+expect pattern {
+    SEARCH t USING INDEX i \(g=\?\)
+}
+
+test rename-of-a-stored-generated-column-keeps-its-index {
+    CREATE TABLE t (a INT, g INT GENERATED ALWAYS AS (a * 2) STORED);
+    CREATE INDEX i ON t (g);
+    ALTER TABLE t RENAME COLUMN g TO h;
+    EXPLAIN QUERY PLAN SELECT a FROM t WHERE h = 2;
+}
+expect pattern {
+    SEARCH t USING INDEX i \(h=\?\)
+}
+
+@cross-check-integrity
+test rename-column-then-write-a-unique-stored-generated-column {
+    CREATE TABLE t (a INT, g INT GENERATED ALWAYS AS (a * 2) STORED UNIQUE);
+    INSERT INTO t (a) VALUES (1), (2);
+    ALTER TABLE t RENAME COLUMN a TO b;
+    UPDATE t SET b = 3 WHERE g = 2;
+    INSERT INTO t (b) VALUES (4);
+    SELECT b, g FROM t WHERE g >= 6 ORDER BY g;
+}
+expect {
+    3|6
+    4|8
+}

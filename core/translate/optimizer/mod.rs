@@ -14,7 +14,6 @@ use crate::ast::{self, Expr, SortOrder, SubqueryType, TableInternalId, TriggerEv
 use crate::ast::{RefAct, ResolveType};
 use crate::dialect::{ClauseKind, DialectTyping, Volatility};
 use crate::schema::ident::Ident;
-use crate::schema::GeneratedType;
 use crate::translate::plan::{BitSet, ColumnMask, MultiIndexBranchAccess};
 use crate::translate::planner::{table_mask_from_expr, TableMask};
 use crate::translate::select::{clause_visibility, sort_term_is_name};
@@ -4613,21 +4612,17 @@ fn ephemeral_index_build(
     where_clause: &[WhereTerm],
     resolver: &Resolver<'_>,
 ) -> Result<Index> {
-    let make_index_column = |i: usize, c: &Column| {
-        let expr = match c.generated_type() {
-            GeneratedType::Virtual { .. } => c.generated_expr().cloned(),
-            GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
-        };
-        IndexColumn {
-            name: c.name.clone().unwrap(),
-            order: SortOrder::Asc,
-            nulls_order: None,
-            pos_in_table: i,
-            collation: c.collation(),
-            explicit_collation: None,
-            default: c.default.clone(),
-            expr: expr.map(Box::new),
-        }
+    let make_index_column = |i: usize, c: &Column| IndexColumn {
+        name: c.name.clone().unwrap(),
+        order: SortOrder::Asc,
+        nulls_order: None,
+        pos_in_table: i,
+        collation: c.collation(),
+        explicit_collation: None,
+        default: c.default.clone(),
+        expr: c
+            .virtual_generated_expr()
+            .map(|expr| Box::new(expr.clone())),
     };
     let mut ephemeral_columns: crate::alloc::Vec<IndexColumn> = table_reference
         .columns()

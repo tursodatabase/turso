@@ -6,9 +6,7 @@ use crate::index_method::IndexMethodConfiguration;
 use crate::namespace::{is_reserved_object_name, NamespaceRef};
 use crate::numeric::Numeric;
 use crate::schema::ident::Ident;
-use crate::schema::{
-    Column, GeneratedType, Schema, Table, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES,
-};
+use crate::schema::{Column, Schema, Table, EXPR_INDEX_SENTINEL, RESERVED_TABLE_PREFIXES};
 use crate::sync::Arc;
 use crate::translate::{
     catalog::CatalogContext,
@@ -1175,10 +1173,9 @@ fn resolve_sorted_columns_with_catalog(
             let ty = column_type(column, table.is_strict, schema);
             let collation = key_collation(explicit_collation, &ty, schema)?
                 .unwrap_or_else(|| column.collation());
-            let expr = match column.generated_type() {
-                GeneratedType::Virtual { expr, .. } => Some(expr.clone()),
-                GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
-            };
+            let expr = column
+                .virtual_generated_expr()
+                .map(|expr| Box::new(expr.clone()));
             if resolver.is_some() && expr.is_some() {
                 if let ExprType::Custom { type_def, .. } = &ty {
                     if schema.type_is_enum(type_def) {

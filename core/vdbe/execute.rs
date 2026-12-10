@@ -17830,8 +17830,12 @@ pub fn op_alter_column(
                                 ic.name.clone_from(name);
                             }
                             ic.default.clone_from(&table_column.default);
+                            // As in CREATE INDEX, only the index column of a virtual
+                            // generated column keeps the expression. An index reads a
+                            // stored generated column as any other column, so its
+                            // index column must not look like an expression.
                             ic.expr = table_column
-                                .generated_expr()
+                                .virtual_generated_expr()
                                 .map(|expr| Box::new(expr.clone()));
                         }
                     }
