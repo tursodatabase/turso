@@ -856,6 +856,22 @@ fn shown_type_name(written: &str) -> String {
     }
 }
 
+/// Whether a call of `name`, as the translated statement names it, without
+/// arguments calls a function that a user defined. Such a function is not
+/// an aggregate.
+pub(crate) fn is_function_without_arguments(conn: &Connection, name: &str) -> bool {
+    let (schema, function_name) = split_function_name(name);
+    let target = PgFunctionTarget {
+        schema: schema.map(str::to_string),
+        name: function_name.to_string(),
+        argument_types: Some(Vec::new()),
+    };
+    matches!(
+        find_named_function(conn, &conn.current_schema(), &target, true),
+        Ok(Some(_))
+    )
+}
+
 /// The function that `target` names, which DROP FUNCTION or COMMENT ON
 /// FUNCTION finds as PostgreSQL does, or None when there is none.
 /// `if_exists` makes a schema that does not exist find no function.

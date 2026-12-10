@@ -155,7 +155,8 @@ impl PostgreSQLTranslator {
 
     /// A translator that rejects `f(*)` when `is_scalar(f)` says that `f`,
     /// called with no arguments, is neither an aggregate nor a window
-    /// function, as PostgreSQL does.
+    /// function, as PostgreSQL does. `f` is the name as the statement writes
+    /// it, with its schema if it has one, such as `pg_catalog.count`.
     ///
     /// Only statements that a client sends are checked: a table that an
     /// older version stored with such a call is translated again when its
@@ -3509,11 +3510,12 @@ impl PostgreSQLTranslator {
         }
         if !POSTGRES_TABLE_FUNCTIONS.contains(&func_name) && !func_name.starts_with("pragma_") {
             let error = ParseError::not_supported(format!("{func_name} as a function in FROM"));
+            let written_name = written_function_name(func_call)?;
             return Err(
                 if self
                     .is_scalar_function
                     .as_ref()
-                    .is_some_and(|is_scalar| is_scalar(func_name))
+                    .is_some_and(|is_scalar| is_scalar(&written_name))
                 {
                     error.with_hint(format!(
                         "Call the function in the select list: SELECT {func_name}(...)."
@@ -5414,13 +5416,15 @@ impl PostgreSQLTranslator {
                 format!("function {func_name} does not exist"),
             ));
         }
-        if func_call.agg_star
-            && self
+        if func_call.agg_star {
+            let written_name = written_function_name(func_call)?;
+            if self
                 .is_scalar_function
                 .as_ref()
-                .is_some_and(|is_scalar| is_scalar(&func_name))
-        {
-            return Err(star_argument_error(&func_call.funcname));
+                .is_some_and(|is_scalar| is_scalar(&written_name))
+            {
+                return Err(star_argument_error(&written_name));
+            }
         }
         if is_operator_function_of_time(&func_name) {
             return Err(ParseError::not_supported(format!("{func_name}()")));
@@ -9269,12 +9273,14 @@ fn validate_generation_expression(
                     .to_lowercase();
                 // PostgreSQL rejects `f(*)` on a function that is not an aggregate
                 // before the checks below.
-                if call.agg_star
-                    && table
+                if call.agg_star {
+                    let written_name = written_function_name(call)?;
+                    if table
                         .is_scalar_function
-                        .is_some_and(|is_scalar| is_scalar(&name))
-                {
-                    return Err(star_argument_error(&call.funcname));
+                        .is_some_and(|is_scalar| is_scalar(&written_name))
+                    {
+                        return Err(star_argument_error(&written_name));
+                    }
                 }
                 if call.over.is_some() {
                     return Err(error(
@@ -12533,14 +12539,16 @@ fn is_untyped_literal(node: &pg_query::protobuf::Node) -> bool {
     )
 }
 
-/// The error PostgreSQL reports for `f(*)` when the function named by
-/// `names` is neither an aggregate nor a window function. The name is
-/// written as the statement qualifies it.
-fn star_argument_error(names: &[pg_query::protobuf::Node]) -> ParseError {
-    let name = match extract_key_columns(names) {
-        Ok(names) => names.join("."),
-        Err(error) => return error,
-    };
+/// The name of the function of `call` as the statement writes it, with its
+/// schema if it has one.
+fn written_function_name(call: &pg_query::protobuf::FuncCall) -> Result<String, ParseError> {
+    Ok(extract_key_columns(&call.funcname)?.join("."))
+}
+
+/// The error PostgreSQL reports for `name(*)` when the function `name` is
+/// neither an aggregate nor a window function. `name` is written as the
+/// statement writes it.
+fn star_argument_error(name: &str) -> ParseError {
     ParseError::sqlstate(
         SQLSTATE_WRONG_OBJECT_TYPE,
         format!("{name}(*) specified, but {name} is not an aggregate function"),

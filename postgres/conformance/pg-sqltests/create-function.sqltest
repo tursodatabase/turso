@@ -1960,6 +1960,77 @@ expect @tursopg error {
     ORDER BY may not be used with non-aggregate ten\(\)
 }
 
+test call-of-a-sql-function-with-a-star-errors {
+    CREATE FUNCTION z() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT z(*);
+}
+@sqlstate 42809
+expect error {
+    z\(\*\) specified, but z is not an aggregate function
+}
+
+test call-of-a-sql-function-with-a-star-and-over-errors {
+    CREATE FUNCTION z() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT z(*) OVER ();
+}
+@sqlstate 42809
+expect error {
+    z\(\*\) specified, but z is not an aggregate function
+}
+
+test call-of-a-schema-qualified-sql-function-with-a-star-errors {
+    CREATE SCHEMA s;
+    CREATE FUNCTION s.w() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT s.w(*);
+}
+@sqlstate 42809
+expect error {
+    s\.w\(\*\) specified, but s\.w is not an aggregate function
+}
+
+# A call in the schema pg_catalog finds no function that a user defined.
+test call-with-a-star-and-the-schema-pg-catalog-of-a-sql-function-errors {
+    CREATE FUNCTION z() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    SELECT pg_catalog.z(*);
+}
+@sqlstate 42883
+expect error {
+    function pg_catalog\.z\(\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    function pg_catalog\.z does not exist
+}
+
+# tursopg translates the body of a function without the check of f(*), so
+# the call finds no function.
+@compat-gap "syntax:create-function"
+test call-with-a-star-of-a-sql-function-in-the-body-of-a-function-errors {
+    CREATE FUNCTION z() RETURNS int LANGUAGE sql AS 'SELECT 1';
+    CREATE FUNCTION g() RETURNS int LANGUAGE sql AS 'SELECT z(*)';
+}
+@sqlstate 42809
+expect error {
+    z\(\*\) specified, but z is not an aggregate function
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: z
+}
+
+test call-with-a-star-of-a-sql-function-that-has-parameters-errors {
+    CREATE FUNCTION y(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+    SELECT y(*);
+}
+@sqlstate 42883
+expect error {
+    function y\(\) does not exist
+}
+@sqlstate 42883
+expect @tursopg error {
+    no such function: y
+}
+
 @compat-gap "syntax:create-function"
 test sql-function-in-an-index-expression {
     CREATE FUNCTION ten(x int) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT x * 10';

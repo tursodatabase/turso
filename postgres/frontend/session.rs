@@ -43,10 +43,10 @@ use turso_pg_parser::sqlstate::{
 use turso_pg_parser::translator::{
     check_enum_labels, create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt,
     is_drop_matview, is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode,
-    unnamed_index_name, unqualified_create_table_name_location, unsupported_alter_enum,
-    FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
-    PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
-    PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
+    split_function_name, unnamed_index_name, unqualified_create_table_name_location,
+    unsupported_alter_enum, FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt,
+    PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt,
+    PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -2159,20 +2159,30 @@ fn class_name_is_taken(conn: &Arc<Connection>, namespace: &Qualifier, name: &str
 }
 
 /// Whether `name`, called with no arguments, resolves to a function that is
-/// neither an aggregate nor a window function. The lookup order is core's:
-/// the dialect's functions, then the registered ones.
+/// neither an aggregate nor a window function. `name` is written as the
+/// statement writes it, with its schema if it has one. The lookup order is
+/// core's: the dialect's functions, then the functions that users defined,
+/// then the registered ones. A name in the schema pg_catalog finds no
+/// function that a user defined.
 fn is_scalar_function(conn: &Arc<Connection>, name: &str) -> bool {
-    match PostgresDialect::default().resolve_function(name, 0) {
+    let (built_in_name, can_be_user_function) = match split_function_name(name) {
+        (Some("pg_catalog"), function_name) => (function_name, false),
+        _ => (name, true),
+    };
+    match PostgresDialect::default().resolve_function(built_in_name, 0) {
         Ok(Some(Func::Agg(_) | Func::Window(_))) => false,
         Ok(Some(_)) => true,
         Ok(None) => {
-            conn.get_syms_functions()
-                .iter()
-                .any(|(function, is_aggregate, arg_count, _)| {
-                    !is_aggregate
-                        && matches!(arg_count, 0 | -1)
-                        && function.eq_ignore_ascii_case(name)
-                })
+            (can_be_user_function
+                && crate::sql_functions::is_function_without_arguments(conn, name))
+                || conn
+                    .get_syms_functions()
+                    .iter()
+                    .any(|(function, is_aggregate, arg_count, _)| {
+                        !is_aggregate
+                            && matches!(arg_count, 0 | -1)
+                            && function.eq_ignore_ascii_case(built_in_name)
+                    })
         }
         Err(_) => false,
     }
