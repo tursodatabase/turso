@@ -348,6 +348,22 @@ pragma after the database has been initialized is silently ignored. Opening a da
 that already has auto-vacuum enabled without the flag logs a warning and opens the
 connection read-only.
 
+As in SQLite, the positions of the pointer map pages depend on the usable page size (the
+page size minus the reserved bytes at the end of each page) and on the page that holds
+the pending byte at offset 1 GiB. Earlier versions used the page size. In a database
+with reserved bytes, for example with checksums or encryption, they wrote some pointer
+map pages at the wrong positions once the file grew past about 800 pages (with 4096-byte
+pages). In an `INCREMENTAL` database, earlier versions did not create the pointer map
+pages that come after page 2 and wrote table pages at their positions. `PRAGMA
+integrity_check` reports such a file with `Page N: pointer map referenced` and
+`Page N: never used`.
+
+<Warning>
+Do not write to such a file before you run `VACUUM` (with `--experimental-vacuum`).
+A write can put a pointer map entry into a page that holds table rows, and change
+the rows.
+</Warning>
+
 ### cache_size
 
 Returns or sets the suggested maximum number of database pages held in memory.
@@ -644,6 +660,10 @@ PRAGMA integrity_check(N);    -- check only the first N errors
 ```
 
 Returns `ok` if no problems are found, otherwise returns one row per error.
+
+In an auto-vacuum database, as in SQLite, the pointer map pages are not reported as
+never used, and a pointer map page that a B-tree uses is reported as
+`Page N: pointer map referenced`.
 
 For custom index methods, this checks the structure of their backing B-trees.
 It does not compare their custom records with table rows as it does for ordinary indexes.

@@ -16942,40 +16942,40 @@ pub fn op_integrity_check(
                 )?;
             }
 
+            // As in SQLite, an auto-vacuum database has pointer map pages that no b-tree
+            // references, and a b-tree must not use one of them.
             #[cfg(feature = "autovacuum")]
-            let skip_page_never_used = !matches!(
+            let ptrmap_layout = (!matches!(
                 target_pager.get_auto_vacuum_mode(),
                 crate::storage::pager::AutoVacuumMode::None
-            );
-            #[cfg(not(feature = "autovacuum"))]
-            let skip_page_never_used = false;
+            ))
+            .then(|| target_pager.ptrmap_layout());
 
-            if !skip_page_never_used {
-                for page_number in 2..=integrity_check_state.db_size {
-                    if !integrity_check_state
-                        .page_reference
-                        .contains_key(&(page_number as i64))
-                    {
-                        if target_pager.pending_byte_page_id() != Some(page_number as u32) {
-                            crate::with_btree_allocation_site!(
-                                IntegrityCheck,
-                                errors.try_push(IntegrityCheckError::PageNeverUsed {
-                                    page_id: page_number as i64,
-                                })
-                            )?;
-                        }
-                    } else if target_pager.pending_byte_page_id() == Some(page_number as u32) {
-                        crate::with_btree_allocation_site!(
-                            IntegrityCheck,
-                            errors.try_push(IntegrityCheckError::PendingBytePageUsed {
-                                page_id: page_number as i64,
-                            })
-                        )?;
-                    }
+            for page_number in 2..=integrity_check_state.db_size {
+                #[cfg(feature = "autovacuum")]
+                let is_ptrmap_page =
+                    ptrmap_layout.is_some_and(|layout| layout.is_ptrmap_page(page_number as u32));
+                #[cfg(not(feature = "autovacuum"))]
+                let is_ptrmap_page = false;
 
-                    if errors.len() >= *max_errors {
-                        break;
-                    }
+                let page_id = page_number as i64;
+                let is_pending_byte_page =
+                    target_pager.pending_byte_page_id() == Some(page_number as u32);
+                let error = if !integrity_check_state.page_reference.contains_key(&page_id) {
+                    (!is_ptrmap_page && !is_pending_byte_page)
+                        .then_some(IntegrityCheckError::PageNeverUsed { page_id })
+                } else if is_ptrmap_page {
+                    Some(IntegrityCheckError::PointerMapReferenced { page_id })
+                } else {
+                    is_pending_byte_page
+                        .then_some(IntegrityCheckError::PendingBytePageUsed { page_id })
+                };
+                if let Some(error) = error {
+                    crate::with_btree_allocation_site!(IntegrityCheck, errors.try_push(error))?;
+                }
+
+                if errors.len() >= *max_errors {
+                    break;
                 }
             }
 

@@ -11,7 +11,7 @@ use asserting::prelude::*;
 
 #[cfg(not(feature = "checksum"))]
 use crate::common::ExecRows;
-use crate::common::TempDatabase;
+use crate::common::{page_usage_errors, TempDatabase};
 #[cfg(not(feature = "checksum"))]
 use std::fs::OpenOptions;
 #[cfg(not(feature = "checksum"))]
@@ -1195,6 +1195,184 @@ fn test_integrity_check_page_never_used(db: TempDatabase) {
     assert_that!(run_integrity_check_catching_panic(&conn))
         .ok()
         .contains("never used");
+}
+
+/// In an auto-vacuum database, only the pointer map pages are exempt from the
+/// "never used" check.
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_integrity_check_page_never_used_with_autovacuum() {
+    for mode in ["FULL", "INCREMENTAL"] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA auto_vacuum={mode}; CREATE TABLE t(x); INSERT INTO t VALUES (1);"
+        ))
+        .unwrap();
+        drop(conn);
+
+        // Append a page of zeros that nothing uses, and count it in the header.
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut header = [0u8; 32];
+        file.read_exact(&mut header).unwrap();
+        let page_count = u32::from_be_bytes(header[28..32].try_into().unwrap());
+        assert_eq!(
+            page_count, 3,
+            "{mode}: pages 1-3 are schema, pointer map, t"
+        );
+        file.seek(SeekFrom::Start(28)).unwrap();
+        file.write_all(&(page_count + 1).to_be_bytes()).unwrap();
+        file.seek(SeekFrom::Start(page_count as u64 * PAGE_SIZE as u64))
+            .unwrap();
+        file.write_all(&[0u8; PAGE_SIZE]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        let (sqlite, turso) = page_usage_errors(&path);
+        assert_eq!(sqlite, vec!["Page 4: never used"], "{mode}");
+        assert_eq!(turso, sqlite, "{mode}");
+    }
+}
+
+/// A b-tree page at a pointer map position is reported. With reserved bytes,
+/// the pointer map positions follow the usable size: 4096 - 48 = 4048 bytes hold
+/// 809 entries, so the pointer map pages are 2 and 812.
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_integrity_check_pointer_map_referenced() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.set_reserved_bytes(48).unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute(
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<900) \
+         INSERT INTO t SELECT zeroblob(3900) FROM c",
+    )
+    .unwrap();
+    checkpoint_database(&conn);
+    drop(conn);
+
+    // Turn on auto-vacuum in the header (largest root page at offset 52), so the
+    // b-tree pages 2 and 812 are now at pointer map positions.
+    let mut file = OpenOptions::new().write(true).open(&db.path).unwrap();
+    file.seek(SeekFrom::Start(52)).unwrap();
+    file.write_all(&2u32.to_be_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let (sqlite, turso) = page_usage_errors(&db.path);
+    assert_eq!(
+        sqlite,
+        vec![
+            "Page 2: pointer map referenced",
+            "Page 812: pointer map referenced"
+        ]
+    );
+    assert_eq!(turso, sqlite);
+}
+
+/// Turso places the pointer map pages by the usable size, as SQLite does, so
+/// SQLite and Turso find no page in the wrong position.
+#[test]
+fn test_autovacuum_pointer_map_pages_with_reserved_bytes() {
+    let opts = turso_core::DatabaseOpts::new().with_autovacuum(true);
+    let db = TempDatabase::builder().with_opts(opts).build();
+    let conn = db.connect_limbo();
+    conn.set_reserved_bytes(48).unwrap();
+    conn.execute("PRAGMA auto_vacuum = FULL").unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+    conn.execute(
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<900) \
+         INSERT INTO t SELECT zeroblob(3900) FROM c",
+    )
+    .unwrap();
+    checkpoint_database(&conn);
+    drop(conn);
+
+    let (sqlite, turso) = page_usage_errors(&db.path);
+    assert_eq!(sqlite, Vec::<String>::new());
+    assert_eq!(turso, sqlite);
+}
+
+/// When Turso grows a file that SQLite made with reserved bytes, Turso writes the
+/// second pointer map page at 812, where SQLite looks for it. Before, Turso wrote
+/// it at 822, and SQLite reported "Page 812: pointer map referenced" and
+/// "Page 822: never used".
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_autovacuum_pointer_map_pages_with_reserved_bytes_in_sqlite_file() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("test.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA auto_vacuum=FULL; PRAGMA user_version=1;")
+        .unwrap();
+    drop(conn);
+
+    // Page 1 has no cells yet, so setting the reserved bytes (offset 20) and
+    // the start of the cell content area (offset 105) to the usable size
+    // gives the file that SQLite makes with SQLITE_FCNTL_RESERVE_BYTES=48.
+    let mut file = OpenOptions::new().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::Start(20)).unwrap();
+    file.write_all(&[48]).unwrap();
+    file.seek(SeekFrom::Start(105)).unwrap();
+    file.write_all(&(4096u16 - 48).to_be_bytes()).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("CREATE TABLE t(x);").unwrap();
+    drop(conn);
+
+    let opts = turso_core::DatabaseOpts::new().with_autovacuum(true);
+    let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+    let conn = db.connect_limbo();
+    assert_eq!(conn.get_reserved_bytes(), Some(48));
+    conn.execute(
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<900) \
+         INSERT INTO t SELECT zeroblob(3900) FROM c",
+    )
+    .unwrap();
+    checkpoint_database(&conn);
+    drop(conn);
+    drop(db);
+
+    let (sqlite, turso) = page_usage_errors(&path);
+    assert_eq!(sqlite, Vec::<String>::new());
+    assert_eq!(turso, sqlite);
+}
+
+/// As in SQLite, Turso creates the pointer map pages in an INCREMENTAL file too, so
+/// no b-tree page is at a pointer map position. 900 pages of 4096 bytes need the
+/// second pointer map page, 822.
+#[test]
+fn test_autovacuum_incremental_pointer_map_pages() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = dir.path().join("test.db");
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA auto_vacuum=INCREMENTAL; CREATE TABLE t(x);")
+        .unwrap();
+    drop(conn);
+
+    let opts = turso_core::DatabaseOpts::new().with_autovacuum(true);
+    let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+    let conn = db.connect_limbo();
+    conn.execute(
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<900) \
+         INSERT INTO t SELECT zeroblob(3900) FROM c",
+    )
+    .unwrap();
+    checkpoint_database(&conn);
+    drop(conn);
+    drop(db);
+
+    let (sqlite, turso) = page_usage_errors(&path);
+    assert_eq!(sqlite, Vec::<String>::new());
+    assert_eq!(turso, sqlite);
 }
 
 // =============================================================================
