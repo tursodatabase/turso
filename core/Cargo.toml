@@ -93,6 +93,9 @@ crc32fast = { version = "1", optional = true }
 
 [dependencies]
 aristo = { workspace = true }
+# Pre- and postconditions. Write them with `turso_macros::spec`. They run only
+# with RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs".
+anodized = "=0.5.1"
 turso_ext = { workspace = true, features = ["core_only"] }
 cfg_block = "0.1.1"
 fallible-iterator = { workspace = true }

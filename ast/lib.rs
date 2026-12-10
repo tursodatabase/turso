@@ -235,6 +235,33 @@ pub enum Stmt {
     /// `GRANT`: privileges on relations for roles. Not SQLite syntax; a
     /// frontend with roles translates its own GRANT into this.
     Grant(Grant),
+    /// `CREATE [OR REPLACE] FUNCTION`: a function that a user defines. Not
+    /// SQLite syntax; a frontend with such functions translates its own
+    /// statement into this. The dialect's catalog stores the function.
+    CreateFunction {
+        /// `OR REPLACE`
+        or_replace: bool,
+        /// The function's name, with the schema that the statement names.
+        name: QualifiedName,
+        /// The number of parameters. A schema has one function of a name
+        /// for each number of parameters.
+        argument_count: usize,
+        /// The expression that a call of the function computes, with the
+        /// parameters of the function as numbered parameters. The engine
+        /// checks that it can compile the expression in place of a call.
+        body: Box<Expr>,
+        /// The text of the statement in the frontend's syntax. The engine
+        /// does not read it; the dialect stores it.
+        sql: String,
+    },
+    /// `DROP FUNCTION`. Not SQLite syntax; a frontend with functions that
+    /// users define translates its own DROP FUNCTION into this.
+    DropFunction {
+        /// `IF EXISTS`
+        if_exists: bool,
+        /// The functions to drop, as the statement names them.
+        functions: Vec<FunctionSignature>,
+    },
     /// `CREATE DOMAIN`
     CreateDomain {
         /// `IF NOT EXISTS`
@@ -492,6 +519,45 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
+/// A dialect's type id (a pg_type oid in PostgreSQL). The engine only stores
+/// and compares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TypeId(pub u32);
+
+/// A type modifier (PostgreSQL's typmod), such as the length in `varchar(5)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TypeMod(pub i32);
+
+impl TypeMod {
+    /// No modifier (-1 in PostgreSQL).
+    pub const NONE: TypeMod = TypeMod(-1);
+}
+
+/// A type and its modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DialectType {
+    pub id: TypeId,
+    pub modifier: TypeMod,
+}
+
+/// A dialect's function id (a pg_proc oid in PostgreSQL). A typed call runs
+/// the function that the dialect registered under this id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FunctionId(pub u32);
+
+/// What the engine tells a dialect while the dialect types a bound expression.
+pub trait TypingContext {
+    /// The type of this column, or None if the engine doesn't know it.
+    fn column_type(&self, table: TableInternalId, column: usize) -> Option<DialectType>;
+
+    /// Whether the engine can run `function` with `arg_count` arguments.
+    fn has_function(&self, function: FunctionId, arg_count: usize) -> bool;
+}
+
 /// SQL expression
 /// Pre-resolved field/variant index for FieldAccess expressions.
 /// Populated during binding so that translation can emit instructions directly.
@@ -508,7 +574,7 @@ pub enum FieldAccessResolution {
 // Every expression is as large as its largest variant, and the functions that
 // parse, clone, drop, and translate expressions recurse once per level of
 // nesting, holding expressions in their stack frames.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Expr {
     /// `BETWEEN`
@@ -529,10 +595,18 @@ pub enum Expr {
     Register {
         /// The register.
         register: usize,
-        /// The custom type of the decoded column value the register holds, so
+        /// The custom type of the column value the register holds, so
         /// that operators on it work as they do on the column.
         custom_type: Option<Box<Type>>,
     },
+    /// An aggregate call that an enclosing query computes, written in a
+    /// subquery that reads its value. Not SQL syntax. Like SQLite's
+    /// TK_AGG_FUNCTION whose AggInfo belongs to an outer query, the subquery
+    /// reads the value that the enclosing query computed for `call`, and
+    /// nothing reads inside `call` from the subquery. `queries_out` is the
+    /// number of queries from the query of the expression out to the query
+    /// that computes `call`, as in the op2 of TK_AGG_FUNCTION.
+    AggregateOfEnclosingQuery { call: Box<Expr>, queries_out: usize },
     /// `CASE` expression
     Case {
         /// operand
@@ -578,6 +652,9 @@ pub enum Expr {
         within_group: Vec<SortedColumn>,
         /// `FILTER`
         filter_over: FunctionTail,
+        /// The schema expression that holds the call. Name binding sets it.
+        #[cfg_attr(feature = "serde", serde(default))]
+        schema_expr: SchemaExprCall,
     },
     /// Function call expression with '*' as arg
     FunctionCallStar {
@@ -585,6 +662,9 @@ pub enum Expr {
         name: Name,
         /// `FILTER`
         filter_over: FunctionTail,
+        /// The schema expression that holds the call. Name binding sets it.
+        #[cfg_attr(feature = "serde", serde(default))]
+        schema_expr: SchemaExprCall,
     },
     /// The value of an unqualified USING column that more than one table can supply.
     ///
@@ -682,8 +762,9 @@ pub enum Expr {
     Subquery(Box<Select>),
     /// Unary expression
     Unary(UnaryOperator, Box<Expr>),
-    /// Parameters
-    Variable(Variable),
+    /// A parameter: a value that the statement gets from outside, such as
+    /// `?1` or `:name`, or a NEW or OLD column in a trigger body.
+    Parameter(Parameter),
     /// Subqueries from e.g. the WHERE clause are planned separately
     /// and their results will be placed in registers or in an ephemeral index
     /// pointed to by this type.
@@ -716,6 +797,23 @@ pub enum Expr {
         /// index expression
         index: Box<Expr>,
     },
+    /// A constant typed by the dialect (PostgreSQL's Const). Not SQL syntax.
+    TypedConst { value: Literal, ty: DialectType },
+    /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
+    /// Operators and casts are calls too. Not SQL syntax. The arguments are
+    /// typed nodes or columns.
+    TypedCall {
+        function: FunctionId,
+        args: Vec<Box<Expr>>,
+        /// The result type. PostgreSQL keeps no modifier for it.
+        result: TypeId,
+        /// The engine's comparison operator that gives the same result as
+        /// the call on its two arguments, or None. The optimizer uses a call
+        /// with a comparison as that operator, for example to seek an index.
+        /// PostgreSQL's planner finds it from the operator of an OpExpr in
+        /// pg_amop.
+        comparison: Option<Operator>,
+    },
 }
 
 impl Default for Expr {
@@ -726,37 +824,49 @@ impl Default for Expr {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Variable {
+pub struct Parameter {
     pub index: NonZeroU32,
-    pub name: Option<Box<str>>,
-    /// The custom type of the decoded column value this parameter holds: a
-    /// trigger's NEW and OLD columns in its body.
-    pub custom_type: Option<Box<Type>>,
-    /// Collation of the source column, if the variable stands for a column
-    /// (trigger NEW/OLD rewrite). Comparisons of the variable use it like
-    /// they use a column's collation.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub col_collation: Option<Box<str>>,
-    /// True if the variable holds a rowid, such as a trigger's OLD.rowid, or
-    /// NEW.id when id is the INTEGER PRIMARY KEY. Like a rowid column, it has
-    /// INTEGER affinity.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub is_rowid: bool,
-    /// True for an explicit `?N` marker. Numbered markers carry no allocated
-    /// name; their "?N" spelling is derived from the index on demand.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub numbered: bool,
+    pub kind: ParameterKind,
 }
 
-impl Variable {
+/// The kind of a [Parameter]. Each kind keeps only the data that it uses.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum ParameterKind {
+    /// A bare `?` marker.
+    Anonymous,
+    /// An explicit `?N` marker. It keeps no name: its "?N" name comes from
+    /// the index.
+    Numbered,
+    /// A named marker, such as `:x`, `@x` or `$x`. The name is all of the
+    /// marker, with its `:`, `@` or `$` character.
+    Named(Box<str>),
+    /// A column of the row of the caller of a subprogram: a trigger's NEW or
+    /// OLD column, or a key of the parent row in a foreign key action. A
+    /// parser does not make this kind.
+    ///
+    /// The value is in a register of the caller, and the Param opcode reads
+    /// it. A statement binds the parameters of the other kinds, and the
+    /// Variable opcode reads them.
+    CallerColumn {
+        /// The custom type of the column value.
+        custom_type: Option<Box<Type>>,
+        /// The collation of the column. Comparisons of the parameter use it
+        /// like they use a column's collation.
+        collation: Option<Box<str>>,
+        /// True if the parameter holds a rowid, such as a trigger's
+        /// OLD.rowid, or NEW.id when id is the INTEGER PRIMARY KEY. Like a
+        /// rowid column, it has INTEGER affinity.
+        is_rowid: bool,
+    },
+}
+
+impl Parameter {
+    /// A bare `?` marker.
     pub fn indexed(index: NonZeroU32) -> Self {
         Self {
             index,
-            name: None,
-            custom_type: None,
-            col_collation: None,
-            is_rowid: false,
-            numbered: false,
+            kind: ParameterKind::Anonymous,
         }
     }
 
@@ -764,48 +874,59 @@ impl Variable {
     pub fn numbered(index: NonZeroU32) -> Self {
         Self {
             index,
-            name: None,
-            custom_type: None,
-            col_collation: None,
-            is_rowid: false,
-            numbered: true,
+            kind: ParameterKind::Numbered,
         }
     }
 
-    /// A variable that stands for a column with the given custom type and
-    /// collation, or for the rowid when `is_rowid` is true.
+    /// A parameter that stands for a column of the caller of a subprogram,
+    /// with the given custom type and collation, or for the rowid when
+    /// `is_rowid` is true.
     pub fn for_column(
         index: NonZeroU32,
         custom_type: Option<Type>,
-        col_collation: Option<&str>,
+        collation: Option<&str>,
         is_rowid: bool,
     ) -> Self {
         Self {
             index,
-            name: None,
-            custom_type: custom_type.map(Box::new),
-            col_collation: col_collation.map(Into::into),
-            is_rowid,
-            numbered: false,
+            kind: ParameterKind::CallerColumn {
+                custom_type: custom_type.map(Box::new),
+                collation: collation.map(Into::into),
+                is_rowid,
+            },
         }
     }
 
     pub fn named(name: impl Into<Box<str>>, index: NonZeroU32) -> Self {
         Self {
             index,
-            name: Some(name.into()),
-            custom_type: None,
-            col_collation: None,
-            is_rowid: false,
-            numbered: false,
+            kind: ParameterKind::Named(name.into()),
         }
     }
 
     /// True for positional parameters — a bare `?` or an explicit `?N` —
-    /// and false for named ones (`:x`, `@x`, `$x`). Positional markers
-    /// carry no allocated name.
+    /// and false for the other kinds.
     pub fn is_positional(&self) -> bool {
-        self.name.is_none()
+        match self.kind {
+            ParameterKind::Anonymous | ParameterKind::Numbered => true,
+            ParameterKind::Named(_) | ParameterKind::CallerColumn { .. } => false,
+        }
+    }
+
+    /// The custom type of the column that the parameter stands for, if any.
+    pub fn custom_type(&self) -> Option<&Type> {
+        match &self.kind {
+            ParameterKind::CallerColumn { custom_type, .. } => custom_type.as_deref(),
+            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
+        }
+    }
+
+    /// The collation of the column that the parameter stands for, if any.
+    pub fn collation(&self) -> Option<&str> {
+        match &self.kind {
+            ParameterKind::CallerColumn { collation, .. } => collation.as_deref(),
+            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
+        }
     }
 }
 
@@ -819,6 +940,10 @@ pub enum SubqueryType {
     RowValue {
         result_reg_start: usize,
         num_regs: usize,
+        /// The first result column of the subquery that this expression reads.
+        /// It is 0 except for one column of a row value that was split into
+        /// its columns, as SQLite's TK_SELECT_COLUMN names its iColumn.
+        column: usize,
         /// When a second row is an error, the register that counts the
         /// subquery's rows: 0, 1, or NULL for more than one. Reading the
         /// result raises the error if it is NULL.
@@ -924,7 +1049,7 @@ impl Expr {
 }
 
 /// SQL literal
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Literal {
     /// Number
@@ -950,6 +1075,27 @@ pub enum Literal {
     CurrentTime,
     /// `CURRENT_TIMESTAMP`
     CurrentTimestamp,
+}
+
+impl Literal {
+    /// Whether the literal can have a different value in another statement.
+    /// Such a literal has one value while a statement runs, so it is not a
+    /// constant of the database, but two uses of it in one statement agree.
+    /// The value of a keyword comes from the dialect, so a keyword is such a
+    /// literal.
+    pub const fn varies_between_statements(&self) -> bool {
+        match self {
+            Self::CurrentDate | Self::CurrentTime | Self::CurrentTimestamp | Self::Keyword(_) => {
+                true
+            }
+            Self::Numeric(_)
+            | Self::String(_)
+            | Self::Blob(_)
+            | Self::Null
+            | Self::True
+            | Self::False => false,
+        }
+    }
 }
 
 pub fn blob_literal_hex(blob: &str) -> &str {
@@ -987,7 +1133,7 @@ pub enum LikeOperator {
 }
 
 /// SQL operators
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Operator {
     /// `+`
@@ -1105,7 +1251,7 @@ impl Operator {
 }
 
 /// Unary operators
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum UnaryOperator {
     /// bitwise negation (`~`)
@@ -1269,13 +1415,22 @@ pub enum As {
     /// Used to preserve the original expression text as the column name
     /// for unaliased expressions, matching SQLite behavior.
     ImplicitColumnName(Name),
+    /// The name, as written, of a column reference that a rewrite replaced
+    /// before planning, such as a trigger's `NEW.x` or `OLD.x` (not
+    /// serialized to SQL). A FROM subquery or a CTE names its column by it,
+    /// as it names a column reference by its name as written. It is not an
+    /// alias: ORDER BY terms do not match it.
+    ReplacedColumnName(Name),
 }
 
 impl As {
     /// Returns the inner `Name` regardless of variant.
     pub fn name(&self) -> &Name {
         match self {
-            As::As(name) | As::Elided(name) | As::ImplicitColumnName(name) => name,
+            As::As(name)
+            | As::Elided(name)
+            | As::ImplicitColumnName(name)
+            | As::ReplacedColumnName(name) => name,
         }
     }
 
@@ -1490,6 +1645,11 @@ impl Name {
         &self.value
     }
 
+    /// Return the string value of the name, without a copy.
+    pub fn into_string(self) -> String {
+        self.value
+    }
+
     /// Convert value to the string literal (e.g. single-quoted string with escaped single quotes)
     pub fn as_literal(&self) -> String {
         format!("'{}'", self.value.replace("'", "''"))
@@ -1540,6 +1700,17 @@ impl Name {
     pub const fn quoted(&self) -> bool {
         self.quote.is_some()
     }
+}
+
+/// A function that `DROP FUNCTION` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FunctionSignature {
+    /// The function's name, with the schema that the statement names.
+    pub name: QualifiedName,
+    /// The types of the parameters, as the statement names them, or None
+    /// when the statement lists none, as in `DROP FUNCTION f`.
+    pub argument_types: Option<Vec<String>>,
 }
 
 /// Qualified name
@@ -1618,6 +1789,9 @@ pub enum AlterTableBody {
     },
     /// `DROP COLUMN`
     DropColumn(Name), // TODO distinction between DROP and DROP COLUMN
+    /// `ADD [CONSTRAINT name] constraint`: a new table constraint. A frontend
+    /// translates its own ADD CONSTRAINT into this.
+    AddConstraint(NamedTableConstraint),
     /// `OWNER TO`: the relation's new owning role. Not SQLite syntax; a
     /// frontend with roles translates its own OWNER TO into this.
     OwnerTo {
@@ -1834,25 +2008,6 @@ pub struct DomainConstraint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CreateTypeBody {
-    /// Custom type with encode/decode (e.g., varchar, email)
-    CustomType {
-        /// type parameters, e.g. `(value text, maxlen integer)` for varchar
-        params: Vec<TypeParam>,
-        /// base storage type: "text", "integer", "real", "blob"
-        base: String,
-        /// encode expression (called on write), uses `value` placeholder for input
-        encode: Option<Box<Expr>>,
-        /// coerce expression (called on write after encode, and by a CAST with
-        /// type parameters). Rounds or rejects the encoded `value` to fit the
-        /// type parameters, which only this expression can reference.
-        coerce: Option<Box<Expr>>,
-        /// decode expression (called on read), uses `value` placeholder for input
-        decode: Option<Box<Expr>>,
-        /// operator-to-function mappings
-        operators: Vec<TypeOperator>,
-        /// default expression for columns of this type
-        default: Option<Box<Expr>>,
-    },
     /// `CREATE TYPE name AS STRUCT(field1 type1, field2 type2, ...)`
     Struct(Vec<TypeField>),
     /// `CREATE TYPE name AS UNION(variant1 type1, variant2 type2, ...)`
@@ -2616,6 +2771,10 @@ pub struct TypeField {
 /// dimensions in three bits.
 pub const MAX_ARRAY_DIMENSIONS: u32 = 7;
 
+/// The most dimensions that an array value has, and the most subscripts that
+/// one subscript expression takes, as in PostgreSQL.
+pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
+
 /// Column type
 // https://sqlite.org/syntax/type-name.html
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2707,6 +2866,36 @@ pub enum UpsertDo {
     /// `NOTHING`
     Nothing,
 }
+
+/// The kind of schema expression that holds a function call: a CHECK
+/// constraint, an index or a generated column. Name binding records it, as
+/// SQLite's resolveExprStep records the NC_SelfRef flags in `op2` of a
+/// TK_FUNCTION node. A date and time function in the call then fails when it
+/// reads the clock or the local time zone, as SQLite's OP_PureFunc does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum SchemaExprKind {
+    Check,
+    PartialIndexWhere,
+    IndexExpression,
+    GeneratedColumn,
+}
+
+/// The [SchemaExprKind] of a function call, or None for a call that is not in
+/// a schema expression. Two calls that differ only here are equal, as
+/// SQLite's sqlite3ExprCompare does not compare `op2` of a function, so an
+/// index expression still matches the same call in a query.
+#[derive(Clone, Copy, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct SchemaExprCall(pub Option<SchemaExprKind>);
+
+impl PartialEq for SchemaExprCall {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for SchemaExprCall {}
 
 /// Function call tail
 #[derive(Clone, Debug, PartialEq, Eq)]

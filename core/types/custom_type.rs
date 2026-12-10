@@ -5,7 +5,7 @@
 //! CREATE TYPE, which is [`UserType`]. The schema keeps a
 //! [`TypeDef`](crate::schema::TypeDef) for each registered type.
 
-use super::{EnumValue, StorageClass};
+use super::EnumValue;
 use crate::ast;
 use crate::schema::{OperatorSignature, RangeOffsets};
 use crate::type_ordering::TypeOrdering;
@@ -16,7 +16,7 @@ use std::sync::Arc;
 /// A Rust function that converts `value`, which is never NULL. `params` are
 /// the values written after the type name, such as 10 and 2 in
 /// `numeric(10, 2)`, with NULL for one that is left out. Only a COERCE gets
-/// them. An ENCODE and a DECODE get none.
+/// them. An ENCODE gets none.
 pub type ConversionFn = fn(value: &Value, params: &[Value]) -> Result<Value>;
 
 /// A Rust function that reads `text` as a value of a type. `connection` is
@@ -28,7 +28,45 @@ pub type TextInput = fn(connection: Option<&Arc<Connection>>, text: &str) -> Res
 
 /// A Rust function that writes `value`, a value of a type as it is read, as
 /// the text of that type.
-pub type TextOutput = fn(value: &Value) -> Result<String>;
+pub type TextOutputFn = fn(value: &Value) -> Result<String>;
+
+type TextOutputClosure = dyn Fn(&Value) -> Result<String> + Send + Sync;
+
+/// How a type writes a value as text: its OUTPUT. It can hold data, such as
+/// the labels of an enum type.
+#[derive(Clone)]
+pub struct TextOutput(Arc<TextOutputClosure>);
+
+impl TextOutput {
+    /// An OUTPUT that a Rust function gives.
+    pub fn from_fn(output: TextOutputFn) -> Self {
+        Self(Arc::new(output))
+    }
+
+    /// An OUTPUT that a closure gives.
+    pub fn new(output: impl Fn(&Value) -> Result<String> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(output))
+    }
+
+    /// The text of `value`, which is not NULL.
+    pub fn write(&self, value: &Value) -> Result<String> {
+        (self.0)(value)
+    }
+}
+
+impl Debug for TextOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TextOutput")
+    }
+}
+
+impl PartialEq for TextOutput {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for TextOutput {}
 
 /// A Rust function that gives the element of `text` at `subscript`, or None
 /// when the type has no element there.
@@ -37,8 +75,7 @@ pub type Subscript = fn(text: &str, subscript: i64) -> Option<String>;
 /// How a type converts a value when it stores the value or reads it back.
 #[derive(Debug, Clone)]
 pub enum Conversion {
-    /// The value stays as it is. `ENCODE value` and `DECODE value` say this in
-    /// CREATE TYPE.
+    /// The value stays as it is. `ENCODE value` says this in CREATE TYPE.
     Unchanged,
     /// A Rust function converts the value. NULL is not converted.
     Function(ConversionFn),
@@ -81,14 +118,24 @@ impl std::fmt::Display for Conversion {
     }
 }
 
+/// The order of the values of a type.
+#[derive(Debug, Clone)]
+pub enum Order {
+    /// The stored forms sort in the order of the values.
+    Stored,
+    /// The type compares its values with an order of its own.
+    Own(TypeOrdering),
+    /// The values have no order. ORDER BY and CREATE INDEX refuse the type.
+    Unordered,
+}
+
 /// What a type takes, stores and reads back.
 ///
 /// A column of the type stores a value in three steps. ENCODE turns the value
 /// that was written into the form the type stores. The stored form is then
 /// converted to the BASE as a STRICT column of the BASE converts it. COERCE
 /// checks or adjusts the stored form with the parameters of the column, such
-/// as the 10 and 2 of `numeric(10, 2)`. Reading a column runs DECODE on the
-/// stored form.
+/// as the 10 and 2 of `numeric(10, 2)`.
 ///
 /// The schema reads a `Type` once, when the type is registered.
 pub trait Type: Debug + Send + Sync {
@@ -148,11 +195,6 @@ pub trait Type: Debug + Send + Sync {
         None
     }
 
-    /// DECODE: turns the stored form into the value that is read.
-    fn decode(&self) -> Option<Conversion> {
-        None
-    }
-
     /// Turns a value that a CAST to the type takes into a value that a
     /// column of the type takes. The CAST then stores the result as a column
     /// does, with ENCODE and COERCE. Without one, a CAST takes the values
@@ -167,6 +209,12 @@ pub trait Type: Debug + Send + Sync {
     /// store and read these as they are. Without such a type in the schema a
     /// condition is an integer, as in SQLite. A schema has at most one.
     fn is_type_of_conditions(&self) -> bool {
+        false
+    }
+
+    /// Whether the type is a pseudo-type: the type of an expression, never
+    /// the type of a column.
+    fn is_pseudo(&self) -> bool {
         false
     }
 
@@ -190,11 +238,6 @@ pub trait Type: Debug + Send + Sync {
         RangeOffsets::None
     }
 
-    /// Whether the stored form sorts in the same order as the values.
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        false
-    }
-
     /// FIXME(pg-catalog): This hand-codes the pg_cast entries from jsonb to boolean, smallint, integer, bigint, real, double precision and numeric. A lookup in a pg_cast table replaces this.
     /// Whether values of the type may be cast to number and boolean types, as
     /// PostgreSQL casts jsonb to the integer types, real, double precision,
@@ -203,9 +246,16 @@ pub trait Type: Debug + Send + Sync {
         false
     }
 
+    /// Whether a column or a CAST may name the type without its parameters,
+    /// as PostgreSQL's `numeric`, which then has no limits. When it may not,
+    /// the bare name is SQLite's own type, as in `CAST(x AS NUMERIC)`.
+    fn params_optional(&self) -> bool {
+        false
+    }
+
     /// Whether a PRIMARY KEY of one column of the type is the rowid of its
     /// table, as `INTEGER PRIMARY KEY` is. Such a type has BASE integer and
-    /// no ENCODE or DECODE, so the rowid is the value.
+    /// no ENCODE, so the rowid is the value.
     fn can_be_rowid_alias(&self) -> bool {
         false
     }
@@ -215,11 +265,9 @@ pub trait Type: Debug + Send + Sync {
         None
     }
 
-    /// How values of the type compare, when the stored forms do not compare
-    /// in the order of the values.
-    fn ordering(&self) -> Option<TypeOrdering> {
-        None
-    }
+    /// The order of the values of the type, for ORDER BY, indexes and
+    /// comparisons. Every type declares it.
+    fn order(&self) -> Order;
 
     /// The labels of an enum type, in the order the type sorts them, each
     /// with the integer a column stores for it.
@@ -233,21 +281,14 @@ pub trait Type: Debug + Send + Sync {
         None
     }
 
-    /// The kind of value DECODE gives. A type whose DECODE is a Rust function
-    /// has to say it. Without one, a built-in type reads as the kind it
-    /// stores, and the kind of a [`UserType`] is worked out from its DECODE.
-    fn reads_as(&self) -> Option<StorageClass> {
-        None
-    }
-
     /// How operators such as `+` and `-x` run on values of the type.
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
         Vec::new()
     }
 }
 
-/// A type that a CREATE TYPE statement defines. Its ENCODE, COERCE and DECODE
-/// are the SQL expressions of the statement.
+/// A type that a CREATE TYPE statement defines. Its ENCODE and COERCE are the
+/// SQL expressions of the statement.
 #[derive(Debug, Clone)]
 pub struct UserType {
     pub name: String,
@@ -255,7 +296,6 @@ pub struct UserType {
     pub base: String,
     pub encode: Option<Box<ast::Expr>>,
     pub coerce: Option<Box<ast::Expr>>,
-    pub decode: Option<Box<ast::Expr>>,
     pub operators: Vec<ast::TypeOperator>,
     pub default: Option<Box<ast::Expr>>,
     pub ordering: Option<TypeOrdering>,
@@ -280,15 +320,14 @@ impl UserType {
             name: name.to_string(),
             params: vec![ast::TypeParam {
                 name: "value".to_string(),
-                ty: Some("text".to_string()),
+                ty: Some("any".to_string()),
             }],
             base: "integer".to_string(),
             encode: Some(Box::new(super::enum_type::enum_encode(
-                &crate::util::dequote(name),
+                &crate::schema::type_key::display_name_of_key(&crate::util::dequote(name)),
                 &values,
             ))),
             coerce: None,
-            decode: Some(Box::new(super::enum_type::enum_decode(&values))),
             operators: Vec::new(),
             default: None,
             ordering: Some(ordering),
@@ -319,10 +358,6 @@ impl Type for UserType {
         self.coerce.clone().map(Conversion::Expr)
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        self.decode.clone().map(Conversion::Expr)
-    }
-
     fn default(&self) -> Option<Box<ast::Expr>> {
         self.default.clone()
     }
@@ -331,8 +366,12 @@ impl Type for UserType {
         self.operators.clone()
     }
 
-    fn ordering(&self) -> Option<TypeOrdering> {
-        self.ordering.clone()
+    fn order(&self) -> Order {
+        match &self.ordering {
+            Some(ordering) => Order::Own(ordering.clone()),
+            None if self.operators.iter().any(|op| op.op == "<") => Order::Stored,
+            None => Order::Unordered,
+        }
     }
 
     fn enum_values(&self) -> Option<Vec<EnumValue>> {
@@ -343,8 +382,27 @@ impl Type for UserType {
         self.enum_identity
     }
 
+    fn output(&self) -> Option<TextOutput> {
+        self.enum_values
+            .as_deref()
+            .map(super::enum_type::enum_output)
+    }
+
     /// A user type takes a COLLATE when its values are text.
     fn accepts_collate(&self) -> bool {
         self.base.eq_ignore_ascii_case("text")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_output_can_hold_data() {
+        let prefix = "n=".to_string();
+        let output = TextOutput::new(move |value| Ok(std::format!("{prefix}{value}")));
+        assert_eq!(output.write(&Value::from_i64(3)).unwrap(), "n=3");
+        assert_eq!(output.clone(), output);
     }
 }

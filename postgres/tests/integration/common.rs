@@ -29,8 +29,6 @@ pub struct TempDatabase {
     pub db: Arc<Database>,
 }
 
-unsafe impl Send for TempDatabase {}
-
 #[derive(Debug, Default, Clone)]
 pub struct TempDatabaseBuilder {
     db_name: Option<String>,

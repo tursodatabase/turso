@@ -62,7 +62,10 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             database: _database,
             table: _table,
         } => Affinity::Integer,
-        ast::Expr::Variable(variable) if variable.is_rowid => Affinity::Integer,
+        ast::Expr::Parameter(ast::Parameter {
+            kind: ast::ParameterKind::CallerColumn { is_rowid: true, .. },
+            ..
+        }) => Affinity::Integer,
         ast::Expr::Cast {
             type_name,
             expr: _expr,
@@ -89,7 +92,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             get_expr_affinity(first_column, metadata)
         }
         // Literals have NO affinity in SQLite.
-        ast::Expr::Literal(_) => Affinity::None,
+        ast::Expr::Literal(_) | ast::Expr::TypedConst { .. } => Affinity::None,
         ast::Expr::Register {
             register: reg,
             custom_type: _custom_type,
@@ -98,23 +101,25 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
             subquery_id,
             query_type:
                 ast::SubqueryType::RowValue {
-                    result_reg_start,
                     num_regs: 1,
+                    column,
                     ..
                 },
             lhs: _lhs,
             not_in: _not_in,
         } => metadata
-            .subquery_affinity(*subquery_id, *result_reg_start)
+            .subquery_affinity(*subquery_id, *column)
             .unwrap_or(Affinity::None),
         ast::Expr::Between { .. }
         | ast::Expr::Binary(..)
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::Case { .. }
         | ast::Expr::DoublyQualified(..)
         | ast::Expr::Exists(_)
         | ast::Expr::FieldAccess { .. }
         | ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::TypedCall { .. }
         | ast::Expr::Id(_)
         | ast::Expr::InList { .. }
         | ast::Expr::InSelect { .. }
@@ -128,7 +133,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::Raise(..)
         | ast::Expr::Subquery(_)
         | ast::Expr::Unary(..)
-        | ast::Expr::Variable(_)
+        | ast::Expr::Parameter(_)
         | ast::Expr::SubqueryResult { .. }
         | ast::Expr::Default
         | ast::Expr::Array { .. }
@@ -149,20 +154,26 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         }
         // A literal's storage class is its data type; reuse the literal->Value
         // inference rather than re-deriving the class from the AST here.
-        ast::Expr::Literal(lit) => match literal_default_value(lit).map(|v| v.value_type()) {
-            Ok(ValueType::Null) => StorageClassMask::from_null(),
-            Ok(ValueType::Text) => StorageClassMask::from_text(),
-            Ok(ValueType::Blob) => StorageClassMask::from_blob(),
-            // Integer/Float (and the fallback for keyword literals) are numeric.
-            _ => StorageClassMask::from_numeric(),
-        },
+        ast::Expr::Literal(lit) | ast::Expr::TypedConst { value: lit, .. } => {
+            match literal_default_value(lit).map(|v| v.value_type()) {
+                Ok(ValueType::Null) => StorageClassMask::from_null(),
+                Ok(ValueType::Text) => StorageClassMask::from_text(),
+                Ok(ValueType::Blob) => StorageClassMask::from_blob(),
+                // Integer/Float (and the fallback for keyword literals) are numeric.
+                _ => StorageClassMask::from_numeric(),
+            }
+        }
         ast::Expr::Binary(_, ast::Operator::Concat, _) => {
             StorageClassMask::TEXT | StorageClassMask::BLOB
         }
+        // SQLite's sqlite3ExprDataType gives TK_AGG_FUNCTION every class, as
+        // TK_FUNCTION.
         ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
+        | ast::Expr::TypedCall { .. }
+        | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
-        | ast::Expr::Variable(_) => StorageClassMask::all(),
+        | ast::Expr::Parameter(_) => StorageClassMask::all(),
         ast::Expr::Column { .. }
         | ast::Expr::RowId { .. }
         | ast::Expr::Cast { .. }

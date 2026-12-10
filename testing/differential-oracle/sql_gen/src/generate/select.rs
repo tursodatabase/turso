@@ -1401,7 +1401,7 @@ fn select_nulls_order(
 /// Picks a random number of joins (1..=max_joins), selects join types by weight,
 /// and generates NATURAL, USING, or ON constraints. Each joined table is pushed
 /// into the current scope before generating its constraint.
-pub(crate) fn generate_join_clauses<C: Capabilities>(
+pub(super) fn generate_join_clauses<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Vec<JoinClause>, GenError> {
@@ -1622,7 +1622,7 @@ fn has_column(table: &Table, name: &str) -> bool {
 /// With `equi_join_probability`, this generates `left.col = right.col`.
 /// Otherwise, it compares those columns with a non-equality operator. For a join
 /// chain, the left column can come from any table in the current left input.
-pub(crate) fn generate_join_on_condition<C: Capabilities>(
+fn generate_join_on_condition<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Expr, GenError> {

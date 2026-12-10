@@ -13,7 +13,7 @@ use syn::punctuated::Punctuated;
 use syn::{Expr, ExprArray, ExprLit, Lit, LitStr, MetaNameValue, Token};
 
 /// The arguments of `#[funnel(...)]`.
-pub struct FunnelArgs;
+pub(crate) struct FunnelArgs;
 
 impl Parse for FunnelArgs {
     fn parse(input: ParseStream) -> syn::Result<Self> {
@@ -51,7 +51,7 @@ impl Parse for FunnelArgs {
 }
 
 /// The input of `funnel_bypass!(id = "...", reason = "...", <expr>)`.
-pub struct BypassExpr {
+pub(crate) struct BypassExpr {
     pub expr: Expr,
 }
 
@@ -148,7 +148,7 @@ fn str_lit(expr: &Expr) -> syn::Result<&LitStr> {
 }
 
 /// Checks the arguments and returns `item` unchanged.
-pub fn passthrough<T: Parse>(attr: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn passthrough<T: Parse>(attr: TokenStream, item: TokenStream) -> TokenStream {
     match syn::parse2::<T>(attr) {
         Ok(_) => item,
         Err(error) => {

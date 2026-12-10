@@ -5,6 +5,7 @@
 use crate::ast;
 
 use super::emitter::Resolver;
+use super::expr::expr_dialect_type;
 use super::expr::expr_type::{type_of, BuiltinType, ExprType, TypeEnv};
 use super::plan::{ResultSetColumn, TableReferences};
 use crate::schema::{Schema, Table};
@@ -19,16 +20,32 @@ pub(crate) fn result_column_types(
     result_columns
         .iter()
         .map(|result_column| {
-            if let Some(ty) = &result_column.values_condition_type {
-                return expression_type(ty, resolver.schema());
-            }
-            match &result_column.expr {
-                ast::Expr::Column { table, column, .. }
-                    if !reads_subquery(*table, table_references) =>
-                {
-                    table_column_type(*table, *column, table_references, resolver.schema())
+            let info = if let Some(ty) = &result_column.values_type {
+                expression_type(ty, resolver.schema())
+            } else {
+                match &result_column.expr {
+                    ast::Expr::Column { table, column, .. }
+                        if !reads_subquery(*table, table_references) =>
+                    {
+                        table_column_type(*table, *column, table_references, resolver.schema())
+                    }
+                    expr => expression_type(&type_of(expr, &env), resolver.schema()),
                 }
-                expr => expression_type(&type_of(expr, &env), resolver.schema()),
+            };
+            let dialect_type =
+                expr_dialect_type(&result_column.expr, Some(table_references), resolver);
+            match info {
+                Some(info) => Some(ColumnTypeInfo {
+                    dialect_type,
+                    ..info
+                }),
+                None => {
+                    assert!(
+                        dialect_type.is_none(),
+                        "a column with a dialect type has a type name"
+                    );
+                    None
+                }
             }
         })
         .collect()
@@ -62,6 +79,7 @@ fn table_column_type(
         base_type,
         output: schema.type_output(&column.ty_str, true),
         kind,
+        dialect_type: None,
     })
 }
 
@@ -87,13 +105,14 @@ fn expression_type(ty: &ExprType, schema: &Schema) -> Option<ColumnTypeInfo> {
         _ => None,
     };
     if let Some(type_def) = custom_type {
-        let (base_type, kind) = custom_type_info(&type_def.name, true, schema);
+        let (base_type, kind) = custom_type_info(type_def.stored_name(), true, schema);
         return Some(ColumnTypeInfo {
-            declared_name: type_def.name.clone(),
+            declared_name: type_def.stored_name().to_string(),
             array_dimensions,
             base_type,
-            output: schema.type_output(&type_def.name, true),
+            output: schema.type_output(type_def.stored_name(), true),
             kind,
+            dialect_type: None,
         });
     }
     let declared_name = match element {
@@ -104,6 +123,7 @@ fn expression_type(ty: &ExprType, schema: &Schema) -> Option<ColumnTypeInfo> {
         | ExprType::Unknown
         | ExprType::NotKnownYet
         | ExprType::RowValue
+        | ExprType::Record { .. }
         | ExprType::Array { .. } => return None,
     };
     Some(ColumnTypeInfo {
@@ -112,6 +132,7 @@ fn expression_type(ty: &ExprType, schema: &Schema) -> Option<ColumnTypeInfo> {
         base_type: None,
         output: None,
         kind: ColumnTypeKind::Builtin,
+        dialect_type: None,
     })
 }
 

@@ -145,6 +145,8 @@ CREATE TABLE accounts (
 );
 ```
 
+In the PostgreSQL frontend, a `UNIQUE` or `PRIMARY KEY` constraint, of a column or of the table, cannot have a `json` column or a column of a domain over `json`: the statement fails with SQLSTATE `42704`, as in PostgreSQL, because `json` has no default B-tree operator class.
+
 ### DEFAULT
 
 Specifies a default value for the column when an INSERT statement does not provide one.
@@ -172,6 +174,8 @@ The default expression can be:
 ### CHECK
 
 Defines a boolean expression that must evaluate to true (or NULL) for every row in the table. The expression can reference any column in the same row.
+
+In the PostgreSQL frontend, the expression must be `boolean`, as in PostgreSQL: an expression such as a `text`, `integer`, array or enum column, a column of a domain over such a type, or a `CASE` of string constants, fails with SQLSTATE `42804`. Each argument of `NOT`, `AND` and `OR` in the expression must be `boolean` too. A string constant that is the whole expression, or an argument of `NOT`, `AND` or `OR`, must be a boolean: `CHECK ('abc')` fails with SQLSTATE `22P02`. A string constant that is a boolean, such as `CHECK ('t')`, is not supported (SQLSTATE `0A000`): write `true` or `false` instead.
 
 ```sql
 CREATE TABLE employees (
@@ -268,6 +272,8 @@ CREATE TABLE assignments (
 );
 ```
 
+In the PostgreSQL frontend, a `UNIQUE` constraint that names a column twice fails with SQLSTATE `42701`, as in PostgreSQL.
+
 ### Sort Order and NULL Placement in Table Constraints
 
 <Info>
@@ -322,6 +328,8 @@ Foreign key constraints enforce referential integrity between tables. They ensur
 Foreign key enforcement is off by default. Enable it with `PRAGMA foreign_keys = ON;` before performing operations that should be checked.
 </Info>
 
+The PostgreSQL frontend rejects a `CREATE TABLE` with a foreign key that references a table or column that does not exist, a view, a sequence, an index, a system catalog, the same column twice, columns that have no PRIMARY KEY or UNIQUE constraint, or a different number of columns than the foreign key has, as PostgreSQL does. It reports these errors in the same order as PostgreSQL, so a missing table is reported before a wrong number of columns.
+
 #### Syntax
 
 ```sql
@@ -350,6 +358,12 @@ The `ON DELETE` and `ON UPDATE` clauses specify what happens to child rows when 
 | `CASCADE` | Deletes or updates all child rows that reference the parent row |
 | `SET NULL` | Sets the foreign key columns in child rows to NULL |
 | `SET DEFAULT` | Sets the foreign key columns in child rows to their default values |
+
+When several foreign keys reference a row that a statement deletes, they apply to the row one after the other, in the same order as in SQLite: the keys of the table that was created last come first, and within a table the key that was declared last comes first. `ON DELETE RESTRICT` is one step in this order. It fails the statement only if a child row still references the deleted row when its turn comes, so an `ON DELETE CASCADE` or `ON DELETE SET NULL` of a key that comes before it can remove the reference first.
+
+The `ON UPDATE` actions run in the same order when a statement changes the parent key, and `ON UPDATE RESTRICT` is one step in it: it fails the statement only if a child row still references the old key when its turn comes.
+
+Within a table, the keys of `REFERENCES` clauses come in the order of their columns, and the `FOREIGN KEY` table constraints come after them. A column that `ALTER TABLE ... ADD COLUMN` adds with a `REFERENCES` clause is the last column, so its key comes after the keys of the other columns and before the table constraints.
 
 ```sql
 CREATE TABLE departments (
@@ -399,20 +413,6 @@ Every column in a STRICT table must have an explicit type declaration.
 CREATE TABLE bad (
     id INTEGER PRIMARY KEY,
     data  -- error: missing type
-) STRICT;
-```
-
-<Info>
-**Turso Extension**: STRICT tables also support custom types defined with [CREATE TYPE](/docs/sql-reference/statements/create-type) and [array types](/docs/sql-reference/data-types#array-types). Custom types extend the type system with user-defined encoding, decoding, validation, and operator overloading. Array columns are declared by appending `[]` to a base type.
-</Info>
-
-```sql
-CREATE TABLE events (
-    id uuid PRIMARY KEY,
-    name varchar(100) NOT NULL,
-    event_date date,
-    is_active boolean DEFAULT 1,
-    tags TEXT[]
 ) STRICT;
 ```
 
@@ -514,5 +514,4 @@ CREATE TABLE IF NOT EXISTS sessions (
 - [DROP TABLE](/docs/sql-reference/statements/drop-table) for removing tables
 - [Data Types](/docs/sql-reference/data-types) for type affinity and STRICT table types
 - [CREATE INDEX](/docs/sql-reference/statements/create-index) for indexing table columns
-- [CREATE TYPE](/docs/sql-reference/statements/create-type) for custom types in STRICT tables
 - [INSERT](/docs/sql-reference/statements/insert) for adding rows to a table

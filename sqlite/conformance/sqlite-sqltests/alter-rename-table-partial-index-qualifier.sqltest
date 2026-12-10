@@ -1,0 +1,120 @@
+@database :memory:
+
+# ALTER TABLE RENAME TO renames the table in column references like `t.b`
+# in the WHERE of a partial index, as SQLite does. Turso and SQLite quote
+# the new name differently in the stored SQL, so the tests compare only
+# the part of the SQL after the table name.
+
+@cross-check-integrity
+test rename-table-rewrites-partial-index-where-qualifier {
+    CREATE TABLE t(a, b);
+    CREATE INDEX i ON t(a) WHERE t.b > 0;
+    ALTER TABLE t RENAME TO u;
+    SELECT sql LIKE '% WHERE %u%.b > 0', instr(sql, 't.b') FROM sqlite_schema WHERE type = 'index';
+}
+expect {
+    1|0
+}
+
+@cross-check-integrity
+test rename-table-rewrites-quoted-and-mixed-case-partial-index-where-qualifier {
+    CREATE TABLE t(a, b);
+    CREATE INDEX i ON t(a) WHERE "t".b > 0 AND T.a IS NOT NULL;
+    ALTER TABLE t RENAME TO u;
+    SELECT sql LIKE '% WHERE %u%.b > 0 AND %u%.a IS NOT NULL' FROM sqlite_schema WHERE type = 'index';
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test rename-table-with-qualified-partial-index-insert-update-delete {
+    CREATE TABLE t(a, b);
+    CREATE INDEX i ON t(a) WHERE t.b > 0;
+    ALTER TABLE t RENAME TO u;
+    INSERT INTO u VALUES(1, 1), (2, 0), (3, 3);
+    UPDATE u SET b = b + 1 WHERE a = 2;
+    DELETE FROM u WHERE a = 3;
+    SELECT * FROM u ORDER BY a;
+    SELECT a FROM u INDEXED BY i WHERE b > 0 ORDER BY a;
+    PRAGMA integrity_check;
+}
+expect {
+    1|1
+    2|1
+    1
+    2
+    ok
+}
+
+# SQLite also renames the table in `main.t.b`, with any case or quotes.
+@cross-check-integrity
+test rename-table-rewrites-schema-qualified-partial-index-where {
+    CREATE TABLE t(a, b);
+    CREATE INDEX i ON t(a) WHERE main.t.b > 0 AND MAIN."t".a IS NOT NULL;
+    INSERT INTO t VALUES(1, 1);
+    ALTER TABLE t RENAME TO u;
+    INSERT INTO u VALUES(2, 2), (3, 0);
+    UPDATE u SET b = b + 1 WHERE a = 3;
+    DELETE FROM u WHERE a = 1;
+    SELECT sql LIKE '% WHERE main.%u%.b > 0 AND MAIN.%u%.a IS NOT NULL', instr(sql, 't".a') FROM sqlite_schema WHERE type = 'index';
+    SELECT * FROM u ORDER BY a;
+    SELECT a FROM u INDEXED BY i WHERE b > 0 AND a IS NOT NULL ORDER BY a;
+    PRAGMA integrity_check;
+}
+expect {
+    1|0
+    2|2
+    3|1
+    2
+    3
+    ok
+}
+
+@cross-check-integrity
+test rename-table-rewrites-schema-qualified-check {
+    CREATE TABLE t(a, b CHECK (MAIN."t".b > 0), CHECK (main.t.a > 0));
+    INSERT INTO t VALUES(1, 1);
+    ALTER TABLE t RENAME TO u;
+    INSERT INTO u VALUES(2, 2);
+    UPDATE u SET b = b + 1;
+    SELECT sql LIKE '%CHECK (MAIN.%u%.b > 0), CHECK (main.%u%.a > 0))' FROM sqlite_schema WHERE name = 'u';
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    1
+    1|2
+    2|3
+}
+
+# A CHECK binds to its own table whatever schema name it has, so SQLite
+# renames the table in `temp.t.b` too, for a table in main.
+@cross-check-integrity
+test rename-table-rewrites-check-with-other-schema-name {
+    CREATE TABLE t(a, b CHECK (temp.t.b > 0));
+    INSERT INTO t VALUES(1, 1);
+    ALTER TABLE t RENAME TO u;
+    INSERT INTO u VALUES(2, 2);
+    SELECT sql LIKE '%CHECK (%temp%.%u%.b > 0))' FROM sqlite_schema WHERE name = 'u';
+    SELECT * FROM u ORDER BY a;
+}
+expect {
+    1
+    1|1
+    2|2
+}
+
+# In a view, SQLite renames the table in `main.t.b` too.
+@cross-check-integrity
+test rename-table-rewrites-schema-qualified-view-column {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES(1, 2);
+    CREATE VIEW v AS SELECT main.t.b AS x, MAIN."T".a AS y FROM main.t;
+    ALTER TABLE t RENAME TO u;
+    SELECT * FROM v;
+    SELECT sql LIKE '%main.%u%.b AS x, MAIN.%u%.a AS y FROM main.%u%', instr(sql, 'T".a') FROM sqlite_schema WHERE name = 'v';
+}
+expect {
+    2|1
+    1|0
+}

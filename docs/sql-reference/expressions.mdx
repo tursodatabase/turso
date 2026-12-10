@@ -58,7 +58,7 @@ The PostgreSQL frontend has a `boolean` type, and supports `TRUE` and `FALSE` li
 
 As in PostgreSQL, a boolean has no arithmetic operators: `(1 < 2) + 1` fails with `operator does not exist: boolean + integer`. Cast it to an integer first: `(1 < 2)::int + 1`.
 
-The PostgreSQL frontend refuses a comparison, an arithmetic operator or a bit operator that PostgreSQL does not have for the types of its operands. `text_column = 1`, `timestamptz_column > 5`, `true = 1` and `-date_column` fail with `operator does not exist` (SQLSTATE `42883`). Cast an operand to the type of the other, as in `text_column = 1::text`. A string literal takes the type of the other operand, so `text_column = '1'`, `timestamptz_column > '2024-01-01'` and `1 = '1'` work, and a literal that is not a value of that type fails: `1 = 'a'` fails with `invalid input syntax for type integer` (SQLSTATE `22P02`).
+The PostgreSQL frontend refuses a comparison, an arithmetic operator or a bit operator that PostgreSQL does not have for the types of its operands. `text_column = 1`, `timestamptz_column > 5`, `true = 1` and `-date_column` fail with `operator does not exist` (SQLSTATE `42883`). Cast an operand to the type of the other, as in `text_column = 1::text`. A string literal takes the type of the other operand, so `text_column = '1'`, `timestamptz_column > '2024-01-01'` and `1 = '1'` work, and a literal that is not a value of that type fails: `1 = 'a'` fails with `invalid input syntax for type integer` (SQLSTATE `22P02`). A CASE whose values are string literals is text, as in PostgreSQL, so `1 = CASE WHEN true THEN '1' END` fails with `42883`.
 
 `CREATE TABLE ... AS SELECT` of a boolean, such as `CREATE TABLE c AS SELECT 1 < 2 AS x`, is not supported in the PostgreSQL frontend and fails with SQLSTATE `0A000`.
 
@@ -122,33 +122,6 @@ Comparison operators, `IN` and `BETWEEN` also accept row values, which compare e
 |----------|-------------|---------|--------|
 | `\|\|` | Concatenation | `'hello' \|\| ' ' \|\| 'world'` | `'hello world'` |
 
-When either operand is an array, `||` performs array concatenation instead. See [Array Operators](#array-operators).
-
-### Array Operators
-
-<Info>
-**Turso Extension**: Array operators are a Turso-specific feature not available in SQLite.
-</Info>
-
-| Operator | Description | Example | Result |
-|----------|-------------|---------|--------|
-| `@>` | Contains all | `ARRAY[1,2,3] @> ARRAY[1,2]` | `1` |
-| `&&` | Overlaps | `ARRAY[1,2,3] && ARRAY[3,4,5]` | `1` |
-| `\|\|` | Array concat | `ARRAY[1,2] \|\| ARRAY[3,4]` | `[1,2,3,4]` |
-| `=`, `!=`, `<`, `>`, `<=`, `>=` | Comparison | `ARRAY[1,2] < ARRAY[1,3]` | `1` |
-
-The `@>` operator tests if the left array contains all elements of the right array. The `&&` operator tests if two arrays share any common elements. Both return `1` (true) or `0` (false).
-
-Array comparison is element-wise from left to right. If all compared elements are equal, the shorter array is considered less than the longer one.
-
-```sql
-SELECT ARRAY[1,2,3] @> ARRAY[1,3];     -- 1 (contains both 1 and 3)
-SELECT ARRAY[1,2] && ARRAY[3,4];       -- 0 (no common elements)
-SELECT ARRAY[1,2] < ARRAY[1,2,3];      -- 1 (shorter is less)
-```
-
-For the full reference, see [Array Functions](/docs/sql-reference/functions/array).
-
 ## CAST Expression
 
 The CAST expression converts a value to a specified type.
@@ -169,10 +142,6 @@ SELECT CAST('123' AS INTEGER);   -- 123
 SELECT CAST('abc' AS INTEGER);   -- 0
 SELECT CAST(NULL AS INTEGER);    -- NULL
 ```
-
-<Info>
-**Turso Extension**: In STRICT tables with custom types, `CAST(value AS custom_type)` applies the custom type's ENCODE function. See [CREATE TYPE](/docs/sql-reference/statements/create-type) for details.
-</Info>
 
 ## COLLATE Expression
 
@@ -266,6 +235,8 @@ The IN expression tests whether a value matches any value in a list or subquery 
 ```sql
 expression [NOT] IN (value1, value2, ...)
 expression [NOT] IN (select-statement)
+expression [NOT] IN [schema-name.]table-name
+expression [NOT] IN [schema-name.]table-function(arguments)
 ```
 
 ```sql
@@ -274,6 +245,15 @@ SELECT 'red' NOT IN ('blue', 'green');   -- 1
 
 SELECT name FROM users
 WHERE id IN (SELECT user_id FROM orders WHERE total > 100);
+```
+
+A name after IN is a short form of `(SELECT * FROM name)`. The name can be a table, a view, a common table expression (CTE) or a table-valued function. The table must have one column.
+
+```sql
+SELECT 3 IN generate_series(1, 5);      -- 1
+
+SELECT name FROM users
+WHERE id IN banned_user_ids;            -- banned_user_ids has one column
 ```
 
 ## EXISTS Expression
@@ -394,6 +374,14 @@ SELECT * FROM products
 WHERE price > (SELECT AVG(price) FROM products);
 ```
 
+The `ORDER BY` of a subquery cannot name a column of an outer query, as in SQLite. It can name a result column of the subquery, and that result column can read an outer column:
+
+```sql
+SELECT k,
+    (SELECT id FROM (SELECT id, vector_distance_jaccard(t.e, q.v) AS d FROM t ORDER BY d LIMIT 1))
+FROM q;
+```
+
 ## RAISE Function
 
 The RAISE function raises an error condition. In standard SQLite, RAISE can only be used inside triggers. In Turso, `RAISE(ABORT, msg)` can also be used outside triggers — in CHECK constraints, custom type ENCODE expressions, and standalone queries. The other forms (`RAISE(IGNORE)`, `RAISE(ROLLBACK, msg)`, `RAISE(FAIL, msg)`) are only valid inside triggers.
@@ -422,12 +410,6 @@ BEGIN
         WHEN NEW.age < 0 THEN RAISE(ABORT, 'age must be non-negative')
     END;
 END;
-
--- In a custom type ENCODE expression
-CREATE TYPE positive_int BASE integer
-    ENCODE CASE WHEN value > 0 THEN value
-                ELSE RAISE(ABORT, 'value must be positive') END
-    DECODE value;
 ```
 
 ## Operator Precedence
@@ -441,7 +423,7 @@ Operators are evaluated in the following order (highest precedence first):
 | 3 | `*`, `/` |
 | 4 | `+`, `-` |
 | 5 | `<<`, `>>`, `&`, `\|` |
-| 6 | `<`, `<=`, `>`, `>=`, `@>`, `&&` |
+| 6 | `<`, `<=`, `>`, `>=` |
 | 7 | `=`, `==`, `!=`, `<>`, `IS`, `IS NOT`, `IS DISTINCT FROM`, `IN`, `LIKE`, `GLOB`, `REGEXP`, `BETWEEN` |
 | 8 | `NOT` |
 | 9 | `AND` |

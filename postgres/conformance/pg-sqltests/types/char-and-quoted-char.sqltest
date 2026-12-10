@@ -1,0 +1,129 @@
+@database :memory:
+
+test char-names-give-the-type-they-name {
+    create table t (a char, b char(3), c "char", d character, e character(2), f bpchar, g pg_catalog."char", h pg_catalog.char); select attname, atttypid::regtype, format_type(atttypid, atttypmod) from pg_attribute where attrelid = 't'::regclass and attnum > 0 order by attnum
+}
+expect {
+    a|character|character(1)
+    b|character|character(3)
+    c|"char"|"char"
+    d|character|character(1)
+    e|character|character(2)
+    f|character|bpchar
+    g|"char"|"char"
+    h|"char"|"char"
+}
+
+test char-names-give-the-oid-they-name {
+    select 'char'::regtype::oid, 'character'::regtype::oid, 'bpchar'::regtype::oid, '"char"'::regtype::oid, 'pg_catalog."char"'::regtype::oid
+}
+expect {
+    1042|1042|1042|18|18
+}
+
+test char-names-in-a-cast {
+    select format_type(1042, null), format_type(1042, 7), format_type(18, null), 'a'::char = 'a'::bpchar
+}
+expect {
+    character|character(3)|"char"|t
+}
+
+test char-column-of-char-n-pads {
+    create table t (a char(3), c "char"); insert into t values ('a', 'a'); select octet_length(a), octet_length(c::text), length(a) from t
+}
+expect {
+    3|1|1
+}
+
+test char-column-of-char-rejects-a-long-text {
+    create table t (a char); insert into t values ('ab')
+}
+@sqlstate 22001
+expect error {
+    value too long for type character\(1\)
+}
+
+test char-column-of-quoted-char-cuts-a-long-text {
+    create table t (c "char"); insert into t values ('ab'); select c from t
+}
+expect {
+    a
+}
+
+test char-cast-of-char-to-quoted-char {
+    select 'abc'::char::"char", 'abc'::char(3)::"char", ' abc'::char(4)::"char" = ' '::"char", ''::char::"char" = ''::"char"
+}
+expect {
+    a|a|t|f
+}
+
+test char-cast-of-quoted-char-to-char {
+    select 'a'::"char"::char, 'a'::"char"::char(3) = 'a'::char(3), octet_length('a'::"char"::char(3))
+}
+expect {
+    a|t|3
+}
+
+test char-cast-of-quoted-char-to-char-n-round-trip {
+    select 'a'::"char"::char(3)::"char", octet_length('a'::char(3)::"char"::char(3))
+}
+expect {
+    a|3
+}
+
+test char-cast-of-an-escaped-byte-to-char {
+    select octet_length('\377'::"char"::char), '\101'::"char"::char(2) = 'A '::char(2)
+}
+expect {
+    1|t
+}
+
+test char-cast-of-quoted-char-to-varchar-and-text {
+    select 'a'::"char"::varchar(3), 'a'::"char"::text, 'a'::char(3)::"char"::varchar
+}
+expect {
+    a|a|a
+}
+
+test char-cast-of-char-n-to-text-trims {
+    select 'a'::char(3)::text, 'a'::char(3)::"char"::text, length('a'::char(3)::text)
+}
+expect {
+    a|a|1
+}
+
+test char-quoted-char-and-char-n-are-not-equal-types {
+    select 'a'::"char" = 'a'::char(3), 'a '::char(3) = 'a'::"char"
+}
+expect {
+    t|t
+}
+
+test char-quoted-char-and-char-n-compare-as-text {
+    select 'a'::"char" < 'b'::char(3), 'b'::char(3) > 'a'::"char"
+}
+expect {
+    t|t
+}
+
+test char-quoted-char-and-char-n-in-a-column-comparison {
+    create table t (a char(3), c "char"); insert into t values ('a', 'a'), ('b', 'a'); select a, c from t where a = c order by a
+}
+expect {
+    a  |a
+}
+
+test char-quoted-char-and-char-n-join {
+    create table t (a char(3), c "char"); insert into t values ('a', 'a'), ('b', 'c'); select t1.a, t2.c from t t1 join t t2 on t1.a = t2.c
+}
+expect {
+    a  |a
+}
+
+test char-and-char-n-in-a-union {
+    SELECT 'a'::"char" UNION SELECT 'a'::char(3) ORDER BY 1;
+}
+@sqlstate 42804
+expect error {
+    UNION types "char" and character cannot be matched
+}

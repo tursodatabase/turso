@@ -411,7 +411,7 @@ PRAGMA busy_timeout = 5000;   -- 5 seconds
 
 ### query_only
 
-When enabled, prevents any changes to the database.
+When enabled, prevents changes to the database, including sequence updates from `nextval()` and `setval()` inside a `SELECT`.
 
 ```sql
 PRAGMA query_only = 1;    -- enable read-only mode
@@ -869,30 +869,7 @@ Built-in encryption protects database storage, WAL, and encrypted MVCC storage. 
 
 MVCC recovery ignores an incomplete or checksum-invalid log tail and keeps the preceding committed frames. A checksum-valid encrypted frame that cannot be decrypted with the configured key causes opening or recovery to fail.
 
-## Custom Types
-
-<Info>
-**Turso Extension**: Custom types are a Turso-specific feature.
-</Info>
-
-### list_types
-
-Lists all available types (built-in and custom) with their metadata.
-
-```sql
-PRAGMA list_types;
--- type    | parent | encode | coerce | decode | default | operators
--- INTEGER |        |        |        |        |         |
--- REAL    |        |        |        |        |         |
--- TEXT    |        |        |        |        |         |
--- BLOB    |        |        |        |        |         |
--- ANY     |        |        |        |        |         |
-```
-
-See [CREATE TYPE](/docs/sql-reference/statements/create-type) for creating custom types.
-
 ## See Also
 
 - [Transactions](/docs/sql-reference/statements/transactions) for transaction control
-- [CREATE TYPE](/docs/sql-reference/statements/create-type) for custom type definitions
 - [Compatibility](/docs/sql-reference/compatibility) for the full list of supported PRAGMAs

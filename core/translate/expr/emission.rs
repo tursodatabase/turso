@@ -86,11 +86,7 @@ fn emit_current_time_function(
 ) -> Result<usize> {
     emit_function_call(
         program,
-        FuncCtx {
-            func: Func::Scalar(func),
-            arg_count: 0,
-            collation: CollationSeq::BINARY,
-        },
+        FuncCtx::new(Func::Scalar(func), 0),
         &[],
         target_register,
     )?;
@@ -126,20 +122,20 @@ pub fn emit_function_call(
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
-    resolver: &Resolver<'_>,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
+    // plan_subqueries_from_returning bound the names, so they are not bound
+    // here again.
+    crate::translate::select::debug_assert_exprs_bound(returning.iter().filter_map(
+        |rc| match rc {
+            ast::ResultColumn::Expr(expr, _) => Some(expr.as_ref()),
+            ast::ResultColumn::Star | ast::ResultColumn::TableStar(_) => None,
+        },
+    ));
 
     for rc in returning.iter_mut() {
         match rc {
             ast::ResultColumn::Expr(expr, alias) => {
-                bind_and_rewrite_expr(
-                    expr,
-                    Some(table_references),
-                    &BindScope::default(),
-                    resolver,
-                )?;
-
                 let vec_size = expr_vector_size(expr)?;
                 if vec_size != 1 {
                     crate::bail_parse_error!(
@@ -159,15 +155,16 @@ pub fn process_returning_clause(
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.as_str().to_string()))
                     }
-                    None => (None, None),
+                    Some(ast::As::ReplacedColumnName(_)) | None => (None, None),
                 };
 
                 result_columns.push(ResultSetColumn {
                     expr: expr.as_ref().clone(),
                     alias,
                     implicit_column_name,
+                    written_name: None,
                     contains_aggregates: false,
-                    values_condition_type: None,
+                    values_type: None,
                 });
             }
             ast::ResultColumn::Star => {
@@ -191,13 +188,14 @@ pub fn process_returning_clause(
                         expr: column_expr,
                         alias: column.name.clone(),
                         implicit_column_name: None,
+                        written_name: None,
                         contains_aggregates: false,
-                        values_condition_type: None,
+                        values_type: None,
                     });
                 }
             }
             ast::ResultColumn::TableStar(_) => {
-                crate::bail_parse_error!("RETURNING may not use \"TABLE.*\" wildcards");
+                unreachable!("plan_subqueries_from_returning refuses TABLE.* in RETURNING")
             }
         }
     }
@@ -234,6 +232,7 @@ impl ReturningBufferCtx {
             })
             .try_collect()?;
         let buffer_table = Arc::new(BTreeTable::new(
+            program.ident_rules(),
             0,
             table_name.to_string(),
             crate::alloc::vec![],
@@ -298,7 +297,7 @@ pub(crate) fn emit_returning_scan_back(program: &mut ProgramBuilder, buf: &Retur
 /// When `returning_buffer` is `Some`, the results are buffered into an ephemeral table
 /// instead of being yielded immediately. A subsequent call to `emit_returning_scan_back`
 /// will drain the buffer and yield the rows to the caller.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_returning_results<'a>(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -314,7 +313,6 @@ pub(crate) fn emit_returning_results<'a>(
     }
 
     let cache_state = seed_returning_row_image_in_cache(
-        program,
         table_references,
         reg_columns_start,
         rowid_reg,
@@ -336,15 +334,6 @@ pub(crate) fn emit_returning_results<'a>(
                 NoConstantOptReason::RegisterReuse,
             )?;
         }
-
-        // Decode array columns in RETURNING results (record blob -> JSON text).
-        crate::translate::result_row::emit_array_decode_for_results(
-            program,
-            result_columns,
-            table_references,
-            result_start_reg,
-            resolver,
-        )?;
 
         if let Some(buf) = returning_buffer {
             // Buffer into ephemeral table instead of yielding directly.
@@ -390,7 +379,6 @@ pub(crate) struct ReturningRowImageCacheState {
 }
 
 pub(crate) fn seed_returning_row_image_in_cache<'a>(
-    program: &mut ProgramBuilder,
     table_references: &TableReferences,
     reg_columns_start: usize,
     rowid_reg: usize,
@@ -412,33 +400,16 @@ pub(crate) fn seed_returning_row_image_in_cache<'a>(
             table: table.internal_id,
         }),
         rowid_reg,
-        false,
     );
     for (i, column) in table.columns().iter().enumerate() {
-        let raw_reg = if column.is_rowid_alias() {
-            rowid_reg
-        } else {
-            reg_columns_start + layout.to_reg_offset(i)
-        };
-        // The write registers hold stored (encoded) values. Produce the
-        // user-facing value in a fresh register so RETURNING shows decoded
-        // results — this is a no-op for regular columns.
-        let decoded_reg = program.alloc_register();
-        emit_user_facing_column_value(
-            program,
-            raw_reg,
-            decoded_reg,
-            column,
-            table.table.is_strict(),
-            resolver,
-        )?;
+        let raw_reg = layout.column_register(reg_columns_start, rowid_reg, i, column);
         let expr = Expr::Column {
             database: None,
             table: table.internal_id,
             column: i,
             is_rowid_alias: column.is_rowid_alias(),
         };
-        resolver.cache_expr_reg(std::borrow::Cow::Owned(expr), decoded_reg, false);
+        resolver.cache_expr_reg(std::borrow::Cow::Owned(expr), raw_reg);
     }
 
     Ok(ReturningRowImageCacheState {

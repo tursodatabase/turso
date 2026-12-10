@@ -29,7 +29,8 @@ pub(crate) trait ExprProperties<
     fn rowid_is_nonnull(&self, source: SourceId) -> bool;
     fn register_affinity(&self, register: usize) -> Option<Affinity>;
     fn register_collation(&self, register: usize) -> Option<TextCollation>;
-    fn subquery_affinity(&self, query: SubqueryId, result_reg: usize) -> Option<Affinity>;
+    /// The affinity of result column `column` of a subquery.
+    fn subquery_affinity(&self, query: SubqueryId, column: usize) -> Option<Affinity>;
     /// The comparison affinity of a CAST to `ty` when `ty` is a registered
     /// type, which is that of a column of the type. None when `ty` is not
     /// registered, or when the context has no schema to look it up in.
@@ -66,8 +67,8 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
     }
 
     /// The context of an expression stored in the schema, such as a generated
-    /// column or an index expression of `table`, whose columns are resolved
-    /// as [crate::schema::resolve_gencol_expr_columns] does.
+    /// column or an index expression of `table`, whose columns are bound to
+    /// [crate::ast::TableInternalId::SELF_TABLE].
     pub(crate) fn over_schema_table(
         table: &'a BTreeTable,
         resolver: &'a Resolver<'schema>,
@@ -107,6 +108,7 @@ impl<'a, 'schema> ExprContext<'a, 'schema> {
                 schema.table,
                 self.resolver.schema(),
                 self.resolver.catalog.symbol_table,
+                self.resolver.catalog.dialect.as_ref(),
             );
         }
         TypeEnv::new(self.tables.tables, self.resolver)
@@ -146,6 +148,20 @@ impl ExprProperties for ExprContext<'_, '_> {
                 .ok_or_else(|| LimboError::ParseError("column not found".to_string()))?;
             return Ok(column_collation(column));
         }
+        // A column that a register holds has the collation of the register.
+        // SQLite reads an upsert's `excluded.x` from a register with no
+        // collation (resolve.c lookupName, EXCLUDED_TABLE_NUMBER).
+        let column_expr = Expr::Column {
+            database: None,
+            table: source,
+            column,
+            is_rowid_alias: false,
+        };
+        if let Some(register) = self.resolver.resolve_cached_expr_reg(&column_expr) {
+            if let Some(register_column) = self.resolver.register_columns.get(&register) {
+                return Ok(register_column.collation);
+            }
+        }
         self.tables.column_collation(source, column)
     }
 
@@ -171,9 +187,9 @@ impl ExprProperties for ExprContext<'_, '_> {
             .and_then(|column| column.collation)
     }
 
-    fn subquery_affinity(&self, query: TableInternalId, result_reg: usize) -> Option<Affinity> {
+    fn subquery_affinity(&self, query: TableInternalId, column: usize) -> Option<Affinity> {
         let subquery = self.resolver.row_value_subqueries.get(query)?;
-        Some(subquery.column(result_reg)?.affinity)
+        Some(subquery.column(column)?.affinity)
     }
 
     fn cast_affinity(&self, ty: &crate::ast::Type) -> Option<Affinity> {
@@ -271,7 +287,7 @@ impl ExprProperties for TableMetadata<'_> {
         None
     }
 
-    fn subquery_affinity(&self, query: TableInternalId, _result_reg: usize) -> Option<Affinity> {
+    fn subquery_affinity(&self, query: TableInternalId, _column: usize) -> Option<Affinity> {
         self.tables?.scalar_subquery_affinity(query)
     }
 

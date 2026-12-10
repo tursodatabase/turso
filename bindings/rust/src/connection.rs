@@ -28,7 +28,7 @@ enum Operation {
     Batch,
 }
 
-pub(crate) struct ConnectionOperationGate {
+struct ConnectionOperationGate {
     state: AtomicUsize,
 }
 
@@ -49,7 +49,7 @@ pub struct Connection {
     // later BEGIN issued through SQL or a clone of this connection.
     dangling_tx: Arc<Mutex<Option<(u64, DropBehavior)>>>,
     pub(crate) extra_io: Option<Arc<dyn Fn(Waker) -> Result<()> + Send + Sync>>,
-    pub(crate) operation_gate: Arc<ConnectionOperationGate>,
+    operation_gate: Arc<ConnectionOperationGate>,
 }
 
 assert_send_sync!(Connection);

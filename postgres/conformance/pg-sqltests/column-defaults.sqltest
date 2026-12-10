@@ -1,0 +1,96 @@
+# A column DEFAULT is bound once, with the schema, and evaluated each time a
+# statement stores it.
+
+@database :memory:
+
+test default-now-is-the-transaction-time {
+    CREATE TABLE d (id int, t timestamptz DEFAULT now());
+    BEGIN;
+    INSERT INTO d (id) VALUES (1);
+    INSERT INTO d (id) VALUES (2);
+    INSERT INTO d DEFAULT VALUES;
+    COMMIT;
+    SELECT count(DISTINCT t) FROM d;
+}
+expect {
+    1
+}
+
+test default-clock-timestamp-is-read-at-each-insert {
+    CREATE TABLE d (id int, t timestamptz DEFAULT clock_timestamp());
+    BEGIN;
+    INSERT INTO d (id) VALUES (1);
+    INSERT INTO d (id) VALUES (2);
+    COMMIT;
+    SELECT count(DISTINCT t) FROM d;
+}
+expect {
+    2
+}
+
+test default-is-evaluated-at-insert-not-at-create {
+    CREATE TABLE d (id int, t timestamptz DEFAULT clock_timestamp());
+    CREATE TABLE marker (c timestamptz);
+    INSERT INTO marker SELECT clock_timestamp();
+    INSERT INTO d (id) VALUES (1);
+    SELECT d.t > marker.c FROM d, marker;
+}
+expect {
+    t
+}
+
+test default-call-takes-the-cast-of-its-argument {
+    CREATE TABLE d (id int, t interval DEFAULT age('2020-01-02 10:00'::timestamp, '2020-01-01 09:00'));
+    INSERT INTO d (id) VALUES (1);
+    SELECT t FROM d;
+}
+expect {
+    1 day 01:00:00
+}
+
+test default-call-takes-the-cast-in-default-values {
+    CREATE TABLE d (t interval DEFAULT age('2020-01-02 10:00'::timestamp, '2020-01-01 09:00'));
+    INSERT INTO d DEFAULT VALUES;
+    SELECT t FROM d;
+}
+expect {
+    1 day 01:00:00
+}
+
+test default-call-takes-the-cast-in-an-explicit-default {
+    CREATE TABLE d (id int, t interval DEFAULT age('2020-01-02 10:00'::timestamp, '2020-01-01 09:00'));
+    INSERT INTO d VALUES (1, DEFAULT);
+    UPDATE d SET t = NULL;
+    UPDATE d SET t = DEFAULT;
+    SELECT t FROM d;
+}
+expect {
+    1 day 01:00:00
+}
+
+test default-call-takes-the-cast-in-add-column {
+    CREATE TABLE d (id int);
+    INSERT INTO d VALUES (1);
+    ALTER TABLE d ADD COLUMN t interval DEFAULT age('2020-01-02 10:00'::timestamp, '2020-01-01 09:00');
+    SELECT t FROM d;
+}
+expect {
+    1 day 01:00:00
+}
+
+test default-call-takes-the-cast-in-on-conflict-update {
+    CREATE TABLE d (id int PRIMARY KEY, t interval DEFAULT age('2020-01-02 10:00'::timestamp, '2020-01-01 09:00'));
+    INSERT INTO d VALUES (1, NULL);
+    INSERT INTO d VALUES (1, NULL) ON CONFLICT (id) DO UPDATE SET t = DEFAULT;
+    SELECT t FROM d;
+}
+expect {
+    1 day 01:00:00
+}
+
+test default-call-without-a-best-candidate-fails-at-create {
+    CREATE TABLE d (t interval DEFAULT age('2020-01-01'));
+}
+expect error {
+    function age\(unknown\) is not unique
+}

@@ -66,6 +66,17 @@ pub fn check_statement_privileges(
         | ast::Stmt::CreateMaterializedView { view_name, .. } => create_in_schema_denial(view_name),
         ast::Stmt::CreateVirtualTable(create) => create_in_schema_denial(&create.tbl_name),
         ast::Stmt::CreateSequence { seq_name, .. } => create_in_schema_denial(seq_name),
+        ast::Stmt::CreateFunction { name, .. } => create_in_schema_denial(name),
+        // Only the owner may drop a function. A function belongs to the role
+        // that made it, which only a superuser can do until GRANT on
+        // schemas exists.
+        ast::Stmt::DropFunction { functions, .. } => {
+            let name = functions
+                .first()
+                .map(|function| function.name.name.as_str().to_string())
+                .unwrap_or_default();
+            PermissionDenied::owner(Action::Drop, Object::Function(name))
+        }
         ast::Stmt::AlterSequenceOwnedBy { seq_name, .. } => {
             let namespace = crate::translate::sequence::sequence_namespace(seq_name, resolver)
                 .ok()
@@ -327,7 +338,7 @@ fn relation_owner(resolver: &Resolver, namespace: NamespaceRef, name: &str) -> O
     if namespace.database_id != MAIN_DB_ID {
         return None;
     }
-    let normalized = crate::util::normalize_ident(name);
+    let normalized = crate::util::normalize_ident(resolver.schema().ident_rules(), name);
     resolver.with_schema(MAIN_DB_ID, |schema| {
         resolver
             .catalog
@@ -396,17 +407,19 @@ pub(crate) fn check_sequence_read(
 
 /// Fails if the statement is compiled for a role that does not have
 /// `privilege` on relation `name` of `namespace`, a table, view or
-/// materialized view, which `object` names in the error. Inside a view, the
-/// view's owner is the reader, as in PostgreSQL, so a view shows its readers
-/// the tables its owner may read. Relations outside the main database, temp
-/// among them, have no privileges, and everyone uses them.
+/// materialized view, which the result of `object` names in the error. The
+/// check calls `object` only when it fails, so that the usual case does not
+/// allocate the name. Inside a view, the view's owner is the reader, as in
+/// PostgreSQL, so a view shows its readers the tables that its owner can read.
+/// Relations outside the main database, temp among them, have no privileges,
+/// and everyone uses them.
 pub(crate) fn check_privilege(
     resolver: &Resolver,
     connection: &Arc<Connection>,
     namespace: NamespaceRef,
     name: &str,
     privilege: ast::Privilege,
-    object: Object,
+    object: impl FnOnce() -> Object,
 ) -> Result<()> {
     if !resolver.role_is_not_superuser || namespace.database_id != MAIN_DB_ID {
         return Ok(());
@@ -426,7 +439,8 @@ pub(crate) fn check_privilege(
         _ => Action::Write,
     };
     Err(permission_denied(PermissionDenied::privilege(
-        action, object,
+        action,
+        object(),
     )))
 }
 
@@ -442,7 +456,7 @@ pub(crate) fn check_write_privileges(
     reads_columns: bool,
 ) -> Result<()> {
     let object = || Object::Table(name.to_string());
-    check_privilege(resolver, connection, namespace, name, privilege, object())?;
+    check_privilege(resolver, connection, namespace, name, privilege, object)?;
     if reads_columns {
         check_privilege(
             resolver,
@@ -450,7 +464,7 @@ pub(crate) fn check_write_privileges(
             namespace,
             name,
             ast::Privilege::Select,
-            object(),
+            object,
         )?;
     }
     Ok(())
@@ -475,7 +489,7 @@ pub(crate) fn hide_constraint_values_from_role_without_select(
         namespace,
         name,
         ast::Privilege::Select,
-        Object::Table(name.to_string()),
+        || Object::Table(name.to_string()),
     )
     .is_ok();
     if !may_read {
@@ -568,6 +582,15 @@ pub(crate) fn check_pragma_function(resolver: &Resolver, pragma_name: &str) -> R
     )))
 }
 
+/// Fails if the statement is compiled for a role that is not a superuser,
+/// which may not create a relation named `name` in its schema.
+pub(crate) fn check_create_in_schema(resolver: &Resolver, name: &ast::QualifiedName) -> Result<()> {
+    if !resolver.role_is_not_superuser {
+        return Ok(());
+    }
+    Err(permission_denied(create_in_schema_denial(name)))
+}
+
 fn create_in_schema_denial(name: &ast::QualifiedName) -> PermissionDenied {
     let schema = name
         .namespace
@@ -611,7 +634,10 @@ pub fn translate_grant(
     };
     let mut main_database_relations = Vec::with_capacity(relations.len());
     for qualified_name in relations {
-        let normalized_name = crate::util::normalize_ident(qualified_name.name.as_str());
+        let normalized_name = crate::util::normalize_ident(
+            resolver.schema().ident_rules(),
+            qualified_name.name.as_str(),
+        );
         // A schema that does not exist is reported as such, not as a
         // missing relation.
         if qualified_name.namespace.is_some() {

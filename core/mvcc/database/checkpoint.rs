@@ -40,6 +40,7 @@ use std::num::NonZeroU64;
 use std::ops::Bound;
 #[cfg(any(test, injected_yields))]
 use strum::EnumCount;
+use turso_macros::spec;
 
 use super::lookup_tx_state;
 /// A checkpoint step that walks rows yields after it has visited this many, so that a large
@@ -2101,6 +2102,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     /// Apply deferred root-map mutations, advance `durable_txid_max`, and publish the staged
     /// page-1 header + schema roots. Caller must either hold `blocking_checkpoint_lock` write
     /// (truncate / explicit passive) or run inside `MvStore::finish_passive_publish_window`.
+    #[spec(
+        requires: self.durable_txid_max_new
+            >= self.mvstore.durable_txid_max.load(Ordering::SeqCst),
+    )]
     fn apply_checkpoint_publish_window(
         &mut self,
         materialized_at: WalPos,
