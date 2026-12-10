@@ -4588,6 +4588,7 @@ fn begin_fresh_mvcc_tx(
     connection: &Connection,
     expected_schema_generation: Option<u64>,
 ) -> Result<u64> {
+    refuse_second_serializable_database(mode, connection)?;
     let checkpoint_read_guard =
         mv_store.try_acquire_checkpoint_read_guard_for_fresh_mvcc_begin()?;
     let opened_pager_read_tx = !pager.holds_read_lock();
@@ -4616,6 +4617,26 @@ fn begin_fresh_mvcc_tx(
             Err(err)
         }
     }
+}
+
+/// Refuses to begin the MVCC transaction of a second database for a SERIALIZABLE BEGIN
+/// CONCURRENT transaction. The caller begins a fresh MVCC transaction, so each MVCC
+/// transaction that the connection has is of another database. COMMIT checks the part of
+/// a transaction in each database alone, and the part in a database that the transaction
+/// only read does not check its reads, so write skew across two databases would commit.
+fn refuse_second_serializable_database(
+    mode: &TransactionMode,
+    connection: &Connection,
+) -> Result<()> {
+    if *mode == TransactionMode::Concurrent
+        && (connection.get_mv_tx().is_some() || connection.next_attached_mv_tx().is_some())
+        && connection.transaction_isolation() == IsolationLevel::Serializable
+    {
+        return Err(LimboError::TxError(
+            "a SERIALIZABLE transaction cannot use more than one MVCC database".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn pager_db_size_for_named_savepoint(pager: &Arc<Pager>) -> IOResultOr<u32> {
@@ -5263,11 +5284,6 @@ pub fn op_transaction_inner(
                 if updated {
                     conn.set_tx_state(new_transaction_state);
                 }
-                if statement_writes_db {
-                    if let Some(mv_store) = mv_store.as_ref() {
-                        refuse_serializable_write(mv_store, connection, *db)?;
-                    }
-                }
                 if is_secondary_db
                     && started_secondary_tx
                     && !conn.with_named_savepoints(|s| s.is_empty())
@@ -5425,20 +5441,6 @@ pub fn op_transaction_inner(
             }
         }
     }
-}
-
-/// COMMIT checks the reads of a SERIALIZABLE transaction, but the tests of that check come in a
-/// later change. Until then, refuse a write in such a transaction.
-fn refuse_serializable_write(mv_store: &MvStore, connection: &Connection, db: usize) -> Result<()> {
-    let Some((tx_id, TransactionMode::Concurrent)) = connection.get_mv_tx_for_db(db) else {
-        return Ok(());
-    };
-    if mv_store.tx_isolation(tx_id)? == IsolationLevel::Serializable {
-        return Err(LimboError::TxError(
-            "SERIALIZABLE transactions that write are not supported yet".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// The MvStore of database `db` for this statement, like
