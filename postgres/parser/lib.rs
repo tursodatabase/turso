@@ -255,7 +255,7 @@ pub fn returns_rows(parsed: &ParseResult) -> bool {
     }
 }
 
-fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
+pub(crate) fn first_statement(parsed: &ParseResult) -> Option<&NodeEnum> {
     parsed.protobuf.stmts.first()?.stmt.as_ref()?.node.as_ref()
 }
 

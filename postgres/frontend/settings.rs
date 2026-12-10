@@ -11,13 +11,23 @@ pub(crate) enum SettingScope {
     Transaction,
 }
 
-#[derive(Default)]
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
     prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
+    /// The transaction state of the session. SET and SHOW of `transaction_isolation`
+    /// need it.
+    tx: Arc<crate::statement::PgTxState>,
 }
 
 impl PgSessionState {
+    pub(crate) fn new(tx: Arc<crate::statement::PgTxState>) -> Self {
+        Self {
+            settings: Mutex::default(),
+            prepared: Mutex::default(),
+            tx,
+        }
+    }
+
     /// Keeps a statement of `PREPARE`. Fails when the session has one with
     /// the name.
     pub(crate) fn prepare(
@@ -435,8 +445,8 @@ impl ConfigParameter {
                     ));
                 }
                 let level = isolation_level(self.name(), value)?;
-                // Only REPEATABLE READ passes, and that is the level of every transaction
-                // in PostgreSQL mode, so there is nothing to tell core.
+                let tx = &crate::session::session_state(conn)?.tx;
+                crate::session::change_tx_isolation(conn, tx, level)?;
                 Ok(pg_isolation_name(level).to_owned())
             }
             Self::Fixed(parameter) => {
@@ -463,12 +473,13 @@ impl ConfigParameter {
             Self::DefaultTransactionIsolation => {
                 pg_isolation_name(conn.default_transaction_isolation()).to_owned()
             }
-            // A PostgreSQL statement outside a transaction block runs at the default level.
-            Self::TransactionIsolation if conn.get_auto_commit() => {
-                pg_isolation_name(conn.default_transaction_isolation()).to_owned()
-            }
             Self::TransactionIsolation => {
-                pg_isolation_name(conn.transaction_isolation()).to_owned()
+                let level = match conn.context::<PgSessionState>() {
+                    Some(state) => crate::session::transaction_isolation(conn, &state.tx),
+                    None if conn.get_auto_commit() => conn.default_transaction_isolation(),
+                    None => conn.transaction_isolation(),
+                };
+                pg_isolation_name(level).to_owned()
             }
             Self::Fixed(parameter) => parameter.value.to_owned(),
         }
@@ -497,7 +508,7 @@ impl ConfigParameter {
 }
 
 /// The level `value` names. `None` (RESET, DEFAULT) selects REPEATABLE READ,
-/// the level Turso runs every transaction at today.
+/// the default level of Turso.
 fn isolation_level(
     name: &str,
     value: Option<&str>,
@@ -506,11 +517,12 @@ fn isolation_level(
         return Ok(IsolationLevel::Snapshot);
     };
     match turso_pg_parser::translator::check_isolation_level(value) {
-        Ok(()) => Ok(IsolationLevel::Snapshot),
+        Ok(()) => Ok(pg_isolation_level(value)
+            .expect("check_isolation_level accepts only the names of pg_isolation_name")),
         Err(IsolationLevelError::NotSupported) => Err(crate::error::sqlstate_error_with_hint(
             turso_pg_parser::sqlstate::SQLSTATE_FEATURE_NOT_SUPPORTED,
             format!("{name} '{value}' is not supported"),
-            "Turso transactions are snapshot isolation, i.e. REPEATABLE READ.",
+            "Turso supports REPEATABLE READ and SERIALIZABLE.",
         )),
         Err(IsolationLevelError::Invalid) => Err(crate::error::sqlstate_error(
             turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -518,6 +530,13 @@ fn isolation_level(
             None,
         )),
     }
+}
+
+/// The level that a PostgreSQL level name stands for, ignoring ASCII case.
+pub(crate) fn pg_isolation_level(name: &str) -> Option<IsolationLevel> {
+    [IsolationLevel::Snapshot, IsolationLevel::Serializable]
+        .into_iter()
+        .find(|level| name.eq_ignore_ascii_case(pg_isolation_name(*level)))
 }
 
 /// The PostgreSQL name of `level`. PostgreSQL implements REPEATABLE READ as snapshot isolation.

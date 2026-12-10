@@ -7,7 +7,8 @@ use std::task::Waker;
 use std::time::Duration;
 
 use turso_core::{
-    Connection, IOResult, LimboError, Row, StatementStatusCounter, StepResult, Value,
+    Connection, IOResult, IsolationLevel, LimboError, Row, StatementStatusCounter, StepResult,
+    Value,
 };
 
 use crate::error::in_failed_sql_transaction_error;
@@ -35,7 +36,8 @@ pub(crate) enum TxRole {
 
 /// Per-session transaction state that PostgreSQL keeps and Turso's core
 /// does not: the aborted-block flag, whether the current transaction has
-/// run its first query, and the access mode saved by each savepoint.
+/// run its first query, the access mode saved by each savepoint, and the
+/// implicit transaction of the running batch.
 #[derive(Default)]
 pub struct PgTxState {
     aborted: AtomicBool,
@@ -44,6 +46,22 @@ pub struct PgTxState {
     /// first. PostgreSQL restores the saved mode when the subtransaction
     /// ends, through RELEASE or ROLLBACK TO.
     savepoint_modes: std::sync::Mutex<Vec<(String, bool)>>,
+    /// The implicit transaction of the running batch, or None when no batch runs.
+    implicit_transaction: std::sync::Mutex<Option<ImplicitTransaction>>,
+}
+
+/// PostgreSQL runs the statements of a batch outside a transaction block in one
+/// implicit transaction, and a BEGIN in the batch makes it a transaction block.
+/// Turso runs each statement in its own transaction, so the session keeps what
+/// the BEGIN needs from the implicit transaction.
+#[derive(Clone, Copy)]
+pub(crate) struct ImplicitTransaction {
+    /// The level when the implicit transaction began, which a later change of
+    /// `default_transaction_isolation` does not change.
+    pub(crate) level: IsolationLevel,
+    /// Whether a statement took a snapshot, which is then the first query of the
+    /// transaction block.
+    pub(crate) snapshot: bool,
 }
 
 impl PgTxState {
@@ -68,13 +86,46 @@ impl PgTxState {
     }
 
     pub(crate) fn transaction_began(&self) {
-        self.query_started.store(false, Ordering::Relaxed);
+        let snapshot = self.implicit_transaction().is_some_and(|t| t.snapshot);
+        self.query_started.store(snapshot, Ordering::Relaxed);
         self.savepoint_modes.lock().unwrap().clear();
     }
 
-    pub(crate) fn transaction_ended(&self) {
+    pub(crate) fn transaction_ended(&self, conn: &Connection) {
         self.aborted.store(false, Ordering::Relaxed);
+        self.implicit_transaction_ended(conn);
         self.transaction_began();
+    }
+
+    /// The next statement of the batch begins a new implicit transaction.
+    fn implicit_transaction_ended(&self, conn: &Connection) {
+        if let Some(implicit) = self.implicit_transaction.lock().unwrap().as_mut() {
+            *implicit = ImplicitTransaction {
+                level: conn.transaction_isolation(),
+                snapshot: false,
+            };
+        }
+    }
+
+    /// Starts a batch, or returns false when one already runs.
+    pub(crate) fn batch_started(&self, level: IsolationLevel) -> bool {
+        let mut implicit = self.implicit_transaction.lock().unwrap();
+        if implicit.is_some() {
+            return false;
+        }
+        *implicit = Some(ImplicitTransaction {
+            level,
+            snapshot: false,
+        });
+        true
+    }
+
+    pub(crate) fn batch_ended(&self) {
+        *self.implicit_transaction.lock().unwrap() = None;
+    }
+
+    pub(crate) fn implicit_transaction(&self) -> Option<ImplicitTransaction> {
+        *self.implicit_transaction.lock().unwrap()
     }
 
     pub(crate) fn savepoint_created(&self, conn: &Connection, name: &str) {
@@ -98,6 +149,10 @@ impl PgTxState {
     }
 
     pub(crate) fn savepoint_released(&self, conn: &Connection, name: &str) {
+        // A RELEASE of a savepoint that began the transaction ends it.
+        if conn.get_auto_commit() {
+            self.implicit_transaction_ended(conn);
+        }
         let mut modes = self.savepoint_modes.lock().unwrap();
         if let Some(i) = modes.iter().rposition(|(n, _)| n == name) {
             conn.set_tx_read_only(modes[i].1);
@@ -205,6 +260,8 @@ impl Statement {
         };
         if !t.conn.get_auto_commit() {
             t.tx.query_started.store(true, Ordering::Relaxed);
+        } else if let Some(implicit) = t.tx.implicit_transaction.lock().unwrap().as_mut() {
+            implicit.snapshot = true;
         }
     }
 
@@ -312,7 +369,7 @@ impl Statement {
         };
         match t.role {
             TxRole::RollbackToSavepoint => t.tx.aborted.store(false, Ordering::Relaxed),
-            TxRole::Commit | TxRole::Rollback => t.tx.transaction_ended(),
+            TxRole::Commit | TxRole::Rollback => t.tx.transaction_ended(&t.conn),
             TxRole::Begin | TxRole::Other => {}
         }
     }
@@ -426,7 +483,7 @@ impl Statement {
             }
             Ok(IOResult::IO(_)) => unreachable!(),
         }
-        t.tx.transaction_ended();
+        t.tx.transaction_ended(&t.conn);
         if matches!(rollback.outcome, Ok(StepResult::Done)) && t.role == TxRole::Commit {
             self.commit_became_rollback = true;
         }
