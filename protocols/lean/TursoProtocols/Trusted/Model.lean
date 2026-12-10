@@ -367,6 +367,10 @@ def effect (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCore) (e : Effec
   | .LoadDirtyPages => setCore s (complete c (.Pages (u32 pages.length))) false
   | .WriteFrames r _ =>
     let s := writeFrames s r.first.bv.toNat pages tx.id (!sp)
+    -- `commit_prepared_frames` calls `complete_append_frame` for each frame,
+    -- which caches the frame.
+    let s := (rust := "core/storage/wal.rs:4963-4968 commit_prepared_frames" "core/storage/wal.rs:5193-5198 complete_append_frame")
+      (List.range pages.length).foldl (fun s j => cacheFrame s (pages.getD j 0) (r.first.bv.toNat + j)) s
     let s := if sp then s else { s with written := s.written ++ [tx.id] }
     let s := s.updConn i fun k => { k with dirty := true }
     setCore s (complete c .Ok) false
@@ -382,13 +386,15 @@ def effect (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCore) (e : Effec
 `WalFile::rollback` runs the extracted `wal_rollback.plan` with no savepoint:
 the WAL position of the connection goes back to the committed max frame. Then
 `end_write_tx` releases the write lock. The frames that the transaction wrote
-stay in the WAL above the committed max frame. The model has no checksums and
-no WAL header, so the checksum and the generation of the position are 0. -/
-leaf rollbackTx (rust := "core/storage/pager.rs:3940-3966 rollback_tx" "core/storage/wal.rs:4539-4596 rollback")
-    (s : Sys) (i : Nat) : Label × Sys :=
+stay in the WAL above the committed max frame, and `rollback_cache` drops them
+from the frame cache. The model has no checksums and no WAL header, so the
+checksum and the generation of the position are 0. `msg` is the label. -/
+leaf rollbackTx (rust := "core/storage/pager.rs:3940-3966 rollback_tx" "core/storage/wal.rs:4539-4596 rollback"
+    "core/storage/wal.rs:4590 rollback_cache")
+    (s : Sys) (i : Nat) (msg : String) : Label × Sys :=
   match (wal_rollback.plan ⟨s.maxFrame, (0#u32, 0#u32), 0#u32⟩ none).match with
   | .ok (.Ok p) =>
-    (.core i "rollback", { s with writer := none }.updConn i fun k =>
+    (.core i msg, { rollbackCache s p.max_frame.val with writer := none }.updConn i fun k =>
       { k with job := .idle, script := k.script.drop 1, localMax := p.max_frame })
   | _ => (.panic i, s)
 
@@ -399,17 +405,16 @@ def coreStep (o : Opts) (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCor
   | .ok (some (.Emit e), c', s') => (.core i (reprStr e), effect s' i tx sp c' e)
   | .ok (some (.Done _), _, s') =>
     if sp then
-      if tx.undo then rollbackTx s' i
+      if tx.undo then rollbackTx s' i "rollback"
       else (.core i "spill done", setJob s' i (.core tx false (newCore commitCfg) false))
     else
       (.core i "ACK", { s' with acked := s'.acked ++ [tx.id] }.updConn i fun k =>
         { k with job := .idle, script := k.script.drop 1 })
   | .ok (some (.Failed err), _, s') =>
     -- `Failed` returns an error from the commit (core/storage/pager.rs:4794-4797).
-    -- The connection then rolls back, and `rollback_tx` calls `end_write_tx`,
-    -- which releases the write lock (core/storage/pager.rs:4009-4010).
-    (.core i s!"failed {reprStr err}", { s' with writer := none }.updConn i fun k =>
-      { k with job := .idle, script := k.script.drop 1 })
+    -- The connection then rolls back with `rollback_tx`, which also calls
+    -- `end_write_tx` and releases the write lock (core/storage/pager.rs:4009-4010).
+    rollbackTx s' i s!"failed {reprStr err}"
   | _ => (.panic i, s)
 
 /-- Connection `i` takes the write lock and starts `tx`. -/
