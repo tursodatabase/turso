@@ -268,6 +268,33 @@ fn regclass_function(
     (rows.next().is_none() && row.proargtypes.contains(&REGCLASS_OID)).then_some(row)
 }
 
+/// The oids of the relations that `expr` names with a regclass constant or
+/// passes to a regclass parameter, in the order of the references, as
+/// PostgreSQL records the dependencies of a stored expression.
+pub(crate) fn relations_referenced(conn: &Connection, expr: &ast::Expr) -> Vec<i64> {
+    let mut oids = Vec::new();
+    turso_core::walk_expr(expr, &mut |expr| {
+        match expr {
+            ast::Expr::FunctionCall { name, args, .. } => {
+                if let Some(row) = regclass_function(name.as_str(), args.len()) {
+                    for (arg, &parameter) in args.iter().zip(row.proargtypes) {
+                        if parameter == REGCLASS_OID {
+                            oids.extend(regclass_argument(conn, arg));
+                        }
+                    }
+                }
+            }
+            ast::Expr::Cast { .. } => oids.extend(regclass_argument(conn, expr)),
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("collecting relations does not fail");
+    let mut seen = std::collections::HashSet::new();
+    oids.retain(|oid| seen.insert(*oid));
+    oids
+}
+
 /// The oid of the relation that `arg` names, a string literal or one that is
 /// cast to regclass.
 // FIXME(pg-catalog): The typer does not type the arguments of a call, so this

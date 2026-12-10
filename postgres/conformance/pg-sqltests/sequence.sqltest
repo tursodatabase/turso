@@ -691,6 +691,58 @@ expect {
     nextval('def_ns.t_id_seq'::regclass)
 }
 
+test default-depends-normally-on-the-sequence-it-calls {
+    CREATE TABLE dep_serial (id serial PRIMARY KEY);
+    SELECT c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_serial'::regclass;
+}
+expect {
+    dep_serial_id_seq|n
+}
+
+test default-with-regclass-cast-depends-on-the-sequence {
+    CREATE SEQUENCE dep_cast_seq;
+    CREATE TABLE dep_cast (id bigint DEFAULT nextval('dep_cast_seq'::regclass));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_cast'::regclass;
+}
+expect {
+    nextval('dep_cast_seq'::regclass)|dep_cast_seq|n
+}
+
+test default-with-unquoted-upper-case-name-depends-on-the-sequence {
+    CREATE SCHEMA dep_up;
+    CREATE SEQUENCE dep_up.sq;
+    CREATE TABLE dep_up.t (id bigint DEFAULT nextval('DEP_UP.SQ'));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_up.t'::regclass;
+}
+expect {
+    nextval('dep_up.sq'::regclass)|sq|n
+}
+
+test default-with-quoted-mixed-case-name-depends-on-the-sequence {
+    CREATE SEQUENCE "Dep_Mixed";
+    CREATE TABLE dep_mixed (id bigint DEFAULT nextval('"Dep_Mixed"'));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_mixed'::regclass;
+}
+expect {
+    nextval('"Dep_Mixed"'::regclass)|Dep_Mixed|n
+}
+
 test sequence-relation-found-in-a-later-search-path-schema {
     CREATE SCHEMA rel_sp_a;
     CREATE SCHEMA rel_sp_b;
@@ -731,4 +783,43 @@ expect {
     1|t
     2
     2|t
+}
+
+test default-calling-currval-prints-and-depends-on-the-sequence {
+    CREATE SEQUENCE dep_cur_seq;
+    CREATE TABLE dep_cur (id bigint DEFAULT currval('dep_cur_seq'));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_cur'::regclass;
+}
+expect {
+    currval('dep_cur_seq'::regclass)|dep_cur_seq|n
+}
+
+test default-calling-setval-prints-and-depends-on-the-sequence {
+    CREATE SEQUENCE dep_set_seq;
+    CREATE TABLE dep_set (id bigint DEFAULT setval('dep_set_seq', 5));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_set'::regclass;
+}
+expect {
+    setval('dep_set_seq'::regclass, (5)::bigint)|dep_set_seq|n
+}
+
+test default-with-a-regclass-constant-depends-on-the-relation {
+    CREATE TABLE dep_const_target (id int);
+    CREATE TABLE dep_const (c bigint DEFAULT 'dep_const_target'::regclass::oid::bigint);
+    SELECT c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'r' AND d.deptype = 'n'
+    WHERE a.adrelid = 'dep_const'::regclass;
+}
+expect {
+    dep_const_target|n
 }

@@ -3804,43 +3804,68 @@ impl SnapshotRows for PgAttrdefTable {
     const ESTIMATED_ROWS: u32 = 50;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        let mut rows = Vec::new();
-
-        // OID counter for pg_attrdef rows — start after constraint OIDs
-        // Use a high base to avoid collisions
-        let mut attrdef_oid: i64 = 50000;
-
-        for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
-            let btree = match table.as_ref() {
-                Table::BTree(bt) => bt,
-                _ => continue,
-            };
-
-            for (col_idx, col) in btree.columns().iter().enumerate() {
-                if col.identity.is_some() {
-                    continue;
-                }
-                let default = match (&col.default, col.generated_type()) {
-                    (Some(default_expr), _) => default_expr.as_ref().clone(),
-                    (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
-                    (None, _) => continue,
-                };
+        attrdef_entries(conn)
+            .into_iter()
+            .map(|entry| {
+                let btree = entry.table.as_ref();
                 // A default with a form the printer does not know is shown
                 // as the engine's SQL.
-                let adbin = crate::deparse::default_text(conn, &default, btree, &col.ty_str)
-                    .unwrap_or_else(|| render_expr(conn, &default));
-                rows.push(vec![
-                    Value::from_i64(attrdef_oid),        // oid
-                    Value::from_i64(table_oid),          // adrelid
-                    Value::from_i64(col_idx as i64 + 1), // adnum (1-based)
-                    Value::build_text(adbin),            // adbin
-                ]);
-                attrdef_oid += 1;
-            }
-        }
-        rows
+                let adbin =
+                    crate::deparse::default_text(conn, &entry.default, btree, &entry.declared_type)
+                        .unwrap_or_else(|| render_expr(conn, &entry.default));
+                vec![
+                    Value::from_i64(entry.oid),
+                    Value::from_i64(entry.table_oid),
+                    Value::from_i64(entry.column_number),
+                    Value::build_text(adbin),
+                ]
+            })
+            .collect()
     }
+}
+
+/// A column default or generation expression, with the oid that its
+/// pg_attrdef row has.
+struct AttrdefEntry {
+    oid: i64,
+    table_oid: i64,
+    column_number: i64,
+    default: ast::Expr,
+    table: Arc<BTreeTable>,
+    declared_type: String,
+}
+
+/// The entries of pg_attrdef, in the order of their oids. The oids count up
+/// from a base above the constraint oids.
+fn attrdef_entries(conn: &Connection) -> Vec<AttrdefEntry> {
+    let schema = conn.current_schema();
+    let mut entries = Vec::new();
+    let mut oid: i64 = 50000;
+    for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
+        let Table::BTree(btree) = table.as_ref() else {
+            continue;
+        };
+        for (position, column) in btree.columns().iter().enumerate() {
+            if column.identity.is_some() {
+                continue;
+            }
+            let default = match (&column.default, column.generated_type()) {
+                (Some(default), _) => default.as_ref().clone(),
+                (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
+                (None, _) => continue,
+            };
+            entries.push(AttrdefEntry {
+                oid,
+                table_oid,
+                column_number: position as i64 + 1,
+                default,
+                table: Arc::clone(btree),
+                declared_type: column.ty_str.clone(),
+            });
+            oid += 1;
+        }
+    }
+    entries
 }
 
 #[derive(Debug)]
@@ -4485,12 +4510,6 @@ struct IndexRow {
     column_numbers: Option<String>,
 }
 
-struct ColumnDefaultRow {
-    oid: i64,
-    table_oid: i64,
-    column_number: i64,
-}
-
 #[derive(Debug)]
 struct PgDependTable;
 
@@ -4603,18 +4622,20 @@ impl SnapshotRows for PgDependTable {
             }
         }
 
-        let default_rows = PgAttrdefTable::load_rows(conn);
-        let defaults = default_rows
-            .iter()
-            .map(Vec::as_slice)
-            .map(ColumnDefaultRow::from_row);
-        // Default expressions automatically depend on the column that owns them.
-        for default in defaults {
+        for default in attrdef_entries(conn) {
+            // Default expressions automatically depend on the column that owns them.
             rows.push(dependency_row(
                 ObjectAddress::whole::<PgAttrdefTable>(default.oid),
                 ObjectAddress::column(default.table_oid, default.column_number),
                 DependencyKind::Auto,
             ));
+            for relation_oid in crate::deparse::relations_referenced(conn, &default.default) {
+                rows.push(dependency_row(
+                    ObjectAddress::whole::<PgAttrdefTable>(default.oid),
+                    ObjectAddress::whole::<PgClassTable>(relation_oid),
+                    DependencyKind::Normal,
+                ));
+            }
         }
 
         // A sequence owned by a column depends on it: internally for identity columns, automatically otherwise.
@@ -4978,27 +4999,6 @@ impl IndexRow {
                 .as_int()
                 .expect("catalog OIDs are integers"),
             column_numbers: catalog_vector_text(&row[Self::COLUMN_NUMBERS_COLUMN]),
-        }
-    }
-}
-
-impl ColumnDefaultRow {
-    // Zero-based positions in PgAttrdefTable's SQL column order.
-    const OID_COLUMN: usize = 0;
-    const TABLE_OID_COLUMN: usize = 1;
-    const COLUMN_NUMBER_COLUMN: usize = 2;
-
-    fn from_row(row: &[Value]) -> Self {
-        Self {
-            oid: row[Self::OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            table_oid: row[Self::TABLE_OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            column_number: row[Self::COLUMN_NUMBER_COLUMN]
-                .as_int()
-                .expect("catalog column numbers are integers"),
         }
     }
 }
