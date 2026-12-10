@@ -26,7 +26,7 @@ pub(crate) fn proc_function(prosrc: &str) -> Option<ProcFunction> {
         "date_finite" => Some(crate::pg_type::date_finite),
         "timestamp_finite" => Some(crate::pg_type::timestamp_finite),
         "interval_finite" => Some(crate::pg_type::interval_finite),
-        _ => None,
+        other => crate::pg_type::money_proc_function(other),
     }
 }
 

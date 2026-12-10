@@ -1380,10 +1380,10 @@ expect @tursopg {
 @compat-gap "type:pg_type rows of types tursopg does not support"
 test pg-type-has-no-row-for-a-type-tursopg-does-not-support {
     SELECT count(*) FROM pg_type
-    WHERE typname IN ('_time', 'timetz', 'point', 'box', 'xml', 'money', 'tsvector', 'jsonpath');
+    WHERE typname IN ('_time', 'timetz', 'point', 'box', 'xml', 'tsvector', 'jsonpath');
 }
 expect {
-    8
+    7
 }
 expect @tursopg {
     0

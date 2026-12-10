@@ -333,10 +333,10 @@ implicit sequence named `<table>_<column>_seq`, or, when a relation of the
 schema has that name, the first of `<table>_<column>_seq1`, `..._seq2`, ...
 that none has. A primary key of one smallint, integer or bigint column is the
 rowid of its table and has no index of its own. boolean, smallint, integer, bigint, uuid, date, time, timestamp[tz], bytea, json, jsonb, inet,
-cidr, macaddr, macaddr8 map to Turso custom types. varchar(n), char(n) and
+cidr, macaddr, macaddr8, money map to Turso custom types. varchar(n), char(n) and
 numeric(p,s) keep their type modifiers; type modifiers on any other type,
 including time(p), timestamp(p) and bit(n), are rejected. xml, tsvector/tsquery,
-bit/varbit, geometric types degrade to TEXT; money to REAL; OID/reg* types to
+bit/varbit, geometric types degrade to TEXT; OID/reg* types to
 INTEGER. Unknown type names pass through as custom types.
 
 float4 and float8 are registered types. Their INPUT functions read text for
@@ -412,6 +412,17 @@ modifier (`interval(3)`, `interval day to second`) and an interval array fail wi
 of those types still runs on the stored numbers, where an interval step counts as one microsecond; the functions behind the
 operators of times (`time_pl_interval`) cannot be called by name; the session setting `IntervalStyle` is `postgres` only;
 a timestamptz plus an interval is computed in UTC; the binary format is refused.
+
+Money is a registered type. A value is stored as PostgreSQL stores it, the number of cents in a 64-bit
+integer, so `money` columns sort, group and index by that number. The INPUT and the OUTPUT are ported
+from `cash_in` and `cash_out` of `cash.c`: the input takes an optional `$`, a sign before or after the
+amount, parentheses for a negative amount and thousands separators, and rounds at the third fraction
+digit. A text, varchar or bpchar casts to money through the input, and money casts to them through the
+output. `pg_cast` has four casts of money, all assignment casts: from int4, int8 and numeric, and to
+numeric; every other cast of money fails with 42846, such as money to int8 or float8, and int2 to money.
+A type modifier fails with 42601, as in PostgreSQL. Gap: PostgreSQL reads and writes money by the
+`lc_monetary` setting, and tursopg has no locale settings, so it uses the C locale: `$`, `.` and `,`,
+two fraction digits and `-$1.00` for a negative amount.
 
 `now()`, `transaction_timestamp()` and `CURRENT_TIMESTAMP` are the time the
 transaction started, `LOCALTIMESTAMP` is that time as a timestamp in UTC, and
