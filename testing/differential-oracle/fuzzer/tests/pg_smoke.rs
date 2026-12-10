@@ -6,8 +6,9 @@
 //!       cargo test -p differential-fuzzer pg_scripted_smoke -- --nocapture
 
 use differential_fuzzer::GeneratedStatement;
+use differential_fuzzer::fk_coverage::FkCoverage;
 use differential_fuzzer::pg::{History, Outcome, PgSession, TxState, Verdict};
-use sql_gen::{AvoidedGaps, FkAction};
+use sql_gen::{AvoidedGaps, Dialect, FkAction, FkShape};
 
 /// How the fuzzer treats a statement after it runs.
 #[derive(Clone, Copy)]
@@ -173,7 +174,9 @@ fn pg_scripted_smoke() {
     assert!(session.schema().tables.is_empty());
 
     for (sql, kind, expect) in SCRIPT {
-        let report = session.step(&statement(sql, *kind), &mut history).unwrap();
+        let report = session
+            .step(&statement(sql, *kind), &mut history, None)
+            .unwrap();
         println!(
             "{sql}\n  postgres: {:?}\n  tursopg:  {:?}\n  verdict:  {:?}",
             report.postgres, report.turso, report.verdict
@@ -204,13 +207,6 @@ fn pg_scripted_smoke() {
             }
         }
         assert_eq!(session.tx(), report.postgres.tx);
-        // Only the statement in the aborted transaction did not run, so only
-        // it does not count as a write for the foreign key shape coverage.
-        assert_eq!(
-            report.ignored,
-            matches!(expect, Expect::Error("25P02", _)),
-            "{sql}"
-        );
     }
 
     // The schema that the generator gets after the DDL.
@@ -244,4 +240,55 @@ fn pg_scripted_smoke() {
     let invoices = table(Some("billing"), "invoices");
     assert_eq!(invoices.foreign_keys[0].on_delete, FkAction::Restrict);
     assert_eq!(schema.tables.len(), 4);
+}
+
+#[test]
+fn pg_writes_count_toward_shape_coverage_only_when_they_run() {
+    let Ok(dsn) = std::env::var("PG_DSN") else {
+        eprintln!("PG_DSN is not set; skipping the PostgreSQL mode coverage test");
+        return;
+    };
+    let mut history = History::empty();
+    let database = format!("dfz_coverage_{}", std::process::id());
+    let mut session = PgSession::start(&dsn, &database, AvoidedGaps::all(), &mut history).unwrap();
+    let ddl = statement(
+        "CREATE TABLE t (id bigint PRIMARY KEY, up bigint REFERENCES t (id))",
+        Kind::Ddl,
+    );
+    session.step(&ddl, &mut history, None).unwrap();
+
+    let mut coverage = FkCoverage::new(Dialect::Postgres);
+    // Each statement, the SQLSTATE that PostgreSQL reports for it (empty
+    // when it succeeds), and the count of writes to `t` after it.
+    let steps = [
+        ("BEGIN", Kind::Other, "", 0),
+        // This write fails on the foreign key, but it runs, and it aborts
+        // the transaction.
+        ("INSERT INTO t VALUES (1, 99)", Kind::Write, "23503", 1),
+        // PostgreSQL does not run a write in an aborted transaction.
+        ("INSERT INTO t VALUES (1, NULL)", Kind::Write, "25P02", 1),
+        ("ROLLBACK", Kind::Undo, "", 1),
+        ("INSERT INTO t VALUES (1, NULL)", Kind::Write, "", 2),
+    ];
+    for (sql, kind, sqlstate, writes) in steps {
+        let written_table = matches!(kind, Kind::Write).then(|| "t".to_string());
+        let stmt = GeneratedStatement {
+            written_table,
+            ..statement(sql, kind)
+        };
+        let report = session
+            .step(&stmt, &mut history, Some(&mut coverage))
+            .unwrap();
+        assert!(
+            matches!(report.verdict, Verdict::Match),
+            "{sql}: {:?}",
+            report.verdict
+        );
+        let actual = match &report.postgres.outcome {
+            Outcome::Error { sqlstate, .. } => sqlstate.as_str(),
+            Outcome::Rows(_) | Outcome::Command => "",
+        };
+        assert_eq!(actual, sqlstate, "{sql}");
+        assert_eq!(coverage.touches()[&FkShape::SelfReference], writes, "{sql}");
+    }
 }

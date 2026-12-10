@@ -202,7 +202,7 @@ fn run_inner(
         }
 
         let report = session
-            .step(&stmt, history)
+            .step(&stmt, history, stats.fk_coverage.as_mut())
             .map_err(|e| harness(e, Some(schema.clone())))?;
         match report.verdict {
             Verdict::Match => stats.statements_executed += 1,
@@ -232,11 +232,6 @@ fn run_inner(
                     message,
                     schema: Some(session.schema().clone()),
                 }));
-            }
-        }
-        if !report.ignored {
-            if let Some(fk_coverage) = &mut stats.fk_coverage {
-                fk_coverage.record(&schema, stmt.written_table.as_deref());
             }
         }
         if matches!(report.postgres.outcome, Outcome::Error { .. }) {
@@ -276,9 +271,6 @@ pub struct StepReport {
     pub turso: StepResult,
     /// The verdict on the statement and on the state checks after it.
     pub verdict: Verdict,
-    /// PostgreSQL did not run the statement, because the transaction is
-    /// aborted (25P02). Then the statement wrote to no table.
-    pub ignored: bool,
 }
 
 /// Both engines with the same history, and what the fuzzer knows about them.
@@ -361,14 +353,16 @@ impl PgSession {
     /// Run `stmt` on both engines and compare. After a statement that may
     /// change data or the schema, and outside an aborted transaction, also
     /// compare the schemas, every table and every foreign key's orphan count.
-    /// `history` receives the statement. `Err` is a harness failure.
-    pub fn step(&mut self, stmt: &GeneratedStatement, history: &mut History) -> Result<StepReport> {
+    /// `history` receives the statement, and `coverage` counts it as a write
+    /// to its table when PostgreSQL ran it. `Err` is a harness failure.
+    pub fn step(
+        &mut self,
+        stmt: &GeneratedStatement,
+        history: &mut History,
+        coverage: Option<&mut FkCoverage>,
+    ) -> Result<StepReport> {
         history.statement(&stmt.sql);
         let (postgres, turso) = self.run_on_both(&stmt.sql)?;
-        let ignored = matches!(
-            &postgres.outcome,
-            Outcome::Error { sqlstate, .. } if sqlstate == "25P02"
-        );
         let mut verdict = compare_steps(
             &stmt.sql,
             &postgres,
@@ -381,8 +375,18 @@ impl PgSession {
                 postgres,
                 turso,
                 verdict,
-                ignored,
             });
+        }
+
+        // In an aborted transaction, PostgreSQL does not run a statement that
+        // writes: it fails it with 25P02.
+        let ran = !matches!(
+            &postgres.outcome,
+            Outcome::Error { sqlstate, .. } if sqlstate == "25P02"
+        );
+        match coverage {
+            Some(coverage) if ran => coverage.record(&self.schema, stmt.written_table.as_deref()),
+            Some(_) | None => {}
         }
 
         // Leaving an aborted transaction undoes its changes, also through a
@@ -413,7 +417,6 @@ impl PgSession {
             postgres,
             turso,
             verdict,
-            ignored,
         })
     }
 
