@@ -8,6 +8,7 @@ import TursoProtocols.Proofs.System.WitnessErr
 import TursoProtocols.Proofs.System.EndToEnd.RestartComplete
 import TursoProtocols.Proofs.System.WitnessRestart
 import TursoProtocols.Proofs.System.WitnessSpill
+import TursoProtocols.Proofs.System.WitnessSavepoint
 import TursoProtocols.Proofs.System.WitnessRollback
 import TursoProtocols.Proofs.System.EndToEnd.Rollback
 import TursoProtocols.Proofs.System.EndToEnd.CacheFind
