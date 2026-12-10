@@ -1613,3 +1613,91 @@ expect {
     38
     39
 }
+
+# The seek key holds an equality after the IN column.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-equality-after-in {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a = 'x' AND b IN ('p', 'q') AND c = 'c1';
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)
+}
+
+# The seek key holds IN columns on the first and the third key column.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-on-two-columns {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a IN ('y', 'x') AND b = 'r' AND c IN ('c4', 'c1');
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)
+}
+
+# The seek key holds an IN on each of the first three key columns.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-on-three-columns {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a IN ('x', 'y', 'z') AND b IN ('q', 'r') AND c IN ('c2', 'c3');
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)
+}
+
+# An IN on the first key column, and an equality after it.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-first-column {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a IN ('x', 'y') AND b = 'p';
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
+}
+
+# The IN column gives the order for ORDER BY, so no sort is needed.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-order-by-in-column {
+    EXPLAIN QUERY PLAN SELECT b, c FROM pk4 WHERE a = 'x' AND b IN ('r', 'p') AND c = 'c2' ORDER BY b;
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)
+}
+
+# Three IN columns give the order of three key columns.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-order-by-three-in-columns {
+    EXPLAIN QUERY PLAN SELECT a, b, c FROM pk4 WHERE a IN ('x', 'y') AND b IN ('p', 'r') AND c IN ('c1', 'c4') ORDER BY a, b, c LIMIT 5;
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)
+}
+
+setup in_key_many_in_values_analyzed {
+    CREATE TABLE ic(id INTEGER PRIMARY KEY, a INT, b INT, c INT, d INT);
+    CREATE INDEX ic_abc ON ic(a, b, c);
+    WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+    INSERT INTO ic SELECT i, i % 10, (i / 10) % 5, i % 2, i FROM n;
+    ANALYZE;
+}
+
+# A key with 3 values of b and 20 values of c costs more than a table scan, but
+# the key cut before c costs less. The search with the IN columns tries both,
+# with the work of the filters counted.
+@setup in_key_many_in_values_analyzed
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-analyze-key-cut-before-second-in {
+    EXPLAIN QUERY PLAN SELECT count(*), sum(d) FROM ic WHERE a = 9 AND b IN (5, 0, 6) AND c IN (0, 1, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19);
+}
+expect {
+    1|0|0|SEARCH ic USING INDEX ic_abc (a=? AND b=?)
+}
+
+@setup in_key_many_in_values_analyzed
+test in-key-analyze-key-cut-before-second-in {
+    SELECT count(*), sum(d) FROM ic WHERE a = 9 AND b IN (5, 0, 6) AND c IN (0, 1, 3, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19);
+}
+expect {
+    40|39360
+}
