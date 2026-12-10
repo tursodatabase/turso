@@ -28,7 +28,7 @@ use std::sync::Arc;
 use turso_core::{ConnectOpts, Database, DatabaseOpts, OpenFlags};
 use turso_sqlite::SqliteDialect;
 
-use crate::unreliable_io::UnreliableIo;
+use crate::unreliable_io::{SyncFailure, UnreliableIo};
 use turso_core::SessionRole;
 
 fn query_rows(conn: &Arc<turso_core::Connection>, sql: &str) -> anyhow::Result<Vec<String>> {
@@ -412,4 +412,101 @@ fn first_full_commit_on_fresh_database_fsyncs_the_wal() -> anyhow::Result<()> {
          with unsynced WAL frames"
     );
     Ok(())
+}
+
+/// With `data_sync_retry` off, a failed WAL fsync in a commit stops the
+/// process, however the I/O backend reports the failure. After a failed fsync
+/// the kernel can drop the dirty pages of the WAL, so a later fsync that
+/// succeeds does not make the earlier frames durable.
+#[test]
+fn failed_wal_fsync_in_commit_panics_with_data_sync_retry_off() {
+    failed_wal_fsync_in_commit_panics("main");
+}
+
+/// An attached database rolls back through its own path, which must stop the
+/// process on a failed WAL fsync too.
+#[test]
+fn failed_wal_fsync_in_attached_commit_panics_with_data_sync_retry_off() {
+    failed_wal_fsync_in_commit_panics("aux");
+}
+
+fn failed_wal_fsync_in_commit_panics(schema: &str) {
+    for failure in [
+        SyncFailure::Completion,
+        SyncFailure::Deferred,
+        SyncFailure::Returned,
+        SyncFailure::ReturnedByVfs,
+    ] {
+        let db_path_sim = format!("failed-wal-fsync-{schema}-{failure:?}.db");
+        let aux_path_sim = format!("failed-wal-fsync-{schema}-{failure:?}-aux.db");
+        let io = Arc::new(UnreliableIo::new());
+        let db = Database::open_file_with_flags(
+            io.clone(),
+            &db_path_sim,
+            OpenFlags::default(),
+            DatabaseOpts::new().with_attach(true),
+            None,
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let conn = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        conn.execute(format!("ATTACH '{aux_path_sim}' AS aux"))
+            .unwrap();
+        conn.execute(format!("PRAGMA {schema}.synchronous=FULL"))
+            .unwrap();
+        conn.execute(format!("CREATE TABLE {schema}.t(x)")).unwrap();
+
+        let path = if schema == "main" {
+            &db_path_sim
+        } else {
+            &aux_path_sim
+        };
+        io.fail_next_sync(&format!("{path}-wal"), failure);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            conn.execute(format!("INSERT INTO {schema}.t VALUES (1)"))
+        }));
+        let Err(panic) = result else {
+            panic!("{schema} {failure:?}: the commit did not panic: it returned {result:?}");
+        };
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            message.contains("fsync error (data_sync_retry=off)"),
+            "{schema} {failure:?}: unexpected panic message: {message}"
+        );
+    }
+}
+
+/// An aborted WAL fsync, as after `IO::cancel`, reported no failure, so the
+/// commit returns an error and the connection keeps working even with
+/// `data_sync_retry` off.
+#[test]
+fn aborted_wal_fsync_in_commit_returns_error_with_data_sync_retry_off() {
+    let db_path_sim = "aborted-wal-fsync.db";
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        db_path_sim,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("PRAGMA synchronous=FULL").unwrap();
+    conn.execute("CREATE TABLE t(x)").unwrap();
+
+    io.fail_next_sync(&format!("{db_path_sim}-wal"), SyncFailure::Aborted);
+    let result = conn.execute("INSERT INTO t VALUES (1)");
+    assert!(result.is_err(), "the commit returned {result:?}");
+
+    conn.execute("INSERT INTO t VALUES (2)").unwrap();
+    assert_eq!(query_rows(&conn, "SELECT x FROM t").unwrap(), vec!["2"]);
 }

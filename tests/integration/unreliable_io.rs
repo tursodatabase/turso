@@ -34,8 +34,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use turso_core::{
-    io::FileSyncType, Buffer, Clock, Completion, ConnectOpts, Connection, Database, File,
-    MonotonicInstant, OpenFlags, PlatformIO, SessionRole, WallClockInstant, IO,
+    io::FileSyncType, Buffer, Clock, Completion, CompletionError, ConnectOpts, Connection,
+    Database, File, LimboError, MonotonicInstant, OpenFlags, PlatformIO, SessionRole,
+    WallClockInstant, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -94,6 +95,29 @@ struct UnreliableIoState {
     /// simulated power-loss point.
     armed_path: Mutex<Option<String>>,
     snapshot: Mutex<Option<CrashSnapshot>>,
+    /// When set, the next fsync of this file fails or is aborted and makes
+    /// none of its writes durable.
+    failing_sync: Mutex<Option<(String, SyncFailure)>>,
+    /// The fsync that the next `step` fails and its error, for
+    /// [`SyncFailure::Deferred`] and [`SyncFailure::Aborted`].
+    deferred_sync_failure: Mutex<Option<(Completion, CompletionError)>>,
+}
+
+/// How an injected fsync failure reaches the caller.
+#[derive(Clone, Copy, Debug)]
+pub enum SyncFailure {
+    /// The fsync fails its completion before `File::sync` returns.
+    Completion,
+    /// The fsync fails its completion at the next `IO::step`, as with io_uring.
+    Deferred,
+    /// The fsync completion is aborted at the next `IO::step`, as when
+    /// `IO::cancel` runs before the fsync reports a result.
+    Aborted,
+    /// `File::sync` returns the error, as with UnixIO, WindowsIO and GenericIO.
+    Returned,
+    /// `File::sync` returns an error that is not an I/O error, as with a VFS
+    /// extension.
+    ReturnedByVfs,
 }
 
 impl UnreliableIoState {
@@ -151,6 +175,8 @@ impl UnreliableIo {
                 files: Mutex::new(HashMap::new()),
                 armed_path: Mutex::new(None),
                 snapshot: Mutex::new(None),
+                failing_sync: Mutex::new(None),
+                deferred_sync_failure: Mutex::new(None),
             }),
         }
     }
@@ -167,6 +193,12 @@ impl UnreliableIo {
     /// pending (unsynced) writes captures the crash snapshot.
     pub fn arm_crash_on_sync(&self, path: &str) {
         *self.state.armed_path.lock().unwrap() = Some(path.to_string());
+    }
+
+    /// Makes the next fsync of `path` fail as `failure` says. The fsync makes
+    /// none of the unsynced writes of the file durable.
+    pub fn fail_next_sync(&self, path: &str, failure: SyncFailure) {
+        *self.state.failing_sync.lock().unwrap() = Some((path.to_string(), failure));
     }
 
     pub fn take_crash_snapshot(&self) -> Option<CrashSnapshot> {
@@ -267,6 +299,9 @@ impl IO for UnreliableIo {
     }
 
     fn step(&self) -> turso_core::Result<()> {
+        if let Some((c, err)) = self.state.deferred_sync_failure.lock().unwrap().take() {
+            c.error(err);
+        }
         self.inner.step()
     }
 
@@ -349,6 +384,32 @@ impl File for UnreliableFile {
     }
 
     fn sync(&self, c: Completion, sync_type: FileSyncType) -> turso_core::Result<Completion> {
+        {
+            let mut failing = self.state.failing_sync.lock().unwrap();
+            if let Some((_, failure)) = failing.take_if(|(path, _)| *path == self.path) {
+                let err =
+                    CompletionError::IOError(std::io::ErrorKind::Other, "injected fsync error");
+                return match failure {
+                    SyncFailure::Completion => {
+                        c.error(err);
+                        Ok(c)
+                    }
+                    SyncFailure::Deferred => {
+                        *self.state.deferred_sync_failure.lock().unwrap() = Some((c.clone(), err));
+                        Ok(c)
+                    }
+                    SyncFailure::Aborted => {
+                        *self.state.deferred_sync_failure.lock().unwrap() =
+                            Some((c.clone(), CompletionError::Aborted));
+                        Ok(c)
+                    }
+                    SyncFailure::Returned => Err(LimboError::CompletionError(err)),
+                    SyncFailure::ReturnedByVfs => {
+                        Err(LimboError::ExtensionError("sync failed".to_string()))
+                    }
+                };
+            }
+        }
         // Simulated power loss: crash while the armed file's fsync is in
         // flight, i.e. after its writes were submitted but before any of them
         // were made durable.
