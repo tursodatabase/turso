@@ -1,9 +1,10 @@
 //! The checks of CREATE FUNCTION and CREATE PROCEDURE.
 //!
 //! tursopg supports functions in the SQL language whose body is one query,
-//! which it inlines where they are called. A statement that PostgreSQL
-//! rejects gets PostgreSQL's error. Otherwise a statement that tursopg cannot
-//! run gets an error that names the first feature that tursopg does not
+//! which it inlines where they are called, and trigger functions in
+//! PL/pgSQL (see [`crate::plpgsql`]). A statement that PostgreSQL rejects
+//! gets PostgreSQL's error. Otherwise a statement that tursopg cannot run
+//! gets an error that names the first feature that tursopg does not
 //! support, so that each feature can be enabled on its own.
 
 use crate::cmdtag::CommandTag;
@@ -22,14 +23,17 @@ use turso_pg_catalog::errcodes::{
     ERRCODE_UNDEFINED_OBJECT,
 };
 
-/// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
-/// the error for the first feature that tursopg does not support. Ok when
-/// tursopg can define the function of `stmt`.
 /// The largest number of parameters of a function, which PostgreSQL has as
 /// the build constant FUNC_MAX_ARGS.
 const FUNC_MAX_ARGS: usize = 100;
 
-pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), ParseError> {
+/// Raises the errors of PostgreSQL in the order PostgreSQL raises them, then
+/// the error for the first feature that tursopg does not support. Ok when
+/// tursopg can define the function of `stmt`, whose text is `sql`.
+pub(crate) fn check_create_function(
+    stmt: &CreateFunctionStmt,
+    sql: &str,
+) -> Result<(), ParseError> {
     if stmt.is_procedure {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
     }
@@ -62,6 +66,9 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
         ));
     }
     let body = function_body(&options, stmt, is_sql)?;
+    if language == "plpgsql" {
+        return check_plpgsql_function(stmt, sql, &options, result_type.as_ref());
+    }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
         _ => None,
@@ -73,7 +80,7 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
     }
     match stmt.sql_body.as_ref().and_then(|body| body.node.as_ref()) {
         Some(Node::ReturnStmt(_)) => {
-            return Err(ParseError::not_supported("a RETURN function body"))
+            return Err(ParseError::not_supported("a RETURN function body"));
         }
         Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
         None => {}
@@ -94,6 +101,36 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
         check_result_features(stmt, class)?;
     }
     check_option_features(&stmt.options, !parameters.is_empty())
+}
+
+/// Refuses a function in PL/pgSQL that tursopg cannot define: tursopg
+/// defines a trigger function whose body returns NEW, OLD or NULL. `sql` is
+/// the text of the statement, which the PL/pgSQL compiler reads.
+fn check_plpgsql_function(
+    stmt: &CreateFunctionStmt,
+    sql: &str,
+    options: &HashMap<&str, &DefElem>,
+    result_type: Option<&TypeClass>,
+) -> Result<(), ParseError> {
+    let function = crate::plpgsql::compile(sql)?;
+    if !matches!(result_type, Some(TypeClass::Pseudo(name)) if name == "trigger") {
+        return Err(ParseError::not_supported(
+            "a PL/pgSQL function that does not return trigger",
+        ));
+    }
+    if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
+        return Err(ParseError::not_supported("RETURNS SETOF"));
+    }
+    // check_option_features takes these two options as refused.
+    if options.contains_key("transform") {
+        return Err(ParseError::not_supported("TRANSFORM in CREATE FUNCTION"));
+    }
+    if options.contains_key("window") {
+        return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
+    }
+    crate::plpgsql::check_trigger_function_features(&function)?;
+    // The compiler refuses a trigger function with parameters.
+    check_option_features(&stmt.options, false)
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or
@@ -423,16 +460,16 @@ fn check_parameter_features(
 ) -> Result<(), ParseError> {
     match parameter.mode() {
         FunctionParameterMode::FuncParamOut => {
-            return Err(ParseError::not_supported("an OUT parameter"))
+            return Err(ParseError::not_supported("an OUT parameter"));
         }
         FunctionParameterMode::FuncParamInout => {
-            return Err(ParseError::not_supported("an INOUT parameter"))
+            return Err(ParseError::not_supported("an INOUT parameter"));
         }
         FunctionParameterMode::FuncParamVariadic => {
-            return Err(ParseError::not_supported("a VARIADIC parameter"))
+            return Err(ParseError::not_supported("a VARIADIC parameter"));
         }
         FunctionParameterMode::FuncParamTable => {
-            return Err(ParseError::not_supported("RETURNS TABLE"))
+            return Err(ParseError::not_supported("RETURNS TABLE"));
         }
         FunctionParameterMode::FuncParamIn
         | FunctionParameterMode::FuncParamDefault
