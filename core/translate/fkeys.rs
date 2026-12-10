@@ -24,7 +24,11 @@ use crate::{
     },
     Connection, LimboError, Result,
 };
-use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
+use std::{
+    cell::{OnceCell, RefCell},
+    num::NonZeroUsize,
+    rc::Rc,
+};
 
 /// Tracks foreign-key action programs that are currently being compiled.
 ///
@@ -39,8 +43,19 @@ use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
 ///
 /// A two-table cycle needs the same mechanism: table `a` cascades to `b`, and
 /// `b` cascades back to `a`.
-#[derive(Clone, Default)]
-pub(super) struct FkActionCompileStack(Rc<RefCell<Vec<FkActionCompileStackEntry>>>);
+///
+/// The first push or clone makes the list: each prepare makes a stack, and most
+/// statements compile no foreign-key action.
+#[derive(Default)]
+pub(super) struct FkActionCompileStack(OnceCell<Rc<RefCell<Vec<FkActionCompileStackEntry>>>>);
+
+impl Clone for FkActionCompileStack {
+    /// A stack that shares the list of this one. This stack makes its list
+    /// now, so that both see what the other pushes.
+    fn clone(&self) -> Self {
+        Self(OnceCell::from(Rc::clone(self.entries())))
+    }
+}
 
 /// One foreign-key action program that is currently being compiled.
 struct FkActionCompileStackEntry {
@@ -66,6 +81,7 @@ impl FkActionCompileStack {
         parent_change: FkActionParentChange,
     ) -> Option<Arc<OnceLock<Weak<PreparedProgram>>>> {
         self.0
+            .get()?
             .borrow()
             .iter()
             .find(|entry| {
@@ -84,7 +100,7 @@ impl FkActionCompileStack {
         parent_change: FkActionParentChange,
     ) -> FkActionCompileStackGuard {
         let slot = Arc::new(OnceLock::new());
-        self.0.borrow_mut().push(FkActionCompileStackEntry {
+        self.entries().borrow_mut().push(FkActionCompileStackEntry {
             foreign_key,
             parent_change,
             slot: slot.clone(),
@@ -93,6 +109,10 @@ impl FkActionCompileStack {
             stack: self.clone(),
             slot,
         }
+    }
+
+    fn entries(&self) -> &Rc<RefCell<Vec<FkActionCompileStackEntry>>> {
+        self.0.get_or_init(Rc::default)
     }
 }
 
@@ -106,7 +126,7 @@ impl Drop for FkActionCompileStackGuard {
     fn drop(&mut self) {
         let ended = self
             .stack
-            .0
+            .entries()
             .borrow_mut()
             .pop()
             .expect("foreign-key action compilation stack underflow");

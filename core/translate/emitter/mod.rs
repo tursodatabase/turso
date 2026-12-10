@@ -56,7 +56,7 @@ use crate::{
 };
 use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use turso_macros::turso_assert;
 
@@ -154,10 +154,10 @@ pub struct Resolver<'a> {
     /// redirecting column reads at codegen time.
     pub register_columns: HashMap<usize, RegisterColumn>,
     /// Each planned subquery that gives one row, keyed by its internal ID.
-    pub(crate) row_value_subqueries: Rc<SubqueryMap<RowValueSubquery>>,
+    pub(crate) row_value_subqueries: SubqueryMap<RowValueSubquery>,
     /// The types of the result columns of each planned IN subquery, keyed by its
     /// internal ID.
-    pub(crate) in_subquery_column_types: Rc<SubqueryMap<Vec<ExprType>>>,
+    pub(crate) in_subquery_column_types: SubqueryMap<Vec<ExprType>>,
     /// Context and metadata for resolving Expr::Column values that use
     /// [TableInternalId::SELF_TABLE] as a placeholder.
     self_table_scope: RefCell<Option<SelfTableScope>>,
@@ -178,8 +178,9 @@ pub struct Resolver<'a> {
     pub(super) fk_action_compile_stack: FkActionCompileStack,
     /// Number of queries that the planner plans one inside the other: subqueries,
     /// the bodies of CTEs and views, and the subquery of each window. Forks
-    /// share it, because they plan parts of the same statement.
-    query_nesting_depth: Rc<Cell<usize>>,
+    /// share it, because they plan parts of the same statement. The first
+    /// nested query or fork makes it: most statements plan neither.
+    query_nesting_depth: OnceCell<Rc<Cell<usize>>>,
     /// The statement is compiled for a role that is not a superuser, which may
     /// not use a sequence or a PRAGMA anywhere, including inside a view.
     pub(crate) role_is_not_superuser: bool,
@@ -246,7 +247,16 @@ impl RegisterColumn {
 /// stays out of its parent, because a fork can compile a separate program
 /// (a trigger or a foreign key action) whose internal IDs repeat the parent's.
 pub(crate) struct SubqueryMap<T> {
-    parent: Option<Rc<SubqueryMap<T>>>,
+    /// The layer of the resolver that forked this one, if any.
+    parent: Option<Rc<SubqueryLayer<T>>>,
+    /// The layer of this resolver. The first insert or fork makes it: each
+    /// prepare makes a resolver, and most statements plan no subquery.
+    own: OnceCell<Rc<SubqueryLayer<T>>>,
+}
+
+/// One layer of a [SubqueryMap], on top of the layers of its parents.
+struct SubqueryLayer<T> {
+    parent: Option<Rc<SubqueryLayer<T>>>,
     own: RefCell<HashMap<TableInternalId, Rc<T>>>,
 }
 
@@ -254,28 +264,51 @@ impl<T> Default for SubqueryMap<T> {
     fn default() -> Self {
         Self {
             parent: None,
-            own: RefCell::default(),
+            own: OnceCell::new(),
         }
     }
 }
 
 impl<T> SubqueryMap<T> {
     pub(crate) fn insert(&self, subquery_id: TableInternalId, subquery: T) {
-        self.own.borrow_mut().insert(subquery_id, Rc::new(subquery));
+        self.own_layer()
+            .own
+            .borrow_mut()
+            .insert(subquery_id, Rc::new(subquery));
     }
 
     pub(crate) fn get(&self, subquery_id: TableInternalId) -> Option<Rc<T>> {
+        match self.own.get() {
+            Some(layer) => layer.get(subquery_id),
+            None => self.parent.as_ref()?.get(subquery_id),
+        }
+    }
+
+    /// A new map on top of this one. The fork sees what this map gets later,
+    /// so this map makes its layer now.
+    fn fork(&self) -> Self {
+        Self {
+            parent: Some(self.own_layer().clone()),
+            own: OnceCell::new(),
+        }
+    }
+
+    fn own_layer(&self) -> &Rc<SubqueryLayer<T>> {
+        self.own.get_or_init(|| {
+            Rc::new(SubqueryLayer {
+                parent: self.parent.clone(),
+                own: RefCell::default(),
+            })
+        })
+    }
+}
+
+impl<T> SubqueryLayer<T> {
+    fn get(&self, subquery_id: TableInternalId) -> Option<Rc<T>> {
         if let Some(subquery) = self.own.borrow().get(&subquery_id) {
             return Some(subquery.clone());
         }
         self.parent.as_ref()?.get(subquery_id)
-    }
-
-    fn fork(self: &Rc<Self>) -> Rc<Self> {
-        Rc::new(Self {
-            parent: Some(self.clone()),
-            own: RefCell::default(),
-        })
     }
 }
 
@@ -426,8 +459,8 @@ impl<'a> Resolver<'a> {
             expr_to_reg_cache: Vec::new(),
             query_level: 0,
             register_columns: HashMap::default(),
-            row_value_subqueries: Rc::default(),
-            in_subquery_column_types: Rc::default(),
+            row_value_subqueries: SubqueryMap::default(),
+            in_subquery_column_types: SubqueryMap::default(),
             self_table_scope: RefCell::new(None),
             dqs_dml,
             automatic_index: true,
@@ -435,7 +468,7 @@ impl<'a> Resolver<'a> {
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
             fk_action_compile_stack: FkActionCompileStack::default(),
-            query_nesting_depth: Rc::default(),
+            query_nesting_depth: OnceCell::new(),
             role_is_not_superuser: false,
             row_security_role,
             origin,
@@ -488,7 +521,7 @@ impl<'a> Resolver<'a> {
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
-            query_nesting_depth: self.query_nesting_depth.clone(),
+            query_nesting_depth: OnceCell::from(Rc::clone(self.query_nesting_depth())),
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
             origin: self.origin,
@@ -511,7 +544,7 @@ impl<'a> Resolver<'a> {
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fk_action_compile_stack: self.fk_action_compile_stack.clone(),
-            query_nesting_depth: self.query_nesting_depth.clone(),
+            query_nesting_depth: OnceCell::from(Rc::clone(self.query_nesting_depth())),
             role_is_not_superuser: self.role_is_not_superuser,
             row_security_role: self.row_security_role,
             origin: self.origin,
@@ -532,14 +565,19 @@ impl<'a> Resolver<'a> {
     /// level, so the depth is bounded by [ast::MAX_QUERY_DEPTH], as in
     /// the parser.
     pub(crate) fn enter_nested_query(&self) -> Result<NestedQueryGuard<'_>> {
-        let depth = self.query_nesting_depth.get();
+        let nesting_depth = self.query_nesting_depth();
+        let depth = nesting_depth.get();
         if depth > ast::MAX_QUERY_DEPTH {
             return Err(query_nested_too_deeply_error());
         }
-        self.query_nesting_depth.set(depth + 1);
+        nesting_depth.set(depth + 1);
         Ok(NestedQueryGuard {
-            depth: &self.query_nesting_depth,
+            depth: nesting_depth,
         })
+    }
+
+    fn query_nesting_depth(&self) -> &Rc<Cell<usize>> {
+        self.query_nesting_depth.get_or_init(Rc::default)
     }
 
     pub fn require_custom_types(&self, feature: &str) -> crate::Result<()> {
