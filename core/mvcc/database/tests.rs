@@ -69,7 +69,7 @@ fn write_set_take_transfers_entries_without_cloning() {
     let row_versions: RowVersions<TursoAllocator> = Arc::new(RwLock::new(empty_version_chain()));
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
 
-    write_set.push(row_id, Arc::clone(&row_versions));
+    write_set.push(row_id, Arc::clone(&row_versions), &CommitStamps::default());
     let entries_ptr = write_set.entries.as_ptr();
     let entries_capacity = write_set.entries.capacity();
     let strong_count = Arc::strong_count(&row_versions);
@@ -90,7 +90,7 @@ fn aborted_transaction_rejects_write_set_insert() {
     let row_versions: RowVersions<TursoAllocator> = Arc::new(RwLock::new(empty_version_chain()));
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
 
-    tx.add_to_write_set(row_id, row_versions);
+    tx.add_to_write_set(row_id, row_versions, &CommitStamps::default());
 }
 
 #[test]
@@ -2264,6 +2264,232 @@ fn test_gc_keeps_finalized_tx_state_of_tx_still_in_txs() {
     );
 }
 
+/// A writer raises the commit stamp of each table that it writes to its end_ts when it
+/// reaches Preparing, before it commits. The COMMIT check of read ranges counts a Preparing
+/// writer with a lower end_ts as committed, so the stamp must already show that writer.
+#[test]
+fn test_commit_stamp_is_bumped_at_preparing() {
+    let db = MvccTestDbNoConn::new();
+    let conn = db.connect();
+    let mvcc_store = db.get_mvcc_store();
+    let written: MVTableId = (-2).into();
+    let untouched: MVTableId = (-3).into();
+
+    let tx_id = mvcc_store.begin_tx(conn.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(tx_id, generate_simple_string_row(written, 1, "1"))
+        .unwrap();
+    conn.set_yield_injector(Some(FixedYieldInjector::new([
+        CommitYieldPoint::CommitValidation.point(),
+    ])));
+    let mut commit = mvcc_store
+        .commit_tx(tx_id, &conn, crate::MAIN_DB_ID)
+        .unwrap();
+    loop {
+        match commit.step(&mvcc_store).unwrap() {
+            IOResult::IO(io) if io.is_explicit_yield() => break,
+            IOResult::IO(io) => io.wait(conn.db.io.as_ref()).unwrap(),
+            IOResult::Done(_) => panic!("commit finished without the injected yield"),
+        }
+    }
+    let TransactionState::Preparing(end_ts) =
+        mvcc_store.txs.get(&tx_id).unwrap().value().state.load()
+    else {
+        panic!("the writer should be Preparing");
+    };
+    let stamp = |table_id| {
+        mvcc_store
+            .table_commit_stamps
+            .get(table_id)
+            .load(Ordering::Acquire)
+    };
+    assert_eq!(stamp(written), end_ts);
+    assert_eq!(stamp(untouched), 0);
+
+    while let IOResult::IO(io) = commit.step(&mvcc_store).unwrap() {
+        io.wait(conn.db.io.as_ref()).unwrap();
+    }
+    assert_eq!(stamp(written), end_ts);
+}
+
+/// The COMMIT check of read ranges sees a change of a key in the window of the checking
+/// transaction (begin_ts 10, end_ts 20): a commit or a Preparing writer with a timestamp
+/// in the window, or a writer with an unknown state. `Versions` sees each change.
+/// `Existence` sees only a change of the existence of the key, so a non-key update is no
+/// change. A Preparing writer can still abort, so `Existence` sees a change if the key
+/// changes in one of the two outcomes.
+#[test]
+fn test_read_check_chain_changed() {
+    use super::read_set::RangeCheck::{Existence, Versions};
+    use TxTimestampOrID::{Timestamp, TxID};
+    const OWN: u64 = 1;
+    const PREPARING_IN_WINDOW: u64 = 2;
+    const PREPARING_AFTER: u64 = 3;
+    const ACTIVE: u64 = 4;
+    const ABORTED: u64 = 5;
+    const MISSING: u64 = 6;
+    let db = MvccTestDbNoConn::new();
+    let store = db.get_mvcc_store();
+    for (tx_id, state) in [
+        (OWN, TransactionState::Preparing(20)),
+        (PREPARING_IN_WINDOW, TransactionState::Preparing(17)),
+        (PREPARING_AFTER, TransactionState::Preparing(22)),
+        (ACTIVE, TransactionState::Active),
+        (ABORTED, TransactionState::Aborted),
+    ] {
+        store.txs.insert(tx_id, new_tx_in(tx_id, 10, state));
+    }
+    let checker = store.txs.get(&OWN).unwrap();
+    let checker = checker.value();
+    let version = |begin: Option<TxTimestampOrID>, end: Option<TxTimestampOrID>| RowVersion {
+        id: 1,
+        begin: crate::mvcc::database::PackedTs::pack(begin),
+        end: crate::mvcc::database::PackedTs::pack(end),
+        data: generate_simple_string_row((-2).into(), 1, "x").data,
+        btree_resident: false,
+        materialized_at: crate::mvcc::database::WalPos::ORIGIN,
+    };
+    /// The begin and the end of each version of a chain.
+    type Chain = [(Option<TxTimestampOrID>, Option<TxTimestampOrID>)];
+    let changed = |check, chain: &Chain| {
+        let chain: Vec<RowVersion> = chain
+            .iter()
+            .map(|(begin, end)| version(*begin, *end))
+            .collect();
+        store.chain_changed(checker, 20, check, &chain).unwrap()
+    };
+
+    let cases: &[(&str, &Chain, bool, bool)] = &[
+        // (what, chain, Versions sees a change, Existence sees a change)
+        (
+            "committed before",
+            &[(Some(Timestamp(5)), None)],
+            false,
+            false,
+        ),
+        (
+            "inserted in the window",
+            &[(Some(Timestamp(15)), None)],
+            true,
+            true,
+        ),
+        (
+            "committed after",
+            &[(Some(Timestamp(25)), None)],
+            false,
+            false,
+        ),
+        (
+            "deleted in the window",
+            &[(Some(Timestamp(5)), Some(Timestamp(15)))],
+            true,
+            true,
+        ),
+        (
+            "updated in the window",
+            &[
+                (Some(Timestamp(5)), Some(Timestamp(15))),
+                (Some(Timestamp(15)), None),
+            ],
+            true,
+            false,
+        ),
+        (
+            "B-tree row deleted in the window",
+            &[(None, Some(Timestamp(15)))],
+            true,
+            true,
+        ),
+        (
+            "B-tree row deleted before",
+            &[(None, Some(Timestamp(5)))],
+            false,
+            false,
+        ),
+        (
+            "inserted by a Preparing writer in the window",
+            &[(Some(TxID(PREPARING_IN_WINDOW)), None)],
+            true,
+            true,
+        ),
+        (
+            "inserted by a Preparing writer after",
+            &[(Some(TxID(PREPARING_AFTER)), None)],
+            false,
+            false,
+        ),
+        (
+            "deleted by a Preparing writer in the window",
+            &[(Some(Timestamp(5)), Some(TxID(PREPARING_IN_WINDOW)))],
+            true,
+            true,
+        ),
+        (
+            "updated by a Preparing writer in the window",
+            &[
+                (Some(Timestamp(5)), Some(TxID(PREPARING_IN_WINDOW))),
+                (Some(TxID(PREPARING_IN_WINDOW)), None),
+            ],
+            true,
+            false,
+        ),
+        (
+            "updated by a Preparing writer in the window and by a later Preparing writer",
+            &[
+                (Some(Timestamp(5)), Some(TxID(PREPARING_IN_WINDOW))),
+                (Some(TxID(PREPARING_IN_WINDOW)), Some(TxID(PREPARING_AFTER))),
+                (Some(TxID(PREPARING_AFTER)), None),
+            ],
+            true,
+            false,
+        ),
+        (
+            "deleted in the window, inserted again by a Preparing writer",
+            &[
+                (Some(Timestamp(5)), Some(Timestamp(15))),
+                (Some(TxID(PREPARING_IN_WINDOW)), None),
+            ],
+            true,
+            true,
+        ),
+        (
+            "inserted by an active writer",
+            &[(Some(TxID(ACTIVE)), None)],
+            false,
+            false,
+        ),
+        (
+            "inserted by an aborted writer",
+            &[(Some(TxID(ABORTED)), None)],
+            false,
+            false,
+        ),
+        (
+            "inserted by an unknown writer",
+            &[(Some(TxID(MISSING)), None)],
+            true,
+            true,
+        ),
+        (
+            "inserted by the checker",
+            &[(Some(TxID(OWN)), None)],
+            false,
+            false,
+        ),
+        (
+            "B-tree row deleted by the checker",
+            &[(None, Some(TxID(OWN)))],
+            false,
+            false,
+        ),
+        ("rollback garbage", &[(None, None)], false, false),
+    ];
+    for (what, chain, versions, existence) in cases {
+        assert_eq!(changed(Versions, chain), *versions, "Versions: {what}");
+        assert_eq!(changed(Existence, chain), *existence, "Existence: {what}");
+    }
+}
+
 /// Test Hekaton register-and-report: speculative read increments CommitDepCounter
 /// and adds to CommitDepSet.
 #[test]
@@ -3216,10 +3442,19 @@ fn transaction_display() {
     let begin_ts = 20250914;
 
     let empty_versions = || Arc::new(RwLock::new(empty_version_chain()));
+    let stamps = CommitStamps::default();
     let write_set = Mutex::new({
         let mut write_set: WriteSet = WriteSet::new();
-        write_set.push(RowID::new((-2).into(), RowKey::Int(11)), empty_versions());
-        write_set.push(RowID::new((-2).into(), RowKey::Int(13)), empty_versions());
+        write_set.push(
+            RowID::new((-2).into(), RowKey::Int(11)),
+            empty_versions(),
+            &stamps,
+        );
+        write_set.push(
+            RowID::new((-2).into(), RowKey::Int(13)),
+            empty_versions(),
+            &stamps,
+        );
         write_set
     });
 
