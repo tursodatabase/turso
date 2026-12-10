@@ -4815,7 +4815,8 @@ pub fn op_transaction_inner(
             OpTransactionState::Start => {
                 let conn = connection.clone();
                 let mut started_secondary_tx = false;
-                if write && conn.is_readonly(*db) {
+                if write && (conn.is_readonly(*db) || (statement_writes_db && conn.is_query_only()))
+                {
                     return Err(LimboError::ReadOnly.into());
                 }
                 let active_writers = conn.n_active_writes.load(Ordering::SeqCst);
