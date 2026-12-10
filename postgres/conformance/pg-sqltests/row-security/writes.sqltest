@@ -634,7 +634,9 @@ expect error {
     new row violates row-level security policy for table "rw_docs_26"
 }
 
-test insert-on-conflict-do-update-with-where-skips-the-row-before-checking-it {
+# PostgreSQL 18.7 and later check the conflicting row against the policies
+# before the WHERE of DO UPDATE. Earlier releases skipped the row.
+test insert-on-conflict-do-update-with-where-checks-the-row-first {
     CREATE ROLE rw_alice_27;
     CREATE TABLE rw_docs_27 (id INT PRIMARY KEY, owner TEXT, n INT);
     INSERT INTO rw_docs_27 VALUES (1, 'someone else', 1);
@@ -646,10 +648,61 @@ test insert-on-conflict-do-update-with-where-skips-the-row-before-checking-it {
     SET ROLE rw_alice_27;
     INSERT INTO rw_docs_27 VALUES (1, 'rw_alice_27', 10)
         ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE rw_docs_27.n > 5;
-    SELECT id, owner, n FROM rw_docs_27;
+}
+expect error {
+    new row violates row-level security policy \(USING expression\) for table "rw_docs_27"
+}
+
+test insert-on-conflict-do-update-with-where-checks-the-select-policies-first {
+    CREATE ROLE rw_alice_27b;
+    CREATE TABLE rw_docs_27b (id INT PRIMARY KEY, owner TEXT, n INT);
+    INSERT INTO rw_docs_27b VALUES (1, 'someone else', 1);
+    ALTER TABLE rw_docs_27b ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY read ON rw_docs_27b FOR SELECT USING (owner = current_user);
+    CREATE POLICY anything ON rw_docs_27b FOR INSERT WITH CHECK (true);
+    CREATE POLICY change ON rw_docs_27b FOR UPDATE USING (true);
+    GRANT SELECT, INSERT, UPDATE ON rw_docs_27b TO rw_alice_27b;
+    SET ROLE rw_alice_27b;
+    INSERT INTO rw_docs_27b VALUES (1, 'rw_alice_27b', 10)
+        ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE rw_docs_27b.n > 5;
+}
+expect error {
+    new row violates row-level security policy \(USING expression\) for table "rw_docs_27b"
+}
+
+test insert-on-conflict-do-update-with-where-checks-a-restrictive-policy-first {
+    CREATE ROLE rw_alice_27c;
+    CREATE TABLE rw_docs_27c (id INT PRIMARY KEY, owner TEXT, n INT);
+    INSERT INTO rw_docs_27c VALUES (1, 'someone else', 1);
+    ALTER TABLE rw_docs_27c ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY everything ON rw_docs_27c USING (true);
+    CREATE POLICY own ON rw_docs_27c AS RESTRICTIVE FOR UPDATE
+        USING (owner = current_user);
+    GRANT SELECT, INSERT, UPDATE ON rw_docs_27c TO rw_alice_27c;
+    SET ROLE rw_alice_27c;
+    INSERT INTO rw_docs_27c VALUES (1, 'rw_alice_27c', 10)
+        ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE rw_docs_27c.n > 5;
+}
+expect error {
+    new row violates row-level security policy "own" \(USING expression\) for table "rw_docs_27c"
+}
+
+test insert-on-conflict-do-update-with-where-skips-a-row-the-policies-allow {
+    CREATE ROLE rw_alice_27d;
+    CREATE TABLE rw_docs_27d (id INT PRIMARY KEY, owner TEXT, n INT);
+    INSERT INTO rw_docs_27d VALUES (1, 'rw_alice_27d', 1);
+    ALTER TABLE rw_docs_27d ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY read ON rw_docs_27d FOR SELECT USING (true);
+    CREATE POLICY anything ON rw_docs_27d FOR INSERT WITH CHECK (true);
+    CREATE POLICY own ON rw_docs_27d FOR UPDATE USING (owner = current_user);
+    GRANT SELECT, INSERT, UPDATE ON rw_docs_27d TO rw_alice_27d;
+    SET ROLE rw_alice_27d;
+    INSERT INTO rw_docs_27d VALUES (1, 'rw_alice_27d', 10)
+        ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE rw_docs_27d.n > 5;
+    SELECT id, owner, n FROM rw_docs_27d;
 }
 expect {
-    1|someone else|1
+    1|rw_alice_27d|1
 }
 
 test insert-on-conflict-do-nothing-skips-a-row-the-policies-hide {
