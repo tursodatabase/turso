@@ -1618,6 +1618,8 @@ fn emit_update_insns<'a>(
     {
         let columns = target_table.table.columns();
         let is_strict = target_table.table.is_strict();
+        // Room for each column and the rowid, so that the map grows once.
+        t_ctx.resolver.register_columns.reserve(columns.len() + 1);
         for (idx, col) in columns.iter().enumerate() {
             let register_column =
                 RegisterColumn::table_column(col, is_strict, t_ctx.resolver.schema());

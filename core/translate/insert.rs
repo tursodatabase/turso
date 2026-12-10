@@ -941,6 +941,10 @@ pub fn translate_insert(
     // INTEGER affinity and evaluate under type-ordering rules, producing
     // wrong index entries. Collations likewise: a rewritten reference to a
     // NOCASE column must keep comparing case-insensitively.
+    // Room for each column and the rowid, so that the map grows once.
+    resolver
+        .register_columns
+        .reserve(insertion.col_mappings.len() + 1);
     for cm in &insertion.col_mappings {
         let register_column =
             RegisterColumn::table_column(cm.column, ctx.table.is_strict, resolver.schema());
