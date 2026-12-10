@@ -720,6 +720,9 @@ jobs:
           set -o pipefail
           log="$RUNNER_TEMP/fuzzer-output.log"
           for seed in "${seeds[@]}"; do
+            # A run that is killed writes no test.sql, so the upload step
+            # after a failure must not find the files of an earlier seed.
+            rm -rf simulator-output
             echo "Starting fuzzer run. Seed: $seed. Profile: ${{ matrix.profile }} ${{ matrix.flags }}."
             exit_code=0
             # One slow statement must not consume the complete CI job.
@@ -737,9 +740,9 @@ jobs:
                 # GitHub rejects issue bodies over 65536 characters.
                 tail -n 100 "$log" | tail -c 60000 > "$log.tail"
                 gh issue create --label fuzzing \
-                  --title "differential fuzzer ${{ matrix.profile }} ${{ matrix.flags }} failure seed $seed" \
-                  --body "$(printf 'Exit code %s in %s/%s/actions/runs/%s\n\n```\ncargo run -p differential-fuzzer --bin differential_fuzzer -- --seed %s --profile %s %s -n 1000\n```\n\nLast 100 lines of output:\n\n````\n%s\n````\n' \
-                    "$exit_code" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$seed" "${{ matrix.profile }}" "${{ matrix.flags }}" "$(cat "$log.tail")")"
+                  --title "differential fuzzer ${{ matrix.profile }} failure seed $seed" \
+                  --body "$(printf 'Exit code %s in %s/%s/actions/runs/%s\n\n```\ncargo run -p differential-fuzzer --bin differential_fuzzer -- --seed %s --profile %s -n 1000\n```\n\nLast 100 lines of output:\n\n````\n%s\n````\n' \
+                    "$exit_code" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" "$seed" "${{ matrix.profile }}" "$(cat "$log.tail")")"
               fi
               exit "$exit_code"
             fi
@@ -872,6 +875,9 @@ jobs:
           # One PostgreSQL server for all seeds; each run uses its own database.
           postgres/conformance/with-postgres.sh bash -c '
             for seed in $0; do
+              # A run that is killed writes no test.sql, so the upload step
+              # after a failure must not find the files of an earlier seed.
+              rm -rf simulator-output
               echo "Starting fuzzer run. Seed: $seed. Profile: $1. Flags: $2."
               exit_code=0
               # One slow statement must not consume the complete CI job.
