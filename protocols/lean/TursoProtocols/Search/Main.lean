@@ -159,9 +159,9 @@ def runOne (c : Config) : IO Bool := do
 /-- conn0: tx1 spills page 0, commits page 1; tx3 commits page 0.
 conn1: tx2 commits page 0. -/
 def scripts3 : List (List Tx) :=
-  [[⟨1, [0], [1], false⟩, ⟨3, [], [0], false⟩], [⟨2, [], [0], false⟩]]
+  [[⟨1, [0], [1], false, []⟩, ⟨3, [], [0], false, []⟩], [⟨2, [], [0], false, []⟩]]
 
-def scripts2 : List (List Tx) := [[⟨1, [], [0], false⟩], [⟨2, [], [1], false⟩]]
+def scripts2 : List (List Tx) := [[⟨1, [], [0], false, []⟩], [⟨2, [], [1], false, []⟩]]
 
 def configs : List Config :=
   [ { title := "turso, no errors", opts := {}, scripts := scripts3, pages := 2, errs := 0, ckpts := 1 },

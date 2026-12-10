@@ -27,6 +27,13 @@ theorem step_once_rdrs {c : CommitCore} {s : Sys} {o c' s'}
   rcases c with ⟨ph, cfg, _ | rng, pg, res⟩ <;>
     cases ph <;> rcases res with _ | (_ | d | n | e) <;> crunch h <;> simp_all
 
+/-- The commit core gives `Done` only at the phase `Done`, and then it does not
+change the state. -/
+theorem step_once_done {c : CommitCore} {s : Sys} {a c' s'}
+    (h : CommitCore.step_once System.inst c s = ok (some (.Done a), c', s')) : s' = s := by
+  rcases c with ⟨ph, cfg, _ | rng, pg, res⟩ <;>
+    cases ph <;> rcases res with _ | (_ | d | n | e) <;> crunch h <;> simp_all
+
 theorem foldl_rdrs {α : Type} (f : Sys → α → Sys) (hf : ∀ s a, (f s a).rdrs = s.rdrs) :
     ∀ (l : List α) (s : Sys), (l.foldl f s).rdrs = s.rdrs := by
   intro l

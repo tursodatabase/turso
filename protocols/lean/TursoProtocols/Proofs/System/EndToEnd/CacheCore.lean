@@ -207,22 +207,24 @@ theorem cache_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) 
   have hb := gs_of hgd hin
   have h1 : CacheOk { s with cur := i } := h.same_conn rfl rfl rfl rfl rfl fun _ _ => rfl
   cases hst with
-  | s1 => rw [e_s1]; exact cache_setJ h1 hw hi hj rfl (fun hp => by simp at hp)
-  | s2 h1' =>
-    rw [e_s2 _ _ _ (u32_ne0 (fun e => h1' (List.length_eq_zero_iff.1 e)) hb.2.1)]
+  | s1 _ _ _ hR => rw [e_s1 _ _ _ hR.q]; exact cache_setJ h1 hw hi hj rfl (fun hp => by simp at hp)
+  | s2 h1' _ _ hR =>
+    rw [e_s2 _ _ _ (u32_ne0 (fun e => h1' (List.length_eq_zero_iff.1 e)) (hR.qlen hgd hin))]
     exact cache_setJ h1 hw hi hj rfl (fun hp => by simp at hp)
   | s3 => rw [e_s3]; exact cache_setJ h1 hw hi hj rfl (fun hp => by simp at hp)
-  | s4 h1' h2 h3 =>
-    rcases so_rr appendCfg 0#u32 (u32 tx.spill.length) (u32 tx.spill.length) { s with cur := i } with
+  | @s4 Q L X0 h1' h2 _ hR =>
+    obtain ⟨hL1, hL2, -⟩ := hR.base hG
+    have hq : runQ { s with cur := i } i tx = Q := hR.q
+    rcases so_rr appendCfg 0#u32 (u32 Q.length) (u32 Q.length) { s with cur := i } with
       ⟨r, hr1, hr2, hso⟩ | hf
-    · rw [coreStep_emit _ _ _ _ _ _ _ _ _ hso, e_ws _ _ _ _ _ _ rfl]
+    · rw [coreStep_emit _ _ _ _ _ _ _ _ _ hso, e_ws _ _ _ _ _ _ rfl hq]
       have hf1 : r.first.bv.toNat = lmx s i + 1 := hr1
-      have hr2' : r.last.val = lmx s i + tx.spill.length := by
-        rw [hr2]; show lmx s i + (u32 tx.spill.length).val = _; rw [u32_val hb.2.1]
-      have hle : lmx s i ≤ s.wal.length := by rw [h2]; exact hG.leM
-      obtain ⟨nf, hwf, -, hnc, -⟩ := writeFrames_eq { s with cur := i } (lmx s i) tx.spill tx.id false hle
+      have hr2' : r.last.val = lmx s i + Q.length := by
+        rw [hr2]; show lmx s i + (u32 Q.length).val = _; rw [u32_val (hR.qlen hgd hin)]
+      have hle : lmx s i ≤ s.wal.length := by rw [h2]; exact hL2
+      obtain ⟨nf, hwf, -, hnc, -⟩ := writeFrames_eq { s with cur := i } (lmx s i) Q tx.id false hle
       rw [hf1, hwf]
-      exact cache_wft h hw (by rw [h2]) hle h1' (pages_of_cnt hnc) (by rfl) (by rfl) (by rfl) hw (by rfl) rfl rfl rfl
+      exact cache_wft h hw (by rw [h2]; exact hL1) hle h1' (pages_of_cnt hnc) (by rfl) (by rfl) (by rfl) hw (by rfl) rfl rfl rfl
         (by simp only [setJ]; rw [upd_upd, conn_upd_self _ _ _ (by exact hi)]; rfl) rfl hr2' rfl
     · rw [coreStep_fail _ _ _ _ _ _ hf]; exact h
   | s5 => rw [e_s5]; exact cache_setJ h1 hw hi hj rfl (fun hp => by simp at hp)
@@ -230,16 +232,49 @@ theorem cache_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) 
     rw [e_s6]
     exact cache_lm h hw hi hj rfl (by rw [h2, h3]; omega) rfl (by simp)
   | s7 => rw [e_s7]; exact cache_appc h hw hi hj (.inl rfl) (.inl rfl) (by simp) (by simp) (fun _ => rfl)
-  | s8 =>
-    cases hu : tx.undo
-    · rw [e_s8 _ _ _ _ hu]
-      exact cache_appc h hw hi hj (.inr rfl) (.inr rfl) (by simp) (by simp) (fun hp => by simp at hp)
-    · rw [e_s8u _ _ _ _ hu]; exact cache_rb h _
+  | s8 r _ h2 _ _ hR =>
+    rcases hR with ⟨hsv, -, rfl, -⟩ | ⟨m, hsv, hmL, hL, -, -, -, -⟩
+    · cases hu : tx.undo
+      · by_cases hd : tx.undone = []
+        · rw [e_s8 _ _ _ _ _ hsv hu hd]
+          exact cache_appc h hw hi hj (.inr rfl) (.inr rfl) (by simp) (by simp) (fun hp => by simp at hp)
+        · rw [e_s8v _ _ _ _ _ hsv hu hd]
+          have h0 := cache_appc (sp' := true) (c' := ⟨.LoadPages, appendCfg, none, 0#u32, none⟩) (b' := false)
+            h hw hi hj (.inr rfl) (.inr rfl) (by simp) (by simp) (fun hp => by simp at hp)
+          refine h0.congr rfl rfl rfl rfl rfl fun w hw' => ?_
+          have hwi : w = i := Option.some.inj (hw'.symm.trans hw)
+          subst hwi
+          rw [conn_setJ _ _ _ _ _ _ (by rw [length_upd]; exact hi), conn_setJ { s with cur := w } _ _ _ _ _ hi,
+            conn_upd_self _ _ _ (by exact hi)]
+          exact ⟨rfl, rfl, fun _ _ _ _ hj' _ => ⟨_, _, hj', rfl⟩⟩
+      · rw [e_s8u _ _ _ _ _ hsv hu]; exact cache_rb h _
+    · have hml : m.val ≤ (s.conn i).localMax.val := by show m.val ≤ lmx s i; omega
+      have hmm : s.maxFrame.val ≤ m.val := by show mf s ≤ m.val; omega
+      rw [e_s8r _ _ _ _ _ m hsv hmm hml]
+      have hA : s.cacheHw = lmx s i := h.app i tx _ false hw hj (.inr rfl)
+      obtain ⟨e1, e2⟩ := rollbackCache_ok s m.val h.eq (by rw [hA]; exact hml)
+      have hc : (setJ (Sys.updConn
+          { s with cur := i, cache := (rollbackCache s m.val).cache, cacheHw := (rollbackCache s m.val).cacheHw }
+          i fun k => { k with localMax := m, svp := none })
+          i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false).conn i =
+          { (s.conn i) with localMax := m, svp := Option.none, job := Job.core tx false ⟨.CheckHeader, commitCfg, Option.none, 0#u32, Option.none⟩ false } := by
+        rw [conn_setJ _ _ _ _ _ _ (by rw [length_upd]; exact hi), conn_upd_self _ _ _ (by exact hi)]; rfl
+      refine CacheOk.ofw (i := i) hw ?_ ?_ ?_ ?_ ?_ ?_
+      · show (rollbackCache s m.val).cache = canon (s.wal.map (·.page)) (rollbackCache s m.val).cacheHw
+        rw [e1, e2]
+      · show s.maxFrame.val ≤ (rollbackCache s m.val).cacheHw
+        rw [e2]; exact hmm
+      · rw [hc]; show (rollbackCache s m.val).cacheHw = _; rw [e2]; simp [wtop]
+      all_goals
+        intro _ _ _
+        first
+          | (intro _ hj' hp'; rw [hc, Job.core.injEq] at hj'; obtain ⟨-, -, rfl, -⟩ := hj'; simp at hp')
+          | (intro hj' _; rw [hc, Job.core.injEq] at hj'; simp at hj')
   | c1 => rw [e_c1]; exact cache_setJ h1 hw hi hj rfl (fun hp => by simp at hp)
   | c2 => rw [e_c2]; exact cache_setJ h1 hw hi hj rfl (fun hp => by simp at hp)
   | c3 => rw [e_c3]; exact cache_setJ h1 hw hi hj rfl (fun hp => by simp at hp)
   | c4 =>
-    rw [e_c4 _ _ _ (u32_ne0 (fun e => hb.1 (List.length_eq_zero_iff.1 e)) hb.2.2)]
+    rw [e_c4 _ _ _ (u32_ne0 (fun e => hb.1 (List.length_eq_zero_iff.1 e)) hb.2.2.1)]
     exact cache_setJ h1 hw hi hj rfl (fun hp => by simp at hp)
   | c5 h1' h2 =>
     rcases so_rr commitCfg (u32 1) (u32 tx.pages.length) 0#u32 { s with cur := i } with
@@ -247,7 +282,7 @@ theorem cache_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) 
     · rw [coreStep_emit _ _ _ _ _ _ _ _ _ hso, e_wc _ _ _ _ _ _ rfl]
       have hf1 : r.first.bv.toNat = lmx s i + 1 := hr1
       have hr2' : r.last.val = lmx s i + tx.pages.length := by
-        rw [hr2]; show lmx s i + (u32 tx.pages.length).val = _; rw [u32_val hb.2.2]
+        rw [hr2]; show lmx s i + (u32 tx.pages.length).val = _; rw [u32_val hb.2.2.1]
       have hle : lmx s i ≤ s.wal.length := by rw [h1']; exact h2
       obtain ⟨nf, hwf, -, hnc, -⟩ := writeFrames_eq { s with cur := i } (lmx s i) tx.pages tx.id true hle
       rw [hf1, hwf]

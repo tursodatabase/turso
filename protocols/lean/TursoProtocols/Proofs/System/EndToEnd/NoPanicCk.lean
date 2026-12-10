@@ -488,18 +488,19 @@ theorem core_keeps_np {sc z} (hgd : GoodScripts sc) : CoreKeepsNP sc z := by
     have hk : ∀ j, j ≠ i → s.writer = some j → (none : Option Nat) = some j :=
       fun _ hji e => absurd (Option.some.inj (hw.symm.trans e)).symm hji
     cases hst with
-    | s1 => rw [e_s1]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
-    | s2 h1 =>
-      rw [e_s2 _ _ _ (u32_ne0 (fun e => h1 (List.length_eq_zero_iff.1 e)) hb.2.1)]
+    | s1 _ _ _ hR => rw [e_s1 _ _ _ hR.q]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
+    | s2 h1 _ _ hR =>
+      rw [e_s2 _ _ _ (u32_ne0 (fun e => h1 (List.length_eq_zero_iff.1 e)) (hR.qlen hgd hin))]
       exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
     | s3 => rw [e_s3]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
-    | s4 h1 h2 =>
-      rcases so_rr appendCfg 0#u32 (u32 tx.spill.length) (u32 tx.spill.length) { s with cur := i } with
+    | s4 _ h2 _ hR =>
+      rcases so_rr appendCfg 0#u32 (u32 _) (u32 _) { s with cur := i } with
         ⟨r, hr1, -, hso⟩ | hf
-      · rw [coreStep_emit _ _ _ _ _ _ _ _ _ hso, e_ws _ _ _ _ _ _ rfl]
+      · have hq : runQ { s with cur := i } i tx = _ := hR.q
+        rw [coreStep_emit _ _ _ _ _ _ _ _ _ hso, e_ws _ _ _ _ _ _ rfl hq]
         have hf1 : r.first.bv.toNat = lmx s i + 1 := hr1
-        obtain ⟨nf, hwf, -⟩ := writeFrames_eq { s with cur := i } (lmx s i) tx.spill tx.id false
-          (by rw [h2]; exact hG.leM)
+        obtain ⟨nf, hwf, -⟩ := writeFrames_eq { s with cur := i } (lmx s i) _ tx.id false
+          (by rw [h2]; exact (hR.base hG).2.1)
         rw [hf1, hwf]
         exact hU rfl rfl rfl rfl rfl (fun _ => rfl) (fun _ => rfl) (by simp [wrote, preW]) (by simp)
       · rw [coreStep_fail _ _ _ _ _ _ hf]; exact hN
@@ -508,16 +509,24 @@ theorem core_keeps_np {sc z} (hgd : GoodScripts sc) : CoreKeepsNP sc z := by
       rw [e_s6]
       exact hU rfl rfl rfl rfl rfl (fun _ => rfl) (fun _ => rfl) (by simp [wrote, preW]) (by simp)
     | s7 => rw [e_s7]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
-    | s8 =>
-      cases hu : tx.undo
-      · rw [e_s8 _ _ _ _ hu]
-        exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
-      · rw [e_s8u _ _ _ _ hu]; exact NP_undo hN hi rfl rfl hk rfl rfl
+    | s8 r _ h2 _ _ hR =>
+      rcases hR with ⟨hsv, -, rfl, -⟩ | ⟨m, hsv, hmL, hL, -, -, -, -⟩
+      · cases hu : tx.undo
+        · by_cases hd : tx.undone = []
+          · rw [e_s8 _ _ _ _ _ hsv hu hd]
+            exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
+          · rw [e_s8v _ _ _ _ _ hsv hu hd]
+            exact hU rfl rfl rfl rfl rfl (fun _ => rfl) (fun _ => rfl) (by simp [wrote, preW]) (by simp)
+        · rw [e_s8u _ _ _ _ _ hsv hu]; exact NP_undo hN hi rfl rfl hk rfl rfl
+      · have hml : m.val ≤ (s.conn i).localMax.val := by show m.val ≤ lmx s i; omega
+        have hmm : s.maxFrame.val ≤ m.val := by show mf s ≤ m.val; omega
+        rw [e_s8r _ _ _ _ _ m hsv hmm hml]
+        exact hU rfl rfl rfl rfl rfl (fun _ => rfl) (fun _ => rfl) (by simp [wrote, preW]) (by simp)
     | c1 => rw [e_c1]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
     | c2 => rw [e_c2]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
     | c3 => rw [e_c3]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
     | c4 =>
-      rw [e_c4 _ _ _ (u32_ne0 (fun e => hb.1 (List.length_eq_zero_iff.1 e)) hb.2.2)]
+      rw [e_c4 _ _ _ (u32_ne0 (fun e => hb.1 (List.length_eq_zero_iff.1 e)) hb.2.2.1)]
       exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
     | c5 h1 h2 =>
       rcases so_rr commitCfg (u32 1) (u32 tx.pages.length) 0#u32 { s with cur := i } with
