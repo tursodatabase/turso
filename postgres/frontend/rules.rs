@@ -295,3 +295,43 @@ impl CatalogApply for RuleDropped {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_stored_action_names_its_view() {
+        assert!(is_stored_action(r#"{"view_query":16390}"#));
+        for other in [
+            "SELECT a FROM t",
+            "{}",
+            r#"{"view_query":"x"}"#,
+            r#"{"view_query":1,"sql":"x"}"#,
+        ] {
+            assert!(!is_stored_action(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_row_is_corruption() {
+        let rows = vec![vec![Value::from_i64(16391), Value::from_i64(16390)]];
+        assert_eq!(
+            ViewRules::from_rows(&rows).unwrap().rule_of(16390),
+            Some(16391)
+        );
+        for invalid in [
+            vec![vec![Value::from_i64(0), Value::from_i64(16390)]],
+            vec![vec![Value::from_i64(16391), Value::Null]],
+            vec![vec![Value::from_i64(16391)]],
+            vec![
+                vec![Value::from_i64(16391), Value::from_i64(16390)],
+                vec![Value::from_i64(16392), Value::from_i64(16390)],
+            ],
+        ] {
+            assert!(matches!(
+                ViewRules::from_rows(&invalid),
+                Err(LimboError::Corrupt(_))
+            ));
+        }
+    }
+}
