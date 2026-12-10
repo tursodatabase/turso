@@ -137,7 +137,7 @@ pub(super) fn emit_cond_jump(
     }
 }
 
-pub(super) fn supports_row_value_binary_comparison(operator: &ast::Operator) -> bool {
+pub(in crate::translate) fn supports_row_value_binary_comparison(operator: &ast::Operator) -> bool {
     matches!(
         operator,
         ast::Operator::Equals

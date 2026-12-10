@@ -983,6 +983,15 @@ fn bind_names(
         resolver,
         subquery_context,
     )?;
+    // While ALTER TABLE checks the names of a view, the binder finds row
+    // values of different sizes in a comparison, as SQLite's resolveExprStep
+    // does. The planner finds the other misused row values, which SQLite
+    // finds only when it codes the query.
+    if resolver.checks_view_names
+        && crate::translate::expr::compares_row_values_of_different_sizes(top_level_expr)
+    {
+        crate::bail_parse_error!("row value misused");
+    }
     inline_calls(top_level_expr, analyzed)
 }
 
@@ -2334,18 +2343,23 @@ fn bind_call(
         )));
     }
     if let Some(error) = error {
-        let (arguments, _) = function_call_parts(expr);
+        let rename_test_refuses = resolver.checks_view_names
+            && rename_test_refuses_call(expr, window && !has_over_clause, scope, resolver);
+        let (parts, over) = function_call_parts(expr);
         if resolver.facts().names.binding_stops_at_first_error {
             // PostgreSQL transforms the arguments before it looks up the
             // function (transformFuncCall, then ParseFuncOrColumn), so an
             // error in an argument comes first.
-            bind_list(binding, arguments.arguments, scope, resolver)?;
+            bind_list(binding, parts.arguments, scope, resolver)?;
             return Err(error);
+        }
+        if resolver.checks_view_names && !rename_test_refuses {
+            return bind_refused_call_parts(binding, error, parts, over, scope, resolver);
         }
         // SQLite reports this error first, and an error in an argument
         // replaces it (resolve.c walks the arguments after the check).
         report_error(binding, error, resolver)?;
-        return bind_list(binding, arguments.arguments, scope, resolver);
+        return bind_list(binding, parts.arguments, scope, resolver);
     }
     if window {
         return bind_window_call(binding, expr, scope, resolver);
@@ -2360,6 +2374,85 @@ fn bind_call(
         .chain(parts.filter)
         .chain(parts.order_by);
     bind_list(binding, all, scope, resolver)
+}
+
+/// Whether SQLite's rename test refuses the call `expr`, which [bind_call]
+/// refused. That test does not check most calls (IN_RENAME_OBJECT in
+/// resolveExprStep), but it checks the second argument of likelihood()
+/// (exprProbability), and it refuses an aggregate in GROUP BY
+/// (resolveSelectStep). In that test, a window function without OVER is an
+/// aggregate. `window_without_over` is true for such a call.
+fn rename_test_refuses_call(
+    expr: &Expr,
+    window_without_over: bool,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> bool {
+    if window_without_over {
+        return scope.clause == SubqueryOrigin::SelectGroupBy;
+    }
+    let Expr::FunctionCall {
+        name,
+        args,
+        distinctness: _distinctness,
+        order_by: _order_by,
+        within_group: _within_group,
+        filter_over: _filter_over,
+        schema_expr: _schema_expr,
+    } = expr
+    else {
+        return false;
+    };
+    args.len() == 2
+        && matches!(
+            resolver.resolve_function(name.as_str(), args.len()),
+            Ok(Some(Func::Scalar(ScalarFunc::Likelihood)))
+        )
+        && !is_probability(&args[1])
+}
+
+/// Binds each part of a call that [bind_call] refused with `error`, while
+/// ALTER TABLE checks the names of a view (`checks_view_names` of the
+/// [Resolver]). SQLite's rename test (IN_RENAME_OBJECT in resolveExprStep)
+/// does not check the call, and it resolves the names of its arguments,
+/// ORDER BY, FILTER and window. So a name in any of them that does not
+/// resolve stops the change, as in `nofn(a) FILTER (WHERE c > 0)` after a
+/// drop of the column `c`. The binder of the statement holds `error`, so
+/// that the walk goes on to the names after the call. The statement fails
+/// with the error when all of it is bound, before the planner gets the call.
+fn bind_refused_call_parts(
+    binding: &mut NameBinding<'_, '_, '_>,
+    error: LimboError,
+    parts: CallParts<'_>,
+    over: Option<&mut ast::Over>,
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    let CallParts {
+        arguments,
+        order_by,
+        filter,
+    } = parts;
+    bind_list(
+        binding,
+        arguments.into_iter().chain(order_by).chain(filter),
+        scope,
+        resolver,
+    )?;
+    let named_window = match over.as_deref() {
+        Some(ast::Over::Name(name)) => Some(name),
+        Some(ast::Over::Window(window)) => window.base.as_ref(),
+        None => None,
+    };
+    if let (Some(name), Some(query)) = (named_window, scope.query) {
+        bind_named_window(binding, &query.windows, name, scope, resolver)?;
+    }
+    if let Some(ast::Over::Window(window)) = over {
+        let partition_by = window.partition_by.iter_mut().map(|e| &mut **e);
+        let order_by = window.order_by.iter_mut().map(|c| &mut *c.expr);
+        bind_list(binding, partition_by.chain(order_by), scope, resolver)?;
+    }
+    hold_call_error(binding, error, resolver)
 }
 
 /// Binds the window function call `expr`, as SQLite's resolveExprStep with
@@ -2432,8 +2525,33 @@ fn bind_window_call(
     }
     let mut linked = query.windows.borrow_mut();
     let (windows, named_windows) = &mut *linked;
-    if let Err(error) = link_window_function(Some(windows), named_windows, resolver, expr) {
-        report_error(binding, error, resolver)?;
+    let linked_window = link_window_function(Some(windows), named_windows, resolver, expr);
+    drop(linked);
+    match linked_window {
+        // SQLite's rename test does not look up the window of a call
+        // (IN_RENAME_OBJECT in resolveExprStep), so a window name that no
+        // WINDOW clause defines does not stop it, and it resolves the names
+        // after the call.
+        Err(error) if resolver.checks_view_names => hold_call_error(binding, error, resolver),
+        Err(error) => report_error(binding, error, resolver),
+        Ok(()) => Ok(()),
+    }
+}
+
+/// Holds `error`, the error of a call that the binder refused while ALTER
+/// TABLE checks the names of a view, in the binder of the statement, so
+/// that the walk goes on to the names after the call. The statement fails
+/// with the error when all of it is bound.
+fn hold_call_error(
+    binding: &mut NameBinding<'_, '_, '_>,
+    error: LimboError,
+    resolver: &Resolver<'_>,
+) -> Result<()> {
+    match binding.subquery_context.as_mut() {
+        Some((binder, _)) => binder.hold_refused_call_error(error),
+        // Without the binder of the statement, the error stops the walk.
+        None if binding.error.is_none() => report_error(binding, error, resolver)?,
+        None => {}
     }
     Ok(())
 }
@@ -3359,9 +3477,14 @@ fn function_call_error(
     if within_group {
         return None;
     }
+    // While ALTER TABLE checks the names of a view, bind_call holds the error
+    // of a call that does not exist or has the wrong number of arguments,
+    // and the view fails with it when each of its names is bound, as with
+    // the other calls that SQLite's rename test does not check
+    // (IN_RENAME_OBJECT in resolveExprStep).
     match resolver.resolve_function(name.as_str(), args.len()) {
         Err(error) => Some(error),
-        Ok(None) if stored_schema => refused_clause(
+        Ok(None) if stored_schema && !resolver.checks_view_names => refused_clause(
             false,
             filter_over.filter_clause.is_some(),
             filter_over.over_clause.is_some(),

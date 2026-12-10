@@ -79,7 +79,6 @@ mod rename_column_view {
     #[derive(Debug, Clone)]
     pub struct RewrittenView {
         pub sql: String,
-        pub(crate) select_stmt: ast::Select,
         pub columns: crate::alloc::Vec<Column>,
     }
 
@@ -321,7 +320,7 @@ mod rename_column_view {
                         if_not_exists,
                         view_name,
                         columns: view_columns,
-                        select: select.clone(),
+                        select,
                     };
                     new_stmt.to_string()
                 } else {
@@ -330,7 +329,6 @@ mod rename_column_view {
 
                 Ok(Some(RewrittenView {
                     sql: new_sql,
-                    select_stmt: select,
                     columns: final_columns,
                 }))
             })();

@@ -54,13 +54,18 @@ pub(super) fn translate_like_base(
                 func: FuncCtx::new(Func::Scalar(func), arg_count),
             });
         }
+        // SQLite refuses such a MATCH only when it codes the query.
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         ast::LikeOperator::Match => {
-            crate::bail_parse_error!("MATCH requires an FTS index query")
+            return Err(resolver.codegen_check_error(crate::LimboError::ParseError(
+                "MATCH requires an FTS index query".to_string(),
+            )));
         }
         #[cfg(any(not(feature = "fts"), target_family = "wasm"))]
         ast::LikeOperator::Match => {
-            crate::bail_parse_error!("MATCH requires the 'fts' feature to be enabled")
+            return Err(resolver.codegen_check_error(crate::LimboError::ParseError(
+                "MATCH requires the 'fts' feature to be enabled".to_string(),
+            )));
         }
         ast::LikeOperator::Regexp => {
             if escape.is_some() {

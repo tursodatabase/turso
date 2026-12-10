@@ -1398,6 +1398,10 @@ pub struct ProgramState {
     /// the error path rolls back the MVCC tx and restores `Pending` so the
     /// snapshot is taken at the first SUCCESSFUL statement instead.
     pub(crate) pending_fresh_tx: Option<(usize, bool)>,
+    /// The views that the CheckViews instruction before a RENAME COLUMN
+    /// could not prepare, each with the index of its database and the
+    /// message of its error, for the CheckViews after it.
+    views_unprepared_before_change: Vec<(usize, String, String)>,
 }
 
 /// Lets an `arc_swap::Cache` follow the MvStore slot of a database.
@@ -1515,6 +1519,7 @@ impl ProgramState {
             subprogram_depth: 0,
             mv_store_cache: None,
             pending_fresh_tx: None,
+            views_unprepared_before_change: Vec::new(),
         }
     }
 
@@ -1770,6 +1775,7 @@ impl ProgramState {
             subprogram_stmt_cache.clear();
         }
         self.pending_fresh_tx = None;
+        self.views_unprepared_before_change.clear();
     }
 
     /// The sequence counter of cursor `cursor_id`. The first call makes a

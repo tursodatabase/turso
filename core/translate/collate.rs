@@ -342,13 +342,9 @@ impl LocaleCollationRegistry {
             return Ok(id);
         }
 
-        let locale = Locale::from_str(name).map_err(|_| {
-            crate::LimboError::ParseError(format!("no such collation sequence: {name}"))
-        })?;
-        let collator =
-            Collator::try_new(locale.into(), CollatorOptions::default()).map_err(|_| {
-                crate::LimboError::ParseError(format!("no such collation sequence: {name}"))
-            })?;
+        let locale = Locale::from_str(name).map_err(|_| unknown_collation_error(name))?;
+        let collator = Collator::try_new(locale.into(), CollatorOptions::default())
+            .map_err(|_| unknown_collation_error(name))?;
 
         let mut collations = self.collations.write();
         if let Some((idx, _)) = collations
@@ -401,6 +397,20 @@ impl LocaleCollationRegistry {
             .expect("locale collation id should be registered");
         f(collation)
     }
+}
+
+/// The start of the error of a collation that the connection does not have.
+const UNKNOWN_COLLATION: &str = "no such collation sequence: ";
+
+/// The error of the collation `name`, which the connection does not have.
+fn unknown_collation_error(name: &str) -> crate::LimboError {
+    crate::LimboError::ParseError(format!("{UNKNOWN_COLLATION}{name}"))
+}
+
+/// Whether `error` is the error of a collation that the connection does not
+/// have, as [unknown_collation_error] makes it.
+pub(crate) fn is_unknown_collation_error(error: &crate::LimboError) -> bool {
+    matches!(error, crate::LimboError::ParseError(message) if message.starts_with(UNKNOWN_COLLATION))
 }
 
 /// The collation a comparison between `lhs` and `rhs` uses. This and

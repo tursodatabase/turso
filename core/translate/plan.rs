@@ -3638,7 +3638,20 @@ pub(super) fn query_output_columns(
         // only, as in SQLite. The compound itself removes duplicates with the
         // collation of `compound_column_collation`, which looks at every
         // SELECT.
-        let text_collation = expr_text_collation(&result_column.expr, &context, context.catalog())?;
+        // While ALTER TABLE checks the names of a view, a collation that the
+        // connection does not have does not stop the binder, as SQLite's
+        // rename test does not look up the collations of the columns of a
+        // view.
+        let text_collation =
+            match expr_text_collation(&result_column.expr, &context, context.catalog()) {
+                Err(error)
+                    if resolver.checks_view_names
+                        && crate::translate::collate::is_unknown_collation_error(&error) =>
+                {
+                    crate::translate::collate::TextCollation::Binary
+                }
+                text_collation => text_collation?,
+            };
         column.set_collation(Some(text_collation));
     }
     Ok(columns)

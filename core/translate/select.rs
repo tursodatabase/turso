@@ -284,15 +284,21 @@ pub(crate) fn prepare_select_plan(
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
+    let mut binder = program.binding();
     let mut plan = bind_select(
         select,
         resolver,
-        &mut program.binding(),
+        &mut binder,
         &[],
         &BindScope::default(),
         query_destination,
         connection,
     )?;
+    // As in analyze_statement.
+    if let Some(error) = binder.take_refused_call_error() {
+        connection.set_checked_view_call_refused();
+        return Err(error);
+    }
     plan_bound_query(program, &mut plan, resolver)?;
     Ok(plan)
 }
@@ -1020,7 +1026,7 @@ fn bind_select_clauses(
                         clause: "GROUP BY",
                         number: index + 1,
                     },
-                    &*resolver.catalog.dialect,
+                    resolver,
                 )?;
                 if is_copy {
                     complete_copy_of_result_column(expr, &plan, resolver)?;
@@ -1101,6 +1107,18 @@ fn bind_select_clauses(
             }
         }
 
+        if resolver.checks_view_names {
+            bind_unused_windows(
+                &query,
+                &mut plan,
+                allows_aggregates,
+                scope,
+                resolver,
+                binder,
+                connection,
+            )?;
+        }
+
         (plan.limit, plan.offset) = limit.map_or(Ok((None, None)), |l| {
             parse_limit(
                 l,
@@ -1175,6 +1193,66 @@ fn bind_select_clauses(
         result_in_list_rules,
     }));
     Ok(Box::new(plan))
+}
+
+/// Binds the names of the windows of `query` that no call uses, while ALTER
+/// TABLE checks the names of a view. [bind_window_clause] then keeps them.
+/// SQLite's resolveSelectStep resolves the WINDOW clause with the name context
+/// of WHERE when it renames objects. `allows_aggregates` is true for an
+/// aggregate query, as in WHERE.
+///
+/// The expressions are only checked, and then dropped. So the subqueries and
+/// aggregates that they add go to a query that is dropped too, and an alias
+/// does not copy the subqueries of its column, which are in the list of
+/// `query`. The function is not inlined, so that [bind_select_clauses], which
+/// is on the stack for each level of nested subquery, does not get its values.
+#[inline(never)]
+fn bind_unused_windows(
+    query: &QueryBindContext,
+    plan: &mut SelectPlan,
+    allows_aggregates: bool,
+    scope: &BindScope,
+    resolver: &Resolver,
+    binder: &mut BindContext<'_>,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    // A call that uses a window binds its names.
+    let unused_windows: Vec<NamedWindowBound> = query
+        .windows
+        .borrow_mut()
+        .1
+        .iter_mut()
+        .filter(|window| !window.names_bound)
+        .filter_map(|window| window.bound.take())
+        .collect();
+    let unused_windows_query = QueryBindContext::default();
+    let names = clause_visibility(resolver, ClauseKind::Where, false, &plan.result_columns);
+    let window_scope = BindScope {
+        query: Some(&unused_windows_query),
+        clause: SubqueryOrigin::SelectWhere,
+        allows_aggregates,
+        aliases: names.aliases,
+        alias_is_result_column: true,
+        hides_enclosing_queries: names.hides_enclosing_queries,
+        ..*scope
+    };
+    let window_exprs = unused_windows.into_iter().flat_map(|window| {
+        window
+            .partition_by
+            .into_iter()
+            .chain(window.order_by.into_iter().map(|(expr, _, _)| expr))
+    });
+    for mut expr in window_exprs {
+        bind_names_and_subqueries(
+            &mut expr,
+            Some(&mut plan.table_references),
+            &window_scope,
+            resolver,
+            binder,
+            connection,
+        )?;
+    }
+    Ok(())
 }
 
 /// The clauses of a SELECT core after [bind_expanded_select] has bound their
@@ -1564,7 +1642,7 @@ pub(super) fn plan_bound_select(
 
     {
         trace_stack!("validate_plan");
-        validate_expr_correct_column_counts(plan, &*resolver.catalog.dialect)?;
+        validate_expr_correct_column_counts(plan, resolver)?;
     }
 
     // Return the unoptimized query plan
@@ -1685,7 +1763,8 @@ fn bind_result_columns(
     Ok(result_in_list_rules)
 }
 /// The named windows of `window_clause` that a result column or an ORDER BY
-/// term of the query uses, with their bases resolved.
+/// term of the query uses, with their bases resolved. While ALTER TABLE checks
+/// the names of a view, all of them, for [bind_unused_windows].
 ///
 /// [bind_expanded_select] is on the stack one time for each level of nested
 /// subquery. This function is not inlined, so that its values are not in that
@@ -1794,10 +1873,14 @@ fn bind_window_clause(
     // SQLite's parser puts each window at the front of the list, and
     // windowFind (window.c:631) takes the first match, so a call uses the
     // last window with its name. An earlier one is never resolved.
-    // A scan from the end keeps that window, and removes its name.
-    named_windows.reverse();
-    named_windows.retain(|named_window| used_names.remove(&named_window.name));
-    named_windows.reverse();
+    // A scan from the end keeps that window, and removes its name. While
+    // ALTER TABLE checks the names of a view, every window stays, because
+    // SQLite resolves them all when it renames objects.
+    if !resolver.checks_view_names {
+        named_windows.reverse();
+        named_windows.retain(|named_window| used_names.remove(&named_window.name));
+        named_windows.reverse();
+    }
     Ok(named_windows)
 }
 
@@ -1998,7 +2081,7 @@ fn bind_values(
         bound_clauses: None,
     };
 
-    validate_expr_correct_column_counts(&plan, &*resolver.catalog.dialect)?;
+    validate_expr_correct_column_counts(&plan, resolver)?;
 
     Ok(Box::new(plan))
 }
@@ -2056,10 +2139,12 @@ pub(super) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
 
 /// Validate that all expressions in the plan return the correct number of values;
 /// generally this only applies to parenthesized lists and subqueries.
-fn validate_expr_correct_column_counts(
-    plan: &SelectPlan,
-    dialect: &dyn crate::Dialect,
-) -> Result<()> {
+///
+/// SQLite finds row values of different sizes in a comparison when it
+/// resolves names (resolveExprStep), and any other misused row value only
+/// when it codes the query. So the errors of the second kind are errors of a
+/// code generation check, see [Resolver::codegen_check_error].
+fn validate_expr_correct_column_counts(plan: &SelectPlan, resolver: &Resolver) -> Result<()> {
     for result_column in plan.result_columns.iter() {
         // In a typed dialect `SELECT (1, 2)` returns one value of a row type.
         if let ast::Expr::Typed(typed) = &result_column.expr {
@@ -2067,78 +2152,74 @@ fn validate_expr_correct_column_counts(
                 continue;
             }
         }
-        let vec_size = expr_vector_size(&result_column.expr)?;
+        let vec_size = value_count(&result_column.expr, resolver)?;
         if vec_size != 1 {
             if let ast::Expr::SubqueryResult {
                 query_type: ast::SubqueryType::RowValue { num_regs, .. },
                 ..
             } = crate::translate::expr::unwrap_parens(&result_column.expr)?
             {
-                return Err(dialect.refusal_error(Refusal::ScalarSubqueryColumnCount {
-                    columns: *num_regs,
-                    in_result_list: true,
-                }));
+                let error =
+                    resolver
+                        .catalog
+                        .dialect
+                        .refusal_error(Refusal::ScalarSubqueryColumnCount {
+                            columns: *num_regs,
+                            in_result_list: true,
+                        });
+                return Err(resolver.codegen_check_error(error));
             }
-            crate::bail_parse_error!("row value misused");
+            return Err(row_value_misused(resolver));
         }
     }
-    for (expr, _, _) in plan.order_by.iter() {
-        let vec_size = expr_vector_size(expr)?;
-        if vec_size != 1 {
-            crate::bail_parse_error!("row value misused");
-        }
-    }
-    if let Some(group_by) = &plan.group_by {
-        for expr in group_by.exprs.iter() {
-            let vec_size = expr_vector_size(expr)?;
-            if vec_size != 1 {
-                crate::bail_parse_error!("row value misused");
-            }
-        }
-        if let Some(having) = &group_by.having {
-            for expr in having.iter() {
-                let vec_size = expr_vector_size(expr)?;
-                if vec_size != 1 {
-                    crate::bail_parse_error!("row value misused");
-                }
-            }
-        }
-    }
-    for aggregate in plan.aggregates.iter() {
-        for arg in aggregate.computed_exprs() {
-            let vec_size = expr_vector_size(arg)?;
-            if vec_size != 1 {
-                crate::bail_parse_error!("row value misused");
-            }
-        }
-    }
-    for term in plan.where_clause.iter() {
-        let vec_size = expr_vector_size(&term.expr)?;
-        if vec_size != 1 {
-            crate::bail_parse_error!("row value misused");
-        }
-    }
-    for expr in plan.values.iter() {
-        for value in expr.iter() {
-            let vec_size = expr_vector_size(value)?;
-            if vec_size != 1 {
-                crate::bail_parse_error!("row value misused");
-            }
-        }
-    }
-    if let Some(limit) = &plan.limit {
-        let vec_size = expr_vector_size(limit)?;
-        if vec_size != 1 {
-            crate::bail_parse_error!("row value misused");
-        }
-    }
-    if let Some(offset) = &plan.offset {
-        let vec_size = expr_vector_size(offset)?;
-        if vec_size != 1 {
-            crate::bail_parse_error!("row value misused");
+    let group_by = plan.group_by.iter().flat_map(|group_by| {
+        group_by
+            .exprs
+            .iter()
+            .chain(group_by.having.iter().flatten())
+    });
+    let exprs = plan
+        .order_by
+        .iter()
+        .map(|(expr, _, _)| expr.as_ref())
+        .chain(group_by)
+        .chain(
+            plan.aggregates
+                .iter()
+                .flat_map(|aggregate| aggregate.computed_exprs()),
+        )
+        .chain(plan.where_clause.iter().map(|term| &term.expr))
+        .chain(plan.values.iter().flatten().map(|expr| expr.as_ref()))
+        .chain(plan.limit.as_deref())
+        .chain(plan.offset.as_deref());
+    for expr in exprs {
+        if value_count(expr, resolver)? != 1 {
+            return Err(row_value_misused(resolver));
         }
     }
     Ok(())
+}
+
+/// The number of values of `expr`, see [expr_vector_size]. An error of a
+/// misused row value inside `expr` is an error of a code generation check,
+/// unless `expr` compares row values of different sizes, see
+/// [validate_expr_correct_column_counts].
+fn value_count(expr: &ast::Expr, resolver: &Resolver) -> Result<usize> {
+    expr_vector_size(expr).map_err(|error| {
+        if crate::translate::expr::compares_row_values_of_different_sizes(expr) {
+            error
+        } else {
+            resolver.codegen_check_error(error)
+        }
+    })
+}
+
+/// The error of a row value where SQLite's code generator needs one value
+/// (sqlite3ExprCodeTarget, TK_VECTOR).
+fn row_value_misused(resolver: &Resolver) -> crate::LimboError {
+    resolver.codegen_check_error(crate::LimboError::ParseError(
+        "row value misused".to_string(),
+    ))
 }
 
 /// A term of ORDER BY, GROUP BY or DISTINCT ON, as the error for a column
@@ -2166,12 +2247,7 @@ fn bind_sort_term(
     binder: &mut BindContext<'_>,
     connection: &Arc<crate::Connection>,
 ) -> Result<()> {
-    if replace_column_number_with_copy_of_column_expr(
-        expr,
-        &plan.result_columns,
-        term,
-        &*resolver.catalog.dialect,
-    )? {
+    if replace_column_number_with_copy_of_column_expr(expr, &plan.result_columns, term, resolver)? {
         complete_copy_of_result_column(expr, plan, resolver)?;
         return Ok(());
     }
@@ -2501,22 +2577,27 @@ pub(super) fn bare_name(expr: &ast::Expr) -> Option<&ast::Name> {
 /// As in SQLite, a column number is a term that [column_position] reads as one.
 /// Other constants, such as `0.5`, are constant expressions.
 /// Returns whether the expression was a column number.
+///
+/// While ALTER TABLE checks the names of a view, a column number past the last
+/// column stays a number, as in SQLite's rename test, where
+/// sqlite3ResolveOrderGroupBy does not check it. A number below 1 or above
+/// 65535 is still an error there, as resolveOrderGroupBy checks it.
 fn replace_column_number_with_copy_of_column_expr(
     order_by_or_group_by_expr: &mut ast::Expr,
     columns: &[ResultSetColumn],
     term: ClauseTerm,
-    dialect: &dyn crate::Dialect,
+    resolver: &Resolver,
 ) -> Result<bool> {
     match order_by_or_group_by_expr {
         ast::Expr::Collate(inner, _) => {
-            return replace_column_number_with_copy_of_column_expr(inner, columns, term, dialect);
+            return replace_column_number_with_copy_of_column_expr(inner, columns, term, resolver);
         }
         ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => {
             return replace_column_number_with_copy_of_column_expr(
                 exprs[0].as_mut(),
                 columns,
                 term,
-                dialect,
+                resolver,
             );
         }
         _ => {}
@@ -2525,7 +2606,13 @@ fn replace_column_number_with_copy_of_column_expr(
     let Some(position) = column_position(order_by_or_group_by_expr) else {
         return Ok(false);
     };
-    let index = position_index(position, columns.len(), term, dialect)?;
+    if resolver.checks_view_names
+        && (1..=0xffff).contains(&position)
+        && position as usize > columns.len()
+    {
+        return Ok(false);
+    }
+    let index = position_index(position, columns.len(), term, &*resolver.catalog.dialect)?;
     let ResultSetColumn { expr, .. } = &columns[index];
     *order_by_or_group_by_expr = expr.clone();
     Ok(true)

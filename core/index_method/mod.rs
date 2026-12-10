@@ -93,15 +93,17 @@ pub trait IndexMethodAttachment: std::fmt::Debug + Send + Sync {
         crate::util::try_substitute_parameters(pattern, parameters)
     }
 
-    /// Called when ALTER TABLE renames column `from` of the indexed table to `to`
-    /// Returns the attachment to use from now on, or None to keep this one
-    fn rename_column(
+    /// Called when ALTER TABLE renames column `from` of the indexed table to
+    /// `to`, before the ALTER writes anything. Returns an error if the method
+    /// cannot use the new name. The schema load after the ALTER makes the
+    /// attachment again from the rewritten row.
+    fn check_rename_column(
         &self,
         _dialect: &dyn crate::dialect::Dialect,
         _from: &str,
         _to: &str,
-    ) -> Result<Option<Arc<dyn IndexMethodAttachment>>> {
-        Ok(None)
+    ) -> Result<()> {
+        Ok(())
     }
 }
 

@@ -171,6 +171,13 @@ pub struct Resolver<'a> {
     pub(super) automatic_index: bool,
     /// Whether `PRAGMA defer_foreign_keys` is on for the connection.
     pub(super) defer_foreign_keys: bool,
+    /// The statement reads a view so that ALTER TABLE can check the names of
+    /// the view ([crate::Connection::check_views]). As in SQLite's rename
+    /// test, the binder then does not refuse a call of a function that the
+    /// connection does not have, or a call with a wrong number of arguments,
+    /// so it resolves the names after the call. The translation of the call
+    /// refuses it.
+    pub(super) checks_view_names: bool,
     #[cfg(feature = "simulator")]
     subquery_unnesting_mode: crate::SubqueryUnnestingMode,
     /// The state that the resolver shares with its forks.
@@ -211,6 +218,10 @@ pub(super) struct ForkShared {
     pub(super) trigger_bodies: TriggerBodies,
     /// Number of active SELECT scopes, including the outermost query.
     query_nesting_depth: Cell<usize>,
+    /// The message of the error of a check that SQLite runs only when it
+    /// codes a query, as the check of the number of columns of `x IN (SELECT
+    /// ...)`, see [Resolver::codegen_check_error].
+    codegen_check_error: RefCell<Option<String>>,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -437,6 +448,7 @@ impl<'a> Resolver<'a> {
             dqs_dml,
             automatic_index: true,
             defer_foreign_keys: false,
+            checks_view_names: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
             fork_shared: Rc::default(),
@@ -529,6 +541,7 @@ impl<'a> Resolver<'a> {
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
+            checks_view_names: self.checks_view_names,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fork_shared: Rc::clone(&self.fork_shared),
@@ -552,6 +565,7 @@ impl<'a> Resolver<'a> {
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
+            checks_view_names: self.checks_view_names,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fork_shared: Rc::clone(&self.fork_shared),
@@ -569,6 +583,24 @@ impl<'a> Resolver<'a> {
         let mut fork = self.fork_with_expr_cache();
         fork.query_level = self.query_level + 1;
         fork
+    }
+
+    /// Records `error`, the error of a check that SQLite runs only when it
+    /// codes a query, and returns it. SQLite's rename test of ALTER TABLE
+    /// resolves the names of a view and does not code it, so it does not find
+    /// such an error, see [crate::Connection::prepare_checked_view].
+    pub(super) fn codegen_check_error(&self, error: LimboError) -> LimboError {
+        *self.fork_shared.codegen_check_error.borrow_mut() = Some(error.to_string());
+        error
+    }
+
+    /// Whether `error` is the error that [Self::codegen_check_error] recorded.
+    pub(super) fn is_codegen_check_error(&self, error: &LimboError) -> bool {
+        self.fork_shared
+            .codegen_check_error
+            .borrow()
+            .as_deref()
+            .is_some_and(|message| *message == error.to_string())
     }
 
     /// Counts a SELECT until the binder leaves its scope.

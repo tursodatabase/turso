@@ -563,6 +563,9 @@ type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMod
 /// and the normalized name of the sequence.
 type SequenceCurrvals = HashMap<(usize, String), i64>;
 
+/// The virtual tables in the transaction of a connection, by id.
+type VtabTxns = HashMap<u64, Arc<VirtualTable>>;
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -788,10 +791,13 @@ pub struct Connection {
     /// Whether pragma ignore_check_constraints=ON for this connection
     check_constraints_pragma: CompiledFlag,
     automatic_index_pragma: CompiledFlag,
-    /// Track when each virtual table instance is currently in transaction.
-    /// None until the first virtual table transaction, because most
-    /// connections use no virtual table module with transactions.
-    pub(crate) vtab_txn_states: RwLock<Option<Box<HashSet<u64>>>>,
+    /// The virtual tables in the current transaction, by id. A statement
+    /// gets each one from the schema it was prepared with, and the
+    /// transaction keeps it until COMMIT or ROLLBACK, even when ALTER TABLE
+    /// loads the schema again. None until the first virtual table
+    /// transaction, because most connections use no virtual table module
+    /// with transactions.
+    pub(crate) vtab_txn_states: RwLock<Option<Box<VtabTxns>>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -810,6 +816,16 @@ pub struct Connection {
     /// True while ALTER TABLE checks that the views still compile, see
     /// [Connection::check_views].
     checking_views: AtomicBool,
+    /// Whether the binder bound each name of the read of a view that
+    /// [Connection::prepare_checked_view] prepares.
+    checked_view_names_bound: AtomicBool,
+    /// Whether the read of a view that [Connection::prepare_checked_view]
+    /// prepares failed with the error of a call that the binder refused.
+    checked_view_call_refused: AtomicBool,
+    /// Whether the read of a view that [Connection::prepare_checked_view]
+    /// prepares failed with the error of a check that SQLite runs only when
+    /// it codes a query.
+    checked_view_codegen_check_failed: AtomicBool,
     /// Generation counter bumped whenever any setting that affects PrepareContext
     /// changes. Allows prepared statements to cheaply detect when they need to be
     /// reprepared (single u64 comparison instead of rebuilding the full context).
@@ -1016,6 +1032,9 @@ impl Connection {
             named_savepoints: RwLock::new(Vec::new()),
             schema_reparse_in_progress: AtomicBool::new(false),
             checking_views: AtomicBool::new(false),
+            checked_view_names_bound: AtomicBool::new(false),
+            checked_view_call_refused: AtomicBool::new(false),
+            checked_view_codegen_check_failed: AtomicBool::new(false),
             prepare_context_generation: AtomicU64::new(0),
             session_role: role,
             current_role: RwLock::new(role),
@@ -1067,6 +1086,55 @@ impl Connection {
     /// Whether ALTER TABLE checks the views, see [Self::check_views].
     pub(crate) fn is_checking_views(&self) -> bool {
         self.checking_views.load(Ordering::SeqCst)
+    }
+
+    /// Prepares `sql`, a read of a view, in [Self::check_views]. When the
+    /// read fails, returns its error, and whether SQLite's rename test
+    /// accepts the view all the same. That test resolves the names of a
+    /// view, but it does not check a call, and it does not code the view. So
+    /// it accepts a view whose names the binder bound, when the error is that
+    /// of a call that the binder refused, of a check that SQLite runs only
+    /// when it codes a query, as the check of the number of columns of `x IN
+    /// (SELECT ...)`, or of a collation that the connection does not have. It
+    /// finds the other errors that come after the names, such as an INDEXED
+    /// BY of an index that does not exist, or a comparison of row values of
+    /// different sizes.
+    pub(crate) fn prepare_checked_view(self: &Arc<Self>, sql: &str) -> Option<(LimboError, bool)> {
+        self.checked_view_names_bound.store(false, Ordering::SeqCst);
+        self.checked_view_call_refused
+            .store(false, Ordering::SeqCst);
+        self.checked_view_codegen_check_failed
+            .store(false, Ordering::SeqCst);
+        let error = self.prepare_sqlite(sql).err()?;
+        let passes_rename_test = self.checked_view_call_refused.load(Ordering::SeqCst)
+            || (self.checked_view_names_bound.load(Ordering::SeqCst)
+                && (self
+                    .checked_view_codegen_check_failed
+                    .load(Ordering::SeqCst)
+                    || crate::translate::collate::is_unknown_collation_error(&error)));
+        Some((error, passes_rename_test))
+    }
+
+    /// Records, in [Self::check_views], that the binder bound each name of
+    /// the statement that the connection prepares. An error of the statement
+    /// then comes after its names resolved.
+    pub(crate) fn set_checked_view_names_bound(&self) {
+        self.checked_view_names_bound.store(true, Ordering::SeqCst);
+    }
+
+    /// Records, in [Self::check_views], that the statement that the
+    /// connection prepares fails with the error of a call that the binder
+    /// refused, after it bound each name of the statement.
+    pub(crate) fn set_checked_view_call_refused(&self) {
+        self.checked_view_call_refused.store(true, Ordering::SeqCst);
+    }
+
+    /// Records, in [Self::check_views], that the statement that the
+    /// connection prepares fails with the error of a check that SQLite runs
+    /// only when it codes a query.
+    pub(crate) fn set_checked_view_codegen_check_failed(&self) {
+        self.checked_view_codegen_check_failed
+            .store(true, Ordering::SeqCst);
     }
 
     pub(crate) fn empty_temp_schema(&self) -> Arc<Schema> {
@@ -3623,13 +3691,6 @@ impl Connection {
         &self.database_schemas
     }
 
-    /// The attached databases, each with its normalized name and its schema,
-    /// in the order in which a name without a database name is searched.
-    pub(crate) fn attached_schemas(&self) -> Vec<(String, Arc<Schema>)> {
-        self.qualifiers
-            .attached_schemas(|database_id| self.cached_non_main_schema(database_id))
-    }
-
     fn cached_non_main_schema(&self, database_id: usize) -> Arc<Schema> {
         turso_assert_ne!(database_id, crate::MAIN_DB_ID);
         // TEMP is the sole source-of-truth path: writes go directly to
@@ -5827,7 +5888,6 @@ pub struct SymbolTable {
     pub(crate) functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
     collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
-    pub(crate) vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
     pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
     pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
@@ -5856,7 +5916,6 @@ impl Default for SymbolTable {
                 HashMap<ast::FunctionId, Arc<function::ExternalFunc>>
             ),
             collations: shared_empty_map!(HashMap<String, Arc<function::ExternalCollation>>),
-            vtabs: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
             vtab_modules: shared_empty_map!(HashMap<String, Arc<crate::ext::VTabImpl>>),
             index_methods: shared_empty_map!(HashMap<String, Arc<dyn IndexMethod>>),
             table_overlays: shared_empty_map!(HashMap<String, Arc<VirtualTable>>),
@@ -5929,7 +5988,6 @@ impl SymbolTable {
         extend_symbol_map(&mut self.functions, &other.functions);
         extend_symbol_map(&mut self.functions_by_id, &other.functions_by_id);
         extend_symbol_map(&mut self.collations, &other.collations);
-        extend_symbol_map(&mut self.vtabs, &other.vtabs);
         extend_symbol_map(&mut self.vtab_modules, &other.vtab_modules);
         extend_symbol_map(&mut self.index_methods, &other.index_methods);
         extend_symbol_map(&mut self.table_overlays, &other.table_overlays);

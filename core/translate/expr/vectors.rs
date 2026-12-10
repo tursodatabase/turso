@@ -177,3 +177,41 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         Expr::Default => 1,
     })
 }
+
+/// Whether a comparison or a BETWEEN of `expr`, outside its subqueries, has
+/// operands with different numbers of values, as resolveExprStep finds them.
+/// As sqlite3ExprVectorSize, it counts the values of a row value or of a
+/// subquery, and 1 for any other operand.
+pub(crate) fn compares_row_values_of_different_sizes(expr: &Expr) -> bool {
+    let size = |operand: &Expr| match unwrap_parens(operand) {
+        Ok(Expr::Parenthesized(values)) => values.len(),
+        Ok(Expr::SubqueryResult {
+            subquery_id: _subquery_id,
+            lhs: _lhs,
+            not_in: _not_in,
+            query_type: SubqueryType::RowValue { num_regs, .. },
+        }) => *num_regs,
+        _ => 1,
+    };
+    let mut found = false;
+    let _ = walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        found |= match e {
+            Expr::Binary(lhs, operator, rhs) if supports_row_value_binary_comparison(operator) => {
+                size(lhs) != size(rhs)
+            }
+            Expr::Between {
+                lhs,
+                not: _not,
+                start,
+                end,
+            } => size(lhs) != size(start) || size(lhs) != size(end),
+            _ => false,
+        };
+        Ok(if found {
+            WalkControl::SkipChildren
+        } else {
+            WalkControl::Continue
+        })
+    });
+    found
+}

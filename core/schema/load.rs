@@ -634,7 +634,6 @@ impl LoadStep for StoredExpressions {
         Schema::try_make_mut(&mut load.schema)?.bind_schema_expressions(
             &self.conn.db.dialect(),
             &self.conn.syms.read(),
-            None,
             StoredBindFailure::OfLoad,
         )?;
         Ok(None)
