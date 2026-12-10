@@ -16818,6 +16818,7 @@ pub fn op_integrity_check(
         roots,
         dropped_roots,
         message_register,
+        partial,
     } = data.as_ref();
 
     let mv_store = connection.mv_store_for_db(*db);
@@ -16833,32 +16834,32 @@ pub fn op_integrity_check(
         .filter(|mv_store| !mv_store.uses_passive_checkpoint());
     match state.active_op_state.integrity_check() {
         OpIntegrityCheckState::Start => {
-            let (freelist_trunk_page, db_size) = return_if_io!(
+            let (freelist_trunk_page, freelist_count, db_size) = return_if_io!(
                 state,
                 with_header(
                     &target_pager,
                     physical_header_store,
                     connection,
                     *db,
-                    |header| (header.freelist_trunk_page.get(), header.database_size.get())
+                    |header| (
+                        header.freelist_trunk_page.get(),
+                        header.freelist_pages.get(),
+                        header.database_size.get()
+                    )
                 )
             );
             let mut errors: crate::alloc::Vec<_> = crate::alloc::vec![];
             let mut integrity_check_state = IntegrityCheckState::new(db_size as usize);
             let mut current_root_idx = 0;
 
-            if freelist_trunk_page > 0 {
-                let expected_freelist_count = return_if_io!(
-                    state,
-                    with_header(
-                        &target_pager,
-                        physical_header_store,
-                        connection,
-                        *db,
-                        |header| { header.freelist_pages.get() }
-                    )
-                );
-                integrity_check_state.set_expected_freelist_count(expected_freelist_count as usize);
+            // As in SQLite, a partial check walks the freelist only when it checks
+            // the schema table, which page 1 holds.
+            let check_freelist = !*partial || roots.first() == Some(&1);
+            if check_freelist {
+                // The count is compared also when there is no freelist, as SQLite does.
+                integrity_check_state.set_expected_freelist_count(freelist_count as usize);
+            }
+            if freelist_trunk_page > 0 && check_freelist {
                 integrity_check_state.start(
                     freelist_trunk_page as i64,
                     PageCategory::FreeListTrunk,
@@ -16942,40 +16943,44 @@ pub fn op_integrity_check(
                 )?;
             }
 
-            // As in SQLite, an auto-vacuum database has pointer map pages that no b-tree
-            // references, and a b-tree must not use one of them.
-            #[cfg(feature = "autovacuum")]
-            let ptrmap_layout = (!matches!(
-                target_pager.get_auto_vacuum_mode(),
-                crate::storage::pager::AutoVacuumMode::None
-            ))
-            .then(|| target_pager.ptrmap_layout());
-
-            for page_number in 2..=integrity_check_state.db_size {
+            // A partial check does not mark the pages of the other b-trees, so it
+            // cannot check page usage. SQLite skips it too.
+            if !*partial {
+                // As in SQLite, an auto-vacuum database has pointer map pages that no b-tree
+                // references, and a b-tree must not use one of them.
                 #[cfg(feature = "autovacuum")]
-                let is_ptrmap_page =
-                    ptrmap_layout.is_some_and(|layout| layout.is_ptrmap_page(page_number as u32));
-                #[cfg(not(feature = "autovacuum"))]
-                let is_ptrmap_page = false;
+                let ptrmap_layout = (!matches!(
+                    target_pager.get_auto_vacuum_mode(),
+                    crate::storage::pager::AutoVacuumMode::None
+                ))
+                .then(|| target_pager.ptrmap_layout());
 
-                let page_id = page_number as i64;
-                let is_pending_byte_page =
-                    target_pager.pending_byte_page_id() == Some(page_number as u32);
-                let error = if !integrity_check_state.page_reference.contains_key(&page_id) {
-                    (!is_ptrmap_page && !is_pending_byte_page)
-                        .then_some(IntegrityCheckError::PageNeverUsed { page_id })
-                } else if is_ptrmap_page {
-                    Some(IntegrityCheckError::PointerMapReferenced { page_id })
-                } else {
-                    is_pending_byte_page
-                        .then_some(IntegrityCheckError::PendingBytePageUsed { page_id })
-                };
-                if let Some(error) = error {
-                    crate::with_btree_allocation_site!(IntegrityCheck, errors.try_push(error))?;
-                }
+                for page_number in 2..=integrity_check_state.db_size {
+                    #[cfg(feature = "autovacuum")]
+                    let is_ptrmap_page = ptrmap_layout
+                        .is_some_and(|layout| layout.is_ptrmap_page(page_number as u32));
+                    #[cfg(not(feature = "autovacuum"))]
+                    let is_ptrmap_page = false;
 
-                if errors.len() >= *max_errors {
-                    break;
+                    let page_id = page_number as i64;
+                    let is_pending_byte_page =
+                        target_pager.pending_byte_page_id() == Some(page_number as u32);
+                    let error = if !integrity_check_state.page_reference.contains_key(&page_id) {
+                        (!is_ptrmap_page && !is_pending_byte_page)
+                            .then_some(IntegrityCheckError::PageNeverUsed { page_id })
+                    } else if is_ptrmap_page {
+                        Some(IntegrityCheckError::PointerMapReferenced { page_id })
+                    } else {
+                        is_pending_byte_page
+                            .then_some(IntegrityCheckError::PendingBytePageUsed { page_id })
+                    };
+                    if let Some(error) = error {
+                        crate::with_btree_allocation_site!(IntegrityCheck, errors.try_push(error))?;
+                    }
+
+                    if errors.len() >= *max_errors {
+                        break;
+                    }
                 }
             }
 

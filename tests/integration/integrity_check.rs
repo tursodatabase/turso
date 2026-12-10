@@ -1239,6 +1239,127 @@ fn test_integrity_check_page_never_used_with_autovacuum() {
     }
 }
 
+/// `PRAGMA integrity_check(t)` checks only the table t and its indexes. As in
+/// SQLite, it does not check page usage, because it does not walk the other
+/// b-trees, and it walks the freelist only for the schema table.
+#[cfg(not(feature = "checksum"))]
+#[test]
+fn test_integrity_check_of_one_table() {
+    for mode in ["NONE", "FULL", "INCREMENTAL"] {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("test.db");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA auto_vacuum={mode};
+             CREATE TABLE t1(x); CREATE INDEX i1 ON t1(x);
+             CREATE TABLE t2(y); CREATE VIEW v AS SELECT 1;
+             INSERT INTO t1 VALUES ('k1'), ('k2'), ('k3'); INSERT INTO t2 VALUES (1);
+             CREATE TABLE d(z); DROP TABLE d;"
+        ))
+        .unwrap();
+        let index_root: u64 = conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_schema WHERE name = 'i1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        drop(conn);
+
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        // Change the key 'k3' of i1 to 'k4', so that row 3 is missing from i1.
+        let index_page_offset = (index_root - 1) * PAGE_SIZE as u64;
+        let mut index_page = [0u8; PAGE_SIZE];
+        file.seek(SeekFrom::Start(index_page_offset)).unwrap();
+        file.read_exact(&mut index_page).unwrap();
+        let key_offset = index_page
+            .windows(2)
+            .position(|bytes| bytes == b"k3")
+            .unwrap();
+        file.seek(SeekFrom::Start(index_page_offset + key_offset as u64))
+            .unwrap();
+        file.write_all(b"k4").unwrap();
+        // Append a page of zeros that nothing uses, and count it in the header.
+        // Also add 1 to the freelist count, which only a check of the schema
+        // table compares with the freelist.
+        let mut header = [0u8; 40];
+        file.seek(SeekFrom::Start(0)).unwrap();
+        file.read_exact(&mut header).unwrap();
+        let page_count = u32::from_be_bytes(header[28..32].try_into().unwrap());
+        let freelist_count = u32::from_be_bytes(header[36..40].try_into().unwrap());
+        file.seek(SeekFrom::Start(28)).unwrap();
+        file.write_all(&(page_count + 1).to_be_bytes()).unwrap();
+        file.seek(SeekFrom::Start(36)).unwrap();
+        file.write_all(&(freelist_count + 1).to_be_bytes()).unwrap();
+        file.seek(SeekFrom::Start(page_count as u64 * PAGE_SIZE as u64))
+            .unwrap();
+        file.write_all(&[0u8; PAGE_SIZE]).unwrap();
+        file.sync_all().unwrap();
+        drop(file);
+
+        // The full check is not compared: SQLite can read the root page 0 of
+        // the view as its marker of a partial check, and then skip page usage.
+        let pragmas = [
+            "integrity_check(t1)",
+            "quick_check(t1)",
+            "integrity_check(t2)",
+            "quick_check(t2)",
+            "integrity_check('T2')",
+            "main.integrity_check(t2)",
+            "integrity_check(sqlite_schema)",
+            "integrity_check(v)",
+        ];
+        let sqlite_conn = rusqlite::Connection::open(&path).unwrap();
+        let sqlite_rows: Vec<Vec<String>> = pragmas
+            .iter()
+            .map(|pragma| {
+                sqlite_conn
+                    .prepare(&format!("PRAGMA {pragma}"))
+                    .unwrap()
+                    .query_map([], |row| row.get::<_, String>(0))
+                    .unwrap()
+                    .collect::<rusqlite::Result<_>>()
+                    .unwrap()
+            })
+            .collect();
+        drop(sqlite_conn);
+
+        let opts = turso_core::DatabaseOpts::new().with_autovacuum(true);
+        let db = TempDatabase::new_with_existent_with_opts(&path, opts);
+        let conn = db.connect_limbo();
+        for (pragma, sqlite_rows) in pragmas.iter().zip(sqlite_rows) {
+            let turso_rows: Vec<String> = conn
+                .pragma_query(pragma)
+                .unwrap()
+                .into_iter()
+                .flatten()
+                .map(|value| value.to_string())
+                .collect();
+            assert_eq!(turso_rows, sqlite_rows, "{mode}: PRAGMA {pragma}");
+        }
+        assert_eq!(
+            conn.pragma_query("integrity_check(t2)").unwrap(),
+            vec![vec![Value::build_text("ok")]],
+            "{mode}"
+        );
+
+        let error = conn.pragma_query("integrity_check(i1)").unwrap_err();
+        assert!(
+            error.to_string().contains("no such table: i1"),
+            "{mode}: {error}"
+        );
+        let error = conn.pragma_query("main.integrity_check(nope)").unwrap_err();
+        assert!(
+            error.to_string().contains("no such table: main.nope"),
+            "{mode}: {error}"
+        );
+    }
+}
+
 /// A b-tree page at a pointer map position is reported. With reserved bytes,
 /// the pointer map positions follow the usable size: 4096 - 48 = 4048 bytes hold
 /// 809 entries, so the pointer map pages are 2 and 812.

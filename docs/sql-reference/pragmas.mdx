@@ -656,10 +656,18 @@ Performs a thorough integrity check of the entire database.
 PRAGMA integrity_check;
 -- ok
 
-PRAGMA integrity_check(N);    -- check only the first N errors
+PRAGMA integrity_check(N);    -- report at most N errors
+PRAGMA integrity_check(t);    -- check only table t and its indexes
 ```
 
 Returns `ok` if no problems are found, otherwise returns one row per error.
+
+A positive integer is the maximum number of errors. Without it, the limit is 100.
+
+When the argument is a table name, as in SQLite, the check covers only that table and
+its indexes. It does not check page usage (`Page N: never used`), and it checks the
+freelist only for `sqlite_schema`. A view name gives `ok`. Another name gives the error
+`no such table`.
 
 In an auto-vacuum database, as in SQLite, the pointer map pages are not reported as
 never used, and a pointer map page that a B-tree uses is reported as
@@ -674,7 +682,11 @@ Performs a faster but less thorough integrity check than `integrity_check`.
 
 ```sql
 PRAGMA quick_check;
+PRAGMA quick_check(N);
+PRAGMA quick_check(t);
 ```
+
+The argument has the same meaning as for `integrity_check`.
 
 ## Debugging
 
