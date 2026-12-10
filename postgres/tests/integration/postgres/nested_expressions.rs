@@ -37,3 +37,41 @@ fn nested_arithmetic_up_to_the_depth_limit_runs_on_a_2_mib_stack() {
         .join()
         .expect("worker thread panicked");
 }
+
+/// pg_query gives the parse tree to the translator as a Protobuf message, and
+/// prost refused a message that nests more than 100 messages. A nested scalar
+/// subquery is about six messages, so 16 nested subqueries failed with
+/// "recursion limit reached". PostgreSQL accepts more than 1000.
+///
+/// When pg_query fails, the PostgreSQL dialect parses the statement again
+/// with the SQLite parser. The innermost value is `1::bigint`, which only the
+/// PostgreSQL parser accepts, so the statement runs only if pg_query parses it.
+#[test]
+fn nested_scalar_subqueries_64_deep_run_through_the_postgresql_parser() {
+    std::thread::Builder::new()
+        .stack_size(WORKER_STACK)
+        .spawn(|| {
+            let db = Database::open(
+                Arc::new(MemoryIO::new()),
+                ":memory:",
+                OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default())),
+            )
+            .unwrap();
+            let conn = db
+                .connect(ConnectOpts::new(SessionRole::Superuser))
+                .unwrap();
+            for depth in [16, 64] {
+                let sql = format!(
+                    "SELECT {}1::bigint{}",
+                    "(SELECT ".repeat(depth),
+                    ")".repeat(depth)
+                );
+                if let Err(err) = conn.execute(&sql) {
+                    panic!("depth {depth}: {err}");
+                }
+            }
+        })
+        .expect("failed to spawn worker thread")
+        .join()
+        .expect("worker thread panicked");
+}
