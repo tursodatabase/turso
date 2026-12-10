@@ -1,0 +1,209 @@
+# Whether EXISTS evaluates the result columns and the ORDER BY of its query.
+# PostgreSQL drops them only from a query without set operations, aggregates,
+# window functions, HAVING, OFFSET, or a LIMIT that is not a constant greater
+# than 0 (subselect.c, simplify_EXISTS_query). It runs any other query as it
+# is, until the query returns its first row. SQLite never evaluates them
+# (select.c, selectInnerLoop with SRT_Exists).
+
+@database :memory:
+
+setup tables {
+    CREATE TABLE t (a int, b int);
+    INSERT INTO t VALUES (1, 10), (2, 20), (3, NULL);
+    CREATE TABLE t2 (x int, y text);
+    INSERT INTO t2 VALUES (1, 'p'), (2, 'q'), (5, 'r');
+}
+
+@setup tables
+test exists-aggregate-query-evaluates-scalar-subquery-column {
+    SELECT EXISTS (SELECT count(*), (SELECT x FROM t2) FROM t);
+}
+@sqlstate 21000
+expect error {
+}
+
+@setup tables
+test exists-aggregate-query-evaluates-cast-column {
+    SELECT EXISTS (SELECT max(a), CAST('zz' AS int) FROM t);
+}
+@sqlstate 22P02
+expect error {
+}
+
+@setup tables
+test exists-aggregate-query-evaluates-aggregate-column {
+    SELECT EXISTS (SELECT max(a), max(a) / 0 FROM t);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-aggregate-query-evaluates-aggregate-expression-column {
+    SELECT EXISTS (SELECT count(*), 1 / (count(*) - 3) FROM t);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-grouped-aggregate-query-evaluates-group-column {
+    SELECT EXISTS (SELECT max(a), a / 0 FROM t GROUP BY a);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-window-query-evaluates-column {
+    SELECT EXISTS (SELECT sum(a) OVER (), a / 0 FROM t);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-window-query-evaluates-column-of-first-row {
+    SELECT EXISTS (SELECT a / (a - 1), count(*) OVER () FROM t);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-having-query-evaluates-group-by-key {
+    SELECT EXISTS (SELECT a FROM t GROUP BY a HAVING a / 0 > 0);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-plain-query-does-not-evaluate-column {
+    SELECT EXISTS (SELECT a / 0 FROM t);
+}
+expect {
+    t
+}
+
+@setup tables
+test exists-plain-query-does-not-evaluate-order-by {
+    SELECT EXISTS (SELECT 1 FROM t ORDER BY a / 0);
+}
+expect {
+    t
+}
+
+@setup tables
+test exists-plain-query-does-not-evaluate-order-by-subquery {
+    SELECT EXISTS (SELECT a FROM t ORDER BY (SELECT x FROM t2));
+}
+expect {
+    t
+}
+
+@setup tables
+test exists-group-by-query-without-aggregate-does-not-evaluate-column {
+    SELECT EXISTS (SELECT a / 0 FROM t GROUP BY a);
+}
+expect {
+    t
+}
+
+@setup tables
+test exists-plain-query-does-not-evaluate-distinct-column {
+    SELECT EXISTS (SELECT DISTINCT a / 0 FROM t);
+}
+expect {
+    t
+}
+
+@setup tables
+test exists-aggregate-query-scalar-subquery-with-no-row {
+    SELECT EXISTS (SELECT count(*), (SELECT x FROM t2 WHERE x > 100) FROM t);
+}
+expect {
+    t
+}
+
+@setup tables
+test exists-union-all-query-evaluates-column {
+    SELECT EXISTS (SELECT 1 / (a - a) FROM t UNION ALL SELECT 1);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-having-true-query-evaluates-column {
+    SELECT EXISTS (SELECT 1 / (a - a) FROM t GROUP BY a HAVING true);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-offset-query-evaluates-column {
+    SELECT EXISTS (SELECT 1 / (a - a) FROM t OFFSET 1);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-offset-zero-query-evaluates-column {
+    SELECT EXISTS (SELECT 1 / (a - a) FROM t OFFSET 0);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-offset-null-query-evaluates-column {
+    SELECT EXISTS (SELECT 1 / (a - a) FROM t LIMIT 2 OFFSET NULL);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-subquery-limit-query-evaluates-column {
+    SELECT EXISTS (SELECT 1 / (a - a) FROM t LIMIT (SELECT 2));
+}
+@sqlstate 22012
+expect error {
+}
+
+# A LIMIT that calls a volatile function is not a constant
+# (eval_const_expressions does not fold it).
+@setup tables
+test exists-volatile-limit-query-evaluates-column {
+    SELECT EXISTS (SELECT 1 / (a - a) FROM t LIMIT (random() * 0)::int + 1);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-limit-zero-query-evaluates-constant-column {
+    SELECT EXISTS (SELECT 1 / 0 FROM t LIMIT 0);
+}
+@sqlstate 22012
+expect error {
+}
+
+@setup tables
+test exists-positive-limit-query-does-not-evaluate-column {
+    SELECT EXISTS (SELECT 1 / (a - a) FROM t LIMIT 2);
+}
+expect {
+    t
+}
+
+@setup tables
+test exists-null-limit-query-does-not-evaluate-column {
+    SELECT EXISTS (SELECT 1 / (a - a) FROM t LIMIT NULL);
+}
+expect {
+    t
+}

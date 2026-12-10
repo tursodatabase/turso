@@ -355,21 +355,12 @@ expect {
 
 # Known differences of -
 
-# A cast to inet is a cast to text in tursopg, so the row of text takes it and
-# - deletes the key. PostgreSQL has no jsonb - inet.
-@compat-gap "operator:jsonb - inet"
 test jsonb-delete-of-inet {
     SELECT '{"10.0.0.1":1}'::jsonb - '10.0.0.1'::inet;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    {}
-}
 
-# The check of the types of a CHECK constraint does not ask the dialect for
-# the operator, so it refuses - on a jsonb value.
-@compat-gap "operator:jsonb - text"
 test jsonb-delete-in-check-constraint {
     CREATE TABLE checked_rest (data jsonb CHECK (data - 'a' <> '{}'));
     INSERT INTO checked_rest VALUES ('{"a":1,"b":2}');
@@ -378,8 +369,6 @@ test jsonb-delete-in-check-constraint {
 expect {
     1
 }
-@sqlstate 42601
-expect @tursopg error {}
 
 # count(*) has the type bigint in PostgreSQL, and no type in core. So it is
 # read as text, as a parameter is, and the text 1 deletes no number.

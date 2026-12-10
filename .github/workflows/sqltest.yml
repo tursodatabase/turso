@@ -185,7 +185,8 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install PostgreSQL clients
         run: |
-          pg_version=$(cat postgres/version)
+          # The apt repository has one client package for each major version.
+          pg_version=$(cut -d. -f1 postgres/version)
           sudo install -d /usr/share/postgresql-common/pgdg
           sudo curl --fail --silent --show-error --location \
             https://www.postgresql.org/media/keys/ACCC4CF8.asc \

@@ -586,6 +586,90 @@ expect {
     1
 }
 
+test view-keeps-its-sequences-in-ctes-arms-and-from-subqueries {
+    CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
+    DROP VIEW IF EXISTS public.sp_bind_arms_v;
+    DROP SEQUENCE IF EXISTS public.sp_bind_cte;
+    DROP SEQUENCE IF EXISTS public.sp_bind_arm;
+    DROP SEQUENCE IF EXISTS public.sp_bind_from;
+    DROP SEQUENCE IF EXISTS public.sp_bind_where;
+    DROP SEQUENCE IF EXISTS public.sp_bind_limit;
+    CREATE SEQUENCE sp_bind_cte;
+    CREATE SEQUENCE sp_bind_arm;
+    CREATE SEQUENCE sp_bind_from;
+    CREATE SEQUENCE sp_bind_where;
+    CREATE SEQUENCE sp_bind_limit;
+    CREATE VIEW sp_bind_arms_v AS
+        WITH c AS (SELECT nextval('sp_bind_cte') AS n)
+        SELECT n FROM c
+        UNION ALL SELECT nextval('sp_bind_arm')
+        UNION ALL SELECT n FROM (SELECT nextval('sp_bind_from') AS n) AS f
+            WHERE nextval('sp_bind_where') > 0
+        LIMIT nextval('sp_bind_limit') + 2;
+    SET search_path TO sp_bind_parts;
+    SELECT n FROM public.sp_bind_arms_v;
+}
+expect {
+    1
+    1
+    1
+}
+
+test view-keeps-its-sequences-in-join-on-having-and-order-by {
+    CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
+    DROP VIEW IF EXISTS public.sp_bind_clauses_v;
+    DROP SEQUENCE IF EXISTS public.sp_bind_on;
+    DROP SEQUENCE IF EXISTS public.sp_bind_having;
+    DROP SEQUENCE IF EXISTS public.sp_bind_order;
+    CREATE SEQUENCE sp_bind_on;
+    CREATE SEQUENCE sp_bind_having;
+    CREATE SEQUENCE sp_bind_order;
+    CREATE VIEW sp_bind_clauses_v AS
+        SELECT a.x AS n FROM (SELECT 1 AS x) AS a
+            JOIN (SELECT 1 AS y) AS b ON nextval('sp_bind_on') > 0
+        GROUP BY a.x
+        HAVING nextval('sp_bind_having') > 0
+        ORDER BY nextval('sp_bind_order');
+    SET search_path TO sp_bind_parts;
+    SELECT n FROM public.sp_bind_clauses_v;
+}
+expect {
+    1
+}
+
+test view-keeps-its-sequence-in-a-scalar-subquery {
+    CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
+    DROP VIEW IF EXISTS public.sp_bind_scalar_v;
+    DROP SEQUENCE IF EXISTS public.sp_bind_scalar;
+    CREATE SEQUENCE sp_bind_scalar;
+    CREATE VIEW sp_bind_scalar_v AS SELECT (SELECT nextval('sp_bind_scalar')) AS n;
+    SET search_path TO sp_bind_parts;
+    SELECT n FROM public.sp_bind_scalar_v;
+}
+expect {
+    1
+}
+
+test policy-keeps-its-sequence-in-a-nested-subquery {
+    CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
+    CREATE ROLE sp_bind_alice;
+    CREATE SEQUENCE sp_bind_policy_s;
+    CREATE TABLE sp_bind_policy_t (id int);
+    ALTER TABLE sp_bind_policy_t ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY p ON sp_bind_policy_t FOR INSERT
+        WITH CHECK ((SELECT (SELECT nextval('sp_bind_policy_s'))) > 0);
+    GRANT INSERT ON sp_bind_policy_t TO sp_bind_alice;
+    GRANT USAGE ON SEQUENCE sp_bind_policy_s TO sp_bind_alice;
+    SET search_path TO sp_bind_parts;
+    SET ROLE sp_bind_alice;
+    INSERT INTO public.sp_bind_policy_t VALUES (1);
+    RESET ROLE;
+    SELECT nextval('public.sp_bind_policy_s');
+}
+expect {
+    2
+}
+
 test search-path-main-is-not-a-schema {
     SET search_path TO main;
     SELECT current_schema();

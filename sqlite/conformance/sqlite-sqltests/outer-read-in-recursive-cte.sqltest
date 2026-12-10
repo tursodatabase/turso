@@ -1,0 +1,12 @@
+@database :memory:
+
+# The outer read is in a subquery inside a recursive CTE.
+test outer-read-in-recursive-cte-of-order-by {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+    SELECT rowid FROM t ORDER BY rowid, (WITH RECURSIVE c(n) AS (SELECT (SELECT t.a) UNION ALL SELECT n+1 FROM c WHERE n < 3) SELECT n, 1 FROM c);
+}
+expect {
+    1
+    2
+}

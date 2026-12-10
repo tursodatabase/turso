@@ -249,9 +249,12 @@ mod tests {
             schema.dialect_schema = Some(Arc::new(()));
         })
         .unwrap();
-        let fresh = crate::schema::builtin::schema_builder(false)
-            .unwrap()
-            .build();
+        let fresh = crate::schema::builtin::schema_builder(
+            crate::schema::ident::SqliteIdentRules::get(),
+            false,
+        )
+        .unwrap()
+        .build();
         assert!(fresh.dialect_schema.is_none());
 
         conn.install_schema_keeping_dialect_schema(&fresh).unwrap();

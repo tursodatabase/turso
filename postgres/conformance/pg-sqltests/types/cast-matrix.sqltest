@@ -1,9 +1,10 @@
 # Who decides each cast, and what it decides. A cast between two of the types
 # int2, int4, int8, float4, float8, numeric, text, bool, timestamp,
-# timestamptz, json and jsonb follows pg_cast. The engine decides the casts of
-# date, uuid, bytea, inet, cidr, macaddr, oid, arrays, enums and domains by
-# its own rules, and where those differ from PostgreSQL the test is a gap
-# test. A cast of any other built-in type fails with 0A000.
+# timestamptz, json, jsonb, inet and cidr follows pg_cast, and macaddr and
+# macaddr8 have no row there. The engine decides the casts of date, uuid,
+# bytea, oid, enums and domains by its own rules, and where those differ from
+# PostgreSQL the test is a gap test. A cast of an array follows the cast of its
+# elements; array-cast-matrix.sqltest covers it. A cast of any other built-in type fails with 0A000.
 #
 # A test selects the value the cast gives. A cast to float4 or float8 selects
 # the text of the value, because a float prints differently on the wire.
@@ -47,15 +48,11 @@ expect {
     5
 }
 
-@compat-gap "cast:int2 -> numeric"
 test cast-int2-to-numeric {
     SELECT (5::int2)::numeric;
 }
 expect {
     5
-}
-expect @tursopg {
-    5.0
 }
 
 test cast-int2-to-text {
@@ -118,15 +115,11 @@ expect {
     7
 }
 
-@compat-gap "cast:int4 -> numeric"
 test cast-int4-to-numeric {
     SELECT (7)::numeric;
 }
 expect {
     7
-}
-expect @tursopg {
-    7.0
 }
 
 test cast-int4-to-text {
@@ -190,15 +183,11 @@ expect {
     9
 }
 
-@compat-gap "cast:int8 -> numeric"
 test cast-int8-to-numeric {
     SELECT (9::int8)::numeric;
 }
 expect {
     9
-}
-expect @tursopg {
-    9.0
 }
 
 test cast-int8-to-text {
@@ -484,15 +473,11 @@ expect {
     1
 }
 
-@compat-gap "cast:text -> numeric"
 test cast-text-to-numeric {
     SELECT ('1'::text)::numeric;
 }
 expect {
     1
-}
-expect @tursopg {
-    1.0
 }
 
 test cast-text-to-text {
@@ -552,15 +537,11 @@ test cast-bool-to-float8 {
 @sqlstate 42846
 expect error {}
 
-@compat-gap "cast:bool -> numeric"
 test cast-bool-to-numeric {
     SELECT (true)::numeric;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    1.0
-}
 
 test cast-bool-to-text {
     SELECT (true)::text;
@@ -736,23 +717,17 @@ test cast-date-to-int4 {
 @sqlstate 42846
 expect error {}
 
-@compat-gap "cast:int4 -> date"
 test cast-int4-to-date {
     SELECT 5::date;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "cast:bool -> date"
 test cast-bool-to-date {
     SELECT true::date;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 22007
-expect @tursopg error {}
 
 test cast-text-literal-to-json {
     SELECT '1'::json;
@@ -920,34 +895,6 @@ test cast-bool-to-jsonb {
 @sqlstate 42846
 expect error {}
 
-# A cast to an array of json reads each element as json input.
-test cast-text-literal-to-json-array {
-    SELECT array_length('{"[1]","2"}'::json[], 1);
-}
-expect {
-    2
-}
-
-test cast-text-literal-to-json-array-checks-the-elements {
-    SELECT '{"[1]","x"}'::json[];
-}
-@sqlstate 22P02
-expect error {}
-
-# A cast to an array of jsonb reads each element as jsonb input.
-test cast-text-literal-to-jsonb-array {
-    SELECT array_length('{"[1]","2"}'::jsonb[], 1);
-}
-expect {
-    2
-}
-
-test cast-text-literal-to-jsonb-array-checks-the-elements {
-    SELECT '{"[1]","x"}'::jsonb[];
-}
-@sqlstate 22P02
-expect error {}
-
 test cast-text-literal-to-uuid {
     SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'::uuid;
 }
@@ -1021,45 +968,30 @@ expect {
     10.0.0.1
 }
 
-@compat-gap "cast:inet -> text"
 test cast-inet-to-text {
     SELECT '10.0.0.1'::inet::text;
 }
 expect {
     10.0.0.1/32
 }
-expect @tursopg {
-    10.0.0.1
-}
 
-@compat-gap "cast:inet -> int4"
 test cast-inet-to-int4 {
     SELECT '10.0.0.1'::inet::int4;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 22P02
-expect @tursopg error {}
 
-@compat-gap "cast:int4 -> inet"
 test cast-int4-to-inet {
     SELECT 5::inet;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    5
-}
 
-@compat-gap "cast:bool -> inet"
 test cast-bool-to-inet {
     SELECT true::inet;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    true
-}
 
 test cast-text-literal-to-cidr {
     SELECT '10.0.0.0/8'::cidr;
@@ -1075,34 +1007,23 @@ expect {
     10.0.0.0/8
 }
 
-@compat-gap "cast:cidr -> int4"
 test cast-cidr-to-int4 {
     SELECT '10.0.0.0/8'::cidr::int4;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 22P02
-expect @tursopg error {}
 
-@compat-gap "cast:int4 -> cidr"
 test cast-int4-to-cidr {
     SELECT 5::cidr;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    5
-}
 
-@compat-gap "cast:bool -> cidr"
 test cast-bool-to-cidr {
     SELECT true::cidr;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    true
-}
 
 test cast-text-literal-to-macaddr {
     SELECT '08:00:2b:01:02:03'::macaddr;
@@ -1118,34 +1039,23 @@ expect {
     08:00:2b:01:02:03
 }
 
-@compat-gap "cast:macaddr -> int4"
 test cast-macaddr-to-int4 {
     SELECT '08:00:2b:01:02:03'::macaddr::int4;
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 22P02
-expect @tursopg error {}
 
-@compat-gap "cast:int4 -> macaddr"
 test cast-int4-to-macaddr {
     SELECT 5::macaddr;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    5
-}
 
-@compat-gap "cast:bool -> macaddr"
 test cast-bool-to-macaddr {
     SELECT true::macaddr;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    true
-}
 
 # Enums.
 
@@ -1275,35 +1185,24 @@ expect {
     {1,2}
 }
 
-@compat-gap "cast:_int4 -> text"
 test cast-int4-array-to-text {
     SELECT ARRAY[1,2]::text = '{1,2}';
 }
 expect {
     t
 }
-expect @tursopg {
-    f
-}
 
-@compat-gap "cast:_int4 -> int4"
 test cast-int4-array-to-int4 {
     SELECT ARRAY[1,2]::int;
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    0
-}
 
-@compat-gap "cast:int4 -> _int4"
 test cast-int4-to-int4-array {
     SELECT 5::int[];
 }
 @sqlstate 42846
 expect error {}
-@sqlstate 23000
-expect @tursopg error {}
 
 # oid and the types that are an oid.
 
@@ -1516,7 +1415,6 @@ expect {
     5
 }
 
-@compat-gap "cast:int2 -> numeric"
 test assign-int2-to-numeric-column {
     CREATE TABLE t (c numeric);
     INSERT INTO t VALUES (5::int2);
@@ -1524,9 +1422,6 @@ test assign-int2-to-numeric-column {
 }
 expect {
     5
-}
-expect @tursopg {
-    5.0
 }
 
 test assign-int2-to-text-column {
@@ -1607,7 +1502,6 @@ expect {
     7
 }
 
-@compat-gap "cast:int4 -> numeric"
 test assign-int4-to-numeric-column {
     CREATE TABLE t (c numeric);
     INSERT INTO t VALUES (7);
@@ -1615,9 +1509,6 @@ test assign-int4-to-numeric-column {
 }
 expect {
     7
-}
-expect @tursopg {
-    7.0
 }
 
 test assign-int4-to-text-column {
@@ -1698,7 +1589,6 @@ expect {
     9
 }
 
-@compat-gap "cast:int8 -> numeric"
 test assign-int8-to-numeric-column {
     CREATE TABLE t (c numeric);
     INSERT INTO t VALUES (9::int8);
@@ -1706,9 +1596,6 @@ test assign-int8-to-numeric-column {
 }
 expect {
     9
-}
-expect @tursopg {
-    9.0
 }
 
 test assign-int8-to-text-column {
@@ -2357,7 +2244,6 @@ expect {
     2020-01-02
 }
 
-@compat-gap "cast:int4 -> date"
 test assign-int4-to-date-column {
     CREATE TABLE t (c date);
     INSERT INTO t VALUES (5);
@@ -2365,10 +2251,7 @@ test assign-int4-to-date-column {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 22007
-expect @tursopg error {}
 
-@compat-gap "cast:date -> int4"
 test assign-date-to-int4-column {
     CREATE TABLE t (c int);
     INSERT INTO t VALUES ('2020-01-02'::date);
@@ -2376,8 +2259,6 @@ test assign-date-to-int4-column {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 23000
-expect @tursopg error {}
 
 test assign-date-to-text-column {
     CREATE TABLE t (c text);
@@ -2533,7 +2414,6 @@ expect {
     10.0.0.1
 }
 
-@compat-gap "cast:int4 -> inet"
 test assign-int4-to-inet-column {
     CREATE TABLE t (c inet);
     INSERT INTO t VALUES (5);
@@ -2541,8 +2421,6 @@ test assign-int4-to-inet-column {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 23000
-expect @tursopg error {}
 
 test assign-inet-to-int4-column {
     CREATE TABLE t (c int);
@@ -2552,7 +2430,6 @@ test assign-inet-to-int4-column {
 @sqlstate 42804
 expect error {}
 
-@compat-gap "cast:inet -> text"
 test assign-inet-to-text-column {
     CREATE TABLE t (c text);
     INSERT INTO t VALUES ('10.0.0.1'::inet);
@@ -2560,9 +2437,6 @@ test assign-inet-to-text-column {
 }
 expect {
     10.0.0.1/32
-}
-expect @tursopg {
-    10.0.0.1
 }
 
 test assign-text-literal-to-cidr-column {
@@ -2574,7 +2448,6 @@ expect {
     10.0.0.0/8
 }
 
-@compat-gap "cast:int4 -> cidr"
 test assign-int4-to-cidr-column {
     CREATE TABLE t (c cidr);
     INSERT INTO t VALUES (5);
@@ -2582,9 +2455,6 @@ test assign-int4-to-cidr-column {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    5
-}
 
 test assign-cidr-to-int4-column {
     CREATE TABLE t (c int);
@@ -2612,7 +2482,6 @@ expect {
     08:00:2b:01:02:03
 }
 
-@compat-gap "cast:int4 -> macaddr"
 test assign-int4-to-macaddr-column {
     CREATE TABLE t (c macaddr);
     INSERT INTO t VALUES (5);
@@ -2620,9 +2489,6 @@ test assign-int4-to-macaddr-column {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    5
-}
 
 test assign-macaddr-to-int4-column {
     CREATE TABLE t (c int);
@@ -2752,7 +2618,6 @@ expect {
     {3,4}
 }
 
-@compat-gap "cast:int4 -> _int4"
 test assign-int4-to-int4-array-column {
     CREATE TABLE t (c int[]);
     INSERT INTO t VALUES (5);
@@ -2760,10 +2625,7 @@ test assign-int4-to-int4-array-column {
 }
 @sqlstate 42804
 expect error {}
-@sqlstate 23000
-expect @tursopg error {}
 
-@compat-gap "cast:_int4 -> text"
 test assign-int4-array-to-text-column {
     CREATE TABLE t (c text);
     INSERT INTO t VALUES (ARRAY[1,2]);
@@ -2772,5 +2634,3 @@ test assign-int4-array-to-text-column {
 expect {
     {1,2}
 }
-@sqlstate 23000
-expect @tursopg error {}

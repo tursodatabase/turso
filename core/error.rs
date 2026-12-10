@@ -41,7 +41,33 @@ pub struct ConstraintViolation {
     pub column_names: Vec<String>,
     pub values: Vec<crate::Value>,
     pub row_values: bool,
-    pub parent_table: Option<String>,
+    pub foreign_key: Option<ForeignKeyViolation>,
+    /// Whether the row that breaks the constraint was in the table before the
+    /// statement. In that case, the statement checked a new constraint or index
+    /// against the rows of the table.
+    pub existing_row: bool,
+}
+
+/// The side of a foreign key that a violation is on, with the table on the
+/// other side.
+#[derive(Debug, Clone)]
+pub enum ForeignKeyViolation {
+    /// A child row references a key that no row of `parent_table` has. The
+    /// table and columns of the violation are the child table and its
+    /// foreign key columns.
+    MissingParent { parent_table: String },
+    /// A DELETE or UPDATE of a parent row removes a key that rows of
+    /// `child_table` still reference. The table and columns of the violation
+    /// are the parent table and its key columns, and its values are the
+    /// removed key.
+    ReferencedParent {
+        child_table: String,
+        child_columns: Vec<String>,
+        /// Whether the RESTRICT setting of the key caused this violation
+        /// (SQLSTATE 23001 in PostgreSQL), rather than a counted NO ACTION
+        /// violation (SQLSTATE 23503).
+        restrict: bool,
+    },
 }
 
 impl ConstraintViolation {
@@ -55,7 +81,8 @@ impl ConstraintViolation {
             column_names: Vec::new(),
             values: Vec::new(),
             row_values: false,
-            parent_table: None,
+            foreign_key: None,
+            existing_row: false,
         }
     }
 }
@@ -107,6 +134,8 @@ pub struct WrongObjectType {
 /// takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateClause {
+    Distinct,
+    WithinGroup,
     OrderBy,
     Filter,
     Over,
@@ -140,6 +169,10 @@ pub enum LimboError {
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    /// A statement uses something the engine does not support, such as a
+    /// feature in a place where the engine cannot run it.
+    #[error("{0}")]
+    NotSupported(String),
     /// A call gives function `name` a clause that a function of its type
     /// does not take, such as ORDER BY to a function that is not an
     /// aggregate. The message is the one that SQLite gives.
@@ -223,6 +256,27 @@ pub enum LimboError {
     NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
+    /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
+    #[error("{0}")]
+    ArrayShape(String),
+    /// A NULL array given to array_agg of arrays: SQLSTATE 22004 in PostgreSQL.
+    #[error("cannot accumulate null arrays")]
+    ArrayNullInput,
+    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
+    #[error("{0}")]
+    ArrayOperand(String),
+    /// A function that does not search or change an array of more than one dimension: 0A000.
+    #[error("{0}")]
+    ArrayDimensionsUnsupported(String),
+    /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
+    #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
+    ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
+    /// A text that is not the text of an array.
+    #[error("malformed array literal: \"{0}\"")]
+    MalformedArrayLiteral(String),
+    /// A dimension of an array that is longer than an array can be: SQLSTATE 54000.
+    #[error("array size exceeds the maximum allowed (134217727)")]
+    ArraySizeTooLarge,
     /// An array has a bound that does not fit its 32-bit subscripts.
     #[error("array {which} bound is too large: {bound}")]
     ArrayBoundTooLarge { which: &'static str, bound: i64 },
@@ -381,13 +435,14 @@ impl LimboError {
 }
 
 fn invalid_function_type_message(name: &str, clause: &AggregateClause) -> String {
-    match clause {
-        AggregateClause::OrderBy => {
-            format!("ORDER BY may not be used with non-aggregate {name}()")
-        }
-        AggregateClause::Filter => format!("FILTER may not be used with non-aggregate {name}()"),
-        AggregateClause::Over => format!("{name}() may not be used as a window function"),
-    }
+    let clause = match clause {
+        AggregateClause::Distinct => "DISTINCT",
+        AggregateClause::WithinGroup => "WITHIN GROUP",
+        AggregateClause::OrderBy => "ORDER BY",
+        AggregateClause::Filter => "FILTER",
+        AggregateClause::Over => return format!("{name}() may not be used as a window function"),
+    };
+    format!("{clause} may not be used with non-aggregate {name}()")
 }
 
 fn sequence_bound(ascending: &bool) -> &'static str {

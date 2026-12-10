@@ -87,7 +87,7 @@ into fresh PostgreSQL and Turso databases, and compare their `pg_dump` output.
 It compares PostgreSQL ASTs and decoded COPY rows rather than dump bytes.
 
 Install PostgreSQL clients that support `pg_dump --restrict-key`. Use Docker,
-or set `PG_DSN` to a disposable PostgreSQL 18 server (the version in
+or set `PG_DSN` to a disposable PostgreSQL 18.7 server (the version in
 `postgres/version`), using a `turso` role with LOGIN and CREATEDB. Matching
 role names avoids default-privilege differences:
 

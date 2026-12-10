@@ -39,6 +39,15 @@ type ProgramExecutionState = vdbe::ProgramExecutionState;
 type Row = vdbe::Row;
 type StepResult = vdbe::StepResult;
 
+/// Which parser reads the SQL text of a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlText {
+    /// The parser of the dialect of the database.
+    Dialect,
+    /// The SQLite parser: the text is the engine's own, in SQLite syntax.
+    Engine,
+}
+
 /// Classifies how a [`Statement`] participates in connection-level lifecycle
 /// and active-statement accounting.
 ///
@@ -178,6 +187,9 @@ pub struct ColumnTypeInfo {
     /// than raw bytes. The `kind` field carries that distinction directly
     /// without forcing the caller to re-query the schema.
     pub kind: ColumnTypeKind,
+    /// The type that the dialect assigned to the column, such as a pg_type
+    /// oid and type modifier. `None` when the dialect assigned none.
+    pub dialect_type: Option<crate::ast::DialectType>,
 }
 
 /// Classification of a result column's declared type.
@@ -191,11 +203,9 @@ pub enum ColumnTypeKind {
     /// A SQLite-style primitive type: `INTEGER`, `TEXT`, `REAL`, `BLOB`,
     /// `NUMERIC`, `ANY`. The declared name is itself the primitive.
     Builtin,
-    /// A user- or built-in custom type defined with
-    /// `CREATE TYPE name BASE primitive ENCODE ... DECODE ...`. Has an
-    /// underlying primitive (see `base_type`) and an encode/decode pipeline.
-    /// Built-in types like `uuid`, `boolean`, `numeric` register through
-    /// this path too.
+    /// A registered type such as `uuid`, `boolean` or `numeric`, or a type
+    /// defined with `CREATE TYPE name AS ENUM (...)`. Has an underlying
+    /// primitive (see `base_type`) and an encode pipeline.
     Custom,
     /// A domain defined with `CREATE DOMAIN name AS base [CHECK ...]`.
     /// Shares an underlying primitive with its base type but adds CHECK
@@ -270,6 +280,8 @@ pub struct Statement {
     /// Boxed because a `Cmd` is about 440 bytes, and most statements have no
     /// command here: each move of a statement copies all of its bytes.
     reprepare_cmd: Option<Box<Cmd>>,
+    /// The parser that reads the SQL text when the statement is prepared again.
+    sql_text: SqlText,
 }
 
 crate::assert::assert_send_sync!(Statement);
@@ -364,6 +376,11 @@ impl Statement {
             nested_guard_active,
             analyze_refresh: None,
             reprepare_cmd: None,
+            sql_text: if origin.is_engine() {
+                SqlText::Engine
+            } else {
+                SqlText::Dialect
+            },
         })
     }
 
@@ -933,6 +950,28 @@ impl Statement {
             .map_err(|error| self.format_error(error))
     }
 
+    /// Runs one step of this subprogram with `caller_registers`, the registers
+    /// of the program that runs it, lent to it. The subprogram reads its
+    /// parameters in these registers through `param_registers`, so the call
+    /// copies no parameters. Moving the registers moves one boxed slice. The
+    /// registers go back to the caller after the step, whatever its result:
+    /// after an IO yield, the statement of the caller can be reset or dropped,
+    /// and it must own its registers then.
+    pub(crate) fn step_subprogram_with_caller_registers(
+        &mut self,
+        caller_registers: &mut vdbe::registers::Registers,
+        param_registers: &crate::sync::Arc<[usize]>,
+    ) -> Result<StepResult> {
+        let no_registers = vdbe::registers::Registers::new(0, caller_registers.nan_policy());
+        self.state.lend_caller_registers(
+            std::mem::replace(caller_registers, no_registers),
+            crate::sync::Arc::clone(param_registers),
+        );
+        let result = self.step_subprogram();
+        *caller_registers = self.state.take_caller_registers();
+        result
+    }
+
     /// Fast step for trigger/FK subprograms: skips reprepare checks, timeout
     /// arming, busy handler, metrics recording, and schema retry.
     /// The parent statement handles all of those concerns.
@@ -966,19 +1005,15 @@ impl Statement {
         self.state.statement_times = Some(times);
     }
 
-    /// Moves the parent statement's immediate FK violation counter and error
-    /// into this subprogram so parent and child share one statement counter.
-    pub(crate) fn set_fk_immediate_violations(
-        &mut self,
-        count: isize,
-        violation: Option<LimboError>,
-    ) {
-        self.state.set_fk_immediate_violations(count, violation);
+    /// Moves the parent statement's immediate FK violation state into this
+    /// subprogram so parent and child share one statement counter.
+    pub(crate) fn set_fk_immediate_violations(&mut self, violations: vdbe::StmtFkViolations) {
+        self.state.set_fk_immediate_violations(violations);
     }
 
-    /// Moves this subprogram's immediate FK violation counter and error back
-    /// to the parent statement when the subprogram finishes.
-    pub(crate) fn take_fk_immediate_violations(&mut self) -> (isize, Option<LimboError>) {
+    /// Moves this subprogram's immediate FK violation state back to the parent
+    /// statement when the subprogram finishes.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> vdbe::StmtFkViolations {
         self.state.take_fk_immediate_violations()
     }
 
@@ -1195,6 +1230,10 @@ impl Statement {
         self.reprepare_cmd = Some(Box::new(cmd));
     }
 
+    pub(crate) fn read_sql_as(&mut self, sql_text: SqlText) {
+        self.sql_text = sql_text;
+    }
+
     fn reprepare(&mut self) -> Result<()> {
         tracing::trace!("repreparing statement");
         let conn = self.connection.clone();
@@ -1210,7 +1249,7 @@ impl Statement {
             let cmd = match &self.reprepare_cmd {
                 Some(cmd) => Cmd::clone(cmd),
                 None => {
-                    let (cmd, _) = conn.parse_sql(&self.program.sql)?;
+                    let (cmd, _) = conn.parse_sql_as(&self.program.sql, self.sql_text)?;
                     cmd.expect("Same SQL string should be able to be parsed")
                 }
             };
@@ -1483,11 +1522,8 @@ impl Statement {
     ///
     /// ### Return value
     ///
-    /// - `Err(_)` when this connection does not have the experimental
-    ///   custom-types feature enabled. This API is the public surface of the
-    ///   custom-types system; callers must opt in by enabling
-    ///   `--experimental-custom-types` (or `DatabaseOpts::with_custom_types`)
-    ///   before they can rely on it.
+    /// - `Err(_)` when the connection is in SQLite mode, which has no
+    ///   custom types.
     /// - `Ok(None)` when the statement is in EXPLAIN mode, when `idx` is out
     ///   of bounds, when the result column has no schema column behind it
     ///   and its value may be a blob or anything (including arithmetic on a
@@ -1504,7 +1540,7 @@ impl Statement {
     pub fn get_column_type_info(&self, idx: usize) -> Result<Option<ColumnTypeInfo>> {
         if !self.connection.experimental_custom_types_enabled() {
             return Err(LimboError::ParseError(
-                "get_column_type_info requires --experimental-custom-types".to_string(),
+                "get_column_type_info is not supported in SQLite mode".to_string(),
             ));
         }
         if self.query_mode != QueryMode::Normal {
@@ -1591,47 +1627,10 @@ impl Statement {
         Ok(())
     }
 
-    /// Returns the SQL text with every parameter marker replaced by the
-    /// literal of its currently bound value (NULL when unbound), following
-    /// SQLite's sqlite3_expanded_sql rendering. The dialect finds the
-    /// markers, so string literals, quoted identifiers and comments are
-    /// never mistaken for markers. Each marker resolves to its bind index
-    /// from its own text: `?N` carries the number, named markers are looked
-    /// up in the parameter table (the same marker can occur several times),
-    /// and a bare `?` takes one more than the largest number assigned so
-    /// far, which is SQLite's numbering rule.
-    pub fn expanded_sql(&self) -> String {
-        let sql = self.get_sql();
-        let Ok(markers) = self.connection.dialect().parameter_marker_ranges(sql) else {
-            // The statement already parsed once, so finding its markers
-            // cannot fail; return the unexpanded SQL if it somehow does.
-            return sql.to_string();
-        };
-        let params = &self.program.parameters;
-        let mut out = String::with_capacity(sql.len());
-        let mut max_index = 0usize;
-        let mut copied_up_to = 0;
-        for marker in markers {
-            out.push_str(&sql[copied_up_to..marker.start]);
-            copied_up_to = marker.end;
-            let text = &sql[marker];
-            let index = if let Some(digits) = text.strip_prefix('?') {
-                if digits.is_empty() {
-                    max_index + 1
-                } else {
-                    digits.parse().unwrap_or(0)
-                }
-            } else {
-                params.index(text).map_or(0, |i| i.get())
-            };
-            max_index = max_index.max(index);
-            let value = NonZero::new(index)
-                .map(|i| self.state.get_parameter(i))
-                .unwrap_or(Value::Null);
-            append_expanded_literal(&mut out, &value);
-        }
-        out.push_str(&sql[copied_up_to..]);
-        out
+    /// The value that is bound to the parameter `index`, or NULL when no
+    /// value is bound.
+    pub fn parameter_value(&self, index: NonZero<usize>) -> Value {
+        self.state.get_parameter(index)
     }
 
     pub fn clear_bindings(&mut self) {
@@ -1937,40 +1936,6 @@ impl Statement {
     /// Prefer to use helper methods instead such as [Self::run_with_row_callback]
     pub fn _io(&self) -> &dyn crate::IO {
         self.pager.io.as_ref()
-    }
-}
-
-/// Appends `value` to `out` as a SQL literal, the way SQLite renders bound
-/// parameters into expanded SQL: NULL, decimal integers, floats, single-quoted
-/// text with embedded quotes doubled, and x'..' hex blobs.
-///
-/// This deliberately does not reuse Value::exec_quote: SQLite's quote() and
-/// its expanded-SQL rendering differ (quote() emits X'..' uppercase blobs and
-/// truncates text at an embedded NUL; expanded SQL emits x'..' lowercase).
-fn append_expanded_literal(out: &mut String, value: &Value) {
-    use std::fmt::Write;
-    match value {
-        Value::Null => out.push_str("NULL"),
-        Value::Text(t) => {
-            out.push('\'');
-            for ch in t.as_str().chars() {
-                if ch == '\'' {
-                    out.push('\'');
-                }
-                out.push(ch);
-            }
-            out.push('\'');
-        }
-        Value::Blob(b) => {
-            out.push_str("x'");
-            for byte in b.iter() {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out.push('\'');
-        }
-        other => {
-            let _ = write!(out, "{other}");
-        }
     }
 }
 

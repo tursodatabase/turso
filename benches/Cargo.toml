@@ -144,16 +144,6 @@ path = "triggers.rs"
 harness = false
 
 [[bench]]
-name = "struct_union_benchmark"
-path = "struct_union_benchmark.rs"
-harness = false
-
-[[bench]]
-name = "struct_union_profile"
-path = "struct_union_profile.rs"
-harness = false
-
-[[bench]]
 name = "prepare_params_benchmark"
 path = "prepare_params_benchmark.rs"
 harness = false
@@ -197,5 +187,16 @@ harness = false
 name = "string_expr_benchmark"
 path = "string_expr_benchmark.rs"
 harness = false
+
+[[bench]]
+name = "savepoint_rollback_benchmark"
+path = "savepoint_rollback_benchmark.rs"
+harness = false
+
+[[bench]]
+name = "drop_table_benchmark"
+path = "drop_table_benchmark.rs"
+harness = false
+
 [lints]
 workspace = true

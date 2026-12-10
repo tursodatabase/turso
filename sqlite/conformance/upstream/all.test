@@ -185,7 +185,7 @@ set test_files {
   cursorhint2          fail
   dataversion1         fail
   date                 fail
-  date2                fail
+  date2                pass
   date3                pass
   date4                pass
   date5                pass
@@ -203,7 +203,7 @@ set test_files {
   descidx3             pass
   diskfull             fail
   distinct             fail
-  distinct2            fail
+  distinct2            pass
   distinctagg          fail
   e_blobbytes          pass
   e_blobclose          fail
@@ -604,7 +604,7 @@ set test_files {
   tkt-7a31705a7e6      pass
   tkt-7bbfb7d442       pass
   tkt-80ba201079       fail
-  tkt-80e031a00f       fail
+  tkt-80e031a00f       pass
   tkt-8454a207b9       fail
   tkt-868145d012       pass
   tkt-8c63ff0ec        pass
@@ -644,7 +644,7 @@ set test_files {
   tkt1473              pass
   tkt1501              pass
   tkt1512              fail
-  tkt1514              fail
+  tkt1514              pass
   tkt1536              pass
   tkt1537              pass
   tkt1567              fail
@@ -688,7 +688,7 @@ set test_files {
   tkt3442              fail
   tkt3461              pass
   tkt3493              pass
-  tkt3508              fail
+  tkt3508              pass
   tkt3522              pass
   tkt3527              pass
   tkt3541              pass
@@ -849,7 +849,7 @@ set test_files {
   window1              fail
   window2              pass
   window3              pass
-  window4              fail
+  window4              pass
   window5              fail
   window6              fail
   window7              pass

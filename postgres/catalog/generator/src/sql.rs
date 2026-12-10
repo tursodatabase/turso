@@ -76,7 +76,7 @@ impl TableSql {
 /// PostgreSQL frontend gives its catalog tables. An array is TEXT, because
 /// SQLite has no array type and core decodes arrays only in STRICT tables,
 /// which a built-in catalog cannot be.
-pub(crate) fn column_type(bki_type: &str) -> Option<&'static str> {
+fn column_type(bki_type: &str) -> Option<&'static str> {
     Some(match bki_type {
         "oid" | "regproc" | "xid" | "int2" | "int4" | "int8" => "INTEGER",
         "bool" => "BOOLEAN",

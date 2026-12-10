@@ -484,3 +484,53 @@ fn test_quoted_integer_primary_key_with_automatic_index_reopen() {
         conn.close().unwrap();
     }
 }
+
+/// After the database is opened again, ALTER TABLE DROP COLUMN still tests
+/// the views in the order of their rows in sqlite_schema, as SQLite does, and
+/// the error names the same view. The schema load builds a view after the
+/// views that it reads, which is not always the order of the rows.
+#[test]
+fn test_drop_column_names_the_view_of_sqlite_after_reopen() {
+    let cases: &[&str] = &[
+        "CREATE TABLE t(a, b);
+         CREATE VIEW v1 AS SELECT b FROM t;
+         CREATE VIEW v2 AS SELECT b FROM t;",
+        // v2 reads v1, but the row of v1 comes after the row of v2.
+        "CREATE TABLE t(a, b);
+         CREATE VIEW v1 AS SELECT b FROM t;
+         CREATE VIEW v2 AS SELECT b FROM v1;
+         DROP VIEW v1;
+         CREATE VIEW v1 AS SELECT b FROM t;",
+    ];
+    let drop_column = "ALTER TABLE t DROP COLUMN b";
+    for setup in cases {
+        let temp_dir = TempDir::new().unwrap();
+        let path = temp_dir.path().join("drop_column_view_order.db");
+
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        sqlite.execute_batch(setup).unwrap();
+        let sqlite_error = sqlite.execute_batch(drop_column).unwrap_err().to_string();
+        // SQLite gives "error in view <name> after drop column: ...".
+        let view = sqlite_error
+            .strip_prefix("error in view ")
+            .and_then(|rest| rest.split(' ').next())
+            .unwrap_or_else(|| panic!("unexpected SQLite error: {sqlite_error}"));
+
+        {
+            let db = TempDatabase::new_with_existent(&path);
+            let conn = db.connect_limbo();
+            conn.execute(setup).unwrap();
+            conn.close().unwrap();
+        }
+        let db = TempDatabase::new_with_existent(&path);
+        let conn = db.connect_limbo();
+        let error = conn.execute(drop_column).unwrap_err().to_string();
+        assert!(
+            error
+                .to_ascii_lowercase()
+                .contains(&format!("view {view}:")),
+            "{setup}: turso: {error}, sqlite: {sqlite_error}"
+        );
+        conn.close().unwrap();
+    }
+}

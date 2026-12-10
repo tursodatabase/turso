@@ -125,11 +125,11 @@ fn test_pg_set_config_empty_and_quoted_search_paths(db: TempDatabase) {
     );
     assert_eq!(
         query_integer(&conn, "SELECT COUNT(*) FROM pg_catalog.pg_namespace"),
-        [3]
+        [4]
     );
     assert_eq!(
         query_integer(&conn, "SELECT COUNT(*) FROM pg_namespace"),
-        [3]
+        [4]
     );
     conn.execute("SET search_path TO public").unwrap();
     assert_eq!(query_integer(&conn, "SELECT v FROM config_items"), [17]);
@@ -570,7 +570,10 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         ("SELECT CASE WHEN true THEN 1 ELSE 1::int END", "case"),
         ("SELECT CASE WHEN true THEN 1 END::text", "text"),
         ("SELECT CASE WHEN true THEN 1 ELSE 1::int END::text", "text"),
-        ("SELECT CASE WHEN true THEN 1 ELSE now() END::text", "now"),
+        (
+            "SELECT CASE WHEN true THEN now() ELSE now() END::text",
+            "now",
+        ),
         (
             "SELECT CASE WHEN true THEN 1 ELSE CASE WHEN true THEN 1 ELSE abs(1) END END",
             "abs",
@@ -667,7 +670,7 @@ fn test_pg_native_function_signatures_and_catalogs(db: TempDatabase) {
     );
     let rows = conn
         .prepare(
-            "SELECT proname, pronargs, provolatile FROM pg_proc WHERE proname IN \
+            "SELECT proname, pronargs, provolatile::text FROM pg_proc WHERE proname IN \
          ('format_type', 'pg_get_constraintdef', 'quote_ident', 'now') ORDER BY proname, pronargs",
         )
         .unwrap()
@@ -708,7 +711,7 @@ fn test_pg_native_timestamps_are_registered_before_connection_wrapping(db: TempD
                 && !deterministic
         ));
         let rows = conn
-            .prepare(format!("SELECT {name}()"))
+            .prepare(format!("SELECT {name}()::text"))
             .unwrap()
             .run_collect_rows()
             .unwrap();
@@ -724,9 +727,9 @@ fn test_pg_native_timestamps_are_registered_before_connection_wrapping(db: TempD
 }
 
 /// Whether `text` is `YYYY-MM-DD HH:MM:SS`, optionally followed by `.` and one
-/// to six digits, the form PostgreSQL prints a timestamp in.
+/// to six digits and the offset `+00`, the form PostgreSQL prints a timestamptz in.
 fn is_timestamp_text(text: &str) -> bool {
-    let bytes = text.as_bytes();
+    let bytes = text.strip_suffix("+00").unwrap_or(text).as_bytes();
     if bytes.len() < 19 {
         return false;
     }

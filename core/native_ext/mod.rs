@@ -33,7 +33,7 @@ impl OpenOptions {
         kind: VTabKind,
         module: M,
     ) -> Self {
-        let name = crate::util::normalize_ident(name);
+        let name = crate::util::fold_ascii_case(name);
         let module = Arc::new(crate::ext::VTabImpl {
             module_kind: kind,
             implementation: crate::ext::ModuleImplementation::Native(Arc::new(module)),
@@ -64,7 +64,7 @@ impl OpenOptions {
     /// which no policy limits. A dialect must not let policies apply to a
     /// table that has an overlay.
     pub fn table_overlay<M: VirtualTableModule + 'static>(mut self, name: &str, module: M) -> Self {
-        let name = crate::util::normalize_ident(name);
+        let name = crate::util::fold_ascii_case(name);
         let module = Arc::new(crate::ext::VTabImpl {
             module_kind: VTabKind::TableValuedFunction,
             implementation: crate::ext::ModuleImplementation::Native(Arc::new(module)),
@@ -77,6 +77,7 @@ impl OpenOptions {
 #[derive(Clone, Default)]
 pub struct NativeExtensions {
     pub functions: Vec<Arc<ExternalFunc>>,
+    pub functions_by_id: Vec<(crate::ast::FunctionId, Arc<ExternalFunc>)>,
     modules: Vec<(String, Arc<crate::ext::VTabImpl>)>,
     overlays: Vec<(String, Arc<crate::ext::VTabImpl>)>,
 }
@@ -85,11 +86,13 @@ impl NativeExtensions {
     pub(crate) fn register(&self, db: &Database) -> Result<()> {
         let mut syms = db.builtin_syms.write();
         for function in &self.functions {
-            syms.functions
-                .insert(function.name.clone(), function.clone());
+            Arc::make_mut(&mut syms.functions).insert(function.name.clone(), function.clone());
+        }
+        for (id, function) in &self.functions_by_id {
+            Arc::make_mut(&mut syms.functions_by_id).insert(*id, function.clone());
         }
         for (name, module) in &self.modules {
-            syms.vtab_modules.insert(name.clone(), module.clone());
+            Arc::make_mut(&mut syms.vtab_modules).insert(name.clone(), module.clone());
             if module.module_kind == VTabKind::TableValuedFunction {
                 db.register_virtual_table(crate::vtab::VirtualTable::function(
                     db.dialect().as_ref(),
@@ -100,7 +103,10 @@ impl NativeExtensions {
         }
         for (name, module) in &self.overlays {
             let overlay = crate::vtab::VirtualTable::overlay(db.dialect().as_ref(), name, module)?;
-            if syms.table_overlays.insert(name.clone(), overlay).is_some() {
+            if Arc::make_mut(&mut syms.table_overlays)
+                .insert(name.clone(), overlay)
+                .is_some()
+            {
                 return Err(crate::LimboError::InvalidArgument(format!(
                     "the table {name} has two overlays"
                 )));

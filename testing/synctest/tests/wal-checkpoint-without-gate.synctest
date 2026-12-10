@@ -1,0 +1,162 @@
+# Sync checkpoints on WAL databases do not take the SDK's sync busy gate. The app's statements
+# run while a checkpoint runs, and the checkpoint waits for the app's locks.
+
+# The app reads between the steps of a checkpoint.
+test reads-during-checkpoint-are-not-busy {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'remote');
+    a init
+    a.w exec INSERT INTO t VALUES (2, 'local');
+    a.r exec SELECT 1;
+    a checkpoint &cp
+    a.r exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+    step cp 3
+    a.r exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+    step cp 10
+    a.r exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+    wait cp
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        2|local
+    }
+}
+
+# A checkpoint waits for the app's write transaction to end.
+test checkpoint-waits-for-app-write-transaction {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a.w exec INSERT INTO t VALUES (1, 'before');
+    a.w exec BEGIN IMMEDIATE;
+    a.w exec INSERT INTO t VALUES (2, 'during');
+    a checkpoint &cp
+    step cp 50
+    a.w exec COMMIT;
+    wait cp
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|before
+        2|during
+    }
+}
+
+# A read transaction that began before the checkpoint keeps its snapshot. The checkpoint does
+# not wait for it: it succeeds and leaves the WAL, and later syncs work.
+test checkpoint-with-open-reader {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'remote1');
+    a init
+    a.w exec INSERT INTO t VALUES (10, 'local');
+    a.r exec BEGIN;
+    a.r exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        10|local
+    }
+    a checkpoint
+    a.r exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        10|local
+    }
+    a.r exec COMMIT;
+    server exec INSERT INTO t VALUES (2, 'remote2');
+    a sync
+    expect {
+        true
+    }
+    a checkpoint
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        10|local
+    }
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        10|local
+    }
+}
+
+# A checkpoint leaves the WAL because of a reader. Then the app runs a RESTART checkpoint and
+# writes nothing after it, so the WAL file keeps its old header. Later checkpoints and pulls
+# work and keep the local row.
+test app-restart-after-checkpoint-left-the-wal {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'remote1');
+    a init
+    a.w exec INSERT INTO t VALUES (10, 'local');
+    a.r exec BEGIN;
+    a.r exec SELECT count(*) FROM t;
+    expect {
+        2
+    }
+    a checkpoint
+    a.r exec COMMIT;
+    a.w exec PRAGMA wal_checkpoint(RESTART);
+    a checkpoint
+    server exec INSERT INTO t VALUES (2, 'remote2');
+    a pull
+    expect {
+        true
+    }
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        10|local
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        10|local
+    }
+}
+
+# A checkpoint, an app write and an app read in any order: none of them fails when the
+# app's writer has a busy timeout.
+test checkpoint-read-and-insert {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a.w exec PRAGMA busy_timeout = 10000;
+    a.w exec INSERT INTO t VALUES (1, 'before');
+    a.r exec SELECT 1;
+    interleave {
+        a checkpoint &cp
+        a.w exec INSERT INTO t VALUES (2, 'during'); &ins
+        a.r exec SELECT count(*) FROM t; &read
+    }
+    wait cp
+    wait ins
+    wait read
+    expect {
+        1
+    }
+    or {
+        2
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|before
+        2|during
+    }
+}

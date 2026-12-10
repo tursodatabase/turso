@@ -338,7 +338,7 @@ async fn lazy_load_pages<IO: SyncEngineIo, Ctx>(
     Ok(completion_data)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn read_page<Ctx, IO: SyncEngineIo>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     clean_file: Arc<dyn File>,

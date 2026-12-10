@@ -25,7 +25,7 @@ pub fn init_distinct(
 /// join order).
 pub struct InitLoop;
 impl InitLoop {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn emit<'a>(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx<'a>,
@@ -130,10 +130,7 @@ impl InitLoop {
                 continue;
             }
             // Ensure non-main databases have a Transaction instruction for read access.
-            let schema_cookie = t_ctx
-                .resolver
-                .with_schema(table.namespace.database_id, |s| s.schema_version);
-            program.begin_read_on_database(table.namespace.database_id, schema_cookie)?;
+            program.begin_read_on_database(table.namespace.database_id, &t_ctx.resolver)?;
             // Initialize bookkeeping for OUTER JOIN
             if let Some(join_info) = table.join_info.as_ref() {
                 if join_info.keeps_left_rows() {
@@ -216,9 +213,11 @@ impl InitLoop {
                                         .collect()
                                 });
                         for index in &indices {
-                            if table.op.index().is_some_and(|table_index| {
-                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
-                            }) {
+                            if table
+                                .op
+                                .index()
+                                .is_some_and(|table_index| table_index.name.is(index.name.as_str()))
+                            {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -335,7 +334,7 @@ impl InitLoop {
                                         });
                                 for index in &indices {
                                     if table.op.index().is_some_and(|table_index| {
-                                        table_index.name.eq_ignore_ascii_case(index.name.as_str())
+                                        table_index.name.is(index.name.as_str())
                                     }) {
                                         continue;
                                     }
@@ -438,9 +437,11 @@ impl InitLoop {
                                         .collect()
                                 });
                         for index in &indices {
-                            if table.op.index().is_some_and(|table_index| {
-                                table_index.name.eq_ignore_ascii_case(index.name.as_str())
-                            }) {
+                            if table
+                                .op
+                                .index()
+                                .is_some_and(|table_index| table_index.name.is(index.name.as_str()))
+                            {
                                 continue;
                             }
                             let cursor_id = program.alloc_cursor_index(
@@ -603,7 +604,7 @@ fn right_join_metadata(
     };
     let key_len = key_columns.len();
     let matched_rows_index = Arc::new(Index {
-        name: Ident::new(format!(
+        name: Ident::internal(format!(
             "right_join_matches_{}",
             usize::from(table.internal_id)
         )),
@@ -614,9 +615,11 @@ fn right_join_metadata(
         ephemeral: true,
         has_rowid: false,
         where_clause: None,
+        prefilter: None,
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     });
     Ok(RightJoinMetadata {
         matched_rows_cursor_id: program.alloc_cursor_id(CursorType::BTreeIndex(matched_rows_index)),

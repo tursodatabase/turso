@@ -1,0 +1,655 @@
+# Functions of date, timestamp, timestamptz and interval. The expected rows are
+# PostgreSQL 18's, with the session time zone at UTC.
+
+@database :memory:
+
+test isfinite-of-every-type {
+    SELECT isfinite(date '2026-01-01'), isfinite(date 'infinity'), isfinite(date '-infinity'),
+           isfinite(timestamp '2026-01-01'), isfinite(timestamp 'infinity'),
+           isfinite(timestamptz '2026-01-01+00'), isfinite(timestamptz '-infinity'),
+           isfinite(interval '1 day'), isfinite(interval 'infinity'), isfinite(interval '-infinity');
+}
+expect {
+    t|f|f|t|f|t|f|t|f|f
+}
+
+test isfinite-of-null {
+    SELECT isfinite(NULL::timestamptz), isfinite(NULL::date), isfinite(NULL::interval);
+}
+expect {
+    ||
+}
+
+test isfinite-of-integer {
+    SELECT isfinite(1);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-time {
+    SELECT isfinite(time '10:00');
+}
+expect {
+    t
+}
+
+test isfinite-of-a-null-integer {
+    SELECT isfinite(NULL::int);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-an-empty-integer-table {
+    CREATE TABLE t (i int);
+    SELECT isfinite(i) FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-text {
+    SELECT isfinite('x'::text);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-an-untyped-literal {
+    SELECT isfinite('2026-01-01');
+}
+@sqlstate 42725
+expect error {}
+
+test isfinite-of-a-boolean-null {
+    SELECT isfinite(NULL::boolean);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-an-enum {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    SELECT isfinite('ok'::mood);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-bytea {
+    SELECT isfinite('\x41'::bytea);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-an-array {
+    SELECT isfinite(ARRAY[date '2020-01-01']);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-source-name-of-a-date-is-not-a-function {
+    SELECT date_finite(1);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-source-name-of-a-timestamp-is-not-a-function {
+    SELECT timestamp_finite(5);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-source-name-of-an-interval-is-not-a-function {
+    SELECT interval_finite('x');
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-source-name-quoted-is-not-a-function {
+    SELECT "date_finite"(date '2026-01-01');
+}
+@sqlstate 42883
+expect error {}
+
+
+test isfinite-in-a-column-default {
+    CREATE TABLE d (id int DEFAULT 2, b boolean DEFAULT isfinite(date '2020-01-01'), c boolean DEFAULT isfinite(interval '1 day'));
+    INSERT INTO d (id) VALUES (1);
+    INSERT INTO d DEFAULT VALUES;
+    INSERT INTO d VALUES (3, DEFAULT, DEFAULT);
+    SELECT id, b, c FROM d ORDER BY id;
+}
+expect {
+    1|t|t
+    2|t|t
+    3|t|t
+}
+
+test isfinite-in-a-default-added-to-a-table {
+    CREATE TABLE d (id int);
+    INSERT INTO d VALUES (1);
+    ALTER TABLE d ADD COLUMN b boolean DEFAULT isfinite(timestamp '2020-01-01 00:00:00');
+    SELECT b FROM d;
+}
+expect {
+    t
+}
+
+test isfinite-in-a-domain-default {
+    CREATE DOMAIN fin AS boolean DEFAULT isfinite('infinity'::date);
+    CREATE TABLE d (id int, b fin);
+    INSERT INTO d (id) VALUES (1);
+    INSERT INTO d DEFAULT VALUES;
+    INSERT INTO d VALUES (3, DEFAULT);
+    INSERT INTO d VALUES (4, true);
+    UPDATE d SET b = DEFAULT WHERE id = 4;
+    SELECT id, b FROM d ORDER BY id NULLS LAST;
+}
+expect {
+    1|f
+    3|f
+    4|f
+    |f
+}
+
+test make-timestamp-values {
+    SELECT make_timestamp(2026, 8, 19, 13, 45, 56.5), make_timestamp(2026, 8, 19, 13, 45, 56),
+           make_timestamp(1, 1, 1, 0, 0, 0), make_timestamp(2026, 2, 28, 24, 0, 0),
+           make_timestamp(2026, 12, 31, 23, 59, 60), make_timestamp(2026, 1, 1, 0, 0, 0.0000005),
+           make_timestamp(2026, 1, 1, 0, 0, 0.0000015);
+}
+expect {
+    2026-08-19 13:45:56.5|2026-08-19 13:45:56|0001-01-01 00:00:00|2026-03-01 00:00:00|2027-01-01 00:00:00|2026-01-01 00:00:00|2026-01-01 00:00:00.000002
+}
+
+test make-timestamptz-values {
+    SELECT make_timestamptz(2026, 8, 19, 13, 45, 56.5), make_timestamptz(2024, 2, 29, 0, 0, 0);
+}
+expect {
+    2026-08-19 13:45:56.5+00|2024-02-29 00:00:00+00
+}
+
+test make-timestamp-bc-year {
+    SELECT make_timestamp(-1, 1, 1, 0, 0, 0), make_timestamp(-4712, 1, 1, 0, 0, 0)
+}
+expect {
+    0001-01-01 00:00:00 BC|4712-01-01 00:00:00 BC
+}
+
+test make-timestamp-year-zero {
+    SELECT make_timestamp(0, 1, 1, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-month-out-of-range {
+    SELECT make_timestamp(2026, 13, 1, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-zero-month {
+    SELECT make_timestamp(2026, 0, 1, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-day-out-of-range {
+    SELECT make_timestamp(2026, 2, 29, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-day-zero {
+    SELECT make_timestamp(2026, 1, 0, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-hour-out-of-range {
+    SELECT make_timestamp(2026, 1, 1, 25, 0, 0);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-minute-out-of-range {
+    SELECT make_timestamp(2026, 1, 1, 0, 60, 0);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-second-out-of-range {
+    SELECT make_timestamp(2026, 1, 1, 0, 0, 60.5);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-negative-second {
+    SELECT make_timestamp(2026, 1, 1, 0, 0, -1);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-nan-second {
+    SELECT make_timestamp(2026, 1, 1, 0, 0, 'NaN'::float8);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-past-24-hours {
+    SELECT make_timestamp(2026, 1, 1, 24, 0, 1);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-4713-bc {
+    SELECT make_timestamp(-4713, 1, 1, 0, 0, 0);
+}
+expect {
+    4713-01-01 00:00:00 BC
+}
+
+test make-timestamp-too-late {
+    SELECT make_timestamp(294277, 1, 1, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {}
+
+test make-timestamp-null-argument {
+    SELECT make_timestamp(2026, NULL::int, 1, 0, 0, 0) IS NULL, make_timestamptz(2026, 1, 1, 0, 0, NULL::float8) IS NULL;
+}
+expect {
+    t|t
+}
+
+test make-timestamp-from-columns {
+    CREATE TABLE t (y int, s float8);
+    INSERT INTO t VALUES (2026, 1.25), (2027, 59.999999);
+    SELECT make_timestamp(y, 3, 4, 5, 6, s) FROM t ORDER BY y;
+}
+expect {
+    2026-03-04 05:06:01.25
+    2027-03-04 05:06:59.999999
+}
+
+test make-timestamptz-source-name-is-not-a-function {
+    SELECT make_timestamptz_at_timezone(2026, 1, 1, 0, 0, 0, 'UTC');
+}
+@sqlstate 42883
+expect error {}
+
+test make-timestamp-with-a-text-argument {
+    SELECT make_timestamp(2026, '8', 19, 13, 45, 56.5), make_timestamp('2026', 8, 19, 13, 45, '56');
+}
+expect {
+    2026-08-19 13:45:56.5|2026-08-19 13:45:56
+}
+
+test make-timestamp-with-a-wrong-argument-count {
+    SELECT make_timestamp(2026, 8, 19);
+}
+@sqlstate 42883
+expect error {}
+
+test make-timestamp-with-a-text-column {
+    CREATE TABLE t (y text);
+    SELECT make_timestamp(y, 1, 1, 0, 0, 0) FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+test make-timestamp-checks-the-date-before-the-time {
+    SELECT make_timestamp(2026, 13, 1, 25, 0, 0);
+}
+@sqlstate 22008
+expect error {
+    date field value out of range: 2026-13-01
+}
+
+test make-timestamp-date-out-of-range {
+    SELECT make_timestamp(-4714, 10, 1, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {
+    date out of range: -4714-10-01
+}
+
+test make-timestamp-timestamp-out-of-range {
+    SELECT make_timestamp(-4714, 11, 23, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {
+    timestamp out of range: -4714-11-23 0:00:00
+}
+
+test make-timestamp-seconds-of-a-minute-in-the-message {
+    SELECT make_timestamp(2026, 1, 1, 0, 0, 60.5);
+}
+@sqlstate 22008
+expect error {
+    time field value out of range: 0:00:60.5
+}
+
+test make-timestamp-hour-in-the-message {
+    SELECT make_timestamp(2026, 1, 1, 25, 0, 0);
+}
+@sqlstate 22008
+expect error {
+    time field value out of range: 25:00:00
+}
+
+test make-timestamp-small-seconds-in-the-message {
+    SELECT make_timestamp(2026, 1, 1, 24, 0, 0.000001);
+}
+@sqlstate 22008
+expect error {
+    time field value out of range: 24:00:1e-06
+}
+
+test make-timestamp-large-seconds-in-the-message {
+    SELECT make_timestamp(2026, 1, 1, 0, 0, 1234567::float8);
+}
+@sqlstate 22008
+expect error {
+    time field value out of range: 0:00:1.23457e\+06
+}
+
+test make-timestamp-negative-hour-in-the-message {
+    SELECT make_timestamp(2026, 1, 1, -1, 5, 7);
+}
+@sqlstate 22008
+expect error {
+    time field value out of range: -1:05:07
+}
+
+test make-timestamp-nan-seconds-in-the-message {
+    SELECT make_timestamp(2026, 1, 1, 0, 0, 'NaN'::float8);
+}
+@sqlstate 22008
+expect error {
+    time field value out of range: 0:00:NaN
+}
+
+test make-timestamp-infinite-seconds-in-the-message {
+    SELECT make_timestamp(2026, 1, 1, 0, 0, 'Infinity'::float8);
+}
+@sqlstate 22008
+expect error {
+    time field value out of range: 0:00:Infinity
+}
+
+test make-timestamp-negative-infinite-seconds-in-the-message {
+    SELECT make_timestamp(2026, 1, 1, 0, 0, '-Infinity'::float8);
+}
+@sqlstate 22008
+expect error {
+    time field value out of range: 0:00:-Infinity
+}
+
+test make-timestamp-negative-zero-seconds-in-the-message {
+    SELECT make_timestamp(2026, 1, 1, 25, 0, '-0'::float8);
+}
+@sqlstate 22008
+expect error {
+    time field value out of range: 25:00:-0
+}
+
+test make-timestamptz-error-has-the-same-message {
+    SELECT make_timestamptz(2026, 2, 30, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {
+    date field value out of range: 2026-02-30
+}
+
+test make-timestamp-upper-bound {
+    SELECT make_timestamp(294276, 12, 31, 23, 59, 59.999999);
+}
+expect {
+    294276-12-31 23:59:59.999999
+}
+
+test make-timestamp-past-the-upper-bound {
+    SELECT make_timestamp(294277, 1, 1, 0, 0, 0);
+}
+@sqlstate 22008
+expect error {
+    timestamp out of range: 294277-01-01 0:00:00
+}
+
+test make-timestamp-takes-smallint-real-and-numeric-columns {
+    CREATE TABLE t (y smallint, s real, n numeric);
+    INSERT INTO t VALUES (2026, 1.5, 2.25);
+    SELECT make_timestamp(y, 1, 1, 0, 0, s), make_timestamp(y, 1, 1, 0, 0, n) FROM t;
+}
+expect {
+    2026-01-01 00:00:01.5|2026-01-01 00:00:02.25
+}
+
+test make-timestamp-of-a-bigint-column {
+    CREATE TABLE t (y bigint);
+    SELECT make_timestamp(y, 1, 1, 0, 0, 0) FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+test make-timestamp-of-a-numeric-year {
+    SELECT make_timestamp(2026.0, 1, 1, 0, 0, 0);
+}
+@sqlstate 42883
+expect error {}
+
+test make-timestamptz-with-eight-arguments {
+    SELECT make_timestamptz(2026, 1, 1, 0, 0, 0, 'UTC', 1);
+}
+@sqlstate 42883
+expect error {}
+
+test make-timestamp-in-a-column-default {
+    CREATE TABLE t (id int, ts timestamp DEFAULT make_timestamp(2026, 1, 2, 3, 4, 5.5), tz timestamptz DEFAULT make_timestamptz(2026, 1, 2, 3, 4, 5));
+    INSERT INTO t (id) VALUES (1);
+    SELECT ts, tz FROM t;
+}
+expect {
+    2026-01-02 03:04:05.5|2026-01-02 03:04:05+00
+}
+
+test make-timestamp-in-a-default-added-to-a-table {
+    CREATE TABLE t (id int);
+    INSERT INTO t VALUES (1);
+    ALTER TABLE t ADD COLUMN ts timestamp DEFAULT make_timestamp(2026, 1, 2, 3, 4, 5);
+    SELECT ts FROM t;
+}
+expect {
+    2026-01-02 03:04:05
+}
+
+test make-timestamp-in-a-stored-generated-column {
+    CREATE TABLE t (y int, ts timestamp GENERATED ALWAYS AS (make_timestamp(y, 1, 2, 3, 4, 5)) STORED);
+    INSERT INTO t (y) VALUES (2026);
+    SELECT ts FROM t;
+}
+expect {
+    2026-01-02 03:04:05
+}
+
+test make-timestamptz-in-a-generated-column-is-not-immutable {
+    CREATE TABLE t (y int, ts timestamptz GENERATED ALWAYS AS (make_timestamptz(y, 1, 2, 3, 4, 5)) STORED);
+}
+@sqlstate 42P17
+expect error {
+    generation expression is not immutable
+}
+
+test make-timestamp-in-an-index {
+    CREATE TABLE t (y int);
+    CREATE INDEX i ON t (make_timestamp(y, 1, 1, 0, 0, 0));
+    INSERT INTO t VALUES (2026), (2020);
+    SELECT y FROM t WHERE make_timestamp(y, 1, 1, 0, 0, 0) > timestamp '2021-01-01' ;
+}
+expect {
+    2026
+}
+
+test make-timestamp-inside-an-aggregate {
+    CREATE TABLE t (y int);
+    INSERT INTO t VALUES (2020), (2026);
+    SELECT count(make_timestamp(2026, 1, 1, 0, 0, 0)), max(make_timestamp(y, 1, 1, 0, 0, 0)), min(make_timestamptz(y, 1, 1, 0, 0, 0)) FROM t;
+}
+expect {
+    2|2026-01-01 00:00:00|2020-01-01 00:00:00+00
+}
+
+test make-timestamp-of-a-smallint-inside-an-aggregate {
+    CREATE TABLE t (m smallint);
+    INSERT INTO t VALUES (3), (1);
+    SELECT count(make_timestamp(2020, m, 1, 0, 0, 1)),
+           max(make_timestamp(2020, m, 1, 0, 0, 1)),
+           count(*) FILTER (WHERE make_timestamp(2020, m, 1, 0, 0, 1) > '2020-02-01'::timestamp),
+           count(*) OVER (PARTITION BY make_timestamp(2020, m, 1, 0, 0, 1))
+    FROM t GROUP BY m ORDER BY m;
+}
+expect {
+    1|2020-01-01 00:00:01|0|1
+    1|2020-03-01 00:00:01|1|1
+}
+
+test interval-functions-by-name {
+    SELECT interval_pl(interval '1 day', interval '2 hours')::text, interval_mi(interval '1 day', interval '2 hours')::text,
+           interval_um(interval '1 day')::text, interval_mul(interval '1 day', 2.5)::text,
+           mul_d_interval(2, interval '1 day')::text, interval_div(interval '1 day', 2)::text;
+}
+expect {
+    1 day 02:00:00|1 day -02:00:00|-1 days|2 days 12:00:00|2 days|12:00:00
+}
+
+test timestamp-mi-by-name {
+    SELECT timestamp_mi(timestamp '2024-01-02', timestamp '2024-01-01')::text;
+}
+expect {
+    1 day
+}
+
+test interval-pl-by-name {
+    SELECT interval_pl(interval '1 day', interval '1 day')::text;
+}
+expect {
+    2 days
+}
+
+test timestamp-functions-by-name {
+    SELECT timestamp_pl_interval(timestamp '2026-01-31', interval '1 month')::text,
+           timestamp_mi_interval(timestamp '2026-03-31', interval '1 month')::text,
+           interval_pl_timestamp(interval '1 day', timestamp '2026-01-01')::text,
+           timestamp_mi(timestamp '2026-01-02 12:00', timestamp '2026-01-01')::text;
+}
+expect {
+    2026-02-28 00:00:00|2026-02-28 00:00:00|2026-01-02 00:00:00|1 day 12:00:00
+}
+
+test timestamptz-functions-by-name {
+    SELECT timestamptz_pl_interval(timestamptz '2026-01-31+00', interval '1 month')::text,
+           timestamptz_mi_interval(timestamptz '2026-03-31+00', interval '1 month')::text,
+           interval_pl_timestamptz(interval '1 day', timestamptz '2026-01-01+00')::text,
+           timestamptz_mi(timestamptz '2026-01-02 12:00+00', timestamptz '2026-01-01+00')::text;
+}
+expect {
+    2026-02-28 00:00:00+00|2026-02-28 00:00:00+00|2026-01-02 00:00:00+00|1 day 12:00:00
+}
+
+test date-functions-by-name {
+    SELECT date_pl_interval(date '2026-01-31', interval '1 month')::text,
+           date_mi_interval(date '2026-03-31', interval '1 day')::text,
+           interval_pl_date(interval '1 day', date '2026-01-01')::text;
+}
+expect {
+    2026-02-28 00:00:00|2026-03-30 00:00:00|2026-01-02 00:00:00
+}
+
+test operator-functions-by-name-read-untyped-literals {
+    SELECT interval_pl('1 day', '1 day')::text, timestamp_mi('2024-01-02', '2024-01-01')::text,
+           timestamp_pl_interval('2024-01-31', '1 month')::text;
+}
+expect {
+    2 days|1 day|2024-02-29 00:00:00
+}
+
+test operator-functions-by-name-cast-dates-and-timestamps {
+    SELECT timestamp_mi(date '2024-01-02', date '2024-01-01')::text,
+           timestamptz_mi(timestamp '2024-01-02', date '2024-01-01')::text,
+           timestamp_pl_interval(date '2024-01-02', interval '1 day')::text;
+}
+expect {
+    1 day|1 day|2024-01-03 00:00:00
+}
+
+test operator-function-by-name-result-is-an-interval {
+    SELECT timestamp_mi(timestamp '2026-01-02', timestamp '2026-01-01') + interval '1 day' = interval '2 days',
+           interval_pl(interval '1 day', interval '1 day') * 2 = interval '4 days';
+}
+expect {
+    t|t
+}
+
+test operator-function-by-name-result-is-a-timestamp {
+    SELECT timestamp_pl_interval(timestamp '2026-01-01', interval '1 day') - timestamp '2025-12-31' = interval '2 days';
+}
+expect {
+    t
+}
+
+test operator-function-by-name-null-argument {
+    SELECT interval_pl(NULL::interval, interval '1 day') IS NULL, timestamp_mi(timestamp '2026-01-01', NULL::timestamp) IS NULL;
+}
+expect {
+    t|t
+}
+
+test operator-function-by-name-wrong-type {
+    SELECT interval_pl(1, 2);
+}
+@sqlstate 42883
+expect error {}
+
+test operator-function-by-name-timestamptz-for-timestamp {
+    SELECT timestamp_mi(timestamptz '2026-01-02+00', timestamp '2026-01-01');
+}
+@sqlstate 42883
+expect error {}
+
+test operator-function-by-name-wrong-count {
+    SELECT interval_pl(interval '1 day');
+}
+@sqlstate 42883
+expect error {}
+
+test operator-function-by-name-columns {
+    CREATE TABLE t (a timestamp, b timestamp, d interval);
+    INSERT INTO t VALUES ('2026-01-02', '2026-01-01', '2 days'), (NULL, '2026-01-01', '1 day');
+    SELECT timestamp_mi(a, b)::text, interval_pl(d, d)::text FROM t ORDER BY d;
+}
+expect {
+    |2 days
+    1 day|4 days
+}
+
+test timestamptz-operator-functions-in-a-generated-column-are-not-immutable {
+    CREATE TABLE t (tz timestamptz, y timestamptz GENERATED ALWAYS AS (timestamptz_pl_interval(tz, interval '1 day')) STORED);
+}
+@sqlstate 42P17
+expect error {
+    generation expression is not immutable
+}
+
+test timestamp_pl_interval-in-a-generated-column {
+    CREATE TABLE t (ts timestamp, y timestamp GENERATED ALWAYS AS (timestamp_pl_interval(ts, interval '1 day')) STORED);
+    INSERT INTO t (ts) VALUES ('2026-01-01');
+    SELECT y::text FROM t;
+}
+expect {
+    2026-01-02 00:00:00
+}
+
+test interval-functions-give-an-interval {
+    SELECT (justify_days(interval '35 days') + interval '1 day')::text, (justify_hours(interval '25 hours') * 2)::text,
+           (justify_interval(interval '1 month -1 hour') - interval '1 hour')::text, (make_interval(1, 2) + interval '1 day')::text;
+}
+expect {
+    1 mon 6 days|2 days 02:00:00|29 days 22:00:00|1 year 2 mons 1 day
+}

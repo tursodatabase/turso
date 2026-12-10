@@ -1,10 +1,15 @@
 //! Applies the casts of casts.rs to the expressions of a statement.
 //!
-//! FIXME(pg-catalog): This file is temporary. An expression does not carry its type, so this file reads the type of a cast operand from the type core gives it, which for a type that is not registered is only a name (`cast_rule`, `named_cast_type`), and it has no way to convert a value where the cast is but to rewrite the expression into a call of the function `pg_cast` (`conversion_call`). Once float4, float8 and text are registered types and the expression tree is typed, the engine asks the target type for the cast with the source type in hand, calls `resolve` and `convert` of casts.rs itself, and this file goes away.
+//! FIXME(pg-catalog): This file is temporary. An expression does not carry its type, so this file reads the type of a cast operand from the type core gives it, which for a type that is not registered is only a name (`cast_rule`, `named_cast_type`), and it has no way to convert a value where the cast is but to rewrite the expression into a call of the function `pg_cast` (`conversion_call`). Once text is a registered type and the expression tree is typed, the engine asks the target type for the cast with the source type in hand, calls `resolve` and `convert` of casts.rs itself, and this file goes away.
 
-use crate::casts::{convert, resolve, CastType, CastType::*, Resolution};
+mod arrays;
+
+use crate::casts::{
+    convert, modifier_coercion_function, resolve, CastType, CastType::*, Resolution,
+};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::format_type;
+use crate::text::output_function_call;
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
@@ -23,8 +28,14 @@ pub(crate) fn apply_cast(
     context: CastContext,
 ) -> Result<CastDecision> {
     check_enum_cast(source, target, context)?;
+    if let Some(decision) = arrays::plan(operand, source, target, context)? {
+        return Ok(decision);
+    }
     let Some(cast) = table_cast(source, target, context)? else {
-        return Ok(CastDecision::EngineRules);
+        return Ok(match numeric_to_domain_base(source, target) {
+            Some(base) => CastDecision::Applied(conversion_call(operand, Numeric, base)),
+            None => CastDecision::EngineRules,
+        });
     };
     let resolution = resolve(cast.source, cast.target, cast.context)?;
     // FIXME(registered-types): The type of an integer that has no registered type is a guess, int4, and the bytes of a cast to bytea are the width of the source type. The guess is exact for a literal that fits in 32 bits, and is refused for any other. PostgreSQL types a literal by its value and a function by the prorettype of its pg_proc row, so `4294967296::bytea` is 8 bytes there. A typed expression tree replaces this.
@@ -45,7 +56,64 @@ pub(crate) fn apply_cast(
         }
         _ => operand.clone(),
     };
-    Ok(CastDecision::Applied(operand))
+    Ok(CastDecision::Applied(coerce_to_modifier(
+        operand,
+        cast.target,
+        target,
+        context,
+    )))
+}
+
+/// `operand` cast to the type modifier of `target`, as the function that the
+/// `pg_cast` row of the type from itself names does: `varchar(operand, typmod,
+/// is_explicit)`, where the type modifier is the one that the modifiers of
+/// `target` make. An explicit cast cuts a longer text, and any other cast
+/// refuses it. `operand` as it is when the type has no such function or the
+/// target has no modifier.
+///
+/// FIXME(pg-catalog): PostgreSQL applies the function wherever a value is coerced to a type with a type modifier, and the type of an expression carries the modifier, so that a value of `varchar(3)` is not coerced to `varchar(3)` again. Core types an expression without it, so the function is applied for every target that has a modifier, which gives the same value. The type modifier in the type of an expression replaces this.
+fn coerce_to_modifier(
+    operand: ast::Expr,
+    ty: CastType,
+    target: &TypeRef,
+    context: CastContext,
+) -> ast::Expr {
+    if target.array_dimensions > 0 {
+        return operand;
+    }
+    let Some((function, typmod)) = modifier_typmod(ty, target) else {
+        return operand;
+    };
+    let number = |value: i64| ast::Expr::Literal(ast::Literal::Numeric(value.to_string()));
+    let mut args = vec![operand, number(typmod)];
+    if function.arg_types.len() == 3 {
+        args.push(number(i64::from(context == CastContext::Explicit)));
+    }
+    ast::Expr::FunctionCall {
+        name: ast::Name::exact(function.name.to_string()),
+        distinctness: None,
+        args: args.into_iter().map(Box::new).collect(),
+        order_by: vec![],
+        within_group: vec![],
+        filter_over: ast::FunctionTail {
+            filter_clause: None,
+            over_clause: None,
+        },
+        schema_expr: Default::default(),
+    }
+}
+
+/// The function that coerces to the type `ty`, and the type modifier that
+/// `target` writes for it, when `ty` has such a function.
+fn modifier_typmod(ty: CastType, target: &TypeRef) -> Option<(&'static crate::procs::Proc, i64)> {
+    let function = modifier_coercion_function(ty)?;
+    let modifiers = target
+        .modifiers
+        .iter()
+        .map(crate::catalog::type_parameter_value)
+        .collect::<Option<Vec<_>>>()?;
+    let typmod = crate::pg_type::type_modifier(ty.oid(), &modifiers)?;
+    Some((function, typmod))
 }
 
 /// Fails for a cast of a typed value from or to an enum type, unless it is a cast to the same enum
@@ -60,7 +128,7 @@ fn check_enum_cast(
     if context == CastContext::Implicit {
         return Ok(());
     }
-    let CastSource::Typed(source) = source() else {
+    let CastSource::Typed(source, _) = source() else {
         return Ok(());
     };
     let (source_enum, target_enum) = (enum_type(&source), enum_type(target));
@@ -68,9 +136,10 @@ fn check_enum_cast(
         return Ok(());
     }
     let same_enum = matches!((source_enum, target_enum),
-        (Some(source), Some(target)) if source.name.eq_ignore_ascii_case(&target.name));
+        (Some(source), Some(target)) if source.stored_name().eq_ignore_ascii_case(target.stored_name()));
     let is_string = |ty: &TypeRef, place| -> Result<bool> {
-        Ok(ty.array_dimensions == 0 && matches!(cast_rule(ty, place)?, CastRule::Table(Text)))
+        Ok(ty.array_dimensions == 0
+            && matches!(cast_rule(ty, place)?, CastRule::Table(ty) if ty.is_string()))
     };
     let allowed = same_enum
         || match (source_enum, target_enum) {
@@ -83,8 +152,17 @@ fn check_enum_cast(
     if allowed {
         return Ok(());
     }
-    let (source, target) = (type_in_message(&source), type_in_message(target));
-    Err(match context {
+    Err(cannot_cast(
+        type_in_message(&source),
+        type_in_message(target),
+        context,
+    ))
+}
+
+/// The error of a cast that PostgreSQL has no cast for, written with the
+/// names of the two types.
+fn cannot_cast(source: String, target: String, context: CastContext) -> LimboError {
+    match context {
         CastContext::Assignment => sqlstate_error(
             SQLSTATE_DATATYPE_MISMATCH,
             format!("a value of type {source} cannot be assigned to type {target}"),
@@ -95,7 +173,7 @@ fn check_enum_cast(
             format!("cannot cast type {source} to {target}"),
             None,
         ),
-    })
+    }
 }
 
 /// The enum type that `ty` is, when it is one and not an array of one.
@@ -114,13 +192,36 @@ fn enum_type(ty: &TypeRef) -> Option<&Arc<TypeDef>> {
 
 /// The name of `ty` as PostgreSQL writes it in an error message.
 fn type_in_message(ty: &TypeRef) -> String {
-    match &ty.identity {
+    let name = match &ty.identity {
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
-            turso_pg_parser::quote_identifier(&type_def.name)
+            turso_pg_parser::quote_identifier(type_def.display_name())
         }
         _ => crate::catalog::pg_type_oid(ty.name())
-            .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, -1)),
+            .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
+    };
+    format!("{name}{}", "[]".repeat(ty.array_dimensions as usize))
+}
+
+/// FIXME(pg-catalog): The engine casts a domain by its own rules, which read the text of a numeric as input of the base type. PostgreSQL casts a domain as the type it is based on. pg_type rows with typbasetype let the cast table decide a domain.
+/// The number type under a domain that a numeric is cast to, so that the value
+/// is converted as a cast to that type does before the domain takes it.
+fn numeric_to_domain_base(source: &dyn Fn() -> CastSource, target: &TypeRef) -> Option<CastType> {
+    let TypeIdentity::Registered(type_def) = &target.identity else {
+        return None;
+    };
+    if !type_def.is_domain || target.array_dimensions > 0 {
+        return None;
     }
+    let CastSource::Typed(source, _) = source() else {
+        return None;
+    };
+    let source = match cast_rule(&source, NamePlace::Value) {
+        Ok(CastRule::Table(source)) => source,
+        _ => return None,
+    };
+    let base = type_def.base().to_ascii_lowercase();
+    let base = registered_cast_type(&base).or_else(|| named_cast_type(&base, NamePlace::Column))?;
+    (source == Numeric && (base.is_integer() || matches!(base, Float4 | Float8))).then_some(base)
 }
 
 /// Whether `expr` is an integer written in the statement that PostgreSQL types
@@ -143,6 +244,7 @@ pub(crate) fn check_column_default(
     source: &dyn Fn() -> CastSource,
     column_type: &TypeRef,
 ) -> Result<()> {
+    arrays::check_default(column_name, source, column_type)?;
     let Some(cast) = table_cast(source, column_type, CastContext::Assignment)? else {
         return Ok(());
     };
@@ -152,16 +254,111 @@ pub(crate) fn check_column_default(
     let type_oid = |name: &str| {
         crate::catalog::pg_type_oid(name).expect("a type with casts has a pg_type oid")
     };
-    Err(LimboError::Dialect(Box::new(DialectError {
+    Err(default_type_mismatch(
+        column_name,
+        &format_type(type_oid(column_type.name()), None),
+        &format_type(type_oid(cast.source.name()), None),
+    ))
+}
+
+/// The error for a DEFAULT whose type cannot be assigned to the column.
+fn default_type_mismatch(column_name: &str, column_type: &str, default_type: &str) -> LimboError {
+    LimboError::Dialect(Box::new(DialectError {
         code: SQLSTATE_DATATYPE_MISMATCH,
         message: format!(
-            "column \"{column_name}\" is of type {} but default expression is of type {}",
-            format_type(type_oid(column_type.name()), -1),
-            format_type(type_oid(cast.source.name()), -1),
+            "column \"{column_name}\" is of type {column_type} but default expression is of type {default_type}"
         ),
         detail: None,
         hint: Some("You will need to rewrite or cast the expression.".to_string()),
-    })))
+    }))
+}
+
+/// Fails as PostgreSQL does when `condition` has a type with no assignment cast
+/// to `boolean`, the type of conditions. `condition` is the condition of
+/// `construct`, such as CHECK, or an argument of `construct`, such as NOT.
+/// `domain` gives the name of the domain that is the type of `condition`, if it
+/// is one.
+pub(crate) fn check_condition_type(
+    construct: &str,
+    condition: &ast::Expr,
+    source: &dyn Fn() -> CastSource,
+    domain: &dyn Fn() -> Option<String>,
+    boolean: &TypeRef,
+) -> Result<()> {
+    // A NULL or a string constant has no type of its own, so PostgreSQL reads
+    // it as a boolean.
+    match condition {
+        ast::Expr::Literal(ast::Literal::Null) => return Ok(()),
+        ast::Expr::Literal(ast::Literal::String(quoted)) => {
+            return check_condition_constant(construct, quoted);
+        }
+        _ => {}
+    }
+    // Each call of `source` finds the type of the condition again.
+    let source = source();
+    // FIXME(pg-catalog): PostgreSQL gives the type text to a combination of values that have no type, such as a CASE of string constants or `coalesce(NULL, NULL)`. Core gives such a CASE the type text only as the operand of an operator (`dialect_operand_type`). As the source of a cast, such a combination has no type. So this code hand-codes the PostgreSQL rule. An expression tree that carries PostgreSQL types replaces this code.
+    let source_type = if matches!(source, CastSource::Untyped) {
+        Text.formatted_name()
+    } else {
+        match table_cast(&|| source.clone(), boolean, CastContext::Assignment)? {
+            Some(cast) if resolve(cast.source, cast.target, cast.context).is_ok() => {
+                return Ok(());
+            }
+            Some(cast) => cast.source.formatted_name(),
+            None => match type_without_boolean_cast(&source) {
+                Some(name) => name,
+                None => return Ok(()),
+            },
+        }
+    };
+    // PostgreSQL names the domain, not the type under it.
+    let source_type = domain().unwrap_or(source_type);
+    Err(sqlstate_error(
+        SQLSTATE_DATATYPE_MISMATCH,
+        format!("argument of {construct} must be type boolean, not type {source_type}"),
+        None,
+    ))
+}
+
+/// The name of the type that `source` gives, if that type is an array or a type
+/// that CREATE TYPE made. The engine decides the casts of these types, and
+/// PostgreSQL has no cast of them to boolean. Returns None for other types.
+fn type_without_boolean_cast(source: &CastSource) -> Option<String> {
+    let CastSource::Typed(ty, _) = source else {
+        return None;
+    };
+    // FIXME(pg-catalog): pg_cast has no cast to boolean from an array or an enum. Its casts to boolean are only from integer and jsonb, and both casts are explicit. The engine casts arrays and enums by its own rules, so this code hand-codes that pg_cast has no such row. Array and enum types in pg_type, with their pg_cast rows, let `table_cast` decide these casts.
+    let name = match &ty.identity {
+        TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
+            type_def.display_name().to_string()
+        }
+        _ if ty.array_dimensions > 0 => crate::catalog::pg_type_oid(ty.name())
+            .map_or_else(|| ty.name().to_string(), |oid| format_type(oid, None)),
+        _ => return None,
+    };
+    // PostgreSQL writes one pair of brackets after the name of an array type,
+    // also for an array with two or more dimensions.
+    Some(if ty.array_dimensions > 0 {
+        format!("{name}[]")
+    } else {
+        name
+    })
+}
+
+/// Fails for the string constant `quoted` that is the condition of `construct`,
+/// or an argument of `construct`. PostgreSQL reads the constant with the input
+/// function of boolean. So text that is not a boolean fails as that input
+/// function fails.
+fn check_condition_constant(construct: &str, quoted: &str) -> Result<()> {
+    let text = crate::deparse::unquote(quoted).expect("a string literal is quoted");
+    let read = crate::pg_type::type_input(Bool.oid()).expect("boolean has an INPUT");
+    read(None, &text)?;
+    // FIXME(pg-catalog): PostgreSQL gives the type boolean to a string constant that is a condition, or an argument of NOT, AND or OR, so `CHECK ('t')` is true. The engine reads the constant as text, and for the engine the text 't' is false. An expression tree that carries PostgreSQL types gives the constant its type and removes this error.
+    Err(sqlstate_error_with_hint(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!("a string constant as an argument of {construct} is not supported"),
+        "Use true or false instead.",
+    ))
 }
 
 /// A cast between two types of `CASTS`, in the context it is resolved in.
@@ -189,15 +386,22 @@ fn table_cast(
         CastRule::Table(target) => target,
         // FIXME(pg-catalog): The translator lowers a CAST to numeric without a
         // modifier to a CAST to REAL, which the engine decides. A cast from
-        // jsonb has its own rules (`from_jsonb`), so it is the cast of
-        // `CASTS` to numeric. A numeric type that needs no modifier removes
-        // this case.
+        // jsonb has its own rules (`from_jsonb`), and a date or a timestamp
+        // has no cast to numeric, so those are the casts of `CASTS` to
+        // numeric. A numeric type that needs no modifier removes this case.
         CastRule::Engine
             if target_place == NamePlace::CastTarget
                 && is_lowered_numeric(target)
-                && is_jsonb(source()) =>
+                && (is_jsonb(source()) || is_time_type(source())) =>
         {
             Numeric
+        }
+        CastRule::Engine if is_numeric(source()) && is_engine_named(target, target_place) => {
+            return Err(sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                "a cast from numeric to this type is not supported".to_string(),
+                None,
+            ))
         }
         CastRule::Engine => return Ok(None),
     };
@@ -205,7 +409,7 @@ fn table_cast(
     let (source, context) = match source() {
         // A string literal or a parameter takes the input of the target type.
         CastSource::Untyped => (Text, CastContext::Explicit),
-        CastSource::Typed(source) => match cast_rule(&source, NamePlace::Value)? {
+        CastSource::Typed(source, _) => match cast_rule(&source, NamePlace::Value)? {
             CastRule::Table(cast_type) => {
                 source_is_a_guess = matches!(
                     &source.identity,
@@ -234,7 +438,7 @@ fn table_cast(
 /// PostgreSQL has no cast from an array to int2vector or oidvector.
 fn array_to_vector_error(source: &TypeRef, target: CastType) -> LimboError {
     let element = crate::catalog::pg_type_oid(source.name())
-        .map_or_else(|| source.name().to_string(), |oid| format_type(oid, -1));
+        .map_or_else(|| source.name().to_string(), |oid| format_type(oid, None));
     sqlstate_error(
         SQLSTATE_CANNOT_COERCE,
         format!("cannot cast type {element}[] to {}", target.name()),
@@ -249,19 +453,55 @@ fn is_lowered_numeric(target: &TypeRef) -> bool {
         && matches!(&target.identity, TypeIdentity::Name(name) if name.eq_ignore_ascii_case("real"))
 }
 
+/// Whether `target` is a SQLite type name, or a built-in type whose casts the
+/// engine decides, and not a domain or an enum.
+fn is_engine_named(target: &TypeRef, place: NamePlace) -> bool {
+    target.array_dimensions == 0
+        && matches!(&target.identity, TypeIdentity::Name(name)
+        if {
+            let name = name.to_ascii_lowercase();
+            is_lowered_type_name(&name, place) || ENGINE_RULE_TYPES.contains(&name.as_str())
+        })
+}
+
+fn is_numeric(source: CastSource) -> bool {
+    match source {
+        CastSource::Typed(source, _) => {
+            source.array_dimensions == 0
+                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.stored_name() == "numeric")
+        }
+        _ => false,
+    }
+}
+
+fn is_time_type(source: CastSource) -> bool {
+    match source {
+        CastSource::Typed(source, _) => {
+            source.array_dimensions == 0
+                && matches!(&source.identity, TypeIdentity::Registered(type_def)
+                    if matches!(type_def.stored_name(), "date" | "timestamp" | "timestamptz" | "interval"))
+        }
+        _ => false,
+    }
+}
+
 fn is_jsonb(source: CastSource) -> bool {
     match source {
-        CastSource::Typed(source) => {
+        CastSource::Typed(source, _) => {
             source.array_dimensions == 0
-                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.name == "jsonb")
+                && matches!(&source.identity, TypeIdentity::Registered(type_def) if type_def.stored_name() == "jsonb")
         }
         _ => false,
     }
 }
 
 fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> ast::Expr {
+    conversion_call_by_name(operand, source.name(), target.name())
+}
+
+fn conversion_call_by_name(operand: &ast::Expr, source: &str, target: &str) -> ast::Expr {
     let name = |name: &str| ast::Expr::Literal(ast::Literal::String(format!("'{name}'")));
-    let args = [operand.clone(), name(source.name()), name(target.name())]
+    let args = [operand.clone(), name(source), name(target)]
         .into_iter()
         .map(Box::new)
         .collect();
@@ -275,6 +515,7 @@ fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> a
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     }
 }
 
@@ -282,6 +523,41 @@ fn conversion_call(operand: &ast::Expr, source: CastType, target: CastType) -> a
 /// `source` to the type named `target`.
 pub(crate) fn exec_pg_cast(connection: &Arc<Connection>, args: &[Register]) -> Result<Value> {
     let value = args[0].get_value();
+    if let Some(target) = array_cast_arg(&args[2]) {
+        let Some(source) = array_cast_arg(&args[1]) else {
+            return Err(LimboError::InternalError(
+                "pg_cast needs the names of two array types".to_string(),
+            ));
+        };
+        let modifier = match args {
+            [_, _, _] => None,
+            [_, _, _, typmod, is_explicit] => {
+                let (Some(typmod), Some(is_explicit)) = (
+                    typmod.get_value().as_int(),
+                    is_explicit.get_value().as_int(),
+                ) else {
+                    return Err(LimboError::InternalError(
+                        "pg_cast needs a type modifier and a flag that are integers".to_string(),
+                    ));
+                };
+                Some((typmod, is_explicit != 0))
+            }
+            _ => unreachable!("pg_cast takes three or five arguments"),
+        };
+        return arrays::convert_array(connection, value, source, target, modifier);
+    }
+    if args.len() != 3 {
+        return Err(LimboError::InternalError(
+            "pg_cast takes three arguments for a cast of anything but an array to an array"
+                .to_string(),
+        ));
+    }
+    if let (Some(array), Some(target)) = (array_type_arg(&args[1]), type_arg(&args[2])) {
+        assert!(target.is_string(), "an array is only cast to a string type");
+        return Ok(
+            output_function_call(connection, value, &array)?.map_or(Value::Null, Value::build_text)
+        );
+    }
     let (Some(source), Some(target)) = (type_arg(&args[1]), type_arg(&args[2])) else {
         return Err(LimboError::InternalError(
             "pg_cast needs the names of two types".to_string(),
@@ -291,6 +567,22 @@ pub(crate) fn exec_pg_cast(connection: &Arc<Connection>, args: &[Register]) -> R
         return Ok(Value::Null);
     }
     convert(connection, value, source, target)
+}
+
+fn array_cast_arg(arg: &Register) -> Option<CastType> {
+    match arg.get_value() {
+        Value::Text(name) => arrays::array_type_of_name(name.as_str()),
+        _ => None,
+    }
+}
+
+fn array_type_arg(arg: &Register) -> Option<String> {
+    match arg.get_value() {
+        Value::Text(name) => {
+            arrays::split_array_name(name.as_str()).map(|_| name.as_str().to_string())
+        }
+        _ => None,
+    }
 }
 
 fn type_arg(arg: &Register) -> Option<CastType> {
@@ -306,7 +598,7 @@ fn type_arg(arg: &Register) -> Option<CastType> {
 fn needs_conversion(source: CastType, target: CastType) -> bool {
     !matches!(
         (source, target),
-        (Text, Timestamp | TimestampTz) | (Timestamp | TimestampTz, Timestamp | TimestampTz)
+        (Timestamp | TimestampTz, Timestamp | TimestampTz)
     )
 }
 
@@ -324,7 +616,7 @@ enum CastRule {
 /// 0A000. `place` says where the name of a type that is not registered is
 /// written.
 fn cast_rule(ty: &TypeRef, place: NamePlace) -> Result<CastRule> {
-    // FIXME(pg-catalog): pg_cast has rows for some arrays, but the engine casts every array by its own rules. Array types registered in pg_type, with typelem, let CASTS list them.
+    // FIXME(pg-catalog): pg_cast has no row for an array: PostgreSQL casts an array through the cast of its elements, or through `array_out` and `array_in` for a string type, which `arrays::plan` does for the types of `CASTS`. An array of an enum, a domain or another type the engine decides is cast by the engine, and so is a string read as an array. Array types registered in pg_type, with typelem, let this find the element cast.
     if ty.array_dimensions > 0 {
         return Ok(CastRule::Engine);
     }
@@ -332,8 +624,8 @@ fn cast_rule(ty: &TypeRef, place: NamePlace) -> Result<CastRule> {
         // FIXME(pg-catalog): The engine casts a type made by CREATE TYPE or CREATE DOMAIN by its own rules, where PostgreSQL casts a domain as its base type, and an enum, in an assignment or implicit context, only to or from the same enum and the string types. pg_type rows for these types, with typtype and typbasetype, let this lookup decide them.
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => return Ok(CastRule::Engine),
         TypeIdentity::Registered(type_def) => (
-            registered_cast_type(&type_def.name),
-            type_def.name.to_ascii_lowercase(),
+            registered_cast_type(type_def.stored_name()),
+            type_def.stored_name().to_ascii_lowercase(),
         ),
         TypeIdentity::Name(name) => {
             let name = name.to_ascii_lowercase();
@@ -369,18 +661,28 @@ fn registered_cast_type(name: &str) -> Option<CastType> {
         "regclass" => RegClass,
         "uuid" => Uuid,
         "name" => Name,
+        "text" => Text,
         "regtype" => RegType,
         "int2vector" => Int2Vector,
         "oidvector" => OidVector,
         "bytea" => Bytea,
+        "date" => Date,
+        "time" => Time,
         "timestamp" => Timestamp,
         "timestamptz" => TimestampTz,
+        "interval" => Interval,
         "json" => Json,
         "jsonb" => Jsonb,
-        // FIXME(pg-catalog): numeric is registered only with a type modifier. Without one it is REAL, which `is_lowered_type_name` leaves to the engine. A numeric type that needs no modifier lets every numeric go through CASTS.
+        "float4" => Float4,
+        "float8" => Float8,
+        "macaddr" => MacAddr,
+        "macaddr8" => MacAddr8,
+        "inet" => Inet,
+        "cidr" => Cidr,
         "numeric" => Numeric,
-        // FIXME(pg-catalog): varchar with a length is cast as text, and its length is checked when the value is stored. A pg_cast row for varchar, with the length coercion function, replaces this.
-        "varchar" => Text,
+        "varchar" => Varchar,
+        "bpchar" => BpChar,
+        "char" => Char,
         _ => return None,
     })
 }
@@ -398,7 +700,7 @@ enum NamePlace {
     Value,
 }
 
-/// FIXME(pg-catalog): This guesses a PostgreSQL type from the name of a type that is not registered. The translator lowers float4 and float8 to REAL and varchar without a length to TEXT, and core gives an expression the SQLite name of its type, so the same name is a different type in a different place. Once float4, float8 and text are registered types, as the integer types are, they are read by `registered_cast_type`, and this function and `NamePlace` go away.
+/// FIXME(pg-catalog): This guesses a PostgreSQL type from the name of a type that is not registered. Core gives an expression the SQLite name of its type, so the same name is a different type in a different place. Once text is a registered type, as the integer types and floats are, they are read by `registered_cast_type`, and this function and `NamePlace` go away.
 /// The type of `CASTS` that the lowercase name `name` of a type that is not
 /// registered stands for.
 fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
@@ -407,27 +709,20 @@ fn named_cast_type(name: &str, place: NamePlace) -> Option<CastType> {
         // FIXME(pg-catalog): An integer written in the statement and the result of a function have no registered type, and core types them INTEGER. They are read as int4, also when PostgreSQL types them bigint, so `count(*)::boolean` is accepted where PostgreSQL has no cast from bigint. The target type still checks its range. Result types from pg_proc, and a literal typed by its size, give the expression its real type.
         ("integer", Value) => Int4,
         ("bytea", _) => Bytea,
-        ("float4", _) => Float4,
-        ("float8", _) => Float8,
-        // FIXME(pg-catalog): A float4 column is REAL in the schema, so it is only checked for the range of float8, and a float4 expression is typed float8. A registered float4 type fixes both.
+        // FIXME(pg-catalog): A money column is REAL in the schema, and core names the result of a function that PostgreSQL types float8 or numeric REAL. Both are read as float8. Result types from pg_proc, and a registered money type, give them their real type.
         ("real", Column | Value) => Float8,
         // A decimal literal, which core types NUMERIC.
         ("numeric", Value) => Numeric,
-        // FIXME(pg-catalog): The translator lowers a CAST to varchar, char, json, jsonb, inet, cidr, macaddr and xml to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
+        // FIXME(pg-catalog): The translator lowers a CAST to xml, bit, varbit, tsvector and tsquery to a CAST to TEXT, so all of them are cast as text here. Registered types that keep their name in the CAST replace this.
         ("text", _) => Text,
         (_, Column | CastTarget | Value) => return None,
     })
 }
 
-/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: date and time first, then inet, cidr and the macaddr types. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
+/// FIXME(pg-catalog): These built-in types have no rows in `CASTS`, so the engine decides their casts by `Dialect::text_input_types_refuse_other_kinds` and `check_cast_from_text_input_type` of core, and by the CAST function of the type. A type moves from this list to `CASTS` when its pg_cast rows and their conversions are written: time first. bytea and the reg types other than regclass and regtype need a registered type first. The list is empty when every built-in type is in pg_type and pg_cast.
 /// The built-in types whose casts the engine decides.
 const ENGINE_RULE_TYPES: &[&str] = &[
-    "date",
     "time",
-    "inet",
-    "cidr",
-    "macaddr",
-    "macaddr8",
     "regproc",
     "regprocedure",
     "regoper",
@@ -439,7 +734,7 @@ const ENGINE_RULE_TYPES: &[&str] = &[
     "regcollation",
 ];
 
-/// FIXME(pg-catalog): These are SQLite type names that the translator writes for PostgreSQL types `named_cast_type` cannot tell apart: an INTEGER column is a reg type or an array of oids, a CAST to INTEGER is a cast to one of those or to a serial type, a CAST to REAL is a cast to numeric, decimal or money, and BLOB is bytea. The engine casts them as it did before. Registered numeric, bytea and reg types, whose names reach the cast, replace this.
+/// FIXME(pg-catalog): These are SQLite type names that the translator writes for PostgreSQL types `named_cast_type` cannot tell apart: an INTEGER column is a reg type or an array of oids, a CAST to INTEGER is a cast to one of those or to a serial type, a CAST to REAL is a cast to money, and BLOB is bytea. The engine casts them as it did before. Registered bytea and reg types, whose names reach the cast, replace this.
 /// Whether the lowercase `name`, written at `place`, is a SQLite type name
 /// that stands for a PostgreSQL type whose casts the engine decides.
 fn is_lowered_type_name(name: &str, place: NamePlace) -> bool {

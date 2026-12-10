@@ -129,9 +129,9 @@ struct LocalLockState {
 /// reclamation, because POSIX fcntl locks are per-process, not per-fd.
 #[derive(Debug)]
 struct ProcessLocalOwnershipState {
-    writer_owner: Option<SharedOwnerRecord>,
-    checkpoint_owner: Option<SharedOwnerRecord>,
-    reader_owners: Vec<Option<SharedOwnerRecord>>,
+    writer: ProcessLocalOwnerSlot,
+    checkpoint: ProcessLocalOwnerSlot,
+    readers: Vec<ProcessLocalOwnerSlot>,
     shared_snapshot_readers: HashMap<u64, SharedReadMarkRegistration>,
 }
 
@@ -146,82 +146,11 @@ impl ProcessLocalOwnershipState {
     /// `reader_slot_count` shared reader slots.
     fn new(reader_slot_count: u32) -> Self {
         Self {
-            writer_owner: None,
-            checkpoint_owner: None,
-            reader_owners: vec![None; reader_slot_count as usize],
+            writer: ProcessLocalOwnerSlot::default(),
+            checkpoint: ProcessLocalOwnerSlot::default(),
+            readers: vec![ProcessLocalOwnerSlot::default(); reader_slot_count as usize],
             shared_snapshot_readers: HashMap::default(),
         }
-    }
-
-    /// Record that one local connection now owns the process-local writer slot.
-    fn try_acquire_writer(&mut self, owner: SharedOwnerRecord) -> bool {
-        if self.writer_owner.is_some() {
-            return false;
-        }
-        self.writer_owner = Some(owner);
-        true
-    }
-
-    /// Release the process-local writer slot, asserting the recorded owner matches.
-    fn release_writer(&mut self, owner: SharedOwnerRecord) {
-        turso_assert!(
-            self.writer_owner == Some(owner),
-            "process-local writer released by non-owner"
-        );
-        self.writer_owner = None;
-    }
-
-    /// Return whether any sibling connection in this process currently owns the writer slot.
-    fn writer_active(&self) -> bool {
-        self.writer_owner.is_some()
-    }
-
-    /// Record that one local connection now owns the process-local checkpoint slot.
-    fn try_acquire_checkpoint(&mut self, owner: SharedOwnerRecord) -> bool {
-        if self.checkpoint_owner.is_some() {
-            return false;
-        }
-        self.checkpoint_owner = Some(owner);
-        true
-    }
-
-    /// Release the process-local checkpoint slot, asserting the recorded owner matches.
-    fn release_checkpoint(&mut self, owner: SharedOwnerRecord) {
-        turso_assert!(
-            self.checkpoint_owner == Some(owner),
-            "process-local checkpoint released by non-owner"
-        );
-        self.checkpoint_owner = None;
-    }
-
-    /// Return whether any sibling connection in this process currently owns the checkpoint slot.
-    fn checkpoint_active(&self) -> bool {
-        self.checkpoint_owner.is_some()
-    }
-
-    /// Mark one reader slot as owned by a same-process sibling connection.
-    fn try_register_reader(&mut self, slot_index: u32, owner: SharedOwnerRecord) -> bool {
-        let slot = &mut self.reader_owners[slot_index as usize];
-        if slot.is_some() {
-            return false;
-        }
-        *slot = Some(owner);
-        true
-    }
-
-    /// Clear same-process ownership for one reader slot.
-    fn unregister_reader(&mut self, slot_index: u32, owner: SharedOwnerRecord) {
-        let slot = &mut self.reader_owners[slot_index as usize];
-        turso_assert!(
-            *slot == Some(owner),
-            "process-local reader slot released by non-owner"
-        );
-        *slot = None;
-    }
-
-    /// Return the same-process owner recorded for one reader slot, if any.
-    fn reader_owner(&self, slot_index: u32) -> Option<SharedOwnerRecord> {
-        self.reader_owners[slot_index as usize]
     }
 
     /// Return the published shared-snapshot registration for `max_frame`, if any.
@@ -277,6 +206,37 @@ impl ProcessLocalOwnershipState {
         }
         self.shared_snapshot_readers.remove(&slot.max_frame);
         true
+    }
+}
+
+/// The connection of this process that owns one writer, checkpoint or reader
+/// slot, if any.
+#[derive(Debug, Clone, Default)]
+struct ProcessLocalOwnerSlot(Option<SharedOwnerRecord>);
+
+impl ProcessLocalOwnerSlot {
+    /// Record that `owner` owns this slot. Returns false if the slot already
+    /// has an owner.
+    fn try_acquire(&mut self, owner: SharedOwnerRecord) -> bool {
+        if self.0.is_some() {
+            return false;
+        }
+        self.0 = Some(owner);
+        true
+    }
+
+    /// Release this slot. Asserts that `owner` owns it.
+    fn release(&mut self, owner: SharedOwnerRecord) {
+        turso_assert!(
+            self.0 == Some(owner),
+            "process-local owner slot released by non-owner"
+        );
+        self.0 = None;
+    }
+
+    /// Return the connection of this process that owns this slot, if any.
+    fn owner(&self) -> Option<SharedOwnerRecord> {
+        self.0
     }
 }
 
@@ -837,7 +797,7 @@ impl MappedSharedWalCoordination {
         #[cfg(test)]
         if let Some(entry) = opens.get_mut(&canonical_path) {
             turso_assert!(
-                entry.ownership.lock().reader_owners.len() == reader_slot_count as usize,
+                entry.ownership.lock().readers.len() == reader_slot_count as usize,
                 "process-local coordination slot count mismatch"
             );
             entry.open_count += 1;
@@ -1139,8 +1099,8 @@ impl MappedSharedWalCoordination {
                     Ordering::Acquire,
                 );
                 self.with_process_local_ownership(|entry| {
-                    if entry.writer_owner == Some(self.owner_record) {
-                        entry.writer_owner = None;
+                    if entry.writer.owner() == Some(self.owner_record) {
+                        entry.writer.release(self.owner_record);
                     }
                 });
             }
@@ -1165,8 +1125,8 @@ impl MappedSharedWalCoordination {
                     Ordering::Acquire,
                 );
                 self.with_process_local_ownership(|entry| {
-                    if entry.checkpoint_owner == Some(self.owner_record) {
-                        entry.checkpoint_owner = None;
+                    if entry.checkpoint.owner() == Some(self.owner_record) {
+                        entry.checkpoint.release(self.owner_record);
                     }
                 });
             }
@@ -1188,8 +1148,8 @@ impl MappedSharedWalCoordination {
                     Ordering::Acquire,
                 );
                 self.with_process_local_ownership(|entry| {
-                    if entry.reader_owner(slot_index_u32) == Some(self.owner_record) {
-                        entry.reader_owners[slot_index] = None;
+                    if entry.readers[slot_index].owner() == Some(self.owner_record) {
+                        entry.readers[slot_index].release(self.owner_record);
                     }
                 });
             }
@@ -1329,7 +1289,9 @@ impl MappedSharedWalCoordination {
             if local.reader_locks[slot_index as usize] > 0 {
                 continue;
             }
-            if !self.uses_linux_ofd_locking() && process_local.reader_owner(slot_index).is_some() {
+            if !self.uses_linux_ofd_locking()
+                && process_local.readers[slot_index as usize].owner().is_some()
+            {
                 continue;
             }
             let offset = Self::process_lock_offset_for_reader(slot_index);
@@ -1667,7 +1629,9 @@ impl MappedSharedWalCoordination {
     /// Try to reclaim a reader slot whose lock byte is no longer held.
     /// Returns true if the slot was successfully reclaimed.
     fn try_reclaim_dead_reader_owner(&self, slot_index: u32, owner: SharedOwnerRecord) -> bool {
-        if self.with_process_local_ownership(|entry| entry.reader_owner(slot_index).is_some()) {
+        if self.with_process_local_ownership(|entry| {
+            entry.readers[slot_index as usize].owner().is_some()
+        }) {
             return false;
         }
         if !self.uses_linux_ofd_locking() {
@@ -1746,11 +1710,11 @@ impl MappedSharedWalCoordination {
                 return false;
             }
         } else {
-            if !self.with_process_local_ownership(|entry| entry.try_acquire_writer(owner)) {
+            if !self.with_process_local_ownership(|entry| entry.writer.try_acquire(owner)) {
                 return false;
             }
             if !self.try_acquire_supplemental_byte_lock(WRITER_LOCK_OFFSET) {
-                self.with_process_local_ownership(|entry| entry.release_writer(owner));
+                self.with_process_local_ownership(|entry| entry.writer.release(owner));
                 return false;
             }
             self.header()
@@ -1791,7 +1755,7 @@ impl MappedSharedWalCoordination {
             self.header()
                 .writer_owner
                 .store(UNOWNED_LOCK, Ordering::Release);
-            self.with_process_local_ownership(|entry| entry.release_writer(owner));
+            self.with_process_local_ownership(|entry| entry.writer.release(owner));
         }
         local.writer_lock_held = false;
     }
@@ -1832,7 +1796,7 @@ impl MappedSharedWalCoordination {
                 || self.byte_lock_is_held(CHECKPOINT_LOCK_OFFSET, checkpoint_held);
         }
         if self.with_process_local_ownership(|entry| {
-            entry.writer_active() || entry.checkpoint_active()
+            entry.writer.owner().is_some() || entry.checkpoint.owner().is_some()
         }) {
             return true;
         }
@@ -1846,7 +1810,7 @@ impl MappedSharedWalCoordination {
         if self.uses_linux_ofd_locking() {
             return self.byte_lock_is_held(CHECKPOINT_LOCK_OFFSET, checkpoint_held);
         }
-        if self.with_process_local_ownership(|entry| entry.checkpoint_active()) {
+        if self.with_process_local_ownership(|entry| entry.checkpoint.owner().is_some()) {
             return true;
         }
         self.byte_lock_is_held(CHECKPOINT_LOCK_OFFSET, false)
@@ -1873,11 +1837,11 @@ impl MappedSharedWalCoordination {
                 return false;
             }
         } else {
-            if !self.with_process_local_ownership(|entry| entry.try_acquire_checkpoint(owner)) {
+            if !self.with_process_local_ownership(|entry| entry.checkpoint.try_acquire(owner)) {
                 return false;
             }
             if !self.try_acquire_supplemental_byte_lock(CHECKPOINT_LOCK_OFFSET) {
-                self.with_process_local_ownership(|entry| entry.release_checkpoint(owner));
+                self.with_process_local_ownership(|entry| entry.checkpoint.release(owner));
                 return false;
             }
             self.header()
@@ -1921,7 +1885,7 @@ impl MappedSharedWalCoordination {
             self.header()
                 .checkpoint_owner
                 .store(UNOWNED_LOCK, Ordering::Release);
-            self.with_process_local_ownership(|entry| entry.release_checkpoint(owner));
+            self.with_process_local_ownership(|entry| entry.checkpoint.release(owner));
         }
         local.checkpoint_lock_held = false;
     }
@@ -2007,7 +1971,7 @@ impl MappedSharedWalCoordination {
                     continue;
                 }
                 if !self.uses_linux_ofd_locking()
-                    && process_local.reader_owner(slot_index).is_some()
+                    && process_local.readers[slot_index as usize].owner().is_some()
                 {
                     continue;
                 }
@@ -2052,13 +2016,13 @@ impl MappedSharedWalCoordination {
                                     }
                                 }
                             } else {
-                                if !process_local.try_register_reader(slot_index, owner) {
+                                if !process_local.readers[slot_index as usize].try_acquire(owner) {
                                     word.fetch_or(mask, Ordering::Release);
                                     break;
                                 }
                                 let offset = Self::process_lock_offset_for_reader(slot_index);
                                 if !self.try_acquire_supplemental_byte_lock(offset) {
-                                    process_local.unregister_reader(slot_index, owner);
+                                    process_local.readers[slot_index as usize].release(owner);
                                     word.fetch_or(mask, Ordering::Release);
                                     break;
                                 }
@@ -2183,7 +2147,7 @@ impl MappedSharedWalCoordination {
                 slot.owner,
             );
             self.with_process_local_ownership(|entry| {
-                entry.unregister_reader(slot.slot_index, slot.owner)
+                entry.readers[slot.slot_index as usize].release(slot.owner)
             });
         }
         let word_idx = (slot.slot_index >> 6) as usize;
@@ -2260,9 +2224,8 @@ impl MappedSharedWalCoordination {
                     if frame == UNUSED_READER_FRAME {
                         return None;
                     }
-                    let local_owner = self.with_process_local_ownership(|entry| {
-                        entry.reader_owner(slot_index as u32)
-                    });
+                    let local_owner = self
+                        .with_process_local_ownership(|entry| entry.readers[slot_index].owner());
                     if local_owner.is_some() {
                         return Some(frame);
                     }
@@ -3281,20 +3244,20 @@ mod tests {
         let owner_b = SharedOwnerRecord::new(11, 2);
         let mut state = ProcessLocalOwnershipState::new(64);
 
-        assert!(state.try_acquire_writer(owner_a));
-        assert!(!state.try_acquire_writer(owner_b));
-        state.release_writer(owner_a);
-        assert!(state.try_acquire_writer(owner_b));
-        state.release_writer(owner_b);
+        assert!(state.writer.try_acquire(owner_a));
+        assert!(!state.writer.try_acquire(owner_b));
+        state.writer.release(owner_a);
+        assert!(state.writer.try_acquire(owner_b));
+        state.writer.release(owner_b);
 
-        assert!(state.try_acquire_checkpoint(owner_a));
-        assert!(!state.try_acquire_checkpoint(owner_b));
-        state.release_checkpoint(owner_a);
-        assert!(state.try_register_reader(7, owner_a));
-        assert!(!state.try_register_reader(7, owner_b));
-        assert_eq!(state.reader_owner(7), Some(owner_a));
-        state.unregister_reader(7, owner_a);
-        assert_eq!(state.reader_owner(7), None);
+        assert!(state.checkpoint.try_acquire(owner_a));
+        assert!(!state.checkpoint.try_acquire(owner_b));
+        state.checkpoint.release(owner_a);
+        assert!(state.readers[7].try_acquire(owner_a));
+        assert!(!state.readers[7].try_acquire(owner_b));
+        assert_eq!(state.readers[7].owner(), Some(owner_a));
+        state.readers[7].release(owner_a);
+        assert_eq!(state.readers[7].owner(), None);
     }
 
     #[test]

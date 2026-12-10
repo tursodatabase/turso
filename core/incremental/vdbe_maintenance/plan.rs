@@ -10,7 +10,7 @@ use crate::schema::BTreeTable;
 use crate::sync::Arc;
 use crate::translate::collate::{first_collation, CollationSeq};
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::{expr_contains_nondeterministic_scalar_function, WalkControl};
+use crate::translate::expr::{expr_is_nondeterministic, WalkControl};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::new_program_builder;
 use crate::translate::optimizer::optimize_plan;
@@ -18,7 +18,7 @@ use crate::translate::optimizer::unnest::rewrite_correlated_subqueries;
 use crate::translate::plan::{
     Aggregate, JoinType, Plan, QueryDestination, SelectPlan, SubqueryState, TableReferences,
 };
-use crate::translate::planner::resolve_window_and_aggregate_functions;
+use crate::translate::planner::add_aggregate;
 use crate::translate::select::prepare_select_plan;
 use crate::util::walk_expr_with_subqueries;
 use crate::vdbe::affinity::Affinity;
@@ -93,7 +93,7 @@ fn validate_stream_expr(
                     return Ok(WalkControl::SkipChildren);
                 }
             }
-            ast::Expr::Variable(_) => {
+            ast::Expr::Parameter(_) => {
                 return Err(LimboError::ParseError(
                     "materialized views with bound parameters are not supported".to_string(),
                 ));
@@ -131,7 +131,7 @@ fn validate_stream_expr(
 /// Reject collected aggregates the maintenance codegen cannot invert.
 ///
 /// Aggregate recognition and deduplication use the planner's own collector
-/// ([`resolve_window_and_aggregate_functions`]); this is only the IVM gate on
+/// ([`add_aggregate`]); this is only the IVM gate on
 /// top of it.
 fn validate_supported_aggregate(agg: &Aggregate) -> Result<()> {
     if !agg.order_by().is_empty() {
@@ -222,6 +222,7 @@ fn synthesized_derived_table(
     columns: crate::alloc::Vec<crate::schema::Column>,
 ) -> BTreeTable {
     BTreeTable::new(
+        crate::schema::ident::SqliteIdentRules::get(),
         0,
         name.to_string(),
         crate::alloc::vec![],
@@ -623,9 +624,10 @@ fn hidden_count_aggregate(resolver: &Resolver) -> Result<Vec<Aggregate>> {
             filter_clause: None,
             over_clause: None,
         },
+        schema_expr: Default::default(),
     };
     let mut aggregates = Vec::new();
-    resolve_window_and_aggregate_functions(&count_star, resolver, &mut aggregates, None, &mut [])?;
+    add_aggregate(&mut aggregates, &count_star, resolver)?;
     Ok(aggregates)
 }
 
@@ -995,6 +997,7 @@ pub(crate) fn plan_view(
         new_program_builder(connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new_for_subprogram(
                 QueryMode::Normal,
+                resolver.schema().ident_rules(),
                 None,
                 ProgramBuilderOpts::new(8, 32, 8),
                 connection.mvcc_enabled(),
@@ -1005,8 +1008,6 @@ pub(crate) fn plan_view(
         select.clone(),
         resolver,
         &mut planner_program,
-        &[],
-        None,
         QueryDestination::ResultRows,
         connection,
     )?;
@@ -1352,24 +1353,17 @@ fn validate_planned_node(
 }
 
 /// Whether `expr` can give a different value in a later statement than it gave
-/// when a row was added to the view: a non-deterministic function, or
-/// `CURRENT_DATE`, `CURRENT_TIME` or `CURRENT_TIMESTAMP`. Those literals are
-/// fixed within one statement, so the shared helper treats them as
-/// deterministic, but a view keeps its rows across statements.
+/// when a row was added to the view: a non-deterministic function,
+/// `CURRENT_DATE`, `CURRENT_TIME`, `CURRENT_TIMESTAMP` or a keyword of the dialect.
+/// Those literals are fixed within one statement, so the shared helper
+/// treats them as deterministic, but a view keeps its rows across statements.
 fn changes_between_statements(expr: &ast::Expr, resolver: &Resolver) -> Result<bool> {
-    if expr_contains_nondeterministic_scalar_function(expr, resolver)? {
+    if expr_is_nondeterministic(expr, resolver)? {
         return Ok(true);
     }
     let mut found = false;
     crate::util::walk_expr_with_subqueries(expr, &mut |node| -> Result<WalkControl> {
-        if matches!(
-            node,
-            ast::Expr::Literal(
-                ast::Literal::CurrentDate
-                    | ast::Literal::CurrentTime
-                    | ast::Literal::CurrentTimestamp
-            )
-        ) {
+        if matches!(node, ast::Expr::Literal(literal) if literal.varies_between_statements()) {
             found = true;
         }
         Ok(WalkControl::Continue)
@@ -2026,6 +2020,7 @@ mod tests {
 
     fn test_table() -> Arc<BTreeTable> {
         Arc::new(BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             1,
             "t".to_string(),
             crate::alloc::vec![],
@@ -2054,6 +2049,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 
@@ -2073,6 +2069,7 @@ mod tests {
                 filter_clause: None,
                 over_clause: None,
             },
+            schema_expr: Default::default(),
         }
     }
 

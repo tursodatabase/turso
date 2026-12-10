@@ -8,16 +8,27 @@ use super::value::{Decimal, Sign, StoredNumeric};
 use crate::{Numeric, ValueRef};
 
 pub fn numeric_compare(left: ValueRef, right: ValueRef) -> Ordering {
-    NumericSortKey::of(left).cmp(&NumericSortKey::of(right))
+    NumericSortKey::of(left, false).cmp(&NumericSortKey::of(right, false))
 }
 
 /// [numeric_compare] for the two sides of a comparison operator, such as
-/// `n = 'abc'`. A text that is not a number, or a blob that is not a stored
-/// numeric, is an error.
+/// `n = 'abc'`. A text may be `NaN` or an infinity. A text that is not a
+/// number, or a blob that is not a stored numeric, is an error.
 pub fn numeric_compare_operands(left: ValueRef, right: ValueRef) -> crate::Result<Ordering> {
-    let (left, right) = (NumericSortKey::of(left), NumericSortKey::of(right));
-    left.check_is_number()?;
-    right.check_is_number()?;
+    compare_operands(left, right, true)
+}
+
+fn compare_operands(
+    left: ValueRef,
+    right: ValueRef,
+    special_values: bool,
+) -> crate::Result<Ordering> {
+    let (left, right) = (
+        NumericSortKey::of(left, special_values),
+        NumericSortKey::of(right, special_values),
+    );
+    left.check_is_number(special_values)?;
+    right.check_is_number(special_values)?;
     Ok(left.cmp(&right))
 }
 
@@ -31,7 +42,7 @@ pub fn numeric_check_stored(value: ValueRef) -> crate::Result<()> {
 
 /// Hashes `value` so that values `numeric_compare` finds equal hash alike.
 pub fn numeric_hash<H: Hasher>(value: ValueRef, state: &mut H) {
-    let key = NumericSortKey::of(value);
+    let key = NumericSortKey::of(value, false);
     key.rank().hash(state);
     match &key {
         NumericSortKey::Null => {}
@@ -56,7 +67,7 @@ enum NumericSortKey<'a> {
 }
 
 impl<'a> NumericSortKey<'a> {
-    fn of(value: ValueRef<'a>) -> Self {
+    fn of(value: ValueRef<'a>, special_values: bool) -> Self {
         match value {
             ValueRef::Null => Self::Null,
             ValueRef::Numeric(Numeric::Integer(i)) => {
@@ -64,7 +75,9 @@ impl<'a> NumericSortKey<'a> {
             }
             ValueRef::Numeric(Numeric::Float(f)) => {
                 let real = f64::from(f);
-                let number = if real == f64::INFINITY {
+                let number = if real.is_nan() {
+                    Decimal::special(Sign::NaN)
+                } else if real == f64::INFINITY {
                     Decimal::special(Sign::PositiveInfinity)
                 } else if real == f64::NEG_INFINITY {
                     Decimal::special(Sign::NegativeInfinity)
@@ -75,7 +88,7 @@ impl<'a> NumericSortKey<'a> {
             }
             ValueRef::Text(text) => {
                 let text = text.as_str();
-                match text.parse::<Decimal>() {
+                match Decimal::parse(text, special_values) {
                     Ok(number) => Self::Converted(Converted::of(&number)),
                     Err(_) => Self::Text(text),
                 }
@@ -88,10 +101,10 @@ impl<'a> NumericSortKey<'a> {
     }
 
     /// The error reading the value as a numeric gives, if it is not one.
-    fn check_is_number(&self) -> crate::Result<()> {
+    fn check_is_number(&self, special_values: bool) -> crate::Result<()> {
         match self {
             Self::Text(text) => {
-                text.parse::<Decimal>()?;
+                Decimal::parse(text, special_values)?;
                 unreachable!("a text that reads as a numeric is a number")
             }
             Self::Blob(blob) => {
@@ -303,10 +316,7 @@ mod tests {
         assert_eq!(compare(&Value::from_text("1.0")), Ok(Ordering::Equal));
         assert_eq!(compare(&Value::from_f64(f64::INFINITY)), Ok(Ordering::Less));
         assert_eq!(compare(&stored("NaN")), Ok(Ordering::Less));
-        assert_eq!(
-            compare(&Value::from_text("NaN")),
-            Err("invalid input syntax for type numeric: \"NaN\"".to_string())
-        );
+        assert_eq!(compare(&Value::from_text("NaN")), Ok(Ordering::Less));
         assert_eq!(compare(&Value::Null), Ok(Ordering::Greater));
         assert_eq!(
             compare(&Value::from_text("abc")),

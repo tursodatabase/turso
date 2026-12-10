@@ -234,6 +234,7 @@ test grant-select-on-catalog-tables {
     CREATE ROLE gs_catalog_reader;
     CREATE TABLE gs_catalog_docs (id INT);
     GRANT SELECT ON pg_catalog.pg_class, pg_namespace, pg_catalog.pg_roles TO gs_catalog_reader;
+    GRANT SELECT ON pg_description, pg_enum, pg_catalog.pg_init_privs TO gs_catalog_reader;
     SET ROLE gs_catalog_reader;
     SELECT relname FROM pg_catalog.pg_class WHERE relname = 'gs_catalog_docs';
 }
