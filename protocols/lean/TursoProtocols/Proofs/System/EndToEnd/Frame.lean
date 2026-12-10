@@ -137,15 +137,42 @@ theorem NormIf.congr {s s' : Sys} {B g P X W} (h : NormIf s B g P X W)
   · rfl
   · rw [hsf h'] at hs; exact absurd hs (by decide)
 
+theorem Run.congr {s s' : Sys} {i tx Q L X0} (h : Run s i tx Q L X0)
+    (hsv : (s'.conn i).svp = (s.conn i).svp) (hgn : s'.gen = s.gen) (hm : mf s' = mf s)
+    (hlen : s.wal.length ≤ s'.wal.length) : Run s' i tx Q L X0 := by
+  rcases h with ⟨a, b, c, d⟩ | ⟨m, a, b, c, d, e, f, k⟩
+  · exact .inl ⟨hsv.trans a, b, c.trans hm.symm, d⟩
+  · exact .inr ⟨m, by rw [hsv, hgn]; exact a, b, by rw [hm]; exact c, le_trans d hlen, e, f, k⟩
+
+theorem Run.nc0 {s : Sys} {i tx Q L X0} (h : Run s i tx Q L X0) : ∀ x ∈ X0, x.2.2 = false := by
+  rcases h with ⟨-, -, -, rfl⟩ | ⟨-, -, -, -, -, -, rfl, -⟩
+  · simp
+  · exact seg_nocommit _ _
+
+theorem Run.nc {s : Sys} {i tx Q L X0} (h : Run s i tx Q L X0) :
+    ∀ x ∈ X0 ++ seg Q tx.id false, x.2.2 = false := fun x hx =>
+  (List.mem_append.1 hx).elim (h.nc0 x) (seg_nocommit _ _ x)
+
 theorem WSt.congr {s s' : Sys} {B g P i tx sp c b} (h : WSt s B g P i tx sp c b)
     (hl : lmx s' i = lmx s i) (hm : mf s' = mf s) (hw : List.Forall₂ SameF s.wal s'.wal)
     (hd : allDur s → allDur s')
-    (hwr : s'.written = s.written) (hsf : s.syncFailed = true → s'.syncFailed = true) :
+    (hwr : s'.written = s.written) (hsf : s.syncFailed = true → s'.syncFailed = true)
+    (hsv : (s'.conn i).svp = (s.conn i).svp) (hgn : s'.gen = s.gen) :
     WSt s' B g P i tx sp c b := by
   have hlen : s'.wal.length = s.wal.length := hw.length_eq.symm
   have hN : ∀ {X W}, Norm s B g P X W → Norm s' B g P X W := fun h => h.congr hw hwr
   have hNI : ∀ {X W}, NormIf s B g P X W → NormIf s' B g P X W := fun h => h.congr hw hwr hsf
-  cases h <;> constructor <;> first | assumption | exact hN ‹_› | exact hNI ‹_› | exact hd ‹_› | exact hsf ‹_› | (simp only [hl, hm, hlen]; assumption)
+  have hR : ∀ {Q L X0}, Run s i tx Q L X0 → Run s' i tx Q L X0 := fun h => h.congr hsv hgn hm hlen.ge
+  cases h with
+  | s1 a b c d => exact .s1 a (hl.trans b) (hNI c) (hR d)
+  | s2 a b c d => exact .s2 a (hl.trans b) (hNI c) (hR d)
+  | s3 a b c d => exact .s3 a (hl.trans b) (hNI c) (hR d)
+  | s4 a b c d => exact .s4 a (hl.trans b) (hNI c) (hR d)
+  | s5 r a b c d e f => exact .s5 r a (hl.trans b) c (by rw [hlen]; exact d) (hNI e) (hR f)
+  | s6 r a b c d e f => exact .s6 r a (hl.trans b) c (by rw [hlen]; exact d) (hNI e) (hR f)
+  | s7 r a b c d e => exact .s7 r a (hl.trans b) (by rw [hlen]; exact c) (hNI d) (hR e)
+  | s8 r a b c d e => exact .s8 r a (hl.trans b) (by rw [hlen]; exact c) (hNI d) (hR e)
+  | _ => constructor <;> first | assumption | exact hN ‹_› | exact hNI ‹_› | exact hd ‹_› | exact hsf ‹_› | (simp only [hl, hm, hlen]; assumption)
 
 theorem RetOk.congr {B P B' P' : List Tx} {ret} (h : RetOk B P ret)
     (hP : ∀ t ∈ B ++ P, t ∈ B' ++ P') : RetOk B' P' ret := by
@@ -222,11 +249,11 @@ theorem G_frame {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P)
   cases s; cases s'
   simp only [Sys.mk.injEq] at h
   obtain ⟨rfl, rfl, rfl, rfl, -, -, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, -, -, rfl, rfl,
-    rfl, rfl, -, -⟩ := h
+    rfl, rfl, -, -, rfl⟩ := h
   exact { hG with
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id⟩
+      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id rfl rfl⟩
     guard := hG.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl }
 
 theorem mem_take_mono {α} {l : List α} {a b : Nat} {x : α} (h : a ≤ b) (hx : x ∈ l.take a) :
@@ -297,7 +324,7 @@ theorem G_upd {sc z} {s : Sys} {B g P} {i : Nat} {f : Conn → Conn} (hG : G sc 
   · intro w hw'
     have hwi : w ≠ i := by rintro rfl; exact hw hw'
     obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-    refine ⟨hl ▸ a, tx, sp, c, b, by rw [hc w hwi]; exact h1, h2, h3.congr ?_ rfl (sameF_refl _) id rfl id⟩
+    refine ⟨hl ▸ a, tx, sp, c, b, by rw [hc w hwi]; exact h1, h2, h3.congr ?_ rfl (sameF_refl _) id rfl id (by show (Sys.conn _ w).svp = _; rw [hc w hwi]) rfl⟩
     show (Sys.conn _ w).localMax.val = _
     rw [hc w hwi]
   · intro j hj hwj

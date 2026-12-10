@@ -81,7 +81,7 @@ theorem G_ckDb {sc z} {s : Sys} {B g P} {i : Nat} {k : CkSh} {f : Conn → Conn}
   · intro w hw'
     have hwi : w ≠ i := by rintro rfl; exact hw hw'
     obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-    refine ⟨hl ▸ a, tx, sp, c, b, by rw [hc w hwi]; exact h1, h2, h3.congr ?_ rfl (sameF_refl _) id rfl id⟩
+    refine ⟨hl ▸ a, tx, sp, c, b, by rw [hc w hwi]; exact h1, h2, h3.congr ?_ rfl (sameF_refl _) id rfl id (by show (Sys.conn _ w).svp = _; rw [hc w hwi]) rfl⟩
     show (Sys.conn _ w).localMax.val = _
     rw [hc w hwi]
   · intro j hj hwj
@@ -367,7 +367,7 @@ theorem G_bf {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
       vlen := by show List.length (List.foldl _ _ _) = _; rw [foldl_set_length]; exact hG.vlen
       wtr := fun w hw' => by
         obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-        exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id⟩
+        exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id rfl rfl⟩
       guard := hG.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl
       db := ⟨k, c.max_frame.val, d1, le_trans d2 (b6 hph), b4, hpp, fun _ _ _ => hm5, fun n hn => by
         by_cases hni : n = i
@@ -417,7 +417,7 @@ theorem G_sync {sc z} {s : Sys} {B g P} {i c ret} {c' : WalCkptCore} (hG : G sc 
     idle := fun h => (hG1.idle h).congr (sameF_refl _) rfl id
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG1.wtr w hw'
-      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id⟩
+      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id rfl rfl⟩
     guard := hG1.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl
     ops := hG.ops.push hown rfl (length_upd _ _ _) hi rfl
       (fun j hj => congrArg Conn.job (conn_upd_ne s i j _ hj)) rfl
@@ -1018,7 +1018,7 @@ theorem G_pckDb {sc z} {s : Sys} {B g P} {i c c' ret} (hG : G sc z s B g P)
   · intro w hw'
     have hwi : w ≠ i := by rintro rfl; exact hw hw'
     obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-    refine ⟨hl ▸ a, tx, sp, c, b, by rw [hc w hwi]; exact h1, h2, h3.congr ?_ rfl (sameF_refl _) id rfl id⟩
+    refine ⟨hl ▸ a, tx, sp, c, b, by rw [hc w hwi]; exact h1, h2, h3.congr ?_ rfl (sameF_refl _) id rfl id (by show (Sys.conn _ w).svp = _; rw [hc w hwi]) rfl⟩
     show (Sys.conn _ w).localMax.val = _
     rw [hc w hwi]
   · intro n hn hwn

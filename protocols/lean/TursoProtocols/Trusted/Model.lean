@@ -456,9 +456,10 @@ def beginTx (s : Sys) (i : Nat) (tx : Tx) : Sys :=
   let sv := tx.spill.isEmpty && !tx.undone.isEmpty
   let cfg := if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg
   let job := Job.core tx (!(tx.spill.isEmpty && tx.undone.isEmpty)) (newCore cfg) false
-  let s := s.updConn i fun k => { k with localMax := s.maxFrame, job }
-  let s := s.updConn i fun k => { k with svp := if sv then some (savepointPos s k) else none }
-  { s with writer := some i }
+  let pos := fun k : Conn => savepointPos s { k with localMax := s.maxFrame }
+  let s' := s.updConn i fun k =>
+    { k with localMax := s.maxFrame, job := job, svp := if sv then some (pos k) else none }
+  { s' with writer := some i }
 
 /-- The modes of a standalone checkpoint. -/
 def ckModes : List CkptMode := [.Passive none, .Full, .Restart, .Truncate none]

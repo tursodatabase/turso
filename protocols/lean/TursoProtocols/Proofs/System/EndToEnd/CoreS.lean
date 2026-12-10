@@ -288,7 +288,7 @@ theorem G_ack {sc z} {s : Sys} {B g P} {i a} (hG : G sc z s B g P) (ha : a ∈ i
       · rw [List.mem_singleton.1 h]; exact ha
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id⟩
+      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id rfl rfl⟩
     guard := hG.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl }
 
 /-- One step of a commit core that does not hold the write lock keeps `G`. -/
