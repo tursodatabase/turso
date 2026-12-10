@@ -486,6 +486,8 @@ struct RowArena {
     spans: Vec<RowSpan>,
     /// The sum of the capacities of `chunks`.
     chunk_bytes: usize,
+    /// The sum of the lengths of the rows.
+    row_bytes: usize,
     /// The index of the chunk that the next rows go to, if any.
     open_chunk: Option<usize>,
 }
@@ -496,6 +498,7 @@ impl Default for RowArena {
             chunks: vec![],
             spans: vec![],
             chunk_bytes: 0,
+            row_bytes: 0,
             open_chunk: None,
         }
     }
@@ -576,6 +579,7 @@ impl RowArena {
             chunks,
             spans: Vec::try_with_capacity_ext(num_entries)?,
             chunk_bytes,
+            row_bytes: 0,
             open_chunk,
         })
     }
@@ -649,6 +653,7 @@ impl RowArena {
         }
         append_row(&mut self.chunks[chunk_index], len, write);
         self.spans.push(span);
+        self.row_bytes += len;
         Ok(self.mem_used() - mem_before)
     }
 
@@ -790,17 +795,9 @@ impl RowArena {
             + self.spans.capacity() * std::mem::size_of::<RowSpan>()
     }
 
-    /// Whether the rows take at least `min_bytes` bytes, for a `min_bytes` of
-    /// at most [ROW_INITIAL_CHUNK_BYTES]. A second chunk is added only for a
-    /// long row or for rows that do not fit in a first chunk, so the rows of two
-    /// chunks do.
+    /// Whether the rows take at least `min_bytes` bytes.
     fn holds_at_least(&self, min_bytes: usize) -> bool {
-        turso_debug_assert!(min_bytes <= ROW_INITIAL_CHUNK_BYTES);
-        match self.chunks.as_slice() {
-            [] => false,
-            [chunk] => chunk.len() >= min_bytes,
-            _ => true,
-        }
+        self.row_bytes >= min_bytes
     }
 
     #[inline]
@@ -841,6 +838,7 @@ impl RowArena {
             self.open_chunk = Some(0);
         }
         self.chunk_bytes = self.chunks.first().map_or(0, Vec::capacity);
+        self.row_bytes = 0;
         if self.spans.capacity() > 4 * self.spans.len().max(ROW_INITIAL_SPANS_CAP) {
             self.spans = vec![];
         } else {
@@ -1195,7 +1193,8 @@ struct SpillState {
     /// The sum of [Self::buffer_mem] over all buffers. It is kept up to date, so
     /// that an insert over the budget does not add it up over all partitions.
     buffers_mem: usize,
-    /// The bytes of the rows in all buffers.
+    /// The sum of the row bytes of all buffers. It is kept up to date for the
+    /// same reason as `buffers_mem`.
     buffered_row_bytes: usize,
     /// Spilled partitions metadata, tracks what's on disk
     partitions: Vec<SpilledPartition>,
@@ -1399,18 +1398,15 @@ impl SpillState {
             if rows.is_empty() {
                 continue;
             }
-            let mut row_bytes = 0;
-            let mut partition_size = 0;
+            let mut partition_size = rows.row_bytes;
             for position in 0..rows.len() {
-                let row_len = rows.row_bytes(position).len();
-                row_bytes += row_len;
-                partition_size += varint_len(row_len as u64) + row_len;
+                partition_size += varint_len(rows.row_bytes(position).len() as u64);
             }
             metas.try_push(PartitionMeta {
                 idx: partition_idx,
                 num_entries: rows.len(),
                 data_size: partition_size,
-                row_bytes,
+                row_bytes: rows.row_bytes,
                 mem_freed: self.buffer_mem(partition_idx),
             })?;
             total_size += partition_size;
@@ -1505,9 +1501,7 @@ impl SpillState {
 /// and a separate temp file.
 struct ProbeSpillState {
     spill: SpillState,
-    /// Current memory used by probe buffers.
-    mem_used: usize,
-    /// Memory budget for probe-side buffers.
+    /// Memory budget for probe-side buffers, which `spill.buffers_mem` counts.
     mem_budget: usize,
 }
 
@@ -2175,13 +2169,11 @@ impl HashTable {
         let rows = std::mem::take(&mut self.rows);
         let spill_state = self.spill_state.as_mut().expect("spill state must exist");
         let partitioning = spill_state.partitioning;
-        let mut row_bytes = 0;
+        spill_state.buffered_row_bytes = rows.row_bytes;
         rows.drain(|hash, bytes| {
             spill_state.partition_buffers[partitioning.index(hash)].push_stored(bytes)?;
-            row_bytes += bytes.len();
             Ok(())
         })?;
-        spill_state.buffered_row_bytes = row_bytes;
         spill_state.buffers_mem = (0..partitioning.count)
             .map(|partition_idx| spill_state.buffer_mem(partition_idx))
             .sum();
@@ -2254,8 +2246,14 @@ impl HashTable {
             buffers_mem
                 == (0..partition_count)
                     .map(|partition_idx| spill_state.buffer_mem(partition_idx))
-                    .sum::<usize>(),
-            "the running total of the buffer memory is up to date"
+                    .sum::<usize>()
+                && spill_state.buffered_row_bytes
+                    == spill_state
+                        .partition_buffers
+                        .iter()
+                        .map(|rows| rows.row_bytes)
+                        .sum::<usize>(),
+            "the running totals of the buffers are up to date"
         );
         turso_assert!(
             self.mem_used >= buffers_mem,
@@ -2320,9 +2318,7 @@ impl HashTable {
         // built here with the buffer.
         spill_state.buffers_mem -= spill_state.buffer_mem(partition_idx);
         let rows = std::mem::take(&mut spill_state.partition_buffers[partition_idx]);
-        spill_state.buffered_row_bytes -= (0..rows.len())
-            .map(|position| rows.row_bytes(position).len())
-            .sum::<usize>();
+        spill_state.buffered_row_bytes -= rows.row_bytes;
         let mut partition = SpilledPartition::new(partition_idx);
         partition.index = BucketIndex::build(&rows)?;
         if self.track_matched {
@@ -3077,7 +3073,6 @@ impl HashTable {
         if self.probe_spill_state.is_none() {
             self.probe_spill_state = Some(ProbeSpillState {
                 spill: SpillState::new(&self.io, self.temp_store, partitioning, BufferIndex::None)?,
-                mem_used: 0,
                 mem_budget: self.mem_budget / 2,
             });
         }
@@ -3090,8 +3085,7 @@ impl HashTable {
             .as_mut()
             .expect("probe spill state just initialized");
 
-        let mem = probe_state.spill.push_to_buffer(partition_idx, &row)?;
-        probe_state.mem_used += mem;
+        probe_state.spill.push_to_buffer(partition_idx, &row)?;
 
         if let Some(metrics) = metrics {
             metrics.grace_probe_rows_buffered = metrics.grace_probe_rows_buffered.saturating_add(1);
@@ -3099,7 +3093,7 @@ impl HashTable {
 
         // If probe buffers exceed budget, spill the largest one that holds
         // `SpillState::min_spill_bytes`.
-        if probe_state.mem_used > probe_state.mem_budget {
+        if probe_state.spill.buffers_mem > probe_state.mem_budget {
             if let Some(c) = self.spill_largest_probe_partition(None)? {
                 if !c.finished() {
                     return Ok(IOResult::IO(IOCompletions(c)));
@@ -3147,24 +3141,22 @@ impl HashTable {
             .probe_spill_state
             .as_mut()
             .expect("probe spill state must exist");
-        let Some((completion, mem_freed)) =
-            probe_state.spill.spill(&[partition_idx], |partition| {
-                if let Some(metrics) = metrics.as_deref_mut() {
-                    let chunk_size = partition
-                        .chunks
-                        .last()
-                        .expect("chunk was just added")
-                        .size_bytes;
-                    metrics.probe_spill_bytes_written = metrics
-                        .probe_spill_bytes_written
-                        .saturating_add(chunk_size as u64);
-                    metrics.probe_spill_chunks = metrics.probe_spill_chunks.saturating_add(1);
-                }
-            })?
+        let Some((completion, _)) = probe_state.spill.spill(&[partition_idx], |partition| {
+            if let Some(metrics) = metrics.as_deref_mut() {
+                let chunk_size = partition
+                    .chunks
+                    .last()
+                    .expect("chunk was just added")
+                    .size_bytes;
+                metrics.probe_spill_bytes_written = metrics
+                    .probe_spill_bytes_written
+                    .saturating_add(chunk_size as u64);
+                metrics.probe_spill_chunks = metrics.probe_spill_chunks.saturating_add(1);
+            }
+        })?
         else {
             return Ok(None);
         };
-        probe_state.mem_used -= mem_freed;
         Ok(Some(completion))
     }
 
