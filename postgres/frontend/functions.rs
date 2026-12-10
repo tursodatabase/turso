@@ -3058,19 +3058,26 @@ fn hand_written_input_error(
     })
 }
 
-/// The value of a PostgreSQL boolean literal such as 'yes', 'off' or 'tr',
-/// with the rules of PostgreSQL's boolean input: white space around the text
-/// and the case of the letters do not matter, and the start of true, false,
-/// yes or no is enough. For on and off, the first two letters are necessary.
+/// The value of a PostgreSQL boolean literal such as 'yes', ' off' or 'tr',
+/// as PostgreSQL's boolean input (boolin) reads it: white space around the
+/// text does not matter, and [`parse_bool`] reads the remaining text.
 /// None when the text is not a boolean literal.
 pub fn parse_pg_bool(text: &str) -> Option<bool> {
-    let word = text
-        .trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}')
-        .to_ascii_lowercase();
-    let starts = |full: &str, min_len: usize| word.len() >= min_len && full.starts_with(&word);
-    if starts("true", 1) || starts("yes", 1) || starts("on", 2) || word == "1" {
+    // The white space is the white space of C's isspace, which includes the
+    // vertical tab. Rust's is_ascii_whitespace does not include it.
+    parse_bool(text.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}'))
+}
+
+/// The value of `text` as PostgreSQL's parse_bool reads it: a prefix of true,
+/// false, yes or no, a prefix of on or off with two letters or more, 1 or 0,
+/// in any case. It does not remove white space. The input of the type boolean
+/// and the Boolean settings both use it.
+pub(crate) fn parse_bool(text: &str) -> Option<bool> {
+    let word = text.to_ascii_lowercase();
+    let is_prefix = |full: &str, min_len: usize| word.len() >= min_len && full.starts_with(&word);
+    if is_prefix("true", 1) || is_prefix("yes", 1) || is_prefix("on", 2) || word == "1" {
         Some(true)
-    } else if starts("false", 1) || starts("no", 1) || starts("off", 2) || word == "0" {
+    } else if is_prefix("false", 1) || is_prefix("no", 1) || is_prefix("off", 2) || word == "0" {
         Some(false)
     } else {
         None
