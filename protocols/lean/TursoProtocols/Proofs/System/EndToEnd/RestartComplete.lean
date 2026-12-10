@@ -11,8 +11,9 @@ namespace TursoProtocols.System.EndToEnd
 set_option maxHeartbeats 400000
 open TursoProtocols.System TursoProtocols.System.Durability
 
-/-- `k'` has the max frame and the backfill count of `k`. -/
-def CkFr (k k' : CkSh) : Prop := k'.maxFrame = k.maxFrame ∧ k'.nbackfill = k.nbackfill
+/-- `k'` has the max frame, the backfill count, the frame cache and the writer of `k`. -/
+def CkFr (k k' : CkSh) : Prop := k'.maxFrame = k.maxFrame ∧ k'.nbackfill = k.nbackfill ∧
+  k'.cache = k.cache ∧ k'.cacheHw = k.cacheHw ∧ k'.writer = k.writer
 
 /-- `r` gives `P v` when it gives `ok v`. -/
 def PC {α : Type} (r : Result α) (P : α → Prop) : Prop := ∀ v, r = ok v → P v
@@ -97,14 +98,14 @@ theorem msf_fr {sh sh' : CkSh} {m r : Std.U64}
   simp only [wal_checkpoint.max_safe_frame, wal_checkpoint.max_safe_frame_loop, lift, massert]
   simp only [PC.bind_iff, bind_ok]
   rintro _ _ ⟨sh1, ms⟩ hx
-  have := msf_loop_fr sh (sh, m, 1#usize) ⟨rfl, rfl⟩ _ hx
+  have := msf_loop_fr sh (sh, m, 1#usize) ⟨rfl, rfl, rfl, rfl, rfl⟩ _ hx
   simpa [ckSlotsInst] using this
 
 theorem l00_fr {sh sh' : CkSh} {idx held : Usize}
     (h : wal_checkpoint.lock_restart_loop0_loop0 ckSlotsInst sh idx held = ok sh') : CkFr sh sh' := by
   unfold wal_checkpoint.lock_restart_loop0_loop0 at h
   refine loop_pc _ (fun x : CkSh × Std.Usize => idx.val - x.2.val)
-    (fun x : CkSh × Std.Usize => CkFr sh x.1) (fun y : CkSh => CkFr sh y) ?_ (sh, held) ⟨rfl, rfl⟩ sh' h
+    (fun x : CkSh × Std.Usize => CkFr sh x.1) (fun y : CkSh => CkFr sh y) ?_ (sh, held) ⟨rfl, rfl, rfl, rfl, rfl⟩ sh' h
   rintro ⟨sh1, h1⟩ hI
   simp only [CkFr] at hI
   simp [wal_checkpoint.lock_restart_loop0_loop0.body, ckSlotsInst, slotsInst, CkFr, hI]
@@ -115,7 +116,7 @@ theorem lr_fr {sh sh' : CkSh} {b : Bool}
   simp only [wal_checkpoint.lock_restart, wal_checkpoint.lock_restart_loop0, ckSlotsInst, bind_ok] at h
   refine loop_pc _ (fun x : CkSh × Std.Usize => 5 - x.2.val)
     (fun x : CkSh × Std.Usize => CkFr sh x.1) (fun y : Bool × CkSh => CkFr sh y.2) ?_ (sh, 1#usize)
-    ⟨rfl, rfl⟩ (b, sh') h
+    ⟨rfl, rfl, rfl, rfl, rfl⟩ (b, sh') h
   rintro ⟨sh1, h1⟩ hI
   simp only [CkFr] at hI
   simp [wal_checkpoint.lock_restart_loop0.body, slotsInst, CkFr, hI, read_slots_val]

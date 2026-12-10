@@ -121,7 +121,7 @@ theorem wck_keeps_np {sc z} : WckKeepsNP sc z := by
   · rename_i c' k h
     have hv := Result.match.isOk.1 h
     have hout := (wck_once_out c s.ck _ hv).1 rfl
-    have hnb : k.nbackfill = s.nbackfill := (wck_once_fr c s.ck _ hv).2
+    have hnb : k.nbackfill = s.nbackfill := (wck_once_fr c s.ck _ hv).2.1
     refine NP_ck hN hi rfl rfl rfl rfl (fun _ _ _ _ _ _ => hnb) (by rw [hj]; rfl) (by rw [hj]; rcases ret with _ | ⟨_, _⟩ <;> rfl)
       (fun _ _ _ h => by simp at h) (fun c2 r2 h => ?_) (fun _ _ h => by simp at h)
     simp only [Job.wck.injEq] at h
@@ -138,7 +138,7 @@ theorem wck_keeps_np {sc z} : WckKeepsNP sc z := by
   · rename_i e c' k h
     have hv := Result.match.isOk.1 h
     have hph := (wck_once_out c s.ck _ hv).2.1 e rfl
-    have hnb : k.nbackfill = s.nbackfill := (wck_once_fr c s.ck _ hv).2
+    have hnb : k.nbackfill = s.nbackfill := (wck_once_fr c s.ck _ hv).2.1
     have hres : c'.result = none := by
       rcases wck_emit_res hv with h1 | ⟨hs, h1⟩
       · exact h1
@@ -182,7 +182,7 @@ theorem wck_keeps_np {sc z} : WckKeepsNP sc z := by
   · rename_i r c' k h
     have hv := Result.match.isOk.1 h
     have hdone := (wck_once_out c s.ck _ hv).2.2 r rfl
-    have hnb : k.nbackfill = s.nbackfill := (wck_once_fr c s.ck _ hv).2
+    have hnb : k.nbackfill = s.nbackfill := (wck_once_fr c s.ck _ hv).2.1
     simp only [gateOpts, Bool.false_and, Bool.false_eq_true, ite_false]
     refine NP_ck hN hi rfl rfl rfl rfl (fun _ _ _ _ _ _ => hnb) (by rw [hj]; rfl)
       (by rw [hj]; rcases ret with _ | ⟨_, _⟩ <;> rfl)
@@ -198,7 +198,7 @@ theorem wck_keeps_np {sc z} : WckKeepsNP sc z := by
     exact ⟨hle, b.2.2.1⟩
   · rename_i fe c' k h
     have hv := Result.match.isOk.1 h
-    have hnb : k.nbackfill = s.nbackfill := (wck_once_fr c s.ck _ hv).2
+    have hnb : k.nbackfill = s.nbackfill := (wck_once_fr c s.ck _ hv).2.1
     unfold ckptEnd
     rcases hret with rfl | ⟨tx, rg, pg, -, rfl⟩
     · exact NP_ck hN hi rfl rfl rfl rfl (fun _ _ _ _ _ _ => hnb) (by rw [hj]; rfl) (by rw [hj]; rfl)

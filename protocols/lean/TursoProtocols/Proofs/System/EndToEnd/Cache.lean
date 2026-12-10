@@ -106,4 +106,51 @@ theorem cacheFold_canon (w w' : List Nat) (a : Nat) (ps : List Nat)
       rw [show a + 1 + m - 1 = a + m by omega, hp m (by omega)] at this
       exact ⟨by rw [this.1]; congr 1; omega, by rw [this.2]; omega⟩
 
+/-! ## The checkpoint cores keep the frame cache -/
+
+/-- `k'` has the max frame, the frame cache and the writer of `k`. -/
+def CkC (k k' : CkSh) : Prop :=
+  k'.maxFrame = k.maxFrame ∧ k'.cache = k.cache ∧ k'.cacheHw = k.cacheHw ∧ k'.writer = k.writer
+
+attribute [local simp] ite_bind' PC.bind_iff PC.ret_iff PC.fail_iff PC.ite_iff
+
+/-- A step of the pager checkpoint core that does not finish a restart keeps the
+max frame, the frame cache and the writer. It emits `TruncateWal` only in phase
+`TruncateWal`. -/
+theorem pck_once_c (c : wal_checkpoint.PagerCkptCore) (k : CkSh)
+    (hn : ¬(c.wal.restart_held = true ∧ (c.phase = wal_checkpoint.PagerCkptPhase.TruncateWal ∨
+      c.phase = wal_checkpoint.PagerCkptPhase.Finalize))) :
+    PC (wal_checkpoint.PagerCkptCore.step_once pagerCkInst c k) fun x =>
+      CkC k x.2.2 ∧ (x.1 = some (.Emit .TruncateWal) → c.phase = .TruncateWal) := by
+  rcases c with ⟨ph, cfg, w, res⟩
+  rcases res with _ | (_ | _) <;> cases ph <;>
+    simp_all [wal_checkpoint.PagerCkptCore.step_once, wal_checkpoint.PagerCkptCore.take_result,
+      wal_checkpoint.PagerCkptCore.emit, wal_checkpoint.PagerCkptCore.fail_with,
+      wal_checkpoint.PagerCkptCore.finish_restart, wal_checkpoint.PagerCkptCore.after_publish,
+      is_truncate_eq, restarts_log_eq, pagerCkInst, releaseGuard, unlockRestart, massert,
+      core.option.Option.expect, CkC]
+  all_goals (repeat' (first | (refine ⟨?_, ?_⟩) | intro _))
+  all_goals first
+    | done
+    | (have h' := lr_fr ‹wal_checkpoint.lock_restart _ _ = ok _›
+       simp only [CkFr] at h'; simp_all)
+    | simp_all
+
+/-- A step of the pager checkpoint core that finishes a restart empties the frame
+cache and sets the max frame to 0. -/
+theorem pck_once_rst (c : wal_checkpoint.PagerCkptCore) (k : CkSh) (hr : c.wal.restart_held = true)
+    (hp : c.phase = wal_checkpoint.PagerCkptPhase.TruncateWal ∨ c.phase = wal_checkpoint.PagerCkptPhase.Finalize) :
+    PC (wal_checkpoint.PagerCkptCore.step_once pagerCkInst c k) fun x =>
+      x.2.2.maxFrame.val = 0 ∧ x.2.2.cache = [] ∧ x.2.2.cacheHw = 0 ∧ x.2.2.writer = k.writer := by
+  rcases c with ⟨ph, cfg, w, res⟩
+  simp only at hr hp
+  rcases hp with rfl | rfl <;>
+    simp_all [wal_checkpoint.PagerCkptCore.step_once, wal_checkpoint.PagerCkptCore.take_result,
+      wal_checkpoint.PagerCkptCore.emit, wal_checkpoint.PagerCkptCore.fail_with,
+      wal_checkpoint.PagerCkptCore.finish_restart, wal_checkpoint.finish_restart, restartInst, applyRestart,
+      PC, pagerCkInst, releaseGuard, unlockRestart]
+  all_goals first
+    | rfl
+    | (intro _ _ _ h; split at h <;> (simp only [Result.ok.injEq, Prod.mk.injEq] at h; obtain ⟨-, -, rfl⟩ := h; exact ⟨rfl, rfl, rfl, rfl⟩))
+
 end TursoProtocols.System.EndToEnd
