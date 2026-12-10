@@ -123,7 +123,7 @@ pub fn translate_expr(
 ) -> Result<usize> {
     // The code of an expression recurses one time for each level of the
     // expression, and some of these frames are large in a debug build.
-    crate::stack::check_stack_depth()?;
+    let _stack = crate::stack::check_stack_depth()?;
     let mut constant_span = None;
     let mut run_once = None;
     if expr.is_constant(resolver) {

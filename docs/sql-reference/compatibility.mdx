@@ -39,7 +39,7 @@ message.
 | Terms in a compound `SELECT` | 500 | 500 | `too many terms in compound SELECT` |
 | Depth of nested queries | 500 | No limit | `Query is nested too deeply (maximum depth 500)` |
 | Levels of triggers and foreign key actions | 1000 | 1000 | `too many levels of trigger recursion` |
-| Stack of the thread | 256 KiB must remain | No limit | `stack depth limit exceeded` |
+| Stack of the thread | 256 KiB, or half of a smaller stack, must remain | No limit | `stack depth limit exceeded` |
 
 A `VALUES` list with many rows is one term. SQLite does not count the terms of
 a compound `SELECT` whose last term is `VALUES`, but Turso counts them.
@@ -57,8 +57,10 @@ only when a statement gets to level 1001, and the statement rolls back.
 
 A statement within the limits above can still need more stack than the thread
 has, for example on a thread with a small stack. Turso then stops the statement
-with `stack depth limit exceeded` before less than 256 KiB of stack remains, and
-does not overflow the stack. The PostgreSQL frontend gives this error with
+with `stack depth limit exceeded` before the stack overflows. The reserve is
+256 KiB of stack, or half of the stack that is left when Turso starts to plan
+the statement if that is less. Thus a thread with a small stack can still run
+statements that do not nest deeply. The PostgreSQL frontend gives this error with
 SQLSTATE `54001`, as PostgreSQL does.
 
 The limits on compound terms and on nested queries also apply when Turso reads
