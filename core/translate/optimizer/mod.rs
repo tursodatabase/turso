@@ -1411,6 +1411,7 @@ fn choose_select_table_plan(
         // Every row the WHERE clause keeps reaches the LIMIT unless an aggregate or DISTINCT
         // comes between.
         !plan.distinctness.is_distinct() && plan.aggregates.is_empty(),
+        true,
     )?;
     keep_distinct_on_if_order_by_was_removed(plan, distinct_on_order_by);
 
@@ -2775,6 +2776,8 @@ fn optimize_table_access(
         initial_input_cardinality,
         None,
         true,
+        // FIXME: UPDATE and DELETE do not use an IN column in a seek key yet.
+        false,
     )?
     else {
         return Ok(None);
@@ -2808,6 +2811,7 @@ fn find_table_access_plan(
     initial_input_cardinality: f64,
     cost_limit: Option<Cost>,
     rows_pass_through: bool,
+    in_seek_keys: bool,
 ) -> Result<Option<TableAccessPlan>> {
     // When optimizer_params feature is enabled, use lazily-loaded params (cached process-wide).
     // Otherwise, use the compile-time static for zero overhead.
@@ -3004,6 +3008,19 @@ fn find_table_access_plan(
         params,
         resolver,
     )?;
+    // FIXME: The loop code of an outer join, and of the unmatched rows of a
+    // RIGHT or FULL JOIN, does not support an IN column in a seek key yet.
+    let has_right_or_full_join = table_references.has_right_or_full_join();
+    for (table, constraints) in table_references
+        .joined_tables()
+        .iter()
+        .zip(constraints_per_table.iter_mut())
+    {
+        let is_outer = table.join_info.as_ref().is_some_and(JoinInfo::is_outer);
+        if !in_seek_keys || is_outer || has_right_or_full_join {
+            constraints.remove_in_seek_keys();
+        }
+    }
 
     // Enforce INDEXED BY / NOT INDEXED after outer-join rewrites settle, because
     // a null-rejecting WHERE term can turn a LEFT JOIN into an INNER JOIN and
@@ -3186,6 +3203,7 @@ fn plan_unmatched_right_rows(
             params,
             resolver,
         )?;
+        constraints_for_unmatched_rows.remove_in_seek_keys();
         // The main plan already checked that the INDEXED BY index exists. The
         // unmatched-row read follows the same hint, as in SQLite.
         if let Some(indexed) = &table.indexed {
