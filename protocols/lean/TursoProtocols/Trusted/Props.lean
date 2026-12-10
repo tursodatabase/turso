@@ -15,12 +15,12 @@ read this file and the other files of `Trusted/`.
 The system properties talk about one run of the model (`Reach`). Each one uses
 `gateOpts`, so each one is about Turso WITH the WAL fsync gate: one WAL fsync
 runs at a time in the process, and it fails at once when an earlier WAL fsync
-failed. The gate is in Rust: `sync_wal_file` (core/storage/wal.rs:5558-5608)
-and `try_acquire_sync_gate` / `release_sync_gate` (core/storage/wal.rs:1596-1619).
+failed. The gate is in Rust: `sync_wal_file` (core/storage/wal.rs:5566-5616)
+and `try_acquire_sync_gate` / `release_sync_gate` (core/storage/wal.rs:1599-1622).
 Without the gate (`Opts` defaults, `serialSync := false`) durability is false:
 `lake exe wal_search` finds a counterexample for "turso, 1 error"
 (`Search/Main.lean`). In Rust the gate is released before the result reaches
-the caller (core/storage/wal.rs:5589-5595). The model releases it in the same
+the caller (core/storage/wal.rs:5597-5603). The model releases it in the same
 step that delivers the result (`deliver` in `succs`).
 
 The parameters of the run are the transactions of each writer
@@ -64,7 +64,7 @@ property FsyncOkDurable (scripts : List (List Tx)) (pages errs ckpts : Nat) (rea
 /-- The step that starts a new WAL generation begins and ends with no reader on a
 read slot. A reader can have loaded the shared snapshot (`.loaded`) and hold no
 slot: its claim compares the snapshot again under `shared.read()` and retries when
-it changed (core/storage/wal.rs:1374-1377, `readSlotsInst`). -/
+it changed (core/storage/wal.rs:1377-1380, `readSlotsInst`). -/
 property RestartSafe (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat)
     (s s' : Sys)
   requires
@@ -189,9 +189,9 @@ lock (`acquire_checkpoint_guard`). A committing writer holds the write lock
 until its WAL fsync ends (`Effect::SyncWal`, `submitted_sync`). A statement
 reset waits for its pending I/O before the rollback. The model does not include
 one Rust case: an fsync that the backend runs after `file.sync` returned an
-error (core/storage/wal.rs:5597-5605), which is a submit error. -/
-property TruncateNoFsyncInFlight (rust := "core/storage/wal.rs:1398-1418 acquire_checkpoint_guard"
-    "core/storage/pager.rs:1528-1529 sync_keep_dirty" "core/storage/pager.rs:1574-1581 submitted_sync"
+error (core/storage/wal.rs:5605-5613), which is a submit error. -/
+property TruncateNoFsyncInFlight (rust := "core/storage/wal.rs:1401-1421 acquire_checkpoint_guard"
+    "core/storage/pager.rs:1529-1530 sync_keep_dirty" "core/storage/pager.rs:1575-1582 submitted_sync"
     "core/statement.rs:1751-1764 io_completions")
     (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat)
     (s : Sys) (i : Nat) (c c' : wal_checkpoint.PagerCkptCore)

@@ -4,7 +4,9 @@ use crate::io::FileSyncType;
 use crate::sync::Mutex;
 use crate::sync::OnceLock;
 use crate::types::IOResultOr;
-use crate::{turso_assert, turso_assert_greater_than, turso_debug_assert};
+use crate::{
+    turso_assert, turso_assert_greater_than, turso_assert_unreachable, turso_debug_assert,
+};
 use branches::mark_unlikely;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::array;
@@ -58,6 +60,7 @@ use turso_protocols::wal_checkpoint::{
 use turso_protocols::wal_read::{
     claim_read_slot, retry_action, ReadSlot, ReadSlotsShared, RetryAction,
 };
+use turso_protocols::wal_rollback::{self, Impossible, WalPos};
 
 /// this contains the frame to rollback to and its associated checksum.
 #[derive(Debug, Clone)]
@@ -4534,8 +4537,18 @@ impl Wal for WalFile {
         ],
     )]
     fn rollback(&self, rollback_to: Option<RollbackTo>) {
-        let is_savepoint = rollback_to.is_some();
         let snapshot = self.load_coordination_snapshot();
+        let committed = WalPos {
+            frame: snapshot.max_frame,
+            checksum: snapshot.last_checksum,
+            checkpoint_seq: snapshot.checkpoint_seq,
+        };
+        let savepoint = rollback_to.as_ref().map(|r| WalPos {
+            frame: r.frame,
+            checksum: r.checksum,
+            checkpoint_seq: r.checkpoint_seq,
+        });
+        let plan = wal_rollback::plan(committed, savepoint);
         if let Some(r) = &rollback_to {
             // Savepoint WAL positions are captured under the write lock
             // (still held here), and no restart can happen while it is
@@ -4550,7 +4563,7 @@ impl Wal for WalFile {
             // aWalData on an nCkpt mismatch — because it captures at
             // write-tx begin but restarts later, at the first frame write.)
             turso_assert!(
-                r.checkpoint_seq == snapshot.checkpoint_seq,
+                !matches!(plan, Err(Impossible::StaleGeneration)),
                 "savepoint WAL position must be from the current WAL generation",
                 {
                     "savepoint_checkpoint_seq": r.checkpoint_seq,
@@ -4562,27 +4575,22 @@ impl Wal for WalFile {
             // The committed mark cannot advance while the write lock is
             // held, so the position can never be behind it.
             turso_assert!(
-                r.frame >= snapshot.max_frame,
+                !matches!(plan, Err(Impossible::BehindCommitted)),
                 "savepoint WAL position must not be behind the committed high-water mark",
                 { "savepoint_frame": r.frame, "authority_max_frame": snapshot.max_frame }
             );
         }
+        let Ok(plan) = plan else {
+            turso_assert_unreachable!("the asserts above cover each rollback error");
+        };
         // Restored verbatim, like SQLite's aWalData. A checksum captured at
         // frame 0 of a freshly restarted generation predates the new WAL
         // header; that is harmless because prepare_frames seeds frame 1
         // from the header itself.
-        let max_frame = rollback_to
-            .as_ref()
-            .map(|r| r.frame)
-            .unwrap_or(snapshot.max_frame);
-        let last_checksum = rollback_to
-            .as_ref()
-            .map(|r| r.checksum)
-            .unwrap_or(snapshot.last_checksum);
-        self.coordination.rollback_cache(max_frame);
-        self.set_last_checksum(last_checksum);
-        self.max_frame.store(max_frame, Ordering::Release);
-        if !is_savepoint {
+        self.coordination.rollback_cache(plan.max_frame);
+        self.set_last_checksum(plan.checksum);
+        self.max_frame.store(plan.max_frame, Ordering::Release);
+        if plan.reset_states {
             self.reset_internal_states();
         }
     }
