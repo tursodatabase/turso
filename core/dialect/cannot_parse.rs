@@ -59,7 +59,7 @@ impl Dialect for DialectThatCannotParse {
         _scope: &crate::dialect::FunctionScope<'_>,
         _name: &str,
         _argument_count: usize,
-    ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
+    ) -> crate::Result<Option<std::sync::Arc<crate::dialect::SqlFunction>>> {
         Ok(None)
     }
 

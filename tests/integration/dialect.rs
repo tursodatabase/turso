@@ -225,7 +225,7 @@ impl Dialect for TestDialect {
         _scope: &FunctionScope<'_>,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<SqlFunction>> {
+    ) -> Result<Option<Arc<SqlFunction>>> {
         use turso_core::ast::{Literal, Name, Operator, Parameter};
 
         if argument_count != 1 {
@@ -308,7 +308,7 @@ impl Dialect for TestDialect {
             ),
             _ => return Ok(None),
         };
-        Ok(Some(SqlFunction {
+        Ok(Some(Arc::new(SqlFunction {
             qualified_name: name.to_string(),
             return_type: turso_core::ast::Type {
                 name: "INTEGER".to_string(),
@@ -316,7 +316,7 @@ impl Dialect for TestDialect {
                 array_dimensions: 0,
             },
             body,
-        }))
+        })))
     }
 
     fn exec_scalar_function(

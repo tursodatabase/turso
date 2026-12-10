@@ -407,27 +407,21 @@ impl<'a> CatalogContext<'a> {
         // parameters is not an aggregate. Without one, the call names no
         // SQL function, also when one has the name with a parameter for
         // each argument only.
-        if clauses.within_group > 0
-            && self
-                .resolve_sql_function_as(name, args.len() + clauses.within_group, usage_role)?
-                .is_none()
-        {
-            if self
-                .resolve_sql_function_as(name, args.len(), usage_role)?
-                .is_some()
+        let Some(function) =
+            self.resolve_sql_function_as(name, args.len() + clauses.within_group, usage_role)?
+        else {
+            if clauses.within_group > 0
+                && self
+                    .resolve_sql_function_as(name, args.len(), usage_role)?
+                    .is_some()
             {
                 crate::bail_parse_error!("no such function: {name}");
             }
             return Ok(None);
-        }
-        let Some(function) =
-            self.resolve_sql_function_as(name, args.len() + clauses.within_group, usage_role)?
-        else {
-            return Ok(None);
         };
         clauses.check_scalar_function(name)?;
         check_sql_function_body(name, &function.body, &*self.dialect, self.symbol_table)?;
-        let mut body = function.body;
+        let mut body = function.body.clone();
         count_added_expressions(added, expression_count(&body)?, called)?;
         let uses = parameter_uses(&body, args.len())?;
         // The argument that takes the place of each parameter. One that the
@@ -530,7 +524,7 @@ impl<'a> CatalogContext<'a> {
         &self,
         name: &str,
         argument_count: usize,
-    ) -> Result<Option<crate::dialect::SqlFunction>> {
+    ) -> Result<Option<std::sync::Arc<crate::dialect::SqlFunction>>> {
         self.resolve_sql_function_as(name, argument_count, None)
     }
 
@@ -541,20 +535,27 @@ impl<'a> CatalogContext<'a> {
         name: &str,
         argument_count: usize,
         usage_role: Option<RoleId>,
-    ) -> Result<Option<crate::dialect::SqlFunction>> {
-        // A name with the wrong number of arguments for a built-in function
-        // is still that function's name.
+    ) -> Result<Option<std::sync::Arc<crate::dialect::SqlFunction>>> {
+        // Few names are names of SQL functions, so the dialect looks for its
+        // own function only when it has an SQL function of the name.
+        let function = self.dialect.resolve_sql_function(
+            &self.function_scope(usage_role),
+            name,
+            argument_count,
+        );
+        if matches!(function, Ok(None)) {
+            return Ok(None);
+        }
+        // A function of the dialect comes first, also when the lookup of
+        // the SQL function fails. A name with the wrong number of arguments
+        // for a built-in function is still that function's name.
         if !matches!(
             self.dialect.resolve_function(name, argument_count),
             Ok(None)
         ) {
             return Ok(None);
         }
-        let function = self.dialect.resolve_sql_function(
-            &self.function_scope(usage_role),
-            name,
-            argument_count,
-        )?;
+        let function = function?;
         if let Some(function) = &function {
             crate::turso_assert!(
                 !expr_contains_subquery(&function.body),
