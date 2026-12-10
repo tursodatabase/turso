@@ -63,6 +63,8 @@ pub(crate) use length::{
     bpchar_length_coercion, length_coercion_function, varchar_length_coercion,
 };
 pub(crate) use macaddr::mac_address_text;
+pub(crate) use money::input_output::cash_out;
+pub(crate) use money::proc_functions::proc_function as money_proc_function;
 pub(crate) use name::name_input;
 pub(crate) use network::{inet_to_cidr, network_text};
 pub(crate) use network_functions::register_network_functions;
@@ -268,10 +270,10 @@ macro_rules! built_in_types {
 ///
 /// A type has a row here only when tursopg supports it, so that pg_type says
 /// which types tursopg has. A type that the translator only stores as
-/// another type without reading its text, such as point, xml or money, and a
+/// another type without reading its text, such as point or xml, and a
 /// type that it refuses as the type of a column, such as time,
 /// has no row.
-pub(crate) static BUILT_IN_TYPES: [BuiltInType; 54] = built_in_types! {
+pub(crate) static BUILT_IN_TYPES: [BuiltInType; 55] = built_in_types! {
     (16, "bool", "B", true, 1, true, "c", "p", 1000, ",", &boolean::Boolean, InformationSchemaFacts::None),
     (17, "bytea", "U", false, -1, false, "i", "x", 1001, ",", &bytea::Bytea, InformationSchemaFacts::None),
     (18, "char", "Z", false, 1, true, "c", "p", 1002, ",", &byte_char::ByteChar, InformationSchemaFacts::None),
@@ -291,6 +293,7 @@ pub(crate) static BUILT_IN_TYPES: [BuiltInType; 54] = built_in_types! {
     // FIXME(pg-catalog): A function of a float4 or float8 has no registered result type, so its result is written as a plain REAL. Result types from pg_proc give it the type.
     (701, "float8", "N", true, 8, true, "d", "p", 1022, ",", &float::Float8, InformationSchemaFacts::Float { precision: 53 }),
     (774, "macaddr8", "U", false, 8, false, "i", "p", 775, ",", &macaddr::MacAddress::Eight, InformationSchemaFacts::None),
+    (790, "money", "N", false, 8, true, "d", "p", 791, ",", &money::Money, InformationSchemaFacts::None),
     (829, "macaddr", "U", false, 6, false, "i", "p", 1040, ",", &macaddr::MacAddress::Six, InformationSchemaFacts::None),
     (869, "inet", "I", true, -1, false, "i", "m", 1041, ",", &network::Network::Inet, InformationSchemaFacts::None),
     (1042, "bpchar", "S", false, -1, false, "i", "x", 1014, ",", &BpChar, InformationSchemaFacts::CharacterWithLength),

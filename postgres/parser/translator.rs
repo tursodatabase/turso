@@ -8320,6 +8320,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         "TIMESTAMP" => "timestamp".into(),
         "TIMESTAMPTZ" => "timestamptz".into(),
         "BYTEA" => "bytea".into(),
+        "MONEY" => "money".into(),
         "INET" => "inet".into(),
         "JSON" => "json".into(),
         "JSONB" => "jsonb".into(),
@@ -8361,7 +8362,7 @@ pub fn map_pg_type(pg_type: &str, params: &[i64]) -> Option<PgTypeMapping> {
         // tursopg has no type of its own for these, and a column stored as
         // another type would have the wrong type.
         "POINT" | "LINE" | "LSEG" | "BOX" | "PATH" | "POLYGON" | "CIRCLE" | "XML" | "TSVECTOR"
-        | "TSQUERY" | "MONEY" | "BIT" | "VARBIT" => return None,
+        | "TSQUERY" | "BIT" | "VARBIT" => return None,
         "OID" => "oid".into(),
         "NAME" => "name".into(),
         "REGCLASS" => "regclass".into(),

@@ -4,9 +4,10 @@ use super::{
     cannot_cast, cast_rule, check_enum_cast, coerce_to_modifier, conversion_call_by_name,
     default_type_mismatch, modifier_typmod, needs_conversion, type_in_message, CastRule, NamePlace,
 };
-use crate::casts::{convert, resolve, CastType, Resolution};
+use crate::casts::{cast_proc_function, convert, resolve, CastType, Resolution};
 use crate::error::not_supported;
 use crate::pg_type::type_input;
+use crate::proc_functions::ProcFunction;
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
@@ -318,7 +319,23 @@ pub(crate) fn convert_array(
             ))
         }
     };
-    convert_level(connection, array, from_text, source, target, modifier)
+    let function = cast_proc_function(source, target).map(|(_, function)| function);
+    let cast = ElementCast {
+        source,
+        target,
+        function,
+        modifier,
+    };
+    convert_level(connection, array, from_text, &cast)
+}
+
+/// The cast of each element of an array, with the function that `pg_cast`
+/// names for it, found once for the array.
+struct ElementCast {
+    source: CastType,
+    target: CastType,
+    function: Option<ProcFunction>,
+    modifier: Option<ElementModifier>,
 }
 
 /// One level of `array`, with each element of an array of more dimensions cast as an array.
@@ -326,28 +343,21 @@ fn convert_level(
     connection: &Arc<Connection>,
     array: ArrayValue,
     from_text: bool,
-    source: CastType,
-    target: CastType,
-    modifier: Option<ElementModifier>,
+    cast: &ElementCast,
 ) -> Result<Value> {
     let elements = array
         .elements
         .iter()
         .map(|element| match (element, array.dimensions) {
             (Value::Null, _) => Ok(Value::Null),
-            (Value::Blob(blob), 2..) => convert_level(
-                connection,
-                ArrayValue::decode(blob)?,
-                from_text,
-                source,
-                target,
-                modifier,
-            ),
-            (Value::Text(_), _) if from_text && !source.is_string() => {
-                let read = convert(connection, element, CastType::Text, source)?;
-                convert_element(connection, &read, source, target, modifier)
+            (Value::Blob(blob), 2..) => {
+                convert_level(connection, ArrayValue::decode(blob)?, from_text, cast)
             }
-            _ => convert_element(connection, element, source, target, modifier),
+            (Value::Text(_), _) if from_text && !cast.source.is_string() => {
+                let read = convert(connection, element, CastType::Text, cast.source)?;
+                convert_element(connection, &read, cast)
+            }
+            _ => convert_element(connection, element, cast),
         })
         .collect::<Result<Vec<_>>>()?;
     ArrayValue {
@@ -361,19 +371,17 @@ fn convert_level(
 fn convert_element(
     connection: &Arc<Connection>,
     element: &Value,
-    source: CastType,
-    target: CastType,
-    modifier: Option<ElementModifier>,
+    cast: &ElementCast,
 ) -> Result<Value> {
-    let converted = if source == target {
-        element.clone()
-    } else {
-        convert(connection, element, source, target)?
+    let converted = match cast.function {
+        _ if cast.source == cast.target => element.clone(),
+        Some(function) => function(std::slice::from_ref(element))?,
+        None => convert(connection, element, cast.source, cast.target)?,
     };
-    let Some((typmod, is_explicit)) = modifier else {
+    let Some((typmod, is_explicit)) = cast.modifier else {
         return Ok(converted);
     };
-    match target {
+    match cast.target {
         CastType::Varchar => {
             crate::pg_type::varchar_length_coercion(&converted, typmod, is_explicit)
         }

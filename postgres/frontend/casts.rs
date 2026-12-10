@@ -12,8 +12,8 @@ use crate::catalog::regclass_text;
 use crate::error::sqlstate_error;
 use crate::functions::{float4_text, float8_text, float_numeric_text, format_type};
 use crate::pg_type::{
-    bytea_to_int, char_from_int4, char_text, char_to_int4, check_oid_range, convert_float,
-    int_to_bytea, name_input, type_input, IntegerType, NumericType,
+    built_in_type, bytea_to_int, char_from_int4, char_text, char_to_int4, check_oid_range,
+    convert_float, int_to_bytea, name_input, type_input, IntegerType, NumericType,
 };
 use crate::pg_type::{
     date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, interval_text, interval_to_time,
@@ -21,6 +21,7 @@ use crate::pg_type::{
     timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamp_to_time, timestamptz_text,
     vector_text, Interval,
 };
+use crate::proc_functions::{proc_function, ProcFunction};
 use crate::text::encode_bytea;
 use std::sync::Arc;
 use turso_core::dialect::CastContext;
@@ -61,6 +62,7 @@ pub(crate) enum CastType {
     Timestamp,
     TimestampTz,
     Interval,
+    Money,
     Json,
     Jsonb,
     MacAddr,
@@ -102,6 +104,7 @@ impl CastType {
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
             Self::Interval => "interval",
+            Self::Money => "money",
             Self::Json => "json",
             Self::Jsonb => "jsonb",
             Self::MacAddr => "macaddr",
@@ -148,6 +151,7 @@ impl CastType {
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
             "interval" => Self::Interval,
+            "money" => Self::Money,
             "json" => Self::Json,
             "jsonb" => Self::Jsonb,
             "macaddr" => Self::MacAddr,
@@ -237,6 +241,10 @@ const CASTS: &[Cast] = &[
     cast_by(Char, Int4, E, 77),
     cast_by(Int4, Char, E, 78),
     cast(Varchar, RegClass, I),
+    cast_by(Money, Numeric, A, 3823),
+    cast_by(Numeric, Money, A, 3824),
+    cast_by(Int4, Money, A, 3811),
+    cast_by(Int8, Money, A, 3812),
     cast(Int2, Int4, I),
     cast(Int2, Int8, I),
     cast(Int4, Int8, I),
@@ -347,6 +355,20 @@ pub(crate) fn converts_to_text(oid: i64) -> bool {
                     && cast.function != 0
             })
         })
+}
+
+/// The function that `pg_cast` names for the cast from `source` to `target`
+/// (`castfunc`), when the frontend implements the `prosrc` of its row of
+/// `pg_proc`.
+pub(crate) fn cast_proc_function(
+    source: CastType,
+    target: CastType,
+) -> Option<(&'static str, ProcFunction)> {
+    let cast = CASTS
+        .iter()
+        .find(|cast| cast.source == source && cast.target == target && cast.function != 0)?;
+    let proc = turso_pg_catalog::PgProc::by_oid(u32::try_from(cast.function).ok()?)?;
+    Some((proc.prosrc, proc_function(proc.prosrc)?))
 }
 
 /// The `oid` of the first row of `pg_cast`.
@@ -789,6 +811,7 @@ pub(crate) fn numeric_text_to_i64(text: &str, target: CastType) -> Result<i64> {
 }
 
 fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Result<Value> {
+    let output = built_in_type(source.oid()).and_then(|ty| ty.support.output());
     let text = match (value, source) {
         (Value::Numeric(Numeric::Integer(n)), CastType::Bool) => {
             if *n == 0 { "false" } else { "true" }.to_string()
@@ -810,7 +833,7 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         (Value::Numeric(Numeric::Integer(n)), CastType::Char) if u8::try_from(*n).is_ok() => {
             char_text(*n as u8)
         }
-        (Value::Numeric(Numeric::Integer(n)), _) => n.to_string(),
+        (Value::Numeric(Numeric::Integer(n)), _) if output.is_none() => n.to_string(),
         (Value::Numeric(Numeric::Float(f)), CastType::Float4) => float4_text(f64::from(*f) as f32),
         (Value::Numeric(Numeric::Float(f)), CastType::Float8) => float8_text(f64::from(*f)),
         (Value::Blob(bytes), CastType::Bytea) => encode_bytea(bytes, false),
@@ -824,7 +847,10 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
                 None => return Ok(value.clone()),
             }
         }
-        _ => return Ok(value.clone()),
+        (value, _) => match output {
+            Some(output) => output.write(value)?,
+            None => return Ok(value.clone()),
+        },
     };
     Ok(Value::build_text(text))
 }

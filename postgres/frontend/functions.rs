@@ -2239,6 +2239,8 @@ enum JsonElement {
     Timestamptz,
     /// A JSON string with the interval as `1 day 02:00:00`.
     Interval,
+    /// A JSON string with the amount as `$1,234.56`.
+    Money,
     /// The value's text, as a JSON string.
     Text,
     /// The argument's type doesn't say: numbers are written as numbers, text as
@@ -2266,6 +2268,7 @@ impl JsonElement {
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::Timestamptz,
             "interval" => Self::Interval,
+            "money" => Self::Money,
             "anyarray" | "any" | "unknown" | "null" => Self::Unknown,
             _ => Self::Text,
         }
@@ -2380,6 +2383,9 @@ fn write_json_element(
                 LimboError::InternalError(format!("{micros} is not a timestamptz"))
             })?;
             write_json_string(&text, json)
+        }
+        (JsonElement::Money, Value::Numeric(Numeric::Integer(cents))) => {
+            write_json_string(&crate::pg_type::cash_out(*cents), json)
         }
         (JsonElement::Interval, Value::Blob(stored)) => {
             let interval = crate::pg_type::Interval::from_bytes(stored)

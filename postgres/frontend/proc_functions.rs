@@ -22,7 +22,7 @@ pub(crate) type ProcFunction = fn(&[Value]) -> Result<Value>;
 
 /// The implementation of the function whose row of `pg_proc` has this `prosrc`.
 pub(crate) fn proc_function(prosrc: &str) -> Option<ProcFunction> {
-    crate::varlena::proc_function(prosrc)
+    crate::pg_type::money_proc_function(prosrc).or_else(|| crate::varlena::proc_function(prosrc))
 }
 
 /// The type of the result of a built-in function, which the engine reads from

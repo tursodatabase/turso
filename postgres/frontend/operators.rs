@@ -451,7 +451,7 @@ pub(crate) fn operand_type_name(operand: &OperandType) -> String {
                 &turso_core::schema::type_key::display_name_of_key(&ty.name),
             )
         }
-        // FIXME(pg-catalog): The engine stores a float4, a float8, a money and a numeric without a type modifier as REAL, so a REAL value can be any of them. Core names this type real in its errors, which is the PostgreSQL name of float4, so this does too. A registered type for each of them gives the PostgreSQL name.
+        // FIXME(pg-catalog): The engine stores a float4, a float8 and a numeric without a type modifier as REAL, so a REAL value can be any of them. Core names this type real in its errors, which is the PostgreSQL name of float4, so this does too. A registered type for each of them gives the PostgreSQL name.
         OperandType::Engine {
             ty: EngineType::Real,
             array_dimensions,

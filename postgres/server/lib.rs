@@ -1243,6 +1243,7 @@ fn sqlite_type_to_pg_type(type_str: &str) -> Type {
         "TIMESTAMP" => Type::TIMESTAMP,
         "TIMESTAMPTZ" => Type::TIMESTAMPTZ,
         "INTERVAL" => Type::INTERVAL,
+        "MONEY" => Type::MONEY,
         "INET" => Type::INET,
         "CIDR" => Type::CIDR,
         "MACADDR" => Type::MACADDR,
@@ -1925,6 +1926,22 @@ mod tests {
                 Value::from_text("x")
             ]]
         );
+    }
+
+    /// A money column and a cast to money are announced as money, not as the
+    /// integer that stores them.
+    #[test]
+    fn money_columns_and_casts_are_announced_as_money() {
+        let conn = memory_connection();
+        conn.execute("CREATE TABLE m (v money)").unwrap();
+        for sql in [
+            "SELECT v FROM m",
+            "SELECT '2'::money",
+            "SELECT v + v FROM m",
+        ] {
+            let stmt = conn.prepare(sql).unwrap();
+            assert_eq!(resolve_pg_type_for_column(&stmt, 0), Type::MONEY, "{sql}");
+        }
     }
 
     /// Known gap: PostgreSQL stores the text 'true' of an untyped parameter in
@@ -2751,6 +2768,7 @@ mod tests {
         assert_eq!(sqlite_type_to_pg_type("DATE"), Type::DATE);
         assert_eq!(sqlite_type_to_pg_type("JSON"), Type::JSON);
         assert_eq!(sqlite_type_to_pg_type("JSONB"), Type::JSONB);
+        assert_eq!(sqlite_type_to_pg_type("MONEY"), Type::MONEY);
         assert_eq!(sqlite_type_to_pg_type("UUID"), Type::UUID);
         // Unknown types map to TEXT
         assert_eq!(sqlite_type_to_pg_type("UNKNOWN"), Type::TEXT);
