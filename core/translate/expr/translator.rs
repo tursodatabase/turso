@@ -1,7 +1,10 @@
 use super::*;
 use crate::dialect::CastDecision;
+use crate::schema::{Index, IndexColumn};
 use crate::translate::catalog::AggregateClauses;
 use crate::types::StrictType;
+use crate::vdbe::builder::CursorType;
+use crate::vdbe::insn::IdxInsertFlags;
 
 /// Reason why [translate_expr_no_constant_opt()] was called.
 #[derive(Debug)]
@@ -728,6 +731,218 @@ fn translate_truth_test_expr(
     Ok(target_register)
 }
 
+/// Minimum number of `WHEN` arms before the linear `CASE` chain is replaced by
+/// an ephemeral-index lookup. Below this the linear chain is cheaper to build.
+const CASE_HASH_MIN_ARMS: usize = 8;
+
+/// Try to translate a simple `CASE base WHEN <const> THEN <const> ... ELSE
+/// <const> END` as a single ephemeral-index lookup instead of a linear chain of
+/// `Ne` comparisons.
+///
+/// The linear form evaluates one `Ne` per arm for every row, which is O(arms)
+/// per row and O(arms^2) for an `UPDATE` that touches every arm. Building a
+/// one-time ephemeral index keyed by the `WHEN` values (payload = the `THEN`
+/// value) turns that into one B-tree seek per row. The build is guarded by
+/// `Once`, so it runs a single time even though the expression is evaluated
+/// once per row.
+///
+/// Returns `Ok(None)` (leaving the caller to emit the linear chain) for any
+/// shape that is not a safe, all-constant integer-style `CASE`: a missing base,
+/// too few arms, a non-constant `WHEN`/`THEN`/`ELSE`, or a result type that
+/// would need conversion when read back out of the index.
+#[allow(clippy::too_many_arguments)]
+fn try_translate_case_hash(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    base: &Option<Box<ast::Expr>>,
+    when_then_pairs: &[(Box<ast::Expr>, Box<ast::Expr>)],
+    else_expr: Option<&ast::Expr>,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<Option<usize>> {
+    if when_then_pairs.len() < CASE_HASH_MIN_ARMS {
+        return Ok(None);
+    }
+    let Some(base_expr) = base else {
+        return Ok(None);
+    };
+    if !when_then_pairs
+        .iter()
+        .all(|(when, then)| when.is_constant(resolver) && then.is_constant(resolver))
+    {
+        return Ok(None);
+    }
+    if else_expr.is_some_and(|e| !e.is_constant(resolver)) {
+        return Ok(None);
+    }
+    let values_type = untyped_values_type(
+        when_then_pairs
+            .iter()
+            .map(|(_, then)| then.as_ref())
+            .chain(else_expr),
+        referenced_tables,
+        resolver,
+    )?;
+    // Reading a value back out of the index yields its stored type verbatim, so
+    // only a no-conversion result type is safe. Integers cover the common
+    // `CASE id WHEN ? THEN ? ...` shape; anything else falls back.
+    if values_type.as_ref().is_some_and(|vt| vt.primitive != "integer") {
+        return Ok(None);
+    }
+
+    let ctx = ExprContext::new(referenced_tables, resolver);
+    let first_when = when_then_pairs[0].0.as_ref();
+    let collation = comparison_collation(base_expr.as_ref(), first_when, &ctx)?;
+
+    // One-time build of the lookup index, guarded so it runs once.
+    let label_once_end = program.allocate_label();
+    program.emit_insn(Insn::Once {
+        target_pc_when_reentered: label_once_end,
+    });
+    let ephemeral_index = Arc::new(Index {
+        name: crate::schema::ident::Ident::new(String::new()),
+        table_name: String::new(),
+        root_page: 0,
+        columns: crate::alloc::try_vec![
+            IndexColumn {
+                name: String::new(),
+                order: ast::SortOrder::Asc,
+                nulls_order: None,
+                pos_in_table: 0,
+                collation,
+                explicit_collation: None,
+                default: None,
+                expr: None,
+            },
+            IndexColumn {
+                name: String::new(),
+                order: ast::SortOrder::Asc,
+                nulls_order: None,
+                pos_in_table: 1,
+                collation: CollationSeq::BINARY,
+                explicit_collation: None,
+                default: None,
+                expr: None,
+            },
+        ]?,
+        unique: false,
+        ephemeral: true,
+        has_rowid: false,
+        where_clause: None,
+        index_method: None,
+        on_conflict: None,
+        constraint_name: None,
+    });
+    let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
+    program.emit_insn(Insn::OpenEphemeral {
+        cursor_id: eph_cursor,
+        is_table: false,
+    });
+    // key and payload must be contiguous for MakeRecord.
+    let key_payload = program.alloc_registers(2);
+    let record_reg = program.alloc_register();
+    program.reserve_insns(when_then_pairs.len() * 4);
+    for (when, then) in when_then_pairs {
+        translate_expr_no_constant_opt(
+            program,
+            referenced_tables,
+            when.as_ref(),
+            key_payload,
+            resolver,
+            NoConstantOptReason::InListEphemeral,
+        )?;
+        translate_expr_no_constant_opt(
+            program,
+            referenced_tables,
+            then.as_ref(),
+            key_payload + 1,
+            resolver,
+            NoConstantOptReason::InListEphemeral,
+        )?;
+        program.emit_insn(Insn::MakeRecord {
+            start_reg: key_payload as u32,
+            count: 2,
+            dest_reg: record_reg as u32,
+            index_name: None,
+            affinity_str: None,
+        });
+        program.emit_insn(Insn::IdxInsert {
+            cursor_id: eph_cursor,
+            record_reg,
+            unpacked_start: Some(key_payload),
+            unpacked_count: Some(2),
+            flags: IdxInsertFlags::new(),
+        });
+    }
+    program.preassign_label_to_next_insn(label_once_end);
+
+    // Per-row lookup.
+    let base_reg = program.alloc_register();
+    translate_expr(program, referenced_tables, base_expr.as_ref(), base_reg, resolver)?;
+    let else_label = program.allocate_label();
+    let return_label = program.allocate_label();
+    // A NULL base never equals any WHEN value, so it takes the ELSE branch.
+    program.emit_insn(Insn::IsNull {
+        reg: base_reg,
+        target_pc: else_label,
+    });
+    // Position at the first key >= base; if there is none, take ELSE.
+    program.emit_insn(Insn::SeekGE {
+        is_index: true,
+        cursor_id: eph_cursor,
+        start_reg: base_reg,
+        num_regs: 1,
+        target_pc: else_label,
+        eq_only: false,
+        null_matching_mask: Default::default(),
+    });
+    // SeekGE stopped at the first key >= base. Read that key back and compare
+    // it to base directly: if they differ, base is not present, so take ELSE.
+    let key_reg = program.alloc_register();
+    program.emit_insn(Insn::Column {
+        cursor_id: eph_cursor,
+        column: 0,
+        dest: key_reg,
+        default: None,
+    });
+    program.emit_insn(Insn::Ne {
+        lhs: key_reg,
+        rhs: base_reg,
+        target_pc: else_label,
+        flags: CmpInsFlags::default()
+            .with_affinity(comparison_affinity(base_expr.as_ref(), first_when, &ctx)),
+        collation,
+    });
+    program.emit_insn(Insn::Column {
+        cursor_id: eph_cursor,
+        column: 1,
+        dest: target_register,
+        default: None,
+    });
+    program.emit_insn(Insn::Goto {
+        target_pc: return_label,
+    });
+    program.preassign_label_to_next_insn(else_label);
+    match else_expr {
+        Some(e) => {
+            translate_returned_value(
+                program,
+                referenced_tables,
+                e,
+                values_type.as_ref(),
+                target_register,
+                resolver,
+            )?;
+        }
+        None => program.emit_insn(Insn::Null {
+            dest: target_register,
+            dest_end: None,
+        }),
+    }
+    program.preassign_label_to_next_insn(return_label);
+    Ok(Some(target_register))
+}
+
 #[inline(never)]
 fn translate_case_expr(
     program: &mut ProgramBuilder,
@@ -744,6 +959,17 @@ fn translate_case_expr(
     else {
         unreachable!("translate_case_expr expects Expr::Case");
     };
+    if let Some(target) = try_translate_case_hash(
+        program,
+        referenced_tables,
+        base,
+        when_then_pairs,
+        else_expr.as_deref(),
+        target_register,
+        resolver,
+    )? {
+        return Ok(target);
+    }
     // There's two forms of CASE, one which checks a base expression for equality
     // against the WHEN values, and returns the corresponding THEN value if it matches:
     //   CASE 2 WHEN 1 THEN 'one' WHEN 2 THEN 'two' ELSE 'many' END
