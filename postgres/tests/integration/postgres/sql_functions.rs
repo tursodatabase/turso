@@ -178,9 +178,9 @@ fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
     }
 }
 
-/// tursopg defines no function in PL/pgSQL, so a row of the functions table
-/// whose statement is in PL/pgSQL is damaged: its body does not translate,
-/// and the call fails with an error.
+/// tursopg defines only trigger functions in PL/pgSQL, so a row of the
+/// functions table whose statement is another function in PL/pgSQL is
+/// damaged: the call fails with an error.
 #[test]
 fn a_function_row_with_a_statement_in_plpgsql_is_corrupt() {
     let db = TempDatabase::builder().build();
@@ -206,10 +206,7 @@ fn a_function_row_with_a_statement_in_plpgsql_is_corrupt() {
         Err(error) => error,
     };
     let message = error.to_string();
-    assert!(
-        message.contains("the stored definition of function answer cannot be read"),
-        "{message}"
-    );
+    assert!(message.contains("is in PL/pgSQL"), "{message}");
 }
 
 #[test]

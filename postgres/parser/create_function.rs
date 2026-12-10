@@ -1,9 +1,10 @@
 //! The checks of CREATE FUNCTION and CREATE PROCEDURE.
 //!
 //! tursopg supports functions in the SQL language whose body is one query,
-//! which it inlines where they are called. A statement that PostgreSQL
-//! rejects gets PostgreSQL's error. Otherwise a statement that tursopg cannot
-//! run gets an error that names the first feature that tursopg does not
+//! which it inlines where they are called, and trigger functions in
+//! PL/pgSQL (see [`crate::plpgsql`]). A statement that PostgreSQL rejects
+//! gets PostgreSQL's error. Otherwise a statement that tursopg cannot run
+//! gets an error that names the first feature that tursopg does not
 //! support, so that each feature can be enabled on its own.
 
 use crate::cmdtag::CommandTag;
@@ -92,8 +93,10 @@ pub(crate) fn check_create_function(
             unreachable!("a PL/pgSQL function has no body")
         };
         return Ok(check_plpgsql_function(
+            stmt,
             compiled,
             body,
+            &options,
             result_type.as_ref(),
             &parameter_types,
             check_function_bodies,
@@ -178,10 +181,13 @@ fn check_sql_function(
 
 /// Raises the errors of PostgreSQL's PL/pgSQL validator and compiler for a
 /// function in PL/pgSQL, which the compiler gave as `compiled`, then the
-/// error for the first feature that tursopg does not support.
+/// error for the first feature that tursopg does not support. Ok for a
+/// trigger function that tursopg can define.
 fn check_plpgsql_function(
+    stmt: &CreateFunctionStmt,
     compiled: Result<PLpgSqlFunction, CompileError>,
     body: &str,
+    options: &HashMap<&str, &DefElem>,
     result_type: Option<&TypeClass>,
     parameter_types: &[TypeClass],
     check_function_bodies: bool,
@@ -213,10 +219,23 @@ fn check_plpgsql_function(
             }
         }
     }
-    compiled.map_err(|error| error.into_parse_error(body, check_function_bodies))?;
+    let function = compiled.map_err(|error| error.into_parse_error(body, check_function_bodies))?;
 
     // PostgreSQL accepts the statement from here on.
-    Err(ParseError::not_supported("LANGUAGE plpgsql"))
+    if !matches!(result_type, Some(TypeClass::Pseudo(name)) if name == "trigger") {
+        return Err(ParseError::not_supported(
+            "a PL/pgSQL function that does not return trigger",
+        ));
+    }
+    if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
+        return Err(ParseError::not_supported("RETURNS SETOF"));
+    }
+    if options.contains_key("window") {
+        return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
+    }
+    crate::plpgsql::check_trigger_function_features(&function)?;
+    // The compiler refuses a trigger function with parameters.
+    check_option_features(&stmt.options, false)
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or

@@ -562,19 +562,7 @@ impl PostgreSQLTranslator {
         };
         // The PL/pgSQL function puts the text in `SELECT <text> AS v FROM ...`,
         // so PostgreSQL refuses a text with a clause, such as `1 WHERE false`.
-        let only_targets = pg_query::protobuf::SelectStmt {
-            target_list: select.target_list.clone(),
-            limit_option: select.limit_option,
-            op: select.op,
-            ..Default::default()
-        };
-        if **select != only_targets {
-            return Err(not_one_value());
-        }
-        let [target] = select.target_list.as_slice() else {
-            return Err(not_one_value());
-        };
-        let Some(NodeEnum::ResTarget(target)) = &target.node else {
+        let Some(target) = crate::plpgsql::single_target(select) else {
             return Err(not_one_value());
         };
         let Some(value) = target.val.as_deref() else {
@@ -5555,7 +5543,6 @@ impl PostgreSQLTranslator {
         return_type: &pg_query::protobuf::TypeName,
     ) -> Result<ast::Expr, ParseError> {
         use pg_query::protobuf::node::Node;
-        use pg_query::protobuf::SetOperation;
 
         let unsupported = || {
             ParseError::not_supported("a function body that is not one SELECT of one expression")
@@ -5568,32 +5555,12 @@ impl PostgreSQLTranslator {
         else {
             return Err(unsupported());
         };
-        let has_other_clauses = !select.from_clause.is_empty()
-            || select.where_clause.is_some()
-            || !select.group_clause.is_empty()
-            || select.having_clause.is_some()
-            || !select.window_clause.is_empty()
-            || !select.distinct_clause.is_empty()
-            || !select.values_lists.is_empty()
-            || !select.sort_clause.is_empty()
-            || select.limit_count.is_some()
-            || select.limit_offset.is_some()
-            || !select.locking_clause.is_empty()
-            || select.with_clause.is_some()
-            || select.into_clause.is_some()
-            || select.op() != SetOperation::SetopNone;
-        if has_other_clauses {
-            return Err(unsupported());
-        }
-        let [target] = select.target_list.as_slice() else {
+        let Some(target) = crate::plpgsql::single_target(select) else {
             return Err(unsupported());
         };
-        if is_bare_star(target) {
+        if select.target_list.iter().any(is_bare_star) {
             return Err(unsupported());
         }
-        let Some(Node::ResTarget(target)) = &target.node else {
-            return Err(unsupported());
-        };
         let value = target.val.as_deref().ok_or_else(unsupported)?;
         // A body that already ends in a cast to the return type needs no
         // second one.
@@ -11672,20 +11639,30 @@ pub struct FunctionDefinition {
     /// The body as written, PostgreSQL's `pg_proc.prosrc`. Empty when
     /// CREATE FUNCTION refuses the function before it reads the body.
     pub source: String,
-    /// The expression that the body selects, cast to the return type, or
-    /// the error that comes after PostgreSQL looks for an existing function
-    /// with the same name and argument types: an error of the validator of
-    /// the function's language, or a feature that tursopg does not support.
-    /// Only the CREATE FUNCTION statement of a user has an error. A
-    /// parameter is in the expression as written: `$1` as a variable, a name
-    /// as a column.
-    pub body: Result<ast::Expr, ParseError>,
+    /// The body, or the error that comes after PostgreSQL looks for an
+    /// existing function with the same name and argument types: an error of
+    /// the validator of the function's language, or a feature that tursopg
+    /// does not support. Only the CREATE FUNCTION statement of a user has an
+    /// error.
+    pub body: Result<FunctionBody, ParseError>,
     pub hints: FunctionPlannerHints,
     /// The name and number of arguments of each call that the body writes
     /// with the schema pg_catalog, as
     /// [`TranslateResult::catalog_qualified_calls`] has them for a
     /// statement.
     pub catalog_qualified_calls: Vec<(String, usize)>,
+}
+
+/// What the body of a function is, by the language of the function.
+#[derive(Debug, Clone)]
+pub enum FunctionBody {
+    /// The body of a function in SQL: the expression that the body selects,
+    /// cast to the return type. A parameter is in it as written: `$1` as a
+    /// variable, a name as a column.
+    Sql(ast::Expr),
+    /// The body of a function in PL/pgSQL. tursopg defines only trigger
+    /// functions in PL/pgSQL, which PostgreSQL runs only as triggers.
+    Plpgsql,
 }
 
 /// What CREATE FUNCTION says about how the planner may treat a function.
@@ -11878,6 +11855,7 @@ fn function_definition(
     };
     let return_type_name = written_type_name(return_type)?;
     let mut as_clause = None;
+    let mut is_plpgsql = false;
     let mut volatility = FunctionVolatility::Volatile;
     let mut hints = FunctionPlannerHints::default();
     for option in &create.options {
@@ -11886,6 +11864,7 @@ fn function_definition(
         };
         match option.defname.as_str() {
             "as" => as_clause = Some(option),
+            "language" => is_plpgsql = def_elem_string_val(option).as_deref() == Some("plpgsql"),
             "volatility" => {
                 volatility = match def_elem_string_val(option).as_deref() {
                     Some("immutable") => FunctionVolatility::Immutable,
@@ -11924,10 +11903,16 @@ fn function_definition(
             let as_clause =
                 as_clause.ok_or_else(|| ParseError::internal_error("a function without a body"))?;
             let source = function_source(as_clause)?;
-            // PostgreSQL's validator of SQL functions analyzes the body
-            // after ProcedureCreate looks for an existing function, so the
-            // error of the body waits for the look too.
-            let body = translator.translate_function_body(&source, return_type);
+            let body = if is_plpgsql {
+                Ok(FunctionBody::Plpgsql)
+            } else {
+                // PostgreSQL's validator of SQL functions analyzes the body
+                // after ProcedureCreate looks for an existing function, so
+                // the error of the body waits for the look too.
+                translator
+                    .translate_function_body(&source, return_type)
+                    .map(FunctionBody::Sql)
+            };
             (source, body)
         }
     };
