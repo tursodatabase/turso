@@ -557,6 +557,14 @@ theorem cacheFrames_eq (s : Sys) (a : Nat) (pages : List Nat) : cacheFrames s a 
 theorem rollbackTx_mono (s : Sys) (i msg) : Mono s (rollbackTx s i msg).2 := by
   rw [rollbackTx_eq]; exact Mono.refl s
 
+theorem rollbackSavepoint_mono (s : Sys) (i tx sv) : Mono s (rollbackSavepoint s i tx sv).2 := by
+  unfold rollbackSavepoint
+  split
+  · exact Mono.refl s
+  · split
+    · dsimp only; rw [rollbackCache_eq]; exact Mono.refl s
+    · exact Mono.refl s
+
 theorem writeFrames_mono (s : Sys) (first pages v commit) :
     Mono s (writeFrames s first pages v commit) := by
   unfold writeFrames
@@ -665,11 +673,11 @@ theorem effect_mono (s : Sys) (i tx sp c e) : Mono s (effect s i tx sp c e) := b
   cases e with
   | WriteFrames r _ =>
     dsimp only
-    obtain ⟨c0, h0, e⟩ := cacheFold_eq (if sp then tx.spill else tx.pages) r.first.bv.toNat
-      (List.range (if sp then tx.spill else tx.pages).length)
-      (writeFrames s r.first.bv.toNat (if sp then tx.spill else tx.pages) tx.id (!sp))
+    generalize (if sp then (if (s.conn i).svp.isSome then tx.undone else tx.spill) else tx.pages) = P
+    obtain ⟨c0, h0, e⟩ := cacheFold_eq P r.first.bv.toNat (List.range P.length)
+      (writeFrames s r.first.bv.toNat P tx.id (!sp))
     rw [e]
-    refine (writeFrames_mono s r.first.bv.toNat (if sp then tx.spill else tx.pages) tx.id (!sp)).trans ?_
+    refine (writeFrames_mono s r.first.bv.toNat P tx.id (!sp)).trans ?_
     split <;> refine ⟨?_, ?_, ?_, ?_⟩ <;> simp_all [Lost, Sys.updConn]
   | SyncWal =>
     dsimp only
@@ -689,8 +697,12 @@ theorem coreStep_mono (o : Opts) (s : Sys) (i tx sp c) : Mono s (coreStep o s i 
   · rename_i h
     split
     · split
-      · exact (hk (Result.match.isOk.1 h)).trans (rollbackTx_mono _ _ _)
-      · exact (hk (Result.match.isOk.1 h)).trans (Mono.refl _)
+      · exact (hk (Result.match.isOk.1 h)).trans (rollbackSavepoint_mono _ _ _ _)
+      · split
+        · exact (hk (Result.match.isOk.1 h)).trans (rollbackTx_mono _ _ _)
+        · split
+          · exact (hk (Result.match.isOk.1 h)).trans (Mono.refl _)
+          · exact (hk (Result.match.isOk.1 h)).trans (Mono.refl _)
     · exact (hk (Result.match.isOk.1 h)).trans ⟨by simp [Lost], rfl, id, by simp⟩
   · rename_i h; exact (hk (Result.match.isOk.1 h)).trans (rollbackTx_mono _ _ _)
   · exact Mono.refl s
@@ -811,8 +823,8 @@ theorem gate_reach {scripts : List (List Tx)} {pages errs ckpts : Nat} {reads : 
   | tail _ hn ih => obtain ⟨l, hl⟩ := hn; exact succs_gate _ ih _ hl
 
 theorem coreStep_label (o : Opts) (s : Sys) (i tx sp c j) : (coreStep o s i tx sp c).1 ≠ .kcheck j := by
-  unfold coreStep rollbackTx
-  split <;> (try split) <;> (try split) <;> (try split) <;> simp
+  unfold coreStep rollbackTx rollbackSavepoint
+  split <;> (try split) <;> (try split) <;> (try split) <;> (try split) <;> (try split) <;> simp
 
 theorem wckStep_label (o : Opts) (s : Sys) (i c ret j) : (wckStep o s i c ret).1 ≠ .kcheck j := by
   unfold wckStep

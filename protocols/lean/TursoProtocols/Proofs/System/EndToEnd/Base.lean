@@ -679,7 +679,7 @@ theorem recover_of_G {sc : List (List Tx)} {z : List Nat} {s : Sys} {B : List Tx
 /-! ## The initial state -/
 
 theorem init_conn (sc : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat) (i : Nat)
-    (hi : i < sc.length) : (init sc pages errs ckpts reads).conn i = ⟨sc[i], .idle, ⟨0⟩, false⟩ := by
+    (hi : i < sc.length) : (init sc pages errs ckpts reads).conn i = ⟨sc[i], .idle, ⟨0⟩, false, none⟩ := by
   simp [Sys.conn, init, hi]
 
 theorem init_job (sc : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat) (i : Nat) :
