@@ -2861,9 +2861,10 @@ impl Connection {
         // page size so subsequent transactions and any header lookups see the same value the
         // pager will write to disk; otherwise paths like op_open_ephemeral allocate buffers
         // sized to the connection's page_size but compute usable_space from the stale 4 KiB
-        // global header, tripping the btree_init_page assertion.
+        // global header, tripping the btree_init_page assertion. Read the page size back from
+        // the pager, because set_initial_page_size does nothing once a pager built page 1.
         if let Some(mv_store) = self.mv_store_for_db(database_id).as_ref() {
-            mv_store.set_global_page_size(size);
+            mv_store.set_global_page_size(pager.get_page_size_unchecked());
         }
         self.bump_prepare_context_generation();
 

@@ -1669,6 +1669,9 @@ pub struct SharedPagerState {
     /// Encrypted sample for checking keys before the first write and on cached opens.
     encryption_verifier: Option<Box<[u8]>>,
     page_size: AtomicU32,
+    /// Set when a pager builds page 1. After that, the page size does not change, also
+    /// when the write of page 1 fails, as with BTS_PAGESIZE_FIXED in SQLite.
+    page_size_fixed: AtomicBool,
 }
 
 impl SharedPagerState {
@@ -1710,6 +1713,7 @@ impl SharedPagerState {
             encryption_cipher: cipher,
             encryption_verifier,
             page_size: AtomicU32::new(page_size),
+            page_size_fixed: AtomicBool::new(false),
         })
     }
 
@@ -1950,13 +1954,26 @@ enum AllocatePage1State {
     Start,
     Writing {
         page: PageRef,
+        completion: Completion,
     },
     /// Fsyncing the freshly written page 1 to the main database file, so a
     /// WAL can never exist next to an empty (0-byte on disk) database file.
     Syncing {
         page: PageRef,
+        completion: Completion,
     },
     Done,
+}
+
+impl AllocatePage1State {
+    fn io_failed(&self) -> bool {
+        match self {
+            Self::Writing { completion, .. } | Self::Syncing { completion, .. } => {
+                completion.failed()
+            }
+            Self::Start | Self::Done => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -3178,7 +3195,9 @@ impl Pager {
             ));
         }
         let _lock = self.shared.init_lock.lock();
-        if self.db_initialized() {
+        // Callers of allocate_page1 hold init_lock, so no page 1 is built while this
+        // function runs.
+        if self.db_initialized() || self.shared.page_size_fixed.load(Ordering::Acquire) {
             return Ok(());
         }
         if let Some(codec) = self.page_codec_external() {
@@ -5878,6 +5897,7 @@ impl Pager {
             self.is_authenticated(),
             "page allocation requires an authenticated pager"
         );
+        self.discard_failed_page1_write();
         let state = self.allocate_page1_state.read().clone();
         match state {
             AllocatePage1State::Start => {
@@ -5909,6 +5929,7 @@ impl Pager {
                     default_header.reserved_space
                 );
 
+                self.shared.page_size_fixed.store(true, Ordering::Release);
                 self.buffer_pool
                     .finalize_with_page_size(default_header.page_size.get() as usize)?;
                 let page = allocate_new_page(1, &self.buffer_pool);
@@ -5938,10 +5959,18 @@ impl Pager {
 
                 // Pin page1 to prevent eviction while stored in state machine
                 page1.pin();
-                *self.allocate_page1_state.write() = AllocatePage1State::Writing { page: page1 };
+                *self.allocate_page1_state.write() = AllocatePage1State::Writing {
+                    page: page1,
+                    completion: c.clone(),
+                };
                 io_yield_one!(c);
             }
-            AllocatePage1State::Writing { page } => {
+            AllocatePage1State::Writing { page, completion } => {
+                // A rollback keeps a write that is not finished, so the next call can come
+                // before the write completes.
+                if !completion.finished() {
+                    io_yield_one!(completion);
+                }
                 turso_assert!(page.is_loaded(), "page should be loaded");
                 tracing::trace!("allocate_page1(Writing done)");
                 if self.wal.is_some() {
@@ -5954,17 +5983,28 @@ impl Pager {
                     // deletes any WAL found next to a zero-page database, so a
                     // pre-first-checkpoint crash image with a 0-byte main file
                     // would lose all its committed data if SQLite opened it.
+                    // A failed submit gives no completion to keep in the state, so go
+                    // back to Start here, as for a failed fsync completion.
                     let c = sqlite3_ondisk::begin_sync(
                         self.db_file.as_ref(),
                         self.syncing.clone(),
                         self.get_sync_type(),
-                    )?;
-                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing { page };
+                    )
+                    .inspect_err(|_| {
+                        *self.allocate_page1_state.write() = AllocatePage1State::Start;
+                    })?;
+                    *self.allocate_page1_state.write() = AllocatePage1State::Syncing {
+                        page,
+                        completion: c.clone(),
+                    };
                     io_yield_one!(c);
                 }
                 self.finish_allocate_page1(page)
             }
-            AllocatePage1State::Syncing { page } => {
+            AllocatePage1State::Syncing { page, completion } => {
+                if !completion.finished() {
+                    io_yield_one!(completion);
+                }
                 tracing::trace!("allocate_page1(Syncing done)");
                 self.finish_allocate_page1(page)
             }
@@ -5986,6 +6026,15 @@ impl Pager {
         page.unpin();
         *self.allocate_page1_state.write() = AllocatePage1State::Done;
         Ok(IOResult::Done(page))
+    }
+
+    /// After a failed write or fsync of page 1, go back to [AllocatePage1State::Start],
+    /// so that the next write builds page 1 again and writes it.
+    fn discard_failed_page1_write(&self) {
+        let mut state = self.allocate_page1_state.write();
+        if state.io_failed() {
+            *state = AllocatePage1State::Start;
+        }
     }
 
     pub fn allocating_page1(&self) -> bool {
