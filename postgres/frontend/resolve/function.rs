@@ -112,6 +112,26 @@ pub(crate) fn parse_func_or_column(
     }))
 }
 
+/// The result type of the row that PostgreSQL picks for `funcname(fargs)`,
+/// for a function, an aggregate or a window function. `None` when no row is
+/// picked, or the result type is polymorphic or `internal`.
+pub(crate) fn result_type(catalog: &dyn Catalog, funcname: &str, fargs: &[ArgType]) -> Option<i64> {
+    let argtypes: Vec<i64> = fargs
+        .iter()
+        .map(|arg| match arg {
+            ArgType::Known(argtype) => *argtype,
+            ArgType::Unknown => UNKNOWNOID,
+        })
+        .collect();
+    let detail = func_get_detail(catalog, funcname, &argtypes).ok()?;
+    match detail.code {
+        FuncDetailCode::Normal | FuncDetailCode::Aggregate | FuncDetailCode::WindowFunc => {}
+        _ => return None,
+    }
+    let rettype = detail.rettype;
+    (!is_polymorphic_type(rettype) && rettype != INTERNALOID).then_some(rettype)
+}
+
 pub(crate) fn func_get_detail(
     catalog: &dyn Catalog,
     funcname: &str,
