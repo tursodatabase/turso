@@ -3108,7 +3108,7 @@ expect error {
 }
 
 # Cascade fires a trigger that issues an UPDATE that fires another cascade.
-# Exercises the interaction between fkeys.rs (cascade emission) and trigger_exec.rs.
+# Exercises the interaction between fkeys.rs (cascade emission) and trigger_exec/mod.rs.
 @cross-check-integrity
 test fk-cascade-trigger-cascade {
     PRAGMA foreign_keys=ON;
