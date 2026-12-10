@@ -5314,7 +5314,8 @@ impl Schema {
 
     /// Returns true if `table_name` is the parent or the child of any FOREIGN KEY.
     pub fn has_foreign_keys(&self, namespace: NamespaceId, table_name: &str) -> bool {
-        // has_child_fks is one lookup; any_resolved_fks_referencing scans every table.
+        // Check has_child_fks first: it is one lookup, and
+        // any_resolved_fks_referencing can scan every table.
         self.has_child_fks(namespace, table_name)
             || self.any_resolved_fks_referencing(namespace, table_name)
     }

@@ -60,7 +60,7 @@ pub(crate) fn any_effective_replace(
 }
 
 /// Returns true if foreign key constraints are on and the table is the child or
-/// the parent of a foreign key (sqlite3FkRequired in SQLite).
+/// the parent of a foreign key (what sqlite3FkRequired returns for a DELETE).
 pub(crate) fn table_has_fks(
     connection: &crate::Connection,
     resolver: &Resolver,

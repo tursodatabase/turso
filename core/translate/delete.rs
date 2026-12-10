@@ -466,14 +466,16 @@ fn record_delete_optimizer_safety(plan: &mut DeletePlan, resolver: &Resolver) ->
             // scan, unless the WHERE clause finds at most one row
             // (sqlite3FkRequired in fkey.c, bComplex in delete.c). The order
             // decides whether a self-referencing RESTRICT key fails: it fails
-            // when a parent row goes before a row that references it.
+            // when a parent row is deleted before a row that references it.
             plan.safety.require(DmlSafetyReason::ForeignKeyChange);
         } else if !matches!(table.op, Operation::Search(Search::RowidEq { .. })) {
-            // FK actions fire after the row is deleted and can write the target
-            // table while the scan is open. A unique index search still steps
-            // to a next index entry, so it can then visit a row that an action
-            // wrote. A rowid equality search never steps to a next row, so it
-            // keeps the scan.
+            // SQLite deletes in place here, because the WHERE clause finds at
+            // most one row. Turso is stricter when a referencing key has an
+            // action: the action fires after the row is deleted and can write
+            // the target table while the scan is open. A unique index search
+            // still steps to a next index entry, so it can then visit a row
+            // that the action wrote. A rowid equality search never steps to a
+            // next row, so it can delete in place.
             let bt = table
                 .btree()
                 .expect("checks_fks is only set for a B-tree table");

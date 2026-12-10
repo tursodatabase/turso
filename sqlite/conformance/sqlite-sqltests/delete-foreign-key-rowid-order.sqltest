@@ -4,7 +4,7 @@
 # parent table, SQLite collects the rowids first and then deletes the rows in
 # rowid order, not in the order of a covering index that the scan could use. The
 # order decides whether a self-referencing ON DELETE RESTRICT key fails, because
-# RESTRICT fails when a parent row goes before a row that references it.
+# RESTRICT fails when a parent row is deleted before a row that references it.
 
 test delete-restrict-self-reference-fails-when-parent-has-lower-rowid {
     PRAGMA foreign_keys = ON;
@@ -27,7 +27,7 @@ expect {
     0
 }
 
-# RESTRICT fails at once also when the key is deferred.
+# RESTRICT fails at once even when the key is deferred.
 test delete-deferred-restrict-self-reference-fails-when-parent-has-lower-rowid {
     PRAGMA foreign_keys = ON;
     CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, r INTEGER REFERENCES t(u) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
@@ -38,8 +38,10 @@ expect error {
     FOREIGN KEY constraint failed
 }
 
-# INDEXED BY makes the scan go in the order of the index, so these tests do not
-# depend on the plan that the cost model picks.
+# The tests above find the bug only if the planner scans the index on u,
+# because a table scan already goes in rowid order. INDEXED BY makes the scan
+# use the index, so these tests do not depend on the plan that the cost model
+# picks.
 test delete-indexed-by-restrict-self-reference-fails-when-parent-has-lower-rowid {
     PRAGMA foreign_keys = ON;
     CREATE TABLE t(id INTEGER PRIMARY KEY, u INTEGER, r INTEGER REFERENCES t(u) ON DELETE RESTRICT);
@@ -65,6 +67,7 @@ expect {
 
 # The DELETE that an ON DELETE CASCADE action runs on the child table also
 # deletes the rows in rowid order, not in the order of the index on (pid, x).
+# In that index, row 8 (x = 1) comes before row 1 (x = 2).
 test delete-cascade-into-restrict-self-reference-fails-when-parent-has-lower-rowid {
     PRAGMA foreign_keys = ON;
     CREATE TABLE p(id INTEGER PRIMARY KEY);
@@ -92,9 +95,10 @@ expect {
     0
 }
 
-# The order is visible also when the table does not reference itself. Because
-# SQLite finds all rowids before it deletes a row, the WHERE clause fails on
-# the second row before RESTRICT fails on the first row.
+# Collecting the rowids first also decides which error a DELETE reports, even
+# when the table does not reference itself. abs(v) overflows on row 2. SQLite
+# evaluates the WHERE clause on all rows before it deletes row 1, so it reports
+# the overflow and not the RESTRICT error of row 1.
 test delete-restrict-parent-reports-where-error-before-restrict {
     PRAGMA foreign_keys = ON;
     CREATE TABLE p(id INTEGER PRIMARY KEY, v INTEGER);

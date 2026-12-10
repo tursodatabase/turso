@@ -290,10 +290,10 @@ fn emit_delete_rowset(
             db: table_ref.namespace.database_id,
         });
 
-        // Open all indexes for writing (needed for DELETE). IdxDelete finds its
-        // cursor by key, so reuse the cursor that InitLoop or the RowSet plan
-        // already has for each index. OpenWrite then keeps the open cursor
-        // instead of allocating one that nothing uses.
+        // Open all indexes for writing. IdxDelete uses the first cursor with the
+        // key of its index, which InitLoop or the RowSet plan already opened, so
+        // reuse that cursor. OpenWrite on an open cursor with the same root page
+        // does not allocate a new cursor.
         let write_indices: Vec<_> = resolver.with_schema(table_ref.namespace.database_id, |s| {
             s.get_indices(table_ref.namespace.id, table_ref.table.name())
                 .cloned()
@@ -359,7 +359,7 @@ fn emit_clear_btree_delete(
     }
     turso_assert!(
         !plan.checks_fks,
-        "a DELETE from a child or parent table without a WHERE clause scans the table, so record_delete_optimizer_safety requires a RowSet"
+        "ClearBtree must not erase a child or parent table: with foreign keys on and no WHERE clause, record_delete_optimizer_safety requires a RowSet"
     );
 
     for index in &plan.indexes {
@@ -1026,7 +1026,8 @@ fn emit_delete_insns_when_triggers_present(
                 )?;
             }
 
-            // The triggers may have changed the table, so seek the row again.
+            // The BEFORE DELETE triggers may have changed the table or deleted
+            // this row, so seek the row again.
             program.emit_insn(Insn::NotExists {
                 cursor: main_table_cursor_id,
                 rowid_reg,

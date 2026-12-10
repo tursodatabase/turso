@@ -614,8 +614,10 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
          b INTEGER REFERENCES plain_parent(id) ON DELETE RESTRICT)",
     )?;
     conn.execute("CREATE TABLE no_fks(id INTEGER PRIMARY KEY)")?;
-    // EXPLAIN lists the main program first, and its addresses are the row
-    // numbers. The FK action programs that follow start again at address 0.
+    // Look only at the main program, because an FK action program can have its
+    // own RowSetAdd. EXPLAIN lists the main program first, and its addresses are
+    // the row numbers. The FK action programs that follow start again at
+    // address 0.
     let delete_uses_rowset = |conn: &Arc<Connection>, table: &str, where_clause: &str| {
         limbo_exec_rows(
             conn,

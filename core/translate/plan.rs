@@ -1280,13 +1280,14 @@ pub enum DmlSafetyReason {
     /// so writes could invalidate the live iterator.
     IndexMethodNotMaterialized,
     /// A foreign key that references the target table has an ON UPDATE or ON DELETE
-    /// action (CASCADE, SET NULL or SET DEFAULT), and the statement can change its
-    /// parent key. The action can write the target table while the scan is open.
+    /// action (CASCADE, SET NULL or SET DEFAULT), and the statement can change or delete
+    /// the parent key of that foreign key. The action can write the target table while
+    /// the scan is open.
     FkCascade,
     /// Foreign key constraints are on, the WHERE clause can find more than one row, and
-    /// the UPDATE changes a child key or a parent key, or the DELETE removes rows of a
-    /// child or parent table. SQLite then collects the rowids first and writes the rows
-    /// in rowid order.
+    /// one of these is true: the UPDATE changes a child key or a parent key; the DELETE
+    /// removes rows of a child or parent table. SQLite then collects the rowids first and
+    /// writes the rows in rowid order.
     ForeignKeyChange,
 }
 
@@ -1329,8 +1330,8 @@ pub struct DeletePlan {
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this DELETE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
-    /// Foreign key constraints are on, and the target table is the child or the parent
-    /// of a foreign key (sqlite3FkRequired in SQLite).
+    /// True if foreign key constraints are on and the target table is the child or the
+    /// parent of a foreign key (sqlite3FkRequired in SQLite).
     pub checks_fks: bool,
 }
 
