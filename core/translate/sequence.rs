@@ -462,6 +462,69 @@ pub fn emit_disk_read_nextval(
     Ok(())
 }
 
+/// Emit bytecode that reads the state row `(value, is_called)` of a sequence
+/// from its backing table into `value_reg` and `is_called_reg`. The read runs
+/// in a transaction of its own when the connection has one that may not see
+/// the last `nextval`, as `nextval` does, because sequence state does not
+/// follow the snapshot of the transaction that reads it.
+pub fn emit_sequence_state_read(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    seq_name: &str,
+    seq: &Sequence,
+    value_reg: usize,
+    is_called_reg: usize,
+) -> Result<()> {
+    let database_id = namespace.database_id;
+    let (root_page, cursor_id) = open_backing_table_cursor(program, resolver, namespace, seq_name)?;
+    program.begin_read_on_database(database_id, resolver)?;
+
+    let path_kind_reg = program.alloc_register();
+    let saved_outer_reg = program.alloc_register();
+    let status_reg = program.alloc_register();
+    program.emit_insn(Insn::SequenceBeginInnerTx {
+        db: database_id,
+        path_kind_reg,
+        saved_outer_reg,
+        read_only: true,
+    });
+    program.emit_insn(Insn::OpenRead {
+        cursor_id,
+        root_page,
+        db: database_id,
+    });
+    let empty_label = program.allocate_label();
+    let done_label = program.allocate_label();
+    emit_seek_state_row(program, cursor_id, seq, empty_label);
+    program.emit_column_or_rowid(cursor_id, 0, value_reg);
+    program.emit_column_or_rowid(cursor_id, 1, is_called_reg);
+    program.emit_insn(Insn::Goto {
+        target_pc: done_label,
+    });
+    program.preassign_label_to_next_insn(empty_label);
+    program.emit_insn(Insn::Int64 {
+        _p1: 0,
+        out_reg: value_reg,
+        _p3: 0,
+        value: seq.start_value,
+    });
+    program.emit_insn(Insn::Integer {
+        dest: is_called_reg,
+        value: 0,
+    });
+    program.preassign_label_to_next_insn(done_label);
+    program.emit_insn(Insn::Close { cursor_id });
+    program.emit_insn(Insn::SequenceCommitInnerTx {
+        db: database_id,
+        path_kind_reg,
+        saved_outer_reg,
+        status_reg,
+        read_only: true,
+    });
+    Ok(())
+}
+
 /// Emit bytecode that makes the sequence's next id come after `value_reg`.
 /// Used for AUTOINCREMENT when an INSERT supplies an explicit rowid, so that
 /// later generated ids never reuse it. Mirrors `Sequence::advance_past`, but

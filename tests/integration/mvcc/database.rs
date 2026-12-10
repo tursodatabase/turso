@@ -4314,6 +4314,29 @@ fn test_sequence_watermark_tracks_nextval_allocations() {
     assert_eq!(rows[0][0].as_int().unwrap(), 3);
 }
 
+#[test]
+fn test_sequence_state_read_in_a_transaction_sees_nextval_of_other_connections() {
+    let db = MvccTestDbNoConn::new_with_random_db();
+    let reader = db.connect();
+    let writer = db.connect();
+    reader.execute("CREATE SEQUENCE s START WITH 1").unwrap();
+
+    reader.execute("BEGIN CONCURRENT").unwrap();
+    let rows = get_rows(&reader, "SELECT last_value, is_called FROM s");
+    assert_eq!(rows[0][0].as_int().unwrap(), 1);
+    assert_eq!(rows[0][1].as_int().unwrap(), 0);
+
+    let rows = get_rows(&writer, "SELECT nextval('s')");
+    assert_eq!(rows[0][0].as_int().unwrap(), 1);
+    let rows = get_rows(&writer, "SELECT nextval('s')");
+    assert_eq!(rows[0][0].as_int().unwrap(), 2);
+
+    let rows = get_rows(&reader, "SELECT last_value, is_called FROM s");
+    assert_eq!(rows[0][0].as_int().unwrap(), 2);
+    assert_eq!(rows[0][1].as_int().unwrap(), 1);
+    reader.execute("COMMIT").unwrap();
+}
+
 /// What this test checks: a sync-style cursor that bounds its scan by
 /// `sequence_watermark_experimental()` (read *outside* a transaction, as the
 /// contract requires) never skips a committed row, even while many writers

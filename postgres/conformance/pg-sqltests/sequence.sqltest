@@ -596,3 +596,113 @@ test create-sequence-reports-a-repeated-as-before-a-bad-type {
 expect error {
     conflicting or redundant options
 }
+
+test sequence-is-a-relation-with-start-state {
+    CREATE SEQUENCE rel_fresh;
+    SELECT last_value, log_cnt, is_called FROM rel_fresh;
+}
+expect {
+    1|0|f
+}
+
+test sequence-relation-follows-nextval {
+    CREATE SEQUENCE rel_next START 10 INCREMENT 5;
+    SELECT nextval('rel_next'), nextval('rel_next');
+    SELECT last_value, is_called FROM rel_next;
+}
+expect {
+    10|15
+    15|t
+}
+
+test sequence-relation-follows-setval {
+    CREATE SEQUENCE rel_set;
+    SELECT setval('rel_set', 40, false);
+    SELECT last_value, is_called FROM rel_set;
+    SELECT setval('rel_set', 50);
+    SELECT last_value, is_called FROM rel_set;
+}
+expect {
+    40
+    40|f
+    50
+    50|t
+}
+
+test sequence-relation-descending {
+    CREATE SEQUENCE rel_down INCREMENT -3 MINVALUE -100 MAXVALUE 100 START 100;
+    SELECT nextval('rel_down'), nextval('rel_down');
+    SELECT last_value, is_called FROM rel_down;
+}
+expect {
+    100|97
+    97|t
+}
+
+test serial-column-sequence-is-a-relation {
+    CREATE TABLE rel_serial (id bigserial PRIMARY KEY, title text);
+    INSERT INTO rel_serial (title) VALUES ('a'), ('b');
+    SELECT last_value, is_called FROM rel_serial_id_seq;
+}
+expect {
+    2|t
+}
+
+test sequence-relation-in-schema-and-with-alias {
+    CREATE SCHEMA rel_ns;
+    CREATE SEQUENCE rel_ns.s START 7;
+    SELECT q.last_value, q.is_called FROM rel_ns.s AS q;
+}
+expect {
+    7|f
+}
+
+test sequence-relation-star {
+    CREATE SEQUENCE rel_star START 3;
+    SELECT * FROM rel_star;
+}
+expect {
+    3|0|f
+}
+
+test sequence-relation-found-in-a-later-search-path-schema {
+    CREATE SCHEMA rel_sp_a;
+    CREATE SCHEMA rel_sp_b;
+    CREATE SEQUENCE rel_sp_b.q START 9;
+    SET search_path = rel_sp_a, rel_sp_b;
+    SELECT * FROM q;
+}
+expect {
+    9|0|f
+}
+
+test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
+    CREATE SCHEMA rel_hide_a;
+    CREATE SCHEMA rel_hide_b;
+    CREATE SEQUENCE rel_hide_a.r START 7;
+    CREATE TABLE rel_hide_b.r (x int);
+    INSERT INTO rel_hide_b.r VALUES (42);
+    SET search_path = rel_hide_a, rel_hide_b;
+    SELECT * FROM r;
+}
+expect {
+    7|0|f
+}
+
+test sequence-relation-shows-nextval-calls-made-in-the-transaction {
+    CREATE SEQUENCE rel_tx_seq;
+    BEGIN;
+    SELECT last_value, is_called FROM rel_tx_seq;
+    SELECT nextval('rel_tx_seq');
+    SELECT last_value, is_called FROM rel_tx_seq;
+    SELECT nextval('rel_tx_seq');
+    SELECT last_value, is_called FROM rel_tx_seq;
+    COMMIT;
+}
+expect {
+    1|f
+    1
+    1|t
+    2
+    2|t
+}
