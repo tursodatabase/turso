@@ -118,7 +118,7 @@
 //! - Neumann and Kemper, Unnesting Arbitrary Queries: <https://db.cs.tum.edu/teaching/ws2122/foundationsde/unnesting.pdf>
 //! - Neumann, A Formalization of Top-Down Unnesting: <https://arxiv.org/abs/2412.04294>
 
-use crate::ast::{self, Expr, FunctionTail, Name, SortOrder, TableInternalId, UnaryOperator};
+use crate::ast::{self, Expr, SortOrder, TableInternalId, UnaryOperator};
 use rustc_hash::FxHashMap as HashMap;
 use smallvec::SmallVec;
 
@@ -1189,20 +1189,12 @@ fn uses_outer_tables_outside_where(plan: &SelectPlan, outer_table_ids: &[TableIn
 
 /// Keep the zero that `count` and `total` return for an empty input.
 fn coalesce_with_zero(value: Expr, zero: &str) -> Expr {
-    Expr::FunctionCall {
-        name: Name::exact("coalesce".to_string()),
-        distinctness: None,
+    Expr::Coalesce {
         args: vec![
             Box::new(value),
             Box::new(Expr::Literal(ast::Literal::Numeric(zero.to_string()))),
         ],
-        order_by: vec![],
-        within_group: vec![],
-        filter_over: FunctionTail {
-            filter_clause: None,
-            over_clause: None,
-        },
-        schema_expr: Default::default(),
+        ty: None,
     }
 }
 

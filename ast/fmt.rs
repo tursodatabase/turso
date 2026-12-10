@@ -1229,6 +1229,13 @@ impl WriteSql for Expr {
                 comma(args, s, context)?;
                 s.punct(")")
             }
+            // Printed as a call, which the SQLite parser reads back as this node.
+            Self::Coalesce { args, .. } => {
+                s.text("coalesce")?;
+                s.punct("(")?;
+                comma(args, s, context)?;
+                s.punct(")")
+            }
             Self::Name(name) => name.write_sql(s, context),
             Self::NotNull(sub_expr) => {
                 sub_expr.write_sql(s, context)?;

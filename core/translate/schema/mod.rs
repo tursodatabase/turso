@@ -611,7 +611,7 @@ fn validate_check_types_in_expr(
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }
         }
-        ast::Expr::TypedCall { args, .. } => {
+        ast::Expr::TypedCall { args, .. } | ast::Expr::Coalesce { args, .. } => {
             for arg in args {
                 validate_check_types_in_expr(arg, columns, resolver)?;
             }

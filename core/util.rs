@@ -787,6 +787,23 @@ fn exprs_match(
                     .zip(args2)
                     .all(|(a1, a2)| exprs_match(a1, a2, operands_can_swap, self_table))
         }
+        (
+            Expr::Coalesce {
+                args: args1,
+                ty: ty1,
+            },
+            Expr::Coalesce {
+                args: args2,
+                ty: ty2,
+            },
+        ) => {
+            ty1 == ty2
+                && args1.len() == args2.len()
+                && args1
+                    .iter()
+                    .zip(args2)
+                    .all(|(a1, a2)| exprs_match(a1, a2, operands_can_swap, self_table))
+        }
         (Expr::Id(id1), Expr::Id(id2)) => check_ident_equivalency(id1.as_str(), id2.as_str()),
         (Expr::Unary(op1, expr1), Expr::Unary(op2, expr2)) => {
             op1 == op2 && exprs_match(expr1, expr2, operands_can_swap, self_table)

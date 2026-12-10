@@ -482,6 +482,7 @@ impl CrossDbCheckCtx<'_> {
                 | ast::Expr::FunctionCall { .. }
                 | ast::Expr::FunctionCallStar { .. }
                 | ast::Expr::TypedCall { .. }
+                | ast::Expr::Coalesce { .. }
                 | ast::Expr::MergedColumn(..)
                 | ast::Expr::Id(..)
                 | ast::Expr::Column { .. }

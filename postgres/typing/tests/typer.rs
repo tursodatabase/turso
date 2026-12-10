@@ -328,28 +328,35 @@ fn coalesce_of_two_varchar_lengths_is_varchar_without_a_length() {
             false
         }
     }
-    let coalesce = |args: Vec<ast::Expr>| ast::Expr::FunctionCall {
-        name: ast::Name::exact("COALESCE".to_string()),
-        distinctness: None,
+    let coalesce = |args: Vec<ast::Expr>| ast::Expr::Coalesce {
         args: args.into_iter().map(Box::new).collect(),
-        order_by: vec![],
-        within_group: vec![],
-        filter_over: ast::FunctionTail {
-            filter_clause: None,
-            over_clause: None,
-        },
-        schema_expr: Default::default(),
+        ty: None,
     };
-    let expr_type = |expr| turso_pg_typing::expr_type(&expr, &Builtins, &Varchars);
+    let result_type = |expr| {
+        type_expr(&expr, &Builtins, &Varchars)
+            .ok()
+            .map(|(_, ty)| ty)
+    };
     assert_eq!(
-        expr_type(coalesce(vec![column(0), column(0)])),
+        result_type(coalesce(vec![column(0), column(0)])),
         Some(varchar(5))
     );
     assert_eq!(
-        expr_type(coalesce(vec![column(0), column(1)])),
+        result_type(coalesce(vec![column(0), column(1)])),
         Some(DialectType {
             id: TypeId(VARCHAR),
             modifier: TypeMod::NONE,
         })
     );
+}
+
+/// A binder can type an expression again after the typer wrote it, so a
+/// COALESCE that the typer wrote keeps its type.
+#[test]
+fn a_typed_coalesce_keeps_its_type() {
+    let coalesce = ast::Expr::Coalesce {
+        args: vec![Box::new(column(0)), Box::new(typed_const("1", INT8))],
+        ty: Some(ty(INT8)),
+    };
+    assert_eq!(typed(coalesce.clone(), &[INT8]), Ok((coalesce, ty(INT8))));
 }

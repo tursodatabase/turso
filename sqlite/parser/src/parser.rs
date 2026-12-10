@@ -2197,8 +2197,27 @@ impl<'a> Parser<'a> {
                         let filter_over = self.parse_filter_over()?;
                         clause_height = clause_height.max(self.last_expr_height);
                         self.last_expr_height = 1 + clause_height;
+                        // COALESCE has its own node, as in the PostgreSQL
+                        // translator, so that a COALESCE read back from
+                        // stored SQL matches one in a query. A call that
+                        // SQLite refuses stays a call, which gives the error.
+                        // A quoted name names the same function.
+                        let name = Name::from_bytes(name);
+                        if name.as_str().eq_ignore_ascii_case("coalesce")
+                            && distinct.is_none()
+                            && exprs.len() >= 2
+                            && order_by.is_empty()
+                            && within_group.is_empty()
+                            && filter_over.filter_clause.is_none()
+                            && filter_over.over_clause.is_none()
+                        {
+                            return Ok(Box::new(Expr::Coalesce {
+                                args: exprs,
+                                ty: None,
+                            }));
+                        }
                         return Ok(Box::new(Expr::FunctionCall {
-                            name: Name::from_bytes(name),
+                            name,
                             distinctness: distinct,
                             args: exprs,
                             order_by,

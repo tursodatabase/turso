@@ -834,6 +834,13 @@ pub enum Expr {
         // (pg_index.indclass).
         comparison: Option<Operator>,
     },
+    /// COALESCE (PostgreSQL's CoalesceExpr). `ty` is set once the dialect's
+    /// typer typed it; each argument is then a typed node or a column,
+    /// converted to `ty`.
+    Coalesce {
+        args: Vec<Box<Expr>>,
+        ty: Option<DialectType>,
+    },
 }
 
 impl Default for Expr {

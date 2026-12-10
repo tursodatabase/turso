@@ -43,6 +43,10 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
             typer,
         ),
         ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, typer),
+        // The result is one of the arguments, as for the function coalesce.
+        ast::Expr::Coalesce { args, ty: _ty } => {
+            result_type(ResultType::OneOfTheArguments, args, typer)
+        }
         ast::Expr::TypedConst { .. } | ast::Expr::TypedCall { .. } => {
             unreachable!("SQLite does not construct typed nodes")
         }

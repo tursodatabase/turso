@@ -128,9 +128,9 @@ impl Typer<'_> {
     fn typed(&self, expr: &ast::Expr) -> Result<(ast::Expr, DialectType), TypeError> {
         match expr {
             // A node that the typer wrote keeps its type.
-            ast::Expr::TypedConst { .. } | ast::Expr::TypedCall { .. } => {
-                Ok(self.with_type(expr.clone()))
-            }
+            ast::Expr::TypedConst { .. }
+            | ast::Expr::TypedCall { .. }
+            | ast::Expr::Coalesce { ty: Some(_), .. } => Ok(self.with_type(expr.clone())),
             ast::Expr::Literal(ast::Literal::Numeric(text)) => {
                 let ty = self.builtin(integer_constant_type(text)?)?;
                 let value = ast::Literal::Numeric(text.clone());
@@ -153,25 +153,8 @@ impl Typer<'_> {
             // PostgreSQL has no node for parentheses.
             ast::Expr::Parenthesized(items) if items.len() == 1 => self.typed(&items[0]),
             // A CoalesceExpr (transformCoalesceExpr) converts each argument to
-            // the common type of the arguments. The translator writes a
-            // CoalesceExpr as a call named coalesce.
-            // FIXME(pg-catalog): a quoted or qualified call such as
-            // "coalesce"(1, 2) also has this form, but PostgreSQL has no
-            // function coalesce and refuses it with 42883. A node for
-            // CoalesceExpr in the AST would keep the two apart.
-            ast::Expr::FunctionCall {
-                name,
-                distinctness: None,
-                args,
-                order_by,
-                within_group,
-                filter_over:
-                    ast::FunctionTail {
-                        filter_clause: None,
-                        over_clause: None,
-                    },
-                schema_expr,
-            } if is_coalesce(name) && order_by.is_empty() && within_group.is_empty() => {
+            // the common type of the arguments.
+            ast::Expr::Coalesce { args, ty: None } => {
                 let typed = args
                     .iter()
                     .map(|arg| self.typed(arg))
@@ -193,18 +176,16 @@ impl Typer<'_> {
                         .map(Box::new)
                     })
                     .collect::<Result<Vec<_>, _>>()?;
-                Ok(self.with_type(ast::Expr::FunctionCall {
-                    name: name.clone(),
-                    distinctness: None,
-                    args,
-                    order_by: Vec::new(),
-                    within_group: Vec::new(),
-                    filter_over: ast::FunctionTail {
-                        filter_clause: None,
-                        over_clause: None,
+                // common_type keeps the modifier only when all arguments
+                // have one type, which is the modifier that exprTypmod gives
+                // a CoalesceExpr.
+                Ok((
+                    ast::Expr::Coalesce {
+                        args,
+                        ty: Some(common),
                     },
-                    schema_expr: *schema_expr,
-                }))
+                    common,
+                ))
             }
             // A NullTest (transformExprRecurse) takes an argument of any type.
             // The engine's IS NULL gives the same result for a value that is
@@ -419,14 +400,10 @@ fn boolean_test_name(not: bool, value: ast::TruthValue) -> &'static str {
 }
 
 /// The type of the bound expression `expr` (exprType in nodeFuncs.c), or None
-/// when it is not known. A typed constant and a typed call hold their type,
-/// and `context` knows the type of a column. A NullTest, a BooleanTest, a
-/// DistinctExpr (binary IS) and a BoolExpr (NOT, AND, OR) are boolean by
-/// their kind. The typer converts each argument of a COALESCE to the common
-/// type, so a COALESCE whose arguments have one type has that type, with
-/// the modifier that exprTypmod gives. In an
-/// expression that the typer did not type, the arguments can have different
-/// types. Then this function gives None, and core chooses the type.
+/// when it is not known. A typed constant, a typed COALESCE and a typed call
+/// hold their type, and `context` knows the type of a column. A NullTest, a
+/// BooleanTest, a DistinctExpr (binary IS) and a BoolExpr (NOT, AND, OR) are
+/// boolean by their kind. Other nodes give None.
 pub fn expr_type(
     expr: &ast::Expr,
     catalog: &dyn Catalog,
@@ -434,6 +411,7 @@ pub fn expr_type(
 ) -> Option<DialectType> {
     match expr {
         ast::Expr::TypedConst { value: _value, ty } => Some(*ty),
+        ast::Expr::Coalesce { args: _args, ty } => *ty,
         ast::Expr::TypedCall {
             function: _function,
             args: _args,
@@ -458,47 +436,8 @@ pub fn expr_type(
             ast::Operator::And | ast::Operator::Or | ast::Operator::Is | ast::Operator::IsNot,
             _,
         ) => type_named("bool", catalog),
-        ast::Expr::FunctionCall {
-            name,
-            args,
-            distinctness: _distinctness,
-            order_by: _order_by,
-            within_group: _within_group,
-            filter_over: _filter_over,
-            schema_expr: _schema_expr,
-        } if is_coalesce(name) => {
-            // FIXME(pg-catalog): PostgreSQL's CoalesceExpr stores its type
-            // (coalescetype). This finds it again from the arguments, so it
-            // needs the type of each argument where it is asked, such as a
-            // column of SELF_TABLE during a write. A COALESCE node that stores
-            // its type replaces this.
-            // exprTypmod gives a CoalesceExpr the modifier of its arguments
-            // when they all have one modifier, and no modifier otherwise.
-            let types = args
-                .iter()
-                .map(|arg| expr_type(arg, catalog, context))
-                .collect::<Option<Vec<_>>>()?;
-            let (first, rest) = types.split_first()?;
-            if rest.iter().any(|ty| ty.id != first.id) {
-                return None;
-            }
-            let modifier = if rest.iter().all(|ty| ty.modifier == first.modifier) {
-                first.modifier
-            } else {
-                TypeMod::NONE
-            };
-            Some(DialectType {
-                id: first.id,
-                modifier,
-            })
-        }
         _ => None,
     }
-}
-
-/// Whether a call named `name` is COALESCE.
-fn is_coalesce(name: &ast::Name) -> bool {
-    name.as_str().eq_ignore_ascii_case("coalesce")
 }
 
 /// The type named `name` (without a modifier), as `catalog` finds it.

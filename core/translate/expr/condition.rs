@@ -697,6 +697,7 @@ fn translate_leaf_condition_expr(
         | ast::Expr::Cast { .. }
         | ast::Expr::FunctionCall { .. }
         | ast::Expr::TypedCall { .. }
+        | ast::Expr::Coalesce { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Column { .. }

@@ -396,6 +396,13 @@ impl Printer<'_> {
             {
                 self.function_call(name.as_str(), args)
             }
+            ast::Expr::Coalesce { args, .. } => {
+                let args = args
+                    .iter()
+                    .map(|arg| self.expr(arg))
+                    .collect::<Option<Vec<_>>>()?;
+                coalesce(&args)
+            }
             ast::Expr::Subquery(select) => self.scalar_subquery(select),
             ast::Expr::Collate(operand, collation) => self.collate(operand, collation),
             _ => None,
@@ -642,9 +649,6 @@ impl Printer<'_> {
             .map(|arg| self.expr(arg))
             .collect::<Option<Vec<_>>>()?;
         let name = name.to_ascii_lowercase();
-        if name == "coalesce" {
-            return coalesce(&args);
-        }
         let [arg] = args.as_slice() else {
             return None;
         };

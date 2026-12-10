@@ -43,7 +43,7 @@ pub(crate) fn type_expr(
         // A constant or a column alone keeps its node, because the
         // hand-written rules of the expression that holds it read that node.
         match turso_pg_typing::type_expr(node, &RegisteredNames, context) {
-            Ok((typed @ ast::Expr::TypedCall { .. }, _)) => {
+            Ok((typed @ (ast::Expr::TypedCall { .. } | ast::Expr::Coalesce { .. }), _)) => {
                 *node = typed;
                 Ok(WalkControl::SkipChildren)
             }

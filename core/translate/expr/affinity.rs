@@ -120,6 +120,7 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::TypedCall { .. }
+        | ast::Expr::Coalesce { .. }
         | ast::Expr::Id(_)
         | ast::Expr::InList { .. }
         | ast::Expr::InSelect { .. }
@@ -172,6 +173,7 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::TypedCall { .. }
+        | ast::Expr::Coalesce { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Parameter(_) => StorageClassMask::all(),

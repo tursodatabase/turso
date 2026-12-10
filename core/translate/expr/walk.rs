@@ -115,7 +115,8 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(arg));
                                 }
                             }
-                            ast::Expr::TypedCall { args, .. } => {
+                            ast::Expr::TypedCall { args, .. }
+                            | ast::Expr::Coalesce { args, .. } => {
                                 for arg in args.$iter().rev() {
                                     stack.push(WalkItem::Expr(arg));
                                 }
@@ -333,7 +334,7 @@ pub(crate) fn for_each_child_mut(
                 over_clause(over, visit)?;
             }
         }
-        ast::Expr::TypedCall { args, .. } => {
+        ast::Expr::TypedCall { args, .. } | ast::Expr::Coalesce { args, .. } => {
             for arg in args.iter_mut() {
                 visit(arg)?;
             }

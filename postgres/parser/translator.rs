@@ -4285,18 +4285,7 @@ impl PostgreSQLTranslator {
                     .iter()
                     .map(|a| Ok(Box::new(self.translate_expr(a)?)))
                     .collect::<Result<Vec<_>, ParseError>>()?;
-                Ok(ast::Expr::FunctionCall {
-                    name: exact_name("COALESCE"),
-                    distinctness: None,
-                    args,
-                    order_by: vec![],
-                    within_group: vec![],
-                    filter_over: ast::FunctionTail {
-                        filter_clause: None,
-                        over_clause: None,
-                    },
-                    schema_expr: Default::default(),
-                })
+                Ok(ast::Expr::Coalesce { args, ty: None })
             }
             Some(pg_query::protobuf::node::Node::MinMaxExpr(minmax)) => {
                 use pg_query::protobuf::MinMaxOp;
@@ -6085,13 +6074,13 @@ impl PostgreSQLTranslator {
                 select: ast::OneSelect::Select {
                     distinctness: None,
                     columns: vec![ast::ResultColumn::Expr(
-                        Box::new(call(
-                            "coalesce",
-                            vec![
+                        Box::new(ast::Expr::Coalesce {
+                            args: vec![
                                 Box::new(call("array_agg", vec![Box::new(ast::Expr::Id(column))])),
                                 Box::new(call("array", vec![])),
                             ],
-                        )),
+                            ty: None,
+                        }),
                         None,
                     )],
                     from: Some(ast::FromClause {
@@ -6297,10 +6286,10 @@ impl PostgreSQLTranslator {
             ],
         );
         let no_limit = ast::Expr::Literal(ast::Literal::Numeric(when_null.into()));
-        Ok(Some(Box::new(function_call(
-            "coalesce",
-            vec![checked_value, no_limit],
-        ))))
+        Ok(Some(Box::new(ast::Expr::Coalesce {
+            args: vec![Box::new(checked_value), Box::new(no_limit)],
+            ty: None,
+        })))
     }
 
     /// `only_target_in_scope` is false when the FROM clause of an UPDATE adds
@@ -6774,7 +6763,8 @@ impl PostgreSQLTranslator {
             | ast::Expr::Array { .. }
             | ast::Expr::Subscript { .. }
             | ast::Expr::TypedConst { .. }
-            | ast::Expr::TypedCall { .. } => expr,
+            | ast::Expr::TypedCall { .. }
+            | ast::Expr::Coalesce { .. } => expr,
         })
     }
 
@@ -8767,17 +8757,9 @@ fn json_type_or_raise(
     };
     let expected_type = string(expected_type);
     ast::Expr::Case {
-        base: Some(Box::new(ast::Expr::FunctionCall {
-            name: exact_name("coalesce"),
-            distinctness: None,
+        base: Some(Box::new(ast::Expr::Coalesce {
             args: vec![Box::new(json_type), expected_type.clone()],
-            order_by: vec![],
-            within_group: vec![],
-            filter_over: ast::FunctionTail {
-                filter_clause: None,
-                over_clause: None,
-            },
-            schema_expr: Default::default(),
+            ty: None,
         })),
         when_then_pairs: std::iter::once((expected_type, Box::new(value)))
             .chain(
@@ -14220,11 +14202,10 @@ mod tests {
         if let ast::Stmt::Select(select) = translated {
             if let ast::OneSelect::Select { columns, .. } = &select.body.select {
                 if let ast::ResultColumn::Expr(expr, _) = &columns[0] {
-                    if let ast::Expr::FunctionCall { name, args, .. } = &**expr {
-                        assert_eq!(name.as_str(), "COALESCE");
+                    if let ast::Expr::Coalesce { args, ty: None } = &**expr {
                         assert_eq!(args.len(), 3);
                     } else {
-                        panic!("Expected COALESCE function call");
+                        panic!("Expected a COALESCE node");
                     }
                 }
             }

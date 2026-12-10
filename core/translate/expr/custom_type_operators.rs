@@ -103,18 +103,7 @@ pub(crate) fn read_literal_operands(
     let context = ExprContext::new(tables, resolver);
     let dialect = resolver.catalog.dialect.as_ref();
     walk_outside_aggregates(expr, resolver, &mut |expr: &mut ast::Expr| -> Result<()> {
-        // A call that the dialect gives a type to, such as a COALESCE that the
-        // dialect typed, already has its arguments converted. The dialect's
-        // choice of a call is for calls that have no type.
-        // FIXME(pg-catalog): this finds the calls that the typer wrote by
-        // their type, so it also skips an untyped COALESCE whose arguments
-        // have one type. A COALESCE node that stores its type, as
-        // PostgreSQL's CoalesceExpr does, would keep the two apart.
-        let typed_call = matches!(expr, ast::Expr::FunctionCall { .. })
-            && expr_dialect_type(expr, tables, resolver).is_some();
-        let cast_to = if typed_call {
-            None
-        } else if let ast::Expr::FunctionCall {
+        let cast_to = if let ast::Expr::FunctionCall {
             name,
             args,
             filter_over,
@@ -124,6 +113,13 @@ pub(crate) fn read_literal_operands(
         {
             let windowed = filter_over.over_clause.is_some();
             choose_function_call(name, windowed, args, within_group, &context, dialect)?
+        } else if let ast::Expr::Coalesce { args, ty: None } = expr {
+            // A COALESCE that the dialect did not type gets the dialect's
+            // rule for a call named coalesce.
+            let mut name = ast::Name::exact("coalesce".to_string());
+            let cast_to = choose_function_call(&mut name, false, args, &[], &context, dialect)?;
+            turso_assert!(name.as_str() == "coalesce", "the dialect renamed COALESCE");
+            cast_to
         } else if let ast::Expr::Case {
             when_then_pairs,
             else_expr,
@@ -580,6 +576,7 @@ fn operator_uses(expr: &mut ast::Expr) -> (Vec<&mut ast::Expr>, Vec<OperatorUse>
         | ast::Expr::FieldAccess { .. }
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::TypedCall { .. }
+        | ast::Expr::Coalesce { .. }
         | ast::Expr::Id(_)
         | ast::Expr::IsNull(_)
         | ast::Expr::BooleanTest { .. }

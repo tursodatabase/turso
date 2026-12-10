@@ -1089,6 +1089,10 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
                 .chain(else_expr.as_deref());
             check_comparable_results(results, context)
         }
+        // The result is one of the arguments, as for the function coalesce.
+        Expr::Coalesce { args, .. } => {
+            check_comparable_results(args.iter().map(|arg| arg.as_ref()), context)
+        }
         Expr::FunctionCall { name, args, .. } => {
             let func = context
                 .catalog()
@@ -1662,9 +1666,9 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         | Expr::NotNull(expr)
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
-        Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
-            args.iter().for_each(|arg| f(arg))
-        }
+        Expr::FunctionCall { args, .. }
+        | Expr::TypedCall { args, .. }
+        | Expr::Coalesce { args, .. } => args.iter().for_each(|arg| f(arg)),
         Expr::AggregateOfEnclosingQuery { call, .. } => f(call),
         Expr::InList { lhs, rhs, .. } => {
             f(lhs);

@@ -290,6 +290,14 @@ fn translate_expr_by_kind(
             target_register,
             resolver,
         ),
+        ast::Expr::Coalesce { args, ty } => translate_coalesce(
+            program,
+            referenced_tables,
+            args,
+            ty.is_some(),
+            target_register,
+            resolver,
+        ),
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")
         }
@@ -1458,34 +1466,14 @@ fn translate_function_call_expr(
                 }
                 ScalarFunc::Coalesce => {
                     let args = expect_arguments_min!(args, 2, srf);
-
-                    // coalesce function is implemented as a series of not null checks
-                    // whenever a not null check succeeds, we jump to the end of the series
-                    let label_coalesce_end = program.allocate_label();
-                    let values_type = untyped_values_type(
-                        args.iter().map(|arg| arg.as_ref()),
+                    translate_coalesce(
+                        program,
                         referenced_tables,
+                        args,
+                        false,
+                        target_register,
                         resolver,
-                    )?;
-                    for (index, arg) in args.iter().enumerate() {
-                        let reg = translate_returned_value(
-                            program,
-                            referenced_tables,
-                            arg,
-                            values_type.as_ref(),
-                            target_register,
-                            resolver,
-                        )?;
-                        if index < args.len() - 1 {
-                            program.emit_insn(Insn::NotNull {
-                                reg,
-                                target_pc: label_coalesce_end,
-                            });
-                        }
-                    }
-                    program.preassign_label_to_next_insn(label_coalesce_end);
-
-                    Ok(target_register)
+                    )
                 }
                 ScalarFunc::LastInsertRowid => {
                     let regs = program.alloc_register();
@@ -3448,5 +3436,47 @@ fn translate_typed_call(
     };
     let arg_registers: Vec<usize> = (start..start + args.len()).collect();
     emit_function_call(program, func_ctx, &arg_registers, target_register)?;
+    Ok(target_register)
+}
+
+/// Translates COALESCE: each argument in turn goes to `target_register`
+/// until one is not NULL. `typed` says that the dialect typed the COALESCE
+/// and converted each argument to its type. Otherwise the values are
+/// converted to one custom type here ([untyped_values_type]).
+fn translate_coalesce(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    args: &[Box<ast::Expr>],
+    typed: bool,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let values_type = if typed {
+        None
+    } else {
+        untyped_values_type(
+            args.iter().map(|arg| arg.as_ref()),
+            referenced_tables,
+            resolver,
+        )?
+    };
+    let label_end = program.allocate_label();
+    for (index, arg) in args.iter().enumerate() {
+        let reg = translate_returned_value(
+            program,
+            referenced_tables,
+            arg,
+            values_type.as_ref(),
+            target_register,
+            resolver,
+        )?;
+        if index < args.len() - 1 {
+            program.emit_insn(Insn::NotNull {
+                reg,
+                target_pc: label_end,
+            });
+        }
+    }
+    program.preassign_label_to_next_insn(label_end);
     Ok(target_register)
 }

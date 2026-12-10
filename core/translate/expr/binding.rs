@@ -666,6 +666,10 @@ pub(crate) fn expr_dialect_type(
 ) -> Option<ast::DialectType> {
     match expr {
         Expr::TypedConst { value: _value, ty } => Some(*ty),
+        Expr::Coalesce {
+            args: _args,
+            ty: Some(ty),
+        } => Some(*ty),
         Expr::TypedCall {
             function: _function,
             args: _args,
