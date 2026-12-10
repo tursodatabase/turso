@@ -220,6 +220,12 @@ pub enum KnownGap {
 }
 
 impl KnownGap {
+    /// Whether the gap can show in a run of `dialect`, with Turso in MVCC
+    /// mode when `mvcc` is set.
+    pub fn can_show(self, dialect: Dialect, mvcc: bool) -> bool {
+        self.applies_to(dialect) && (mvcc || !self.needs_mvcc())
+    }
+
     /// Whether the gap can show in `dialect`.
     pub fn applies_to(self, dialect: Dialect) -> bool {
         match self {

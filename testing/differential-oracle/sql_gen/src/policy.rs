@@ -417,12 +417,9 @@ impl Policy {
     }
 
     /// Whether the generator steers around `gap`: the policy avoids it and
-    /// it can show in the policy's dialect, and in MVCC mode when it needs
-    /// it.
+    /// it can show in a run of the policy.
     pub fn avoids(&self, gap: KnownGap) -> bool {
-        gap.applies_to(self.dialect)
-            && (self.mvcc || !gap.needs_mvcc())
-            && self.avoided_gaps.contains(gap)
+        gap.can_show(self.dialect, self.mvcc) && self.avoided_gaps.contains(gap)
     }
 
     // =========================================================================

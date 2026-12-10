@@ -125,8 +125,9 @@ struct Args {
     #[arg(long)]
     no_avoid_known_gaps: bool,
 
-    /// Stop avoiding one known gap, by its name in `--list-known-gaps`.
-    /// Repeat the flag for more gaps.
+    /// Stop avoiding one known gap, by its name in `--list-known-gaps`. The
+    /// gap must be able to show in the run, as `--list-known-gaps` with the
+    /// same `--dialect` and `--mvcc` lists. Repeat the flag for more gaps.
     #[arg(long, value_name = "GAP")]
     no_avoid_known_gap: Vec<KnownGap>,
 
@@ -142,6 +143,15 @@ struct Args {
 enum DialectArg {
     Sqlite,
     Postgres,
+}
+
+impl From<DialectArg> for Dialect {
+    fn from(dialect: DialectArg) -> Self {
+        match dialect {
+            DialectArg::Sqlite => Dialect::Sqlite,
+            DialectArg::Postgres => Dialect::Postgres,
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]
@@ -241,13 +251,10 @@ fn fuzzer_main() -> Result<()> {
 
     let mut args = Args::parse();
     if args.list_known_gaps {
-        let dialect = match args.dialect {
-            DialectArg::Sqlite => Dialect::Sqlite,
-            DialectArg::Postgres => Dialect::Postgres,
-        };
+        let dialect = Dialect::from(args.dialect);
         for gap in AvoidedGaps::all()
             .iter()
-            .filter(|gap| gap.applies_to(dialect) && (args.mvcc || !gap.needs_mvcc()))
+            .filter(|gap| gap.can_show(dialect, args.mvcc))
         {
             println!("{gap:?}");
         }
@@ -349,6 +356,19 @@ fn fuzzer_main() -> Result<()> {
 /// Run a single fuzzer iteration, returning stats on success.
 /// Does NOT call `process::exit` — the caller decides what to do with failures.
 fn run_single_inner(args: &Args) -> Result<differential_fuzzer::SimStats> {
+    // Not avoiding a gap that cannot show in the run changes nothing, so the
+    // run would look like a check of the gap without being one.
+    let dialect = Dialect::from(args.dialect);
+    if let Some(gap) = args
+        .no_avoid_known_gap
+        .iter()
+        .find(|gap| !gap.can_show(dialect, args.mvcc))
+    {
+        bail!(
+            "--no-avoid-known-gap {gap:?} cannot show in this run; \
+             --list-known-gaps lists the gaps that can"
+        );
+    }
     if args.require_fk_shapes {
         if !foreign_keys_enabled(args) {
             bail!("--require-fk-shapes requires --foreign-keys or --profile foreign-keys");
