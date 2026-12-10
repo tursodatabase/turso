@@ -110,7 +110,7 @@ pub(crate) use condition::{emit_schema_condition_flag, translate_check_constrain
 pub(crate) use custom_type_operators::{
     check_custom_operator, check_in_subquery_operator, choose_aggregate_function,
     common_type_input, custom_operator_call, emit_operator_call_on_registers,
-    read_literal_operands,
+    read_literal_operands, strip_affinity,
 };
 pub(crate) use custom_types::read_untyped_operand_as;
 pub(crate) use custom_types::{

@@ -1556,7 +1556,8 @@ fn expr_collation_if_any(
                 .expect("a merged column must have at least two source columns");
             expr_collation_if_any(first_column, metadata, catalog)
         }
-        Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
+        Expr::Cast { expr, .. }
+        | Expr::Unary(UnaryOperator::Positive | UnaryOperator::StripAffinity, expr) => {
             expr_collation_if_any(expr, metadata, catalog)
         }
         Expr::Parenthesized(exprs) => {
@@ -1598,7 +1599,8 @@ pub(crate) fn can_have_collation(expr: &Expr) -> bool {
         | Expr::Register { .. }
         | Expr::MergedColumn(_) => true,
         Expr::Parameter(parameter) => parameter.collation().is_some(),
-        Expr::Cast { expr, .. } | Expr::Unary(UnaryOperator::Positive, expr) => {
+        Expr::Cast { expr, .. }
+        | Expr::Unary(UnaryOperator::Positive | UnaryOperator::StripAffinity, expr) => {
             can_have_collation(expr)
         }
         Expr::Parenthesized(exprs) => exprs.first().is_some_and(|e| can_have_collation(e)),

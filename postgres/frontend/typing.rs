@@ -45,7 +45,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
                 custom_operator_type(expr, core::slice::from_ref(&inner_type), typer)
                     .unwrap_or_else(|| negated_type(inner_type))
             }
-            ast::UnaryOperator::Positive => {
+            ast::UnaryOperator::Positive | ast::UnaryOperator::StripAffinity => {
                 unreachable!("without_wrappers looks through unary +")
             }
         },

@@ -1,0 +1,227 @@
+@database :memory:
+
+test plus-of-integer-literals {
+    SELECT +5, +(-5), + +5;
+}
+expect {
+    5|-5|5
+}
+
+test plus-of-int2 {
+    SELECT +5::int2;
+}
+expect {
+    5
+}
+
+test plus-of-int4 {
+    SELECT +5::int4;
+}
+expect {
+    5
+}
+
+test plus-of-int8 {
+    SELECT +5::int8;
+}
+expect {
+    5
+}
+
+test plus-of-float4 {
+    SELECT +1.5::float4;
+}
+expect {
+    1.5
+}
+
+test plus-of-float8 {
+    SELECT +1.5::float8, +'NaN'::float8;
+}
+expect {
+    1.5|NaN
+}
+
+test plus-of-numeric {
+    SELECT +1.5, +1.5::numeric, +'NaN'::numeric;
+}
+expect {
+    1.5|1.5|NaN
+}
+
+test plus-of-a-column {
+    CREATE TABLE t (i int, f float8, n numeric);
+    INSERT INTO t VALUES (1, 2.5, 3.75);
+    SELECT +i, +f, +n FROM t;
+}
+expect {
+    1|2.5|3.75
+}
+
+test plus-of-an-expression {
+    SELECT +(1 + 2), 3 - +1, 3 + +1;
+}
+expect {
+    3|2|4
+}
+
+test plus-of-null {
+    SELECT +NULL::int, +NULL;
+}
+expect {
+    |
+}
+
+test plus-keeps-the-type {
+    SELECT (+5::int2)::text, +5::int2 + 1::int2;
+}
+expect {
+    5|6
+}
+
+test plus-of-a-text-is-refused {
+    SELECT +'a'::text;
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-a-string-literal {
+    SELECT +'5';
+}
+expect {
+    5
+}
+
+test plus-of-a-date-is-refused {
+    SELECT +'2024-01-01'::date;
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-a-timestamp-is-refused {
+    SELECT +'2024-01-01 00:00:00'::timestamp;
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-an-interval-is-refused {
+    SELECT +'1 day'::interval;
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-a-boolean-is-refused {
+    SELECT +true;
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-a-uuid-is-refused {
+    SELECT +'00000000-0000-0000-0000-000000000000'::uuid;
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-a-bytea-is-refused {
+    SELECT +'\x01'::bytea;
+}
+@sqlstate 42883
+expect error {}
+
+# pg_operator has no rows for jsonb besides its comparisons, so the engine runs
+# every other operator on a jsonb operand.
+@compat-gap "operator:+ jsonb"
+test plus-of-a-jsonb-is-refused {
+    SELECT +'1'::jsonb;
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    1
+}
+
+test plus-of-an-inet-is-refused {
+    SELECT +'1.2.3.4'::inet;
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-a-column-of-text-is-refused {
+    CREATE TABLE t (s text);
+    SELECT +s FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-a-date-column-is-refused {
+    CREATE TABLE t (d date);
+    SELECT +d FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+test plus-in-where {
+    CREATE TABLE t (i int);
+    INSERT INTO t VALUES (1), (2);
+    SELECT i FROM t WHERE +i > 1;
+}
+expect {
+    2
+}
+
+test plus-in-order-by {
+    CREATE TABLE t (i int);
+    INSERT INTO t VALUES (2), (1);
+    SELECT i FROM t ORDER BY +i;
+}
+expect {
+    1
+    2
+}
+
+test plus-in-insert {
+    CREATE TABLE t (i int);
+    INSERT INTO t VALUES (+3);
+    SELECT i FROM t;
+}
+expect {
+    3
+}
+
+# The engine types the result of an operator on text as text, which stands for
+# any string type, so the check of the operands does not refuse it.
+@compat-gap "operator:+ text expression"
+test plus-of-a-parenthesized-text-expression-is-refused {
+    SELECT +('a'::text || 'b'::text);
+}
+@sqlstate 42883
+expect error {}
+expect @tursopg {
+    ab
+}
+
+test plus-of-a-parenthesized-comparison-is-refused {
+    SELECT +(1 IN (1, 2));
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-a-parenthesized-number-expression {
+    SELECT +(1 + 2), +(2 * 3) - 1;
+}
+expect {
+    3|5
+}
+
+test plus-of-a-nested-parenthesized-text-is-refused {
+    SELECT +((('a'::text)));
+}
+@sqlstate 42883
+expect error {}
+
+test plus-keeps-the-arguments-of-a-table-function {
+    SELECT count(*) FROM generate_series(1, +(1 + 2));
+}
+expect {
+    3
+}

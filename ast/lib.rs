@@ -1264,6 +1264,9 @@ pub enum UnaryOperator {
     Not,
     /// positive-sign
     Positive,
+    /// The unary plus that the engine writes, so that the affinity of a column
+    /// does not change what a value is compared with. A statement cannot write it.
+    StripAffinity,
 }
 
 /// `SELECT` statement

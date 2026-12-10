@@ -2030,7 +2030,7 @@ fn transform_args_into_where_terms(
             let expr = Expr::Binary(
                 column_expr.into(),
                 ast::Operator::Equals,
-                Expr::Unary(ast::UnaryOperator::Positive, arg_expr.clone()).into(),
+                super::expr::strip_affinity(arg_expr.clone()).into(),
             );
             predicates.push(expr);
         }
