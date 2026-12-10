@@ -49,6 +49,7 @@ use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::function_catalog;
+use crate::namespace::acl::emit_grant_schemas;
 use crate::oids::emit_allocate_oid;
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, TablePolicies};
@@ -621,7 +622,7 @@ fn public_class_row(
     vec![
         Value::from_i64(class.oid),               // oid
         Value::build_text(class.relname.clone()), // relname
-        Value::from_i64(crate::namespaces::namespace_oid(class.relnamespace)),
+        Value::from_i64(crate::namespace::namespace_oid(class.relnamespace)),
         Value::from_i64(0), // reltype
         Value::from_i64(0), // reloftype
         Value::from_i64(role_oid(class.relowner)),
@@ -891,13 +892,13 @@ impl Catalog for PostgresCatalog {
         // part in it would replace this early return.
         match cmd {
             CatalogCmd::CreateSchema(schema) => {
-                return crate::namespaces::emit_create_schema(program, ctx, schema)
+                return crate::namespace::emit_create_schema(program, ctx, schema)
             }
             CatalogCmd::DropSchema(schema) => {
                 // The frontend dropped the schema's other objects with
                 // statements of their own before this one.
                 function_catalog::emit_drop_schema_functions(program, ctx, schema.id)?;
-                return crate::namespaces::emit_drop_schema(program, ctx, schema);
+                return crate::namespace::emit_drop_schema(program, ctx, schema);
             }
             CatalogCmd::CreateFunction(create) => {
                 return function_catalog::emit_create_function(program, ctx, create)
@@ -1155,6 +1156,18 @@ impl Catalog for PostgresCatalog {
                 roles,
                 grantees,
             ),
+            AccessStatement::GrantSchemas {
+                revoke,
+                schemas,
+                privileges,
+                grantees,
+            } => {
+                let grantees = grantees
+                    .iter()
+                    .map(|grantee| resolve_grantee(ctx.schema, ctx.connection, grantee))
+                    .collect::<turso_core::Result<Vec<_>>>()?;
+                emit_grant_schemas(program, ctx, *revoke, schemas, privileges, &grantees)
+            }
             // The owner column of a sequence is in the sequence's class row.
             AccessStatement::ChangeOwner {
                 owner: NewOwner::Column(_),
@@ -1996,8 +2009,9 @@ pub(crate) fn translate_access_statement(
         }
         AccessStatement::CreateRole { .. }
         | AccessStatement::DropRole { .. }
-        | AccessStatement::GrantRole { .. } => {
-            unreachable!("statements about roles do not change a class row")
+        | AccessStatement::GrantRole { .. }
+        | AccessStatement::GrantSchemas { .. } => {
+            unreachable!("statements about roles and schemas do not change a class row")
         }
     }
     Ok(())

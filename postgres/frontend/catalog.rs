@@ -1,5 +1,5 @@
 use crate::functions::validate_pg_input;
-use crate::namespaces::namespace_oid;
+use crate::namespace::namespace_oid;
 use crate::pg_type::{
     built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
     InformationSchemaFacts, BUILT_IN_TYPES,
@@ -689,7 +689,7 @@ impl Dialect for PostgresDialect {
     }
 
     fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
-        &[(crate::namespaces::PUBLIC_NAMESPACE, "public")]
+        &[(crate::namespace::PUBLIC_NAMESPACE, "public")]
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
@@ -1505,7 +1505,7 @@ fn schema_names(conn: &Connection) -> impl Iterator<Item = (i64, String)> {
     // so the built-in schemas have it already.
     let mut stored: Vec<_> = schema
         .namespaces()
-        .filter(|(id, _)| *id != crate::namespaces::PUBLIC_NAMESPACE)
+        .filter(|(id, _)| *id != crate::namespace::PUBLIC_NAMESPACE)
         .map(|(id, name)| (name.to_string(), id))
         .collect();
     stored.sort();
@@ -1523,15 +1523,15 @@ fn builtin_schema_names(schema: &Schema) -> impl Iterator<Item = (i64, String)> 
     // The namespace 2200 has no name after DROP SCHEMA public, also when a
     // statement created another schema with that name.
     let has_public = schema
-        .namespace_name(crate::namespaces::PUBLIC_NAMESPACE)
+        .namespace_name(crate::namespace::PUBLIC_NAMESPACE)
         .is_some();
     turso_pg_catalog::PG_NAMESPACE
         .iter()
         .map(|schema| (i64::from(schema.oid), schema.nspname.to_string()))
-        .filter(move |(oid, _)| has_public || *oid != crate::namespaces::PUBLIC_NAMESPACE_OID)
+        .filter(move |(oid, _)| has_public || *oid != crate::namespace::PUBLIC_NAMESPACE_OID)
 }
 
-const BUILTIN_SCHEMA_NAMES: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
+pub(crate) const BUILTIN_SCHEMA_NAMES: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
 
 /// The built-in schemas that hold no relations of users, with their OIDs in
 /// `PG_NAMESPACE`.

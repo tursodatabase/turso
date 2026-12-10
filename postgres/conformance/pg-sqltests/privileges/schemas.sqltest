@@ -60,3 +60,273 @@ test owner-may-not-index-without-create-on-the-schema {
 expect error {
     permission denied for schema public
 }
+
+# GRANT and REVOKE on schemas, and the lists that pg_namespace.nspacl shows.
+
+test a-new-schema-has-no-list {
+    CREATE SCHEMA sp_new;
+    SELECT coalesce(nspacl::text, 'null') FROM pg_namespace WHERE nspname = 'sp_new';
+}
+expect {
+    null
+}
+
+test grant-usage-on-a-schema-adds-an-entry {
+    CREATE ROLE sp_grant_usage;
+    CREATE SCHEMA sp_grant_usage_s;
+    GRANT USAGE ON SCHEMA sp_grant_usage_s TO sp_grant_usage;
+    SELECT nspacl::text FROM pg_namespace WHERE nspname = 'sp_grant_usage_s';
+}
+expect {
+    {postgres=UC/postgres,sp_grant_usage=U/postgres}
+}
+
+test grant-on-a-schema-to-public-and-several-roles {
+    CREATE ROLE sp_several_a;
+    CREATE ROLE sp_several_b;
+    CREATE SCHEMA sp_several_s;
+    CREATE SCHEMA sp_several_t;
+    GRANT CREATE ON SCHEMA sp_several_s, sp_several_t TO sp_several_a, PUBLIC;
+    GRANT ALL PRIVILEGES ON SCHEMA sp_several_s TO sp_several_b;
+    SELECT nspname, nspacl::text FROM pg_namespace
+    WHERE nspname IN ('sp_several_s', 'sp_several_t') ORDER BY nspname;
+}
+expect {
+    sp_several_s|{postgres=UC/postgres,sp_several_a=C/postgres,=C/postgres,sp_several_b=UC/postgres}
+    sp_several_t|{postgres=UC/postgres,sp_several_a=C/postgres,=C/postgres}
+}
+
+test revoke-on-a-schema-removes-the-privileges {
+    CREATE ROLE sp_revoke;
+    CREATE SCHEMA sp_revoke_s;
+    GRANT ALL ON SCHEMA sp_revoke_s TO sp_revoke;
+    REVOKE USAGE ON SCHEMA sp_revoke_s FROM sp_revoke;
+    SELECT nspacl::text FROM pg_namespace WHERE nspname = 'sp_revoke_s';
+    REVOKE CREATE ON SCHEMA sp_revoke_s FROM sp_revoke CASCADE;
+    SELECT nspacl::text FROM pg_namespace WHERE nspname = 'sp_revoke_s';
+}
+expect {
+    {postgres=UC/postgres,sp_revoke=C/postgres}
+    {postgres=UC/postgres}
+}
+
+test revoke-that-removes-nothing-stores-the-default-list {
+    CREATE ROLE sp_revoke_nothing;
+    CREATE SCHEMA sp_revoke_nothing_s;
+    REVOKE USAGE ON SCHEMA sp_revoke_nothing_s FROM sp_revoke_nothing RESTRICT;
+    SELECT coalesce(nspacl::text, 'null') FROM pg_namespace WHERE nspname = 'sp_revoke_nothing_s';
+}
+expect {
+    {postgres=UC/postgres}
+}
+
+test a-quoted-role-name-is-quoted-in-the-list {
+    CREATE ROLE "sp q""role";
+    CREATE SCHEMA sp_quoted_s;
+    GRANT USAGE ON SCHEMA sp_quoted_s TO "sp q""role";
+    SELECT nspacl::text FROM pg_namespace WHERE nspname = 'sp_quoted_s';
+}
+expect {
+    {postgres=UC/postgres,"\"sp q\"\"role\"=U/postgres"}
+}
+
+# In PostgreSQL 15 and later, pg_database_owner owns public, and PUBLIC may
+# use it but not create in it.
+test the-public-schema-has-the-default-privileges-of-postgresql {
+    SELECT pg_get_userbyid(nspowner), nspacl::text FROM pg_namespace WHERE nspname = 'public';
+}
+expect {
+    pg_database_owner|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
+}
+
+test grant-on-the-public-schema-names-pg-database-owner-as-grantor {
+    CREATE ROLE sp_public_creator;
+    GRANT CREATE ON SCHEMA public TO sp_public_creator;
+    SELECT pg_get_userbyid(nspowner), nspacl::text FROM pg_namespace WHERE nspname = 'public';
+}
+expect {
+    pg_database_owner|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner,sp_public_creator=C/pg_database_owner}
+}
+
+test revoke-usage-on-the-public-schema-from-public {
+    REVOKE USAGE ON SCHEMA public FROM PUBLIC;
+    SELECT nspacl::text FROM pg_namespace WHERE nspname = 'public';
+}
+expect {
+    {pg_database_owner=UC/pg_database_owner}
+}
+
+test the-public-schema-after-a-grant-can-be-dropped-and-created-again {
+    CREATE ROLE sp_public_dropped;
+    GRANT USAGE ON SCHEMA public TO sp_public_dropped;
+    DROP SCHEMA public;
+    SELECT count(*) FROM pg_namespace WHERE nspname = 'public';
+    CREATE SCHEMA public;
+    SELECT coalesce(nspacl::text, 'null'), pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public';
+    DROP ROLE sp_public_dropped;
+}
+expect {
+    0
+    null|postgres
+}
+
+test grant-on-a-schema-that-does-not-exist-errors {
+    CREATE ROLE sp_no_schema;
+    GRANT USAGE ON SCHEMA sp_no_such_schema TO sp_no_schema;
+}
+@sqlstate 3F000
+expect error {
+    schema "sp_no_such_schema" does not exist
+}
+
+test grant-on-a-schema-to-a-role-that-does-not-exist-errors {
+    CREATE SCHEMA sp_no_role_s;
+    GRANT USAGE ON SCHEMA sp_no_role_s TO sp_no_such_role;
+}
+@sqlstate 42704
+expect error {
+    role "sp_no_such_role" does not exist
+}
+
+test grant-select-on-a-schema-errors {
+    CREATE ROLE sp_select;
+    GRANT SELECT ON SCHEMA public TO sp_select;
+}
+@sqlstate 0LP01
+expect error {
+    invalid privilege type SELECT for schema
+}
+
+test grant-temporary-on-a-schema-errors {
+    CREATE ROLE sp_temporary;
+    GRANT TEMPORARY ON SCHEMA public TO sp_temporary;
+}
+@sqlstate 0LP01
+expect error {
+    invalid privilege type TEMP for schema
+}
+
+test grant-of-column-privileges-on-a-schema-errors {
+    CREATE ROLE sp_columns;
+    GRANT USAGE (x) ON SCHEMA public TO sp_columns;
+}
+@sqlstate 0LP01
+expect error {
+    column privileges are only valid for relations
+}
+
+test drop-role-with-privileges-on-a-schema-errors {
+    CREATE ROLE sp_dependent;
+    CREATE SCHEMA sp_dependent_s;
+    GRANT USAGE ON SCHEMA sp_dependent_s TO sp_dependent;
+    DROP ROLE sp_dependent;
+}
+@sqlstate 2BP01
+expect error {
+    role "sp_dependent" cannot be dropped because some objects depend on it
+}
+
+test drop-role-after-its-schema-privileges-are-revoked {
+    CREATE ROLE sp_dependent_revoked;
+    CREATE SCHEMA sp_dependent_revoked_s;
+    GRANT USAGE ON SCHEMA sp_dependent_revoked_s TO sp_dependent_revoked;
+    REVOKE USAGE ON SCHEMA sp_dependent_revoked_s FROM sp_dependent_revoked;
+    DROP ROLE sp_dependent_revoked;
+    SELECT count(*) FROM pg_roles WHERE rolname = 'sp_dependent_revoked';
+}
+expect {
+    0
+}
+
+test grant-on-a-schema-by-a-role-without-privileges-errors {
+    CREATE ROLE sp_not_owner;
+    CREATE SCHEMA sp_not_owner_s;
+    SET ROLE sp_not_owner;
+    GRANT USAGE ON SCHEMA sp_not_owner_s TO sp_not_owner;
+}
+@sqlstate 42501
+expect error {
+    permission denied for schema sp_not_owner_s
+}
+
+# PostgreSQL warns that no privileges were granted.
+test grant-on-a-schema-by-a-grantee-without-grant-option-changes-nothing {
+    CREATE ROLE sp_grantee;
+    CREATE ROLE sp_other;
+    CREATE SCHEMA sp_grantee_s;
+    GRANT USAGE ON SCHEMA sp_grantee_s TO sp_grantee;
+    SET ROLE sp_grantee;
+    GRANT USAGE, CREATE ON SCHEMA sp_grantee_s TO sp_other;
+    REVOKE USAGE ON SCHEMA sp_grantee_s FROM sp_grantee;
+    RESET ROLE;
+    SELECT nspacl::text FROM pg_namespace WHERE nspname = 'sp_grantee_s';
+}
+expect {
+    {postgres=UC/postgres,sp_grantee=U/postgres}
+}
+
+test grant-on-a-schema-by-a-member-of-the-owner-grants-as-the-owner {
+    CREATE ROLE sp_owner_member;
+    GRANT postgres TO sp_owner_member;
+    CREATE ROLE sp_owner_member_grantee;
+    CREATE SCHEMA sp_owner_member_s;
+    SET ROLE sp_owner_member;
+    GRANT USAGE ON SCHEMA sp_owner_member_s TO sp_owner_member_grantee;
+    RESET ROLE;
+    SELECT nspacl::text FROM pg_namespace WHERE nspname = 'sp_owner_member_s';
+}
+expect {
+    {postgres=UC/postgres,sp_owner_member_grantee=U/postgres}
+}
+
+@skip-if postgres "PostgreSQL supports WITH GRANT OPTION"
+test grant-on-a-schema-with-grant-option-is-not-supported {
+    CREATE ROLE sp_grant_option;
+    CREATE SCHEMA sp_grant_option_s;
+    GRANT USAGE ON SCHEMA sp_grant_option_s TO sp_grant_option WITH GRANT OPTION;
+}
+@sqlstate 0A000
+expect error {
+    GRANT ... WITH GRANT OPTION is not supported
+}
+
+@skip-if postgres "PostgreSQL supports grant options"
+test revoke-grant-option-for-on-a-schema-is-not-supported {
+    CREATE ROLE sp_revoke_option;
+    CREATE SCHEMA sp_revoke_option_s;
+    REVOKE GRANT OPTION FOR USAGE ON SCHEMA sp_revoke_option_s FROM sp_revoke_option;
+}
+@sqlstate 0A000
+expect error {
+    REVOKE GRANT OPTION FOR is not supported
+}
+
+@skip-if postgres "PostgreSQL supports GRANTED BY"
+test grant-on-a-schema-granted-by-is-not-supported {
+    CREATE ROLE sp_granted_by;
+    GRANT USAGE ON SCHEMA public TO sp_granted_by GRANTED BY postgres;
+}
+@sqlstate 0A000
+expect error {
+    GRANT ... GRANTED BY is not supported
+}
+
+@skip-if postgres "PostgreSQL stores privileges on pg_catalog"
+test grant-on-pg-catalog-is-not-supported {
+    CREATE ROLE sp_catalog;
+    GRANT USAGE ON SCHEMA pg_catalog TO sp_catalog;
+}
+@sqlstate 0A000
+expect error {
+    GRANT on schema pg_catalog is not supported
+}
+
+@skip-if postgres "PostgreSQL supports ALTER DEFAULT PRIVILEGES"
+test alter-default-privileges-on-schemas-is-not-supported {
+    CREATE ROLE sp_default;
+    ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO sp_default;
+}
+@sqlstate 0A000
+expect error {
+    ALTER DEFAULT PRIVILEGES is not supported
+}

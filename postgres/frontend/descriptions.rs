@@ -40,7 +40,7 @@ use crate::catalog_table::Catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
 use crate::classes::{class_catalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
-use crate::namespaces::namespace_oid;
+use crate::namespace::namespace_oid;
 use crate::roles::schema_roles;
 use crate::session::relation_lookup_namespaces;
 

@@ -3677,7 +3677,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    REVOKE on objects other than tables and sequences is not supported
+    REVOKE on objects other than tables, sequences and schemas is not supported
 }
 
 @compat-gap "syntax:grant"
@@ -3694,7 +3694,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    REVOKE on objects other than tables and sequences is not supported
+    REVOKE on objects other than tables, sequences and schemas is not supported
 }
 
 @compat-gap "function:has_function_privilege"

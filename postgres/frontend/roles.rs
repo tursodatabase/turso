@@ -38,6 +38,7 @@ use crate::catalog::{pg_role_by_name, relation_name, PgRole};
 use crate::catalog_writer::CatalogWriter;
 use crate::classes::class_catalog;
 use crate::error::sqlstate_error;
+use crate::namespace::acl::schemas_naming_role;
 use crate::schema_init::TableInit;
 use crate::schema_state::{change_schema_state, emit_catalog_apply};
 
@@ -492,8 +493,9 @@ fn is_predefined_role(name: &str) -> bool {
 }
 
 /// What keeps role `role` from being dropped, one line per object, as
-/// PostgreSQL describes them: the relations it owns, those whose access
-/// control list names it, and the policies that apply to it. Indexes are
+/// PostgreSQL describes them: the relations it owns, the relations and
+/// schemas whose access control list names it, and the policies that apply
+/// to it. Indexes are
 /// left out, as their tables stand for them.
 fn role_dependents(schema: &Schema, connection: &Connection, role: RoleId) -> Vec<String> {
     let Some(catalog) = class_catalog(schema) else {
@@ -528,6 +530,9 @@ fn role_dependents(schema: &Schema, connection: &Connection, role: RoleId) -> Ve
                 ));
             }
         }
+    }
+    for (oid, name) in schemas_naming_role(schema, role_oid) {
+        dependents.push((oid, format!("privileges for schema {name}")));
     }
     dependents.sort_by_key(|(oid, _)| *oid);
     dependents.into_iter().map(|(_, line)| line).collect()

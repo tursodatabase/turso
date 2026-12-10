@@ -1773,6 +1773,15 @@ impl WriteSql for Grant {
                 }
                 s.comma(relations, context)?;
             }
+            GrantObjects::Schemas {
+                privileges,
+                schemas,
+            } => {
+                s.comma(privileges, context)?;
+                s.keyword("ON")?;
+                s.text("SCHEMA")?;
+                s.comma(schemas, context)?;
+            }
             GrantObjects::Roles(roles) => {
                 for (i, role) in roles.iter().enumerate() {
                     if i > 0 {
@@ -1804,6 +1813,7 @@ impl WriteSql for Privilege {
             Self::Trigger => s.keyword("TRIGGER"),
             Self::Maintain => s.text("MAINTAIN"),
             Self::Usage => s.text("USAGE"),
+            Self::Create => s.keyword("CREATE"),
             Self::All => s.keyword("ALL"),
         }
     }

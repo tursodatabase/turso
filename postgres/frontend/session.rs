@@ -5,7 +5,7 @@ use std::str;
 use std::sync::Arc;
 use std::task::Waker;
 
-use crate::catalog::{self, PostgresDialect, TypingMode};
+use crate::catalog::{self, PostgresDialect, TypingMode, BUILTIN_SCHEMA_NAMES};
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
@@ -2532,6 +2532,7 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
 /// there are none.
 fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<DeferredStatement>> {
     let relations = match &stmt.tables {
+        PgGrantTables::Schemas(schemas) => return grant_on_schemas_commands(stmt, schemas, conn),
         PgGrantTables::Named(tables) => tables.clone(),
         PgGrantTables::AllInSchemas(schemas) => {
             let mut relations = Vec::new();
@@ -2591,6 +2592,37 @@ fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<Defe
                 privileges: stmt.privileges.clone(),
                 on_sequences: stmt.on_sequences,
                 relations,
+            },
+            grantees: stmt.roles.iter().map(PgGrantee::to_ast).collect(),
+        })),
+        context: CommandContext::Default,
+    }])
+}
+
+/// The engine statement that stores a GRANT or REVOKE on schemas. The
+/// built-in schemas other than `public` have built-in rows that a statement
+/// cannot replace, so a GRANT or REVOKE on one is refused.
+fn grant_on_schemas_commands(
+    stmt: &PgGrantStmt,
+    schemas: &[String],
+    conn: &Arc<Connection>,
+) -> Result<Vec<DeferredStatement>> {
+    let statement = if stmt.revoke { "REVOKE" } else { "GRANT" };
+    for schema in schemas {
+        check_schema_exists(conn, schema)?;
+        if BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
+            return Err(not_supported(format!("{statement} on schema {schema}")));
+        }
+    }
+    Ok(vec![DeferredStatement {
+        command: DeferredCommand::Ast(ast::Stmt::Grant(ast::Grant {
+            revoke: stmt.revoke,
+            objects: ast::GrantObjects::Schemas {
+                privileges: stmt.privileges.clone(),
+                schemas: schemas
+                    .iter()
+                    .map(|schema| ast::Name::exact(schema.clone()))
+                    .collect(),
             },
             grantees: stmt.roles.iter().map(PgGrantee::to_ast).collect(),
         })),

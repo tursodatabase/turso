@@ -514,8 +514,9 @@ The statement fails, and drops none of its roles, when a role:
   `pg_database_owner` or `pg_monitor`, which the database needs (SQLSTATE
   2BP01). This is so even with `IF EXISTS`, though Turso has no role but
   `pg_database_owner` of these;
-- owns a table, view, materialized view or sequence, has privileges on one,
-  or is a role of a row-level security policy (SQLSTATE 2BP01). A policy
+- owns a table, view, materialized view or sequence, has privileges on one
+  or on a schema, or is a role of a row-level security policy (SQLSTATE
+  2BP01). A policy
   that also names `PUBLIC` applies to `PUBLIC` alone, as in PostgreSQL, so
   its other roles may be dropped. The DETAIL of the error lists these
   objects. PostgreSQL lists them in the order it recorded them; Turso lists
@@ -539,7 +540,7 @@ DROP ROLE temp_role;
 DROP ROLE IF EXISTS temp_role;
 ```
 
-### `GRANT` — give roles privileges on tables
+### `GRANT` — give roles privileges on tables and schemas
 
 **Synopsis:**
 
@@ -551,6 +552,10 @@ GRANT { { SELECT | INSERT | UPDATE | DELETE | TRUNCATE | REFERENCES | TRIGGER | 
 
 GRANT { { USAGE | SELECT | UPDATE } [, ...] | ALL [ PRIVILEGES ] }
     ON { SEQUENCE sequence_name [, ...] | ALL SEQUENCES IN SCHEMA schema_name [, ...] }
+    TO role_specification [, ...]
+
+GRANT { { USAGE | CREATE } [, ...] | ALL [ PRIVILEGES ] }
+    ON SCHEMA schema_name [, ...]
     TO role_specification [, ...]
 
 where role_specification is:
@@ -589,11 +594,13 @@ else has any, as in PostgreSQL.
   with its schema. A relation that is not a sequence fails with `is not a
   sequence` (SQLSTATE 42809).
 - `schema_name`: The name of an existing schema. `ALL TABLES IN SCHEMA` names
-  every table in it, and `ALL SEQUENCES IN SCHEMA` every sequence.
-- `ALL [ PRIVILEGES ]`: Every privilege of the relation's kind: `arwdDxtm`
-  for a table, and `rwU` (`SELECT`, `UPDATE`, `USAGE`) for a sequence. As in
-  PostgreSQL, a privilege that a sequence does not have, such as `INSERT`, is
-  left out when it is granted on one.
+  every table in it, and `ALL SEQUENCES IN SCHEMA` every sequence. `ON
+  SCHEMA` names the schema itself.
+- `ALL [ PRIVILEGES ]`: Every privilege of the object's kind: `arwdDxtm`
+  for a table, `rwU` (`SELECT`, `UPDATE`, `USAGE`) for a sequence, and `UC`
+  (`USAGE`, `CREATE`) for a schema. As in PostgreSQL, a privilege that a
+  sequence does not have, such as `INSERT`, is left out when it is granted
+  on one.
 - `role_name`: The name of an existing role.
 
 **Notes:**
@@ -649,6 +656,25 @@ privileges away again. A role also has the privileges of the roles it
 inherits from (see `GRANT` of roles), and a role with the owner's privileges
 grants as the owner.
 
+`GRANT ... ON SCHEMA` gives roles privileges on schemas. The privileges are
+stored in the schema's access control list, which `pg_namespace.nspacl`
+shows: after `GRANT USAGE ON SCHEMA auth TO PUBLIC` by `postgres`, it reads
+`{postgres=UC/postgres,=U/postgres}`. The list is `NULL` while the schema
+has the default privileges: its owner has `USAGE` and `CREATE`, and no other
+role has any. A schema that `CREATE SCHEMA` makes belongs to `postgres`. As
+in PostgreSQL 15 and later, `public` belongs to `pg_database_owner`, whose
+member is the owner of the database, `postgres`, and `PUBLIC` has `USAGE` on
+it but not `CREATE`: its list is
+`{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}`. A privilege
+other than `USAGE` and `CREATE`, such as `SELECT`, fails with `invalid
+privilege type` (SQLSTATE 0LP01), and so do column privileges. As for a
+table, the schema's owner, or a role with its privileges, grants as the
+owner, a superuser too, and any other role gets `permission denied for
+schema` (SQLSTATE 42501) unless the list gives it a privilege on the
+schema, when the statement changes nothing. `GRANT` on `pg_catalog`,
+`information_schema` or `pg_toast` fails as not supported (SQLSTATE 0A000).
+A role that a schema's list names cannot be dropped.
+
 **Examples:**
 
 ```sql
@@ -656,9 +682,10 @@ CREATE ROLE reader;
 CREATE TABLE accounts (id int);
 GRANT SELECT ON accounts TO reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO PUBLIC;
+GRANT USAGE ON SCHEMA auth TO PUBLIC;
 ```
 
-### `REVOKE` — take privileges on tables away from roles
+### `REVOKE` — take privileges on tables and schemas away from roles
 
 **Synopsis:**
 
@@ -674,6 +701,11 @@ REVOKE { { USAGE | SELECT | UPDATE } [, ...] | ALL [ PRIVILEGES ] }
     FROM role_specification [, ...]
     [ CASCADE | RESTRICT ]
 
+REVOKE { { USAGE | CREATE } [, ...] | ALL [ PRIVILEGES ] }
+    ON SCHEMA schema_name [, ...]
+    FROM role_specification [, ...]
+    [ CASCADE | RESTRICT ]
+
 where role_specification is:
     role_name | PUBLIC | CURRENT_ROLE | CURRENT_USER | SESSION_USER
 ```
@@ -682,8 +714,8 @@ where role_specification is:
 
 `REVOKE` takes privileges that `GRANT` gave away from roles. It names the
 same tables, sequences, schemas and roles as `GRANT`, with the same errors,
-and changes the same access control list, which `pg_class.relacl` shows. As
-in PostgreSQL:
+and changes the same access control list, which `pg_class.relacl` shows for
+a relation and `pg_namespace.nspacl` for a schema. As in PostgreSQL:
 
 - Privileges that a role was never given are left alone, without an error.
 - An entry left without privileges is dropped from the list, so revoking
@@ -725,6 +757,7 @@ list that a `REVOKE` could change.
 REVOKE INSERT, UPDATE ON accounts FROM reader;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE USAGE ON SEQUENCE accounts_id_seq FROM reader;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 ```
 
 ### `GRANT` and `REVOKE` of roles — make roles members of other roles

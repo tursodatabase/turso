@@ -1901,12 +1901,17 @@ pub enum GrantObjects {
         on_sequences: bool,
         relations: Vec<QualifiedName>,
     },
+    /// `privileges ON SCHEMA schemas`.
+    Schemas {
+        privileges: Vec<Privilege>,
+        schemas: Vec<Name>,
+    },
     /// `roles`: each grantee becomes a member of each of the roles, which
     /// are named.
     Roles(Vec<String>),
 }
 
-/// A privilege on a relation.
+/// A privilege on a relation or a schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Privilege {
@@ -1919,7 +1924,9 @@ pub enum Privilege {
     Trigger,
     Maintain,
     Usage,
-    /// `ALL [PRIVILEGES]`: every privilege that the kind of relation has.
+    /// `CREATE`, which a schema has.
+    Create,
+    /// `ALL [PRIVILEGES]`: every privilege that the kind of object has.
     All,
 }
 

@@ -623,6 +623,30 @@ pub fn translate_grant(
             on_sequences,
             relations,
         } => (privileges, on_sequences, relations),
+        ast::GrantObjects::Schemas {
+            privileges,
+            schemas,
+        } => {
+            let mut namespaces = Vec::with_capacity(schemas.len());
+            for schema in schemas {
+                let name =
+                    crate::util::normalize_ident(resolver.schema().ident_rules(), schema.as_str());
+                let namespace = resolver
+                    .namespace_named(&name)
+                    .filter(|namespace| {
+                        namespace.database_id == MAIN_DB_ID && !namespace.id.is_root()
+                    })
+                    .ok_or_else(|| LimboError::ParseError(format!("no such schema: {name}")))?;
+                namespaces.push(namespace.id);
+            }
+            let statement = AccessStatement::GrantSchemas {
+                revoke: grant.revoke,
+                schemas: &namespaces,
+                privileges,
+                grantees: &grant.grantees,
+            };
+            return translate_access_statement(&statement, resolver, program, connection);
+        }
         ast::GrantObjects::Roles(roles) => {
             let statement = AccessStatement::GrantRole {
                 revoke: grant.revoke,
