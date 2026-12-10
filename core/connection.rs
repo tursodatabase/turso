@@ -500,6 +500,9 @@ type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMod
 /// and the normalized name of the sequence.
 type SequenceCurrvals = HashMap<(usize, String), i64>;
 
+/// The virtual tables in the transaction of a connection, by id.
+type VtabTxns = HashMap<u64, Arc<VirtualTable>>;
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -722,10 +725,13 @@ pub struct Connection {
     /// Whether pragma ignore_check_constraints=ON for this connection
     check_constraints_pragma: CompiledFlag,
     automatic_index_pragma: CompiledFlag,
-    /// Track when each virtual table instance is currently in transaction.
-    /// None until the first virtual table transaction, because most
-    /// connections use no virtual table module with transactions.
-    pub(crate) vtab_txn_states: RwLock<Option<Box<HashSet<u64>>>>,
+    /// The virtual tables in the current transaction, by id. A statement
+    /// gets each one from the schema it was prepared with, and the
+    /// transaction keeps it until COMMIT or ROLLBACK, even when ALTER TABLE
+    /// loads the schema again. None until the first virtual table
+    /// transaction, because most connections use no virtual table module
+    /// with transactions.
+    pub(crate) vtab_txn_states: RwLock<Option<Box<VtabTxns>>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -5671,7 +5677,6 @@ pub struct SymbolTable {
     pub(crate) functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
     collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
-    pub(crate) vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
     pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
     pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
@@ -5757,7 +5762,6 @@ impl SymbolTable {
         extend_symbol_map(&mut self.functions, &other.functions);
         extend_symbol_map(&mut self.functions_by_id, &other.functions_by_id);
         extend_symbol_map(&mut self.collations, &other.collations);
-        extend_symbol_map(&mut self.vtabs, &other.vtabs);
         extend_symbol_map(&mut self.vtab_modules, &other.vtab_modules);
         extend_symbol_map(&mut self.index_methods, &other.index_methods);
         extend_symbol_map(&mut self.table_overlays, &other.table_overlays);
