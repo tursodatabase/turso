@@ -204,6 +204,13 @@ fn pg_scripted_smoke() {
             }
         }
         assert_eq!(session.tx(), report.postgres.tx);
+        // Only the statement in the aborted transaction did not run, so only
+        // it does not count as a write for the foreign key shape coverage.
+        assert_eq!(
+            report.ignored,
+            matches!(expect, Expect::Error("25P02", _)),
+            "{sql}"
+        );
     }
 
     // The schema that the generator gets after the DDL.

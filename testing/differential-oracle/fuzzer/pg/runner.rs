@@ -234,8 +234,10 @@ fn run_inner(
                 }));
             }
         }
-        if let Some(fk_coverage) = &mut stats.fk_coverage {
-            fk_coverage.record(&schema, stmt.written_table.as_deref());
+        if !report.ignored {
+            if let Some(fk_coverage) = &mut stats.fk_coverage {
+                fk_coverage.record(&schema, stmt.written_table.as_deref());
+            }
         }
         if matches!(report.postgres.outcome, Outcome::Error { .. }) {
             stats.errors += 1;
@@ -274,6 +276,9 @@ pub struct StepReport {
     pub turso: StepResult,
     /// The verdict on the statement and on the state checks after it.
     pub verdict: Verdict,
+    /// PostgreSQL did not run the statement, because the transaction is
+    /// aborted (25P02). Then the statement wrote to no table.
+    pub ignored: bool,
 }
 
 /// Both engines with the same history, and what the fuzzer knows about them.
@@ -360,6 +365,10 @@ impl PgSession {
     pub fn step(&mut self, stmt: &GeneratedStatement, history: &mut History) -> Result<StepReport> {
         history.statement(&stmt.sql);
         let (postgres, turso) = self.run_on_both(&stmt.sql)?;
+        let ignored = matches!(
+            &postgres.outcome,
+            Outcome::Error { sqlstate, .. } if sqlstate == "25P02"
+        );
         let mut verdict = compare_steps(
             &stmt.sql,
             &postgres,
@@ -372,6 +381,7 @@ impl PgSession {
                 postgres,
                 turso,
                 verdict,
+                ignored,
             });
         }
 
@@ -403,6 +413,7 @@ impl PgSession {
             postgres,
             turso,
             verdict,
+            ignored,
         })
     }
 
