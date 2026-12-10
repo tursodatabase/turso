@@ -78,8 +78,12 @@ pub(crate) struct Definition {
 
 /// The internal function that a call of a trigger function calls. It fails
 /// when it runs. It is not deterministic, so the engine does not compute it
-/// before the statement reaches it.
-pub(crate) const TRIGGER_FUNCTION_CALL: &str = "__turso_call_trigger_function";
+/// before the statement reaches it. Its name has the schema pg_catalog, which
+/// the translator never writes in a call: it writes a call of a function of
+/// pg_catalog without the schema. A user cannot define a function in
+/// pg_catalog either. So a statement cannot call the internal function, and a
+/// user can define a function of any name.
+pub(crate) const TRIGGER_FUNCTION_CALL: &str = "pg_catalog.trigger_function_call";
 
 /// [`turso_core::Dialect::resolve_sql_function`] for the PostgreSQL
 /// frontend.
@@ -201,6 +205,9 @@ fn find_function<'a>(
 ) -> turso_core::Result<Option<&'a Arc<SqlFunction>>> {
     let (schema_name, function_name) = split_function_name(name);
     let namespaces = match schema_name {
+        // A user cannot define a function in pg_catalog, which has the
+        // internal functions of tursopg, such as TRIGGER_FUNCTION_CALL.
+        Some("pg_catalog") => return Ok(None),
         Some(schema_name) => {
             match schema_namespace(schema_name, scope.qualifiers.get(schema_name)) {
                 Ok(namespace) => vec![namespace],

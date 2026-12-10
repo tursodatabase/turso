@@ -515,18 +515,45 @@ expect @tursopg error {
     a PL/pgSQL function that needs a catalog lookup to compile is not supported
 }
 
-# A call of a trigger function runs an internal function of tursopg, which
-# a statement cannot call by its name.
-test call-internal-function-of-trigger-function-call {
+# A call of a trigger function runs an internal function of tursopg, whose
+# name has the schema pg_catalog. A statement cannot call it, and a user can
+# define a function of any name.
+test user-function-with-the-name-of-the-old-internal-function {
+    CREATE FUNCTION __turso_call_trigger_function() RETURNS int LANGUAGE sql AS 'SELECT 1';
     SELECT __turso_call_trigger_function();
+}
+expect {
+    1
+}
+
+test user-function-with-the-name-of-the-internal-function {
+    CREATE FUNCTION trigger_function_call() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    SELECT trigger_function_call();
+}
+expect {
+    2
+}
+
+test trigger-function-call-next-to-a-user-function-of-the-internal-name {
+    CREATE FUNCTION trigger_function_call() RETURNS int LANGUAGE sql AS 'SELECT 2';
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    SELECT f();
+}
+@sqlstate 0A000
+expect error {
+    trigger functions can only be called as triggers
+}
+
+test call-of-the-internal-function-with-its-schema {
+    SELECT pg_catalog.trigger_function_call();
 }
 @sqlstate 42883
 expect error {
-    function __turso_call_trigger_function\(\) does not exist
+    function pg_catalog.trigger_function_call\(\) does not exist
 }
 @sqlstate 42883
 expect @tursopg error {
-    function __turso_call_trigger_function does not exist
+    no such function: trigger_function_call
 }
 
 # PL/pgSQL statements that tursopg does not run yet. PostgreSQL compiles
