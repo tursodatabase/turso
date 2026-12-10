@@ -2451,7 +2451,7 @@ impl PostgreSQLTranslator {
             .into_clause
             .as_ref()
             .expect("caller checked into_clause");
-        let mut inner = select.clone();
+        let mut inner = crate::copy_parse_tree(select)?;
         inner.into_clause = None;
         self.translate_ctas_table(into_clause, &inner, false)
     }
