@@ -2022,9 +2022,11 @@ pub enum CacheFlushState {
         dirty_ids: Vec<usize>,
         completion: Completion,
     },
-    Collecting(CollectingState),
+    // The collecting state is boxed: inline, it made this enum, which each
+    // pager keeps, more than twice as large.
+    Collecting(Box<CollectingState>),
     WaitingForRead {
-        state: CollectingState,
+        state: Box<CollectingState>,
         page_id: usize,
         page: PageRef,
         completion: Completion,
@@ -4172,12 +4174,12 @@ impl Pager {
         }
 
         Ok(CacheFlushStep::Continue(CacheFlushState::Collecting(
-            CollectingState {
+            Box::new(CollectingState {
                 dirty_ids,
                 current_idx: 0,
                 collected_pages: Vec::new(),
                 completions: Vec::new(),
-            },
+            }),
         )))
     }
 
@@ -4187,7 +4189,7 @@ impl Pager {
         &self,
         wal: &Arc<dyn Wal>,
         page_sz: PageSize,
-        mut state: CollectingState,
+        mut state: Box<CollectingState>,
     ) -> Result<CacheFlushStep> {
         while state.current_idx < state.dirty_ids.len() {
             let page_id = state.dirty_ids[state.current_idx];
@@ -4244,7 +4246,7 @@ impl Pager {
         &self,
         wal: &Arc<dyn Wal>,
         page_sz: PageSize,
-        mut state: CollectingState,
+        mut state: Box<CollectingState>,
         page_id: usize,
         page: PageRef,
         completion: Completion,
@@ -6764,9 +6766,7 @@ mod tests {
     use crate::storage::wal::{Wal, WalFile, WalFileShared};
     use crate::util::IOExt;
 
-    use super::{
-        default_page1, CacheFlushState, CollectingState, Page, PageRef, Pager, SharedPagerState,
-    };
+    use super::{default_page1, CacheFlushState, Page, PageRef, Pager, SharedPagerState};
     use crate::{Buffer, Completion, CompletionError, LimboError};
 
     /// `must_discard_on_rollback` and `is_clean_with_wal_frame_after` read each
@@ -6977,7 +6977,7 @@ mod tests {
             Completion::new_read(Arc::new(Buffer::new_temporary(4096)), Box::new(|_| None));
         completion.error(CompletionError::PageCodecError { page_idx: 2 });
         *pager.cacheflush_state.write() = CacheFlushState::WaitingForRead {
-            state: CollectingState::default(),
+            state: Box::default(),
             page_id: 2,
             page,
             completion,
