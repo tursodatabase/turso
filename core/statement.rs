@@ -244,8 +244,9 @@ pub struct Statement {
     query_mode: QueryMode,
     /// Flag to show if the statement was busy
     busy: bool,
-    /// Busy handler state for tracking invocations and timeouts
-    busy_handler_state: Option<BusyHandlerState>,
+    /// Busy handler state for tracking invocations and timeouts. Boxed,
+    /// because only a statement that got `Busy` uses it.
+    busy_handler_state: Option<Box<BusyHandlerState>>,
     /// Per-execution timeout override for this statement.
     /// - `None`: use connection default
     /// - `Some(Some(duration))`: override with a query-specific timeout
@@ -266,7 +267,8 @@ pub struct Statement {
     counted_as_active_root: bool,
     /// Post-ANALYZE stats refresh still in flight. `_step` drives it, handing
     /// its waits to the caller, and reports `Done` only once it has finished.
-    analyze_refresh: Option<RefreshAnalyzeStatsState>,
+    /// Boxed, because only an ANALYZE statement uses it.
+    analyze_refresh: Option<Box<RefreshAnalyzeStatsState>>,
     /// True for the parked statement backing an incremental blob handle.
     /// Counted separately in `Connection::n_active_blob_statements` so
     /// explicit checkpoints can subtract it — an open blob handle must not
@@ -673,7 +675,7 @@ impl Statement {
     /// `sqlite_stat1` scan waits and `Done` once it finished or gave up; the
     /// refresh is best-effort, so its errors are logged, not surfaced.
     fn drive_analyze_refresh(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
-        let Some(refresh) = self.analyze_refresh.as_mut() else {
+        let Some(refresh) = self.analyze_refresh.as_deref_mut() else {
             return Ok(StepResult::Done);
         };
         match refresh_analyze_stats_nonblock(&self.connection, refresh) {
@@ -832,7 +834,7 @@ impl Statement {
                 // for another transaction, and only the caller's scheduler can
                 // let that transaction run. Until it finishes this statement
                 // keeps reporting IO/Yield, then Done.
-                self.analyze_refresh = Some(RefreshAnalyzeStatsState::Start);
+                self.analyze_refresh = Some(Box::new(RefreshAnalyzeStatsState::Start));
                 return self.drive_analyze_refresh(waker);
             }
         } else {
@@ -847,7 +849,7 @@ impl Statement {
             // Initialize or get existing busy handler state
             let busy_state = self
                 .busy_handler_state
-                .get_or_insert_with(|| BusyHandlerState::new(now));
+                .get_or_insert_with(|| Box::new(BusyHandlerState::new(now)));
 
             // Invoke the busy handler to determine if we should retry
             if busy_state.invoke(&handler, now) {
