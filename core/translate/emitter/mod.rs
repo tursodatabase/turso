@@ -1402,14 +1402,13 @@ pub(super) fn emit_make_record<'a>(
     start_reg: usize,
     dest_reg: usize,
 ) {
-    let storable_cols: Vec<&Column> = cols
+    // The record stores each column that is not a virtual generated column,
+    // with one affinity letter for each of them.
+    let mut storable_count = 0;
+    let affinity_str: String = cols
         .into_iter()
         .filter(|c| !c.is_virtual_generated())
-        .collect();
-    let storable_count = storable_cols.len();
-
-    let affinity_str: String = storable_cols
-        .iter()
+        .inspect(|_| storable_count += 1)
         .map(|c| c.affinity().aff_mask())
         .collect();
 
