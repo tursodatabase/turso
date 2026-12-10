@@ -1,6 +1,7 @@
 import TursoProtocols.Proofs.System.EndToEnd.NoPanic
 import TursoProtocols.Proofs.System.EndToEnd.NoPanicRd
 import TursoProtocols.Proofs.System.EndToEnd.NoPanicOk
+import TursoProtocols.Proofs.System.EndToEnd.View
 
 /-! # No panic
 
@@ -51,14 +52,32 @@ macro "mem_cases" h:ident : tactic => `(tactic| (
     | (split at $h:ident)
     | (simp at $h:ident))))
 
+/-- The savepoint `sv` of the connection `i` is in this WAL generation, at or
+after the max frame and at or before the local max frame. -/
+def SvFits (s : Sys) (i : Nat) (sv : U64 × U32) : Prop :=
+  s.maxFrame.val ≤ sv.1.val ∧ sv.1.val ≤ (s.conn i).localMax.val ∧ sv.2 = u32 s.gen
+
+theorem rollbackSavepoint_np {s : Sys} {i : Nat} {tx : Tx} {sv : U64 × U32} (h : SvFits s i sv) :
+    (∀ j, (rollbackSavepoint s i tx sv).1 ≠ .panic j) ∧ ∀ r, (rollbackSavepoint s i tx sv).1 ≠ .rpanic r := by
+  obtain ⟨m, q⟩ := sv
+  obtain ⟨hm, hl, rfl⟩ := h
+  rw [rollbackSavepoint_eq s i tx m hm hl]
+  simp
+
 theorem coreStep_ok {o : Opts} {s : Sys} {i : Nat} {tx : Tx} {sp : Bool} {c : CommitCore}
-    (h : ∃ v, CommitCore.step_once inst c { s with cur := i } = ok v) :
+    (h : ∃ v, CommitCore.step_once inst c { s with cur := i } = ok v)
+    (hsv : sp = true → ∀ sv, (s.conn i).svp = some sv → SvFits s i sv) :
     NoP [coreStep o s i tx sp c] := by
   obtain ⟨⟨st, c', s'⟩, hv⟩ := h
   simp only [NoP, List.mem_singleton, forall_eq]
   unfold coreStep
   rw [hv]
   rcases st with _ | (_ | _ | _) <;> (try cases sp) <;> cases hu : tx.undo <;> simp [rollbackTx_eq, hu]
+  all_goals
+    obtain rfl := step_once_done hv
+    rcases hs : ({ s with cur := i } : Sys).conn i |>.svp with _ | sv
+    · simp only [hs]; first | (split <;> simp) | simp
+    · simp only [hs]; exact rollbackSavepoint_np (hsv rfl sv hs)
 
 theorem wckStep_ok {o : Opts} {s : Sys} {i : Nat} {c : WalCkptCore} {ret : Option (Tx × CommitCore)}
     (h : ∃ v, WalCkptCore.step_once walCkInst c s.ck = ok v) :
@@ -105,6 +124,7 @@ structure StepsOk (s : Sys) : Prop where
   pck : ∀ i c ret, (s.conn i).job = .pck c ret →
     ∃ v, PagerCkptCore.step_once pagerCkInst c s.ck = ok v
   rd : ∀ r mf nb ls, (s.rdr r).st = .loaded mf nb ls → mf ≤ 4294967295
+  svp : ∀ i tx c sv, (s.conn i).job = .core tx true c false → (s.conn i).svp = some sv → SvFits s i sv
 
 /-- No step from a state with `StepsOk` is a panic. -/
 theorem no_panic_step {s s' : Sys} {l : Label} (hW : s.slotW.length = 5) (hok : StepsOk s)
@@ -129,7 +149,7 @@ theorem no_panic_step {s s' : Sys} {l : Label} (hW : s.slotW.length = 5) (hok : 
           obtain ⟨m, -, rfl⟩ := hx
           simp
         · simp [hc] at hx
-    · exact coreStep_ok (hok.core i tx sp c hjob) x hx
+    · exact coreStep_ok (hok.core i tx sp c hjob) (fun h sv hs => hok.svp i tx c sv (h ▸ hjob) hs) x hx
     · simp at hx
     · exact wckStep_ok (hok.wck i c ret hjob) x hx
     · simp at hx

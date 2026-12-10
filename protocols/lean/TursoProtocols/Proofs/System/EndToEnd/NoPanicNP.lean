@@ -69,12 +69,27 @@ structure NP (s : Sys) : Prop where
 theorem NP.nd {s : Sys} (h : NP s) : s.written.Nodup :=
   h.pnd.sublist (List.sublist_append_left _ _)
 
+theorem Run.fits {s : Sys} {i tx Q L X0} (hR : Run s i tx Q L X0) (hl : L ≤ lmx s i) {sv : U64 × U32}
+    (hs : (s.conn i).svp = some sv) : SvFits s i sv := by
+  rcases hR with ⟨h0, -⟩ | ⟨m, h0, hm, hL, -⟩
+  · rw [h0] at hs; cases hs
+  · rw [h0] at hs; cases hs
+    simp only [mf, lmx] at hL hl
+    exact ⟨by show _ ≤ m.val; omega, by show m.val ≤ _; omega, rfl⟩
+
+/-- The savepoint of the writer fits during its append run. -/
+theorem WSt.fits {s : Sys} {B g P i tx c b} (h : WSt s B g P i tx true c b) {sv : U64 × U32}
+    (hs : (s.conn i).svp = some sv) : SvFits s i sv := by
+  cases h
+  all_goals (rename_i hR; exact hR.fits (by omega) hs)
+
 theorem stepsOk_of {sc z} {s : Sys} {B g P} (hG : G sc z s B g P) (hgd : GoodScripts sc)
     (hb : ((sc.flatMap id).map fun t => t.pages.length + t.spill.length).sum < 2 ^ 32)
     (hN : NP s) : StepsOk s := by
   have hmf := mf_lt hG hgd hb hN.nd
   obtain ⟨k, j, -, d2, d3, -, -, d6⟩ := hG.db
-  refine ⟨fun i tx sp c hj => ?_, fun i c ret hj => ?_, fun i c ret hj => ?_, hN.rd⟩
+  refine ⟨fun i tx sp c hj => ?_, fun i c ret hj => ?_, fun i c ret hj => ?_, hN.rd,
+    fun i tx c sv hj hs => ?_⟩
   · have hi : i < s.conns.length := lt_of_job (by rw [hj]; simp)
     by_cases hw : s.writer = some i
     · obtain ⟨-, tx', sp', c', b', hj', hin, hst⟩ := hG.wtr i hw
@@ -115,6 +130,16 @@ theorem stepsOk_of {sc z} {s : Sys} {B g P} (hG : G sc z s B g P) (hgd : GoodScr
     have := d3.1
     unfold mf at this
     omega
+  · have hi : i < s.conns.length := lt_of_job (by rw [hj]; simp)
+    by_cases hw : s.writer = some i
+    · obtain ⟨-, tx', sp', c', b', hj', -, hst⟩ := hG.wtr i hw
+      rw [hj] at hj'
+      cases hj'
+      exact hst.fits hs
+    · have h := hG.oth i hi hw
+      unfold NJob NJ at h
+      rw [hj] at h
+      exact absurd h.2.1 (by simp)
 
 theorem NP_init (sc : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat) (hgd : GoodScripts sc) :
     NP (init sc pages errs ckpts reads) := by

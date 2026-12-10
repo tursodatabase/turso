@@ -91,7 +91,7 @@ theorem cache_rbegin {s : Sys} (h : CacheOk s) (hg : Guard s) (r mf nb ls : Nat)
   all_goals first
     | (rename_i hm
        have hk := CkLoops.claim_read_slot_spec _ _ _ _ _ _ hg.len.1 hg.len.2 (Result.match.isOk.1 hm)
-       obtain ⟨h1, -, -, -, -, -, -, -, h9, h10⟩ := hk
+       obtain ⟨h1, -, -, -, -, -, -, -, h9, h10, -⟩ := hk
        exact h.same_conn rfl h9 h10 h1 rfl fun _ _ => rfl)
     | exact h
 
@@ -136,7 +136,7 @@ theorem cache_begin {s : Sys} (h : CacheOk s) {i : Nat} (tx : Tx) (hi : i < s.co
     (hw : s.writer = Option.none) : CacheOk (beginTx s i tx) := by
   have hn := h.none hw
   have hj : ((beginTx s i tx).conn i).job =
-      .core tx (!tx.spill.isEmpty) (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)) false := by
+      .core tx (!(tx.spill.isEmpty && tx.undone.isEmpty)) (newCore (if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg)) false := by
     simp only [beginTx]
     rw [show ∀ (t : Sys) w, Sys.conn { t with writer := w } i = t.conn i from fun _ _ => rfl,
       conn_upd_self _ _ _ hi]
@@ -144,12 +144,12 @@ theorem cache_begin {s : Sys} (h : CacheOk s) {i : Nat} (tx : Tx) (hi : i < s.co
     simp only [beginTx]
     rw [show ∀ (t : Sys) w, Sys.conn { t with writer := w } i = t.conn i from fun _ _ => rfl,
       conn_upd_self _ _ _ hi]
-  have hr : (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).range = Option.none := by
+  have hr : (newCore (if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg)).range = Option.none := by
     split <;> simp [newCore_commit, newCore_append]
-  have hp : (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).phase ≠ .PublishCommit ∧
-      (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).phase ≠ .ReleaseLocks ∧
-      (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).phase ≠ .AwaitMarkSpilled ∧
-      (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).phase ≠ .Done .Appended := by
+  have hp : (newCore (if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg)).phase ≠ .PublishCommit ∧
+      (newCore (if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg)).phase ≠ .ReleaseLocks ∧
+      (newCore (if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg)).phase ≠ .AwaitMarkSpilled ∧
+      (newCore (if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg)).phase ≠ .Done .Appended := by
     split <;> simp [newCore_commit, newCore_append]
   have hwr : (beginTx s i tx).writer = some i := rfl
   refine ⟨h.eq, h.ge, ?_, ?_, ?_, ?_, ?_⟩
