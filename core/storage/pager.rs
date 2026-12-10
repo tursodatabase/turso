@@ -1330,8 +1330,9 @@ enum CommitState {
 #[derive(Debug, Default)]
 struct CheckpointState {
     phase: CheckpointPhase,
-    /// The checkpoint result, set after WAL checkpoint completes
-    result: Option<CheckpointResult>,
+    /// The checkpoint result, set after WAL checkpoint completes. Boxed,
+    /// because each connection has a pager and few pagers checkpoint.
+    result: Option<Box<CheckpointResult>>,
     /// The checkpoint mode, used to determine if WAL truncation is needed
     mode: Option<CheckpointMode>,
     /// The checkpoint state machine should acquire the lock or use the one by caller
@@ -5290,7 +5291,7 @@ impl Pager {
                     } else {
                         state.phase = CheckpointPhase::SyncDbFile { clear_page_cache };
                     }
-                    state.result = Some(res);
+                    state.result = Some(Box::new(res));
                 }
                 CheckpointPhase::TruncateDbFile {
                     sync_mode,
@@ -5580,7 +5581,7 @@ impl Pager {
                 }
                 CheckpointPhase::Finalize { clear_page_cache } => {
                     let mut state = self.checkpoint_state.write();
-                    let mut res = state.result.take().expect("result should be set");
+                    let mut res = *state.result.take().expect("result should be set");
                     state.phase = CheckpointPhase::NotCheckpointing;
                     state.mode = None;
                     state.lock_source = CheckpointLockSource::Acquire;
