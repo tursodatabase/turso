@@ -8,9 +8,24 @@
 //! built-in rows of the binary that runs, which nothing copies into the
 //! database file, and the rows of the stored table. The statements of the
 //! user read the overlay, and the statements of the engine read and write
-//! the stored table. The two sources are a plain union: a statement cannot
-//! change or remove a built-in row, and a statement that would is refused
-//! (see [`Catalog::insert_statement`]).
+//! the stored table.
+//!
+//! A statement cannot change a built-in row, which is in the binary. To
+//! delete one, a statement writes a tombstone: a row of
+//! [`TOMBSTONE_TABLE_NAME`] with the oid of the catalog and the key of the
+//! built-in row. The overlay does not return a built-in row that has a
+//! tombstone. To replace a built-in row, a statement writes a tombstone and
+//! then a stored row with the same key. A tombstone is never removed, so a
+//! built-in row that a statement deleted stays deleted.
+//!
+//! The tombstones are not in the stored table of the catalog. The statements
+//! of the engine that read that table, and its unique indexes, thus see only
+//! rows that exist.
+//!
+//! Only some rows can be written (see [`Catalog::is_writable`]): a row of a
+//! pinned object cannot, and neither can a built-in row whose oid is that of
+//! another object in another release of PostgreSQL. A tombstone therefore
+//! always names the same built-in row, in each version of the binary.
 //!
 //! [`CATALOG_TABLES`] lists the catalogs. To serve a catalog this way, add
 //! its line there.
@@ -32,24 +47,53 @@ use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModul
 use turso_core::schema::{BTreeTable, Schema};
 use turso_core::types::{IOCompletions, IOResultOr};
 use turso_core::{
-    Completion, Connection, IOResult, LimboError, NamespaceId, Numeric, OpenOptions, Result,
-    Statement, StepResult, Value,
+    Completion, Connection, IOResult, Insn, LimboError, NamespaceId, Numeric, OpenOptions,
+    ProgramBuilder, Result, Statement, StepResult, Value,
 };
 use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
-use turso_pg_catalog::{BuiltinRows, CatalogTable, PgDescription, PgEnum};
+use turso_pg_catalog::{
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum,
+    PgInitPrivs, PgNamespace, RowObject, RowSink,
+};
+use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
 use turso_sqlite::SqliteDialect;
+
+use crate::catalog_writer::CatalogWriter;
+use crate::error::sqlstate_error;
+use crate::schema_init::TableInit;
+
+/// The table of the tombstones of every catalog. A row has the oid of the
+/// catalog and the key of the built-in row that a statement deleted. A key
+/// with fewer columns than the table has 0 in the other ones.
+pub(crate) const TOMBSTONE_TABLE_NAME: &str = "__turso_internal_pg_tombstones";
+
+/// The number of key columns of [`TOMBSTONE_TABLE_NAME`].
+const TOMBSTONE_KEY_COLUMNS: usize = 3;
+
+pub(crate) const TABLE_INIT: TableInit = TableInit {
+    table: TOMBSTONE_TABLE_NAME,
+    statements: &["CREATE TABLE __turso_internal_pg_tombstones (\
+         catalog INTEGER NOT NULL, key1 INTEGER NOT NULL, key2 INTEGER NOT NULL, \
+         key3 INTEGER NOT NULL, PRIMARY KEY (catalog, key1, key2, key3))"],
+};
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 2]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 4]> = LazyLock::new(|| {
     [
+        // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
+        // reads it.
+        Catalog::of::<PgNamespace>(),
         // COMMENT ON and the statements that drop an object with a comment
         // write it.
         Catalog::of::<PgDescription>(),
         // CREATE TYPE ... AS ENUM and DROP TYPE write it.
         Catalog::of::<PgEnum>(),
+        // No statement writes it yet. pg_dump compares the ACL of an object
+        // with its row here.
+        Catalog::of::<PgInitPrivs>(),
     ]
 });
 
@@ -119,6 +163,12 @@ pub(crate) struct Catalog {
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
+    /// The object that a row belongs to. Its columns are key columns.
+    object: RowObject,
+    /// The indexes of the built-in rows that a statement can delete, in
+    /// order. A cursor reads the tombstones only when its filter can return
+    /// one of them.
+    deletable: Vec<usize>,
     /// The `CREATE TABLE` and `CREATE INDEX` statements of the stored
     /// table, which holds the rows that statements wrote: the columns and
     /// the indexes of the catalog in PostgreSQL.
@@ -145,6 +195,22 @@ impl Catalog {
         );
         let declared_types = C::COLUMN_TYPES.iter().map(|ty| declared_type(ty)).collect();
         let key = C::ROWS.key_columns();
+        assert!(
+            (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
+            "a tombstone holds the key of a row of {}",
+            C::NAME
+        );
+        let object = C::OBJECT
+            .unwrap_or_else(|| panic!("{} does not say which object a row is of", C::NAME));
+        let object_columns = match object.catalog {
+            ObjectCatalog::Fixed(_) => vec![object.oid_column],
+            ObjectCatalog::Column(column) => vec![object.oid_column, column],
+        };
+        assert!(
+            object_columns.iter().all(|column| key.contains(column)),
+            "the key of {} has the columns of the object of a row",
+            C::NAME
+        );
         let create_sql = std::iter::once(table.to_sql_as(C::NAME))
             .chain(C::INDEX_SQL.iter().map(|sql| index_sql(sql, C::NAME)))
             .collect();
@@ -164,14 +230,26 @@ impl Catalog {
                 format!("SELECT {select_list}, rowid FROM {}{where_clause}", C::NAME)
             })
             .collect();
-        Self {
+        let mut catalog = Self {
             table,
             declared_types,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
+            object,
+            deletable: Vec::new(),
             create_sql,
             select_sql,
-        }
+        };
+        catalog.deletable = (0..C::ROWS.len())
+            .filter(|&index| {
+                let mut row = Vec::new();
+                C::ROWS.row(index, &mut ValueRow(&mut row));
+                catalog
+                    .key_values(&row)
+                    .is_ok_and(|key| catalog.is_writable(&key))
+            })
+            .collect();
+        catalog
     }
 
     /// The name of the catalog, such as `pg_description`, which is also the
@@ -206,47 +284,158 @@ impl Catalog {
         self.rows.key_columns()
     }
 
-    /// The engine statement that inserts `row`, one value for each column,
-    /// into the stored table.
+    /// The position of the column with the oid of the object that a row
+    /// belongs to.
+    pub(crate) fn object_oid_column(&self) -> usize {
+        self.object.oid_column
+    }
+
+    /// Whether a statement can write the row with the key `key`: insert it,
+    /// delete it or replace it. The object that the row belongs to decides,
+    /// as [`is_writable_object`] says.
+    pub(crate) fn is_writable(&self, key: &[i64]) -> bool {
+        assert_eq!(key.len(), self.key().len(), "a key of {}", self.name());
+        // The oid in the key column that is the column `column` of a row.
+        let oid = |column: usize| {
+            let position = self
+                .key()
+                .iter()
+                .position(|key_column| *key_column == column)
+                .expect("the columns of the object are key columns");
+            u32::try_from(key[position]).ok()
+        };
+        let catalog = match self.object.catalog {
+            ObjectCatalog::Fixed(catalog) => Some(catalog),
+            ObjectCatalog::Column(column) => oid(column),
+        };
+        match (catalog, oid(self.object.oid_column)) {
+            (Some(catalog), Some(object)) => is_writable_object(catalog, object),
+            // No object has an oid outside the range of an oid.
+            _ => false,
+        }
+    }
+
+    /// The engine statements that insert `row`, one value for each column.
+    /// When a built-in row has the key of `row`, the new row replaces it:
+    /// the statements also write the tombstone of the built-in row.
     ///
-    /// Fails when the binary has a built-in row with the key of `row`: a
-    /// statement does not change a built-in row, and the caller refuses
-    /// such a statement before it gets here.
-    pub(crate) fn insert_statement(&self, row: &[Value]) -> Result<String> {
+    /// Fails when the row cannot be written, which the caller refuses
+    /// before it gets here.
+    pub(crate) fn insert_statements(&self, row: &[Value]) -> Result<Vec<String>> {
         assert_eq!(row.len(), self.column_count(), "a row of {}", self.name());
         let key = self.key_values(row)?;
-        if !self.rows.key_range(&key).is_empty() {
-            return Err(LimboError::InternalError(format!(
-                "a statement would write the built-in row {key:?} of {}",
-                self.name()
-            )));
-        }
+        let mut statements = self.tombstone_statements(&key)?;
         let values: Vec<String> = row
             .iter()
             .map(|value| value.exec_quote().to_string())
             .collect();
-        Ok(format!(
+        statements.push(format!(
             "INSERT INTO {} ({}) VALUES ({})",
             self.name(),
             self.columns().join(", "),
             values.join(", ")
-        ))
+        ));
+        Ok(statements)
     }
 
-    /// The engine statement that deletes the stored row whose key columns
-    /// have the values `key`, in the order of the key.
-    pub(crate) fn delete_statement(&self, key: &[i64]) -> String {
-        assert_eq!(key.len(), self.key().len(), "a key of {}", self.name());
+    /// The engine statements that delete the row whose key columns have the
+    /// values `key`, in the order of the key: they delete the stored row,
+    /// and write the tombstone of the built-in row with that key.
+    ///
+    /// Fails when the row cannot be written, which the caller refuses
+    /// before it gets here.
+    pub(crate) fn delete_statements(&self, key: &[i64]) -> Result<Vec<String>> {
+        let mut statements = self.tombstone_statements(key)?;
         let condition: Vec<String> = self
             .key()
             .iter()
             .zip(key)
             .map(|(&column, value)| format!("{} = {value}", self.columns()[column]))
             .collect();
-        format!(
+        statements.push(format!(
             "DELETE FROM {} WHERE {}",
             self.name(),
             condition.join(" AND ")
+        ));
+        Ok(statements)
+    }
+
+    /// The engine statement that writes the tombstone of the built-in row
+    /// with the key `key`, or nothing when no built-in row has that key.
+    /// Fails when a statement cannot write the row with that key.
+    fn tombstone_statements(&self, key: &[i64]) -> Result<Vec<String>> {
+        let Some(values) = self.tombstone_row(key)? else {
+            return Ok(Vec::new());
+        };
+        let values: Vec<String> = values.iter().map(i64::to_string).collect();
+        // The built-in row can have a tombstone already.
+        Ok(vec![format!(
+            "INSERT INTO {TOMBSTONE_TABLE_NAME} VALUES ({}) ON CONFLICT DO NOTHING",
+            values.join(", ")
+        )])
+    }
+
+    /// Emits the bytecode that writes the tombstone of the built-in row
+    /// with the key `key`, for a statement that writes the catalog with
+    /// bytecode. The statement fails when the row has a tombstone already,
+    /// and when a statement cannot write the row.
+    pub(crate) fn emit_tombstone(
+        &self,
+        program: &mut ProgramBuilder,
+        schema: &Schema,
+        key: &[i64],
+    ) -> Result<()> {
+        let values = self.tombstone_row(key)?.ok_or_else(|| {
+            LimboError::InternalError(format!(
+                "a statement would delete the row {key:?} of {}, which is not a built-in row",
+                self.name()
+            ))
+        })?;
+        let writer = CatalogWriter::open_table(program, schema, TOMBSTONE_TABLE_NAME, 1)?
+            .ok_or_else(|| {
+                sqlstate_error(
+                    SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                    format!("the database has no {TOMBSTONE_TABLE_NAME} table"),
+                    None,
+                )
+            })?;
+        let row = writer.alloc_row(program);
+        program.emit_insn(Insn::NewRowid {
+            cursor: writer.table_cursor(),
+            rowid_reg: row.rowid,
+            prev_largest_reg: 0,
+        });
+        for (position, value) in values.into_iter().enumerate() {
+            program.emit_int(value, row.column(position));
+        }
+        writer.insert(program, &row);
+        Ok(())
+    }
+
+    /// The values of the columns of the tombstone of the built-in row with
+    /// the key `key`, or `None` when no built-in row has that key. Fails
+    /// when a statement cannot write the row with that key.
+    fn tombstone_row(&self, key: &[i64]) -> Result<Option<Vec<i64>>> {
+        if !self.is_writable(key) {
+            return Err(LimboError::InternalError(format!(
+                "a statement would write the row {key:?} of {}, which cannot be written",
+                self.name()
+            )));
+        }
+        if self.rows.key_range(key).is_empty() {
+            return Ok(None);
+        }
+        let mut values = vec![self.table_oid];
+        values.extend(key);
+        values.resize(1 + TOMBSTONE_KEY_COLUMNS, 0);
+        Ok(Some(values))
+    }
+
+    /// The query that reads the keys of the tombstones of the catalog.
+    pub(crate) fn select_tombstones_sql(&self) -> String {
+        format!(
+            "SELECT key1, key2, key3 FROM {TOMBSTONE_TABLE_NAME} WHERE catalog = {}",
+            self.table_oid
         )
     }
 
@@ -379,9 +568,11 @@ impl VirtualTable for CatalogVTab {
             conn,
             catalog: self.0,
             builtin: 0..0,
+            deleted: Vec::new(),
+            tombstones: None,
             statements: (0..self.0.select_sql.len()).map(|_| None).collect(),
             active: None,
-            filtering: false,
+            filter: Filter::Idle,
             current: Current::Done,
             row: Vec::new(),
         })
@@ -439,6 +630,18 @@ impl VirtualTable for CatalogVTab {
     }
 }
 
+/// The step that `filter` of a [`CatalogCursor`] is at.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Filter {
+    /// No filter is in progress. The next call starts one.
+    Idle,
+    /// The filter reads the tombstones, which it does before it reads its
+    /// first row.
+    ReadingTombstones,
+    /// The filter reads its first row.
+    ReadingFirstRow,
+}
+
 /// Where the row of a [`CatalogCursor`] comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Current {
@@ -450,13 +653,45 @@ enum Current {
     Done,
 }
 
-/// A cursor over the rows of a catalog: first the matching built-in rows,
-/// then the matching stored rows. It reads one row at a time.
+/// The values of a built-in row, as the values of core.
+struct ValueRow<'a>(&'a mut Vec<Value>);
+
+impl RowSink for ValueRow<'_> {
+    fn null(&mut self) {
+        self.0.push(Value::Null);
+    }
+
+    fn integer(&mut self, value: i64) {
+        self.0.push(Value::from_i64(value));
+    }
+
+    fn real(&mut self, value: f64) {
+        self.0.push(Value::from_f64(value));
+    }
+
+    fn text(&mut self, value: &'static str) {
+        self.0.push(Value::from_text(value));
+    }
+
+    fn text_owned(&mut self, value: String) {
+        self.0.push(Value::from_text(value));
+    }
+}
+
+/// A cursor over the rows of a catalog: first the matching built-in rows
+/// without a tombstone, then the matching stored rows. It reads one row at a
+/// time.
 pub(crate) struct CatalogCursor {
     conn: Arc<Connection>,
     catalog: &'static Catalog,
     /// The built-in rows of the filter that the cursor did not read yet.
     builtin: Range<usize>,
+    /// The indexes of the built-in rows that have a tombstone, when the
+    /// filter can return a row that a statement can delete.
+    deleted: Vec<usize>,
+    /// The statement that reads the tombstones of the catalog. It is
+    /// prepared the first time a filter needs it.
+    tombstones: Option<Statement>,
     /// The statement that reads the stored table, at the position of its
     /// query in `Catalog::select_sql`. A statement is prepared the first
     /// time a filter needs it, and the next filters reuse it, because a
@@ -465,9 +700,9 @@ pub(crate) struct CatalogCursor {
     /// The position in `statements` of the statement of the filter, while
     /// the cursor reads the stored rows.
     active: Option<usize>,
-    /// Whether `filter` returned IO and has to continue when VDBE calls it
-    /// again.
-    filtering: bool,
+    /// The step of `filter` that continues when VDBE calls it again after
+    /// it returned IO.
+    filter: Filter,
     current: Current,
     /// The values of the current row, without `tableoid`.
     row: Vec<Value>,
@@ -475,7 +710,7 @@ pub(crate) struct CatalogCursor {
 
 impl VirtualTableCursor for CatalogCursor {
     fn filter(&mut self, args: &[Value], _idx_str: Option<&str>, idx_num: i32) -> IOResultOr<bool> {
-        if !self.filtering {
+        if self.filter == Filter::Idle {
             let key_len = self.catalog.key().len();
             let prefix_len = usize::try_from(idx_num).unwrap_or(usize::MAX);
             if prefix_len > key_len || args.len() != prefix_len {
@@ -499,12 +734,17 @@ impl VirtualTableCursor for CatalogCursor {
                     Key::AnyRow => break,
                 }
             }
-            self.start(&prefix)?;
-            self.filtering = true;
+            self.filter = self.start(&prefix)?;
+        }
+        if self.filter == Filter::ReadingTombstones {
+            if let IOResult::IO(completions) = self.read_tombstones()? {
+                return Ok(IOResult::IO(completions));
+            }
+            self.filter = Filter::ReadingFirstRow;
         }
         let result = self.advance();
         if !matches!(result, Ok(IOResult::IO(_))) {
-            self.filtering = false;
+            self.filter = Filter::Idle;
         }
         result
     }
@@ -549,9 +789,33 @@ impl VirtualTableCursor for CatalogCursor {
 
 impl CatalogCursor {
     /// Starts a filter that reads the rows whose key starts with `prefix`.
-    fn start(&mut self, prefix: &[i64]) -> Result<()> {
+    /// Returns the first step of the filter.
+    fn start(&mut self, prefix: &[i64]) -> Result<Filter> {
         self.builtin = self.catalog.rows.key_range(prefix);
         self.active = None;
+        self.deleted.clear();
+        // Most filters return no built-in row that a statement can delete,
+        // and those do not read the tombstones. A database that the
+        // frontend never opened writable has no table, and no tombstones.
+        let reads_tombstones = self
+            .catalog
+            .deletable
+            .iter()
+            .any(|index| self.builtin.contains(index))
+            && self
+                .conn
+                .current_schema()
+                .get_btree_table(NamespaceId::ROOT, TOMBSTONE_TABLE_NAME)
+                .is_some();
+        if reads_tombstones {
+            match &mut self.tombstones {
+                Some(statement) => statement.reset()?,
+                None => {
+                    let sql = self.catalog.select_tombstones_sql();
+                    self.tombstones = Some(self.conn.prepare_internal(&sql)?);
+                }
+            }
+        }
         // Core reads the overlay only while the stored table exists, so
         // the statement finds it.
         let slot = &mut self.statements[prefix.len()];
@@ -570,16 +834,53 @@ impl CatalogCursor {
             statement.bind_at(index, Value::from_i64(*value))?;
         }
         self.active = Some(prefix.len());
-        Ok(())
+        Ok(if reads_tombstones {
+            Filter::ReadingTombstones
+        } else {
+            Filter::ReadingFirstRow
+        })
     }
 
-    /// Moves to the next row: the next built-in row, and after the last one
-    /// the next stored row. Calling it again after it returned I/O
-    /// continues the read of the stored row.
+    /// Reads the tombstones of the catalog, and records the built-in rows
+    /// that have one. Calling it again after it returned I/O continues the
+    /// read.
+    fn read_tombstones(&mut self) -> IOResultOr<()> {
+        let statement = self
+            .tombstones
+            .as_mut()
+            .expect("the statement of the tombstones is prepared");
+        let key_len = self.catalog.key().len();
+        loop {
+            match statement.step()? {
+                StepResult::Row => {
+                    let row = statement.row().expect("a step that returns a row has one");
+                    let key = row
+                        .get_values()
+                        .take(key_len)
+                        .map(Value::as_int)
+                        .collect::<Option<Vec<i64>>>()
+                        .ok_or_else(|| {
+                            LimboError::Corrupt(format!(
+                                "a tombstone of {} has a key that is not an integer",
+                                self.catalog.name()
+                            ))
+                        })?;
+                    self.deleted.extend(self.catalog.rows.key_range(&key));
+                }
+                StepResult::Done => return Ok(IOResult::Done(())),
+                waiting => return Ok(IOResult::IO(completions_of(statement, waiting)?)),
+            }
+        }
+    }
+
+    /// Moves to the next row: the next built-in row without a tombstone,
+    /// and after the last one the next stored row. Calling it again after
+    /// it returned I/O continues the read of the stored row.
     fn advance(&mut self) -> IOResultOr<bool> {
-        if let Some(index) = self.builtin.next() {
+        let deleted = &self.deleted;
+        if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
             self.row.clear();
-            self.catalog.rows.row(index, &mut self.row);
+            self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
             self.current = Current::Builtin(index);
             return Ok(IOResult::Done(true));
         }
@@ -614,14 +915,22 @@ impl CatalogCursor {
                 self.row.clear();
                 Ok(IOResult::Done(false))
             }
-            StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => {
-                let completions = statement
-                    .take_io_completions()
-                    .unwrap_or_else(|| IOCompletions(Completion::new_yield()));
-                Ok(IOResult::IO(completions))
-            }
-            StepResult::Interrupt => Err(LimboError::Interrupt.into()),
-            StepResult::Busy => Err(LimboError::Busy.into()),
+            waiting => Ok(IOResult::IO(completions_of(statement, waiting)?)),
+        }
+    }
+}
+
+/// What the cursor waits for after a step of `statement` that returned
+/// `result`, which is not a row and not the end.
+fn completions_of(statement: &mut Statement, result: StepResult) -> Result<IOCompletions> {
+    match result {
+        StepResult::IO | StepResult::Yield | StepResult::Sleep { .. } => Ok(statement
+            .take_io_completions()
+            .unwrap_or_else(|| IOCompletions(Completion::new_yield()))),
+        StepResult::Interrupt => Err(LimboError::Interrupt),
+        StepResult::Busy => Err(LimboError::Busy),
+        StepResult::Row | StepResult::Done => {
+            unreachable!("the caller handles a row and the end")
         }
     }
 }
@@ -733,30 +1042,82 @@ mod tests {
             Value::from_text("it's mine"),
         ];
         assert_eq!(
-            description.insert_statement(&row).unwrap(),
-            "INSERT INTO pg_description \
-             (objoid, classoid, objsubid, description) VALUES (16384, 1259, 0, 'it''s mine')"
+            description.insert_statements(&row).unwrap(),
+            ["INSERT INTO pg_description \
+              (objoid, classoid, objsubid, description) VALUES (16384, 1259, 0, 'it''s mine')"]
         );
         assert_eq!(
-            description.delete_statement(&[16384, 1259, 0]),
-            "DELETE FROM pg_description \
-             WHERE objoid = 16384 AND classoid = 1259 AND objsubid = 0"
+            description.delete_statements(&[16384, 1259, 0]).unwrap(),
+            ["DELETE FROM pg_description \
+              WHERE objoid = 16384 AND classoid = 1259 AND objsubid = 0"]
         );
     }
 
-    /// A statement does not change a built-in row, so a write with the key
-    /// of one is a bug of the frontend.
+    /// The comment of `public` is a built-in row that a statement can
+    /// write, so a delete and an insert with its key write its tombstone.
     #[test]
-    fn a_write_with_the_key_of_a_builtin_row_fails() {
+    fn a_write_with_the_key_of_a_builtin_row_writes_its_tombstone() {
+        let description = Catalog::of::<PgDescription>();
+        let tombstone = "INSERT INTO __turso_internal_pg_tombstones \
+                         VALUES (2609, 2200, 2615, 0) ON CONFLICT DO NOTHING";
+        assert_eq!(
+            description.delete_statements(&[2200, 2615, 0]).unwrap(),
+            [
+                tombstone,
+                "DELETE FROM pg_description \
+                 WHERE objoid = 2200 AND classoid = 2615 AND objsubid = 0"
+            ]
+        );
         let row = [
             Value::from_i64(2200),
             Value::from_i64(2615),
             Value::from_i64(0),
             Value::from_text("mine"),
         ];
-        assert!(Catalog::of::<PgDescription>()
-            .insert_statement(&row)
-            .is_err());
+        assert_eq!(
+            description.insert_statements(&row).unwrap(),
+            [
+                tombstone,
+                "INSERT INTO pg_description \
+                 (objoid, classoid, objsubid, description) VALUES (2200, 2615, 0, 'mine')"
+            ]
+        );
+        // The comment of public is the only built-in comment that a
+        // statement can delete.
+        assert_eq!(description.deletable.len(), 1);
+    }
+
+    /// A statement writes no row of a pinned object, and no row of an
+    /// object whose oid another release of PostgreSQL gives to another
+    /// object. A write of one is a bug of the frontend.
+    #[test]
+    fn a_row_that_cannot_be_written_is_refused() {
+        let description = Catalog::of::<PgDescription>();
+        for (objoid, classoid, object) in [
+            (11, 2615, "the schema pg_catalog, which is pinned"),
+            (16, 1247, "the type bool, which is pinned"),
+            (
+                13293,
+                2615,
+                "information_schema, with the oid of one release",
+            ),
+            // No comment of this function is built in.
+            (11000, 1255, "an oid that genbki.pl gives"),
+            (-1, 2615, "no oid"),
+        ] {
+            let key = [objoid, classoid, 0];
+            assert!(!description.is_writable(&key), "{object}");
+            assert!(description.delete_statements(&key).is_err(), "{object}");
+            let row = [
+                Value::from_i64(objoid),
+                Value::from_i64(classoid),
+                Value::from_i64(0),
+                Value::from_text("mine"),
+            ];
+            assert!(description.insert_statements(&row).is_err(), "{object}");
+        }
+        assert!(description.is_writable(&[2200, 2615, 0]));
+        assert!(description.is_writable(&[16384, 1259, 2]));
     }
 
     /// A built-in object has an oid below `FirstNormalObjectId`, so a

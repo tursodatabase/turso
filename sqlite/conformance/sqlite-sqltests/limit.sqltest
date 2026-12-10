@@ -138,3 +138,62 @@ expect {
     1
     2
 }
+
+# A compound SELECT reads a number in its LIMIT and OFFSET as a simple SELECT
+# does. Hexadecimal numbers and digit separators are numbers too.
+test limit-compound-hex-literal {
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 0x1 OFFSET 0x1;
+}
+expect {
+    2
+}
+
+test limit-compound-order-by-hex-literal {
+    SELECT 3 UNION ALL SELECT 2 UNION ALL SELECT 1 ORDER BY 1 LIMIT 0x1 OFFSET 0x1;
+}
+expect {
+    2
+}
+
+test limit-compound-digit-separator {
+    SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 LIMIT 1_0 OFFSET 0_2;
+}
+expect {
+    3
+}
+
+# A compound SELECT in a correlated subquery runs one time for each row of
+# the outer query. Each run must set the LIMIT and OFFSET counters again,
+# also when the LIMIT and OFFSET are constant expressions.
+test limit-compound-correlated-constant-expression {
+    CREATE TABLE t(a INTEGER);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a, (SELECT group_concat(x) FROM (SELECT t.a AS x UNION ALL SELECT t.a + 10 LIMIT 1 + 0 OFFSET 0 + 1)) FROM t;
+}
+expect {
+    1|11
+    2|12
+    3|13
+}
+
+test limit-compound-union-correlated-constant-expression {
+    CREATE TABLE t(a INTEGER);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a, (SELECT group_concat(x) FROM (SELECT t.a AS x UNION SELECT t.a + 10 LIMIT 1 + 0 OFFSET 0 + 1)) FROM t;
+}
+expect {
+    1|11
+    2|12
+    3|13
+}
+
+test limit-compound-order-by-correlated-constant-expression {
+    CREATE TABLE t(a INTEGER);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a, (SELECT group_concat(x) FROM (SELECT t.a + 10 AS x UNION ALL SELECT t.a ORDER BY 1 LIMIT 1 + 0 OFFSET 0 + 1)) FROM t;
+}
+expect {
+    1|11
+    2|12
+    3|13
+}

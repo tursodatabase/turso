@@ -1,27 +1,11 @@
+use super::{check_distance_operands, hamming_distance, simsimd_or_rust};
 use crate::{
     vector::vector_types::{Vector, VectorSparse, VectorType},
-    LimboError, Result,
+    Result,
 };
-#[cfg(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
-use simsimd::SpatialSimilarity;
 
 pub fn vector_distance_dot(v1: &Vector, v2: &Vector) -> Result<f64> {
-    if v1.dims != v2.dims {
-        return Err(LimboError::ConversionError(
-            "Vectors must have the same dimensions".to_string(),
-        ));
-    }
-    if v1.vector_type != v2.vector_type {
-        return Err(LimboError::ConversionError(
-            "Vectors must be of the same type".to_string(),
-        ));
-    }
+    check_distance_operands(v1, v2)?;
     match v1.vector_type {
         VectorType::Float32Dense => Ok(vector_f32_distance_dot_simsimd(
             v1.as_f32_slice(),
@@ -44,12 +28,7 @@ fn vector_1bit_distance_dot(v1: &Vector, v2: &Vector) -> f64 {
     // 1-bit values represent +1/-1.
     // Dot product = dims - 2 * hamming_distance
     // Return negated (consistent with existing dot distance convention).
-    let d1 = v1.as_1bit_data();
-    let d2 = v2.as_1bit_data();
-    let mut hamming = 0u32;
-    for (&a, &b) in d1.iter().zip(d2.iter()) {
-        hamming += (a ^ b).count_ones();
-    }
+    let hamming = hamming_distance(v1, v2);
     let dot = v1.dims as f64 - 2.0 * hamming as f64;
     -dot
 }
@@ -78,19 +57,13 @@ fn vector_f8_distance_dot(v1: &Vector, v2: &Vector) -> f64 {
     -dot
 }
 
-#[allow(dead_code)]
-#[cfg(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
 fn vector_f32_distance_dot_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
-    -f32::dot(v1, v2).unwrap_or(f64::NAN)
+    simsimd_or_rust!(
+        -<f32 as simsimd::SpatialSimilarity>::dot(v1, v2).unwrap_or(f64::NAN),
+        vector_f32_distance_dot_rust(v1, v2)
+    )
 }
 
-// SimSIMD does not support WASM, and Windows AArch64 has linker issues with simsimd.lib.
 #[allow(dead_code)]
 fn vector_f32_distance_dot_rust(v1: &[f32], v2: &[f32]) -> f64 {
     let mut dot = 0.0;
@@ -100,31 +73,13 @@ fn vector_f32_distance_dot_rust(v1: &[f32], v2: &[f32]) -> f64 {
     -dot
 }
 
-#[allow(dead_code)]
-#[cfg(not(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-)))]
-fn vector_f32_distance_dot_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
-    vector_f32_distance_dot_rust(v1, v2)
-}
-
-#[allow(dead_code)]
-#[cfg(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
 fn vector_f64_distance_dot_simsimd(v1: &[f64], v2: &[f64]) -> f64 {
-    -f64::dot(v1, v2).unwrap_or(f64::NAN)
+    simsimd_or_rust!(
+        -<f64 as simsimd::SpatialSimilarity>::dot(v1, v2).unwrap_or(f64::NAN),
+        vector_f64_distance_dot_rust(v1, v2)
+    )
 }
 
-// SimSIMD does not support WASM, and Windows AArch64 has linker issues with simsimd.lib.
 #[allow(dead_code)]
 fn vector_f64_distance_dot_rust(v1: &[f64], v2: &[f64]) -> f64 {
     let mut dot = 0.0;
@@ -132,18 +87,6 @@ fn vector_f64_distance_dot_rust(v1: &[f64], v2: &[f64]) -> f64 {
         dot += *a * *b;
     }
     -dot
-}
-
-#[allow(dead_code)]
-#[cfg(not(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-)))]
-fn vector_f64_distance_dot_simsimd(v1: &[f64], v2: &[f64]) -> f64 {
-    vector_f64_distance_dot_rust(v1, v2)
 }
 
 fn vector_f32_sparse_distance_dot(v1: VectorSparse<f32>, v2: VectorSparse<f32>) -> f64 {

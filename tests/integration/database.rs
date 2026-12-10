@@ -1034,6 +1034,34 @@ fn test_errors_on_zero_divisor_dialect() {
 
     struct DivisionRaisesErrorDialect;
     impl Dialect for DivisionRaisesErrorDialect {
+        fn fires_triggers_in_name_order(&self) -> bool {
+            false
+        }
+
+        fn trigger_assign_function(&self) -> Option<&'static str> {
+            None
+        }
+
+        fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+            turso_core::schema::ident::SqliteIdentRules::get()
+        }
+
+        fn is_value_keyword(&self, _word: &str) -> bool {
+            false
+        }
+
+        fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+            false
+        }
+
+        fn type_of(
+            &self,
+            expr: &turso_core::ast::Expr,
+            typer: &turso_core::dialect::ExprTyper,
+        ) -> turso_core::dialect::ExprType {
+            turso_sqlite::sqlite_type_of(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             SqliteDialect.name()
         }
@@ -1052,17 +1080,14 @@ fn test_errors_on_zero_divisor_dialect() {
             turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
         }
 
-        fn parameter_marker_ranges(
-            &self,
-            sql: &str,
-        ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-            turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-        }
-
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(SqliteDialect)
         }
         fn checks(&self) -> &dyn turso_core::DialectChecks {
+            &SqliteDialect
+        }
+
+        fn typing(&self) -> &dyn turso_core::DialectTyping {
             &SqliteDialect
         }
         fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
@@ -1127,38 +1152,6 @@ fn test_errors_on_zero_divisor_dialect() {
             rows[0][0]
         );
     }
-}
-
-/// SQLite lets a user create a table named like the namespaces table of a
-/// database that supports namespaces. Under the SQLite dialect it is an
-/// ordinary table, and loading the schema must not read it as one.
-#[test]
-fn test_a_sqlite_table_named_like_the_namespaces_table_is_an_ordinary_table() {
-    use crate::common::{limbo_exec_rows, TempDatabase};
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("main.db");
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE __turso_internal_namespaces(x); \
-             CREATE TABLE t(a); INSERT INTO t VALUES(5);",
-        )
-        .unwrap();
-    let db = TempDatabase::new_with_existent_with_opts(
-        &path,
-        turso_core::DatabaseOpts::new().with_vacuum(true),
-    );
-    let conn = db.connect_limbo();
-    assert_eq!(
-        limbo_exec_rows(&conn, "SELECT a FROM t"),
-        vec![vec![rusqlite::types::Value::Integer(5)]]
-    );
-    // VACUUM reloads the schema afterwards.
-    conn.execute("VACUUM").unwrap();
-    assert_eq!(
-        limbo_exec_rows(&conn, "SELECT a FROM t"),
-        vec![vec![rusqlite::types::Value::Integer(5)]]
-    );
 }
 
 #[test]

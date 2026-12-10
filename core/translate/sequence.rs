@@ -34,8 +34,7 @@ use crate::translate::schema::{
     emit_delete_sequence_backing_table_row, emit_schema_entry, open_sqlite_schema_for_write,
     SchemaEntryType,
 };
-use crate::translate::trigger_exec::rewrite_select_expressions;
-use crate::util::{escape_sql_string_literal, normalize_ident};
+use crate::util::{escape_sql_string_literal, normalize_ident, rewrite_select_expressions};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
     to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
@@ -70,19 +69,14 @@ pub fn sequence_backing_table_sql(seq_name: &str) -> String {
 /// initial row + ParseSchema). It is an engine table, so its sqlite_schema
 /// row is written here. The sqlite_schema cursor must already be open for
 /// writing.
-#[allow(clippy::too_many_arguments)]
 pub fn emit_sequence_backing_table(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
     sqlite_schema_cursor_id: usize,
-    seq_name: &str,
-    start: i64,
-    increment: i64,
-    min_value: i64,
-    max_value: i64,
-    cycle: bool,
+    seq: &Sequence,
 ) -> Result<()> {
+    let seq_name = seq.name.as_str();
     let backing_table_name = sequence_backing_table_name(seq_name);
     let table_root_reg = emit_create_sequence_btree(program, database_id);
     emit_schema_entry(
@@ -102,11 +96,7 @@ pub fn emit_sequence_backing_table(
         database_id,
         seq_name,
         table_root_reg,
-        start,
-        increment,
-        min_value,
-        max_value,
-        cycle,
+        seq,
     )
 }
 
@@ -122,21 +112,16 @@ fn emit_create_sequence_btree(program: &mut ProgramBuilder, database_id: usize) 
     table_root_reg
 }
 
-/// Inserts the initial row into the new backing table of sequence
+/// Inserts the initial row of `seq` into the new backing table of sequence
 /// `seq_name`, whose root page is in `table_root_reg`, and emits the
 /// ParseSchema that reads the table's `sqlite_schema` row.
-#[allow(clippy::too_many_arguments)]
 fn emit_sequence_initial_row(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
     seq_name: &str,
     table_root_reg: usize,
-    start: i64,
-    increment: i64,
-    min_value: i64,
-    max_value: i64,
-    cycle: bool,
+    seq: &Sequence,
 ) -> Result<()> {
     let backing_table_name = sequence_backing_table_name(seq_name);
     let sql = sequence_backing_table_sql(seq_name);
@@ -158,32 +143,13 @@ fn emit_sequence_initial_row(
     let base_reg = program.alloc_registers(7);
     program.emit_insn(Insn::Integer {
         dest: base_reg,
-        value: start,
+        value: seq.start_value,
     });
     program.emit_insn(Insn::Integer {
         dest: base_reg + 1,
         value: 0, // is_called = false
     });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 2,
-        value: start,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 3,
-        value: increment,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 4,
-        value: min_value,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 5,
-        value: max_value,
-    });
-    program.emit_insn(Insn::Integer {
-        dest: base_reg + 6,
-        value: if cycle { 1 } else { 0 },
-    });
+    emit_sequence_descriptor_literals(program, seq, base_reg + 2);
 
     let record_reg = program.alloc_register();
     program.emit_insn(Insn::MakeRecord {
@@ -1035,8 +1001,9 @@ pub(crate) fn emit_autoincrement_sqlite_sequence_sync(
 
 /// Emit five `Insn::Integer` literals — start, increment, min, max, cycle —
 /// to populate the immutable suffix of a backing-table row. Shared between
-/// `emit_disk_read_nextval`, `emit_disk_advance_past`, and the setval
-/// emitter in `translate/expr/functions.rs`.
+/// `emit_sequence_initial_row`, `emit_disk_read_nextval`,
+/// `emit_disk_advance_past`, and the setval emitter in
+/// `translate/expr/functions.rs`.
 pub(crate) fn emit_sequence_descriptor_literals(
     program: &mut ProgramBuilder,
     seq: &Sequence,
@@ -1065,7 +1032,7 @@ pub(crate) fn emit_sequence_descriptor_literals(
 }
 
 /// Translate CREATE SEQUENCE into bytecode that persists the definition in sqlite_schema.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate_create_sequence(
     seq_name: &ast::QualifiedName,
     if_not_exists: bool,
@@ -1080,10 +1047,9 @@ pub fn translate_create_sequence(
 ) -> Result<()> {
     let namespace = resolver.resolve_namespace_for_create(seq_name)?;
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    let schema_cookie = program.begin_write_on_database(database_id, resolver)?;
 
-    let normalized_name = normalize_ident(seq_name.name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let mangled_seq_name = resolver.mangle_name(namespace, &normalized_name);
 
     // `__turso_internal_autoincrement_<table>` is reserved for the
@@ -1164,11 +1130,7 @@ pub fn translate_create_sequence(
         database_id,
         &mangled_seq_name,
         root_reg,
-        seq.start_value,
-        seq.increment_by,
-        seq.min_value,
-        seq.max_value,
-        seq.cycle,
+        &seq,
     )?;
 
     // Add the fully-configured Sequence to the in-memory schema
@@ -1176,12 +1138,7 @@ pub fn translate_create_sequence(
         data: Box::new(AddSequenceData {
             db: database_id,
             namespace: namespace.id,
-            name: normalized_name,
-            start: seq.start_value,
-            increment: seq.increment_by,
-            min_value: seq.min_value,
-            max_value: seq.max_value,
-            cycle: seq.cycle,
+            sequence: seq,
         }),
     });
 
@@ -1278,7 +1235,7 @@ pub fn translate_drop_sequence(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let normalized_name = normalize_ident(seq_name.name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
         if if_exists {
             return Ok(());
@@ -1308,8 +1265,7 @@ pub fn translate_drop_sequence(
         ));
     }
     let database_id = namespace.database_id;
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    let schema_cookie = program.begin_write_on_database(database_id, resolver)?;
 
     let dropped = emit_drop_sequence(program, resolver, connection, namespace, &normalized_name)?;
     if !dropped {
@@ -1371,9 +1327,14 @@ pub(crate) fn bind_sequence_names_in_stored_expressions(
             | ast::AlterTableBody::AlterColumn { new: column, .. } => {
                 bind_sequence_names_in_column_constraints(&mut column.constraints, resolver)
             }
+            ast::AlterTableBody::AddConstraint(ast::NamedTableConstraint {
+                constraint: ast::TableConstraint::Check { expr, .. },
+                ..
+            }) => bind_sequence_names(expr, resolver),
             ast::AlterTableBody::RenameTo(_)
             | ast::AlterTableBody::RenameColumn { .. }
             | ast::AlterTableBody::DropColumn(_)
+            | ast::AlterTableBody::AddConstraint(_)
             | ast::AlterTableBody::OwnerTo { .. }
             | ast::AlterTableBody::EnableRowSecurity
             | ast::AlterTableBody::DisableRowSecurity => Ok(false),
@@ -1503,6 +1464,12 @@ fn bind_sequence_names_in_select(select: &mut ast::Select, resolver: &Resolver) 
     let mut bound = false;
     rewrite_select_expressions(select, &mut |expr: &mut ast::Expr| {
         bound |= bind_sequence_call(expr, resolver);
+        if let ast::Expr::Subquery(select)
+        | ast::Expr::Exists(select)
+        | ast::Expr::InSelect { rhs: select, .. } = expr
+        {
+            bound |= bind_sequence_names_in_select(select, resolver)?;
+        }
         Ok(())
     })?;
     Ok(bound)
@@ -1534,7 +1501,7 @@ pub(crate) fn sequence_namespace(
     seq_name: &ast::QualifiedName,
     resolver: &Resolver,
 ) -> Result<Option<NamespaceRef>> {
-    let normalized_name = normalize_ident(seq_name.name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let namespace = if seq_name.namespace.is_some() {
         resolver.resolve_namespace(seq_name)?
     } else {
@@ -1563,7 +1530,7 @@ pub fn translate_alter_sequence_owned_by(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
 ) -> Result<()> {
-    let normalized_name = normalize_ident(seq_name.name.as_str());
+    let normalized_name = normalize_ident(resolver.schema().ident_rules(), seq_name.name.as_str());
     let Some(namespace) = sequence_namespace(seq_name, resolver)? else {
         bail_parse_error!("sequence \"{normalized_name}\" does not exist");
     };
@@ -1572,7 +1539,8 @@ pub fn translate_alter_sequence_owned_by(
     }
     let owner_column = match owner {
         Some((table_name, column)) => {
-            let normalized_table = normalize_ident(table_name.name.as_str());
+            let normalized_table =
+                normalize_ident(resolver.schema().ident_rules(), table_name.name.as_str());
             // The lookup names a namespace even when no table has the name,
             // so the table is looked up there before the namespace is trusted.
             let table_namespace = resolver.find_existing_table(table_name)?;
@@ -1632,8 +1600,7 @@ pub fn translate_alter_sequence_owned_by(
     if cmd_context.origin == CmdOrigin::Engine || namespace.database_id != crate::MAIN_DB_ID {
         return Ok(());
     }
-    let schema_cookie = resolver.with_schema(crate::MAIN_DB_ID, |s| s.schema_version);
-    program.begin_write_on_database(crate::MAIN_DB_ID, schema_cookie)?;
+    program.begin_write_on_database(crate::MAIN_DB_ID, resolver)?;
     schema::emit_schema_cookie(resolver, program);
     Ok(())
 }
@@ -1652,7 +1619,7 @@ fn is_identity_sequence(resolver: &Resolver, namespace: NamespaceRef, sequence: 
                                 .owned_sequences(
                                     schema,
                                     namespace.id,
-                                    &table.name.to_ascii_lowercase(),
+                                    &table.name.key(),
                                     Some(column_name),
                                 )
                                 .iter()
@@ -1670,16 +1637,21 @@ pub(crate) fn resolve_sequence_name(
     name: &str,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
-    if let Some((schema_name, bare_name)) = name.split_once('.') {
-        let namespace = resolver.namespace_named(&normalize_ident(schema_name))?;
-        let bare_name = normalize_ident(bare_name);
+    let rules = resolver.schema().ident_rules();
+    let names = rules.names_in_text(name)?;
+    if let [schema_name, bare_name] = names.as_slice() {
+        let namespace = resolver.namespace_named(&normalize_ident(rules, schema_name))?;
+        let bare_name = normalize_ident(rules, bare_name);
         return resolver
             .with_schema(namespace.database_id, |schema| {
                 schema.get_sequence(namespace.id, &bare_name).is_some()
             })
             .then_some((namespace, bare_name));
     }
-    let bare_name = normalize_ident(name);
+    let [bare_name] = names.as_slice() else {
+        return None;
+    };
+    let bare_name = normalize_ident(rules, bare_name);
     resolver
         .sequence_of_mangled_name(&bare_name)
         .or_else(|| Some((resolver.find_existing_sequence(&bare_name)?, bare_name)))
@@ -1691,6 +1663,10 @@ pub(crate) fn sequence_called_by(
     expr: &ast::Expr,
     resolver: &Resolver,
 ) -> Option<(NamespaceRef, String)> {
+    // FIXME(pg-catalog): the typer doesn't type function calls yet, so this
+    // never sees a typed nextval, currval or setval. When it does, it must
+    // leave them untyped or this must match their pg_proc ids, or the
+    // dependency on the sequence is lost.
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return None;
     };

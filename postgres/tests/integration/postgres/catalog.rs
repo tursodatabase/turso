@@ -451,13 +451,15 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
                     true,
                 )
                 .unwrap();
-            let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
-                .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
-                    file,
-                )))
-                .db_opts(
-                    turso_core::DatabaseOpts::new().with_mvcc(!matches!(stored_as, StoredAs::Wal)),
-                );
+            let options =
+                turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
+                    .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
+                        file,
+                    )))
+                    .db_opts(
+                        turso_core::DatabaseOpts::new()
+                            .with_mvcc(!matches!(stored_as, StoredAs::Wal)),
+                    );
             let mut state = turso_pg::OpenDatabaseState::default();
             let db = loop {
                 match turso_pg::open_database_async(
@@ -538,7 +540,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
         // itself is built with NULLs first, as that version built it.
         conn.inner()
             .prepare_engine_schema_statement(
-                "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)' WHERE name = '__turso_ns1_i'",
+                "UPDATE sqlite_schema SET sql = 'CREATE INDEX __turso_ns2200_i ON __turso_ns2200_t (a)' WHERE name = '__turso_ns2200_i'",
             )
             .unwrap()
             .run_ignore_rows()
@@ -550,7 +552,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     let rows = conn
         .inner()
         .prepare_engine_schema_statement(
-            "SELECT sql FROM sqlite_schema WHERE name = '__turso_ns1_i'",
+            "SELECT sql FROM sqlite_schema WHERE name = '__turso_ns2200_i'",
         )
         .unwrap()
         .run_collect_rows()
@@ -558,7 +560,7 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
     assert_eq!(
         rows,
         vec![vec![Value::build_text(
-            "CREATE INDEX __turso_ns1_i ON __turso_ns1_t (a)"
+            "CREATE INDEX __turso_ns2200_i ON __turso_ns2200_t (a)"
         )]]
     );
 

@@ -3,7 +3,7 @@
 use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{Conversion, Representation, StorageClass, TextInput, TextOutput, Type};
+use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{Result, Value};
 use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION};
 
@@ -43,20 +43,8 @@ impl Type for Uuid {
         Some(TextOutput::from_fn(uuid_output))
     }
 
-    fn representation(&self) -> Representation {
-        Representation::Encoded
-    }
-
-    /// `OPERATOR '<'`: the stored bytes sort as `uuid_cmp` orders the values.
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Blob)
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -257,8 +245,6 @@ mod tests {
 
     #[test]
     fn uuid_computes_with_its_stored_bytes() {
-        assert_eq!(Uuid.representation(), Representation::Encoded);
-        assert!(Uuid.decode().is_none());
         let output = Uuid.output().unwrap();
         let stored = Value::from_slice(&BYTES).unwrap();
         assert_eq!(

@@ -1,7 +1,10 @@
-use super::stream::{ArrangementHandle, DeltaIdentity, EphemeralDelta};
+use super::plan::OperatorStateDef;
+use super::stream::{open_ephemeral_delta, ArrangementHandle, DeltaIdentity, EphemeralDelta};
 use crate::incremental::dag;
 use crate::schema::BTreeTable;
 use crate::sync::Arc;
+use crate::vdbe::builder::{CursorType, ProgramBuilder};
+use crate::vdbe::insn::Insn;
 use crate::{LimboError, Result};
 
 /// The complete physical output contract of one DAG node.
@@ -22,6 +25,50 @@ pub(super) struct NodeOutputContract {
     /// Identity published on the node's DAG edge. An explicit arrangement
     /// replaces the producer identity with its own stable rowid.
     pub(super) published_identity: DeltaIdentity,
+}
+
+/// A node of the DAG of a materialized view, as the emitter of its operator
+/// sees it: the view, and the state that planning made for the node. This
+/// state holds the ID and the output contract of the node.
+#[derive(Clone, Copy)]
+pub(super) struct MaintenanceNode<'a> {
+    pub(super) view_name: &'a str,
+    pub(super) state: &'a OperatorStateDef,
+}
+
+impl<'a> MaintenanceNode<'a> {
+    /// Opens the ephemeral table of the delta that the operator of the node
+    /// emits. `operator` names the operator in the name of the table.
+    pub(super) fn open_emitted_delta(
+        &self,
+        program: &mut ProgramBuilder,
+        operator: &str,
+    ) -> Result<EphemeralDelta> {
+        let output = self.output();
+        open_ephemeral_delta(
+            program,
+            &format!("{}_{operator}_delta_{}", self.view_name, self.id()),
+            output.schema.as_ref().clone(),
+            output.emitted_identity,
+            output.binding_rowids.clone(),
+        )
+    }
+
+    /// Validates the delta that the operator of the node emitted against the
+    /// output contract of the node.
+    pub(super) fn emitted(&self, delta: EphemeralDelta) -> Result<EmittedNodeOutput> {
+        EmittedNodeOutput::from_ephemeral(self.id(), delta, self.output())
+    }
+
+    /// The ID of the node in the DAG.
+    pub(super) fn id(&self) -> dag::NodeId {
+        self.state.node_id
+    }
+
+    /// The output contract of the node.
+    pub(super) fn output(&self) -> &'a NodeOutputContract {
+        &self.state.output
+    }
 }
 
 /// A delta-producing relation consumed by a maintenance operator.
@@ -59,6 +106,38 @@ impl DeltaSource {
                 .map(Option::is_some)
                 .collect::<Vec<_>>()
                 .into(),
+        }
+    }
+
+    /// Returns a read cursor on the delta. On the delta of a base table, it
+    /// opens a cursor on the rows that the transaction changes. An ephemeral
+    /// delta is open already, so its cursor is the cursor of the stream.
+    pub(super) fn read_cursor(&self, program: &mut ProgramBuilder, view_name: &str) -> usize {
+        match self {
+            Self::BaseTable { table, .. } => {
+                let cursor_id = program.alloc_cursor_id(CursorType::ViewDelta {
+                    view_name: view_name.to_string(),
+                    table: table.clone(),
+                });
+                program.emit_insn(Insn::OpenRead {
+                    cursor_id,
+                    root_page: 0,
+                    db: 0,
+                });
+                cursor_id
+            }
+            Self::Ephemeral(channel) => channel.cursor_id,
+        }
+    }
+
+    /// The column of a read cursor on the delta that holds the signed weight
+    /// of a row.
+    pub(super) fn weight_column(&self) -> usize {
+        match self {
+            // A transaction-delta cursor keeps the weight after the columns of
+            // the table.
+            Self::BaseTable { table, .. } => table.columns().len(),
+            Self::Ephemeral(channel) => channel.weight_column,
         }
     }
 }

@@ -49,7 +49,7 @@ pub(super) fn translate_between_expr(
     between_resolver.enable_expr_to_reg_cache();
     for idx in 0..lhs_len {
         let component = row_value_component_expr(lhs, idx)?.into_owned();
-        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx, false);
+        between_resolver.cache_expr_reg(std::borrow::Cow::Owned(component), lhs_reg + idx);
     }
 
     let (lower_expr, upper_expr, combine_op) = build_between_terms(
@@ -196,27 +196,6 @@ macro_rules! expect_arguments_max {
         };
 
         args
-    }};
-}
-
-/// Translate a function that is desugared into a dedicated variadic-argument instruction.
-/// Evaluates all args into consecutive registers, then emits the instruction.
-/// The instruction must have fields `start_reg`, `count`, and `dest`.
-///
-/// Used by: Array (MakeArray), struct_pack (also MakeArray).
-macro_rules! translate_variadic_insn {
-    ($program:expr, $referenced_tables:expr, $resolver:expr, $args:expr, $dest:expr,
-     $Insn:ident) => {{
-        let start_reg = $program.alloc_registers($args.len());
-        for (i, arg) in $args.iter().enumerate() {
-            translate_expr($program, $referenced_tables, arg, start_reg + i, $resolver)?;
-        }
-        $program.emit_insn(Insn::$Insn {
-            start_reg,
-            count: $args.len(),
-            dest: $dest,
-        });
-        Ok($dest)
     }};
 }
 

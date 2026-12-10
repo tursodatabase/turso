@@ -5,7 +5,7 @@ authors.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Generates the tables of turso_pg_catalog from PostgreSQL's postgres.bki"
+description = "Generates the tables of turso_pg_catalog from PostgreSQL's postgres.bki and the catalogs of a new cluster"
 publish = false
 
 [lints]

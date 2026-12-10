@@ -29,16 +29,9 @@ const ALL: [DateOperator; 4] = [
 ];
 
 impl DateOperator {
-    /// The operator `op` for a left operand of the type `left` and a right
-    /// operand of the type `right`, which are `date` or `int4`.
-    pub(crate) fn find(op: &str, left: &str, right: &str) -> Option<Self> {
-        match (op, left, right) {
-            ("+", "date", "int4") => Some(Self::DatePlusInteger),
-            ("+", "int4", "date") => Some(Self::IntegerPlusDate),
-            ("-", "date", "int4") => Some(Self::DateMinusInteger),
-            ("-", "date", "date") => Some(Self::DateMinusDate),
-            _ => None,
-        }
+    /// Whether `name` is the function of one of the operators.
+    pub(crate) fn is_function(name: &str) -> bool {
+        ALL.iter().any(|operator| operator.function_name() == name)
     }
 
     pub(crate) fn function_name(self) -> &'static str {
@@ -47,13 +40,6 @@ impl DateOperator {
             Self::IntegerPlusDate => "integer_pl_date",
             Self::DateMinusInteger => "date_mii",
             Self::DateMinusDate => "date_mi",
-        }
-    }
-
-    pub(crate) fn result_type(self) -> &'static str {
-        match self {
-            Self::DateMinusDate => "int4",
-            _ => "date",
         }
     }
 

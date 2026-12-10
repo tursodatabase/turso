@@ -31,7 +31,7 @@ use crate::{
         trigger_exec::{fire_trigger, TriggerContext},
     },
     vdbe::{
-        builder::{CursorKey, DmlRowForm, ProgramBuilder},
+        builder::{CursorKey, ProgramBuilder},
         insn::{ClearBtreeCount, Insn, RegisterOrLiteral},
     },
     Connection,
@@ -377,7 +377,6 @@ fn emit_clear_btree_delete(
     Ok(true)
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn emit_fk_child_decrement_on_delete(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
@@ -409,7 +408,7 @@ pub fn emit_fk_child_decrement_on_delete(
 /// `fk` in the current child row is not NULL and no parent row matches it.
 /// `fk_ref` is `None` when the parent table does not exist, so no parent row
 /// can match.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_fk_child_decrement_for_key(
     program: &mut ProgramBuilder,
     child_tbl: &BTreeTable,
@@ -536,7 +535,7 @@ pub fn emit_fk_child_decrement_for_key(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn emit_delete_insns<'a>(
     connection: &Arc<Connection>,
@@ -709,7 +708,7 @@ fn emit_delete_insns<'a>(
 /// - `columns_start_reg`: Start register containing column values (already read)
 /// - `skip_iteration_index`: If Some(index), skip deleting from this index (used when iterating over an index)
 /// - `virtual_table_cursor_id`: If Some, use this cursor for virtual table deletion
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_delete_row_common(
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -864,7 +863,6 @@ fn emit_delete_row_common(
             column_count: delete_table.columns().len(),
         };
         let cache_state = seed_returning_row_image_in_cache(
-            program,
             table_references,
             columns_start_reg,
             rowid_reg,
@@ -1013,7 +1011,6 @@ fn emit_delete_insns_when_triggers_present(
             let trigger_ctx = TriggerContext::new(
                 btree_table,
                 None, // No NEW for DELETE
-                DmlRowForm::Stored,
                 Some(old_registers),
             );
 
@@ -1078,7 +1075,6 @@ fn emit_delete_insns_when_triggers_present(
             let trigger_ctx_after = TriggerContext::new(
                 btree_table,
                 None, // No NEW for DELETE
-                DmlRowForm::Stored,
                 Some(old_registers),
             );
 
@@ -1145,7 +1141,7 @@ fn emit_deleted_row(
 /// enabled, prepares and fires the foreign key actions and child counter
 /// decrements. `recheck_after_replace_reg`, when provided, is set to 1 after
 /// the delete.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn emit_replace_delete(
     program: &mut ProgramBuilder,
     resolver: &mut Resolver,
@@ -1160,7 +1156,7 @@ pub(crate) fn emit_replace_delete(
     cdc_cursor_id: Option<usize>,
     recheck_after_replace_reg: Option<usize>,
 ) -> Result<()> {
-    let table_name = table.name.to_ascii_lowercase();
+    let table_name = table.name.key();
     let prepared_fk_actions = if connection.foreign_keys_enabled() {
         ForeignKeyActions::prepare_fk_delete_actions(
             program,

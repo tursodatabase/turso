@@ -1,7 +1,6 @@
 use crate::ast::{self, SortOrder, TableInternalId};
 use crate::schema::{impl_effective_nulls_order, Column, Table};
 use crate::translate::expr_context::ExprContext;
-use crate::turso_assert_greater_than_or_equal;
 use crate::vdbe::affinity::Affinity;
 use crate::Result;
 use crate::{
@@ -22,6 +21,7 @@ use crate::{
     },
     util::exprs_are_equivalent,
 };
+use crate::{turso_assert_greater_than_or_equal, turso_debug_assert};
 
 use super::{access_method::AccessMethod, cost::index_access_is_unique_point_lookup, join::JoinN};
 
@@ -238,7 +238,6 @@ pub fn compute_order_target(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn plan_groups_equal_keys(
     plan: &JoinN,
     access_methods_arena: &[AccessMethod],
@@ -872,7 +871,7 @@ impl OrderConsumption {
 /// fixed-column and hidden-rowid-suffix rules. Index columns that an equality
 /// in the seek key fixes are skipped. `constraints` are all the WHERE terms of
 /// the table, see [column_fixed_by_equality].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn btree_access_order_consumed(
     table_ref: &JoinedTable,
     iter_dir: IterationDirection,
@@ -884,7 +883,15 @@ pub(super) fn btree_access_order_consumed(
     resolver: &Resolver,
 ) -> OrderConsumption {
     let target_columns = &order_target.columns[start_col..];
-    if target_columns.is_empty() {
+    // The access path can supply an order term only when a term of this
+    // table comes first. Each step of the join order search asks this for
+    // each table, and the first term is of another table for most of them.
+    if target_columns
+        .first()
+        .is_none_or(|column| column.table_id != table_ref.internal_id)
+    {
+        // An index with no columns would make a unique prefix of no terms.
+        turso_debug_assert!(index.is_none_or(|index| !index.columns.is_empty()));
         return OrderConsumption::NONE;
     }
 
@@ -1029,7 +1036,7 @@ fn temporary_index_order_consumed(
 }
 
 /// Return how many order terms these index columns supply.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn index_columns_order_consumed<'a>(
     table_ref: &JoinedTable,
     iter_dir: IterationDirection,
@@ -1256,7 +1263,7 @@ fn column_fixed_by_equality(
                 Some(ast::Operator::Equals | ast::Operator::Is)
             )
             && constraint.lhs_mask.is_empty()
-            && !constraint.constraining_expr_changes_within_statement
+            && !constraint.constraining_expr_is_volatile
             && constraint.collation.as_ref() == Some(collation)
             && constraint.satisfies_index_affinity(column_affinity)
     })

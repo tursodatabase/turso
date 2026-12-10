@@ -3,138 +3,6 @@ use crate::function::{AccumulatorFunc, AggFunc};
 use crate::types::StrictType;
 use crate::vdbe::insn::{AggStepData, ArrayEncodeData, ArrayEncodeTarget};
 
-/// Emit a per-element transform loop on an array blob in `reg`.
-/// Extracts each element, applies `transform_element` to the register holding
-/// it, and collects the results with array_agg's accumulator, which builds the
-/// new blob once at the end, so the loop takes O(N) time for any N.
-/// A NULL array stays NULL, and an empty array stays empty.
-pub(super) fn emit_array_element_loop(
-    program: &mut ProgramBuilder,
-    reg: usize,
-    transform_element: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
-) -> Result<()> {
-    let done_label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: done_label,
-    });
-
-    let reg_len = program.alloc_register();
-    let reg_lower_bound = program.alloc_register();
-    let reg_last = program.alloc_register();
-    let reg_idx = program.alloc_register();
-    let reg_elem = program.alloc_register();
-    let reg_acc = program.alloc_register();
-
-    program.emit_insn(Insn::ArrayLength { reg, dest: reg_len });
-    // ArrayLength is NULL for a value that is not an array. An array column
-    // and each level of an array of arrays hold only arrays and NULLs, so
-    // this is a damaged value; stop instead of looping with no end.
-    let is_array_label = program.allocate_label();
-    program.emit_insn(Insn::NotNull {
-        reg: reg_len,
-        target_pc: is_array_label,
-    });
-    program.emit_insn(Insn::Halt {
-        constraint_info: None,
-        err_code: SQLITE_ERROR,
-        description: "expected an array, but the value is not an array".to_string(),
-        on_error: None,
-        description_reg: None,
-    });
-    program.preassign_label_to_next_insn(is_array_label);
-    // array_agg of no elements is NULL, not an empty array.
-    program.emit_insn(Insn::IfNot {
-        reg: reg_len,
-        target_pc: done_label,
-        jump_if_null: false,
-    });
-    program.emit_insn(Insn::ArrayLowerBound {
-        reg,
-        dest: reg_lower_bound,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: reg_lower_bound,
-        dst_reg: reg_idx,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::Add {
-        lhs: reg_lower_bound,
-        rhs: reg_len,
-        dest: reg_last,
-    });
-    program.emit_insn(Insn::AddImm {
-        register: reg_last,
-        value: -1,
-    });
-    // A NULL accumulator starts a new array_agg.
-    program.emit_insn(Insn::Null {
-        dest: reg_acc,
-        dest_end: None,
-    });
-
-    let loop_start = program.allocate_label();
-    let loop_end_label = program.allocate_label();
-    program.preassign_label_to_next_insn(loop_start);
-
-    program.emit_insn(Insn::Gt {
-        lhs: reg_idx,
-        rhs: reg_last,
-        target_pc: loop_end_label,
-        flags: CmpInsFlags::default(),
-        collation: CollationSeq::for_internal_values(),
-    });
-
-    // Extract element from record blob (1-based index)
-    program.emit_insn(Insn::ArrayElement {
-        array_reg: reg,
-        index_reg: reg_idx,
-        dest: reg_elem,
-        subscript: None,
-    });
-
-    transform_element(program, reg_elem)?;
-
-    let array_agg = AccumulatorFunc::Agg(AggFunc::ArrayAgg);
-    program.emit_insn(Insn::AggStep {
-        data: Box::new(AggStepData {
-            acc_reg: reg_acc,
-            col: reg_elem,
-            delimiter: 0,
-            func: array_agg.clone(),
-            collation: CollationSeq::BINARY,
-            minmax_keeps_best_reg: None,
-        }),
-    });
-
-    program.emit_insn(Insn::AddImm {
-        register: reg_idx,
-        value: 1,
-    });
-    program.emit_insn(Insn::Goto {
-        target_pc: loop_start,
-    });
-
-    program.preassign_label_to_next_insn(loop_end_label);
-    program.emit_insn(Insn::AggFinal {
-        register: reg_acc,
-        func: array_agg,
-        collation: None,
-    });
-    program.emit_insn(Insn::Copy {
-        src_reg: reg_acc,
-        dst_reg: reg,
-        extra_amount: 0,
-    });
-    program.emit_insn(Insn::ArraySetLowerBound {
-        reg,
-        bound_reg: reg_lower_bound,
-    });
-
-    program.preassign_label_to_next_insn(done_label);
-    Ok(())
-}
-
 /// What an array leaf loop accepts in place of an array blob.
 #[derive(Clone, Copy)]
 pub(crate) enum ArrayInput<'a> {
@@ -149,13 +17,15 @@ pub(crate) enum ArrayInput<'a> {
 }
 
 /// Runs `transform_leaf` on the register holding each leaf element of the
-/// array in `reg`: each element of a one-dimensional array, and each element
-/// of each inner array of an array of arrays (`dimensions` > 1). Each level
-/// first turns text into an array blob as `input` says.
+/// array in `reg`: each element of an array of one dimension, and each element
+/// of each inner array of an array of more. The array keeps its dimensions.
+/// The results are collected with array_agg's accumulator, which builds the new
+/// array once at the end. Each ArrayLeaf reads the array from its start, so the
+/// loop takes O(N^2) time. First the array is read as `input` says. A NULL array stays NULL, and an empty array
+/// stays empty.
 pub(crate) fn emit_array_leaf_loop(
     program: &mut ProgramBuilder,
     reg: usize,
-    dimensions: u32,
     input: ArrayInput,
     transform_leaf: impl FnOnce(&mut ProgramBuilder, usize) -> Result<()>,
 ) -> Result<()> {
@@ -165,7 +35,6 @@ pub(crate) fn emit_array_leaf_loop(
                 reg,
                 element_type: "ANY".into(),
                 element_kind: StrictType::Any,
-                dimensions,
                 target,
             }),
         });
@@ -192,13 +61,102 @@ pub(crate) fn emit_array_leaf_loop(
             Some(label)
         }
     };
-    emit_array_element_loop(program, reg, |program, element_reg| {
-        if dimensions > 1 {
-            emit_array_leaf_loop(program, element_reg, dimensions - 1, input, transform_leaf)
-        } else {
-            transform_leaf(program, element_reg)
-        }
-    })?;
+
+    let done_label = program.allocate_label();
+    program.emit_insn(Insn::IsNull {
+        reg,
+        target_pc: done_label,
+    });
+    let reg_count = program.alloc_register();
+    let reg_idx = program.alloc_register();
+    let reg_leaf = program.alloc_register();
+    let reg_acc = program.alloc_register();
+
+    program.emit_insn(Insn::ArrayLeafCount {
+        reg,
+        dest: reg_count,
+    });
+    // ArrayLeafCount is NULL for a value that is not an array. An array column
+    // and each level of an array of arrays hold only arrays and NULLs, so
+    // this is a damaged value; stop instead of looping with no end.
+    let is_array_label = program.allocate_label();
+    program.emit_insn(Insn::NotNull {
+        reg: reg_count,
+        target_pc: is_array_label,
+    });
+    program.emit_insn(Insn::Halt {
+        constraint_info: None,
+        err_code: SQLITE_ERROR,
+        description: "expected an array, but the value is not an array".to_string(),
+        on_error: None,
+        description_reg: None,
+    });
+    program.preassign_label_to_next_insn(is_array_label);
+    // array_agg of no elements is NULL, not an empty array.
+    program.emit_insn(Insn::IfNot {
+        reg: reg_count,
+        target_pc: done_label,
+        jump_if_null: false,
+    });
+    program.emit_insn(Insn::Integer {
+        value: 1,
+        dest: reg_idx,
+    });
+    // A NULL accumulator starts a new array_agg.
+    program.emit_insn(Insn::Null {
+        dest: reg_acc,
+        dest_end: None,
+    });
+
+    let loop_start = program.allocate_label();
+    let loop_end_label = program.allocate_label();
+    program.preassign_label_to_next_insn(loop_start);
+    program.emit_insn(Insn::Gt {
+        lhs: reg_idx,
+        rhs: reg_count,
+        target_pc: loop_end_label,
+        flags: CmpInsFlags::default(),
+        collation: CollationSeq::for_internal_values(),
+    });
+    program.emit_insn(Insn::ArrayLeaf {
+        reg,
+        index_reg: reg_idx,
+        dest: reg_leaf,
+    });
+
+    transform_leaf(program, reg_leaf)?;
+
+    let array_agg = AccumulatorFunc::Agg(AggFunc::ArrayAgg);
+    program.emit_insn(Insn::AggStep {
+        data: Box::new(AggStepData {
+            acc_reg: reg_acc,
+            col: reg_leaf,
+            delimiter: 0,
+            func: array_agg.clone(),
+            collation: CollationSeq::BINARY,
+            minmax_keeps_best_reg: None,
+        }),
+    });
+    program.emit_insn(Insn::AddImm {
+        register: reg_idx,
+        value: 1,
+    });
+    program.emit_insn(Insn::Goto {
+        target_pc: loop_start,
+    });
+
+    program.preassign_label_to_next_insn(loop_end_label);
+    program.emit_insn(Insn::AggFinal {
+        register: reg_acc,
+        func: array_agg,
+        collation: None,
+    });
+    program.emit_insn(Insn::ArraySetLeaves {
+        reg,
+        leaves_reg: reg_acc,
+    });
+
+    program.preassign_label_to_next_insn(done_label);
     if let Some(label) = not_an_array_label {
         program.preassign_label_to_next_insn(label);
     }
@@ -238,13 +196,35 @@ pub(super) fn emit_array_encode_as(
     target: ArrayEncodeTarget,
 ) -> Result<()> {
     if let Some(resolved) = resolved {
-        if resolved.has_encode_or_coerce() || resolved.is_domain() {
+        let dialect_converts_elements =
+            crate::translate::emitter::new_values::element_assignment_cast(
+                &ast::Expr::register(reg),
+                col,
+                resolver,
+            )?
+            .is_some();
+        if resolved.has_encode_or_coerce() || resolved.is_domain() || dialect_converts_elements {
             emit_array_leaf_loop(
                 program,
                 reg,
-                col.array_dimensions(),
                 ArrayInput::Text(&target),
                 |program, leaf_reg| {
+                    if let Some(converted) =
+                        crate::translate::emitter::new_values::element_assignment_cast(
+                            &ast::Expr::register(leaf_reg),
+                            col,
+                            resolver,
+                        )?
+                    {
+                        translate_expr_no_constant_opt(
+                            program,
+                            None,
+                            &converted,
+                            leaf_reg,
+                            resolver,
+                            NoConstantOptReason::RegisterReuse,
+                        )?;
+                    }
                     emit_store_value(
                         program,
                         resolved,
@@ -281,7 +261,6 @@ pub(super) fn emit_array_encode_as(
             reg,
             element_type,
             element_kind,
-            dimensions: col.array_dimensions(),
             target,
         }),
     });
@@ -304,42 +283,11 @@ fn emit_element_domain_constraints(
         params: col.ty_params.clone(),
     }
     .type_name();
-    let decoded_reg = program.alloc_register();
-    program.emit_insn(Insn::Copy {
-        src_reg: leaf_reg,
-        dst_reg: decoded_reg,
-        extra_amount: 0,
-    });
-    emit_expression_form(program, resolved, decoded_reg, resolver)?;
-    emit_domain_cast_constraints(program, resolved, &element_type, decoded_reg, resolver)
-}
-
-/// Emit bytecode that turns the array an array column `col` stores, in `reg`,
-/// into the array it reads as: the element type's DECODE runs on each leaf
-/// element. The array stays a record-format BLOB.
-pub(crate) fn emit_array_decode(
-    program: &mut ProgramBuilder,
-    reg: usize,
-    col: &Column,
-    resolver: &Resolver,
-) -> Result<()> {
-    let Some(resolved) = resolve_array_element_type(col, resolver)? else {
-        return Ok(());
-    };
-    if resolved.decode_returns_value_unchanged() {
-        return Ok(());
-    }
-    emit_array_leaf_loop(
-        program,
-        reg,
-        col.array_dimensions(),
-        ArrayInput::Blob,
-        |program, leaf_reg| emit_expression_form(program, &resolved, leaf_reg, resolver),
-    )
+    emit_domain_cast_constraints(program, resolved, &element_type, leaf_reg, resolver)
 }
 
 /// The custom type of the elements of array column `col`, or None when they
-/// are of a plain type such as INTEGER, which has no ENCODE or DECODE.
+/// are of a plain type such as INTEGER, which has no ENCODE.
 fn resolve_array_element_type(
     col: &Column,
     resolver: &Resolver,
@@ -403,44 +351,6 @@ pub(crate) fn emit_custom_type_encode_columns(
             Coerce::WithArgs(&col.ty_params),
             resolver,
         )?;
-    }
-    Ok(())
-}
-
-/// Emit decode expressions for columns with custom types in a contiguous register range.
-/// Used by the UPSERT path to decode values that were read from disk (encoded) so that
-/// WHERE/SET expressions in DO UPDATE see user-facing values.
-///
-/// If `only_columns` is `Some`, only decode columns whose index is in the set.
-pub(crate) fn emit_custom_type_decode_columns(
-    program: &mut ProgramBuilder,
-    resolver: &Resolver,
-    columns: &[Column],
-    start_reg: usize,
-    only_columns: Option<&ColumnMask>,
-    layout: &ColumnLayout,
-) -> Result<()> {
-    for (i, col) in columns.iter().enumerate() {
-        if let Some(filter) = only_columns {
-            if !filter.get(i) {
-                continue;
-            }
-        }
-
-        let reg = layout.to_register(start_reg, i);
-
-        if col.is_array() {
-            emit_array_decode(program, reg, col, resolver)?;
-            continue;
-        }
-
-        let type_name = &col.ty_str;
-        if type_name.is_empty() {
-            continue;
-        }
-        if let Ok(Some(resolved)) = resolver.schema().resolve_type_unchecked(type_name) {
-            emit_expression_form(program, &resolved, reg, resolver)?;
-        }
     }
     Ok(())
 }

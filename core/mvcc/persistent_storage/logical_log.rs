@@ -745,27 +745,26 @@ impl LogicalLog {
         let has_portable_changes = portable_changes_enabled;
 
         // 1. Ensure we have a log header object (created lazily on first write).
-        // New logs are always LML3, so a later portable frame never needs the
-        // header rewritten in place.
+        // The first frame of an empty log is always written under an LML3
+        // header, so a later portable frame never needs the header rewritten.
         let is_first_write = self.offset == 0;
         if is_first_write && self.header.is_none() {
             let header = LogHeader::new(&self.io);
             self.running_crc = derive_initial_crc(header.salt);
             self.header = Some(header);
         }
-        if portable_changes_enabled {
-            let header = self
-                .header
-                .as_mut()
-                .expect("log header must be set before writing");
-            if header.version == LOG_VERSION_V2 {
-                if !is_first_write {
-                    return Err(LimboError::InternalError(
-                        "portable logical changes require logical log header upgrade before append"
-                            .to_string(),
-                    ));
-                }
+        let header = self
+            .header
+            .as_mut()
+            .expect("log header must be set before writing");
+        if header.version == LOG_VERSION_V2 {
+            if is_first_write {
                 header.version = LOG_VERSION;
+            } else if portable_changes_enabled {
+                return Err(LimboError::InternalError(
+                    "portable logical changes require logical log header upgrade before append"
+                        .to_string(),
+                ));
             }
         }
         if has_portable_changes {
@@ -1094,6 +1093,7 @@ impl LogicalLog {
         // Regenerate salt so stale frames (from before truncation) cannot validate
         // against the new CRC chain.
         header.salt = self.io.generate_random_number() as u64;
+        header.version = LOG_VERSION;
 
         let completion = Completion::new_trunc(move |result| {
             if let Err(err) = result {
@@ -1151,6 +1151,7 @@ impl LogicalLog {
         self.pending_running_crc = None;
         self.running_crc = derive_initial_crc(header.salt);
         header.salt = self.io.generate_random_number() as u64;
+        header.version = LOG_VERSION;
 
         let mut group = CompletionGroup::new(|_| {});
         let _header_c = self.write_header_and_publish_on_success(header, Some(&mut group))?;
@@ -3534,7 +3535,7 @@ mod tests {
         buf.as_slice().to_vec()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn append_single_table_op_tx(
         log: &mut LogicalLog,
         io: &Arc<dyn crate::IO>,
@@ -6856,15 +6857,118 @@ mod tests {
         );
     }
 
-    /// A log whose first write will use a version 2 (LML2) header, as logs
-    /// created by older versions do.
-    #[cfg(feature = "conn_raw_api")]
+    /// An empty log whose in-memory header is version 2 (LML2).
     fn lml2_logical_log(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> LogicalLog {
         let mut log = LogicalLog::new(file, io.clone(), None);
         let header = LogHeader::new_with_version(io, LOG_VERSION_V2);
         log.running_crc = derive_initial_crc(header.salt);
         log.header = Some(header);
         log
+    }
+
+    /// A log that holds `tx` under a version 2 (LML2) header, as logs created
+    /// by older versions do. The header keeps the salt that chains the frame.
+    fn non_empty_lml2_logical_log(
+        file: Arc<dyn crate::File>,
+        io: &Arc<dyn crate::IO>,
+        tx: crate::mvcc::database::LogRecord,
+    ) -> LogicalLog {
+        let mut log = LogicalLog::new(file, io.clone(), None);
+        let c = log.log_tx(tx).unwrap();
+        io.wait_for_completion(c).unwrap();
+        let mut header = log.header.clone().unwrap();
+        header.version = LOG_VERSION_V2;
+        let (header, c) = log.write_header(header, None).unwrap();
+        io.wait_for_completion(c).unwrap();
+        log.header = Some(header);
+        log
+    }
+
+    fn file_header_version(file: Arc<dyn crate::File>, io: &Arc<dyn crate::IO>) -> u8 {
+        let bytes = read_file_bytes(file, io);
+        LogHeader::decode(&bytes[..LOG_HDR_SIZE]).unwrap().version
+    }
+
+    fn test_tx(ts: u64, rowid: i64) -> crate::mvcc::database::LogRecord {
+        crate::mvcc::database::LogRecord::for_test(
+            ts,
+            &[make_test_row_version((-2).into(), rowid, "visible", ts)],
+            None,
+        )
+    }
+
+    /// What this test checks: the first frame of an empty log with an LML2
+    /// in-memory header is written under an LML3 header, even when it is not
+    /// portable.
+    #[test]
+    fn test_first_non_portable_write_upgrades_empty_lml2_log() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "empty-lml2-first-write.db-log");
+        let mut log = lml2_logical_log(file.clone(), &io);
+        let c = log.log_tx(test_tx(10, 1)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
+    }
+
+    /// What this test checks: a non-portable append to a non-empty LML2 log
+    /// keeps the LML2 header.
+    #[test]
+    fn test_non_portable_append_keeps_non_empty_lml2_header() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "non-empty-lml2-append.db-log");
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
+        assert_eq!(file_header_version(file.clone(), &io), LOG_VERSION_V2);
+        let c = log.log_tx(test_tx(20, 2)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file, &io), LOG_VERSION_V2);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION_V2);
+    }
+
+    /// What this test checks: after a truncate empties an LML2 log, the next
+    /// frame is written under an LML3 header, so a later portable frame
+    /// appends without a header rewrite.
+    #[cfg(feature = "conn_raw_api")]
+    #[test]
+    fn test_truncated_lml2_log_restarts_as_lml3() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "truncated-lml2.db-log");
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
+        let (c, _) = log.truncate(u64::MAX).unwrap();
+        io.wait_for_completion(c).unwrap();
+
+        let c = log.log_tx(test_tx(20, 2)).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file.clone(), &io), LOG_VERSION);
+
+        let mut portable_tx = test_tx(30, 3);
+        portable_tx.portable_changes_enabled = true;
+        portable_tx.portable_changes = crate::alloc::vec![0x1a, 0x00];
+        assert!(log
+            .upgrade_header_for_log_tx(&portable_tx)
+            .unwrap()
+            .is_none());
+        let c = log.log_tx(portable_tx).unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+    }
+
+    /// What this test checks: a fresh-header reset of an LML2 log leaves a
+    /// header-only file with an LML3 header.
+    #[test]
+    fn test_fresh_header_reset_of_lml2_log_writes_lml3_header() {
+        init_tracing();
+        let io: Arc<dyn crate::IO> = Arc::new(MemoryIO::new());
+        let file = open_test_file(&io, "reset-lml2.db-log");
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, test_tx(10, 1));
+        let c = log.reset_to_fresh_header().unwrap();
+        io.wait_for_completion(c).unwrap();
+        assert_eq!(file.size().unwrap(), LOG_HDR_SIZE as u64);
+        assert_eq!(file_header_version(file, &io), LOG_VERSION);
+        assert_eq!(log.header.as_ref().unwrap().version, LOG_VERSION);
     }
 
     #[cfg(feature = "conn_raw_api")]
@@ -6879,15 +6983,12 @@ mod tests {
                 false,
             )
             .unwrap();
-        let mut log = lml2_logical_log(file.clone(), &io);
-
         let tx = crate::mvcc::database::LogRecord::for_test(
             10,
             &[make_test_row_version((-2).into(), 1, "visible", 10)],
             None,
         );
-        let c = log.log_tx(tx).unwrap();
-        io.wait_for_completion(c).unwrap();
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, tx);
 
         let mut portable_tx = crate::mvcc::database::LogRecord::for_test(
             20,
@@ -6942,15 +7043,12 @@ mod tests {
             inner: inner.clone(),
             fail_header_write: std::sync::atomic::AtomicBool::new(false),
         });
-        let mut log = lml2_logical_log(file.clone(), &io);
-
         let tx = crate::mvcc::database::LogRecord::for_test(
             10,
             &[make_test_row_version((-2).into(), 1, "visible", 10)],
             None,
         );
-        let c = log.log_tx(tx).unwrap();
-        io.wait_for_completion(c).unwrap();
+        let mut log = non_empty_lml2_logical_log(file.clone(), &io, tx);
 
         let mut portable_tx = crate::mvcc::database::LogRecord::for_test(
             20,

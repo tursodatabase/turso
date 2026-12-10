@@ -14,9 +14,9 @@ use crate::translate::expr::expr_type::{
     type_of, without_domain, without_wrappers, BuiltinType, ExprType, TypeEnv,
 };
 use crate::translate::expr::{
-    custom_operator_call, emit_operator_call_on_registers,
-    expr_contains_nondeterministic_scalar_function, translate_expr, translate_expr_no_constant_opt,
-    walk_expr, walk_expr_mut, NoConstantOptReason, WalkControl,
+    custom_operator_call, emit_operator_call_on_registers, expr_is_nondeterministic,
+    translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, NoConstantOptReason,
+    WalkControl,
 };
 use crate::translate::expr_context::ExprContext;
 use crate::translate::order_by::EmitOrderBy;
@@ -271,7 +271,7 @@ fn split_window_layer(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
         });
     }
 
@@ -523,7 +523,7 @@ fn push_into_source_subquery(
     ctx: &mut WindowSubqueryContext,
 ) -> crate::Result<()> {
     let contains_aggregates = first_aggregate_without_over_clause(expr, ctx.resolver)?.is_some();
-    if expr_contains_nondeterministic_scalar_function(expr, ctx.resolver)? {
+    if expr_is_nondeterministic(expr, ctx.resolver)? {
         push_new_subquery_column(expr, ctx, contains_aggregates);
     } else {
         rewrite_expr_as_subquery_column(expr, ctx, contains_aggregates);
@@ -691,7 +691,7 @@ fn push_new_subquery_column(
         implicit_column_name: None,
         written_name: None,
         contains_aggregates,
-        values_condition_type: None,
+        values_type: None,
     });
 }
 
@@ -769,7 +769,7 @@ fn allocate_window_minmax(
             .expect("min/max window calls must have one argument");
         let collation = ExprContext::new(Some(table_references), resolver).expr_collation(arg)?;
         let index = Arc::new(Index {
-            name: Ident::new(format!(
+            name: Ident::internal(format!(
                 "window_minmax_{}_{}",
                 program.offset().as_offset_int(),
                 i
@@ -1136,12 +1136,9 @@ fn is_constant_frame_offset(expr: &Expr, resolver: &Resolver<'_>) -> Result<bool
     walk_expr(expr, &mut |node| {
         if matches!(
             node,
-            Expr::FunctionCall { .. }
-                | Expr::FunctionCallStar { .. }
-                | Expr::Literal(
-                    Literal::CurrentDate | Literal::CurrentTime | Literal::CurrentTimestamp
-                )
-        ) {
+            Expr::FunctionCall { .. } | Expr::FunctionCallStar { .. }
+        ) || matches!(node, Expr::Literal(literal) if literal.varies_between_statements())
+        {
             allowed = false;
             return Ok(WalkControl::SkipChildren);
         }
@@ -1260,6 +1257,7 @@ impl EmitWindow {
 
         // An ephemeral table used to buffer rows for the current frame
         let buffer_table = Arc::new(BTreeTable::new(
+            program.ident_rules(),
             0,
             // TODO: Generating the name this way may cause collisions with real tables in the
             //  attached database. Other ephemeral tables are created similarly, so it's left
@@ -1379,7 +1377,6 @@ impl EmitWindow {
             t_ctx.resolver.cache_expr_reg(
                 std::borrow::Cow::Borrowed(func.current_expr()),
                 reg_acc_result_start + i,
-                false,
             );
         }
 
@@ -1394,11 +1391,9 @@ impl EmitWindow {
         )?;
         let reg_col_start = program.alloc_registers(expressions_referencing_subquery.len());
         for (i, (expr, _)) in expressions_referencing_subquery.iter().enumerate() {
-            t_ctx.resolver.cache_expr_reg(
-                std::borrow::Cow::Borrowed(expr),
-                reg_col_start + i,
-                false,
-            );
+            t_ctx
+                .resolver
+                .cache_expr_reg(std::borrow::Cow::Borrowed(expr), reg_col_start + i);
         }
 
         t_ctx.meta_window = Some(Box::new(WindowMetadata {
@@ -1474,7 +1469,7 @@ impl EmitWindow {
             },
             src_column_count,
             expressions_referencing_subquery,
-            buffer_table_name: buffer_table.name.to_ascii_lowercase(),
+            buffer_table_name: buffer_table.name.key(),
             minmax,
         }));
 
@@ -2657,7 +2652,7 @@ fn emit_range_cmp(
 /// Descending order subtracts the offset and flips `op` instead.
 /// Non-numeric values skip the arithmetic, and an explicit NULLS
 /// FIRST/LAST is handled first. Mirrors SQLite's `windowCodeRangeTest`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_window_range_test(
     program: &mut ProgramBuilder,
     plan: &SelectPlan,
@@ -2953,9 +2948,11 @@ fn range_type(ty: &ExprType) -> RangeType {
             | BuiltinType::Any,
         ) => RangeType::Sqlite(RangeOffsets::None),
         ExprType::Custom { type_def, .. } => RangeType::Custom(declared_range_offsets(type_def)),
-        ExprType::Array { .. } | ExprType::Unknown | ExprType::NotKnownYet | ExprType::RowValue => {
-            RangeType::Custom(RangeOffsets::None)
-        }
+        ExprType::Array { .. }
+        | ExprType::Unknown
+        | ExprType::NotKnownYet
+        | ExprType::RowValue
+        | ExprType::Record { .. } => RangeType::Custom(RangeOffsets::None),
     }
 }
 
@@ -3383,11 +3380,9 @@ fn emit_window_arg_from_cursor(
                     dest: value_reg,
                     default: None,
                 });
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(node.clone()),
-                    value_reg,
-                    false,
-                );
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(std::borrow::Cow::Owned(node.clone()), value_reg);
                 return Ok(WalkControl::SkipChildren);
             }
             Ok(WalkControl::Continue)
@@ -3403,7 +3398,7 @@ fn emit_window_arg_from_cursor(
     }
     t_ctx
         .resolver
-        .cache_expr_reg(std::borrow::Cow::Owned(arg.clone()), dest, false);
+        .cache_expr_reg(std::borrow::Cow::Owned(arg.clone()), dest);
     Ok(())
 }
 

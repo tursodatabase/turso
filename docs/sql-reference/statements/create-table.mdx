@@ -145,6 +145,8 @@ CREATE TABLE accounts (
 );
 ```
 
+In the PostgreSQL frontend, a `UNIQUE` or `PRIMARY KEY` constraint, of a column or of the table, cannot have a `json` column or a column of a domain over `json`: the statement fails with SQLSTATE `42704`, as in PostgreSQL, because `json` has no default B-tree operator class.
+
 ### DEFAULT
 
 Specifies a default value for the column when an INSERT statement does not provide one.
@@ -172,6 +174,8 @@ The default expression can be:
 ### CHECK
 
 Defines a boolean expression that must evaluate to true (or NULL) for every row in the table. The expression can reference any column in the same row.
+
+In the PostgreSQL frontend, the expression must be `boolean`, as in PostgreSQL: an expression such as a `text`, `integer`, array or enum column, a column of a domain over such a type, or a `CASE` of string constants, fails with SQLSTATE `42804`. Each argument of `NOT`, `AND` and `OR` in the expression must be `boolean` too. A string constant that is the whole expression, or an argument of `NOT`, `AND` or `OR`, must be a boolean: `CHECK ('abc')` fails with SQLSTATE `22P02`. A string constant that is a boolean, such as `CHECK ('t')`, is not supported (SQLSTATE `0A000`): write `true` or `false` instead.
 
 ```sql
 CREATE TABLE employees (
@@ -268,6 +272,8 @@ CREATE TABLE assignments (
 );
 ```
 
+In the PostgreSQL frontend, a `UNIQUE` constraint that names a column twice fails with SQLSTATE `42701`, as in PostgreSQL.
+
 ### Sort Order and NULL Placement in Table Constraints
 
 <Info>
@@ -352,6 +358,12 @@ The `ON DELETE` and `ON UPDATE` clauses specify what happens to child rows when 
 | `CASCADE` | Deletes or updates all child rows that reference the parent row |
 | `SET NULL` | Sets the foreign key columns in child rows to NULL |
 | `SET DEFAULT` | Sets the foreign key columns in child rows to their default values |
+
+When several foreign keys reference a row that a statement deletes, they apply to the row one after the other, in the same order as in SQLite: the keys of the table that was created last come first, and within a table the key that was declared last comes first. `ON DELETE RESTRICT` is one step in this order. It fails the statement only if a child row still references the deleted row when its turn comes, so an `ON DELETE CASCADE` or `ON DELETE SET NULL` of a key that comes before it can remove the reference first.
+
+The `ON UPDATE` actions run in the same order when a statement changes the parent key, and `ON UPDATE RESTRICT` is one step in it: it fails the statement only if a child row still references the old key when its turn comes.
+
+Within a table, the keys of `REFERENCES` clauses come in the order of their columns, and the `FOREIGN KEY` table constraints come after them. A column that `ALTER TABLE ... ADD COLUMN` adds with a `REFERENCES` clause is the last column, so its key comes after the keys of the other columns and before the table constraints.
 
 ```sql
 CREATE TABLE departments (

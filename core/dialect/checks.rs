@@ -1,8 +1,8 @@
 //! The decisions of a dialect to accept or refuse a statement.
 
 use super::{CastSource, TypeRef};
-use crate::schema::ForeignKeyTargetProblem;
-use crate::Result;
+use crate::schema::{ForeignKeyTargetProblem, TypeDef};
+use crate::{ast, Result};
 
 /// Decisions of a dialect to accept or refuse a statement that the engine
 /// can execute.
@@ -24,6 +24,22 @@ pub trait DialectChecks {
     /// the PostgreSQL frontend would have relations missing from its
     /// relation catalog.
     fn check_capture_data_changes(&self) -> Result<()>;
+
+    /// Refuses the registered type `type_def`, with `array_dimensions` array
+    /// dimensions, as the declared type of the column `column` of a table. It
+    /// runs after the statement is known to create the column.
+    ///
+    /// PostgreSQL refuses a pseudo-type such as void or anyelement, which
+    /// types an expression and never a column. SQLite registers no such type.
+    fn check_column_type(
+        &self,
+        column: &str,
+        type_def: &TypeDef,
+        array_dimensions: u32,
+    ) -> Result<()>;
+
+    /// Refuses the registered type `type_def` as the base type of a domain.
+    fn check_domain_base_type(&self, type_def: &TypeDef) -> Result<()>;
 
     /// Checks the type of a result column of CREATE TABLE AS or SELECT INTO
     /// before the table is created. `type_name` is the custom type of the
@@ -68,4 +84,30 @@ pub trait DialectChecks {
         &self,
         problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
     ) -> Result<()>;
+
+    /// Fails when `condition` cannot be the condition of `construct`, such as
+    /// CHECK, because of its type. `condition` can also be an argument of
+    /// `construct`, such as NOT, AND or OR. `source` gives the type of
+    /// `condition` without its domains. `domain` gives the name of the domain
+    /// that is the type of `condition`, or None when its type is not a domain.
+    /// `condition_type` is the type of conditions of the schema (see
+    /// `Schema::type_of_conditions`).
+    ///
+    /// SQLite takes a value of any type as a condition.
+    fn check_condition_type(
+        &self,
+        construct: &str,
+        condition: &ast::Expr,
+        source: &dyn Fn() -> CastSource,
+        domain: &dyn Fn() -> Option<String>,
+        condition_type: &TypeRef,
+    ) -> Result<()>;
+
+    /// Fails when an index key cannot have a column of the type `column_type`.
+    /// `base_type` is the type of the values of the column: `column_type`
+    /// without its domains. CREATE INDEX makes an index. The UNIQUE and PRIMARY
+    /// KEY constraints of CREATE TABLE and ALTER TABLE also make an index.
+    ///
+    /// SQLite indexes values of any type.
+    fn check_index_key_type(&self, column_type: &TypeRef, base_type: &TypeRef) -> Result<()>;
 }

@@ -68,7 +68,7 @@ pub(crate) fn resolve_builtin_function_name(
     name: &str,
     arg_count: usize,
 ) -> crate::Result<Option<Func>> {
-    let normalized_name = crate::util::normalize_ident(name);
+    let normalized_name = crate::util::fold_ascii_case(name);
     match normalized_name.as_str() {
         "avg" => {
             if arg_count != 1 {
@@ -375,7 +375,6 @@ pub(crate) fn resolve_builtin_function_name(
         "fts_highlight" => Ok(Some(Func::Fts(FtsFunc::Highlight))),
         // Test type functions (for custom type system testing)
         "test_uint_encode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintEncode))),
-        "test_uint_decode" => Ok(Some(Func::Scalar(ScalarFunc::TestUintDecode))),
         #[cfg(feature = "test_helper")]
         "test_nondet_counter" => Ok(Some(Func::Scalar(ScalarFunc::TestNondetCounter))),
         "string_reverse" | "reverse" => Ok(Some(Func::Scalar(ScalarFunc::StringReverse))),
@@ -409,6 +408,8 @@ pub(crate) fn resolve_builtin_function_name(
         "array_to_string" => Ok(Some(Func::Scalar(ScalarFunc::ArrayToString))),
         "array_overlap" | "array_overlaps" => Ok(Some(Func::Scalar(ScalarFunc::ArrayOverlap))),
         "array_contains_all" => Ok(Some(Func::Scalar(ScalarFunc::ArrayContainsAll))),
+        // Record construction (written by the binder for the row of a table)
+        "record" => Ok(Some(Func::Scalar(ScalarFunc::Record))),
         // Struct/Union functions
         "struct_pack" => Ok(Some(Func::Scalar(ScalarFunc::StructPack))),
         "struct_extract" => Ok(Some(Func::Scalar(ScalarFunc::StructExtractFunc))),
@@ -433,7 +434,10 @@ pub fn call_builtin_scalar(
 ) -> crate::Result<Value> {
     let connection = context.connection;
     match func {
-        ScalarFunc::Array | ScalarFunc::ArrayElement | ScalarFunc::ArraySetElement => {
+        ScalarFunc::Array
+        | ScalarFunc::ArrayElement
+        | ScalarFunc::ArraySetElement
+        | ScalarFunc::Record => {
             unreachable!("desugared to dedicated instructions, not Function")
         }
         ScalarFunc::Coalesce | ScalarFunc::IfNull | ScalarFunc::Iif => {
@@ -949,7 +953,10 @@ pub fn call_builtin_scalar(
                 connection
                     .mv_store_for_db(namespace.database_id)
                     .and_then(|mv_store| {
-                        mv_store.sequence_watermark(&mangle_name(namespace.id, &sequence.name))
+                        mv_store.sequence_watermark(
+                            connection.ident_rules(),
+                            &mangle_name(namespace.id, &sequence.name),
+                        )
                     });
             Ok(match watermark {
                 Some(watermark) => Value::from_i64(watermark),
@@ -988,13 +995,6 @@ pub fn call_builtin_scalar(
                         "test_uint_encode: unsupported type".to_string(),
                     ));
                 }
-            })
-        }
-        ScalarFunc::TestUintDecode => {
-            check_arg_count(args, 1)?;
-            Ok(match args[0].get_value() {
-                Value::Null => Value::Null,
-                other => other.clone(),
             })
         }
         ScalarFunc::StringReverse => {
@@ -1094,10 +1094,7 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::ArrayPosition => {
             check_arg_count(args, 2)?;
-            Ok(exec_array_position(
-                args[0].get_value(),
-                args[1].get_value(),
-            ))
+            exec_array_position(args[0].get_value(), args[1].get_value())
         }
         ScalarFunc::ArrayLength => {
             let dim = if args.len() >= 2 {
@@ -1113,10 +1110,8 @@ pub fn call_builtin_scalar(
             )
         }
         ScalarFunc::Cardinality => {
-            check_arg_count(args, 2)?;
-            let dimensions = args[1].get_value().as_int().unwrap_or(1);
-            Ok(compute_cardinality(args[0].get_value(), dimensions)
-                .map_or(Value::Null, Value::from_i64))
+            check_arg_count(args, 1)?;
+            Ok(compute_cardinality(args[0].get_value()).map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
             check_arg_count(args, 2)?;
@@ -1128,12 +1123,11 @@ pub fn call_builtin_scalar(
             Ok(bound.map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArraySlice => {
-            check_arg_count(args, 3)?;
-            exec_array_slice(
-                args[0].get_value(),
-                args[1].get_value(),
-                args[2].get_value(),
-            )
+            let bounds: Vec<(&Value, &Value)> = args[1..]
+                .chunks_exact(2)
+                .map(|bound| (bound[0].get_value(), bound[1].get_value()))
+                .collect();
+            exec_array_slice(args[0].get_value(), &bounds)
         }
         ScalarFunc::StringToArray => {
             let null_str = if args.len() >= 3 {

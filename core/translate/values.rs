@@ -345,7 +345,7 @@ fn emit_values_to_table(
         start_reg: to_u32(start_reg),
         count: to_u32(row_len),
         dest_reg: to_u32(record_reg),
-        index_name: Some(table.name.to_ascii_lowercase()),
+        index_name: Some(table.name.key()),
         affinity_str: None,
     });
     program.emit_insn(Insn::NewRowid {
@@ -358,6 +358,6 @@ fn emit_values_to_table(
         key_reg: rowid_reg,
         record_reg,
         flag: InsertFlags::new().is_ephemeral_table_insert(),
-        table_name: table.name.to_ascii_lowercase(),
+        table_name: table.name.key(),
     });
 }

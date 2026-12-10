@@ -26,7 +26,7 @@ fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> String {
 /// `keys` are the keys' expressions, or None for a key that is not one, such
 /// as a value read from a subquery. `in_list_affinity` is the comparison
 /// affinity of an IN list's values, which a key gets before it is encoded.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn encode_seek_keys_for_custom_types<'e>(
     program: &mut ProgramBuilder,
     tables: &TableReferences,
@@ -76,9 +76,6 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
         };
         if let Some(resolved) = read_as {
             crate::translate::expr::emit_untyped_operand_store(program, &resolved, reg, resolver)?;
-            if idx_col.expression().is_some() {
-                crate::translate::expr::emit_expression_form(program, &resolved, reg, resolver)?;
-            }
             continue;
         }
         if let Some(affinities) = in_list_affinity {
@@ -119,7 +116,6 @@ pub(super) fn encode_seek_keys_for_custom_types<'e>(
             crate::translate::expr::emit_array_leaf_loop(
                 program,
                 reg,
-                table_col.array_dimensions(),
                 crate::translate::expr::ArrayInput::TextIfArray,
                 |program, leaf_reg| emit_seek_key_encode(program, &resolved, leaf_reg, resolver),
             )?;
@@ -203,7 +199,7 @@ pub(super) struct SeekEmitter<'a, 'plan> {
 }
 
 impl<'a, 'plan> SeekEmitter<'a, 'plan> {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn new(
         program: &'a mut ProgramBuilder,
         tables: &'a TableReferences,

@@ -5,7 +5,7 @@ use crate::translate::emitter::gencol::emit_virtual_column_store;
 /// virtual generated columns inline instead of hitting `emit_column`.
 /// All bulk column-reading call sites should use this instead of
 /// `emit_column_or_rowid` directly.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_table_column(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
@@ -32,7 +32,7 @@ pub fn emit_table_column(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn do_emit_table_column(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
@@ -122,7 +122,7 @@ pub fn emit_stored_column(
             let custom_type = resolver
                 .schema()
                 .resolve_type(&column.ty_str, table.is_strict)?;
-            match (column.default.as_ref(), custom_type) {
+            match (column.bound_default(), custom_type) {
                 (Some(default_expr), Some(_)) => Some((table, column, default_expr)),
                 (Some(default_expr), None) if column.is_array() => {
                     Some((table, column, default_expr))
@@ -146,7 +146,7 @@ pub fn emit_stored_column(
         program,
         column,
         default_expr,
-        &table.name.to_ascii_lowercase(),
+        &table.name.key(),
         DefaultTarget::Register(target_register),
         resolver,
     )?;

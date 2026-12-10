@@ -12,6 +12,8 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use super::execute::extract_int_value;
+
 // we use math functions from Rust stdlib in order to be as portable as possible for the production version of the tursodb
 #[cfg(not(test))]
 mod cmath {
@@ -364,13 +366,7 @@ impl Value {
     where
         F: Fn(&mut [u8]),
     {
-        let length = match self {
-            Value::Numeric(Numeric::Integer(i)) => *i,
-            Value::Numeric(Numeric::Float(f)) => f64::from(*f) as i64,
-            Value::Text(t) => t.as_str().parse().unwrap_or(1),
-            _ => 1,
-        }
-        .max(1);
+        let length = extract_int_value(self).max(1);
 
         if length > Self::MAX_BLOB_LENGTH {
             return Err(LimboError::TooBig);
@@ -967,13 +963,7 @@ impl Value {
     }
 
     pub fn exec_zeroblob(&self) -> Result<Value> {
-        let length: i64 = match self {
-            Value::Numeric(Numeric::Integer(i)) => *i,
-            Value::Numeric(Numeric::Float(f)) => f64::from(*f) as i64,
-            Value::Text(s) => s.as_str().parse().unwrap_or(0),
-            _ => 0,
-        }
-        .max(0);
+        let length = extract_int_value(self).max(0);
 
         if length > Self::MAX_BLOB_LENGTH {
             return Err(LimboError::TooBig);

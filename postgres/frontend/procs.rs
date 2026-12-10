@@ -57,6 +57,8 @@ pub(crate) const PROCS: &[Proc] = procs![
     (635, "set_masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[650, 23], 650, "cidr_set_masklen"),
     (683, "network", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "network_network"),
     (696, "netmask", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_netmask"),
+    (668, "bpchar", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1042, 23, 16], 1042, "bpchar"),
+    (669, "varchar", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1043, 23, 16], 1043, "varchar"),
     (697, "masklen", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 23, "network_masklen"),
     (698, "broadcast", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_broadcast"),
     (699, "host", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 25, "network_host"),
@@ -71,12 +73,27 @@ pub(crate) const PROCS: &[Proc] = procs![
     (929, "network_sup", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_sup"),
     (930, "network_supeq", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "network_supeq"),
     (1081, "format_type", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[26, 23], 25, "format_type"),
+    (1168, "interval_um", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186], 1186, "interval_um"),
+    (1169, "interval_pl", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1186], 1186, "interval_pl"),
+    (1170, "interval_mi", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1186], 1186, "interval_mi"),
+    (1171, "date_part", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 1184], 701, "timestamptz_part"),
+    (1172, "date_part", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1186], 701, "interval_part"),
+    (1188, "timestamptz_mi", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1184, 1184], 1186, "timestamptz_mi"),
+    (1189, "timestamptz_pl_interval", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1184, 1186], 1184, "timestamptz_pl_interval"),
+    (1190, "timestamptz_mi_interval", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1184, 1186], 1184, "timestamptz_mi_interval"),
+    (1273, "date_part", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1266], 701, "timetz_part"),
     (1282, "quote_ident", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 25, "quote_ident"),
     (1299, "now", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[], 1184, "now"),
     (1317, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25], 23, "textlen"),
     (1318, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1042], 23, "bpcharlen"),
+    (1326, "interval_div", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 701], 1186, "interval_div"),
     (1362, "hostmask", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "network_hostmask"),
+    (1373, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1082], 16, "date_finite"),
+    (1384, "date_part", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1082], 701, "date_part_date"),
+    (1385, "date_part", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1083], 701, "time_part"),
     (1387, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26], 25, "pg_get_constraintdef"),
+    (1389, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1184], 16, "timestamp_finite"),
+    (1390, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186], 16, "interval_finite"),
     (1394, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[700], 700, "float4abs"),
     (1395, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "float8abs"),
     (1396, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[20], 20, "int8abs"),
@@ -85,7 +102,10 @@ pub(crate) const PROCS: &[Proc] = procs![
     (1530, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[601], 701, "lseg_length"),
     (1531, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[602], 701, "path_length"),
     (1598, "random", "f", false, true, false, "v", "r", 1.0, 0.0, 0, &[], 701, "drandom"),
+    (1618, "interval_mul", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 701], 1186, "interval_mul"),
+    (1624, "mul_d_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[701, 1186], 1186, "mul_d_interval"),
     (1681, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1560], 23, "bitlength"),
+    (1703, "numeric", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700, 23], 1700, "numeric"),
     (1705, "abs", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "numeric_abs"),
     (1713, "length", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[17, 19], 23, "length_in_encoding"),
     (1715, "cidr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 650, "inet_to_cidr"),
@@ -93,6 +113,13 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2006, "byteanlike", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 16, "byteanlike"),
     (2010, "length", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17], 23, "byteaoctetlen"),
     (2011, "byteacat", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 17], 17, "byteacat"),
+    (2021, "date_part", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1114], 701, "timestamp_part"),
+    (2031, "timestamp_mi", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114, 1114], 1186, "timestamp_mi"),
+    (2032, "timestamp_pl_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114, 1186], 1114, "timestamp_pl_interval"),
+    (2033, "timestamp_mi_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114, 1186], 1114, "timestamp_mi_interval"),
+    (2048, "isfinite", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1114], 16, "timestamp_finite"),
+    (2071, "date_pl_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1082, 1186], 1114, "date_pl_interval"),
+    (2072, "date_mi_interval", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1082, 1186], 1114, "date_mi_interval"),
     (2085, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 23, 23], 17, "bytea_substr"),
     (2086, "substr", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[17, 23], 17, "bytea_substr_no_len"),
     (2100, "avg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[20], 1700, "aggregate_dummy"),
@@ -137,6 +164,9 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2158, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
     (2159, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
     (2508, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 16], 25, "pg_get_constraintdef_ext"),
+    (2546, "interval_pl_date", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1082], 1114, "interval_pl_date"),
+    (2548, "interval_pl_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1114], 1114, "interval_pl_timestamp"),
+    (2549, "interval_pl_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[1186, 1184], 1184, "interval_pl_timestamptz"),
     (2627, "inetnot", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869], 869, "inetnot"),
     (2628, "inetand", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 869, "inetand"),
     (2629, "inetor", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 869, "inetor"),
@@ -148,6 +178,9 @@ pub(crate) const PROCS: &[Proc] = procs![
     (3058, "concat", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[2276], 25, "text_concat"),
     (3059, "concat_ws", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_concat_ws"),
     (3179, "cardinality", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[2277], 23, "array_cardinality"),
+    (3461, "make_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1114, "make_timestamp"),
+    (3462, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701], 1184, "make_timestamptz"),
+    (3463, "make_timestamptz", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[23, 23, 23, 23, 23, 701, 25], 1184, "make_timestamptz_at_timezone"),
     (3538, "string_agg", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[25, 25], 25, "aggregate_dummy"),
     (3539, "format", "f", false, false, false, "s", "s", 1.0, 0.0, 2276, &[25, 2276], 25, "text_format"),
     (3540, "format", "f", false, false, false, "s", "s", 1.0, 0.0, 0, &[25], 25, "text_format_nv"),
@@ -161,6 +194,12 @@ pub(crate) const PROCS: &[Proc] = procs![
     (4071, "inet_same_family", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[869, 869], 16, "inet_same_family"),
     (4235, "lower", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[4537], 2283, "multirange_lower"),
     (4236, "upper", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[4537], 2283, "multirange_upper"),
+    (6199, "extract", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1082], 1700, "extract_date"),
+    (6200, "extract", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1083], 1700, "extract_time"),
+    (6201, "extract", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1266], 1700, "extract_timetz"),
+    (6202, "extract", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1114], 1700, "extract_timestamp"),
+    (6203, "extract", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 1184], 1700, "extract_timestamptz"),
+    (6204, "extract", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[25, 1186], 1700, "extract_interval"),
     (6367, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[21], 17, "int2_bytea"),
     (6368, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[23], 17, "int4_bytea"),
     (6369, "bytea", "f", true, true, false, "i", "s", 1.0, 0.0, 0, &[20], 17, "int8_bytea"),
@@ -184,12 +223,99 @@ const NATIVE_SOURCES: &[&str] = &[
     "array_to_text_null",
 ];
 
+/// The `prosrc` of the functions that the frontend implements under that
+/// name, and that the resolver chooses the row of.
+const RESOLVED_SOURCES: &[&str] = &[
+    "date_finite",
+    "timestamp_finite",
+    "interval_finite",
+    "make_timestamp",
+    "make_timestamptz",
+    "make_timestamptz_at_timezone",
+    "timestamptz_part",
+    "interval_part",
+    "timetz_part",
+    "date_part_date",
+    "time_part",
+    "timestamp_part",
+    "extract_date",
+    "extract_time",
+    "extract_timetz",
+    "extract_timestamp",
+    "extract_timestamptz",
+    "extract_interval",
+    "interval_um",
+    "interval_pl",
+    "interval_mi",
+    "timestamptz_mi",
+    "timestamptz_pl_interval",
+    "timestamptz_mi_interval",
+    "interval_div",
+    "interval_mul",
+    "mul_d_interval",
+    "timestamp_mi",
+    "timestamp_pl_interval",
+    "timestamp_mi_interval",
+    "date_pl_interval",
+    "date_mi_interval",
+    "interval_pl_date",
+    "interval_pl_timestamp",
+    "interval_pl_timestamptz",
+];
+
+/// The `prosrc` of the resolved rows that the frontend does not implement.
+pub(crate) const UNIMPLEMENTED_SOURCES: &[&str] = &[
+    "make_timestamptz_at_timezone",
+    "time_part",
+    "timetz_part",
+    "extract_time",
+    "extract_timetz",
+];
+
+/// Whether `name` is the `prosrc` of a row of `PROCS` and not the `proname` of
+/// any row of `pg_proc`, so that PostgreSQL has no function of that name.
+pub(crate) fn is_internal_name(name: &str) -> bool {
+    static NAMES: std::sync::LazyLock<std::collections::HashSet<&'static str>> =
+        std::sync::LazyLock::new(|| {
+            turso_pg_catalog::PG_PROC
+                .iter()
+                .map(|row| row.proname)
+                .collect()
+        });
+    PROCS.iter().any(|proc| proc.source == name) && !NAMES.contains(name)
+}
+
+/// Whether every row of `PROCS` named `name` has one of `RESOLVED_SOURCES`.
+pub(crate) fn is_resolved(name: &str) -> bool {
+    let mut rows = PROCS.iter().filter(|proc| proc.name == name).peekable();
+    rows.peek().is_some() && rows.all(|proc| RESOLVED_SOURCES.contains(&proc.source))
+}
+
 /// Whether the function `name` has a row in `PROCS` whose implementation is a
 /// native function of the frontend.
 pub(crate) fn is_native(name: &str) -> bool {
     PROCS
         .iter()
         .any(|proc| proc.name.eq_ignore_ascii_case(name) && NATIVE_SOURCES.contains(&proc.source))
+}
+
+pub(crate) const PG_CATALOG: turso_pg_catalog::Oid = turso_pg_catalog::PG_CATALOG_NAMESPACE;
+
+/// Whether PostgreSQL has a built-in function `name` and declares each
+/// function of that name STABLE or IMMUTABLE (pg_proc.provolatile), like
+/// `now()` and `current_setting()`: two calls with the same arguments in one
+/// statement return the same value. `random()` and `clock_timestamp()` are
+/// VOLATILE.
+// FIXME(pg-catalog): PostgreSQL's func_volatile reads the row of the one
+// function that the call names, by its oid. The engine knows only the name
+// here, so every function of the name has to be stable. The oid of the
+// function in the call would replace the search by name.
+pub(crate) fn is_stable(name: &str) -> bool {
+    let mut functions = turso_pg_catalog::PG_PROC
+        .iter()
+        .filter(|function| function.pronamespace == PG_CATALOG && function.proname == name)
+        .peekable();
+    functions.peek().is_some() && functions.all(|function| function.provolatile != 'v')
 }
 
 #[cfg(test)]
@@ -199,6 +325,52 @@ mod tests {
     #[test]
     fn every_native_source_is_the_source_of_a_row() {
         for source in NATIVE_SOURCES {
+            assert!(
+                PROCS.iter().any(|proc| proc.source == *source),
+                "no row has the source {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_resolved_function_has_every_row_that_pg_proc_has() {
+        for source in RESOLVED_SOURCES {
+            let name = PROCS
+                .iter()
+                .find(|proc| proc.source == *source)
+                .expect("a resolved source is the source of a row")
+                .name;
+            for row in turso_pg_catalog::PG_PROC
+                .iter()
+                .filter(|row| row.proname == name && row.prokind == 'f')
+            {
+                assert!(
+                    PROCS.iter().any(|proc| proc.oid == i64::from(row.oid)),
+                    "PROCS has no row for {name} with oid {}",
+                    row.oid
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_source_of_a_resolved_function_is_an_internal_name_or_its_own_name() {
+        for source in RESOLVED_SOURCES {
+            let row = PROCS
+                .iter()
+                .find(|proc| proc.source == *source)
+                .expect("a resolved source is the source of a row");
+            assert!(
+                is_internal_name(source) || row.name == *source,
+                "{source} is the name of another function in pg_proc"
+            );
+        }
+        assert!(!is_internal_name("isfinite"));
+    }
+
+    #[test]
+    fn every_resolved_source_is_the_source_of_a_row() {
+        for source in RESOLVED_SOURCES {
             assert!(
                 PROCS.iter().any(|proc| proc.source == *source),
                 "no row has the source {source}"

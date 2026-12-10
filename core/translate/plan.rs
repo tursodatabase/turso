@@ -2,13 +2,14 @@ use crate::ast::{
     self, Expr, FrameBound, FrameClause, FrameMode, ResolveType, SortOrder, SubqueryType,
 };
 use crate::namespace::NamespaceRef;
+use crate::schema::ident::{IdentRules, SqliteIdentRules};
 use crate::{
     alloc::{self, TursoIteratorExt, TursoTryWithCapacityExt, TursoVecExt},
     function::{AccumulatorFunc, AggFunc},
     schema::{
         BTreeTable, ColDef, Column, FromClauseSubquery, Index, ParenthesizedJoinColumnVisibility,
-        PseudoCursorType, RecursiveCteInput, Table, ROWID_SENTINEL, SCHEMA_TABLE_NAME_ALT,
-        TEMP_SCHEMA_TABLE_NAME_ALT,
+        PseudoCursorType, RecursiveCteInput, RenamedColumn, Table, ROWID_SENTINEL,
+        SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME_ALT,
     },
     translate::{
         collate::{expr_text_collation, CollationSeq},
@@ -141,8 +142,8 @@ pub struct ResultSetColumn {
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
-    /// for conditions. `expr` is only a placeholder in a VALUES list.
-    pub(crate) values_condition_type: Option<ExprType>,
+    /// for conditions or an array. `expr` is only a placeholder in a VALUES list.
+    pub(crate) values_type: Option<ExprType>,
 }
 
 impl ResultSetColumn {
@@ -1379,6 +1380,9 @@ pub struct UpdatePlan {
     /// Whether the WHERE clause is always false.
     pub contains_constant_false_condition: bool,
     pub indexes_to_update: Vec<Arc<Index>>,
+    /// The columns that the BEFORE UPDATE triggers of the statement set in
+    /// NEW. The statement writes them as it writes the SET columns.
+    pub columns_modified_by_triggers: ColumnMask,
     /// Prebuilt write-set SELECT for Halloween protection / UPDATE FROM.
     pub write_set_plan: Option<WriteSetPlan>,
     /// For ALTER TABLE turso-db emits appropriate DDL statement in the "updates"
@@ -1490,10 +1494,14 @@ pub struct JoinInfo {
 }
 
 impl JoinInfo {
-    pub fn merges_column(&self, column_name: &str) -> bool {
+    pub fn merges_column(
+        &self,
+        rules: &dyn crate::schema::ident::IdentRules,
+        column_name: &str,
+    ) -> bool {
         self.using
             .iter()
-            .any(|name| name.as_str().eq_ignore_ascii_case(column_name))
+            .any(|name| crate::schema::ident::same(rules, name.as_str(), column_name))
     }
 
     /// Whether this is an OUTER JOIN (LEFT, RIGHT or FULL).
@@ -1572,13 +1580,17 @@ pub fn resolve_unqualified_column_except(
         }
         lookup_unqualified_column(&table.table, column_name, include_rowid_names)
     };
-    let has_declared_column = crate::translate::planner::ROWID_STRS
+    let has_declared_column = crate::translate::planner::ROWID_STRS.iter().any(|name| {
+        crate::schema::ident::same(
+            crate::translate::plan::rules_of_tables(tables),
+            name,
+            column_name,
+        )
+    }) && tables
         .iter()
-        .any(|name| name.eq_ignore_ascii_case(column_name))
-        && tables
-            .iter()
-            .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
+        .any(|table| !matches!(lookup(table, false), ColumnLookup::Missing));
     let found = unqualified_column_sources(
+        rules_of_tables(tables),
         tables,
         column_name,
         |table| table.join_info.as_ref(),
@@ -1636,6 +1648,7 @@ pub enum ColumnLookup {
 ///
 /// Query binding and view metadata both use this, so their results agree.
 pub fn unqualified_column_sources<'a, S>(
+    rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
     column_name: &str,
     join_info: impl Fn(&'a S) -> Option<&'a JoinInfo>,
@@ -1646,7 +1659,7 @@ pub fn unqualified_column_sources<'a, S>(
     for (source_index, source) in sources.iter().enumerate() {
         let already_found = !found.is_empty() || ambiguous;
         let using_join_type = join_info(source)
-            .filter(|join_info| join_info.merges_column(column_name))
+            .filter(|join_info| join_info.merges_column(rules, column_name))
             .map(|join_info| join_info.join_type);
         if already_found && matches!(using_join_type, Some(JoinType::Inner | JoinType::LeftOuter)) {
             continue;
@@ -1699,6 +1712,7 @@ pub fn unqualified_column_sources<'a, S>(
 ///
 /// The planner and view metadata both use this, so they report the same errors.
 pub fn left_using_column_sources<'a, S>(
+    rules: &dyn crate::schema::ident::IdentRules,
     sources: &'a [S],
     column_name: &str,
     has_right_or_full_join: bool,
@@ -1714,7 +1728,8 @@ pub fn left_using_column_sources<'a, S>(
             break;
         }
         if !found.is_empty()
-            && !join_info(source).is_some_and(|join_info| join_info.merges_column(column_name))
+            && !join_info(source)
+                .is_some_and(|join_info| join_info.merges_column(rules, column_name))
         {
             crate::bail_parse_error!("ambiguous reference to {} in USING()", column_name);
         }
@@ -1951,7 +1966,25 @@ impl Default for TableReferences {
     }
 }
 
+/// The rules of the tables in `tables`, which all belong to one schema. With
+/// no table there is no name to compare, and the rules of SQLite stand in.
+pub fn rules_of_tables(tables: &[JoinedTable]) -> &'static dyn IdentRules {
+    tables
+        .first()
+        .map_or_else(SqliteIdentRules::get, |table| table.table.ident_rules())
+}
+
 impl TableReferences {
+    /// The rules that compare the names of the tables in this scope.
+    pub fn ident_rules(&self) -> &'static dyn IdentRules {
+        self.joined_tables
+            .iter()
+            .map(|table| &table.table)
+            .chain(self.outer_query_refs.iter().map(|table| &table.table))
+            .next()
+            .map_or_else(SqliteIdentRules::get, |table| table.ident_rules())
+    }
+
     /// The maximum number of tables that can be joined together in a query.
     /// SQLite has the same limit (BMS, the number of bits in its table bitmask).
     pub const MAX_JOINED_TABLES: usize = 64;
@@ -3184,22 +3217,7 @@ pub(super) fn query_output_columns(
     names: OutputColumnNames,
     resolver: &Resolver,
 ) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
-    let (result_columns, table_references): (&[ResultSetColumn], &TableReferences) = match plan {
-        Plan::Select(select_plan) => (&select_plan.result_columns, &select_plan.table_references),
-        Plan::CompoundSelect {
-            left, right_most, ..
-        } => left
-            .first()
-            .map(|(select, _)| (&select.result_columns[..], &select.table_references))
-            .unwrap_or((&right_most.result_columns, &right_most.table_references)),
-        Plan::RecursiveCte(recursive_cte) => (
-            recursive_cte.initial_query.select_result_columns(),
-            recursive_cte.initial_query.select_table_references(),
-        ),
-        Plan::Delete(_) | Plan::Update(_) => {
-            unreachable!("DELETE/UPDATE plans cannot define query output columns")
-        }
-    };
+    let (result_columns, table_references) = naming_select(plan);
 
     let compound_arms = match plan {
         Plan::CompoundSelect {
@@ -3261,12 +3279,7 @@ pub(super) fn query_output_columns(
         // text collation of the leftmost SELECT only, as in SQLite. The
         // compound itself removes duplicates with the collation of
         // `compound_column_collation`, which looks at every SELECT.
-        let mut result_type = query_column_type(plan, column_index, resolver);
-        let is_values_list = matches!(plan, Plan::Select(select) if !select.values.is_empty());
-        // A subquery hands its arrays to the outer query as text, which an array-typed column can't read.
-        if is_values_list && result_type.is_array() {
-            result_type = ExprType::Unknown;
-        }
+        let result_type = query_column_type(plan, column_index, resolver);
         let text_collation = expr_text_collation(result_expr, &context, context.catalog())?;
         let dimensions = result_type.array_dimensions();
         if dimensions > ast::MAX_ARRAY_DIMENSIONS {
@@ -3284,16 +3297,98 @@ pub(super) fn query_output_columns(
     Ok((columns, column_types))
 }
 
+/// The columns of a subquery in FROM, with their types and the columns whose
+/// name is not the name that the query gave them.
 fn subquery_output_columns(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     names: OutputColumnNames,
     resolver: &Resolver,
-) -> Result<(alloc::Vec<Column>, alloc::Vec<ExprType>)> {
+) -> Result<(
+    alloc::Vec<Column>,
+    alloc::Vec<ExprType>,
+    alloc::Vec<RenamedColumn>,
+)> {
     let (mut columns, column_types) =
         query_output_columns(plan, explicit_columns, names, resolver)?;
-    make_column_names_unique(columns.iter_mut().filter_map(|column| column.name.as_mut()));
-    Ok((columns, column_types))
+    let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
+    make_column_names_unique(
+        resolver.schema().ident_rules(),
+        columns.iter_mut().filter_map(|column| column.name.as_mut()),
+    );
+    let renamed_columns = names_in_query
+        .into_iter()
+        .zip(&columns)
+        .enumerate()
+        .filter(|(_, (name_in_query, column))| *name_in_query != column.name)
+        .filter_map(|(index, (name_in_query, _))| {
+            Some(RenamedColumn {
+                index,
+                name_in_query: name_in_query?,
+            })
+        })
+        .try_collect::<alloc::Vec<_>>()?;
+    Ok((columns, column_types, renamed_columns))
+}
+
+/// The name that the query `plan` gave each of its output columns, which
+/// `columns` are before their names are made unique. A column that reads a
+/// renamed column of a subquery under its new name, as `SELECT *` does, has
+/// the name that the subquery gave it: the new name is not a name of the
+/// query.
+fn output_column_names_in_query(
+    plan: &Plan,
+    explicit_columns: Option<&[String]>,
+    columns: &[Column],
+) -> Vec<Option<String>> {
+    let (result_columns, table_references) = naming_select(plan);
+    columns
+        .iter()
+        .zip(result_columns)
+        .enumerate()
+        .map(|(index, (column, result_column))| {
+            if explicit_columns.is_some_and(|names| index < names.len()) {
+                return column.name.clone();
+            }
+            let Expr::Column {
+                table,
+                column: source_index,
+                ..
+            } = &result_column.expr
+            else {
+                return column.name.clone();
+            };
+            let Some((_, source)) = table_references.find_table_by_internal_id(*table) else {
+                return column.name.clone();
+            };
+            if source.columns()[*source_index].name == column.name {
+                source.column_name_in_query(*source_index).map(String::from)
+            } else {
+                column.name.clone()
+            }
+        })
+        .collect()
+}
+
+/// The result columns that give the output columns of `plan` their names,
+/// and the tables that the result columns read: those of the first SELECT.
+fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {
+    match plan {
+        Plan::Select(select_plan) => (&select_plan.result_columns, &select_plan.table_references),
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .first()
+            .map(|(select, _)| (&select.result_columns[..], &select.table_references))
+            .unwrap_or((&right_most.result_columns, &right_most.table_references)),
+        Plan::RecursiveCte(recursive_cte) => (
+            recursive_cte.initial_query.select_result_columns(),
+            recursive_cte.initial_query.select_table_references(),
+        ),
+        Plan::Delete(_) | Plan::Update(_) => {
+            unreachable!("DELETE/UPDATE plans cannot define query output columns")
+        }
+    }
 }
 
 /// Make column names unique as SQLite's sqlite3ColumnsFromExprList() does.
@@ -3301,12 +3396,15 @@ fn subquery_output_columns(
 /// ASCII letters, gets the suffix `:N` with the lowest N that gives an
 /// unused name. A `:N` suffix that the name already has is replaced, not
 /// extended.
-pub(crate) fn make_column_names_unique<'a>(names: impl IntoIterator<Item = &'a mut String>) {
+pub(crate) fn make_column_names_unique<'a>(
+    rules: &dyn IdentRules,
+    names: impl IntoIterator<Item = &'a mut String>,
+) {
     let mut used_names: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
     for name in names {
         let base_name = strip_numbered_suffix(name).to_string();
         let mut count = 0;
-        while !used_names.insert(name.to_ascii_lowercase()) {
+        while !used_names.insert(rules.key(name).into_owned()) {
             count += 1;
             *name = format!("{base_name}:{count}");
         }
@@ -3338,7 +3436,7 @@ impl JoinedTable {
     fn matches(&self, namespace: NamespaceRef, table_name: &str) -> bool {
         self.namespace == namespace
             && matches!(self.table, Table::BTree(_) | Table::Virtual(_))
-            && self.table.name().eq_ignore_ascii_case(table_name)
+            && crate::schema::ident::same(self.table.ident_rules(), self.table.name(), table_name)
     }
 
     /// Creates a new TableReference for a subquery from a SelectPlan.
@@ -3350,18 +3448,22 @@ impl JoinedTable {
         resolver: &Resolver,
     ) -> Result<Self> {
         let plan = Plan::Select(Box::new(plan));
-        let (columns, column_types) =
+        let (columns, column_types, renamed_columns) =
             subquery_output_columns(&plan, None, OutputColumnNames::AsWritten, resolver)?;
 
+        let dialect_column_types = query_dialect_column_types(&plan, resolver)?;
         let table = Table::FromClauseSubquery(Arc::new(FromClauseSubquery {
             name: identifier.clone(),
             plan: Box::new(plan),
             columns,
             column_types,
+            dialect_column_types,
+            renamed_columns,
             parenthesized_join_columns: None,
             result_columns_start_reg: None,
             materialized_cursor_id: None,
             cte: None,
+            rules: resolver.schema().ident_rules(),
         }));
         Ok(Self {
             op: Operation::default_scan_for(&table),
@@ -3387,7 +3489,7 @@ impl JoinedTable {
     /// If `cte_id` is provided, this subquery is a CTE reference that can share materialized data.
     /// If `materialize_hint` is true, the CTE was declared with AS MATERIALIZED and should always
     /// be materialized regardless of reference count.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new_subquery_from_plan(
         identifier: String,
         plan: Plan,
@@ -3399,12 +3501,13 @@ impl JoinedTable {
         materialize_hint: bool,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (columns, column_types) =
+        let (columns, column_types, renamed_columns) =
             subquery_output_columns(&plan, explicit_columns, names, resolver)?;
         // Get result columns and table references from the plan
         // materialize_hint is set true for explicit WITH ... AS MATERIALIZED hint.
         // Multi-reference CTEs are also detected at emission time via reference counting,
         // and they may be materialized regardless of explicit keyword usage.
+        let dialect_column_types = query_dialect_column_types(&plan, resolver)?;
         let cte = cte_id.map(|id| crate::schema::FromClauseSubqueryCteMetadata {
             id,
             shared_materialization: false,
@@ -3419,10 +3522,13 @@ impl JoinedTable {
                 plan: Box::new(plan),
                 columns,
                 column_types,
+                dialect_column_types,
+                renamed_columns,
                 parenthesized_join_columns: None,
                 result_columns_start_reg: None,
                 materialized_cursor_id: None,
                 cte,
+                rules: resolver.schema().ident_rules(),
             },
         ))
     }
@@ -3459,7 +3565,7 @@ impl JoinedTable {
         explicit_columns: Option<&[String]>,
         resolver: &Resolver,
     ) -> Result<Self> {
-        let (mut columns, column_types) = subquery_output_columns(
+        let (mut columns, column_types, renamed_columns) = subquery_output_columns(
             query,
             explicit_columns,
             OutputColumnNames::AsWritten,
@@ -3476,6 +3582,8 @@ impl JoinedTable {
             name: identifier.clone(),
             columns,
             column_types,
+            renamed_columns,
+            rules: resolver.schema().ident_rules(),
         }));
         Ok(Self {
             op: Operation::default_scan_for(&table),
@@ -3847,6 +3955,51 @@ impl JoinedTable {
     pub fn column_is_used(&self, index: usize) -> bool {
         self.col_used_mask.get(index)
     }
+}
+
+/// The type the dialect assigns to each output column of `plan`. A column of
+/// a compound SELECT or a VALUES list has a type when every SELECT and row
+/// gives it the same one. cast_compound_columns and cast_values_columns
+/// convert them to their common type before this runs.
+pub(crate) fn query_dialect_column_types(
+    plan: &Plan,
+    resolver: &Resolver,
+) -> Result<alloc::Vec<Option<ast::DialectType>>> {
+    let arms: Vec<&SelectPlan> = match plan {
+        Plan::Select(select) => vec![select],
+        Plan::CompoundSelect {
+            left, right_most, ..
+        } => left
+            .iter()
+            .map(|(select, _)| select)
+            .chain([right_most.as_ref()])
+            .collect(),
+        // FIXME(pg-catalog): the columns of a recursive CTE get no type,
+        // because PostgreSQL types them from the non-recursive term and
+        // checks the recursive term against it.
+        Plan::RecursiveCte(_) => {
+            return Ok(std::iter::repeat_n(None, naming_select(plan).0.len())
+                .try_collect::<alloc::Vec<_>>()?);
+        }
+        Plan::Delete(_) | Plan::Update(_) => {
+            unreachable!("DELETE/UPDATE plans cannot define query output columns")
+        }
+    };
+    Ok((0..naming_select(plan).0.len())
+        .map(|column| {
+            let mut types = arms.iter().flat_map(|select| {
+                select.column_exprs(column).map(|expr| {
+                    crate::translate::expr::expr_dialect_type(
+                        expr,
+                        Some(&select.table_references),
+                        resolver,
+                    )
+                })
+            });
+            let first = types.next()??;
+            types.all(|ty| ty == Some(first)).then_some(first)
+        })
+        .try_collect::<alloc::Vec<_>>()?)
 }
 
 /// A definition of a rowid/index search.

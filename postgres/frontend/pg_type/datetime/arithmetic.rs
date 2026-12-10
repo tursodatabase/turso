@@ -24,6 +24,10 @@ pub(crate) fn timestamp_out_of_range() -> LimboError {
     out_of_range("timestamp out of range")
 }
 
+pub(crate) fn time_out_of_range() -> LimboError {
+    out_of_range("time out of range")
+}
+
 fn out_of_range(message: &str) -> LimboError {
     sqlstate_error(SQLSTATE_DATETIME_FIELD_OVERFLOW, message, None)
 }
@@ -45,6 +49,20 @@ pub(crate) fn date_to_timestamp(days: i32) -> Result<i64> {
         }
         days => Ok(i64::from(days) * USECS_PER_DAY),
     }
+}
+
+/// The time of day of a timestamp or a timestamptz in UTC, or None for an
+/// infinite one.
+pub(crate) fn timestamp_to_time(micros: i64) -> Result<Option<i64>> {
+    if is_infinite_timestamp(micros) {
+        return Ok(None);
+    }
+    let (tm, fsec) =
+        timestamp_to_tm(micros).ok_or_else(|| out_of_range("timestamp out of range"))?;
+    Ok(Some(
+        ((i64::from(tm.hour) * 60 + i64::from(tm.min)) * 60 + i64::from(tm.sec)) * USECS_PER_SEC
+            + i64::from(fsec),
+    ))
 }
 
 /// The date of a timestamp or a timestamptz in UTC.
@@ -231,12 +249,12 @@ fn start_of_day(tm: &mut Tm) {
 }
 
 /// The day of the week of a Julian day, 0 for Sunday.
-fn weekday(julian: i32) -> i32 {
+pub(super) fn weekday(julian: i32) -> i32 {
     (julian + 1).rem_euclid(7)
 }
 
 /// `date2isoweek`: the ISO 8601 week of a date.
-fn iso_week(year: i32, mon: i32, mday: i32) -> i32 {
+pub(super) fn iso_week(year: i32, mon: i32, mday: i32) -> i32 {
     let day = date2j(year, mon, mday);
     let mut day4 = date2j(year, 1, 4);
     let mut day0 = weekday(day4 - 1);
@@ -255,9 +273,45 @@ fn iso_week(year: i32, mon: i32, mday: i32) -> i32 {
     week
 }
 
+/// `date2isoyear`: the ISO 8601 year of a date.
+pub(super) fn iso_year(year: i32, mon: i32, mday: i32) -> i32 {
+    let day = date2j(year, mon, mday);
+    let mut year = year;
+    let mut day4 = date2j(year, 1, 4);
+    let mut day0 = weekday(day4 - 1);
+    if day < day4 - day0 {
+        day4 = date2j(year - 1, 1, 4);
+        day0 = weekday(day4 - 1);
+        year -= 1;
+    }
+    let week = (day - (day4 - day0)) / 7 + 1;
+    if week >= 52 {
+        day4 = date2j(year + 1, 1, 4);
+        day0 = weekday(day4 - 1);
+        if day >= day4 - day0 {
+            year += 1;
+        }
+    }
+    year
+}
+
 /// `isoweek2j`: the Julian day of the Monday of ISO week `week` of `year`.
 fn iso_week_to_julian(year: i32, week: i32) -> i32 {
     let day4 = date2j(year, 1, 4);
     let day0 = weekday(day4 - 1);
     (week - 1) * 7 + (day4 - day0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_iso_year_of_a_date_can_differ_from_its_year() {
+        assert_eq!(iso_year(2020, 12, 31), 2020);
+        assert_eq!(iso_year(2021, 1, 1), 2020);
+        assert_eq!(iso_year(2018, 12, 31), 2019);
+        assert_eq!(iso_year(2024, 6, 15), 2024);
+        assert_eq!(iso_year(44, 3, 15), 44);
+    }
 }

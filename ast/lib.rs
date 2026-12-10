@@ -492,6 +492,45 @@ impl std::fmt::Display for TableInternalId {
     }
 }
 
+/// A dialect's type id (a pg_type oid in PostgreSQL). The engine only stores
+/// and compares it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TypeId(pub u32);
+
+/// A type modifier (PostgreSQL's typmod), such as the length in `varchar(5)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TypeMod(pub i32);
+
+impl TypeMod {
+    /// No modifier (-1 in PostgreSQL).
+    pub const NONE: TypeMod = TypeMod(-1);
+}
+
+/// A type and its modifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DialectType {
+    pub id: TypeId,
+    pub modifier: TypeMod,
+}
+
+/// A dialect's function id (a pg_proc oid in PostgreSQL). A typed call runs
+/// the function that the dialect registered under this id.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FunctionId(pub u32);
+
+/// What the engine tells a dialect while the dialect types a bound expression.
+pub trait TypingContext {
+    /// The type of this column, or None if the engine doesn't know it.
+    fn column_type(&self, table: TableInternalId, column: usize) -> Option<DialectType>;
+
+    /// Whether the engine can run `function` with `arg_count` arguments.
+    fn has_function(&self, function: FunctionId, arg_count: usize) -> bool;
+}
+
 /// SQL expression
 /// Pre-resolved field/variant index for FieldAccess expressions.
 /// Populated during binding so that translation can emit instructions directly.
@@ -508,7 +547,7 @@ pub enum FieldAccessResolution {
 // Every expression is as large as its largest variant, and the functions that
 // parse, clone, drop, and translate expressions recurse once per level of
 // nesting, holding expressions in their stack frames.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Expr {
     /// `BETWEEN`
@@ -529,7 +568,7 @@ pub enum Expr {
     Register {
         /// The register.
         register: usize,
-        /// The custom type of the decoded column value the register holds, so
+        /// The custom type of the column value the register holds, so
         /// that operators on it work as they do on the column.
         custom_type: Option<Box<Type>>,
     },
@@ -731,6 +770,23 @@ pub enum Expr {
         /// index expression
         index: Box<Expr>,
     },
+    /// A constant typed by the dialect (PostgreSQL's Const). Not SQL syntax.
+    TypedConst { value: Literal, ty: DialectType },
+    /// A function call chosen by the dialect (PostgreSQL's OpExpr or FuncExpr).
+    /// Operators and casts are calls too. Not SQL syntax. The arguments are
+    /// typed nodes or columns.
+    TypedCall {
+        function: FunctionId,
+        args: Vec<Box<Expr>>,
+        /// The result type. PostgreSQL keeps no modifier for it.
+        result: TypeId,
+        /// The engine's comparison operator that gives the same result as
+        /// the call on its two arguments, or None. The optimizer uses a call
+        /// with a comparison as that operator, for example to seek an index.
+        /// PostgreSQL's planner finds it from the operator of an OpExpr in
+        /// pg_amop.
+        comparison: Option<Operator>,
+    },
 }
 
 impl Default for Expr {
@@ -766,7 +822,7 @@ pub enum ParameterKind {
     /// it. A statement binds the parameters of the other kinds, and the
     /// Variable opcode reads them.
     CallerColumn {
-        /// The custom type of the decoded column value.
+        /// The custom type of the column value.
         custom_type: Option<Box<Type>>,
         /// The collation of the column. Comparisons of the parameter use it
         /// like they use a column's collation.
@@ -966,7 +1022,7 @@ impl Expr {
 }
 
 /// SQL literal
-#[derive(Clone, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Literal {
     /// Number
@@ -992,6 +1048,27 @@ pub enum Literal {
     CurrentTime,
     /// `CURRENT_TIMESTAMP`
     CurrentTimestamp,
+}
+
+impl Literal {
+    /// Whether the literal can have a different value in another statement.
+    /// Such a literal has one value while a statement runs, so it is not a
+    /// constant of the database, but two uses of it in one statement agree.
+    /// The value of a keyword comes from the dialect, so a keyword is such a
+    /// literal.
+    pub const fn varies_between_statements(&self) -> bool {
+        match self {
+            Self::CurrentDate | Self::CurrentTime | Self::CurrentTimestamp | Self::Keyword(_) => {
+                true
+            }
+            Self::Numeric(_)
+            | Self::String(_)
+            | Self::Blob(_)
+            | Self::Null
+            | Self::True
+            | Self::False => false,
+        }
+    }
 }
 
 pub fn blob_literal_hex(blob: &str) -> &str {
@@ -1029,7 +1106,7 @@ pub enum LikeOperator {
 }
 
 /// SQL operators
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Operator {
     /// `+`
@@ -1147,7 +1224,7 @@ impl Operator {
 }
 
 /// Unary operators
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, strum::IntoStaticStr)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum UnaryOperator {
     /// bitwise negation (`~`)
@@ -1541,6 +1618,11 @@ impl Name {
         &self.value
     }
 
+    /// Return the string value of the name, without a copy.
+    pub fn into_string(self) -> String {
+        self.value
+    }
+
     /// Convert value to the string literal (e.g. single-quoted string with escaped single quotes)
     pub fn as_literal(&self) -> String {
         format!("'{}'", self.value.replace("'", "''"))
@@ -1669,6 +1751,9 @@ pub enum AlterTableBody {
     },
     /// `DROP COLUMN`
     DropColumn(Name), // TODO distinction between DROP and DROP COLUMN
+    /// `ADD [CONSTRAINT name] constraint`: a new table constraint. A frontend
+    /// translates its own ADD CONSTRAINT into this.
+    AddConstraint(NamedTableConstraint),
     /// `OWNER TO`: the relation's new owning role. Not SQLite syntax; a
     /// frontend with roles translates its own OWNER TO into this.
     OwnerTo {
@@ -1885,25 +1970,6 @@ pub struct DomainConstraint {
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum CreateTypeBody {
-    /// Custom type with encode/decode (e.g., varchar, email)
-    CustomType {
-        /// type parameters, e.g. `(value text, maxlen integer)` for varchar
-        params: Vec<TypeParam>,
-        /// base storage type: "text", "integer", "real", "blob"
-        base: String,
-        /// encode expression (called on write), uses `value` placeholder for input
-        encode: Option<Box<Expr>>,
-        /// coerce expression (called on write after encode, and by a CAST with
-        /// type parameters). Rounds or rejects the encoded `value` to fit the
-        /// type parameters, which only this expression can reference.
-        coerce: Option<Box<Expr>>,
-        /// decode expression (called on read), uses `value` placeholder for input
-        decode: Option<Box<Expr>>,
-        /// operator-to-function mappings
-        operators: Vec<TypeOperator>,
-        /// default expression for columns of this type
-        default: Option<Box<Expr>>,
-    },
     /// `CREATE TYPE name AS STRUCT(field1 type1, field2 type2, ...)`
     Struct(Vec<TypeField>),
     /// `CREATE TYPE name AS UNION(variant1 type1, variant2 type2, ...)`
@@ -2666,6 +2732,10 @@ pub struct TypeField {
 /// The most dimensions an array type can have. A column stores its number of
 /// dimensions in three bits.
 pub const MAX_ARRAY_DIMENSIONS: u32 = 7;
+
+/// The most dimensions that an array value has, and the most subscripts that
+/// one subscript expression takes, as in PostgreSQL.
+pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
 
 /// Column type
 // https://sqlite.org/syntax/type-name.html

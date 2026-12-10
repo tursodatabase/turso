@@ -130,6 +130,7 @@ jobs:
           - name: update-churn (other modes)
             filter: "::([^w:/][^:/]*)?/update-churn/"
           - name: fts-queries
+          - name: footprint
     steps:
       - uses: actions/checkout@v4
 
@@ -168,6 +169,8 @@ jobs:
           run: |
             if [ "${{ matrix.name }}" = "fts-queries" ]; then
               cargo codspeed run -m memory -p memory-benchmark-codspeed --bench fts_queries
+            elif [ "${{ matrix.name }}" = "footprint" ]; then
+              cargo codspeed run -m memory -p memory-benchmark-codspeed --bench footprint
             else
               cargo codspeed run -m memory -p memory-benchmark-codspeed --bench memory_profiles '${{ matrix.filter }}'
             fi
@@ -184,6 +187,8 @@ jobs:
           run: |
             if [ "${{ matrix.name }}" = "fts-queries" ]; then
               cargo codspeed run -m memory -p memory-benchmark-codspeed --bench fts_queries
+            elif [ "${{ matrix.name }}" = "footprint" ]; then
+              cargo codspeed run -m memory -p memory-benchmark-codspeed --bench footprint
             else
               cargo codspeed run -m memory -p memory-benchmark-codspeed --bench memory_profiles '${{ matrix.filter }}'
             fi

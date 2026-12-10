@@ -128,6 +128,19 @@ expect {
     authenticated|email|"authenticated"
 }
 
+# auth.jwt() returns jsonb, so a jsonb column can take it as its DEFAULT.
+@setup auth_functions
+test auth-jwt-is-a-jsonb-column-default {
+    SELECT set_config('request.jwt.claims', '{"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","role":"authenticated"}', false);
+    CREATE TABLE claims_log (id int, claims jsonb DEFAULT auth.jwt());
+    INSERT INTO claims_log (id) VALUES (1);
+    SELECT claims ->> 'role', claims FROM claims_log;
+}
+expect {
+    {"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","role":"authenticated"}
+    authenticated|{"sub": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "role": "authenticated"}
+}
+
 @setup auth_functions
 test auth-uid-prints-the-uuid-in-lowercase {
     SELECT set_config('request.jwt.claim.sub', 'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11', false);
@@ -383,7 +396,6 @@ expect @tursopg {
 }
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-jwt-prints-numbers-as-jsonb {
     SELECT set_config('request.jwt.claims', '[-0, -0.0, 0e-5, 1.5e-3, 1.2345e2, -1e-5, 10e-1, 1E+2, 0.0001e4]', false);
     SELECT auth.jwt();
@@ -391,10 +403,6 @@ test auth-jwt-prints-numbers-as-jsonb {
 expect {
     [-0, -0.0, 0e-5, 1.5e-3, 1.2345e2, -1e-5, 10e-1, 1E+2, 0.0001e4]
     [0, 0.0, 0.00000, 0.0015, 123.45, -0.00001, 1.0, 100, 1]
-}
-expect @tursopg {
-    [-0, -0.0, 0e-5, 1.5e-3, 1.2345e2, -1e-5, 10e-1, 1E+2, 0.0001e4]
-    [-0, -0.0, 0e-5, 1.5e-3, 1.2345e2, -1e-5, 10e-1, 1E+2, 0.0001e4]
 }
 
 @setup auth_functions
@@ -987,7 +995,6 @@ expect @tursopg error {
 }
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-jwt-prints-the-claims-as-jsonb {
     SELECT set_config('request.jwt.claims', '{"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"user@example.com","aud":"authenticated","n":1.50,"n":1e2}', false);
     SELECT auth.jwt();
@@ -996,13 +1003,8 @@ expect {
     {"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"user@example.com","aud":"authenticated","n":1.50,"n":1e2}
     {"n": 100, "aud": "authenticated", "sub": "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11", "email": "user@example.com"}
 }
-expect @tursopg {
-    {"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"user@example.com","aud":"authenticated","n":1.50,"n":1e2}
-    {"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"user@example.com","aud":"authenticated","n":1.50,"n":1e2}
-}
 
 @setup auth_functions
-@compat-gap "type:jsonb"
 test auth-jwt-prints-escapes-as-jsonb {
     SELECT set_config('request.jwt.claims', '{"a": "x\ny\u0001\"\/\u00e9\t"}', false);
     SELECT auth.jwt();
@@ -1010,10 +1012,6 @@ test auth-jwt-prints-escapes-as-jsonb {
 expect {
     {"a": "x\ny\u0001\"\/\u00e9\t"}
     {"a": "x\ny\u0001\"/é\t"}
-}
-expect @tursopg {
-    {"a": "x\ny\u0001\"\/\u00e9\t"}
-    {"a": "x\ny\u0001\"\/\u00e9\t"}
 }
 
 # A CHECK constraint sees a uuid column as a query reads it, so comparing it
@@ -1094,4 +1092,71 @@ test auth-uid-is-not-null-in-a-check-constraint {
 expect {
     a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
     hello
+}
+
+@setup auth_functions
+test auth-jwt-anonymous-claim-fails-a-text-and-a-boolean-check {
+    SELECT set_config('request.jwt.claims', '{"is_anonymous": true}', false);
+    SELECT auth.jwt() ->> 'is_anonymous' <> 'true', (auth.jwt() ->> 'is_anonymous')::boolean IS FALSE;
+}
+expect {
+    {"is_anonymous": true}
+    f|f
+}
+
+@setup auth_functions
+test auth-jwt-non-anonymous-claim-passes-a-text-and-a-boolean-check {
+    SELECT set_config('request.jwt.claims', '{"is_anonymous": false}', false);
+    SELECT auth.jwt() ->> 'is_anonymous' <> 'true', (auth.jwt() ->> 'is_anonymous')::boolean IS FALSE;
+}
+expect {
+    {"is_anonymous": false}
+    t|t
+}
+
+# This test was a gap test of gaps/ddl-catalog.sqltest, and keeps the setup
+# that it had there.
+@backend postgres
+setup auth_uid_from_claims_on_postgres {
+    CREATE SCHEMA auth;
+    CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claim.sub', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'))::uuid $$;
+}
+
+# pg_get_expr prints a default with the schema of the function, so a client
+# that reads the default back gets a name that finds the function.
+@setup auth_uid_from_claims_on_postgres
+test default-auth-uid-in-pg-attrdef {
+    CREATE TABLE t (owner uuid DEFAULT auth.uid());
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');
+}
+expect {
+    auth.uid()
+}
+
+@setup auth_functions
+test auth-email-in-a-default-is-printed-as-schema-and-function {
+    CREATE TABLE notes (mail text DEFAULT auth.email());
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef;
+}
+expect {
+    auth.email()
+}
+
+# The call is printed as schema and function. A column name with a dot and a
+# string that looks like the call are printed as they were written. tursopg
+# shows the rest of the condition as the engine stores it.
+@setup auth_functions
+@compat-gap "function:pg_get_constraintdef"
+test auth-uid-in-a-check-constraint-is-printed-as-schema-and-function {
+    CREATE TABLE notes (
+        "owner.id" uuid,
+        CONSTRAINT own CHECK ("owner.id" = auth.uid() AND "owner.id"::text <> '"auth.uid" ()')
+    );
+    SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'own';
+}
+expect {
+    CHECK ((("owner.id" = auth.uid()) AND (("owner.id")::text <> '"auth.uid" ()'::text)))
+}
+expect @tursopg {
+    CHECK (("owner.id" = auth.uid()) AND (CAST ("owner.id" AS text) != '"auth.uid" ()'))
 }

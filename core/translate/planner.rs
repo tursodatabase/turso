@@ -12,10 +12,7 @@ use crate::translate::plan::BitSet;
 use crate::translate::plan::{Window, WindowFunction};
 use crate::translate::{
     emitter::Resolver,
-    expr::{
-        expr_contains_function_that_changes_within_statement,
-        expr_contains_nondeterministic_scalar_function, expr_vector_size, BindScope, WalkControl,
-    },
+    expr::{expr_is_nondeterministic, expr_is_volatile, expr_vector_size, BindScope, WalkControl},
     plan::{NonFromClauseSubquery, SubqueryOrigin, SubqueryState},
     select::{bare_name, clause_visibility},
 };
@@ -186,9 +183,14 @@ pub(crate) fn link_window_function(
         // named window is a candidate here, and a missing base is an error
         // — unlike WINDOW-clause chaining, which only sees earlier defs.
         let over_effective: std::borrow::Cow<'_, ast::Over> = match over_clause {
-            ast::Over::Window(window) if window.base.is_some() => std::borrow::Cow::Owned(
-                ast::Over::Window(chain_inline_window_base(window, named_windows, windows)?),
-            ),
+            ast::Over::Window(window) if window.base.is_some() => {
+                std::borrow::Cow::Owned(ast::Over::Window(chain_inline_window_base(
+                    resolver.schema().ident_rules(),
+                    window,
+                    named_windows,
+                    windows,
+                )?))
+            }
             _ => std::borrow::Cow::Borrowed(over_clause),
         };
         let over_clause: &ast::Over = &over_effective;
@@ -217,7 +219,8 @@ pub(crate) fn link_window_function(
                     // Named windows store their FRAME clause on the
                     // `NamedWindowDef`. Look it up and validate the
                     // clause as this function's user_frame.
-                    let window_name = normalize_ident(name.as_str());
+                    let window_name =
+                        normalize_ident(resolver.schema().ident_rules(), name.as_str());
                     let def = named_windows
                         .iter()
                         .rfind(|d| d.name == window_name)
@@ -246,11 +249,17 @@ pub(crate) fn link_window_function(
             }
         };
         let effective_frame = resolve_effective_frame(&func, user_frame)?;
-        let window = resolve_window(windows, named_windows, over_clause, effective_frame)?;
+        let window = resolve_window(
+            resolver.schema().ident_rules(),
+            windows,
+            named_windows,
+            over_clause,
+            effective_frame,
+        )?;
         // Two equivalent window expressions can share one `WindowFunction`
         // entry unless they contain nondeterministic calls like `random()`,
         // which SQLite evaluates separately at each SQL occurrence.
-        let deduplicate = !expr_contains_nondeterministic_scalar_function(expr, resolver)?;
+        let deduplicate = !expr_is_nondeterministic(expr, resolver)?;
         if deduplicate
             && window
                 .functions
@@ -360,12 +369,13 @@ fn resolve_effective_frame(
 /// The result inherits the base's PARTITION BY (and its ORDER BY when the
 /// spec has none), keeps its own frame clause, and drops the base ref.
 fn chain_inline_window_base(
+    rules: &dyn crate::schema::ident::IdentRules,
     window: &ast::Window,
     named_windows: &[crate::translate::plan::NamedWindowDef],
     windows: &[Window],
 ) -> Result<ast::Window> {
     let base = window.base.as_ref().expect("caller checked base.is_some()");
-    let base_name = normalize_ident(base.as_str());
+    let base_name = normalize_ident(rules, base.as_str());
     let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
         crate::bail_parse_error!("no such window: {}", base_name);
     };
@@ -410,6 +420,7 @@ fn chain_inline_window_base(
 }
 
 fn resolve_window<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
     windows: &'a mut Vec<Window>,
     named_windows: &mut [crate::translate::plan::NamedWindowDef],
     over_clause: &Over,
@@ -424,7 +435,7 @@ fn resolve_window<'a>(
             Ok(windows.last_mut().expect("just pushed, so must exist"))
         }
         Over::Name(name) => {
-            let window_name = normalize_ident(name.as_str());
+            let window_name = normalize_ident(rules, name.as_str());
             // Reuse an existing resolved entry with the same name AND
             // frame so functions sharing one coerced frame fold into one
             // ephemeral-table pass. SQLite uses the most recent
@@ -515,7 +526,7 @@ fn build_ordered_set_aggregate(
     within_group: &[ast::SortedColumn],
     filter_over: &ast::FunctionTail,
 ) -> Result<OrderedSetAggregate> {
-    let Some(func) = ordered_set_agg_func(&normalize_ident(name.as_str())) else {
+    let Some(func) = ordered_set_agg_func(&crate::util::fold_ascii_case(name.as_str())) else {
         crate::bail_parse_error!(
             "WITHIN GROUP is not supported for function {}()",
             name.as_str()
@@ -715,9 +726,7 @@ pub fn rewrite_between_exprs(expr: &mut Expr, resolver: Option<&Resolver<'_>>) -
                     Ok(WalkControl::Continue)
                 })?;
                 let lhs_is_nondeterministic = match resolver {
-                    Some(resolver) => {
-                        expr_contains_nondeterministic_scalar_function(lhs, resolver)?
-                    }
+                    Some(resolver) => expr_is_nondeterministic(lhs, resolver)?,
                     None => false,
                 };
                 if lhs_has_subquery || lhs_is_nondeterministic {
@@ -794,8 +803,7 @@ pub fn determine_where_to_eval_term(
     // SQLite we run it once per row of the outermost loop instead of once before the loops.
     // A call with the wrong number of arguments fails to resolve here. Callers drop a term whose
     // placement fails, so leave that error to the normal translation of the term instead.
-    let changes_per_call =
-        expr_contains_function_that_changes_within_statement(&term.expr, resolver).unwrap_or(false);
+    let changes_per_call = expr_is_volatile(&term.expr, resolver).unwrap_or(false);
     if changes_per_call && !join_order.is_empty() {
         eval_at = eval_at.max(EvalAt::Loop(0));
     }
@@ -1288,11 +1296,13 @@ pub fn parse_limit(
     // Like SQLite, LIMIT and OFFSET cannot name any column or alias. A
     // subquery in them can read the CTEs of the query.
     let scope = BindScope {
-        ctes: scope.ctes,
         clause: SubqueryOrigin::SelectLimitOffset,
         query: scope.query,
-        ..BindScope::default()
+        ..scope.root()
     };
+    // FIXME(pg-catalog): PostgreSQL converts LIMIT and OFFSET to int8
+    // (transformLimitClause). A typed LIMIT keeps the type of its expression
+    // here. The counter holds a 64-bit integer, so the value is the same.
     for expr in std::iter::once(&mut limit.expr).chain(limit.offset.as_mut()) {
         bind_names_and_subqueries(expr, None, &scope, resolver, program, connection)?;
     }

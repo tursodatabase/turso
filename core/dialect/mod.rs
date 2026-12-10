@@ -21,20 +21,23 @@
 pub(crate) mod cannot_parse;
 pub mod catalog;
 mod checks;
+mod typing;
 
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
 };
 pub use crate::translate::schema::SqliteCatalog;
 pub use catalog::{
-    AccessStatement, AddColumn, AlterColumn, AutomaticIndex, Catalog, CatalogApply, CatalogCmd,
-    CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema, CreateSequence,
-    CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable, Dependent,
-    DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
-    DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName, RenameColumn,
-    RenameTable, RewrittenTrigger, RewrittenView, TableText, TempTriggerOfRenamedTable,
+    AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
+    CatalogCmd, CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema,
+    CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
+    Dependent, DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable,
+    DropTrigger, DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName,
+    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TableText,
+    TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
+pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
 use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
@@ -46,7 +49,7 @@ use crate::{
     Clock, CollationSeq, Connection, Func, LimboError, OpenOptions, Result, Value,
     WallClockInstant, IO,
 };
-use std::{cell::Cell, ops::Range, sync::Arc};
+use std::{cell::Cell, sync::Arc};
 
 /// Prefix the PostgreSQL frontend puts before the `CREATE TABLE` text it
 /// stores in `sqlite_schema`.
@@ -130,8 +133,10 @@ impl dyn Dialect {
     pub fn new_schema(&self, enable_custom_types: bool) -> Result<Schema> {
         Ok(self
             .schema_builder(enable_custom_types)?
+            .ident_rules(self.ident_rules())
             .supports_namespaces(self.supports_namespaces())
             .default_namespaces(self.default_namespaces())
+            .foreign_key_order(self.foreign_key_order())
             .build())
     }
 }
@@ -178,11 +183,6 @@ pub trait Dialect: Send + Sync + 'static {
     /// Parse the column definition that core keeps for `ALTER TABLE`, such
     /// as `b INTEGER DEFAULT 0`. The text is SQLite syntax in every dialect.
     fn parse_internal_column_definition(&self, sql: &str) -> Result<ast::ColumnDefinition>;
-
-    /// The byte ranges of the parameter markers in a statement that
-    /// [`Dialect::parse`] accepted, in the order they appear. Markers inside
-    /// string literals, quoted identifiers and comments are not parameters.
-    fn parameter_marker_ranges(&self, sql: &str) -> Result<Vec<Range<usize>>>;
 
     /// The dialect for the statements that core and the frontend run for
     /// themselves. Those statements are SQLite syntax and expect SQLite
@@ -261,14 +261,14 @@ pub trait Dialect: Send + Sync + 'static {
     }
 
     /// Starts the schema a database of this dialect has before its objects
-    /// are read from the file. The default has the catalog tables and
-    /// built-in types that every dialect has. A dialect with catalog tables
+    /// are read from the file. The default has the catalog tables that
+    /// every dialect has. A dialect with catalog tables
     /// of its own adds them to the default (constructed with
     /// [`crate::VirtualTable::new_internal`], which requires no connection).
     ///
     /// [`Dialect::new_schema`] finishes the schema.
     fn schema_builder(&self, enable_custom_types: bool) -> Result<SchemaBuilder> {
-        crate::schema::builtin::schema_builder(enable_custom_types)
+        crate::schema::builtin::schema_builder(self.ident_rules(), enable_custom_types)
     }
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
@@ -288,6 +288,29 @@ pub trait Dialect: Send + Sync + 'static {
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
         resolve_builtin_function(name, arg_count)
     }
+
+    /// Whether `func` is stable: while one statement runs, every call of
+    /// `func` with the same arguments returns the same value, and a call has
+    /// no side effects. The value can differ from one statement to the next.
+    /// Examples are a function that returns the time at which the statement
+    /// started and a function that reads a session setting.
+    ///
+    /// A function that is not stable is volatile: two calls in one statement
+    /// can return different values, as for a random number or a clock that
+    /// is read at each call.
+    ///
+    /// The engine asks only about a function that is not deterministic. It
+    /// can compute a stable call once and use the value in several places,
+    /// or compute the call several times where one value is expected.
+    fn is_stable_function(&self, func: &Func) -> bool;
+
+    /// Whether `word` is a keyword of the dialect that stands for a value
+    /// in an expression. The value is fixed while a statement runs and can
+    /// be different in the next statement. The engine gets the value when
+    /// the statement runs: it calls [Dialect::exec_scalar_function] with
+    /// the word as the name and no arguments. A keyword literal with a
+    /// word that the dialect does not know is an error in an expression.
+    fn is_value_keyword(&self, word: &str) -> bool;
 
     /// Run built-in scalar function `func` on the registers that hold its
     /// arguments.
@@ -320,7 +343,7 @@ pub trait Dialect: Send + Sync + 'static {
         Err(LimboError::ParseError(format!("no such function: {name}")))
     }
 
-    /// Whether this dialect needs the custom-type machinery (DECODE/ENCODE,
+    /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
     /// A dialect whose type system leans on custom types (e.g. PostgreSQL)
     /// returns true so its databases never open with the machinery off.
@@ -398,9 +421,16 @@ pub trait Dialect: Send + Sync + 'static {
         true
     }
 
-    /// Whether a sequence named without a schema in an expression stored in
-    /// the schema is bound to the schema it is found in when the expression
-    /// is created.
+    /// The rules that say when two names are the same name.
+    fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
+
+    /// Whether an expression stored in the schema is bound when it is
+    /// created. A sequence named without a schema is bound to the schema it
+    /// is found in, and a call in a column DEFAULT is chosen and checked.
+    ///
+    /// SQLite stores such an expression as written and resolves it when a
+    /// statement uses it, so a database can hold a DEFAULT that names no
+    /// function and must still open.
     fn binds_names_at_create(&self) -> bool {
         false
     }
@@ -462,6 +492,10 @@ pub trait Dialect: Send + Sync + 'static {
     /// The decisions of the dialect to accept or refuse a statement. A
     /// dialect that implements [DialectChecks] itself returns `self`.
     fn checks(&self) -> &dyn DialectChecks;
+
+    /// How the dialect types expressions. A dialect that implements
+    /// [DialectTyping] itself returns `self`.
+    fn typing(&self) -> &dyn DialectTyping;
 
     /// The id of the role named `name`, case-sensitively, when the dialect
     /// stores roles. A dialect without roles has none, so a connection can
@@ -562,14 +596,38 @@ pub trait Dialect: Send + Sync + 'static {
         &[]
     }
 
-    /// The namespaces of a database that has never created or dropped one.
-    /// They have ids from 1 in this order and no rows until the first
-    /// CREATE SCHEMA or DROP SCHEMA creates the namespaces table, which then
-    /// stores them with the change.
+    /// The namespaces that a new database has. The catalog stores no row
+    /// for them. When DROP SCHEMA drops one, the catalog records that, and
+    /// gives its id to [`Schema::load_namespace_names`] when the schema is
+    /// loaded.
     ///
     /// PostgreSQL has the schema public. SQLite has no namespaces.
-    fn default_namespaces(&self) -> &'static [&'static str] {
+    fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
         &[]
+    }
+
+    /// The order in which the foreign keys that reference a row apply to it
+    /// when a statement deletes the row or changes its key. The order decides
+    /// the result when one key has `RESTRICT` and the action of another key
+    /// removes the reference.
+    ///
+    /// SQLite puts each key that it reads from the schema at the front of
+    /// the list of the keys of the parent table, so the newest key comes
+    /// first. PostgreSQL fires the triggers of the keys in the order in which
+    /// the keys were created.
+    fn foreign_key_order(&self) -> ForeignKeyOrder {
+        ForeignKeyOrder::NewestFirst
+    }
+
+    /// Whether `ON DELETE RESTRICT` and `ON UPDATE RESTRICT` fail a statement
+    /// before the row is deleted or updated and before the action of any
+    /// other key runs, when a child row references the old key.
+    ///
+    /// In SQLite, RESTRICT is one step in [Dialect::foreign_key_order]. It
+    /// runs after the row is deleted or updated, and fails only if a child
+    /// row still references the old key at its turn.
+    fn checks_restrict_before_actions(&self) -> bool {
+        false
     }
 
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
@@ -793,9 +851,8 @@ pub trait Dialect: Send + Sync + 'static {
     /// Whether constraint errors report the values that broke the constraint.
     ///
     /// PostgreSQL shows them in the error DETAIL, so custom type and array
-    /// values are decoded before the error is raised. SQLite's messages name
-    /// only the columns, so no decode runs, and a DECODE that fails cannot
-    /// replace the constraint error.
+    /// values are written with their OUTPUT before the error is raised.
+    /// SQLite's messages name only the columns, so no OUTPUT runs.
     fn constraint_errors_show_values(&self) -> bool {
         false
     }
@@ -808,6 +865,16 @@ pub trait Dialect: Send + Sync + 'static {
     fn generates_integer_primary_keys(&self) -> bool {
         true
     }
+
+    /// Whether the triggers that a statement fires at the same time run in
+    /// the order of their names.
+    ///
+    /// PostgreSQL runs them in the byte order of their names. SQLite runs the
+    /// triggers of a table from the newest to the oldest. The schema keeps a
+    /// quoted name of tursopg in lower case, so the order is the order of
+    /// PostgreSQL only for names in lower case: PostgreSQL runs `"B"` before
+    /// `a`.
+    fn fires_triggers_in_name_order(&self) -> bool;
 
     /// Whether CREATE TABLE AS declares a column of a registered type that
     /// keeps its stored value, such as a float, with the name of the type, as
@@ -838,6 +905,12 @@ pub trait Dialect: Send + Sync + 'static {
         None
     }
 
+    /// The type of the expression `expr`. The answer is final: the dialect
+    /// has no type to fall back on, and types the sub-expressions of `expr`
+    /// itself through `typer`. `expr` has no parentheses, unary plus or
+    /// COLLATE around it.
+    fn type_of(&self, expr: &ast::Expr, typer: &ExprTyper) -> ExprType;
+
     /// Chooses the operator `op` for operands of the given types: one type
     /// for a prefix operator, two for the others. `op` is an arithmetic, bit
     /// or comparison operator, `||`, `~~` (LIKE), `@>` or `&&`. An error refuses the
@@ -851,13 +924,20 @@ pub trait Dialect: Send + Sync + 'static {
         Ok(OperatorChoice::LeftToTheEngine)
     }
 
-    /// The type that the results of a CASE have in common, which the CASE is
-    /// cast to. `results` gives the types of the results, and is only called by
-    /// a dialect that needs them. A NULL result has no type. `None` leaves the
-    /// type to the engine.
+    /// The type that the inputs of a construct that gives one value or one
+    /// column from several, have in common, which each input is cast to.
+    /// `construct` is the name of the construct as a dialect words it in an
+    /// error: `CASE`, `COALESCE`, `GREATEST`, `LEAST`, `UNION`, `INTERSECT` or
+    /// `EXCEPT`. `inputs` gives the types of the inputs, and is only called by
+    /// a dialect that needs them. The inputs are in the order of the construct,
+    /// but for a CASE, whose ELSE result comes first and then the THEN results,
+    /// as PostgreSQL lists them. A NULL input has no type. An error refuses
+    /// the inputs, as PostgreSQL does when they have no type in common. `None`
+    /// leaves the type to the engine.
     fn choose_common_type(
         &self,
-        _results: &dyn Fn() -> Vec<OperandType>,
+        _construct: &str,
+        _inputs: &dyn Fn() -> Vec<OperandType>,
     ) -> Result<Option<ast::Type>> {
         Ok(None)
     }
@@ -946,6 +1026,15 @@ pub trait Dialect: Send + Sync + 'static {
         false
     }
 
+    /// The function that stands for an assignment to NEW: the command
+    /// `SELECT f('column', value)` of a BEFORE trigger sets the column of NEW
+    /// to the value, where `f` is this function. None when the dialect has no
+    /// such function, as SQLite has none.
+    ///
+    /// Only tests use this, until tursopg runs the PL/pgSQL trigger functions
+    /// that assign to NEW.
+    fn trigger_assign_function(&self) -> Option<&'static str>;
+
     /// When CREATE TABLE refuses a foreign key that has a different number
     /// of columns than the column list after `REFERENCES`.
     fn foreign_key_column_count_check(&self) -> ForeignKeyColumnCountCheck {
@@ -1013,6 +1102,12 @@ pub struct OperatorFunction {
     pub result: ast::Type,
 }
 
+pub use crate::translate::alter::literal_default_value;
+pub use crate::translate::expr::expr_type::{
+    array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
+    same_type_def, without_domain, BuiltinType, ExprType, ExprTyper,
+};
+
 /// What a dialect decided for the call of a function.
 #[derive(Debug, Clone)]
 pub enum FunctionChoice {
@@ -1055,6 +1150,8 @@ pub enum OperandType {
         ty: EngineType,
         array_dimensions: u32,
     },
+    /// A record, such as the row of a table.
+    Record,
     /// FIXME(registered-types): Every value has a registered type, so this variant goes away.
     /// A value that nothing declares a type for: NULL, a subquery, or a value
     /// read from a column of a table that is not STRICT.
@@ -1108,7 +1205,9 @@ pub enum CastContext {
 pub enum CastSource {
     /// A string literal or a parameter. Its type comes from where it is used.
     Untyped,
-    Typed(TypeRef),
+    /// A value of a known type, and the type the dialect assigns to it when
+    /// the dialect typed the expression of the value.
+    Typed(TypeRef, Option<ast::DialectType>),
     /// A value that nothing declares a type for, such as NULL.
     Unnamed,
 }
@@ -1119,6 +1218,11 @@ pub struct TypeRef {
     pub identity: TypeIdentity,
     /// 0 for a type that is not an array.
     pub array_dimensions: u32,
+    /// The modifiers of the type as they are written or declared, such as the
+    /// 3 of `varchar(3)` or the 10 and 2 of `numeric(10, 2)`. Core does not
+    /// interpret them. Empty for a type without modifiers, and for the type of
+    /// an expression.
+    pub modifiers: Vec<ast::Expr>,
 }
 
 /// How core knows a type.
@@ -1138,7 +1242,7 @@ impl TypeRef {
     /// written with.
     pub fn name(&self) -> &str {
         match &self.identity {
-            TypeIdentity::Registered(type_def) => &type_def.name,
+            TypeIdentity::Registered(type_def) => type_def.stored_name(),
             TypeIdentity::Name(name) => name,
         }
     }
@@ -1193,6 +1297,16 @@ pub enum ResultAliases {
     AnyName,
 }
 
+/// The order in which the foreign keys that reference a row apply to it. A
+/// key is newer than another key when its table was created later, or when it
+/// comes later in the definition of the same table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignKeyOrder {
+    /// The newest key comes first, as in SQLite.
+    NewestFirst,
+    /// The oldest key comes first, as in PostgreSQL.
+    OldestFirst,
+}
 /// What ALTER TABLE DROP COLUMN does with a `FOREIGN KEY (...)` table
 /// constraint that names the dropped column. A `REFERENCES` clause in the
 /// definition of the column always goes away with the column.
