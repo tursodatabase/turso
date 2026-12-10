@@ -390,3 +390,47 @@ fn first_write_on_other_connection_waits_for_page_1_io() {
         }
     }
 }
+
+/// A temporary table of a query on an empty database has its own page 1, in the
+/// buffer pool of the database. `PRAGMA page_size` after that query must still
+/// apply to the database.
+#[test]
+fn page_size_after_temporary_table_on_empty_database() {
+    for page_size in [1024, 8192] {
+        let path = format!("page_size_after_temporary_table_{page_size}.db");
+        let queued = Arc::new(QueuedIo::new());
+        let db = Database::open_file(queued.clone(), &path, Arc::new(SqliteDialect)).unwrap();
+        let conn = connect(&db);
+        assert_eq!(
+            rows(&conn, "SELECT 1 UNION SELECT 2"),
+            Ok(vec!["1".to_string(), "2".to_string()])
+        );
+        conn.execute(format!("PRAGMA page_size = {page_size}"))
+            .unwrap();
+        // A temporary table with many pages of the new page size, while the
+        // database is still empty.
+        let union =
+            "SELECT count(*) FROM (SELECT value FROM generate_series(1, 2000) UNION SELECT 1)";
+        assert_eq!(rows(&conn, union), Ok(vec!["2000".to_string()]));
+        create_table(&conn).unwrap();
+        conn.execute("INSERT INTO t SELECT value FROM generate_series(1, 2000)")
+            .unwrap();
+        assert_eq!(
+            rows(&conn, "SELECT count(*), sum(x) FROM t"),
+            Ok(vec!["2000|2001000".to_string()])
+        );
+        assert_eq!(
+            rows(&conn, "PRAGMA page_size"),
+            Ok(vec![page_size.to_string()])
+        );
+        assert_eq!(
+            rows(&conn, "PRAGMA integrity_check"),
+            Ok(vec!["ok".to_string()])
+        );
+        assert_eq!(rows(&conn, union), Ok(vec!["2000".to_string()]));
+        assert_eq!(
+            rows(&connect(&db), "SELECT count(*) FROM t"),
+            Ok(vec!["2000".to_string()])
+        );
+    }
+}
