@@ -9882,14 +9882,14 @@ fn check_transaction_options(
                     Some(pg_query::protobuf::node::Node::AConst(pg_query::protobuf::AConst {
                         val: Some(pg_query::protobuf::a_const::Val::Sval(s)),
                         ..
-                    })) => s.sval.to_lowercase(),
+                    })) => s.sval.as_str(),
                     _ => {
                         return Err(ParseError::not_supported(
                             "this transaction isolation level",
                         ))
                     }
                 };
-                if level != "repeatable read" {
+                if check_isolation_level(level).is_err() {
                     return Err(ParseError::not_supported(format!(
                         "ISOLATION LEVEL {} (Turso transactions are snapshot isolation, \
                          i.e. REPEATABLE READ)",
@@ -9912,6 +9912,35 @@ fn check_transaction_options(
         }
     }
     Ok(())
+}
+
+/// Why Turso refuses a PostgreSQL transaction isolation level name.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IsolationLevelError {
+    /// PostgreSQL has the level, but Turso cannot run it.
+    NotSupported,
+    /// PostgreSQL has no level with this name.
+    Invalid,
+}
+
+/// Checks a transaction isolation level name of BEGIN, SET TRANSACTION or the
+/// isolation parameters. Turso runs every PostgreSQL transaction at REPEATABLE READ.
+pub fn check_isolation_level(value: &str) -> Result<(), IsolationLevelError> {
+    // PostgreSQL compares the value with the enum names ignoring case, but keeps every
+    // space, so ' repeatable read' is an invalid value.
+    if value.eq_ignore_ascii_case("repeatable read") {
+        return Ok(());
+    }
+    // FIXME(pg-guc): hand-codes the enum values of the isolation level parameters
+    // (serializable, repeatable read, read committed, read uncommitted). A lookup in
+    // pg_settings.enumvals would replace this list.
+    if ["serializable", "read committed", "read uncommitted"]
+        .iter()
+        .any(|level| value.eq_ignore_ascii_case(level))
+    {
+        return Err(IsolationLevelError::NotSupported);
+    }
+    Err(IsolationLevelError::Invalid)
 }
 
 /// Refuses a `CREATE TYPE ... AS ENUM` whose labels PostgreSQL's

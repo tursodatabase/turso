@@ -20,7 +20,7 @@ use crate::{
     translate::{collate::CollationSeq, emitter::TransactionMode, plan::BitSet},
     types::KeyInfo,
     vdbe::affinity::Affinity,
-    PreparedProgram, Value,
+    IsolationLevel, PreparedProgram, Value,
 };
 use strum::EnumCount;
 use strum_macros::{EnumDiscriminants, FromRepr, VariantArray};
@@ -217,6 +217,15 @@ pub enum TypeText {
 pub enum RegisterOrLiteral<T: Copy + std::fmt::Display> {
     Register(usize),
     Literal(T),
+}
+
+/// What `Insn::TxIsolation` does with the isolation level setting.
+#[derive(Debug, Clone, Copy)]
+pub enum TxIsolationAction {
+    /// Make the level the new value of the setting.
+    Set(IsolationLevel),
+    /// Store the name of the level in register `dest`.
+    Read { dest: usize },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -2331,6 +2340,13 @@ pub enum Insn {
         dest: usize,              // P2: output register for result
         new_mode: Option<String>, // P3: new journal mode (if setting)
     },
+    /// Set or read an isolation level setting of the connection.
+    /// P1 selects the default level (`default_transaction_isolation`) or the
+    /// level of the current transaction (`transaction_isolation`).
+    TxIsolation {
+        default: bool, // P1: the default level, not the transaction's
+        action: TxIsolationAction,
+    },
     IfNeg {
         reg: usize,
         target_pc: BranchOffset,
@@ -2779,6 +2795,7 @@ impl InsnVariants {
             InsnVariants::AddConstraint => execute::op_add_constraint,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
             InsnVariants::JournalMode => execute::op_journal_mode,
+            InsnVariants::TxIsolation => execute::op_tx_isolation,
             InsnVariants::IfNeg => execute::op_if_neg,
             InsnVariants::Explain => execute::op_noop,
             InsnVariants::OpenDup => execute::op_open_dup,

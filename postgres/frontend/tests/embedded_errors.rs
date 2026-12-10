@@ -2997,3 +2997,98 @@ fn create_table_if_not_exists_of_existing_table_refuses_read_only() {
         assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
     }
 }
+
+#[test]
+fn transaction_isolation_parameters() {
+    let (_io, conn) = pg_connection();
+    let show = |sql: &str| {
+        let mut stmt = conn.prepare(sql).unwrap();
+        let rows = stmt.run_collect_rows().unwrap();
+        assert_eq!(rows.len(), 1, "{sql}");
+        rows[0][0].to_text().unwrap().to_string()
+    };
+    assert_eq!(
+        show("SHOW default_transaction_isolation"),
+        "repeatable read"
+    );
+    assert_eq!(show("SHOW transaction_isolation"), "repeatable read");
+
+    for sql in [
+        "SET default_transaction_isolation = 'read committed'",
+        "SET default_transaction_isolation = 'read uncommitted'",
+        "SET default_transaction_isolation = 'serializable'",
+        "SET transaction_isolation = 'serializable'",
+    ] {
+        conn.execute("BEGIN").unwrap();
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "0A000", "{sql}: {e:?}");
+        conn.execute("ROLLBACK").unwrap();
+    }
+    // PostgreSQL ignores the case of the value but not its spaces.
+    for sql in [
+        "SET default_transaction_isolation = 'bogus'",
+        "SET default_transaction_isolation = ' repeatable read'",
+        "SET transaction_isolation = 'repeatable read '",
+        "SET default_transaction_isolation = E'repeatable read\\n'",
+        "SELECT set_config('default_transaction_isolation', ' repeatable read', false)",
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "22023", "{sql}: {e:?}");
+    }
+    conn.execute("SET default_transaction_isolation = 'REPEATABLE READ'")
+        .unwrap();
+
+    for sql in [
+        "RESET transaction_isolation",
+        "SET transaction_isolation TO DEFAULT",
+        "SELECT set_config('transaction_isolation', NULL, false)",
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "0A000", "{sql}: {e:?}");
+    }
+
+    // The only level that SET accepts is the default, so move the core default by hand to see
+    // that RESET and DEFAULT put it back.
+    for reset in [
+        "RESET default_transaction_isolation",
+        "SET default_transaction_isolation TO DEFAULT",
+        "RESET ALL",
+    ] {
+        conn.inner()
+            .set_default_transaction_isolation(turso_core::IsolationLevel::Serializable);
+        assert_eq!(show("SHOW default_transaction_isolation"), "serializable");
+        conn.execute(reset).unwrap();
+        assert_eq!(
+            show("SHOW default_transaction_isolation"),
+            "repeatable read",
+            "{reset}"
+        );
+    }
+
+    // SET LOCAL is accepted and ends with the transaction.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("SET LOCAL default_transaction_isolation = 'repeatable read'")
+        .unwrap();
+    assert_eq!(show("SHOW transaction_isolation"), "repeatable read");
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        show("SHOW default_transaction_isolation"),
+        "repeatable read"
+    );
+
+    // A statement outside a transaction block reports the default level, also while it reads a
+    // table.
+    conn.execute("CREATE TABLE iso_t(a int)").unwrap();
+    conn.execute("INSERT INTO iso_t VALUES (1)").unwrap();
+    assert_eq!(
+        show("SELECT current_setting('transaction_isolation') FROM iso_t"),
+        "repeatable read"
+    );
+
+    // DDL makes the transaction the only writer, but it keeps its level.
+    conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        .unwrap();
+    conn.execute("CREATE TABLE ddl_in_tx(x int)").unwrap();
+    assert_eq!(show("SHOW transaction_isolation"), "repeatable read");
+    conn.execute("ROLLBACK").unwrap();
+}
