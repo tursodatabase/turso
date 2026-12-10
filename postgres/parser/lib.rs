@@ -167,6 +167,43 @@ pub fn parse(sql: &str) -> Result<ParseResult, ParseError> {
     pg_query::parse(sql, pg_query::ParserOptions::DEFAULT).map_err(parse_error)
 }
 
+/// A copy of `tree`, a part of a parse tree, made by encoding it and decoding
+/// the result. The derived `Clone` of a parse tree recurses one time for each
+/// level of the tree, with large frames in a debug build, and it does not
+/// check the stack. The vendored prost checks the stack at each level when it
+/// decodes. Thus a tree that is too deep for the stack that is left gives
+/// SQLSTATE 54001, and does not overflow the stack.
+pub(crate) fn copy_parse_tree<T: prost::Message + Default>(tree: &T) -> Result<T, ParseError> {
+    T::decode(tree.encode_to_vec().as_slice()).map_err(|error| {
+        let error = pg_query::Error::Decode(error);
+        if is_stack_depth_error(&error) {
+            stack_depth_limit_exceeded()
+        } else {
+            ParseError::internal_error(format!("cannot copy a parse tree: {error}"))
+        }
+    })
+}
+
+/// The SQL text that pg_query prints for `statement`. `NodeEnum::deparse`
+/// clones the statement, and `Clone` does not check the stack (see
+/// [copy_parse_tree]). This function deparses the statement it is given.
+pub(crate) fn deparse_statement(statement: NodeEnum) -> Result<String, pg_query::Error> {
+    pg_query::deparse(
+        &pg_query::protobuf::ParseResult {
+            // libpg_query does not read the version when it deparses.
+            version: 0,
+            stmts: vec![pg_query::protobuf::RawStmt {
+                stmt: Some(Box::new(pg_query::protobuf::Node {
+                    node: Some(statement),
+                })),
+                stmt_location: 0,
+                stmt_len: 0,
+            }],
+        },
+        pg_query::DeparseOptions::default(),
+    )
+}
+
 /// Parses a CREATE TABLE or ALTER TABLE statement, but does not truncate the
 /// engine names of its relations. The statement is the stored text of a table,
 /// or a statement with foreign keys that name their tables by engine name.

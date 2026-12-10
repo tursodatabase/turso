@@ -10852,9 +10852,8 @@ fn create_schema_elements(
     let mut elements = elements
         .iter()
         .map(|element| {
-            let mut element = element
+            let mut element = crate::copy_parse_tree(element)?
                 .node
-                .clone()
                 .expect("CREATE SCHEMA elements are statements");
             let (order, relation) = match &mut element {
                 NodeEnum::CreateSeqStmt(stmt) => (0, stmt.sequence.as_mut()),
@@ -10875,8 +10874,7 @@ fn create_schema_elements(
                         )));
                 }
             }
-            let sql = element
-                .deparse(pg_query::DeparseOptions::default())
+            let sql = crate::deparse_statement(element)
                 .map_err(|e| ParseError::sqlstate(ERRCODE_FEATURE_NOT_SUPPORTED, e.to_string()))?;
             Ok((order, sql))
         })
