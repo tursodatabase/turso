@@ -165,7 +165,7 @@ theorem e_rb01 (s : Sys) (r ls : Nat) (hm : s.maxFrame = 1#u64) (hn : s.nbackfil
 theorem reader0_backfill_reachable_holds : TursoProtocols.Props.Reader0BackfillReachable := by
   refine ⟨[[tx1]], 1, 0, 1, [1], ?s, 0, 1, 1, by simp [GoodScripts, tx1, ids], ?h, ?a, ?p⟩
   case h =>
-    refine .head (step0 _ (e_begin _ 0 tx1 rfl) rfl) ?_
+    refine .head (step0 _ (e_begin _ 0 tx1 rfl rfl) rfl) ?_
     refine .head (step0 _ (e_c1 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c2 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c3 _ 0 tx1) rfl) ?_

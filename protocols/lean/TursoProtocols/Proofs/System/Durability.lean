@@ -452,6 +452,29 @@ theorem rollbackTx_eq (s : Sys) (i : Nat) (msg : String) : rollbackTx s i msg =
     simp [rollbackTx, wal_rollback.plan]
   rw [h, rollbackCache_eq s s.maxFrame.val]
 
+/-- `rollbackSavepoint` changes only the connections and the frame cache. -/
+theorem rollbackSavepoint_frame (s : Sys) (i : Nat) (tx : Tx) (sv : Std.U64 × Std.U32) :
+    ∃ cs ca ch, (rollbackSavepoint s i tx sv).2 = { s with conns := cs, cache := ca, cacheHw := ch } := by
+  unfold rollbackSavepoint
+  split
+  · exact ⟨s.conns, s.cache, s.cacheHw, rfl⟩
+  · split
+    · rw [rollbackCache_eq]; exact ⟨_, _, _, rfl⟩
+    · exact ⟨s.conns, s.cache, s.cacheHw, rfl⟩
+
+@[simp] theorem rollbackSavepoint_rdrs (s : Sys) (i tx sv) : (rollbackSavepoint s i tx sv).2.rdrs = s.rdrs := by
+  obtain ⟨_, _, _, e⟩ := rollbackSavepoint_frame s i tx sv; rw [e]
+
+@[simp] theorem rollbackSavepoint_dbDur (s : Sys) (i tx sv) : (rollbackSavepoint s i tx sv).2.dbDur = s.dbDur := by
+  obtain ⟨_, _, _, e⟩ := rollbackSavepoint_frame s i tx sv; rw [e]
+
+@[simp] theorem rollbackSavepoint_dbVol (s : Sys) (i tx sv) : (rollbackSavepoint s i tx sv).2.dbVol = s.dbVol := by
+  obtain ⟨_, _, _, e⟩ := rollbackSavepoint_frame s i tx sv; rw [e]
+
+@[simp] theorem rollbackSavepoint_nbackfill (s : Sys) (i tx sv) :
+    (rollbackSavepoint s i tx sv).2.nbackfill = s.nbackfill := by
+  obtain ⟨_, _, _, e⟩ := rollbackSavepoint_frame s i tx sv; rw [e]
+
 /-- The frames that a `WriteFrames` effect adds to the cache change only the cache. -/
 theorem cacheFold_eq (pages : List Nat) (a : Nat) (l : List Nat) (s : Sys) :
     ∃ c h, l.foldl (fun s j => cacheFrame s (pages.getD j 0) (a + j)) s =

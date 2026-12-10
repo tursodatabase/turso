@@ -56,7 +56,7 @@ theorem coreStep_rdrs (o : Opts) (s : Sys) (i tx sp c) : (coreStep o s i tx sp c
     split <;> first
       | rfl
       | (rename_i heq; simp only [MatchResult.ok.injEq, Prod.mk.injEq] at heq
-         obtain ⟨-, -, rfl⟩ := heq; (repeat' split) <;> simp only [Sys.updConn, effect_rdrs, h, rollbackTx_eq])
+         obtain ⟨-, -, rfl⟩ := heq; (repeat' split) <;> simp only [Sys.updConn, effect_rdrs, h, rollbackTx_eq, rollbackSavepoint_rdrs])
   | vis _ _ => simp only [Result.match.vis]
   | div => simp only [Result.match.div]
 
@@ -317,7 +317,7 @@ theorem coreStep_db (o : Opts) (s : Sys) (i tx sp c) :
     split <;> first
       | rfl
       | (rename_i heq; simp only [MatchResult.ok.injEq, Prod.mk.injEq] at heq
-         obtain ⟨-, -, rfl⟩ := heq; (repeat' split) <;> simp only [Sys.updConn, effect_db, h, rollbackTx_eq])
+         obtain ⟨-, -, rfl⟩ := heq; (repeat' split) <;> simp only [Sys.updConn, effect_db, h, rollbackTx_eq, rollbackSavepoint_dbDur, rollbackSavepoint_dbVol])
   | vis _ _ => simp only [Result.match.vis]
   | div => simp only [Result.match.div]
 

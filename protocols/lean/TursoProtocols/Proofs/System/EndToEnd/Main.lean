@@ -73,15 +73,15 @@ theorem G_crs {sc z} {s : Sys} {B g P} {u : Bool} {mf nb : U64} {res} {k : CkSh}
   have hh := crs_held hk
   have hc := crs_marks hk
   obtain ⟨m, nb, wr, cl, cw, mk, sl, sr, ca, ch, gn⟩ := k
-  obtain ⟨h1, h2, -, h4, h5, h6, h7, -⟩ := hk
-  simp only [Sys.ck] at h1 h2 h4 h5 h6 h7 hR hh hc
-  subst h1 h2 h4 h5 h6
+  obtain ⟨h1, h2, -, h4, h5, h6, h7, -, -, -, hgn⟩ := hk
+  simp only [Sys.ck] at h1 h2 h4 h5 h6 h7 hR hh hc hgn
+  subst h1 h2 h4 h5 h6 hgn
   have hML : mk.length = s.marks.length := by
     rcases h7 with rfl | ⟨i, -, -, -, -, rfl⟩
     · rfl
     · exact List.length_set
   have hT : ∀ x, TgtLe s x →
-      TgtLe { s.setCk ⟨s.maxFrame, s.nbackfill, wr, s.ckptLock, s.ckW, mk, s.slotW, sr, ca, ch, gn⟩ with rdrs := rd } x := by
+      TgtLe { s.setCk ⟨s.maxFrame, s.nbackfill, wr, s.ckptLock, s.ckW, mk, s.slotW, sr, ca, ch, s.gen⟩ with rdrs := rd } x := by
     intro x ⟨hx1, hx2⟩
     refine ⟨hx1, fun n a b hn => ?_⟩
     show x ≤ (mk.getD n _).val
@@ -298,7 +298,8 @@ theorem step_keeps_gh {sc : List (List Tx)} {z : List Nat} (hgd : GoodScripts sc
         refine ⟨B, g, P, .inl ⟨rfl, List.prefix_refl _⟩, ?_⟩
         show G sc z (beginTx s i tx) B g P
         unfold beginTx
-        exact G_begin hG hi hjob hscr hwn hck rfl rfl rfl
+        dsimp only
+        exact G_begin hG hi hjob hscr hwn hck rfl rfl rfl rfl
     · by_cases hc : s.ckpts > 0
       · simp only [hc, ite_true] at hx
         obtain ⟨m, hm, rfl⟩ := List.mem_map.1 hx

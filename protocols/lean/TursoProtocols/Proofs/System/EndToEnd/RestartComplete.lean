@@ -245,7 +245,7 @@ theorem effect_eq (s : Sys) (i tx sp c e) :
   unfold effect
   cases e with
   | WriteFrames r _ =>
-    have := wf_frame_eq s r.first.bv.toNat (if sp then tx.spill else tx.pages) tx.id (!sp)
+    have := wf_frame_eq s r.first.bv.toNat (if sp then (if (s.conn i).svp.isSome then tx.undone else tx.spill) else tx.pages) tx.id (!sp)
     dsimp only
     split <;> simp_all [Sys.updConn]
   | SyncWal =>
@@ -263,7 +263,7 @@ theorem coreStep_nb (s : Sys) (i tx sp c) : (coreStep gateOpts s i tx sp c).2.nb
   · rename_i h; have := step_once_nb (Result.match.isOk.1 h)
     rw [(effect_eq _ _ _ _ _ _).2]; simpa using this
   · rename_i h; have := step_once_nb (Result.match.isOk.1 h)
-    split <;> (try split) <;> (try rw [rollbackTx_eq]) <;> simpa [Sys.updConn] using this
+    (repeat' split) <;> (try rw [rollbackTx_eq]) <;> simpa [Sys.updConn, rollbackSavepoint_nbackfill] using this
   · rename_i h; have := step_once_nb (Result.match.isOk.1 h); (try rw [rollbackTx_eq]); simpa [Sys.updConn] using this
   · rfl
 
