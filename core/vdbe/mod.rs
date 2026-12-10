@@ -1211,8 +1211,9 @@ pub struct ProgramState {
     /// connection's mv_tx — registers are wiped on reset, but the
     /// orphaned inner would otherwise linger in `mv_store.txs` and
     /// pollute the connection's mv_tx slot, breaking subsequent
-    /// commits with phantom dependencies.
-    pub sequence_inner_tx_pending: Option<SequenceInnerTxState>,
+    /// commits with phantom dependencies. Boxed, because only a sequence
+    /// operation that runs an inner transaction sets it.
+    pub sequence_inner_tx_pending: Option<Box<SequenceInnerTxState>>,
     /// Consecutive conflict-retry count for the in-progress sequence
     /// inner-tx wrap. Incremented on each `WriteWriteConflict` /
     /// `BusySnapshot` from `SequenceCommitInnerTx`; reset on the next
@@ -1245,7 +1246,8 @@ pub struct ProgramState {
     view_delta_state: ViewDeltaApplyState,
     /// Parked state for Insn::PopulateMaterializedViews: the population
     /// statement currently being stepped, re-entrant across I/O yields.
-    pub(crate) populate_matviews_state: Option<PopulateMatViewsState>,
+    /// Boxed, because only that instruction uses it.
+    pub(crate) populate_matviews_state: Option<Box<PopulateMatViewsState>>,
     /// Marker which tells about auto transaction cleanup necessary for that connection in case of reset
     /// This is used when statement in auto-commit mode reseted after previous uncomplete execution - in which case we may need to rollback transaction started on previous attempt
     pub(crate) auto_txn_cleanup: TxnCleanup,
@@ -1281,8 +1283,9 @@ pub struct ProgramState {
     /// transaction rolls back, the connection's CDC state remains unchanged.
     ///
     /// capture_data_changes has type `Option<CaptureDataChangesInfo>` (off mode is None)
-    /// so, for pending_cdc_info we wrap it in one more Option<...> layer to represent if mode changed during program execution
-    pub(crate) pending_cdc_info: Option<Option<CaptureDataChangesInfo>>,
+    /// so, for pending_cdc_info we wrap it in one more Option<...> layer to represent if mode changed during program execution.
+    /// The inner value is boxed, because only a change of the CDC mode sets it.
+    pub(crate) pending_cdc_info: Option<Box<Option<CaptureDataChangesInfo>>>,
     /// Cached subprogram Statements keyed by the PC of the Program instruction.
     /// Avoids re-allocating ProgramState on each trigger/FK-action fire.
     pub(crate) subprogram_stmt_cache: FxHashMap<usize, crate::alloc::DynBox<Statement>>,
@@ -3355,7 +3358,7 @@ impl Program {
         execute::index_method_on_transaction_committed_all(state, connection);
         // Apply deferred CDC state and reset CDC txn ID after successful commit
         if let Some(cdc_info) = state.pending_cdc_info.take() {
-            connection.set_capture_data_changes_info(cdc_info);
+            connection.set_capture_data_changes_info(*cdc_info);
         }
         connection.set_cdc_transaction_id(-1);
         Ok(IOResult::Done(()))
