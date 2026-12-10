@@ -604,6 +604,7 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             (10, Box::new(IntegrityCheckWorkload)),
             (15, Box::new(ScanSimWriteWorkload)),
             (8, Box::new(ScanSimCompareWorkload)),
+            (40, Box::new(HotRowWriteWorkload)),
         ];
         let w = match swarm {
             Some(swarm) => {
