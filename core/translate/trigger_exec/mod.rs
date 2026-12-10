@@ -1,4 +1,4 @@
-use crate::alloc::StatementAllocationSite;
+use crate::alloc::{DynBox, StatementAllocationSite};
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::{BTreeTable, Column, Trigger};
@@ -401,6 +401,11 @@ fn rewrite_trigger_expr_single_for_subprogram(
 
 /// Execute trigger commands by compiling them as a subprogram and emitting Program instruction
 /// Returns true if there are triggers that will fire.
+///
+/// The compilation of nested triggers recurses one time for each level
+/// through this function, so its frame keeps only what the recursion needs.
+/// [begin_trigger_subprogram] and [end_trigger_subprogram] do the work before
+/// and after the body, in frames of their own.
 #[turso_macros::trace_stack(detail = trigger_event_kind(&trigger.event))]
 fn execute_trigger_commands(
     program: &mut ProgramBuilder,
@@ -411,16 +416,6 @@ fn execute_trigger_commands(
     namespace: NamespaceRef,
     ignore_jump_target: BranchOffset,
 ) -> Result<bool> {
-    struct TriggerCompilationGuard {
-        connection: Arc<crate::Connection>,
-    }
-
-    impl Drop for TriggerCompilationGuard {
-        fn drop(&mut self) {
-            self.connection.compiling_triggers.pop();
-        }
-    }
-
     if connection.compiling_triggers.contains(trigger) {
         // Do not recursively compile the same trigger
         tracing::debug!("Trigger is already compiling: {}", trigger.name);
@@ -429,8 +424,86 @@ fn execute_trigger_commands(
     let Some(depth) = program.nested_subprogram_depth() else {
         return Ok(true);
     };
+    let mut subprogram = begin_trigger_subprogram(
+        program, resolver, trigger, ctx, connection, namespace, depth,
+    )?;
+    // `resolver` is reborrowed as `&mut Resolver` on every trigger command
+    // below (`translate_inner` needs it), so the scope closure takes
+    // `resolver` as a parameter rather than capturing the outer binding -
+    // see `Resolver::with_database_scope_mut`.
+    let TriggerSubprogram {
+        ctx: subprogram_ctx,
+        builder,
+        namespace: trigger_namespace,
+        ..
+    } = &mut *subprogram;
+    let body_may_abort =
+        resolver.with_trigger_scope(*trigger_namespace, trigger.name.clone(), |resolver| {
+            let dialect = resolver.catalog.dialect.clone();
+            let mut body = TriggerBody::new(builder, resolver, subprogram_ctx, connection);
+            for command in trigger.commands.iter() {
+                if let Some((column, value)) = trigger_assignment(command, dialect.as_ref()) {
+                    let column = body.column(&column)?;
+                    body.write_new(column, value)?;
+                    continue;
+                }
+                body.run(trigger_cmd_to_stmt(command, subprogram_ctx))?;
+            }
+            Ok(body.finish())
+        })?;
+    end_trigger_subprogram(
+        subprogram,
+        program,
+        resolver,
+        connection,
+        body_may_abort,
+        ignore_jump_target,
+    )?;
+    Ok(true)
+}
+
+/// A trigger subprogram while core compiles it. [begin_trigger_subprogram]
+/// returns it in a [Box], so that the frame of [execute_trigger_commands]
+/// keeps only a pointer to it.
+struct TriggerSubprogram<'a> {
+    /// Takes the trigger out of the triggers that the connection compiles,
+    /// when the subprogram is done.
+    _compiling: TriggerCompilationGuard,
+    ctx: TriggerSubprogramContext<'a>,
+    builder: DynBox<ProgramBuilder>,
+    /// The namespace in which the body finds its tables.
+    namespace: NamespaceRef,
+}
+
+/// Takes a trigger out of the triggers that a connection compiles, when the
+/// compilation of the trigger ends.
+struct TriggerCompilationGuard {
+    connection: Arc<crate::Connection>,
+}
+
+impl Drop for TriggerCompilationGuard {
+    fn drop(&mut self) {
+        self.connection.compiling_triggers.pop();
+    }
+}
+
+/// Starts the subprogram of `trigger`: the parameters for NEW and OLD, and a
+/// builder that the prologue of the subprogram is in.
+///
+/// This function is not inlined, so that its values are not in the stack
+/// frame of [execute_trigger_commands].
+#[inline(never)]
+fn begin_trigger_subprogram<'a>(
+    program: &ProgramBuilder,
+    resolver: &Resolver,
+    trigger: &Arc<Trigger>,
+    ctx: &'a TriggerContext,
+    connection: &Arc<crate::Connection>,
+    namespace: NamespaceRef,
+    depth: usize,
+) -> Result<Box<TriggerSubprogram<'a>>> {
     connection.compiling_triggers.push(trigger.clone());
-    let _trigger_compilation_guard = TriggerCompilationGuard {
+    let compiling = TriggerCompilationGuard {
         connection: connection.clone(),
     };
 
@@ -460,7 +533,7 @@ fn execute_trigger_commands(
     // The compilation of nested triggers recurses one time for each level, so
     // new_program_builder makes the large builder in its own stack frame, and
     // not in the frame of this function.
-    let mut subprogram_builder = new_program_builder(
+    let mut builder = new_program_builder(
         connection,
         StatementAllocationSite::TriggerProgramBuilder,
         || {
@@ -478,53 +551,56 @@ fn execute_trigger_commands(
     // If we have an override_conflict (e.g. from UPSERT DO UPDATE context),
     // propagate it to the subprogram so that nested trigger firing will also use it.
     if let Some(override_conflict) = ctx.override_conflict {
-        subprogram_builder.set_trigger_conflict_override(override_conflict);
+        builder.set_trigger_conflict_override(override_conflict);
     }
     // Restrict table resolution to the trigger's database during subprogram compilation.
     // Temp triggers live in TEMP_DB_ID, regardless of which database the target table is in.
-    let trigger_namespace = if trigger.temporary {
+    let namespace = if trigger.temporary {
         NamespaceRef::root_of(crate::TEMP_DB_ID)
     } else {
         namespace
     };
-    // `resolver` is reborrowed as `&mut Resolver` on every trigger command
-    // below (`translate_inner` needs it), so the scope closure takes
-    // `resolver` as a parameter rather than capturing the outer binding -
-    // see `Resolver::with_database_scope_mut`.
-    subprogram_builder.prologue();
-    let body_may_abort =
-        resolver.with_trigger_scope(trigger_namespace, trigger.name.clone(), |resolver| {
-            let dialect = resolver.catalog.dialect.clone();
-            let mut body = TriggerBody::new(
-                &mut subprogram_builder,
-                resolver,
-                &subprogram_ctx,
-                connection,
-            );
-            for command in trigger.commands.iter() {
-                if let Some((column, value)) = trigger_assignment(command, dialect.as_ref()) {
-                    let column = body.column(&column)?;
-                    body.write_new(column, value)?;
-                    continue;
-                }
-                body.run(trigger_cmd_to_stmt(command, &subprogram_ctx))?;
-            }
-            Ok(body.finish())
-        })?;
-    subprogram_builder.epilogue(resolver.schema());
+    builder.prologue();
+    Ok(Box::new(TriggerSubprogram {
+        _compiling: compiling,
+        ctx: subprogram_ctx,
+        builder,
+        namespace,
+    }))
+}
+
+/// Ends the subprogram of a trigger, builds it, and emits the Program
+/// instruction that runs it.
+///
+/// This function is not inlined, so that its values are not in the stack
+/// frame of [execute_trigger_commands].
+#[inline(never)]
+fn end_trigger_subprogram(
+    subprogram: Box<TriggerSubprogram>,
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<crate::Connection>,
+    body_may_abort: bool,
+    ignore_jump_target: BranchOffset,
+) -> Result<()> {
+    let TriggerSubprogram {
+        _compiling,
+        ctx,
+        mut builder,
+        namespace: _,
+    } = *subprogram;
+    builder.epilogue(resolver.schema());
     if body_may_abort {
         program.mark_may_abort();
     }
-    let built_subprogram =
-        build_program(subprogram_builder, connection, true, "trigger subprogram")?;
+    let built_subprogram = build_program(builder, connection, true, "trigger subprogram")?;
     emit_trigger_program_call(
         program,
         resolver,
-        &subprogram_ctx,
+        &ctx,
         built_subprogram,
         ignore_jump_target,
-    )?;
-    Ok(true)
+    )
 }
 
 /// The columns of `table` that the commands of `triggers` assign to NEW.

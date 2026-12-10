@@ -73,21 +73,41 @@ impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
     /// the rows that the body changes.
     #[turso_macros::spec(requires: is_body_statement(&statement))]
     pub(crate) fn run(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
-        rewrite_row_references(&mut statement, self.ctx)?;
-        let is_select = matches!(*statement, ast::Stmt::Select(_));
-        // The translation of an INSERT, UPDATE or DELETE sets the flag from
-        // its own analysis, or keeps this conservative value. A SELECT does
-        // not set it: it can abort only through the function calls and
-        // RAISE(ABORT) expressions that the builder records itself.
-        self.program.set_may_abort(!is_select);
-        translate_inner(
+        // The compilation of nested triggers recurses through this function,
+        // so the work before and after translate_inner is in helpers that
+        // are not inlined, and their values are not in this frame.
+        let is_select = self.before_statement(&mut statement)?;
+        let translated = translate_inner(
             statement,
             self.resolver,
             self.program,
             self.connection,
             "trigger subprogram",
             &BindScope::default(),
-        )?;
+        );
+        self.after_statement(translated, is_select)
+    }
+
+    /// Rewrites NEW and OLD in `statement`, and prepares the flag that says
+    /// whether the statement can abort. Returns whether it is a SELECT.
+    #[inline(never)]
+    fn before_statement(&mut self, statement: &mut ast::Stmt) -> Result<bool> {
+        rewrite_row_references(statement, self.ctx)?;
+        let is_select = matches!(statement, ast::Stmt::Select(_));
+        // The translation of an INSERT, UPDATE or DELETE sets the flag from
+        // its own analysis, or keeps this conservative value. A SELECT does
+        // not set it: it can abort only through the function calls and
+        // RAISE(ABORT) expressions that the builder records itself.
+        self.program.set_may_abort(!is_select);
+        Ok(is_select)
+    }
+
+    /// Records whether the statement that `translated` compiled can abort,
+    /// and resets the count of changed rows after an INSERT, UPDATE or
+    /// DELETE.
+    #[inline(never)]
+    fn after_statement(&mut self, translated: Result<()>, is_select: bool) -> Result<()> {
+        translated?;
         self.may_abort |= self.program.may_abort();
         if !is_select {
             self.program.emit_insn(Insn::ResetCount);
@@ -215,11 +235,6 @@ fn is_body_statement(statement: &ast::Stmt) -> bool {
 
 /// Rewrites the references to NEW and OLD in `statement` into parameters of
 /// the subprogram, in the order in which the subprogram first reads them.
-///
-/// This function is not inlined, so that its values are not in the stack
-/// frame of [TriggerBody::run], which is on the recursive path of nested
-/// programs (see [crate::translate::translate_inner]).
-#[inline(never)]
 fn rewrite_row_references(statement: &mut ast::Stmt, ctx: &TriggerSubprogramContext) -> Result<()> {
     // The parts of a statement that this function does not rewrite cannot
     // read NEW or OLD: the spec of [TriggerBody::run] refuses WITH and
