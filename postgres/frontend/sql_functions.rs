@@ -1006,10 +1006,11 @@ impl Definition {
             return_type,
             volatility,
             source,
-            mut body,
+            body,
             hints,
             catalog_qualified_calls: _,
         } = parsed;
+        let mut body = without_second_cast(body);
         // The body reads a parameter as its argument cast to the type of
         // the parameter.
         // FIXME(pg-catalog): The cast is where the body reads the parameter, so an argument for a parameter that the body does not read is not checked against the type of the parameter: `f('abc')` for an int parameter that the body does not read gives no error. An expression tree that carries PostgreSQL types would check each argument against pg_proc.proargtypes, as PostgreSQL does when it analyzes the call.
@@ -1096,5 +1097,79 @@ impl Definition {
         let input = select.to_string();
         conn.prepare_translated_stmt(select, &input)?;
         Ok(())
+    }
+}
+
+/// `body`, the expression that a function body selects cast to the return
+/// type, with one cast where the expression is already a cast to the return
+/// type, as `SELECT x::int` is for a function that returns `int`.
+fn without_second_cast(body: ast::Expr) -> ast::Expr {
+    let ast::Expr::Cast {
+        expr: value,
+        type_name: Some(return_type),
+    } = body
+    else {
+        unreachable!("translate_function_body casts the body to the return type");
+    };
+    match *value {
+        ast::Expr::Cast {
+            type_name: Some(ref type_name),
+            ..
+        } if *type_name == return_type => *value,
+        value => ast::Expr::Cast {
+            expr: Box::new(value),
+            type_name: Some(return_type),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The body of the function that `sql` defines, as the engine compiles
+    /// it in place of a call.
+    fn inlined_body(sql: &str) -> String {
+        let (_, parsed) = parse_sql_function_definition(sql).unwrap();
+        Definition::new(parsed).unwrap().body.to_string()
+    }
+
+    #[test]
+    fn a_body_that_is_a_cast_to_the_return_type_is_cast_once() {
+        assert_eq!(
+            inlined_body("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1::int'"),
+            "CAST (1 AS int4)"
+        );
+        // The cast names the return type with another name.
+        assert_eq!(
+            inlined_body("CREATE FUNCTION f() RETURNS integer LANGUAGE sql AS 'SELECT 1::int4'"),
+            "CAST (1 AS int4)"
+        );
+        assert_eq!(
+            inlined_body(
+                "CREATE FUNCTION f(x int) RETURNS bigint LANGUAGE sql AS 'SELECT x::int8'"
+            ),
+            "CAST (CAST (?1 AS int4) AS bigint)"
+        );
+    }
+
+    #[test]
+    fn a_body_of_another_type_is_cast_to_the_return_type() {
+        assert_eq!(
+            inlined_body("CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'"),
+            "CAST (1 AS int4)"
+        );
+        assert_eq!(
+            inlined_body("CREATE FUNCTION f() RETURNS bigint LANGUAGE sql AS 'SELECT 1::int'"),
+            "CAST (CAST (1 AS int4) AS bigint)"
+        );
+        // A cast with a type modifier is to another type than the return
+        // type, whose modifier PostgreSQL ignores.
+        assert_eq!(
+            inlined_body(
+                "CREATE FUNCTION f() RETURNS varchar LANGUAGE sql AS 'SELECT ''abc''::varchar(2)'"
+            ),
+            "CAST (CAST ('abc' AS varchar (2)) AS varchar)"
+        );
     }
 }

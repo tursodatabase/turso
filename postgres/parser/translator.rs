@@ -5338,6 +5338,9 @@ impl PostgreSQLTranslator {
 
     /// The expression that a call of a function with the body `source`
     /// computes: the one expression the body selects, cast to `return_type`.
+    /// The cast is there also when the expression is a cast to
+    /// `return_type`. The frontend then removes it: it compares the
+    /// translated types, where each type has one name.
     fn translate_function_body(
         &self,
         source: &str,
@@ -5384,15 +5387,6 @@ impl PostgreSQLTranslator {
             return Err(unsupported());
         };
         let value = target.val.as_deref().ok_or_else(unsupported)?;
-        // A body that already ends in a cast to the return type needs no
-        // second one.
-        let is_cast_to_return_type = matches!(
-            &value.node,
-            Some(Node::TypeCast(cast)) if cast.type_name.as_ref() == Some(return_type)
-        );
-        if is_cast_to_return_type {
-            return self.translate_expr(value);
-        }
         // FIXME(pg-catalog): The body is cast to the return type with an explicit cast, so a body of another type is accepted: `RETURNS int AS 'SELECT ''abc''::text'` is created, and a call fails when the text is not a number. PostgreSQL's check_sql_fn_retval accepts the body only when its type is the return type or has an implicit or assignment cast to it (pg_cast.castcontext 'i' or 'a'), and fails with 42P13 "return type mismatch" otherwise; there is no such cast from text to integer. An expression tree that carries PostgreSQL types, with the casts of pg_cast, replaces the explicit cast.
         self.translate_expr(&pg_query::protobuf::Node {
             node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
