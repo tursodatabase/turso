@@ -27,6 +27,8 @@ structure CacheOk (s : Sys) : Prop where
     c.phase = .PublishCommit → s.cacheHw = lmx s w
   rel : ∀ w tx sp c b, s.writer = some w → (s.conn w).job = .core tx sp c b →
     c.phase = .ReleaseLocks → s.cacheHw = mf s
+  app : ∀ w tx c b, s.writer = some w → (s.conn w).job = .core tx true c b →
+    (c.phase = .AwaitMarkSpilled ∨ c.phase = .Done .Appended) → s.cacheHw = lmx s w
 
 theorem CacheOk_init (sc : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat) :
     CacheOk (init sc pages errs ckpts reads) where
@@ -36,6 +38,7 @@ theorem CacheOk_init (sc : List (List Tx)) (pages errs ckpts : Nat) (reads : Lis
   none := fun _ => rfl
   pub := by intro w _ _ _ _ h; cases h
   rel := by intro w _ _ _ _ h; cases h
+  app := by intro w _ _ _ h; cases h
 
 /-- A step that keeps the WAL pages, the frame cache, the max frame, the writer,
 and the end of the frames of the writer keeps `CacheOk`. A writer job in phase
@@ -47,7 +50,8 @@ theorem CacheOk.congr {s s' : Sys} (h : CacheOk s) (hw : s'.wal.map (·.page) = 
     (hj : ∀ w, s.writer = some w → wtop (s'.conn w) = wtop (s.conn w) ∧
       (s'.conn w).localMax = (s.conn w).localMax ∧
       ∀ tx sp c b, (s'.conn w).job = .core tx sp c b →
-        (c.phase = .PublishCommit ∨ c.phase = .ReleaseLocks) →
+        (c.phase = .PublishCommit ∨ c.phase = .ReleaseLocks ∨ c.phase = .AwaitMarkSpilled ∨
+          c.phase = .Done .Appended) →
         ∃ c' b', (s.conn w).job = .core tx sp c' b' ∧ c'.phase = c.phase) :
     CacheOk s' where
   eq := by rw [hc, hh, hw]; exact h.eq
@@ -61,8 +65,12 @@ theorem CacheOk.congr {s s' : Sys} (h : CacheOk s) (hw : s'.wal.map (·.page) = 
     rw [hh, lmx, (hj w hw').2.1]; exact h.pub w tx sp c' b' hw' hj' (hp'.trans hp)
   rel := by
     intro w tx sp c b hw' hjb hp; rw [hwr] at hw'
-    obtain ⟨c', b', hj', hp'⟩ := (hj w hw').2.2 tx sp c b hjb (.inr hp)
+    obtain ⟨c', b', hj', hp'⟩ := (hj w hw').2.2 tx sp c b hjb (.inr (.inl hp))
     simp only [mf, hm, hh]; exact h.rel w tx sp c' b' hw' hj' (hp'.trans hp)
+  app := by
+    intro w tx c b hw' hjb hp; rw [hwr] at hw'
+    obtain ⟨c', b', hj', hp'⟩ := (hj w hw').2.2 tx true c b hjb (.inr (.inr hp))
+    rw [hh, lmx, (hj w hw').2.1]; exact h.app w tx c' b' hw' hj' (hp' ▸ hp)
 
 theorem canon_succ (w : List Nat) (k : Nat) :
     canon w (k + 1) = canon w k ++ [(w.getD k 0, k + 1)] := by
