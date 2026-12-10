@@ -8061,8 +8061,10 @@ fn recursive_cte_error(cte: &pg_query::protobuf::CommonTableExpr) -> Option<Pars
     let pg_query::NodeEnum::SelectStmt(select) = query else {
         return None;
     };
-    if !refers_to_cte(query, &cte.ctename) {
-        return None;
+    match refers_to_cte(query, &cte.ctename) {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => return Some(error),
     }
     if select.op() != pg_query::protobuf::SetOperation::SetopUnion {
         return Some(ParseError::sqlstate(SQLSTATE_INVALID_RECURSION, format!(
@@ -8092,8 +8094,9 @@ fn recursive_cte_error(cte: &pg_query::protobuf::CommonTableExpr) -> Option<Pars
 /// Whether `query` names the CTE `cte_name` as an unqualified table, outside
 /// the part of `query` where a WITH inside it gives the name to a CTE of its
 /// own. A WITH RECURSIVE gives the name to all of its CTEs and its main query;
-/// a WITH gives it to the CTEs after that CTE and to its main query.
-fn refers_to_cte(query: &pg_query::NodeEnum, cte_name: &str) -> bool {
+/// a WITH gives it to the CTEs after that CTE and to its main query. An error
+/// when `query` is too deep to copy.
+fn refers_to_cte(query: &pg_query::NodeEnum, cte_name: &str) -> Result<bool, ParseError> {
     // A node is found again in a copy by its location in the query text.
     let references = |node: &pg_query::NodeEnum| -> Vec<i32> {
         node.nodes()
@@ -8128,14 +8131,16 @@ fn refers_to_cte(query: &pg_query::NodeEnum, cte_name: &str) -> bool {
             .flat_map(&references)
             .collect();
         shadowed.extend(
-            references(&pg_query::NodeEnum::SelectStmt(Box::new(select.clone())))
-                .into_iter()
-                .filter(|location| !outer.contains(location)),
+            references(&pg_query::NodeEnum::SelectStmt(Box::new(
+                crate::copy_parse_tree(select)?,
+            )))
+            .into_iter()
+            .filter(|location| !outer.contains(location)),
         );
     }
-    references(query)
+    Ok(references(query)
         .iter()
-        .any(|location| !shadowed.contains(location))
+        .any(|location| !shadowed.contains(location)))
 }
 
 /// The names that a FROM item, a join or a CTE gives to its rows. For a
