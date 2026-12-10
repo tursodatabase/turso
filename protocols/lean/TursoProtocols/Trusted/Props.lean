@@ -32,6 +32,12 @@ open Aeneas Aeneas.Std
 open turso_protocols
 open TursoProtocols.System
 
+/-- The frame of page `p` that the WAL gives for the range `lo..=hi`: the last
+frame of page `p` at or below frame `hi`, if it is not below frame `lo`. Frame
+`n + 1` is `s.wal[n]`. -/
+def TursoProtocols.System.walFind (s : Sys) (p lo hi : Nat) : Option Nat :=
+  ((((List.range hi).filter fun n => s.wal[n]?.map (·.page) == some p).getLast?).map (· + 1)).filter (lo ≤ ·)
+
 namespace TursoProtocols.Props
 
 /-- Durability: a crash at any reachable state recovers the database after a
@@ -381,6 +387,27 @@ property RollbackReachable
       GoodScripts scripts ∧ Reach scripts pages errs ckpts reads s ∧
       InS scripts t ∧ t.spill ≠ [] ∧ t.undo = true ∧ s.writer = none ∧
       ∃ (n : Nat) (h : n < s.wal.length), s.wal[n].val = t.id
+
+/-- The frame cache agrees with the WAL: for each page `p` and each range of
+frames that ends at or below `maxFrame`, `find_frame` gives the frame that the
+WAL gives. -/
+property CacheFindWal (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat)
+    (s : Sys) (p lo hi : Nat)
+  requires
+    GoodScripts scripts
+    Reach scripts pages errs ckpts reads s
+    hi ≤ s.maxFrame.val
+  ensures
+    cacheFind s p lo hi = walFind s p lo hi
+
+/-- A witness for `CacheFindWal`: a run reaches a state where frames 1 and 2
+are frames of one page at or below `maxFrame`, and `find_frame` gives frame 1
+for the range `1..=1` and frame 2 for the range `1..=2`. -/
+property CacheFindReachable
+  ensures
+    ∃ (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat) (s : Sys) (p : Nat),
+      GoodScripts scripts ∧ Reach scripts pages errs ckpts reads s ∧ 2 ≤ s.maxFrame.val ∧
+      cacheFind s p 1 1 = some 1 ∧ cacheFind s p 1 2 = some 2
 
 /-! ## The WAL commit core alone
 
