@@ -1354,7 +1354,7 @@ impl WriteSql for UnaryOperator {
             Self::BitwiseNot => s.punct("~"),
             Self::Negative => s.punct("-"),
             Self::Not => s.keyword("NOT"),
-            Self::Positive => s.punct("+"),
+            Self::Positive | Self::StripAffinity => s.punct("+"),
         }
     }
 }
@@ -2021,7 +2021,12 @@ impl WriteSql for ColumnConstraint {
                 s.keyword("DEFAULT")?;
                 let parses_without_parentheses = match expr.as_ref() {
                     Expr::Literal(_) | Expr::Id(_) | Expr::Parenthesized(_) => true,
-                    Expr::Unary(UnaryOperator::Positive | UnaryOperator::Negative, operand) => {
+                    Expr::Unary(
+                        UnaryOperator::Positive
+                        | UnaryOperator::Negative
+                        | UnaryOperator::StripAffinity,
+                        operand,
+                    ) => {
                         matches!(operand.as_ref(), Expr::Literal(_))
                     }
                     _ => false,

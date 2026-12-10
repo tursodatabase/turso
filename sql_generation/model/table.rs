@@ -354,7 +354,7 @@ impl SimValue {
                     .0
             }
             ast::UnaryOperator::Not => self.0.exec_boolean_not(),
-            ast::UnaryOperator::Positive => self.0.clone(),
+            ast::UnaryOperator::Positive | ast::UnaryOperator::StripAffinity => self.0.clone(),
         };
         Self(new_value)
     }
