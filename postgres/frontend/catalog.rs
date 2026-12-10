@@ -1201,7 +1201,11 @@ pub(crate) fn registered_type_oid(name: &str) -> Option<i64> {
 /// Every relation has one: the frontend refuses a database whose relations
 /// predate the catalog, so None means the schema and the catalog are out of
 /// step, and the caller serves 0 rather than inventing an oid.
-fn stored_relation_oid(schema: &Schema, namespace: NamespaceId, name: &str) -> Option<i64> {
+pub(crate) fn stored_relation_oid(
+    schema: &Schema,
+    namespace: NamespaceId,
+    name: &str,
+) -> Option<i64> {
     Some(
         crate::classes::class_catalog(schema)?
             .get_by_name(namespace, name)?
