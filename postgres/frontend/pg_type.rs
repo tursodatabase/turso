@@ -65,6 +65,7 @@ pub(crate) use length::{
 pub(crate) use macaddr::mac_address_text;
 pub(crate) use money::input_output::cash_out;
 pub(crate) use money::proc_functions::proc_function as money_proc_function;
+pub(crate) use money::StoredMoney;
 pub(crate) use name::name_input;
 pub(crate) use network::{inet_to_cidr, network_text};
 pub(crate) use network_functions::register_network_functions;

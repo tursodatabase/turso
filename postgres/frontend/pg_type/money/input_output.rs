@@ -159,6 +159,7 @@ pub(crate) fn cash_out(cents: Cash) -> String {
 }
 
 /// `cash_recv`: the amount in the binary format, eight bytes in network order.
+#[allow(dead_code)]
 pub(crate) fn cash_recv(message: &[u8]) -> Result<Cash> {
     let bytes: [u8; 8] = message.try_into().map_err(|_| {
         sqlstate_error(

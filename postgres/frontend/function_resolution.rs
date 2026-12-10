@@ -5,7 +5,9 @@ use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
 use crate::functions::undefined_function;
 use crate::operators::{engine_type_oid, operand_type_name};
 use crate::procs::{is_resolved, PROCS, UNIMPLEMENTED_SOURCES};
-use crate::resolve::{resolve_function, ArgCoercion, ArgType, PgCatalog, Resolution, ResolveError};
+use crate::resolve::{
+    resolve_aggregate, resolve_function, ArgCoercion, ArgType, PgCatalog, Resolution, ResolveError,
+};
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, FunctionChoice, OperandType};
 use turso_core::{LimboError, Result};
@@ -111,6 +113,56 @@ fn argument_type(name: &str, index: usize, argument: &OperandType) -> Result<Opt
         .map(|ty| ty.array_oid)
         .filter(|oid| *oid != 0)
         .map(ArgType::Known))
+}
+
+/// The choice of an aggregate that PostgreSQL picks by the types of its
+/// arguments, when `pg_aggregate` gives it a transition function that the
+/// frontend implements. The engine runs an aggregate used as a window function.
+/// `None` for any other call.
+pub(crate) fn choose_aggregate(
+    name: &str,
+    arguments: &[OperandType],
+    windowed: bool,
+) -> Result<Option<FunctionChoice>> {
+    let is_aggregate = turso_pg_catalog::PG_PROC
+        .iter()
+        .any(|row| row.proname == name && row.prokind == 'a');
+    if windowed || !is_aggregate {
+        return Ok(None);
+    }
+    let mut argument_types = Vec::with_capacity(arguments.len());
+    for (index, argument) in arguments.iter().enumerate() {
+        match argument_type(name, index, argument) {
+            Ok(Some(argument_type)) => argument_types.push(argument_type),
+            Ok(None) | Err(_) => return Ok(None),
+        }
+    }
+    let Some(oid) = resolve_aggregate(&PgCatalog, name, &argument_types) else {
+        return Ok(None);
+    };
+    let Some(aggregate) = crate::proc_functions::proc_aggregate(oid) else {
+        return Ok(None);
+    };
+    aggregate_choice(&aggregate).map(Some)
+}
+
+/// The choice of a call that was renamed to the function of a built-in
+/// aggregate, which gives the call the type that the aggregate returns.
+pub(crate) fn choose_renamed_aggregate(name: &str) -> Result<Option<FunctionChoice>> {
+    match crate::proc_functions::proc_aggregate_named(name) {
+        Some(aggregate) => aggregate_choice(&aggregate).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn aggregate_choice(aggregate: &crate::proc_functions::ProcAggregate) -> Result<FunctionChoice> {
+    let result = cast_type(aggregate.result)
+        .ok_or_else(|| not_supported("an aggregate that returns this type".to_string()))?;
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: Some(aggregate.name.clone()),
+        cast_args: vec![],
+        cast_result: Some(result),
+    }))
 }
 
 /// The type to cast an argument to, `None` for a type that has no name here.

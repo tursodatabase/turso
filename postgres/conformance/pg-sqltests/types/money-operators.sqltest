@@ -1,0 +1,1084 @@
+@database :memory:
+
+test comparison-operators {
+    SELECT '1'::money = '1.00'::money, '1'::money <> '2'::money, '1'::money < '2'::money, '2'::money <= '2'::money, '3'::money > '2'::money, '1'::money >= '2'::money;
+}
+expect {
+    t|t|t|t|t|f
+}
+
+test comparison-with-negative {
+    SELECT '-1'::money < '1'::money, '-5'::money < '-4'::money, '0'::money = '-0.00'::money;
+}
+expect {
+    t|t|t
+}
+
+test comparison-with-null {
+    SELECT '1'::money = NULL, NULL::money > '1'::money;
+}
+expect {
+    |
+}
+
+test comparison-with-string-literal {
+    SELECT '5'::money = '5', '5'::money > '$4.99', '$1,000' > '999'::money;
+}
+expect {
+    t|t|t
+}
+
+test comparison-with-bad-literal {
+    SELECT '5'::money = 'five';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "five"
+}
+
+test comparison-with-integer-is-refused {
+    SELECT '5'::money = 5;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: money = integer
+}
+
+test comparison-with-float-is-refused {
+    SELECT '5'::money = 5.0::float8;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: money = double precision
+}
+
+test comparison-with-numeric-is-refused {
+    SELECT '5'::money < 5.5;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: money < numeric
+}
+
+test addition {
+    SELECT '1.50'::money + '2.25'::money;
+}
+expect {
+    $3.75
+}
+
+test subtraction {
+    SELECT '1.50'::money - '2.25'::money;
+}
+expect {
+    -$0.75
+}
+
+test addition-of-negatives {
+    SELECT '-1.50'::money + '-2.25'::money, '-1.50'::money - '-2.25'::money;
+}
+expect {
+    -$3.75|$0.75
+}
+
+test addition-with-string-literal {
+    SELECT '1'::money + '2.50', '3' + '1'::money;
+}
+expect {
+    $3.50|$4.00
+}
+
+test addition-with-bad-literal {
+    SELECT '1'::money + 'x';
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type money: "x"
+}
+
+test addition-overflow {
+    SELECT '92233720368547758.07'::money + '0.01'::money;
+}
+@sqlstate 22003
+expect error {
+    money out of range
+}
+
+test subtraction-overflow {
+    SELECT '-92233720368547758.08'::money - '0.01'::money;
+}
+@sqlstate 22003
+expect error {
+    money out of range
+}
+
+test addition-with-null {
+    SELECT '1'::money + NULL, NULL + '1'::money;
+}
+expect {
+    |
+}
+
+test addition-of-an-integer-is-refused {
+    SELECT '1'::money + 1;
+}
+@sqlstate 42883
+expect error {}
+
+test addition-of-a-float-is-refused {
+    SELECT '1'::money + 1.5::float8;
+}
+@sqlstate 42883
+expect error {}
+
+test addition-of-a-numeric-is-refused {
+    SELECT '1'::money + 1.5;
+}
+@sqlstate 42883
+expect error {}
+
+test subtraction-of-an-integer-is-refused {
+    SELECT 1 - '1'::money;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: integer - money
+}
+
+test unary-minus-is-refused {
+    SELECT -'1'::money;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: - money
+}
+
+test unary-plus-is-refused {
+    SELECT +'1'::money;
+}
+@sqlstate 42883
+expect error {}
+
+test multiplication-by-int2 {
+    SELECT '1.25'::money * 3::int2, 3::int2 * '1.25'::money;
+}
+expect {
+    $3.75|$3.75
+}
+
+test multiplication-by-int4 {
+    SELECT '1.25'::money * 3, 3 * '1.25'::money, '1.25'::money * 3::int4;
+}
+expect {
+    $3.75|$3.75|$3.75
+}
+
+test multiplication-by-int8 {
+    SELECT '1.25'::money * 3::int8, 3::int8 * '1.25'::money;
+}
+expect {
+    $3.75|$3.75
+}
+
+test multiplication-by-negative {
+    SELECT '1.25'::money * -2, -2 * '1.25'::money;
+}
+expect {
+    -$2.50|-$2.50
+}
+
+test multiplication-overflow {
+    SELECT '92233720368547758.07'::money * 2;
+}
+@sqlstate 22003
+expect error {
+    money out of range
+}
+
+test multiplication-by-float8 {
+    SELECT '1.25'::money * 2.5::float8, 2.5::float8 * '1.25'::money;
+}
+expect {
+    $3.12|$3.12
+}
+
+test multiplication-by-float4 {
+    SELECT '1.25'::money * 2.5::float4, 2.5::float4 * '1.25'::money;
+}
+expect {
+    $3.12|$3.12
+}
+
+test multiplication-by-numeric-literal {
+    SELECT '1.25'::money * 2.5, 2.5 * '1.25'::money;
+}
+expect {
+    $3.12|$3.12
+}
+
+test multiplication-by-numeric-literal-rounds {
+    SELECT '0.05'::money * 0.5, '0.07'::money * 0.5, '0.03'::money * 0.5, '0.01'::money * 0.5;
+}
+expect {
+    $0.02|$0.04|$0.02|$0.00
+}
+
+test multiplication-rounds-half-to-even {
+    SELECT '0.01'::money * 0.5::float8, '0.03'::money * 0.5::float8, '0.05'::money * 0.5::float8, '0.07'::money * 0.5::float8;
+}
+expect {
+    $0.00|$0.02|$0.02|$0.04
+}
+
+test multiplication-by-nan {
+    SELECT '1'::money * 'NaN'::float8;
+}
+@sqlstate 22003
+expect error {
+    money out of range
+}
+
+test multiplication-by-infinity {
+    SELECT '1'::money * 'Infinity'::float8;
+}
+@sqlstate 22003
+expect error {
+    money out of range
+}
+
+test multiplication-float-overflow {
+    SELECT '92233720368547758.07'::money * 2.0::float8;
+}
+@sqlstate 22003
+expect error {
+    money out of range
+}
+
+test multiplication-by-a-float-column {
+    CREATE TABLE t (m money, f float8, i int);
+    INSERT INTO t VALUES ('10.00', 0.333, 7);
+    SELECT m * f, f * m, m * i, i * m FROM t;
+}
+expect {
+    $3.33|$3.33|$70.00|$70.00
+}
+
+test multiplication-of-two-moneys-is-refused {
+    SELECT '1'::money * '1'::money;
+}
+@sqlstate 42883
+expect error {}
+
+test multiplication-by-string-literal {
+    SELECT '1.5'::money * '2';
+}
+expect {
+    $3.00
+}
+
+test division-by-int2 {
+    SELECT '10.00'::money / 3::int2, '-10.00'::money / 3::int2;
+}
+expect {
+    $3.33|-$3.33
+}
+
+test division-by-int4 {
+    SELECT '10.00'::money / 3, '-10.00'::money / 3, '10'::money / -3;
+}
+expect {
+    $3.33|-$3.33|-$3.33
+}
+
+test division-by-int8 {
+    SELECT '10.00'::money / 3::int8;
+}
+expect {
+    $3.33
+}
+
+test division-by-zero-int {
+    SELECT '10'::money / 0;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test division-by-minus-one {
+    SELECT '10'::money / -1, '-92233720368547758.07'::money / -1;
+}
+expect {
+    -$10.00|$92,233,720,368,547,758.07
+}
+
+test division-minimum-by-minus-one {
+    SELECT '-92233720368547758.08'::money / -1;
+}
+@sqlstate 22003
+expect error {
+    money out of range
+}
+
+test division-by-float8 {
+    SELECT '10.00'::money / 3.0::float8, '10.00'::money / 0.5::float8;
+}
+expect {
+    $3.33|$20.00
+}
+
+test division-by-float4 {
+    SELECT '10.00'::money / 3.0::float4;
+}
+expect {
+    $3.33
+}
+
+test division-by-zero-float {
+    SELECT '10'::money / 0.0::float8;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test division-by-numeric-literal {
+    SELECT '10'::money / 4.0, '10'::money / 3;
+}
+expect {
+    $2.50|$3.33
+}
+
+test division-of-a-float-by-money-is-refused {
+    SELECT 1.5::float8 / '1'::money;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: double precision / money
+}
+
+test division-by-money {
+    SELECT '10.00'::money / '4.00'::money, '1'::money / '3'::money, '-9'::money / '3'::money;
+}
+expect {
+    2.5|0.3333333333333333|-3
+}
+
+test division-by-money-zero {
+    SELECT '10'::money / '0'::money;
+}
+@sqlstate 22012
+expect error {
+    division by zero
+}
+
+test division-by-money-typeof {
+    SELECT ('10'::money / '4'::money)::text;
+}
+expect {
+    2.5
+}
+
+test division-null {
+    SELECT '10'::money / NULL::int, NULL::money / 2;
+}
+expect {
+    |
+}
+
+test chained-arithmetic {
+    SELECT ('1.50'::money + '2.50'::money) * 3 / 2 - '0.25'::money;
+}
+expect {
+    $5.75
+}
+
+test arithmetic-result-is-money {
+    SELECT (('1'::money + '2'::money) * 2)::text;
+}
+expect {
+    $6.00
+}
+
+test arithmetic-in-where {
+    CREATE TABLE p (id int, price money, qty int);
+    INSERT INTO p VALUES (1, '2.50', 4), (2, '10.00', 1), (3, '0.99', 100);
+    SELECT id FROM p WHERE price * qty > '9.99' ORDER BY id;
+}
+expect {
+    1
+    2
+    3
+}
+
+test arithmetic-in-order-by {
+    CREATE TABLE p (id int, price money, qty int);
+    INSERT INTO p VALUES (1, '2.50', 4), (2, '10.00', 1), (3, '0.99', 100);
+    SELECT id, price * qty FROM p ORDER BY price * qty DESC;
+}
+expect {
+    3|$99.00
+    1|$10.00
+    2|$10.00
+}
+
+test arithmetic-in-update {
+    CREATE TABLE p (id int, price money);
+    INSERT INTO p VALUES (1, '2.50'), (2, '10.00');
+    UPDATE p SET price = price * 1.1::float8 + '0.01';
+    SELECT id, price FROM p ORDER BY id;
+}
+expect {
+    1|$2.76
+    2|$11.01
+}
+
+test sum {
+    CREATE TABLE p (id int, price money);
+    INSERT INTO p VALUES (1, '2.50'), (2, '10.00'), (3, NULL), (4, '-0.75');
+    SELECT sum(price) FROM p;
+}
+expect {
+    $11.75
+}
+
+test sum-of-nothing {
+    CREATE TABLE p (price money);
+    SELECT sum(price) FROM p;
+}
+expect {
+    
+}
+
+test sum-of-nulls {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES (NULL), (NULL);
+    SELECT sum(price) FROM p;
+}
+expect {
+    
+}
+
+test sum-grouped {
+    CREATE TABLE p (g int, price money);
+    INSERT INTO p VALUES (1, '1.10'), (1, '2.20'), (2, '5.05'), (2, NULL);
+    SELECT g, sum(price) FROM p GROUP BY g ORDER BY g;
+}
+expect {
+    1|$3.30
+    2|$5.05
+}
+
+test sum-overflow {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('92233720368547758.07'), ('0.01');
+    SELECT sum(price) FROM p;
+}
+@sqlstate 22003
+expect error {
+    money out of range
+}
+
+# sum of money runs as an aggregate of the frontend, which adds with cash_pl,
+# but a native aggregate cannot be a window function yet. As a window function
+# the engine's own sum adds the cents, so an overflow fails with the engine's
+# message and not with "money out of range".
+test sum-overflow-as-a-window-function {
+    CREATE TABLE p (id int, price money);
+    INSERT INTO p VALUES (1, '92233720368547758.07'), (2, '0.01');
+    SELECT id, sum(price) OVER (ORDER BY id) FROM p;
+}
+@sqlstate 22003
+expect error {
+    money out of range
+}
+@sqlstate 22003
+expect @tursopg error {
+    integer overflow
+}
+
+test sum-distinct {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('1'), ('1'), ('2');
+    SELECT sum(DISTINCT price) FROM p;
+}
+expect {
+    $3.00
+}
+
+test sum-filter {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('1'), ('5'), ('2');
+    SELECT sum(price) FILTER (WHERE price > '1.5') FROM p;
+}
+expect {
+    $7.00
+}
+
+test sum-in-arithmetic {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('1'), ('2');
+    SELECT sum(price) * 2, sum(price) / sum(price) FROM p;
+}
+expect {
+    $6.00|1
+}
+
+test sum-as-a-window {
+    CREATE TABLE p (id int, price money);
+    INSERT INTO p VALUES (1, '1'), (2, '2'), (3, '4');
+    SELECT id, sum(price) OVER (ORDER BY id) FROM p ORDER BY id;
+}
+expect {
+    1|$1.00
+    2|$3.00
+    3|$7.00
+}
+
+test sum-of-a-window-without-order {
+    CREATE TABLE p (id int, price money);
+    INSERT INTO p VALUES (1, '1'), (2, '2');
+    SELECT id, sum(price) OVER () FROM p ORDER BY id;
+}
+expect {
+    1|$3.00
+    2|$3.00
+}
+
+test min-and-max {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('2.50'), ('-10'), ('7'), (NULL);
+    SELECT min(price), max(price) FROM p;
+}
+expect {
+    -$10.00|$7.00
+}
+
+test min-and-max-of-nothing {
+    CREATE TABLE p (price money);
+    SELECT min(price), max(price) FROM p;
+}
+expect {
+    |
+}
+
+test min-and-max-grouped {
+    CREATE TABLE p (g int, price money);
+    INSERT INTO p VALUES (1, '1'), (1, '3'), (2, '5');
+    SELECT g, min(price), max(price) FROM p GROUP BY g ORDER BY g;
+}
+expect {
+    1|$1.00|$3.00
+    2|$5.00|$5.00
+}
+
+test max-in-arithmetic {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('1'), ('3');
+    SELECT max(price) + min(price) FROM p;
+}
+expect {
+    $4.00
+}
+
+test count-and-count-distinct {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('1'), ('1.00'), ('3'), (NULL);
+    SELECT count(price), count(DISTINCT price) FROM p;
+}
+expect {
+    3|2
+}
+
+test avg-is-refused {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('1');
+    SELECT avg(price) FROM p;
+}
+@sqlstate 42883
+expect error {}
+
+test abs-is-refused {
+    SELECT abs('-1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test round-is-refused {
+    SELECT round('1.5'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test length-is-refused {
+    SELECT length('1.5'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test greatest-and-least {
+    SELECT greatest('1'::money, '3'::money, '2'::money), least('1'::money, '3'::money, '2'::money);
+}
+expect {
+    $3.00|$1.00
+}
+
+test greatest-with-literal {
+    SELECT greatest('1'::money, '3'), least('0.5', '1'::money);
+}
+expect {
+    $3.00|$0.50
+}
+
+test nullif {
+    SELECT nullif('1'::money, '1.00'::money), nullif('1'::money, '2'::money);
+}
+expect {
+    |$1.00
+}
+
+test coalesce-with-literal {
+    SELECT coalesce(NULL, '1'::money), coalesce(NULL::money, '4');
+}
+expect {
+    $1.00|$4.00
+}
+
+test case-with-literal {
+    SELECT CASE WHEN '1'::money > '0' THEN '1'::money ELSE '0' END;
+}
+expect {
+    $1.00
+}
+
+test in-subquery {
+    SELECT '2'::money IN (SELECT '2'::money), '2'::money IN (SELECT '3'::money);
+}
+expect {
+    t|f
+}
+
+test union {
+    SELECT '1'::money UNION ALL SELECT '2.50'::money ORDER BY 1;
+}
+expect {
+    $1.00
+    $2.50
+}
+
+test values-list {
+    SELECT * FROM (VALUES ('1'::money), ('2.50'::money)) AS v(x) ORDER BY x;
+}
+expect {
+    $1.00
+    $2.50
+}
+
+test subquery-column {
+    SELECT x + '1'::money FROM (SELECT '2.50'::money AS x) s;
+}
+expect {
+    $3.50
+}
+
+test cte-column {
+    WITH c AS (SELECT '2.50'::money AS x) SELECT x * 2, x::text FROM c;
+}
+expect {
+    $5.00|$2.50
+}
+
+test generated-column {
+    CREATE TABLE p (price money, qty int, total money GENERATED ALWAYS AS (price * qty) STORED);
+    INSERT INTO p (price, qty) VALUES ('2.50', 3);
+    SELECT total FROM p;
+}
+expect {
+    $7.50
+}
+
+test join-on-money {
+    CREATE TABLE a (id int, v money);
+    CREATE TABLE b (id int, v money);
+    INSERT INTO a VALUES (1, '1'), (2, '2');
+    INSERT INTO b VALUES (10, '2.00'), (20, '3');
+    SELECT a.id, b.id FROM a JOIN b ON a.v = b.v;
+}
+expect {
+    2|10
+}
+
+test cash-words {
+    SELECT cash_words('0'::money), cash_words('1'::money), cash_words('0.01'::money), cash_words('0.99'::money);
+}
+expect {
+    Zero dollars and zero cents|One dollar and zero cents|Zero dollars and one cent|Zero dollars and ninety nine cents
+}
+
+test cash-words-teens {
+    SELECT cash_words('11.11'::money), cash_words('13.13'::money), cash_words('19.19'::money), cash_words('20.20'::money);
+}
+expect {
+    Eleven dollars and eleven cents|Thirteen dollars and thirteen cents|Nineteen dollars and nineteen cents|Twenty dollars and twenty cents
+}
+
+test cash-words-tens {
+    SELECT cash_words('30'::money), cash_words('45'::money), cash_words('90.90'::money), cash_words('100'::money);
+}
+expect {
+    Thirty dollars and zero cents|Forty five dollars and zero cents|Ninety dollars and ninety cents|One hundred dollars and zero cents
+}
+
+test cash-words-hundreds {
+    SELECT cash_words('101'::money), cash_words('110'::money), cash_words('119'::money), cash_words('120'::money), cash_words('999.99'::money);
+}
+expect {
+    One hundred and one dollars and zero cents|One hundred and ten dollars and zero cents|One hundred and nineteen dollars and zero cents|One hundred twenty dollars and zero cents|Nine hundred ninety nine dollars and ninety nine cents
+}
+
+test cash-words-thousands {
+    SELECT cash_words('1000'::money), cash_words('1001'::money), cash_words('12345.67'::money), cash_words('100000'::money);
+}
+expect {
+    One thousand  dollars and zero cents|One thousand one dollars and zero cents|Twelve thousand three hundred forty five dollars and sixty seven cents|One hundred thousand  dollars and zero cents
+}
+
+test cash-words-millions {
+    SELECT cash_words('1000000'::money), cash_words('1234567.89'::money), cash_words('1000001'::money);
+}
+expect {
+    One million  dollars and zero cents|One million two hundred thirty four thousand five hundred sixty seven dollars and eighty nine cents|One million one dollars and zero cents
+}
+
+test cash-words-large {
+    SELECT cash_words('1000000000'::money), cash_words('1000000000000'::money), cash_words('1000000000000000'::money), cash_words('90000000000000000'::money);
+}
+expect {
+    One billion  dollars and zero cents|One trillion  dollars and zero cents|One quadrillion  dollars and zero cents|Ninety quadrillion  dollars and zero cents
+}
+
+test cash-words-negative {
+    SELECT cash_words('-1'::money), cash_words('-0.01'::money), cash_words('-1234.56'::money);
+}
+expect {
+    Minus one dollar and zero cents|Minus zero dollars and one cent|Minus one thousand two hundred thirty four dollars and fifty six cents
+}
+
+test cash-words-extremes {
+    SELECT cash_words('92233720368547758.07'::money), cash_words('-92233720368547758.08'::money);
+}
+expect {
+    Ninety two quadrillion two hundred thirty three trillion seven hundred twenty billion three hundred sixty eight million five hundred forty seven thousand seven hundred fifty eight dollars and seven cents|Minus ninety two quadrillion two hundred thirty three trillion seven hundred twenty billion three hundred sixty eight million five hundred forty seven thousand seven hundred fifty eight dollars and eight cents
+}
+
+test cash-words-null {
+    SELECT cash_words(NULL::money);
+}
+expect {
+    
+}
+
+test cash-words-of-text-literal {
+    SELECT cash_words('12.34');
+}
+expect {
+    Twelve dollars and thirty four cents
+}
+
+test cash-words-of-an-integer-is-refused {
+    SELECT cash_words(5);
+}
+@sqlstate 42883
+expect error {}
+
+test cash-words-of-a-column {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('21.21'), (NULL);
+    SELECT coalesce(cash_words(price), 'none') FROM p ORDER BY price;
+}
+expect {
+    Twenty one dollars and twenty one cents
+    none
+}
+
+test cashlarger-and-cashsmaller {
+    SELECT cashlarger('1'::money, '2'::money), cashsmaller('1'::money, '2'::money), cashlarger('-1'::money, '-2'::money);
+}
+expect {
+    $2.00|$1.00|-$1.00
+}
+
+test cash-cmp {
+    SELECT cash_cmp('1'::money, '2'::money), cash_cmp('2'::money, '2'::money), cash_cmp('3'::money, '2'::money);
+}
+expect {
+    -1|0|1
+}
+
+test cash-function-names {
+    SELECT cash_pl('1'::money, '2'::money), cash_mi('1'::money, '2'::money), cash_eq('1'::money, '1'::money), cash_ne('1'::money, '1'::money), cash_lt('1'::money, '2'::money), cash_ge('1'::money, '2'::money);
+}
+expect {
+    $3.00|-$1.00|t|f|t|f
+}
+
+test cash-multiplication-function-names {
+    SELECT cash_mul_flt8('1.5'::money, 2.0), cash_mul_int4('1.5'::money, 2), int4_mul_cash(2, '1.5'::money), cash_div_int4('1.5'::money, 2), cash_div_cash('3'::money, '2'::money);
+}
+expect {
+    $3.00|$3.00|$3.00|$0.75|1.5
+}
+
+test cash-function-of-an-integer-is-refused {
+    SELECT cash_pl(1, 2);
+}
+@sqlstate 42883
+expect error {}
+
+test cash-function-with-literals {
+    SELECT cash_pl('1', '2.50');
+}
+expect {
+    $3.50
+}
+
+test pg-operator-rows {
+    SELECT count(*) FROM pg_operator WHERE oprleft = 'money'::regtype OR oprright = 'money'::regtype;
+}
+expect {
+    24
+}
+
+test pg-operator-money-plus {
+    SELECT oprname, oprleft::regtype, oprright::regtype, oprresult::regtype
+    FROM pg_operator WHERE oprname = '+' AND oprleft = 'money'::regtype;
+}
+expect {
+    +|money|money|money
+}
+
+test pg-operator-money-times {
+    SELECT oprname, oprleft::regtype, oprright::regtype, oprresult::regtype
+    FROM pg_operator WHERE oprname = '*' AND (oprleft = 'money'::regtype OR oprright = 'money'::regtype)
+    ORDER BY oprleft::regtype::text, oprright::regtype::text;
+}
+expect {
+    *|bigint|money|money
+    *|double precision|money|money
+    *|integer|money|money
+    *|money|bigint|money
+    *|money|double precision|money
+    *|money|integer|money
+    *|money|real|money
+    *|money|smallint|money
+    *|real|money|money
+    *|smallint|money|money
+}
+
+test pg-operator-money-divides {
+    SELECT oprname, oprleft::regtype, oprright::regtype, oprresult::regtype
+    FROM pg_operator WHERE oprname = '/' AND oprleft = 'money'::regtype
+    ORDER BY oprright::regtype::text;
+}
+expect {
+    /|money|bigint|money
+    /|money|double precision|money
+    /|money|integer|money
+    /|money|money|double precision
+    /|money|real|money
+    /|money|smallint|money
+}
+
+test pg-operator-money-comparisons {
+    SELECT oprname, oprresult::regtype, oprcanmerge, oprcanhash
+    FROM pg_operator WHERE oprleft = 'money'::regtype AND oprright = 'money'::regtype AND oprresult = 'bool'::regtype
+    ORDER BY oprname;
+}
+expect {
+    <|boolean|f|f
+    <=|boolean|f|f
+    <>|boolean|f|f
+    =|boolean|t|f
+    >|boolean|f|f
+    >=|boolean|f|f
+}
+
+test pg-proc-money-functions {
+    SELECT proname, pronargs, prorettype::regtype FROM pg_proc
+    WHERE proname LIKE 'cash%' AND proname NOT IN ('cash_in', 'cash_out', 'cash_send', 'cash_recv') ORDER BY proname;
+}
+expect {
+    cash_cmp|2|integer
+    cash_div_cash|2|double precision
+    cash_div_flt4|2|money
+    cash_div_flt8|2|money
+    cash_div_int2|2|money
+    cash_div_int4|2|money
+    cash_div_int8|2|money
+    cash_eq|2|boolean
+    cash_ge|2|boolean
+    cash_gt|2|boolean
+    cash_le|2|boolean
+    cash_lt|2|boolean
+    cash_mi|2|money
+    cash_mul_flt4|2|money
+    cash_mul_flt8|2|money
+    cash_mul_int2|2|money
+    cash_mul_int4|2|money
+    cash_mul_int8|2|money
+    cash_ne|2|boolean
+    cash_pl|2|money
+    cash_words|1|text
+    cashlarger|2|money
+    cashsmaller|2|money
+}
+
+test array-of-money-operators {
+    SELECT ARRAY['1'::money, '2'] = ARRAY['1.00'::money, '2'], (ARRAY['1'::money, '2'])[2] + '1';
+}
+expect {
+    t|$3.00
+}
+
+test gcd-of-money-is-refused {
+    SELECT gcd('1'::money, '2'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test lcm-of-money-is-refused {
+    SELECT lcm('1'::money, '2'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test upper-of-money-is-refused {
+    SELECT upper('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test lower-of-money-is-refused {
+    SELECT lower('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test sin-of-money-is-refused {
+    SELECT sin('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test cos-of-money-is-refused {
+    SELECT cos('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test degrees-of-money-is-refused {
+    SELECT degrees('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test octet_length-of-money-is-refused {
+    SELECT octet_length('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test char_length-of-money-is-refused {
+    SELECT char_length('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test reverse-of-money-is-refused {
+    SELECT reverse('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test md5-of-money-is-refused {
+    SELECT md5('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test sqrt-of-money-is-refused {
+    SELECT sqrt('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test factorial-of-money-is-refused {
+    SELECT factorial('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test isfinite-of-money-is-refused {
+    SELECT isfinite('1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test array-append-of-money {
+    SELECT array_append(ARRAY['1'::money], '2.50'::money);
+}
+expect {
+    {$1.00,$2.50}
+}
+
+test array-agg-of-money {
+    CREATE TABLE p (price money);
+    INSERT INTO p VALUES ('1'), ('2.5');
+    SELECT array_agg(price ORDER BY price) FROM p;
+}
+expect {
+    {$1.00,$2.50}
+}
+
+test nullif-and-coalesce-of-money {
+    SELECT nullif('1'::money, '2'), coalesce(NULL, '3'::money);
+}
+expect {
+    $1.00|$3.00
+}
+
+test power-of-money-and-numeric-is-refused {
+    SELECT power('1'::money, 2::numeric);
+}
+@sqlstate 42883
+expect error {}
+
+test log-of-money-and-numeric-is-refused {
+    SELECT log('1'::money, 2::numeric);
+}
+@sqlstate 42883
+expect error {}
+
+test pow-of-numeric-and-money-is-refused {
+    SELECT pow(2::numeric, '1'::money);
+}
+@sqlstate 42883
+expect error {}
+
+test round-of-money-and-integer-is-refused {
+    SELECT round('1.5'::money, 1);
+}
+@sqlstate 42883
+expect error {}
+
+test mod-of-money-and-numeric-is-refused {
+    SELECT mod('5'::money, 2::numeric);
+}
+@sqlstate 42883
+expect error {}
+
+test plus-of-a-parenthesized-money-sum-is-refused {
+    SELECT +('1'::money + '2'::money);
+}
+@sqlstate 42883
+expect error {}

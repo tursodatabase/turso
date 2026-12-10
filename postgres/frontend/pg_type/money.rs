@@ -6,7 +6,6 @@
 //! values of the C locale: two fraction digits, `.` before them, `,` between
 //! groups of three digits, `$` before the amount and `-` before the symbol.
 //! The `localeconv()` of the session replaces these constants.
-#![allow(dead_code)]
 
 pub(crate) mod arithmetic;
 pub(crate) mod conversion;
@@ -18,6 +17,8 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use input_output::{cash_in, cash_out};
 use turso_core::ast;
+use turso_core::function::ReturnType;
+use turso_core::native_ext::ScalarReturn;
 use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{LimboError, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE};
@@ -105,5 +106,17 @@ pub(crate) fn stored_cash(value: &Value) -> Result<Cash> {
             format!("the value {other} is not of type money"),
             None,
         )),
+    }
+}
+
+/// An amount of money in its stored form. Returning one gives a function the
+/// type `money`.
+pub(crate) struct StoredMoney(pub(crate) Cash);
+
+impl ScalarReturn for StoredMoney {
+    const TYPE: Option<ReturnType> = Some(ReturnType::Custom("money"));
+
+    fn into_value(self) -> Value {
+        Value::from_i64(self.0)
     }
 }

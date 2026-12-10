@@ -406,7 +406,17 @@ amount, parentheses for a negative amount and thousands separators, and rounds a
 digit. A text, varchar or bpchar casts to money through the input, and money casts to them through the
 output. `pg_cast` has four casts of money, all assignment casts: from int4, int8 and numeric, and to
 numeric; every other cast of money fails with 42846, such as money to int8 or float8, and int2 to money.
-A type modifier fails with 42601, as in PostgreSQL. Gap: PostgreSQL reads and writes money by the
+The operators are the rows of `pg_operator`, run by ports of the functions of `cash.c`: the six
+comparisons, `money + money`, `money - money`, `money * x`, `x * money` and `money / x` for int2, int4, int8,
+float4 and float8, and `money / money`, which gives a float8. A product with a float rounds half to
+even, and a result past the range fails with 22003 `money out of range`. There is no unary `-`, and no
+operator with an integer, float or numeric operand that is not in the list: `money + 1` fails with
+42883. An untyped literal is read as money. `sum`, `min`, `max`, `cash_words`, `cashlarger`,
+`cashsmaller` and `cash_cmp` work. The aggregates run the transition function of their row of `pg_aggregate`
+(`cash_pl`, `cashlarger`, `cashsmaller`), except as window functions, where the engine runs them and an overflow
+of `sum` fails with the engine's integer error. A call with a money argument that no row of `pg_proc` takes,
+such as `avg`, `abs` or `gcd`, fails with 42883. A function of the engine that PostgreSQL does not have, such as
+`hex`, still runs on the number of cents. The functions of the operators can be called by name (`cash_pl`). A type modifier fails with 42601, as in PostgreSQL. Gap: PostgreSQL reads and writes money by the
 `lc_monetary` setting, and tursopg has no locale settings, so it uses the C locale: `$`, `.` and `,`,
 two fraction digits and `-$1.00` for a negative amount.
 
