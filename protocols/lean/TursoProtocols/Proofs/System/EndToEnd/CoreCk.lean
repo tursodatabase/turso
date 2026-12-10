@@ -42,15 +42,16 @@ theorem G_ckDb {sc z} {s : Sys} {B g P} {i : Nat} {k : CkSh} {f : Conn → Conn}
       (∀ n < s.conns.length, n ≠ i → CkJ s k' j (s.conn n).job) ∧
       CkJ (s.setCk k) k' j (f (s.conn i)).job)
     (hrd : RdP k.marks s.nbackfill k.ckptLock k.slotW k.slotR s.rdrs)
-    (hguard : Guard ((s.setCk k).updConn i f)) : G sc z ((s.setCk k).updConn i f) B g P := by
+    (hguard : Guard ((s.setCk k).updConn i f)) (hgn : k.gen = s.gen := by rfl) :
+    G sc z ((s.setCk k).updConn i f) B g P := by
   obtain ⟨m, nb, wr, cl, cw, mk, sl, sr, ca, ch, gn⟩ := k
-  simp only at hmf hnb
-  subst hmf hnb
-  have hc : ∀ j, j ≠ i → ((s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr, ca, ch, gn⟩).updConn i f).conn j = s.conn j :=
+  simp only at hmf hnb hgn
+  subst hmf hnb hgn
+  have hc : ∀ j, j ≠ i → ((s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr, ca, ch, s.gen⟩).updConn i f).conn j = s.conn j :=
     fun j h => conn_upd_ne _ i j f h
-  have hci : ((s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr, ca, ch, gn⟩).updConn i f).conn i = f (s.conn i) :=
+  have hci : ((s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr, ca, ch, s.gen⟩).updConn i f).conn i = f (s.conn i) :=
     conn_upd_self _ i f hi
-  have hl := length_upd (s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr, ca, ch, gn⟩) i f
+  have hl := length_upd (s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr, ca, ch, s.gen⟩) i f
   obtain ⟨k, j, d1, d2, d3, d4, d5, d6, d7⟩ := hdb
   refine { hG with
     db := ⟨k, j, d1, d2, d3, d4, fun n hn hp => by
@@ -101,11 +102,13 @@ theorem G_ck {sc z} {s : Sys} {B g P} {i : Nat} {k : CkSh} {f : Conn → Conn} (
     (hrd : RdP k.marks s.nbackfill k.ckptLock k.slotW k.slotR s.rdrs)
     (hguard : Guard ((s.setCk k).updConn i f))
     (hT : ∀ x, TgtLe s x → TgtLe (s.setCk k) x := by intro x h; exact h)
-    (hpb : PostBf (f (s.conn i)).job → PostBf (s.conn i).job := by intro h; simp_all [PostBf]) :
+    (hpb : PostBf (f (s.conn i)).job → PostBf (s.conn i).job := by intro h; simp_all [PostBf])
+    (hgn : k.gen = s.gen := by rfl) :
     G sc z ((s.setCk k).updConn i f) B g P := by
   obtain ⟨k', j, d1, d2, d3, d4, d5, d6⟩ := hG.db
   exact G_ckDb hG hi hw hown hs hJ hmf hnb hoth
     ⟨k', j, d1, d2, hT j d3, d4, fun h => d5 i hi (hpb h), fun n hn _ => d6 n hn, hck k' j (d6 i hi)⟩ hrd hguard
+    hgn
 
 theorem guard_others {s : Sys} {i : Nat} (h : Guard s) (hi : i < s.conns.length)
     (hg : guardOf (s.conn i).job = true) : ∀ n < s.conns.length, n ≠ i → guardOf (s.conn n).job = false :=
@@ -201,7 +204,7 @@ theorem G_ckEndK {sc z} {s : Sys} {B g P} {i ret} {k : CkSh} (ok : Bool) (hG : G
     (hT : ∀ x, TgtLe s x → TgtLe (s.setCk k) x := by intro x h; exact h)
     (hmk : ∀ n, n ≠ 0 → n < 5 → s.slotR.getD n 0 ≠ 0 →
       k.marks.getD n wal_read.READMARK_NOT_USED = s.marks.getD n wal_read.READMARK_NOT_USED :=
-      by intros; rfl) :
+      by intros; rfl) (hgn : k.gen = s.gen := by rfl) :
     G sc z (ckptEnd (s.setCk k) i ret ok) B g P := by
   have hrd : RdP k.marks s.nbackfill k.ckptLock k.slotW k.slotR s.rdrs := by
     rw [hrdk]
@@ -212,7 +215,7 @@ theorem G_ckEndK {sc z} {s : Sys} {B g P} {i ret} {k : CkSh} (ok : Bool) (hG : G
     · rw [h'] at h; exact hG.rd.w n h
   unfold ckptEnd
   refine G_ck hG hi hw hown (fun t ht => ht) ?_ hmf hnb (guard_others hG.guard hi hg) ?_ hrd
-    (guard_endK hG.guard hi hg hl0 hw0 hsl ?_ ?_ hlen hrdk) hT ?_
+    (guard_endK hG.guard hi hg hl0 hw0 hsl ?_ ?_ hlen hrdk) hT ?_ hgn
   · rcases hret with rfl | ⟨tx, rg, pg, htx, rfl⟩
     · exact True.intro
     · exact ⟨htx, rfl, rfl, by rw [complete_none _ rfl]; exact .d2 _ _ _⟩

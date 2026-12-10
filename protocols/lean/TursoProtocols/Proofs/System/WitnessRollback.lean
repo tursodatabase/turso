@@ -17,7 +17,7 @@ open TursoProtocols.System TursoProtocols.System.EndToEnd TursoProtocols.System.
 open TursoProtocols.System.WitnessSpill
 
 /-- The transaction: spill page 0, commit page 0, then `ROLLBACK`. -/
-def tU : Tx := ⟨1, [0], [0], true⟩
+def tU : Tx := ⟨1, [0], [0], true, []⟩
 
 theorem rollback_reachable_holds : TursoProtocols.Props.RollbackReachable := by
   refine ⟨[[tU]], 1, 0, 0, [1], ?s, tU, by simp [GoodScripts, tU, ids], ?h, ⟨[tU], by simp, by simp⟩,

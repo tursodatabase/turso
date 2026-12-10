@@ -26,7 +26,7 @@ attribute [local simp] CommitCore.step_once CommitCore.emit CommitCore.take_resu
   core.option.Option.is_some core.option.Option.is_none System.inst lift bind_tc_eq
 
 /-- The transaction: spill page 0, then commit page 0. -/
-def tS : Tx := ⟨1, [0], [0], false⟩
+def tS : Tx := ⟨1, [0], [0], false, []⟩
 
 theorem e_sb (s : Sys) (i : Nat) (tx : Tx) (h : tx.spill.isEmpty = false) :
     (Label.begin i, beginTx s i tx).2 =
