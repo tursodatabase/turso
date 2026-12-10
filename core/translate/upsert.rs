@@ -1,5 +1,5 @@
+use crate::schema::find_column_index_by_name;
 use crate::translate::collate::CollationSeq;
-use rustc_hash::FxHashMap as HashMap;
 use std::borrow::Cow;
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -1786,31 +1786,25 @@ fn collect_set_clauses_for_upsert(
     resolver: &Resolver,
 ) -> crate::Result<Vec<(usize, Box<ast::Expr>)>> {
     let rules = resolver.schema().ident_rules();
-    let lookup: HashMap<String, usize> = table
-        .columns()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, c)| c.name.as_ref().map(|n| (rules.key(n).into_owned(), i)))
-        .collect();
-
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];
 
     for set in set_items {
         let values = split_update_set_values(set.expr.as_ref().clone(), set.col_names.len())?;
         for (cn, e) in set.col_names.iter().zip(values) {
             let mut e = Box::new(e);
-            let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
-            let idx = match lookup.get(&ident) {
+            // As in SQLite, the columns are compared one by one: a map of
+            // the column names would copy each name for each statement.
+            let idx = match find_column_index_by_name(rules, table.columns(), cn.as_str()) {
                 Some(idx) => {
-                    let col = &table.columns()[*idx];
+                    let col = &table.columns()[idx];
                     col.ensure_not_generated("UPDATE", cn.as_str())?;
                     col.ensure_update_value_allowed(&e, cn.as_str())?;
                     if matches!(e.as_ref(), ast::Expr::Default) {
                         e = column_default_expr(col, table.is_strict(), resolver)?;
                     }
-                    *idx
+                    idx
                 }
-                None => match rowid_name_column_index(table, &ident) {
+                None => match rowid_name_column_index(table, &rules.key(cn.as_str())) {
                     Some(idx) => idx,
                     None => bail_parse_error!("no such column: {}", cn),
                 },

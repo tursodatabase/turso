@@ -7824,7 +7824,7 @@ fn collect_column_dependencies_of_gencol(
     });
 }
 
-fn find_column_index_by_name(
+pub(crate) fn find_column_index_by_name(
     rules: &dyn IdentRules,
     columns: &[Column],
     col_name: &str,

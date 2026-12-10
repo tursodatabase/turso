@@ -1,5 +1,5 @@
+use crate::schema::find_column_index_by_name;
 use crate::sync::Arc;
-use rustc_hash::FxHashMap as HashMap;
 
 use crate::alloc::TursoIteratorExt;
 use crate::ast::{self, Expr, TriggerEvent, TriggerTime};
@@ -834,16 +834,6 @@ fn collect_update_set_clauses(
     resolver: &Resolver,
 ) -> crate::Result<Vec<UpdateSetClause>> {
     let rules = resolver.schema().ident_rules();
-    let column_lookup: HashMap<String, usize> = table
-        .columns()
-        .iter()
-        .enumerate()
-        .filter_map(|(i, col)| {
-            col.name
-                .as_ref()
-                .map(|name| (rules.key(name).into_owned(), i))
-        })
-        .collect();
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(sets.len());
 
     for set in sets {
@@ -852,25 +842,27 @@ fn collect_update_set_clauses(
 
         for (col_name, expr) in set.col_names.iter().zip(values.into_iter()) {
             let mut expr = Box::new(expr);
-            let ident = normalize_ident(resolver.schema().ident_rules(), col_name.as_str());
 
-            let col_index = match column_lookup.get(&ident) {
-                Some(idx) => {
-                    let col = &table.columns()[*idx];
-                    col.ensure_not_generated("UPDATE", col_name.as_str())?;
-                    col.ensure_update_value_allowed(&expr, col_name.as_str())?;
-                    if matches!(expr.as_ref(), Expr::Default) {
-                        expr = column_default_expr(col, table.is_strict(), resolver)?;
+            // As in SQLite, the columns are compared one by one: a map of
+            // the column names would copy each name for each statement.
+            let col_index =
+                match find_column_index_by_name(rules, table.columns(), col_name.as_str()) {
+                    Some(idx) => {
+                        let col = &table.columns()[idx];
+                        col.ensure_not_generated("UPDATE", col_name.as_str())?;
+                        col.ensure_update_value_allowed(&expr, col_name.as_str())?;
+                        if matches!(expr.as_ref(), Expr::Default) {
+                            expr = column_default_expr(col, table.is_strict(), resolver)?;
+                        }
+                        idx
                     }
-                    *idx
-                }
-                None => match rowid_name_column_index(table, &ident) {
-                    Some(idx) => idx,
-                    None => {
-                        crate::bail_parse_error!("no such column: {}.{}", table_name, col_name)
-                    }
-                },
-            };
+                    None => match rowid_name_column_index(table, &rules.key(col_name.as_str())) {
+                        Some(idx) => idx,
+                        None => {
+                            crate::bail_parse_error!("no such column: {}.{}", table_name, col_name)
+                        }
+                    },
+                };
 
             match set_clauses
                 .iter_mut()
