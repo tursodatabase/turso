@@ -586,4 +586,17 @@ theorem no_panic_holds : TursoProtocols.Props.NoPanic :=
   no_panic_of_keepsNP fun _ _ hgd hb =>
     step_keeps_np_of hgd hb (core_keeps_np hgd) wck_keeps_np pck_keeps_np
 
+theorem savepoint_plan_ok_holds : TursoProtocols.Props.SavepointPlanOk := by
+  intro sc pages errs ckpts reads s i tx c sv hgd hb hr hj hs
+  obtain ⟨_, _, _, hG⟩ := G_reach (step_keeps hgd) hr
+  have hok := stepsOk_of hG hgd hb (NP_reach hgd
+    (step_keeps_np_of hgd hb (core_keeps_np hgd) wck_keeps_np pck_keeps_np) hr)
+  obtain ⟨m, q⟩ := sv
+  obtain ⟨hm, hl, he⟩ := hok.svp i tx c _ hj hs
+  simp only at hm hl he
+  subst he
+  have hlt : ¬ (m < s.maxFrame) := by
+    intro h; have : m.val < s.maxFrame.val := h; omega
+  exact ⟨hl, by simp [wal_rollback.plan, hlt]⟩
+
 end TursoProtocols.System.EndToEnd
