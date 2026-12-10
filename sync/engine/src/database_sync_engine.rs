@@ -2006,7 +2006,13 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             ),
             Err(error) => return Err(error.into()),
         }
-        publish_schema_after_sync_checkpoint(&main_conn)?;
+        if self.checkpoint_needs_sync_busy_gate() {
+            publish_schema_after_sync_checkpoint(&main_conn)?;
+        } else {
+            // The app can commit DDL during the checkpoint. Keep its newer shared schema.
+            main_conn.get_pager().clear_page_cache(true);
+            publish_schema_after_pull_commit(&main_conn, "sync checkpoint")?;
+        }
 
         Ok(())
     }
