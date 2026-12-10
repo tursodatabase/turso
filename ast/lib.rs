@@ -2558,6 +2558,8 @@ pub enum PragmaName {
     PageSize,
     /// make connection query only
     QueryOnly,
+    /// maximum time in milliseconds a statement may run before it is interrupted
+    QueryTimeout,
     /// Returns schema version of the database file.
     SchemaVersion,
     /// Deprecated: control whether unaliased column names omit the table name prefix

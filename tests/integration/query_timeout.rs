@@ -48,6 +48,50 @@ fn query_timeout_interrupts_long_running_query(tmp_db: TempDatabase) -> anyhow::
 }
 
 #[turso_macros::test]
+fn query_timeout_pragma(tmp_db: TempDatabase) {
+    let conn = tmp_db.connect_limbo();
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA query_timeout"),
+        vec![vec![Value::Integer(0)]]
+    );
+
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA query_timeout = 250"),
+        vec![vec![Value::Integer(250)]]
+    );
+    assert_eq!(conn.get_query_timeout_ms(), 250u64);
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA query_timeout"),
+        vec![vec![Value::Integer(250)]]
+    );
+
+    // negative values disable the timeout, like busy_timeout
+    assert_eq!(
+        limbo_exec_rows(&conn, "PRAGMA query_timeout = -1"),
+        vec![vec![Value::Integer(0)]]
+    );
+    assert_eq!(conn.get_query_timeout_ms(), 0u64);
+}
+
+#[turso_macros::test]
+fn query_timeout_pragma_interrupts_long_running_query(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE t(x INTEGER);")?;
+    for i in 0..200 {
+        conn.execute(format!("INSERT INTO t VALUES ({i});"))?;
+    }
+    conn.execute("PRAGMA query_timeout = 10;")?;
+
+    let mut stmt = conn.prepare("SELECT a.x FROM t a, t b, t c, t d, t e;")?;
+    let result = run_until_terminal(&mut stmt)?;
+    assert!(
+        matches!(result, StepResult::Interrupt),
+        "expected interrupt, got {result:?}"
+    );
+    Ok(())
+}
+
+#[turso_macros::test]
 fn query_timeout_allows_short_running_query(tmp_db: TempDatabase) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
     conn.set_query_timeout(Duration::from_millis(10));
