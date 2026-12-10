@@ -440,6 +440,11 @@ theorem ckptEnd_mono (s : Sys) (i ret ok) : Mono s (ckptEnd s i ret ok) := Mono.
 theorem rollbackTx_mono (s : Sys) (i) : Mono s (rollbackTx s i).2 := by
   unfold rollbackTx; split <;> exact Mono.refl s
 
+theorem rollbackTx_eq (s : Sys) (i : Nat) : rollbackTx s i =
+    (.core i "rollback", { s with writer := none }.updConn i fun k =>
+      { k with job := .idle, script := k.script.drop 1, localMax := s.maxFrame }) := by
+  simp [rollbackTx, wal_rollback.plan]
+
 theorem writeFrames_mono (s : Sys) (first pages v commit) :
     Mono s (writeFrames s first pages v commit) := by
   unfold writeFrames

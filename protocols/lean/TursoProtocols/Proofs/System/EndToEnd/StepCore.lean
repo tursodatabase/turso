@@ -77,10 +77,16 @@ theorem e_s7 (s : Sys) (i : Nat) (tx : Tx) r :
       setJ { s with cur := i } i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩ false := by
   simp [coreStep, effect, appendCfg, complete]
 
-theorem e_s8 (s : Sys) (i : Nat) (tx : Tx) r :
+theorem e_s8 (s : Sys) (i : Nat) (tx : Tx) r (hu : tx.undo = false) :
     (coreStep gateOpts s i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩).2 =
       setJ { s with cur := i } i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false := by
-  simp [coreStep, effect, appendCfg, newCore_commit]
+  simp [coreStep, effect, appendCfg, newCore_commit, hu]
+
+theorem e_s8u (s : Sys) (i : Nat) (tx : Tx) r (hu : tx.undo = true) :
+    (coreStep gateOpts s i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩).2 =
+      { s with cur := i, writer := none }.updConn i fun k =>
+        { k with job := .idle, script := k.script.drop 1, localMax := s.maxFrame } := by
+  simp [coreStep, appendCfg, hu, rollbackTx_eq]
 
 theorem e_c1 (s : Sys) (i : Nat) (tx : Tx) :
     (coreStep gateOpts s i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩).2 =
