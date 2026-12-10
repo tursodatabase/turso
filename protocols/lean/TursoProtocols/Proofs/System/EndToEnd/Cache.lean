@@ -23,6 +23,42 @@ structure CacheOk (s : Sys) : Prop where
   ge : mf s ≤ s.cacheHw
   top : ∀ w, s.writer = some w → s.cacheHw = wtop (s.conn w)
   none : s.writer = none → s.cacheHw = mf s
+  pub : ∀ w tx sp c b, s.writer = some w → (s.conn w).job = .core tx sp c b →
+    c.phase = .PublishCommit → s.cacheHw = lmx s w
+  rel : ∀ w tx sp c b, s.writer = some w → (s.conn w).job = .core tx sp c b →
+    c.phase = .ReleaseLocks → s.cacheHw = mf s
+
+theorem CacheOk_init (sc : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat) :
+    CacheOk (init sc pages errs ckpts reads) where
+  eq := rfl
+  ge := Nat.le_refl _
+  top := by intro w h; cases h
+  none := fun _ => rfl
+  pub := by intro w _ _ _ _ h; cases h
+  rel := by intro w _ _ _ _ h; cases h
+
+/-- A step that keeps the WAL pages, the frame cache, the max frame, the writer,
+and the end of the frames of the writer keeps `CacheOk`. A writer job in phase
+`PublishCommit` or `ReleaseLocks` after the step was there before the step. -/
+theorem CacheOk.congr {s s' : Sys} (h : CacheOk s) (hw : s'.wal.map (·.page) = s.wal.map (·.page))
+    (hc : s'.cache = s.cache) (hh : s'.cacheHw = s.cacheHw) (hm : s'.maxFrame = s.maxFrame)
+    (hwr : s'.writer = s.writer)
+    (hj : ∀ w, s.writer = some w → wtop (s'.conn w) = wtop (s.conn w) ∧
+      (s'.conn w).localMax = (s.conn w).localMax ∧
+      ∀ tx sp c b, (s'.conn w).job = .core tx sp c b →
+        (c.phase = .PublishCommit ∨ c.phase = .ReleaseLocks) → (s.conn w).job = .core tx sp c b) :
+    CacheOk s' where
+  eq := by rw [hc, hh, hw]; exact h.eq
+  ge := by simp only [mf, hm, hh]; exact h.ge
+  top := by
+    intro w hw'; rw [hwr] at hw'; rw [hh, (hj w hw').1]; exact h.top w hw'
+  none := by intro hn; rw [hwr] at hn; simp only [mf, hm, hh]; exact h.none hn
+  pub := by
+    intro w tx sp c b hw' hjb hp; rw [hwr] at hw'
+    rw [hh, lmx, (hj w hw').2.1]; exact h.pub w tx sp c b hw' ((hj w hw').2.2 tx sp c b hjb (.inl hp)) hp
+  rel := by
+    intro w tx sp c b hw' hjb hp; rw [hwr] at hw'
+    simp only [mf, hm, hh]; exact h.rel w tx sp c b hw' ((hj w hw').2.2 tx sp c b hjb (.inr hp)) hp
 
 theorem canon_succ (w : List Nat) (k : Nat) :
     canon w (k + 1) = canon w k ++ [(w.getD k 0, k + 1)] := by
