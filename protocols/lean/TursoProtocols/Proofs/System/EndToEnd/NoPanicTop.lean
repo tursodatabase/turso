@@ -58,7 +58,7 @@ theorem coreStep_ok {o : Opts} {s : Sys} {i : Nat} {tx : Tx} {sp : Bool} {c : Co
   simp only [NoP, List.mem_singleton, forall_eq]
   unfold coreStep
   rw [hv]
-  rcases st with _ | (_ | _ | _) <;> (try cases sp) <;> simp
+  rcases st with _ | (_ | _ | _) <;> (try cases sp) <;> cases hu : tx.undo <;> simp [rollbackTx_eq, hu]
 
 theorem wckStep_ok {o : Opts} {s : Sys} {i : Nat} {c : WalCkptCore} {ret : Option (Tx × CommitCore)}
     (h : ∃ v, WalCkptCore.step_once walCkInst c s.ck = ok v) :
