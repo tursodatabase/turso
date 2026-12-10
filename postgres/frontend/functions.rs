@@ -495,6 +495,10 @@ fn native_scalar_function<O: ScalarReturn + 'static>(
     step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
     rejects_stored_numeric: bool,
 ) -> ExternalFunc {
+    assert!(
+        crate::procs::may_register(name),
+        "{name} is not a resolved function. Add its rows of pg_proc to PROCS and resolve it; see procs.rs"
+    );
     ExternalFunc::new_native_scalar(
         name.to_string(),
         arity,

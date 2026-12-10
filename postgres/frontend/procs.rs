@@ -1,4 +1,15 @@
 //! The functions of PostgreSQL's `pg_proc` that the frontend has.
+//!
+//! A function works in one of two ways. The resolver chooses the row of
+//! `pg_proc` of each call, and the frontend runs the function named by the
+//! `prosrc` of that row (`RESOLVED_SOURCES`). This is how every function
+//! must work. The other way is a function that is found by its name, and
+//! whose arguments are cast by rules of `function_choice.rs` that guess what
+//! PostgreSQL would choose (`LEGACY_FUNCTIONS`). These functions are waiting
+//! to be moved to the first way, and no function is added to them.
+//!
+//! To add a function, add its rows of `pg_proc` to `PROCS`, implement the
+//! `prosrc` of each row, and add each to `RESOLVED_SOURCES`.
 
 /// A row of `pg_proc`. A type is the `oid` of its `pg_type` row.
 pub(crate) struct Proc {
@@ -263,6 +274,123 @@ const RESOLVED_SOURCES: &[&str] = &[
     "interval_pl_timestamptz",
 ];
 
+/// The functions that are found by their name and not by a row of `pg_proc`.
+/// Registering a function that is not in this list, and is not resolved, fails.
+/// Do not add a function: resolve it. Remove a function when it is resolved.
+pub(crate) const LEGACY_FUNCTIONS: &[&str] = &[
+    "acldefault",
+    "age",
+    "array_to_json",
+    "array_to_string",
+    "auth.email",
+    "auth.jwt",
+    "auth.uid",
+    "booleq",
+    "boolne",
+    "bpchar",
+    "byteacat",
+    "bytealike",
+    "byteanlike",
+    "cidr_abbrev",
+    "cidr_set_masklen",
+    "clock_timestamp",
+    "concat",
+    "concat_ws",
+    "current_database",
+    "current_schema",
+    "current_schemas",
+    "current_setting",
+    "current_user",
+    "date_trunc",
+    "format",
+    "format_type",
+    "gen_random_uuid",
+    "inet_abbrev",
+    "inet_merge",
+    "inet_same_family",
+    "inet_set_masklen",
+    "inet_to_cidr",
+    "inetand",
+    "inetmi",
+    "inetmi_int8",
+    "inetnot",
+    "inetor",
+    "inetpl",
+    "int8_out_of_range",
+    "int8pl_inet",
+    "json_strip_nulls",
+    "jsonb_contains",
+    "jsonb_delete",
+    "jsonb_exists",
+    "jsonb_exists_all",
+    "jsonb_exists_any",
+    "jsonb_extract_path",
+    "jsonb_extract_path_op",
+    "jsonb_extract_path_text",
+    "jsonb_extract_path_text_op",
+    "jsonb_field",
+    "jsonb_field_text",
+    "like_escape",
+    "network_broadcast",
+    "network_family",
+    "network_host",
+    "network_hostmask",
+    "network_masklen",
+    "network_netmask",
+    "network_network",
+    "network_overlap",
+    "network_show",
+    "network_sub",
+    "network_subeq",
+    "network_sup",
+    "network_supeq",
+    "now",
+    "numeric",
+    "pg_backend_pid",
+    "pg_cast",
+    "pg_encoding_to_char",
+    "pg_function_is_visible",
+    "pg_get_constraintdef",
+    "pg_get_expr",
+    "pg_get_function_arguments",
+    "pg_get_function_result",
+    "pg_get_indexdef",
+    "pg_get_statisticsobjdef_columns",
+    "pg_get_triggerdef",
+    "pg_get_userbyid",
+    "pg_input_is_valid",
+    "pg_is_in_recovery",
+    "pg_limit_value",
+    "pg_lock_access_share",
+    "pg_relation_is_publishable",
+    "pg_table_is_visible",
+    "pg_type_is_visible",
+    "quote_ident",
+    "quote_literal",
+    "random",
+    "row_to_json",
+    "session_user",
+    "set_config",
+    "similar_to_escape",
+    "statement_timestamp",
+    "textlike",
+    "to_char",
+    "to_char_of_time_type",
+    "to_json",
+    "to_jsonb",
+    "to_timestamp",
+    "transaction_timestamp",
+    "varchar",
+    "version",
+    "~~*",
+];
+
+/// Whether a function of this name may be registered: it is resolved, or it is
+/// one of the legacy functions.
+pub(crate) fn may_register(name: &str) -> bool {
+    RESOLVED_SOURCES.contains(&name) || is_resolved(name) || LEGACY_FUNCTIONS.contains(&name)
+}
+
 /// The `prosrc` of the resolved rows that the frontend does not implement.
 pub(crate) const UNIMPLEMENTED_SOURCES: &[&str] = &[
     "make_timestamptz_at_timezone",
@@ -388,5 +516,27 @@ mod tests {
                 proc.name
             );
         }
+    }
+
+    #[test]
+    fn a_legacy_function_is_not_resolved() {
+        for name in LEGACY_FUNCTIONS {
+            assert!(
+                !is_resolved(name) && !RESOLVED_SOURCES.contains(name),
+                "{name} is resolved: remove it from LEGACY_FUNCTIONS"
+            );
+        }
+    }
+
+    #[test]
+    fn the_legacy_functions_are_sorted_and_listed_once() {
+        assert!(LEGACY_FUNCTIONS.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn only_resolved_and_legacy_functions_may_be_registered() {
+        assert!(may_register("make_timestamp"));
+        assert!(may_register("quote_ident"));
+        assert!(!may_register("a_function_that_is_new"));
     }
 }

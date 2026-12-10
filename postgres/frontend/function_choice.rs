@@ -1,6 +1,11 @@
 //! Which function runs a call, from the types of its arguments. The engine
 //! asks `choose_function` for each call before it compiles it.
 //!
+//! The resolver (`function_resolution.rs`) is how a function must work: it
+//! chooses a row of `pg_proc`. The rules in this file are for the functions in
+//! `LEGACY_FUNCTIONS`, which are found by name. Do not add a function or a rule
+//! for a new function here. Add its rows to `PROCS` and resolve it.
+//!
 //! FIXME(pg-catalog): The rules here hand-code which functions of pg_proc take a numeric or a float, and what PostgreSQL does with such an argument. A lookup of the argument types in pg_proc, with the implicit casts of pg_cast, replaces them.
 
 use crate::catalog::{pg_type_category, pg_type_oid};
