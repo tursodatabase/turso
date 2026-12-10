@@ -86,7 +86,10 @@ pub(crate) unsafe extern "C" fn register_vtab_module(
             (*ext_ctx.prepare_context_generation).fetch_add(1, Ordering::Release);
         }
 
-        if kind == VTabKind::TableValuedFunction {
+        // A context without a schema registers the module only. The shared
+        // built-in extensions are registered this way, see
+        // `Database::add_builtin_function_tables`.
+        if kind == VTabKind::TableValuedFunction && !ext_ctx.schema.is_null() {
             if let Ok(vtab) = VirtualTable::function(ext_ctx.dialect.as_ref(), &name_str, syms) {
                 let table = Arc::new(Table::Virtual(vtab));
                 let mutex = &*(ext_ctx.schema as *mut Mutex<Arc<Schema>>);
@@ -319,11 +322,11 @@ impl Database {
             },
         };
 
-        // The built-in index methods, and the functions that these extensions
-        // register, are the same for every database. Thus they are registered
-        // one time for each process, in a symbol table of their own, and the
-        // databases share its maps. A database that changes a map gets its own
-        // copy.
+        // The built-in index methods, and the functions and modules that these
+        // extensions register, are the same for every database. Thus they are
+        // registered one time for each process, in a symbol table of their
+        // own, and the databases share its maps. A database that changes a map
+        // gets its own copy.
         static BUILTINS: std::sync::OnceLock<SymbolTable> = std::sync::OnceLock::new();
         let builtins = BUILTINS.get_or_init(|| {
             let mut builtins = SymbolTable::new();
@@ -338,8 +341,15 @@ impl Database {
             );
             #[cfg(all(feature = "fts", not(target_family = "wasm")))]
             index_methods.insert(FTS_INDEX_METHOD_NAME.to_string(), Arc::new(FtsIndexMethod));
-            // The registration writes to the symbol table of the context.
-            unsafe { (*ctx).syms = &mut builtins };
+            // The registration writes to the symbol table of the context. The
+            // shared table belongs to no database, so the context has no
+            // schema while it registers: a table-valued function module gets
+            // no table here, and each database gets the table of the module
+            // from add_builtin_function_tables.
+            unsafe {
+                (*ctx).syms = &mut builtins;
+                (*ctx).schema = std::ptr::null_mut();
+            }
             #[cfg(feature = "uuid")]
             crate::uuid::register_extension(&mut ext_api);
             #[cfg(feature = "time")]
@@ -347,16 +357,16 @@ impl Database {
             #[cfg(feature = "percentile")]
             crate::percentile::register_extension(&mut ext_api);
             crate::regexp::register_extension(&mut ext_api);
-            unsafe { (*ctx).syms = syms };
-            assert!(
-                builtins.vtab_modules.is_empty(),
-                "a shared built-in extension registered a module, which needs the schema of each database"
-            );
+            #[cfg(feature = "series")]
+            crate::series::register_extension(&mut ext_api);
+            unsafe {
+                (*ctx).syms = syms;
+                (*ctx).schema = schema_mutex_ptr as *mut c_void;
+            }
             builtins
         });
         self.builtin_syms.write().extend(builtins);
-        #[cfg(feature = "series")]
-        crate::series::register_extension(&mut ext_api);
+        self.add_builtin_function_tables(builtins);
         #[cfg(feature = "fs")]
         {
             let vfslist = add_builtin_vfs_extensions(Some(ext_api)).map_err(|e| e.to_string())?;
@@ -366,6 +376,52 @@ impl Database {
         }
         let _ = unsafe { Box::from_raw(ctx) };
         Ok(())
+    }
+
+    /// Puts the table of each table-valued function module of `builtins`, the
+    /// shared built-in symbol table, in the schema of the database. The table
+    /// holds no state of a database, so the databases of one dialect share it.
+    /// The dialect parses the schema that the module declares, so each dialect
+    /// has its own table. A module whose schema the dialect cannot parse gets
+    /// no table.
+    fn add_builtin_function_tables(&self, builtins: &SymbolTable) {
+        // The tables, with the name of their dialect and of their module. A
+        // process uses few dialects, and the series extension registers one
+        // module.
+        type Tables = Vec<(&'static str, String, Arc<Table>)>;
+        static TABLES: std::sync::Mutex<Tables> = std::sync::Mutex::new(Vec::new());
+        let dialect = self.dialect();
+        let modules = builtins
+            .vtab_modules
+            .iter()
+            .filter(|(_, module)| module.module_kind == VTabKind::TableValuedFunction);
+        for (name, _) in modules {
+            let table = {
+                let mut tables = TABLES.lock().unwrap_or_else(|e| e.into_inner());
+                let shared = tables
+                    .iter()
+                    .find(|(dialect_name, module_name, _)| {
+                        *dialect_name == dialect.name() && module_name == name
+                    })
+                    .map(|(_, _, table)| Arc::clone(table));
+                match shared {
+                    Some(table) => table,
+                    None => {
+                        let Ok(vtab) = VirtualTable::function(dialect.as_ref(), name, builtins)
+                        else {
+                            continue;
+                        };
+                        let table = Arc::new(Table::Virtual(vtab));
+                        tables.push((dialect.name(), name.clone(), Arc::clone(&table)));
+                        table
+                    }
+                }
+            };
+            let mut guard = self.schema.lock();
+            if let Ok(schema) = Schema::try_make_mut(&mut guard) {
+                schema.insert_table(NamespaceId::ROOT, name.as_str(), table);
+            }
+        }
     }
 }
 
