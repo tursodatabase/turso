@@ -28,7 +28,10 @@ use std::collections::HashMap;
 /// the build constant FUNC_MAX_ARGS.
 const FUNC_MAX_ARGS: usize = 100;
 
-pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), ParseError> {
+pub(crate) fn check_create_function(
+    stmt: &CreateFunctionStmt,
+    sql: &str,
+) -> Result<(), ParseError> {
     if stmt.is_procedure {
         return Err(ParseError::not_supported("CREATE PROCEDURE"));
     }
@@ -60,7 +63,10 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
             format!("functions cannot have more than {FUNC_MAX_ARGS} arguments"),
         ));
     }
-    let body = function_body(&options, stmt, is_sql)?;
+    let body = function_body(&options, stmt, &language)?;
+    if language == "plpgsql" {
+        return check_plpgsql_function(sql, result_type.as_ref(), &parameter_types);
+    }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
         _ => None,
@@ -93,6 +99,60 @@ pub(crate) fn check_create_function(stmt: &CreateFunctionStmt) -> Result<(), Par
         check_result_features(stmt, class)?;
     }
     check_option_features(&stmt.options, !parameters.is_empty())
+}
+
+/// Raises the errors of PostgreSQL's PL/pgSQL validator and compiler for a
+/// function in PL/pgSQL, whose statement has the text `sql`, then the error
+/// for the first feature that tursopg does not support.
+fn check_plpgsql_function(
+    sql: &str,
+    result_type: Option<&TypeClass>,
+    parameter_types: &[TypeClass],
+) -> Result<(), ParseError> {
+    // PostgreSQL's plpgsql_validator refuses the pseudo-types that PL/pgSQL
+    // cannot pass, before it compiles the function.
+    if let Some(TypeClass::Pseudo(name)) = result_type {
+        if !matches!(
+            name.as_str(),
+            "trigger" | "event_trigger" | "record" | "void"
+        ) && is_pseudo_type(name)
+        {
+            return Err(ParseError::sqlstate(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!("PL/pgSQL functions cannot return type {name}"),
+            ));
+        }
+    }
+    for class in parameter_types {
+        if let TypeClass::Pseudo(name) = class {
+            if name != "record" && is_pseudo_type(name) {
+                return Err(ParseError::sqlstate(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    format!("PL/pgSQL functions cannot accept type {name}"),
+                ));
+            }
+        }
+    }
+    // The compiler of libpg_query cannot look up the type of a column.
+    if parameter_types.contains(&TypeClass::ColumnType) {
+        return Err(ParseError::not_supported(
+            "%TYPE in a function parameter type",
+        ));
+    }
+    if result_type == Some(&TypeClass::ColumnType) {
+        return Err(ParseError::not_supported("%TYPE in a function result type"));
+    }
+    crate::plpgsql::compile(sql)?;
+
+    // PostgreSQL accepts the statement from here on.
+    Err(ParseError::not_supported("LANGUAGE plpgsql"))
+}
+
+/// Whether the type that [`classify_type`] classifies as a pseudo-type
+/// under `name` is a pseudo-type in PostgreSQL. The array type `cstring[]`
+/// is a base type there, and `record[]` is a pseudo-type.
+fn is_pseudo_type(name: &str) -> bool {
+    !name.ends_with("[]") || name == "record[]"
 }
 
 /// The options of CREATE FUNCTION by name, such as `language` or
@@ -297,11 +357,11 @@ fn is_output(mode: FunctionParameterMode) -> bool {
 }
 
 /// The text of the function body, or PostgreSQL's error for a function
-/// without a body or with two.
+/// without a body or with two, as PostgreSQL's interpret_AS_clause gives it.
 fn function_body<'a>(
     options: &HashMap<&str, &'a DefElem>,
     stmt: &CreateFunctionStmt,
-    is_sql: bool,
+    language: &str,
 ) -> Result<Option<&'a str>, ParseError> {
     let invalid = |message: &str| {
         ParseError::sqlstate(SQLSTATE_INVALID_FUNCTION_DEFINITION, message.to_string())
@@ -309,6 +369,11 @@ fn function_body<'a>(
     let Some(as_item) = options.get("as") else {
         if stmt.sql_body.is_none() {
             return Err(invalid("no function body specified"));
+        }
+        if language != "sql" {
+            return Err(invalid(
+                "inline SQL function body only valid for language SQL",
+            ));
         }
         return Ok(None);
     };
@@ -320,10 +385,15 @@ fn function_body<'a>(
             "AS requires a function body".to_string(),
         ));
     };
+    // A function in C can name the file and the symbol of its code.
     let body = match items.items.as_slice() {
         [item] => item,
-        [item, _] if !is_sql => item,
-        _ => return Err(invalid("only one AS item needed for language \"sql\"")),
+        [item, _] if language == "c" => item,
+        _ => {
+            return Err(invalid(&format!(
+                "only one AS item needed for language \"{language}\""
+            )))
+        }
     };
     match &body.node {
         Some(Node::String(body)) => Ok(Some(&body.sval)),

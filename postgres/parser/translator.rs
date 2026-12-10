@@ -11314,7 +11314,7 @@ pub fn try_extract_create_function(
     let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
         return Ok(None);
     };
-    crate::create_function::check_create_function(create)?;
+    crate::create_function::check_create_function(create, sql)?;
     let (schema, name) = match extract_key_columns(&create.funcname)?.as_slice() {
         [name] => (None, name.clone()),
         [schema, name] => (Some(schema.clone()), name.clone()),
