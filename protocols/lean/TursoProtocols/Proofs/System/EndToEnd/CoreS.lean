@@ -121,6 +121,7 @@ theorem G_publish {sc z} {s : Sys} {B g P} {i tx r} (hG : G sc z s B g P) (hw : 
       rw [hwi, hwt] at hx
       exact hG.wnew i hw x hx
     wr := by show ids (B ++ (P ++ [tx])) <+: s.written; rw [hwr]; simp [ids]
+    wok := hG.wok
     vlen := hG.vlen
     db := ⟨k, j, d1, d2, d3.grow (by show mf s ≤ lmx s i; omega),
       fun p => by
@@ -214,22 +215,22 @@ theorem G_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) (hG 
   | s8 r h1 h2 h3 h4 =>
     refine ⟨P, List.prefix_refl _, ?_⟩
     cases hu : tx.undo
-    · rw [e_s8 _ _ _ _ hu]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c1 (hl.trans h2) h3 h4)
+    · rw [e_s8 _ _ _ _ hu]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c1 (hl.trans h2) h3 h4 (.inr hu))
     · rw [e_s8u _ _ _ _ hu]
       exact G_release (s := { s with cur := i }) hG1 hi hw hown
         (fun hs => (h4 hs).drop_x (seg_nocommit _ _)) (fun _ h => List.mem_of_mem_drop h) trivial
         (fun _ _ => trivial) rfl rfl
-  | c1 h1 h2 h3 =>
-    exact ⟨P, List.prefix_refl _, by rw [e_c1]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c2 (hl.trans h1) h2 h3)⟩
-  | c2 h1 h2 h3 =>
-    exact ⟨P, List.prefix_refl _, by rw [e_c2]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c3 (hl.trans h1) h2 h3)⟩
-  | c3 h1 h2 h3 =>
-    exact ⟨P, List.prefix_refl _, by rw [e_c3]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c4 (hl.trans h1) h2 h3)⟩
-  | c4 h1 h2 h3 =>
+  | c1 h1 h2 h3 h4 =>
+    exact ⟨P, List.prefix_refl _, by rw [e_c1]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c2 (hl.trans h1) h2 h3 h4)⟩
+  | c2 h1 h2 h3 h4 =>
+    exact ⟨P, List.prefix_refl _, by rw [e_c2]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c3 (hl.trans h1) h2 h3 h4)⟩
+  | c3 h1 h2 h3 h4 =>
+    exact ⟨P, List.prefix_refl _, by rw [e_c3]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c4 (hl.trans h1) h2 h3 h4)⟩
+  | c4 h1 h2 h3 h4 =>
     refine ⟨P, List.prefix_refl _, ?_⟩
     rw [e_c4 _ _ _ (u32_ne0 (fun e => hb.1 (List.length_eq_zero_iff.1 e)) hb.2.2)]
-    exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c5 (hl.trans h1) h2 h3)
-  | c5 h1 h2 h3 => exact ⟨P, List.prefix_refl _, G_c5 hgd hG hw hown hin h1 h2 h3⟩
+    exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c5 (hl.trans h1) h2 h3 h4)
+  | c5 h1 h2 h3 h4 => exact ⟨P, List.prefix_refl _, G_c5 hgd hG hw hown hin h1 h2 h3 h4⟩
   | c6 r h1 h2 h3 h4 =>
     exact ⟨P, List.prefix_refl _, by rw [e_c6]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c7 r (hl.trans h1) h2 h3 h4)⟩
   | c7 r h1 h2 h3 h4 =>

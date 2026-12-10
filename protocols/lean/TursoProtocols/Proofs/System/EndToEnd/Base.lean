@@ -367,17 +367,19 @@ inductive WSt (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (i : Nat) :
       mf s + tx.spill.length ≤ s.wal.length → NormIf s B g P (segS tx) [] →
       WSt s B g P i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩ false
   | c1 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s B g P (segS tx) [] → WSt s B g P i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false
+      NormIf s B g P (segS tx) [] → (tx.spill = [] ∨ tx.undo = false) →
+      WSt s B g P i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false
   | c2 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s B g P (segS tx) [] → WSt s B g P i tx false ⟨.GetDbSize, commitCfg, none, 0#u32, none⟩ false
+      NormIf s B g P (segS tx) [] → (tx.spill = [] ∨ tx.undo = false) →
+      WSt s B g P i tx false ⟨.GetDbSize, commitCfg, none, 0#u32, none⟩ false
   | c3 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s B g P (segS tx) [] →
+      NormIf s B g P (segS tx) [] → (tx.spill = [] ∨ tx.undo = false) →
       WSt s B g P i tx false ⟨.AwaitDbSize, commitCfg, none, 0#u32, some (.DbSize (u32 1))⟩ false
   | c4 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s B g P (segS tx) [] →
+      NormIf s B g P (segS tx) [] → (tx.spill = [] ∨ tx.undo = false) →
       WSt s B g P i tx false ⟨.AwaitPages (u32 1), commitCfg, none, 0#u32, some (.Pages (u32 tx.pages.length))⟩ false
   | c5 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
-      NormIf s B g P (segS tx) [] →
+      NormIf s B g P (segS tx) [] → (tx.spill = [] ∨ tx.undo = false) →
       WSt s B g P i tx false ⟨.ReserveRange (u32 1) (u32 tx.pages.length), commitCfg, none, 0#u32, none⟩ false
   | c6 {tx} (r : FrameRange) : lmx s i = mf s + tx.spill.length →
       r.last.val = mf s + tx.spill.length + tx.pages.length →
@@ -588,6 +590,8 @@ structure G (sc : List (List Tx)) (z : List Nat) (s : Sys) (B : List Tx) (g : Na
   gen : ∀ f ∈ s.wal.take (mf s), g < f.seq
   wnew : ∀ w, s.writer = some w → ∀ f ∈ s.wal.take (wtop (s.conn w)), g < f.seq
   wr : ids (B ++ P) <+: s.written
+  /-- No transaction that rolls back after its spill writes its commit frames. -/
+  wok : ∀ a ∈ s.written, ∃ t, InS sc t ∧ t.id = a ∧ (t.spill = [] ∨ t.undo = false)
   vlen : s.dbVol.length = s.dbDur.length
   /-- Each page of the durable database file holds the frames up to some
   index in `k .. j`, and the same page of the page cache holds the frames up to
@@ -698,6 +702,7 @@ theorem G_init (sc : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat)
       gen := by simp [init]
       wnew := by intro w hw; simp [init] at hw
       wr := by simp [ids, init]
+      wok := by simp [init]
       vlen := by simp [init]
       db := ⟨0, 0, by simp [init], le_rfl, ⟨by simp [h0], fun _ _ _ _ => Nat.zero_le _⟩,
         DbPP.of_exact le_rfl (by simp [init, flat, applyC, applyTxs]) ?_,
