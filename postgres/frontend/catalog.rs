@@ -153,16 +153,16 @@ impl Dialect for PostgresDialect {
         Ok((cmd, parser.offset()))
     }
 
-    // See the feature test_assign of turso_pg_parser.
-    #[cfg(feature = "test_assign")]
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        Some(turso_pg_parser::translator::TEST_ASSIGN_FUNCTION)
+    fn compile_trigger_body(
+        &self,
+        trigger: &turso_core::schema::Trigger,
+        body: &mut turso_core::trigger_body::TriggerBody<'_, '_, '_>,
+    ) -> Result<()> {
+        crate::trigger_body::compile_trigger_body(trigger, body)
     }
 
-    // Only a test build has the marker function.
-    #[cfg(not(feature = "test_assign"))]
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn columns_written_by_trigger(&self, commands: &[ast::TriggerCmd]) -> Vec<ast::Name> {
+        crate::trigger_body::columns_written(commands)
     }
 
     fn parse_internal_column_definition(

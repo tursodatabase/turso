@@ -5,9 +5,10 @@
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
-use turso_core::ast::TypeParam;
+use turso_core::ast::{self, TypeParam};
 use turso_core::dialect::Dialect;
-use turso_core::schema::SchemaBuilder;
+use turso_core::schema::{SchemaBuilder, Trigger};
+use turso_core::trigger_body::TriggerBody;
 use turso_core::types::{Conversion, Order, Type};
 use turso_core::{Connection, Result, Value};
 
@@ -42,9 +43,70 @@ impl Dialect for AssignDialect {
         }
     }
 
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        Some("test_assign")
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        body: &mut TriggerBody<'_, '_, '_>,
+    ) -> Result<()> {
+        for command in &trigger.commands {
+            if let Some((column, value)) = assignment(command) {
+                let column = body.column(&column)?;
+                body.write_new(column, value)?;
+                continue;
+            }
+            let statement = turso_sqlite::trigger_command_statement(command, body);
+            body.run(statement)?;
+        }
+        Ok(())
     }
+
+    fn columns_written_by_trigger(&self, commands: &[ast::TriggerCmd]) -> Vec<ast::Name> {
+        commands
+            .iter()
+            .filter_map(|command| assignment(command).map(|(column, _)| column))
+            .collect()
+    }
+}
+
+/// The column and the value of `command` when it is `SELECT
+/// test_assign('column', value)` with no other clause. None for any other
+/// command.
+fn assignment(command: &ast::TriggerCmd) -> Option<(ast::Name, &ast::Expr)> {
+    let ast::TriggerCmd::Select(select) = command else {
+        return None;
+    };
+    let ast::Expr::FunctionCall {
+        name,
+        distinctness: None,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        ..
+    } = turso_core::single_value_of(select)?
+    else {
+        return None;
+    };
+    if !name.as_str().eq_ignore_ascii_case("test_assign")
+        || !order_by.is_empty()
+        || !within_group.is_empty()
+        || filter_over.filter_clause.is_some()
+        || filter_over.over_clause.is_some()
+    {
+        return None;
+    }
+    let [column, value] = args.as_slice() else {
+        return None;
+    };
+    let ast::Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
+        return None;
+    };
+    // The literal keeps its quotes, and a quote inside it is doubled.
+    let column = column
+        .strip_prefix('\'')?
+        .strip_suffix('\'')?
+        .replace("''", "'");
+    Some((ast::Name::exact(column), value))
 }
 
 /// Text that a column stores in upper case: its ENCODE changes the value.

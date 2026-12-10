@@ -15,9 +15,10 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, Trigger, TypeDef};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
+use crate::trigger_body::TriggerBody;
 use crate::vdbe::Register;
 use crate::{Connection, Func, LimboError, OpenOptions, Result, Value};
 
@@ -28,8 +29,17 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        _body: &mut TriggerBody<'_, '_, '_>,
+    ) -> Result<()> {
+        // A trigger comes from SQL, which this dialect cannot parse.
+        Err(asked_to_parse(&trigger.sql))
+    }
+
+    fn columns_written_by_trigger(&self, _commands: &[ast::TriggerCmd]) -> Vec<ast::Name> {
+        Vec::new()
     }
 
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {

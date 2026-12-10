@@ -32,11 +32,11 @@ use super::{
 
 /// A column of the table of the trigger. Only a [TriggerBody] makes one.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Column(usize);
+pub struct Column(usize);
 
 /// Writes the body of one trigger subprogram. The body ends where the last
 /// operation ends, and the statement then continues with its row.
-pub(crate) struct TriggerBody<'a, 'c, 'r> {
+pub struct TriggerBody<'a, 'c, 'r> {
     program: &'a mut ProgramBuilder,
     resolver: &'a mut Resolver<'r>,
     ctx: &'a TriggerSubprogramContext<'c>,
@@ -72,7 +72,7 @@ impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
     /// resets the count of changed rows, so that the statement does not count
     /// the rows that the body changes.
     #[turso_macros::spec(requires: is_body_statement(&statement))]
-    pub(crate) fn run(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
+    pub fn run(&mut self, mut statement: Box<ast::Stmt>) -> Result<()> {
         // The compilation of nested triggers recurses through this function,
         // so the work before and after translate_inner is in helpers that
         // are not inlined, and their values are not in this frame.
@@ -115,8 +115,22 @@ impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
         Ok(())
     }
 
+    /// The conflict resolution that the statements of the body take in place
+    /// of their own, if any. An UPSERT that updates a row sets it, so that a
+    /// statement of a trigger does not ignore an error of that update.
+    pub fn conflict_override(&self) -> Option<ast::ResolveType> {
+        self.ctx.override_conflict
+    }
+
+    /// The attached database of the trigger, or None for a trigger in the
+    /// main or the temp database. A table that the body names without a
+    /// database is in this database.
+    pub fn trigger_database(&self) -> Option<&ast::Name> {
+        self.ctx.db_name.as_ref()
+    }
+
     /// The column of the table of the trigger that `name` names.
-    pub(crate) fn column(&self, name: &ast::Name) -> Result<Column> {
+    pub fn column(&self, name: &ast::Name) -> Result<Column> {
         let (index, _) = assigned_column(&self.ctx.table, name)?;
         Ok(Column(index))
     }
@@ -129,7 +143,7 @@ impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
         bans = ["Insn::SetParam { $$$ }"],
         scope = ["core/translate/**/*.rs"],
     )]
-    pub(crate) fn write_new(&mut self, column: Column, value: &ast::Expr) -> Result<()> {
+    pub fn write_new(&mut self, column: Column, value: &ast::Expr) -> Result<()> {
         let Column(index) = column;
         let parameter = {
             let mut param_alloc = self.ctx.param_alloc.borrow_mut();
@@ -200,7 +214,7 @@ impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
     }
 
     /// Whether a part of the body can abort the statement.
-    pub(crate) fn finish(self) -> bool {
+    pub(super) fn finish(self) -> bool {
         self.may_abort
     }
 }
