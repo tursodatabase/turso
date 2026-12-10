@@ -653,3 +653,95 @@ test interval-functions-give-an-interval {
 expect {
     1 mon 6 days|2 days 02:00:00|29 days 22:00:00|1 year 2 mons 1 day
 }
+
+test to-timestamp-from-epoch-seconds {
+    SELECT to_timestamp(0)::text, to_timestamp(1767261600)::text, to_timestamp(1767261600.5)::text,
+           to_timestamp(-1)::text, to_timestamp(-62135596800)::text, to_timestamp(10000000000)::text;
+}
+expect {
+    1970-01-01 00:00:00+00|2026-01-01 10:00:00+00|2026-01-01 10:00:00.5+00|1969-12-31 23:59:59+00|0001-01-01 00:00:00+00|2286-11-20 17:46:40+00
+}
+
+test to-timestamp-rounds-to-microseconds {
+    SELECT to_timestamp(0.0000005)::text, to_timestamp(0.0000015)::text, to_timestamp(1.1234565)::text, to_timestamp(-0.0000005)::text;
+}
+expect {
+    1970-01-01 00:00:00+00|1970-01-01 00:00:00.000002+00|1970-01-01 00:00:01.123456+00|1970-01-01 00:00:00+00
+}
+
+test to-timestamp-infinity {
+    SELECT to_timestamp('Infinity'::float8)::text, to_timestamp('-Infinity'::float8)::text;
+}
+expect {
+    infinity|-infinity
+}
+
+test to-timestamp-nan {
+    SELECT to_timestamp('NaN'::float8);
+}
+@sqlstate 22008
+expect error {}
+
+test to-timestamp-too-late {
+    SELECT to_timestamp(1e15);
+}
+@sqlstate 22008
+expect error {}
+
+test to-timestamp-too-early {
+    SELECT to_timestamp(-1e15);
+}
+@sqlstate 22008
+expect error {}
+
+test to-timestamp-last-second {
+    SELECT to_timestamp(9223371331200)::text;
+}
+expect {
+    294247-01-02 00:00:00+00
+}
+
+test to-timestamp-past-the-last-second {
+    SELECT to_timestamp(9223371331200.5);
+}
+expect {
+    294247-01-02 00:00:00.499712+00
+}
+
+test to-timestamp-is-a-timestamptz {
+    SELECT to_timestamp(0) - timestamptz '1970-01-01+00' = interval '0', to_timestamp(86400) > timestamptz '1970-01-01+00';
+}
+expect {
+    t|t
+}
+
+test to-timestamp-null {
+    SELECT to_timestamp(NULL::float8) IS NULL, to_timestamp(NULL::int) IS NULL;
+}
+expect {
+    t|t
+}
+
+test to-timestamp-of-columns {
+    CREATE TABLE t (i int, b bigint, n numeric, f float8);
+    INSERT INTO t VALUES (1, 2, 3.25, 4.5), (NULL, NULL, NULL, NULL);
+    SELECT to_timestamp(i)::text, to_timestamp(b)::text, to_timestamp(n)::text, to_timestamp(f)::text FROM t ORDER BY i;
+}
+expect {
+    1970-01-01 00:00:01+00|1970-01-01 00:00:02+00|1970-01-01 00:00:03.25+00|1970-01-01 00:00:04.5+00
+    |||
+}
+
+test to-timestamp-of-text {
+    SELECT to_timestamp('2026');
+}
+expect {
+    1970-01-01 00:33:46+00
+}
+
+test to-timestamp-of-timestamp {
+    SELECT to_timestamp(timestamp '2026-01-01');
+}
+@sqlstate 42883
+expect error {}
+

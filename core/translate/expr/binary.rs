@@ -915,7 +915,7 @@ fn containment_func(
     }))
 }
 
-fn is_null_literal(expr: &Expr) -> bool {
+pub(super) fn is_null_literal(expr: &Expr) -> bool {
     matches!(expr, Expr::Literal(ast::Literal::Null))
 }
 

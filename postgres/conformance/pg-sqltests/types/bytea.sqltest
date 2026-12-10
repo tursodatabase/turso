@@ -370,7 +370,6 @@ expect {
     \x0000000100000000|\x0000000080000000|\xffffffff7fffffff
 }
 
-@compat-gap "cast:int8 -> bytea"
 test bytea-casts-a-bigint-function-result {
     CREATE TABLE n (v int);
     INSERT INTO n VALUES (1);
@@ -379,8 +378,6 @@ test bytea-casts-a-bigint-function-result {
 expect {
     \x0000000000000001|\x0000000000000001
 }
-@sqlstate 23000
-expect @tursopg error {}
 
 test bytea-casts-an-integer-by-the-width-of-its-type {
     CREATE TABLE n (v int);

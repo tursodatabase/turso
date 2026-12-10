@@ -1,6 +1,11 @@
 //! Which function runs a call, from the types of its arguments. The engine
 //! asks `choose_function` for each call before it compiles it.
 //!
+//! The resolver (`function_resolution.rs`) is how a function must work: it
+//! chooses a row of `pg_proc`. The rules in this file are for the functions in
+//! `LEGACY_FUNCTIONS`, which are found by name. Do not add a function or a rule
+//! for a new function here. Add its rows to `PROCS` and resolve it.
+//!
 //! FIXME(pg-catalog): The rules here hand-code which functions of pg_proc take a numeric or a float, and what PostgreSQL does with such an argument. A lookup of the argument types in pg_proc, with the implicit casts of pg_cast, replaces them.
 
 use crate::catalog::{pg_type_category, pg_type_oid};
@@ -33,7 +38,7 @@ enum NumericRow {
 }
 
 /// FIXME(pg-catalog): This is the list of rows of pg_proc that take a numeric and that tursopg runs. A call with a numeric argument and no row here is refused, as a call with no row in pg_proc is. A lookup of the argument types in pg_proc replaces the list.
-const NUMERIC_ROWS: [(&str, NumericRow); 54] = [
+const NUMERIC_ROWS: [(&str, NumericRow); 53] = [
     ("coalesce", NumericRow::PassThrough),
     ("ifnull", NumericRow::PassThrough),
     ("nullif", NumericRow::PassThrough),
@@ -87,7 +92,6 @@ const NUMERIC_ROWS: [(&str, NumericRow); 54] = [
     ("asin", NumericRow::CastToFloat8),
     ("acos", NumericRow::CastToFloat8),
     ("atan", NumericRow::CastToFloat8),
-    ("to_char", NumericRow::CastToFloat8),
     ("make_interval", NumericRow::CastToFloat8),
 ];
 
@@ -187,13 +191,6 @@ pub(crate) fn choose_function(
                 Some(choice) => choice,
                 None => FunctionChoice::LeftToTheEngine,
             }
-        }
-        "to_char" if args.first().and_then(registered_time_type).is_some() => {
-            FunctionChoice::Chosen(ChosenFunction {
-                function: Some("to_char_of_time_type".to_string()),
-                cast_args: vec![],
-                cast_result: None,
-            })
         }
         "sum" | "avg"
             if matches!(
@@ -579,7 +576,11 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
         && args
             .iter()
             .any(|arg| registered_time_type(arg) == Some("timestamp"));
-    if let [OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed] = args {
+    if let [OperandType::StringLiteral(_)
+    | OperandType::Untyped
+    | OperandType::Unnamed
+    | OperandType::Null] = args
+    {
         return Err(sqlstate_error_with_hint(
             SQLSTATE_AMBIGUOUS_FUNCTION,
             "function age(unknown) is not unique",
@@ -596,7 +597,7 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
                     "timestamptz"
                 }))
             }
-            OperandType::Unnamed => None,
+            OperandType::Unnamed | OperandType::Null => None,
             _ => match registered_time_type(arg) {
                 Some("timestamp" | "timestamptz") => None,
                 Some("date") => Some(type_named("timestamp")),
@@ -631,7 +632,10 @@ fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
         OperandType::StringLiteral(_) | OperandType::Untyped if args.len() == 3 => {
             Some(type_named("timestamptz"))
         }
-        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+        OperandType::StringLiteral(_)
+        | OperandType::Untyped
+        | OperandType::Unnamed
+        | OperandType::Null
             if args.len() == 2 =>
         {
             let names = names();
@@ -644,7 +648,7 @@ fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
                 "Could not choose a best candidate function. You might need to add explicit type casts.",
             ));
         }
-        OperandType::Unnamed => None,
+        OperandType::Unnamed | OperandType::Null => None,
         arg => match registered_time_type(arg) {
             Some("timestamp" | "timestamptz" | "interval") => None,
             Some("date") => Some(type_named("timestamptz")),
@@ -677,7 +681,10 @@ fn choose_row_to_json(args: &[OperandType]) -> Result<FunctionChoice> {
     let has_no_type = |arg: &OperandType| {
         matches!(
             arg,
-            OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+            OperandType::StringLiteral(_)
+                | OperandType::Untyped
+                | OperandType::Unnamed
+                | OperandType::Null
         )
     };
     let record = &args[0];

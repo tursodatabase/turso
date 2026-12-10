@@ -71,6 +71,16 @@ pub(crate) enum Reason {
     MissingType,
 }
 
+/// The result type of the call, for a function, an aggregate or a window
+/// function: the `prorettype` of the row that PostgreSQL picks.
+pub(crate) fn resolve_result_type(
+    catalog: &dyn Catalog,
+    name: &str,
+    arguments: &[ArgType],
+) -> Option<i64> {
+    function::result_type(catalog, name, arguments)
+}
+
 /// Chooses the function that PostgreSQL runs for `name(arguments)`.
 pub(crate) fn resolve_function(
     catalog: &dyn Catalog,
@@ -111,6 +121,24 @@ mod tests {
             Resolution::Resolved(call) => call,
             other => panic!("{name} is not resolved: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_result_type_of_a_call_is_the_prorettype_of_its_row() {
+        let result = |name: &str, args: &[ArgType]| resolve_result_type(&PgCatalog, name, args);
+        let (int8, numeric, float8) = (20, 1700, 701);
+        assert_eq!(result("count", &[]), Some(int8));
+        assert_eq!(result("count", &[ArgType::Known(INT4)]), Some(int8));
+        assert_eq!(result("row_number", &[]), Some(int8));
+        assert_eq!(result("percent_rank", &[]), Some(float8));
+        assert_eq!(result("sum", &[ArgType::Known(INT4)]), Some(int8));
+        assert_eq!(result("sum", &[ArgType::Known(int8)]), Some(numeric));
+        assert_eq!(
+            result("mod", &[ArgType::Known(INT4), ArgType::Known(INT4)]),
+            Some(INT4)
+        );
+        assert_eq!(result("sqrt", &[ArgType::Known(float8)]), Some(float8));
+        assert_eq!(result("a_function_that_does_not_exist", &[]), None);
     }
 
     #[test]

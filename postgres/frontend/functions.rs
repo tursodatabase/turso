@@ -66,6 +66,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_numeric_operator_functions(options);
     let options = crate::pg_type::register_date_operator_functions(options);
     let options = crate::pg_type::register_datetime_functions(options);
+    let options = crate::pg_type::register_number_format_functions(options);
     let options = crate::pg_type::register_interval_operator_functions(options);
     let options = crate::pg_type::register_interval_aggregates(options);
     let options = crate::pg_type::register_bytea_functions(options);
@@ -362,30 +363,6 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             .and_then(|oid| crate::catalog::pg_get_indexdef(connection, oid)),
         "pg_get_triggerdef"(FunctionArity::OneOf(&[1, 2]), false) => None::<String>,
         "pg_get_expr"(FunctionArity::OneOf(&[2, 3]), true) => exec_pg_get_expr(args)?,
-        "to_char"(FunctionArity::Exact(2), true) => {
-            // to_char is strict: a NULL argument gives NULL for every argument type.
-            if args.iter().any(|arg| matches!(arg.get_value(), Value::Null)) {
-                None
-            } else {
-                exec_to_char(args[0].get_value(), &text_arg(args, 1))?
-            }
-        },
-        // Registered so that the core time extension's to_timestamp, which
-        // returns a blob, never answers a PostgreSQL query.
-        "to_timestamp"(FunctionArity::OneOf(&[1, 2]), true) => Err::<Timestamptz, _>(
-            sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "to_timestamp is not supported", None,
-            )
-        )?,
-        // FIXME(pg-catalog): `to_char` writes numbers only. The function that function_choice.rs names for a date or a timestamp stands for PostgreSQL's `to_char(timestamp, text)`, which is not ported.
-        "to_char_of_time_type"(FunctionArity::Exact(2), true) => {
-            if args.iter().any(|arg| matches!(arg.get_value(), Value::Null)) {
-                None::<String>
-            } else {
-                return Err(to_char_not_supported());
-            }
-        },
         "pg_input_is_valid"(FunctionArity::Exact(2), true) => {
             exec_pg_input_is_valid(connection, args[0].get_value(), args[1].get_value())?
         },
@@ -476,9 +453,39 @@ pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
     native_scalar_function(name, arity, deterministic, step, true)
 }
 
-/// A PostgreSQL function that takes the stored form of a registered type
-/// that is not numeric. A blob that it gets is never a stored numeric, so the
-/// function does not look for one.
+/// The public name of a function that the resolver chooses the row of. The
+/// engine looks up the name and the number of arguments when it binds a
+/// statement, and the resolver then renames the call to the `prosrc` of its
+/// row, so this function runs only for a call that the resolver did not choose.
+pub(crate) fn resolved_function(
+    name: &'static str,
+    arity: FunctionArity,
+    deterministic: bool,
+) -> ExternalFunc {
+    native_scalar_function(name, arity, deterministic, not_resolved, false)
+}
+
+fn not_resolved(_: &ScalarFuncContext<'_>, _: &[Register]) -> Result<Value> {
+    Err(LimboError::InternalError(
+        "the call was not resolved to a row of pg_proc".to_string(),
+    ))
+}
+
+/// The value and the format of a call of `to_char`, which is strict: `None`
+/// when an argument is NULL.
+pub(crate) fn to_char_arguments(args: &[Register]) -> Result<Option<(&Value, &str)>> {
+    let (value, format) = (args[0].get_value(), args[1].get_value());
+    match (value, format) {
+        (Value::Null, _) | (_, Value::Null) => Ok(None),
+        (value, Value::Text(format)) => Ok(Some((value, format.as_str()))),
+        (_, other) => Err(LimboError::InternalError(format!(
+            "to_char got {other}, which is not a format"
+        ))),
+    }
+}
+
+/// A PostgreSQL function that takes the stored form of a registered type, a
+/// numeric included. A blob argument reaches the function whatever it holds.
 pub(crate) fn pg_stored_value_function<O: ScalarReturn + 'static>(
     name: &'static str,
     arity: FunctionArity,
@@ -495,6 +502,10 @@ fn native_scalar_function<O: ScalarReturn + 'static>(
     step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
     rejects_stored_numeric: bool,
 ) -> ExternalFunc {
+    assert!(
+        crate::procs::may_register(name),
+        "{name} is not a resolved function. Add its rows of pg_proc to PROCS and resolve it; see procs.rs"
+    );
     ExternalFunc::new_native_scalar(
         name.to_string(),
         arity,
@@ -2774,38 +2785,6 @@ pub(crate) fn format_type(type_oid: i64, typemod: Option<i64>) -> String {
     crate::pg_type::type_format_name(type_oid, typemod).unwrap_or_else(|| "???".to_string())
 }
 
-/// Simplified to_char: formats a number with the given format pattern.
-/// Supports basic PG numeric format patterns (9, 0, S, MI, FM, D, G, PR, TH, L).
-/// Any other argument, such as a timestamp, fails with 0A000 instead of
-/// returning NULL.
-fn exec_to_char(value: &Value, format: &str) -> Result<Option<String>> {
-    let num = match value {
-        Value::Null => return Ok(None),
-        Value::Numeric(_) => value.as_float(),
-        Value::Text(t) => match t.as_str().parse::<f64>() {
-            Ok(num) => num,
-            Err(_) => return Err(to_char_not_supported()),
-        },
-        _ => return Err(to_char_not_supported()),
-    };
-    if num.is_nan() {
-        return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "to_char does not support NaN",
-            None,
-        ));
-    }
-    Ok(Some(pg_to_char_numeric(num, format)))
-}
-
-fn to_char_not_supported() -> LimboError {
-    sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "to_char is supported only for numbers",
-        None,
-    )
-}
-
 /// pg_input_is_valid(text, type) → boolean
 /// Returns true if the text is valid input for the given type.
 fn exec_pg_input_is_valid(
@@ -3119,113 +3098,6 @@ fn validate_json_braces(s: &str) -> bool {
         }
     }
     stack.is_empty() && !in_string
-}
-
-/// Format a number using PG's to_char numeric format patterns.
-fn pg_to_char_numeric(num: f64, format: &str) -> String {
-    let is_negative = num < 0.0;
-    let abs_num = num.abs();
-
-    // Parse format string for flags
-    let upper_fmt = format.to_uppercase();
-    let fm = upper_fmt.contains("FM"); // fill mode (suppress padding)
-    let has_pr = upper_fmt.contains("PR"); // angle brackets for negative
-    let has_s = upper_fmt.contains('S'); // sign
-    let has_mi = upper_fmt.starts_with("MI") || upper_fmt.ends_with("MI");
-
-    // Count digit positions
-    let mut integer_digits = 0;
-    let mut decimal_digits = 0;
-    let mut leading_zeros = 0;
-    let mut seen_dot = false;
-
-    for ch in upper_fmt.chars() {
-        match ch {
-            '9' => {
-                if seen_dot {
-                    decimal_digits += 1;
-                } else {
-                    integer_digits += 1;
-                }
-            }
-            '0' => {
-                if seen_dot {
-                    decimal_digits += 1;
-                } else {
-                    integer_digits += 1;
-                    leading_zeros += 1;
-                }
-            }
-            'D' | '.' => seen_dot = true,
-            _ => {}
-        }
-    }
-
-    if integer_digits == 0 && decimal_digits == 0 {
-        return format!("{num}");
-    }
-
-    // Format the number
-    let formatted = if decimal_digits > 0 {
-        let prec = decimal_digits;
-        format!("{abs_num:.prec$}")
-    } else {
-        let int_val = abs_num as i64;
-        format!("{int_val}")
-    };
-
-    // Split into integer and decimal parts
-    let parts: Vec<&str> = formatted.split('.').collect();
-    let int_part = parts[0];
-    let dec_part = if parts.len() > 1 { parts[1] } else { "" };
-
-    // Pad integer part
-    let padded_int = if !fm {
-        let width = integer_digits.max(int_part.len());
-        if leading_zeros > 0 {
-            format!("{int_part:0>width$}")
-        } else {
-            format!("{int_part:>width$}")
-        }
-    } else {
-        int_part.to_string()
-    };
-
-    // Build result
-    let mut result = if decimal_digits > 0 {
-        format!("{padded_int}.{dec_part}")
-    } else {
-        padded_int
-    };
-
-    // Add sign
-    if has_pr {
-        result = if is_negative {
-            format!("<{result}>")
-        } else {
-            format!(" {result} ")
-        };
-    } else if has_s {
-        let sign_pos = upper_fmt.find('S').unwrap_or(0);
-        let sign = if is_negative { "-" } else { "+" };
-        if sign_pos == 0 {
-            result = format!("{sign}{result}");
-        } else {
-            result = format!("{result}{sign}");
-        }
-    } else if has_mi {
-        if is_negative {
-            result = format!("{result}-");
-        } else {
-            result = format!("{result} ");
-        }
-    } else if is_negative {
-        result = format!("-{result}");
-    } else {
-        result = format!(" {result}");
-    }
-
-    result
 }
 
 #[cfg(test)]

@@ -57,6 +57,7 @@ A release build takes several times longer than a debug build and doubles the si
   time. Do not add code or tests for a case that only a read-only open shows, and do not
   report such a case as a problem in reviews.
 - Put PostgreSQL code in `postgres/`.
+- A new PostgreSQL function needs its rows of `pg_proc` in `postgres/frontend/procs.rs`, so that the resolver chooses the row of each call. Do not add a function to `LEGACY_FUNCTIONS` or a rule for it to `function_choice.rs`.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).
 - When code hand-codes a PostgreSQL rule because Turso lacks the PostgreSQL facility

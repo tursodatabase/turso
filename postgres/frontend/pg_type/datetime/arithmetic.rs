@@ -250,24 +250,29 @@ fn start_of_day(tm: &mut Tm) {
 
 /// The day of the week of a Julian day, 0 for Sunday.
 pub(super) fn weekday(julian: i32) -> i32 {
-    (julian + 1).rem_euclid(7)
+    julian.wrapping_add(1).rem_euclid(7)
+}
+
+/// The Monday that starts the ISO week of the year that `day4`, the Julian
+/// day of its January 4th, is in. The arithmetic of this function and of the
+/// ones below wraps as the C `int` arithmetic does, because the fields of an
+/// interval can hold any `int`.
+fn week_start(day4: i32) -> i32 {
+    day4.wrapping_sub(weekday(day4.wrapping_sub(1)))
 }
 
 /// `date2isoweek`: the ISO 8601 week of a date.
 pub(super) fn iso_week(year: i32, mon: i32, mday: i32) -> i32 {
     let day = date2j(year, mon, mday);
-    let mut day4 = date2j(year, 1, 4);
-    let mut day0 = weekday(day4 - 1);
-    if day < day4 - day0 {
-        day4 = date2j(year - 1, 1, 4);
-        day0 = weekday(day4 - 1);
+    let mut start = week_start(date2j(year, 1, 4));
+    if day < start {
+        start = week_start(date2j(year.wrapping_sub(1), 1, 4));
     }
-    let mut week = (day - (day4 - day0)) / 7 + 1;
+    let mut week = day.wrapping_sub(start) / 7 + 1;
     if week >= 52 {
-        day4 = date2j(year + 1, 1, 4);
-        day0 = weekday(day4 - 1);
-        if day >= day4 - day0 {
-            week = (day - (day4 - day0)) / 7 + 1;
+        let next = week_start(date2j(year.wrapping_add(1), 1, 4));
+        if day >= next {
+            week = day.wrapping_sub(next) / 7 + 1;
         }
     }
     week
@@ -277,29 +282,23 @@ pub(super) fn iso_week(year: i32, mon: i32, mday: i32) -> i32 {
 pub(super) fn iso_year(year: i32, mon: i32, mday: i32) -> i32 {
     let day = date2j(year, mon, mday);
     let mut year = year;
-    let mut day4 = date2j(year, 1, 4);
-    let mut day0 = weekday(day4 - 1);
-    if day < day4 - day0 {
-        day4 = date2j(year - 1, 1, 4);
-        day0 = weekday(day4 - 1);
-        year -= 1;
+    let mut start = week_start(date2j(year, 1, 4));
+    if day < start {
+        year = year.wrapping_sub(1);
+        start = week_start(date2j(year, 1, 4));
     }
-    let week = (day - (day4 - day0)) / 7 + 1;
-    if week >= 52 {
-        day4 = date2j(year + 1, 1, 4);
-        day0 = weekday(day4 - 1);
-        if day >= day4 - day0 {
-            year += 1;
-        }
+    let week = day.wrapping_sub(start) / 7 + 1;
+    if week >= 52 && day >= week_start(date2j(year.wrapping_add(1), 1, 4)) {
+        year = year.wrapping_add(1);
     }
     year
 }
 
 /// `isoweek2j`: the Julian day of the Monday of ISO week `week` of `year`.
-fn iso_week_to_julian(year: i32, week: i32) -> i32 {
-    let day4 = date2j(year, 1, 4);
-    let day0 = weekday(day4 - 1);
-    (week - 1) * 7 + (day4 - day0)
+pub(super) fn iso_week_to_julian(year: i32, week: i32) -> i32 {
+    week.wrapping_sub(1)
+        .wrapping_mul(7)
+        .wrapping_add(week_start(date2j(year, 1, 4)))
 }
 
 #[cfg(test)]
@@ -313,5 +312,17 @@ mod tests {
         assert_eq!(iso_year(2018, 12, 31), 2019);
         assert_eq!(iso_year(2024, 6, 15), 2024);
         assert_eq!(iso_year(44, 3, 15), 44);
+    }
+
+    #[test]
+    fn the_julian_day_wraps_for_fields_that_hold_any_int() {
+        assert_eq!(date2j(178_000_000, 0, 0), 590_376_588);
+        assert_eq!(date2j(5_965_233, 0, 0), -2_114_489_653);
+        assert_eq!(date2j(0, 0, i32::MAX), -2_145_762_621);
+        let _ = (
+            iso_week_to_julian(i32::MAX, i32::MAX),
+            iso_year(i32::MAX, 12, i32::MAX),
+            iso_week(i32::MIN, 1, i32::MIN),
+        );
     }
 }

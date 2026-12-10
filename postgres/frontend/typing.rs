@@ -1,5 +1,6 @@
 //! The type of an expression, by the rules of SQLite.
 
+use crate::resolve::{resolve_result_type, ArgType, PgCatalog};
 use turso_core::ast;
 use turso_core::dialect::{
     array_valued_type, cast_type, field_type, first_and_third_arguments, iif_values, is_domain,
@@ -120,6 +121,9 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::Raise(..) => ExprType::Null,
         // Expressions whose value is never a custom-type value. SQLite's affinity
         // gives their built-in type.
+        ast::Expr::FunctionCallStar { name, .. } if name.as_str().eq_ignore_ascii_case("count") => {
+            pg_proc_type(name.as_str(), &[], typer).unwrap_or_else(|| typer.affinity_type(expr))
+        }
         ast::Expr::FunctionCallStar { .. }
         // `CAST(x AS)`, a SQLite cast with no type name.
         | ast::Expr::Cast {
@@ -276,6 +280,48 @@ fn custom_operator_type(
 }
 
 fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -> ExprType {
+    let ty = declared_function_type(name, args, typer);
+    if !matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
+        return ty;
+    }
+    pg_proc_type(name.as_str(), args, typer).unwrap_or(ty)
+}
+
+/// The type that the row of `pg_proc` for the call gives the result, when the
+/// type of every argument is known.
+///
+/// FIXME(pg-numeric-wire): the engine's functions return an integer or a real
+/// where pg_proc says numeric, and the server describes numeric as float8.
+///
+/// FIXME(pg-catalog): `declared_function_type` hand-codes the result types of
+/// functions. It is asked first, and this answers for every call that it
+/// leaves untyped. A rule of `declared_function_type` goes away when this
+/// gives the same type.
+fn pg_proc_type(name: &str, args: &[Box<ast::Expr>], typer: &ExprTyper) -> Option<ExprType> {
+    let types = args
+        .iter()
+        .map(|arg| pg_proc_argument_type(arg, typer))
+        .collect::<Option<Vec<_>>>()?;
+    let result = resolve_result_type(&PgCatalog, &name.to_ascii_lowercase(), &types)?;
+    let row = turso_pg_catalog::PgType::by_oid(u32::try_from(result).ok()?)?;
+    typer.registered_type(row.typname)
+}
+
+fn pg_proc_argument_type(arg: &ast::Expr, typer: &ExprTyper) -> Option<ArgType> {
+    match typer.type_of(arg) {
+        ExprType::Untyped | ExprType::Null => Some(ArgType::Unknown),
+        ExprType::Custom { type_def, .. } => {
+            crate::catalog::registered_type_oid(type_def.stored_name()).map(ArgType::Known)
+        }
+        _ => None,
+    }
+}
+
+fn declared_function_type(
+    name: &ast::Name,
+    args: &[Box<ast::Expr>],
+    typer: &ExprTyper,
+) -> ExprType {
     let Ok(Some(func)) = typer.resolve_function(name.as_str(), args.len()) else {
         return ExprType::Builtin(BuiltinType::Any);
     };

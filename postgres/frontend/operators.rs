@@ -184,7 +184,10 @@ fn check_enum_operands(op: &str, operands: &[OperandType]) -> Result<()> {
     }
     let fits = |operand: &OperandType| match operand {
         OperandType::Enum(ty) => ty.name.eq_ignore_ascii_case(&enum_type.name),
-        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => true,
+        OperandType::StringLiteral(_)
+        | OperandType::Untyped
+        | OperandType::Unnamed
+        | OperandType::Null => true,
         OperandType::Registered(_) | OperandType::Engine { .. } | OperandType::Record => false,
     };
     if COMPARISONS.contains(&op) && operands.iter().all(fits) {
@@ -333,7 +336,7 @@ fn jsonb_delete_choice(right: &OperandType) -> Result<OperatorChoice> {
         // FIXME(registered-types): Core gives no type to a parameter and to some function results, such as `count(*)`. Such an operand is cast to text, as PostgreSQL reads a parameter, also one that the server binds as a number. PostgreSQL fails with 42883 for `jsonb - count(*)`, because count(*) is a bigint. A type for each expression replaces this.
         OperandType::Untyped => (TEXT, true),
         // FIXME(registered-types): Core gives no type to NULL, to a scalar subquery and to a column of a subquery that reads a table. Such an operand goes to jsonb_delete as it is, and the function chooses by the value what it deletes: an integer deletes an element. PostgreSQL chooses by the type of the operand. A type for each expression replaces this.
-        OperandType::Unnamed => (TEXT, false),
+        OperandType::Unnamed | OperandType::Null => (TEXT, false),
         other => match jsonb_delete_right_type(other) {
             Some(oid) => (oid, false),
             None => {
@@ -435,9 +438,10 @@ pub(crate) fn operand_type_name(operand: &OperandType) -> String {
             ty.array_dimensions,
         ),
         OperandType::Record => return "record".to_string(),
-        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed => {
-            return "unknown".to_string()
-        }
+        OperandType::StringLiteral(_)
+        | OperandType::Untyped
+        | OperandType::Unnamed
+        | OperandType::Null => return "unknown".to_string(),
     };
     let brackets = if array_dimensions > 0 { "[]" } else { "" };
     format!("{name}{brackets}")
@@ -1438,7 +1442,10 @@ fn refuse_enum_next_to_another_type(construct: &str, operands: &[OperandType]) -
     let mismatch = operands.iter().find(|other| {
         !matches!(
             other,
-            OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+            OperandType::StringLiteral(_)
+                | OperandType::Untyped
+                | OperandType::Unnamed
+                | OperandType::Null
         ) && !same_enum(other)
     });
     match mismatch {
@@ -1642,7 +1649,10 @@ fn checked_operand_types(operands: &[OperandType]) -> Option<Vec<Option<Checked>
                 ty,
                 array_dimensions,
             } => checked_engine_type(*ty, *array_dimensions).map(Some),
-            OperandType::Enum(_) | OperandType::Record | OperandType::Unnamed => None,
+            OperandType::Enum(_)
+            | OperandType::Record
+            | OperandType::Unnamed
+            | OperandType::Null => None,
         })
         .collect()
 }
