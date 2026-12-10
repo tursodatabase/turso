@@ -69,7 +69,7 @@ theorem effect_bound_holds : Props.EffectBound :=
   fun _ _ _ _ _ _ _ hv hnew hl h => effect_bound hv hnew hl h
 
 theorem good_scripts_exist_holds : Props.GoodScriptsExist :=
-  ⟨[[⟨1, [], [0]⟩]], by unfold GoodScripts; decide⟩
+  ⟨[[⟨1, [], [0], false⟩]], by unfold GoodScripts; decide⟩
 
 theorem valid_env_exists_holds : Props.ValidEnvExists :=
   ⟨fun _ e => match e with
