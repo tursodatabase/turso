@@ -1263,8 +1263,9 @@ pub struct ProgramState {
     /// here while those rows reach the materialized views, their index-method
     /// writes finish and, in autocommit mode, the transaction commits them.
     /// Each of these steps can wait for I/O (see
-    /// `Program::finish_pending_fail`).
-    pending_fail_error: Option<LimboError>,
+    /// `Program::finish_pending_fail`). Boxed, because the error is rare and
+    /// large.
+    pending_fail_error: Option<Box<LimboError>>,
     /// True once the Halt opcode has started finishing the statement. The
     /// statement's outcome is decided at that point, so an interrupt request
     /// arriving during Halt's resumable work (staging index-method writes,
@@ -2258,7 +2259,9 @@ pub(crate) struct StmtFkViolations {
     /// Earliest non-action violation among the currently open counts.
     open_violation: OpenFkViolation,
     /// First RESTRICT violation that `FkRestrict` kept because `count > 0`.
-    restrict_violation: Option<PendingFkRestrictViolation>,
+    /// Boxed, like the error of `open_violation`: each statement has these
+    /// fields, and most statements have no foreign-key violation.
+    restrict_violation: Option<Box<PendingFkRestrictViolation>>,
 }
 
 #[derive(Clone, Default)]
@@ -2268,7 +2271,7 @@ enum OpenFkViolation {
     None,
     /// The first non-action violation since `count` was last zero, with no
     /// decrement since to make its identity uncertain.
-    First(LimboError),
+    First(Box<LimboError>),
     /// A non-action violation was counted while `count` remained positive,
     /// but its exact key is unknown (another count was already open, or a
     /// decrement made it uncertain which violation remains open).
@@ -2299,7 +2302,7 @@ impl StmtFkViolations {
     fn count_violation(&mut self, first_error: impl FnOnce() -> Option<LimboError>) {
         if self.count == 0 {
             self.open_violation = match first_error() {
-                Some(err) => OpenFkViolation::First(err),
+                Some(err) => OpenFkViolation::First(Box::new(err)),
                 None => OpenFkViolation::Unknown,
             };
         } else if matches!(self.open_violation, OpenFkViolation::None) {
@@ -2337,10 +2340,10 @@ impl StmtFkViolations {
 
     fn record_restrict(&mut self, error: LimboError) {
         if self.restrict_violation.is_none() {
-            self.restrict_violation = Some(PendingFkRestrictViolation {
+            self.restrict_violation = Some(Box::new(PendingFkRestrictViolation {
                 error,
                 preceded_by_violation: !matches!(self.open_violation, OpenFkViolation::None),
-            });
+            }));
         }
     }
 
@@ -2353,7 +2356,7 @@ impl StmtFkViolations {
                 Some(restrict.error.clone())
             }
             (true, _) => Some(match &self.open_violation {
-                OpenFkViolation::First(err) => err.clone(),
+                OpenFkViolation::First(err) => (**err).clone(),
                 OpenFkViolation::None | OpenFkViolation::Unknown => {
                     LimboError::ForeignKeyConstraint("FOREIGN KEY constraint failed".to_string())
                 }
@@ -3306,7 +3309,7 @@ impl Program {
         if let Err(abort_err) = self.abort(connection, pager, Some(&fail_error), state, true) {
             tracing::error!("Abort failed after keeping the FAIL changes: {abort_err}");
         }
-        Some(ProgramStep::Error(fail_error.into()))
+        Some(ProgramStep::Error(fail_error))
     }
 
     /// Commits the autocommit transaction of a statement that keeps its
@@ -3492,7 +3495,7 @@ impl Program {
                 && self.resolve_type == ResolveType::Fail)
                 || matches!(err, LimboError::Raise(ResolveType::Fail, _)) =>
             {
-                state.pending_fail_error = Some(err);
+                state.pending_fail_error = Some(Box::new(err));
                 None
             }
             err => {
