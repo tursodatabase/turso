@@ -467,10 +467,10 @@ expect @tursopg error {
 }
 
 # PostgreSQL refuses a subquery in the WHEN condition. tursopg refuses CREATE
-# FUNCTION before it, with the same SQLSTATE. The gap lints compare only the
-# SQLSTATE of an error, so this test has no `@compat-gap`. Its
-# `expect @tursopg` block keeps the message, so the change that adds CREATE
-# FUNCTION must update this test.
+# TRIGGER, with the same SQLSTATE. The gap lints compare only the SQLSTATE of
+# an error, so this test has no `@compat-gap`. Its `expect @tursopg` block
+# keeps the message, so the change that adds CREATE TRIGGER must update this
+# test.
 test when-condition-with-subquery {
     CREATE TABLE t (a int);
     CREATE FUNCTION keep_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
@@ -482,7 +482,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    CREATE TRIGGER is not supported
 }
 
 # AFTER ROW triggers. PostgreSQL runs them when the statement has changed all

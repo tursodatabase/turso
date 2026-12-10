@@ -872,7 +872,7 @@ fn execute_prepared(
 /// Refuses the modifiers written after the types of a function, as
 /// PostgreSQL does before it ignores them.
 fn check_function_modifiers(
-    definition: &turso_pg_parser::translator::SqlFunctionDefinition,
+    definition: &turso_pg_parser::translator::FunctionDefinition,
 ) -> std::result::Result<(), ParseError> {
     for parameter in &definition.parameters {
         crate::pg_type::check_written_modifiers(&parameter.type_name, &parameter.type_modifiers)?;
