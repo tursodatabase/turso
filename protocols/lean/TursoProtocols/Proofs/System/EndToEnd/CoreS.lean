@@ -17,6 +17,15 @@ theorem conn_setJ (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCore) (b 
   conn_upd_self s i _ hi
 
 /-- `G` after a step that changes only the stage of the writer. -/
+theorem Run.cur {s : Sys} {i tx Q L X0} (h : Run s i tx Q L X0) (hi : i < s.conns.length) {sp c b} :
+    Run (setJ { s with cur := i } i tx sp c b) i tx Q L X0 :=
+  h.congr (by simp [setJ, conn_upd_self, hi]; rfl) rfl rfl (le_refl _)
+
+theorem Run.curU {s : Sys} {i tx Q L X0} (h : Run s i tx Q L X0) (hi : i < s.conns.length)
+    {f : Conn → Conn} (hf : ∀ k, (f k).svp = k.svp) {sp c b} :
+    Run (setJ ({ s with cur := i }.updConn i f) i tx sp c b) i tx Q L X0 :=
+  h.congr (by simp [setJ, conn_upd_self, length_upd, hi, hf]; rfl) rfl rfl (le_refl _)
+
 theorem G_stage {sc z} {s : Sys} {B g P} {i tx sp c sp' c' b'} (hG : G sc z s B g P)
     (hw : s.writer = some i) (hj : (s.conn i).job = .core tx sp c false) (hin : InS sc tx)
     (hwn : wtop { s.conn i with job := .core tx sp' c' b' } ≤ wtop (s.conn i))
@@ -194,34 +203,61 @@ theorem G_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) (hG 
       lmx (setJ ({ s with cur := i }.updConn i fun k => { k with localMax := v }) i tx sp' c' b') i = v.val :=
     Eq.trans (lmx_setJ _ i tx _ _ _ (by rw [length_upd]; exact hi)) (lmx_set _ i _ hi)
   cases hst with
-  | s1 h1 h2 h3 =>
-    exact ⟨P, List.prefix_refl _, by rw [e_s1]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s2 h1 (hl.trans h2) h3)⟩
-  | s2 h1 h2 h3 =>
+  | s1 h1 h2 h3 hR =>
+    exact ⟨P, List.prefix_refl _, by
+      rw [e_s1 _ _ _ hR.q]
+      exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s2 h1 (hl.trans h2) h3 (hR.cur hi))⟩
+  | s2 h1 h2 h3 hR =>
     refine ⟨P, List.prefix_refl _, ?_⟩
-    rw [e_s2 _ _ _ (u32_ne0 (fun e => h1 (List.length_eq_zero_iff.1 e)) hb.2.1)]
-    exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s3 h1 (hl.trans h2) h3)
-  | s3 h1 h2 h3 =>
-    exact ⟨P, List.prefix_refl _, by rw [e_s3]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s4 h1 (hl.trans h2) h3)⟩
-  | s4 h1 h2 h3 => exact ⟨P, List.prefix_refl _, G_s4 hgd hG hw hown hin h1 h2 h3⟩
-  | s5 r h1 h2 h3 h4 h5 =>
-    exact ⟨P, List.prefix_refl _, by rw [e_s5]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s6 r h1 (hl.trans h2) h3 h4 h5)⟩
-  | s6 r h1 h2 h3 h4 h5 =>
+    rw [e_s2 _ _ _ (u32_ne0 (fun e => h1 (List.length_eq_zero_iff.1 e)) (hR.qlen hgd hin))]
+    exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s3 h1 (hl.trans h2) h3 (hR.cur hi))
+  | s3 h1 h2 h3 hR =>
+    exact ⟨P, List.prefix_refl _, by
+      rw [e_s3]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s4 h1 (hl.trans h2) h3 (hR.cur hi))⟩
+  | s4 h1 h2 h3 hR => exact ⟨P, List.prefix_refl _, G_s4 hgd hG hw hown hin h1 h2 h3 hR⟩
+  | s5 r h1 h2 h3 h4 h5 hR =>
+    exact ⟨P, List.prefix_refl _, by
+      rw [e_s5]
+      exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s6 r h1 (hl.trans h2) h3 h4 h5 (hR.cur hi))⟩
+  | s6 r h1 h2 h3 h4 h5 hR =>
     exact ⟨P, List.prefix_refl _, by
       rw [e_s6]
       exact G_setg hG1 hw hj hin (fun _ => rfl) (by show wtop _ ≤ wtop (s.conn i); simp [wtop, hj])
-        (.s7 r h1 (hl3.trans h3) h4 h5)⟩
-  | s7 r h1 h2 h3 h4 =>
-    exact ⟨P, List.prefix_refl _, by rw [e_s7]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s8 r h1 (hl.trans h2) h3 h4)⟩
-  | s8 r h1 h2 h3 h4 =>
+        (.s7 r h1 (hl3.trans h3) h4 h5 (hR.curU hi (f := fun k => { k with localMax := r.last }) fun _ => rfl))⟩
+  | s7 r h1 h2 h3 h4 hR =>
+    exact ⟨P, List.prefix_refl _, by
+      rw [e_s7]
+      exact G_stage hG hw hj hin (by simp [wtop, hj]) (.s8 r h1 (hl.trans h2) h3 h4 (hR.cur hi))⟩
+  | s8 r h1 h2 h3 h4 hR =>
     refine ⟨P, List.prefix_refl _, ?_⟩
-    cases hu : tx.undo
-    · rw [e_s8 _ _ _ _ hu]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c1 (hl.trans h2) h3 h4 (.inr hu))
-    · rw [e_s8u _ _ _ _ hu]
-      exact G_release
-        (s := { s with cur := i, cache := (rollbackCache s s.maxFrame.val).cache,
-                       cacheHw := (rollbackCache s s.maxFrame.val).cacheHw }) (G_frame hG1 rfl) hi hw hown
-        (fun hs => (h4 hs).drop_x (seg_nocommit _ _)) (fun _ h => List.mem_of_mem_drop h) trivial
-        (fun _ _ => trivial) rfl rfl
+    have hnc := hR.nc
+    rcases hR with ⟨hsv, rfl, rfl, rfl⟩ | ⟨m, hsv, hmL, hL, hLw, rfl, rfl, hsu⟩
+    · rw [List.nil_append] at h4 hnc
+      cases hu : tx.undo
+      · by_cases hd : tx.undone = []
+        · rw [e_s8 _ _ _ _ _ hsv hu hd]
+          exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c1 (hl.trans h2) h3 h4 (.inr hu))
+        · rw [e_s8v _ _ _ _ _ hsv hu hd]
+          exact G_setg hG1 hw hj hin (fun _ => rfl)
+            (by show wtop _ ≤ wtop (s.conn i); simp [wtop, hj]; exact .inl (le_refl _))
+            (.s1 (Q := tx.undone) (L := mf s + tx.spill.length) (X0 := segS tx) hd
+              ((hl2 (g := fun k => { k with svp := some (k.localMax, u32 s.gen) }) fun _ => rfl).trans h2) h4
+              (.inr ⟨(s.conn i).localMax, by simp [setJ, conn_upd_self, length_upd, hi]; exact ⟨rfl, rfl⟩, h2, rfl, h3,
+                rfl, rfl, .inr hu⟩))
+      · rw [e_s8u _ _ _ _ _ hsv hu]
+        exact G_release
+          (s := { s with cur := i, cache := (rollbackCache s s.maxFrame.val).cache,
+                         cacheHw := (rollbackCache s s.maxFrame.val).cacheHw }) (G_frame hG1 rfl) hi hw hown
+          (fun hs => (h4 hs).drop_x hnc) (fun _ h => List.mem_of_mem_drop h) trivial
+          (fun _ _ => trivial) rfl rfl
+    · have hml : m.val ≤ (s.conn i).localMax.val := by show m.val ≤ lmx s i; omega
+      have hmm : s.maxFrame.val ≤ m.val := by show mf s ≤ m.val; omega
+      rw [e_s8r _ _ _ _ _ m hsv hmm hml]
+      exact G_setg (G_frame hG1 rfl) hw hj hin (fun _ => rfl)
+        (by show wtop _ ≤ wtop (s.conn i); simp [wtop, hj]; omega)
+        (.c1 (by show _ = mf s + tx.spill.length; rw [← hL, ← hmL]; simp [lmx, setJ, conn_upd_self, length_upd, hi])
+          (show mf s + tx.spill.length ≤ s.wal.length by omega)
+          (fun hs => (h4 hs).drop_x2 (seg_nocommit _ _) (seg_nocommit _ _)) hsu)
   | c1 h1 h2 h3 h4 =>
     exact ⟨P, List.prefix_refl _, by rw [e_c1]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c2 (hl.trans h1) h2 h3 h4)⟩
   | c2 h1 h2 h3 h4 =>
@@ -230,7 +266,7 @@ theorem G_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) (hG 
     exact ⟨P, List.prefix_refl _, by rw [e_c3]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c4 (hl.trans h1) h2 h3 h4)⟩
   | c4 h1 h2 h3 h4 =>
     refine ⟨P, List.prefix_refl _, ?_⟩
-    rw [e_c4 _ _ _ (u32_ne0 (fun e => hb.1 (List.length_eq_zero_iff.1 e)) hb.2.2)]
+    rw [e_c4 _ _ _ (u32_ne0 (fun e => hb.1 (List.length_eq_zero_iff.1 e)) hb.2.2.1)]
     exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c5 (hl.trans h1) h2 h3 h4)
   | c5 h1 h2 h3 h4 => exact ⟨P, List.prefix_refl _, G_c5 hgd hG hw hown hin h1 h2 h3 h4⟩
   | c6 r h1 h2 h3 h4 =>

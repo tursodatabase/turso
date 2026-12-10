@@ -45,6 +45,32 @@ theorem Norm.drop_x {s : Sys} {B g P X W} (h : Norm s B g P X W) (hX : ∀ x ∈
       exact .inr ⟨hX _ hm, fun _ hq => by simp at hq⟩
     · exact (hJ f hf).imp_right fun h => ⟨h.1, fun _ hq => by simp at hq⟩
 
+/-- The frames of `X2` are not commit frames, and the last frame of `X1` is
+not a commit frame, so the frames of `X2` can be stale frames: a rollback to a
+savepoint drops them from the frames of this generation. -/
+theorem Norm.drop_x2 {s : Sys} {B g P X1 X2 W} (h : Norm s B g P (X1 ++ X2) W)
+    (h1 : ∀ x ∈ X1, x.2.2 = false) (h2 : ∀ x ∈ X2, x.2.2 = false) : Norm s B g P X1 W := by
+  obtain ⟨A, J, he, hc, hk, hA, hJ, hwt⟩ := h
+  have hd : (A.drop (flat P ++ X1).length).map cnt = X2 := by
+    rw [List.map_drop, hc, ← List.append_assoc, List.drop_left]
+  have ht : (A.take (flat P ++ X1).length).map cnt = flat P ++ X1 := by
+    rw [List.map_take, hc, ← List.append_assoc, List.take_left]
+  have hlast : ∀ q ∈ (((A.take (flat P ++ X1).length).drop (flat P).length).map
+      fun f => (f.seq, f.commit)).getLast?, q.2 = false := by
+    intro q hq
+    obtain ⟨f, hf, rfl⟩ := List.mem_map.1 (List.mem_of_getLast? hq)
+    have e : ((A.take (flat P ++ X1).length).drop (flat P).length).map cnt = X1 := by
+      rw [List.map_drop, ht, List.drop_left]
+    exact h1 _ (e ▸ List.mem_map_of_mem hf)
+  refine ⟨A.take (flat P ++ X1).length, A.drop (flat P ++ X1).length ++ J,
+    by rw [he, ← List.append_assoc, List.take_append_drop], ht, linked_take _ hk,
+    fun f hf => hA f (List.mem_of_mem_take hf), ?_, hwt⟩
+  intro f hf
+  rcases List.mem_append.1 hf with hf | hf
+  · have hm : cnt f ∈ X2 := hd ▸ List.mem_map_of_mem hf
+    exact .inr ⟨h2 _ hm, fun q hq hqc => by rw [hlast q hq] at hqc; cases hqc⟩
+  · exact (hJ f hf).imp_right fun h => ⟨h.1, fun q hq hqc => by rw [hlast q hq] at hqc; cases hqc⟩
+
 theorem take_write {w nf : List Frame} {a k : Nat} (ha : a ≤ w.length) (hk : k ≤ a) :
     (w.take a ++ nf ++ w.drop (a + nf.length)).take k = w.take k := by
   rw [List.append_assoc, List.take_append_of_le_length (by simp; omega), List.take_take, Nat.min_eq_left hk]
