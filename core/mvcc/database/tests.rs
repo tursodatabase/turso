@@ -1340,6 +1340,8 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
+        #[cfg(debug_assertions)]
+        shadow_deps: Mutex::new(Vec::new()),
         portable_logical_changes: false,
     }
 }
@@ -1415,7 +1417,7 @@ fn test_snapshot_isolation_tx_visible1() {
     assert!(rv_visible(Some(TxTimestampOrID::TxID(8)), None));
     // Verify dependency was registered via register-and-report protocol
     assert_eq!(
-        current_tx.commit_dep_counter.load(Ordering::Acquire),
+        current_tx.commit_dep_counter.load(Ordering::SeqCst),
         1,
         "speculative read should register a commit dependency"
     );
@@ -1530,6 +1532,249 @@ fn test_gc_keeps_finalized_tx_state_of_tx_still_in_txs() {
     );
 }
 
+/// What this test checks: the chain spec accepts a chain where a deleter committed but
+/// did not rewrite its ID yet, and a newer version of the row committed after it.
+/// Why this matters: with group commit, a follower whose record another leader wrote
+/// rewrites its IDs without the commit lock, in chunks that yield. Other transactions
+/// commit in this state. The spec of the delete path must not fire on it.
+/// Run with `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
+#[test]
+fn test_chain_spec_accepts_unrewritten_committed_end() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    mvcc_store.set_group_commit_enabled(true);
+    let table_id: MVTableId = (-2).into();
+    let rows = (MVCC_COMMIT_BATCH_SIZE + 1) as i64;
+
+    let conn1 = db.connect();
+    let tx1 = mvcc_store.begin_tx(conn1.pager.load().clone()).unwrap();
+    for id in 1..=rows {
+        mvcc_store
+            .insert(tx1, generate_simple_string_row(table_id, id, "v1"))
+            .unwrap();
+    }
+    commit_tx(mvcc_store.clone(), &conn1, tx1).unwrap();
+
+    // tx2 deletes each row. txm writes another row, so that it can lead the group.
+    let conn2 = db.connect();
+    let tx2 = mvcc_store.begin_tx(conn2.pager.load().clone()).unwrap();
+    for id in 1..=rows {
+        assert!(mvcc_store
+            .delete(tx2, RowID::new(table_id, RowKey::Int(id)))
+            .unwrap());
+    }
+    let connm = db.connect();
+    let txm = mvcc_store.begin_tx(connm.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(txm, generate_simple_string_row(table_id, rows + 1, "m"))
+        .unwrap();
+
+    // While the commit lock is held, both commits go in the queue and park.
+    let lock = mvcc_store.commit_coordinator.pager_commit_lock.clone();
+    assert!(lock.write());
+    let mut commit2 = mvcc_store
+        .commit_tx(tx2, &conn2, crate::MAIN_DB_ID)
+        .unwrap();
+    step_until_queued(&mvcc_store, &mut commit2, &conn2);
+    let mut commitm = mvcc_store
+        .commit_tx(txm, &connm, crate::MAIN_DB_ID)
+        .unwrap();
+    step_until_queued(&mvcc_store, &mut commitm, &connm);
+    lock.unlock();
+
+    // txm leads the group and writes the record of tx2 too.
+    while let IOResult::IO(io) = commitm.step(&mvcc_store).unwrap() {
+        io.wait(connm.db.io.as_ref()).unwrap();
+    }
+
+    // tx2 commits, and its chunked rewrite yields after the first chunk.
+    let unrewritten = |store: &Arc<crate::MvStore>| {
+        (1..=rows).rev().find(|id| {
+            let row_id = RowID::new(table_id, RowKey::Int(*id));
+            let chain = store.rows.get(&row_id).unwrap();
+            let versions = chain.value().read();
+            versions
+                .iter()
+                .any(|v| v.end() == Some(TxTimestampOrID::TxID(tx2)))
+        })
+    };
+    let mut paused_at = None;
+    for _ in 0..10_000 {
+        let committed = matches!(
+            mvcc_store.txs.get(&tx2).unwrap().value().state.load(),
+            TransactionState::Committed(_)
+        );
+        if committed {
+            if let Some(id) = unrewritten(&mvcc_store) {
+                paused_at = Some(id);
+                break;
+            }
+        }
+        match commit2.step(&mvcc_store).unwrap() {
+            IOResult::IO(io) => io.wait(conn2.db.io.as_ref()).unwrap(),
+            IOResult::Done(_) => panic!("the deleter finished its rewrite without a yield"),
+        }
+    }
+    let id = paused_at.expect("the deleter did not stop between commit and rewrite");
+    let row_id = RowID::new(table_id, RowKey::Int(id));
+    assert!(
+        !lock.is_write_locked(),
+        "the follower holds the commit lock in its rewrite"
+    );
+
+    // A newer version of the deleted row commits while the end is still the ID of tx2.
+    let conn3 = db.connect();
+    let tx3 = mvcc_store.begin_tx(conn3.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(tx3, generate_simple_string_row(table_id, id, "v3"))
+        .unwrap();
+    commit_tx(mvcc_store.clone(), &conn3, tx3).unwrap();
+    assert_eq!(unrewritten(&mvcc_store), Some(id));
+
+    // The delete path checks the chain spec on this chain.
+    let conn4 = db.connect();
+    let tx4 = mvcc_store.begin_tx(conn4.pager.load().clone()).unwrap();
+    assert!(mvcc_store.delete(tx4, row_id.clone()).unwrap());
+    assert!(mvcc_store.read(tx4, &row_id).unwrap().is_none());
+}
+
+/// What this test checks: GC removes a deleted version whose inserter committed but did
+/// not rewrite its ID yet, and the GC spec accepts this removal.
+/// Why this matters: with group commit, a follower rewrites its IDs without the commit
+/// lock, in chunks that yield. Another transaction can delete its row and commit in this
+/// state. GC then removes the old version by its end timestamp, and the begin ID does
+/// not change whether a reader can see it.
+/// Run with `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
+#[test]
+fn test_gc_spec_accepts_removal_of_unrewritten_begin() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    mvcc_store.set_group_commit_enabled(true);
+    let table_id: MVTableId = (-2).into();
+    let rows = (MVCC_COMMIT_BATCH_SIZE + 1) as i64;
+
+    // tx1 inserts each row. txm writes another row, so that it can lead the group.
+    let conn1 = db.connect();
+    let tx1 = mvcc_store.begin_tx(conn1.pager.load().clone()).unwrap();
+    for id in 1..=rows {
+        mvcc_store
+            .insert(tx1, generate_simple_string_row(table_id, id, "v1"))
+            .unwrap();
+    }
+    let connm = db.connect();
+    let txm = mvcc_store.begin_tx(connm.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(txm, generate_simple_string_row(table_id, rows + 1, "m"))
+        .unwrap();
+
+    // While the commit lock is held, both commits go in the queue and park.
+    let lock = mvcc_store.commit_coordinator.pager_commit_lock.clone();
+    assert!(lock.write());
+    let mut commit1 = mvcc_store
+        .commit_tx(tx1, &conn1, crate::MAIN_DB_ID)
+        .unwrap();
+    step_until_queued(&mvcc_store, &mut commit1, &conn1);
+    let mut commitm = mvcc_store
+        .commit_tx(txm, &connm, crate::MAIN_DB_ID)
+        .unwrap();
+    step_until_queued(&mvcc_store, &mut commitm, &connm);
+    lock.unlock();
+
+    // txm leads the group and writes the record of tx1 too.
+    while let IOResult::IO(io) = commitm.step(&mvcc_store).unwrap() {
+        io.wait(connm.db.io.as_ref()).unwrap();
+    }
+
+    // tx1 commits, and its chunked rewrite yields after the first chunk.
+    let unrewritten = |store: &Arc<crate::MvStore>| {
+        (1..=rows).rev().find(|id| {
+            let row_id = RowID::new(table_id, RowKey::Int(*id));
+            let chain = store.rows.get(&row_id).unwrap();
+            let versions = chain.value().read();
+            versions
+                .iter()
+                .any(|v| v.begin() == Some(TxTimestampOrID::TxID(tx1)))
+        })
+    };
+    let mut paused_at = None;
+    for _ in 0..10_000 {
+        let committed = matches!(
+            mvcc_store.txs.get(&tx1).unwrap().value().state.load(),
+            TransactionState::Committed(_)
+        );
+        if committed {
+            if let Some(id) = unrewritten(&mvcc_store) {
+                paused_at = Some(id);
+                break;
+            }
+        }
+        match commit1.step(&mvcc_store).unwrap() {
+            IOResult::IO(io) => io.wait(conn1.db.io.as_ref()).unwrap(),
+            IOResult::Done(_) => panic!("the inserter finished its rewrite without a yield"),
+        }
+    }
+    let id = paused_at.expect("the inserter did not stop between commit and rewrite");
+    let row_id = RowID::new(table_id, RowKey::Int(id));
+
+    // tx2 replaces the row while its begin is still the ID of tx1.
+    let conn2 = db.connect();
+    let tx2 = mvcc_store.begin_tx(conn2.pager.load().clone()).unwrap();
+    assert!(mvcc_store.delete(tx2, row_id.clone()).unwrap());
+    mvcc_store
+        .insert(tx2, generate_simple_string_row(table_id, id, "v2"))
+        .unwrap();
+    commit_tx(mvcc_store.clone(), &conn2, tx2).unwrap();
+    assert_eq!(unrewritten(&mvcc_store), Some(id));
+
+    // No reader can see the version of tx1, so GC removes it.
+    mvcc_store.drop_unused_row_versions();
+    {
+        let chain = mvcc_store.rows.get(&row_id).unwrap();
+        let versions = chain.value().read();
+        assert_eq!(versions.len(), 1);
+        assert!(matches!(
+            versions[0].begin(),
+            Some(TxTimestampOrID::Timestamp(_))
+        ));
+    }
+
+    // tx1 finishes its rewrite without the removed version.
+    while let IOResult::IO(io) = commit1.step(&mvcc_store).unwrap() {
+        io.wait(conn1.db.io.as_ref()).unwrap();
+    }
+    let conn3 = db.connect();
+    let tx3 = mvcc_store.begin_tx(conn3.pager.load().clone()).unwrap();
+    assert_eq!(
+        mvcc_store.read(tx3, &row_id).unwrap(),
+        Some(generate_simple_string_row(table_id, id, "v2"))
+    );
+}
+
+/// Steps a commit until its record is in the group-commit queue.
+fn step_until_queued(
+    mvcc_store: &Arc<crate::MvStore>,
+    commit: &mut StateMachine<
+        Box<CommitStateMachine<crate::mvcc::MvccClock, crate::alloc::DynAllocator>>,
+    >,
+    conn: &Arc<Connection>,
+) {
+    for _ in 0..10_000 {
+        match commit.step(mvcc_store).unwrap() {
+            IOResult::IO(io) => {
+                if matches!(
+                    commit.inner_mut().state,
+                    CommitState::AwaitGroupCommit { .. }
+                ) {
+                    return;
+                }
+                io.wait(conn.db.io.as_ref()).unwrap();
+            }
+            IOResult::Done(_) => panic!("the commit finished while the commit lock was held"),
+        }
+    }
+    panic!("the commit did not reach the group-commit queue");
+}
+
 /// Test Hekaton register-and-report: speculative read increments CommitDepCounter
 /// and adds to CommitDepSet.
 #[test]
@@ -1550,11 +1795,11 @@ fn test_commit_dependency_speculative_read() {
         materialized_at: crate::mvcc::database::WalPos::ORIGIN,
     };
 
-    assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
+    assert_eq!(reader.commit_dep_counter.load(Ordering::SeqCst), 0);
 
     // Speculative read: begin_ts(10) >= end_ts(5) → visible, dependency registered
     assert!(rv.is_visible_to(&reader, &txs, &finalized_tx_states));
-    assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 1);
+    assert_eq!(reader.commit_dep_counter.load(Ordering::SeqCst), 1);
 
     // Verify tx 1's CommitDepSet contains reader's tx_id
     let dep_set = txs.get(&1).unwrap();
@@ -1585,8 +1830,8 @@ fn test_commit_dependency_cascade_abort() {
 
     // Speculative read registers dependency
     assert!(rv.is_visible_to(&reader, &txs, &finalized_tx_states));
-    assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 1);
-    assert!(!reader.shared.abort_now.load(Ordering::Acquire));
+    assert_eq!(reader.commit_dep_counter.load(Ordering::SeqCst), 1);
+    assert!(!reader.shared.abort_now.load(Ordering::SeqCst));
 
     // Simulate tx 1 aborting and cascading to dependents
     let tx1 = txs.get(&1).unwrap();
@@ -1599,15 +1844,15 @@ fn test_commit_dependency_cascade_abort() {
     for dep_tx_id in tx1.commit_dep_set.lock().drain() {
         if let Some(dep_tx_entry) = txs.get(&dep_tx_id) {
             let dep_tx = dep_tx_entry.value();
-            dep_tx.shared.abort_now.store(true, Ordering::Release);
-            dep_tx.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
+            dep_tx.shared.abort_now.store(true, Ordering::SeqCst);
+            dep_tx.commit_dep_counter.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
     let reader = txs.get(&2).unwrap();
     let reader = reader.value();
-    assert!(reader.shared.abort_now.load(Ordering::Acquire));
-    assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
+    assert!(reader.shared.abort_now.load(Ordering::SeqCst));
+    assert_eq!(reader.commit_dep_counter.load(Ordering::SeqCst), 0);
 }
 
 /// Test that registering a dependency on an already-committed tx is a no-op.
@@ -1620,8 +1865,8 @@ fn test_commit_dependency_already_committed() {
 
     register_commit_dependency(&txs, &reader, 1);
 
-    assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
-    assert!(!reader.shared.abort_now.load(Ordering::Acquire));
+    assert_eq!(reader.commit_dep_counter.load(Ordering::SeqCst), 0);
+    assert!(!reader.shared.abort_now.load(Ordering::SeqCst));
 }
 
 /// Test that registering a dependency on an already-aborted tx sets AbortNow.
@@ -1634,8 +1879,8 @@ fn test_commit_dependency_already_aborted() {
 
     register_commit_dependency(&txs, &reader, 1);
 
-    assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
-    assert!(reader.shared.abort_now.load(Ordering::Acquire));
+    assert_eq!(reader.commit_dep_counter.load(Ordering::SeqCst), 0);
+    assert!(reader.shared.abort_now.load(Ordering::SeqCst));
 }
 
 /// Test speculative ignore in is_end_visible registers dependency.
@@ -1664,7 +1909,7 @@ fn test_commit_dependency_speculative_ignore() {
     // Combined: true && false = false (row not visible because it was deleted)
     assert!(!rv.is_visible_to(&reader, &txs, &finalized_tx_states));
     assert_eq!(
-        reader.commit_dep_counter.load(Ordering::Acquire),
+        reader.commit_dep_counter.load(Ordering::SeqCst),
         1,
         "speculative ignore should register a commit dependency"
     );
@@ -1781,7 +2026,7 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
 
     let reader = store.txs.get(&reader_id).unwrap();
     assert_eq!(
-        reader.value().commit_dep_counter.load(Ordering::Acquire),
+        reader.value().commit_dep_counter.load(Ordering::SeqCst),
         0,
         "scan registered a spurious commit dependency for a key it only stepped over"
     );
@@ -1816,7 +2061,7 @@ fn test_commit_dependency_multiple_reads_dedup() {
     assert!(make_rv(2).is_visible_to(&reader, &txs, &finalized_tx_states));
     assert!(make_rv(3).is_visible_to(&reader, &txs, &finalized_tx_states));
 
-    assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 1);
+    assert_eq!(reader.commit_dep_counter.load(Ordering::SeqCst), 1);
 
     // tx 1's CommitDepSet has 1 entry for reader (deduplicated)
     let dep_set = txs.get(&1).unwrap();
@@ -1913,6 +2158,51 @@ fn test_commit_dep_threaded_abort_cascades() {
         commit_dep_read_committed(&db, &[1, 2]),
         vec![Some(commit_dep_row(1, "initial")), None],
         "reader's write should not be visible after cascade abort"
+    );
+}
+
+/// What this test checks: a transaction can write again to a chain after the rollback
+/// of a transaction that it depends on removed its first write from the chain.
+/// Why this matters: the transaction deleted the version of a Preparing writer. The
+/// writer rolled back and removed that version, so the chain has no version of the
+/// transaction, but the chain is still in its write set. The next write adds the chain
+/// again. The transaction must abort, and its rollback of the same chain twice does
+/// nothing the second time.
+/// Run with `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
+#[test]
+fn test_write_set_spec_accepts_chain_again_after_dependency_abort() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    commit_dep_insert_initial_row(&db);
+
+    let writer_conn = db.connect();
+    let writer_tx_id = commit_dep_begin_preparing_writer(&mvcc_store, &writer_conn, "modified");
+
+    // The delete is speculative: it ends the version of the Preparing writer.
+    let conn = db.connect();
+    let tx_id = mvcc_store.begin_tx(conn.pager.load().clone()).unwrap();
+    assert!(mvcc_store.delete(tx_id, commit_dep_row_id(1)).unwrap());
+    assert_eq!(mvcc_store.tx_write_set_len(tx_id), Some(1));
+
+    mvcc_store.rollback_tx(
+        writer_tx_id,
+        writer_conn.pager.load().clone(),
+        &writer_conn,
+        crate::MAIN_DB_ID,
+    );
+    assert!(mvcc_store.tx_should_abort(tx_id));
+
+    // The rollback restored the initial version. The transaction deletes it.
+    assert!(mvcc_store.delete(tx_id, commit_dep_row_id(1)).unwrap());
+
+    let commit_result = commit_tx(mvcc_store, &conn, tx_id);
+    assert!(
+        matches!(commit_result, Err(LimboError::CommitDependencyAborted)),
+        "expected CommitDependencyAborted, got: {commit_result:?}",
+    );
+    assert_eq!(
+        commit_dep_read_committed(&db, &[1]),
+        vec![Some(commit_dep_row(1, "initial"))],
     );
 }
 
@@ -2135,12 +2425,12 @@ fn test_commit_dependency_counter_no_underflow() {
 
     // Register dependency: counter should go 0 → 1
     register_commit_dependency(&txs, &reader, 1);
-    assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 1);
+    assert_eq!(reader.commit_dep_counter.load(Ordering::SeqCst), 1);
 
     // Simulate drain (as in CommitEnd): fetch_sub should go 1 → 0, not wrap
-    reader.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
+    reader.commit_dep_counter.fetch_sub(1, Ordering::SeqCst);
     assert_eq!(
-        reader.commit_dep_counter.load(Ordering::Acquire),
+        reader.commit_dep_counter.load(Ordering::SeqCst),
         0,
         "counter should be exactly 0, not u64::MAX (underflow)"
     );
@@ -2159,11 +2449,11 @@ fn test_commit_dependency_terminated_tx_sets_abort() {
 
     // Terminated means the tx aborted — must set abort_now
     assert!(
-        reader.shared.abort_now.load(Ordering::Acquire),
+        reader.shared.abort_now.load(Ordering::SeqCst),
         "dependency on Terminated tx should set abort_now"
     );
     assert_eq!(
-        reader.commit_dep_counter.load(Ordering::Acquire),
+        reader.commit_dep_counter.load(Ordering::SeqCst),
         0,
         "no counter increment for aborted/terminated dependency"
     );
@@ -2181,10 +2471,10 @@ fn test_commit_dependency_missing_tx_assumes_committed() {
     register_commit_dependency(&txs, &reader, 99);
 
     assert!(
-        !reader.shared.abort_now.load(Ordering::Acquire),
+        !reader.shared.abort_now.load(Ordering::SeqCst),
         "missing tx (committed+removed) should not set abort_now"
     );
-    assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
+    assert_eq!(reader.commit_dep_counter.load(Ordering::SeqCst), 0);
 }
 
 /// `MvccCursor::insert` reads the row and then calls `update_to_table_or_index`
@@ -2383,6 +2673,89 @@ fn test_commit_dep_readonly_does_not_cause_spurious_busy() {
     mvcc_store.release_exclusive_tx(&exclusive_tx_id);
 }
 
+/// At `ExclusiveTxYieldPoint::CommitAfterExclusiveCheck`, starts the exclusive
+/// acquisition on the other thread and waits a short time for it to finish.
+#[derive(Debug)]
+struct AcquireExclusiveInCommitInjector {
+    start: Mutex<Option<std::sync::mpsc::Sender<()>>>,
+    finished: Mutex<std::sync::mpsc::Receiver<()>>,
+}
+
+impl YieldInjector for AcquireExclusiveInCommitInjector {
+    fn should_yield(&self, _instance_id: u64, _selection_key: u64, point: YieldPoint) -> bool {
+        if point == ExclusiveTxYieldPoint::CommitAfterExclusiveCheck.point() {
+            if let Some(start) = self.start.lock().take() {
+                start.send(()).unwrap();
+                // With correct locking the acquisition waits for the clock lock that
+                // this commit holds, so the timeout expires.
+                let _ = self
+                    .finished
+                    .lock()
+                    .recv_timeout(std::time::Duration::from_millis(500));
+            }
+        }
+        false
+    }
+}
+
+/// A commit checks for an exclusive tx and stores `Preparing` under the clock lock.
+/// An exclusive acquisition between these two steps must not succeed while the
+/// commit also succeeds: then a tx commits after the exclusive tx began, while the
+/// exclusive tx holds its exclusive access.
+#[test]
+fn test_exclusive_acquire_does_not_interleave_commit_prepare() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    commit_dep_insert_initial_row(&db);
+
+    let exclusive_conn = db.connect();
+    let exclusive_tx_id = mvcc_store
+        .begin_tx(exclusive_conn.pager.load().clone())
+        .unwrap();
+
+    let writer_conn = db.connect();
+    let writer_tx_id = mvcc_store
+        .begin_tx(writer_conn.pager.load().clone())
+        .unwrap();
+    mvcc_store
+        .insert(writer_tx_id, commit_dep_row(2, "writer"))
+        .unwrap();
+
+    let (start_tx, start_rx) = std::sync::mpsc::channel();
+    let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+    let acquirer_store = mvcc_store.clone();
+    let acquirer = std::thread::spawn(move || {
+        start_rx.recv().unwrap();
+        let result = acquirer_store.acquire_exclusive_tx(&exclusive_tx_id, None);
+        let _ = finished_tx.send(());
+        result
+    });
+
+    writer_conn.set_yield_injector(Some(Arc::new(AcquireExclusiveInCommitInjector {
+        start: Mutex::new(Some(start_tx)),
+        finished: Mutex::new(finished_rx),
+    })));
+    let commit_result = commit_tx(mvcc_store.clone(), &writer_conn, writer_tx_id);
+    writer_conn.set_yield_injector(None);
+    let acquire_result = acquirer.join().unwrap();
+
+    let exclusive_begin_ts = mvcc_store
+        .txs
+        .get(&exclusive_tx_id)
+        .unwrap()
+        .value()
+        .begin_ts;
+    let last_committed_tx_ts = mvcc_store.last_committed_tx_ts.load(Ordering::Acquire);
+    assert!(
+        !(acquire_result.is_ok() && commit_result.is_ok()),
+        "the writer committed at {last_committed_tx_ts} after the exclusive tx began at \
+         {exclusive_begin_ts}, while the exclusive tx held exclusive access"
+    );
+    if acquire_result.is_ok() {
+        mvcc_store.release_exclusive_tx(&exclusive_tx_id);
+    }
+}
+
 /// The table the commit dependency tests write to. It has no schema entry; the
 /// tests read and write its rows through `MvStore`.
 const COMMIT_DEP_TABLE_ID: i64 = -2;
@@ -2450,12 +2823,14 @@ fn commit_dep_finish_writer_commit(mvcc_store: &Arc<crate::MvStore>, writer_tx_i
         }
     }
     writer_tx.state.store(TransactionState::Committed(end_ts));
+    #[cfg(debug_assertions)]
+    mvcc_store.shadow_on_commit(writer_tx, end_ts);
     for dep_tx_id in writer_tx.commit_dep_set.lock().drain() {
         if let Some(dep_tx_entry) = mvcc_store.txs.get(&dep_tx_id) {
             dep_tx_entry
                 .value()
                 .commit_dep_counter
-                .fetch_sub(1, Ordering::AcqRel);
+                .fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -2505,6 +2880,8 @@ fn transaction_display() {
         shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
+        #[cfg(debug_assertions)]
+        shadow_deps: Mutex::new(Vec::new()),
         portable_logical_changes: false,
     };
 
@@ -4207,5 +4584,156 @@ mod shuttle_tests {
             },
             1000,
         );
+    }
+}
+
+/// A writer that commits while another transaction holds `exclusive_tx` breaks
+/// `exclusive_serial`. The shadow checker panics on it when the exclusive
+/// transaction commits, so this test does not check the result of the writer.
+#[test]
+fn test_writer_commit_while_exclusive_tx_held_keeps_exclusive_serial() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    commit_dep_insert_initial_row(&db);
+
+    let exclusive_conn = db.connect();
+    let exclusive_tx_id = mvcc_store
+        .begin_tx(exclusive_conn.pager.load().clone())
+        .unwrap();
+    mvcc_store
+        .acquire_exclusive_tx(&exclusive_tx_id, None)
+        .unwrap();
+
+    let writer_conn = db.connect();
+    let writer_tx_id = mvcc_store
+        .begin_tx(writer_conn.pager.load().clone())
+        .unwrap();
+    mvcc_store
+        .insert(writer_tx_id, commit_dep_row(2, "writer"))
+        .unwrap();
+    let _ = commit_tx(mvcc_store.clone(), &writer_conn, writer_tx_id);
+
+    mvcc_store
+        .insert(exclusive_tx_id, commit_dep_row(3, "exclusive"))
+        .unwrap();
+    commit_tx(mvcc_store, &exclusive_conn, exclusive_tx_id).unwrap();
+}
+
+/// Two commits that write the logical log do not hold `pager_commit_lock` at
+/// the same time. The shadow checker panics with `commit_lock_single_holder`
+/// when a second commit takes the lock while the first holds it.
+/// A passive checkpoint samples its snapshot while tx1 is `Preparing` and tx2,
+/// with a larger end timestamp, already committed. The shadow checker fails if
+/// the snapshot is not below the end timestamp of tx1.
+#[test]
+fn test_checkpoint_snapshot_is_below_a_preparing_commit() {
+    let db = MvccTestDbNoConn::new_passive();
+    let mvcc_store = db.get_mvcc_store();
+    mvcc_store.set_group_commit_enabled(false);
+    let table_id: MVTableId = (-2).into();
+
+    let conn1 = db.connect();
+    let tx1 = mvcc_store.begin_tx(conn1.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(tx1, generate_simple_string_row(table_id, 1, "a"))
+        .unwrap();
+    let conn2 = db.connect();
+    let tx2 = mvcc_store.begin_tx(conn2.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(tx2, generate_simple_string_row(table_id, 2, "b"))
+        .unwrap();
+
+    let preparing = |tx: TxID| {
+        mvcc_store
+            .txs
+            .get(&tx)
+            .is_some_and(|t| matches!(t.value().state.load(), TransactionState::Preparing(_)))
+    };
+    let mut commit1 = mvcc_store
+        .commit_tx(tx1, &conn1, crate::MAIN_DB_ID)
+        .unwrap();
+    while !preparing(tx1) {
+        use crate::state_machine::{StateTransition, TransitionResult};
+        match commit1.inner_mut().step(&mvcc_store).unwrap() {
+            TransitionResult::Io(io) => io.wait(conn1.db.io.as_ref()).unwrap(),
+            TransitionResult::Continue => {}
+            TransitionResult::Done(_) => panic!("tx1 committed before the test saw it prepare"),
+        }
+    }
+
+    let mut commit2 = mvcc_store
+        .commit_tx(tx2, &conn2, crate::MAIN_DB_ID)
+        .unwrap();
+    while let IOResult::IO(io) = commit2.step(&mvcc_store).unwrap() {
+        io.wait(conn2.db.io.as_ref()).unwrap();
+    }
+    assert!(preparing(tx1));
+
+    let conn3 = db.connect();
+    // The checkpoint can fail after it sampled the snapshot; only the shadow
+    // check of the snapshot matters here.
+    let _ = conn3.checkpoint(CheckpointMode::Passive {
+        upper_bound_inclusive: None,
+    });
+
+    while let IOResult::IO(io) = commit1.step(&mvcc_store).unwrap() {
+        io.wait(conn1.db.io.as_ref()).unwrap();
+    }
+}
+
+#[test]
+fn test_second_commit_waits_for_pager_commit_lock() {
+    let db = MvccTestDbNoConn::new();
+    let mvcc_store = db.get_mvcc_store();
+    mvcc_store.set_group_commit_enabled(false);
+    let table_id: MVTableId = (-2).into();
+
+    let conn1 = db.connect();
+    let tx1 = mvcc_store.begin_tx(conn1.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(tx1, generate_simple_string_row(table_id, 1, "a"))
+        .unwrap();
+    let conn2 = db.connect();
+    let tx2 = mvcc_store.begin_tx(conn2.pager.load().clone()).unwrap();
+    mvcc_store
+        .insert(tx2, generate_simple_string_row(table_id, 2, "b"))
+        .unwrap();
+
+    let holds = |tx: TxID| {
+        mvcc_store
+            .txs
+            .get(&tx)
+            .is_some_and(|t| t.value().pager_commit_lock_held.load(Ordering::Acquire))
+    };
+    let mut commit1 = mvcc_store
+        .commit_tx(tx1, &conn1, crate::MAIN_DB_ID)
+        .unwrap();
+    // Step one transition at a time: `StateMachine::step` runs through the
+    // whole commit when no I/O is pending.
+    while !holds(tx1) {
+        use crate::state_machine::{StateTransition, TransitionResult};
+        match commit1.inner_mut().step(&mvcc_store).unwrap() {
+            TransitionResult::Io(io) => io.wait(conn1.db.io.as_ref()).unwrap(),
+            TransitionResult::Continue => {}
+            TransitionResult::Done(_) => panic!("tx1 committed without the commit lock"),
+        }
+    }
+
+    let mut commit2 = mvcc_store
+        .commit_tx(tx2, &conn2, crate::MAIN_DB_ID)
+        .unwrap();
+    for _ in 0..100 {
+        match commit2.step(&mvcc_store).unwrap() {
+            IOResult::IO(io) => io.wait(conn2.db.io.as_ref()).unwrap(),
+            IOResult::Done(_) => panic!("tx2 committed while tx1 held the commit lock"),
+        }
+    }
+    assert!(!holds(tx2));
+
+    while let IOResult::IO(io) = commit1.step(&mvcc_store).unwrap() {
+        io.wait(conn1.db.io.as_ref()).unwrap();
+    }
+    while let IOResult::IO(io) = commit2.step(&mvcc_store).unwrap() {
+        io.wait(conn2.db.io.as_ref()).unwrap();
     }
 }

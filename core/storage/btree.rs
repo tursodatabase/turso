@@ -13275,14 +13275,7 @@ mod tests {
         let wal = pager.wal().unwrap();
         pager
             .io
-            .block(|| {
-                pager.commit_wal(
-                    WalAutoActions::all_enabled(),
-                    WAL_AUTOCHECKPOINT,
-                    SyncMode::Full,
-                    false,
-                )
-            })
+            .block(|| pager.commit_wal(SyncMode::Full, false))
             .unwrap();
         let needs_checkpoint = wal.should_checkpoint(WAL_AUTOCHECKPOINT);
         wal.end_write_tx();

@@ -51,7 +51,10 @@ use crate::Result;
 #[cfg(feature = "conn_raw_api")]
 use crate::Value;
 use crate::{io::FileSyncType, io_yield_one, return_if_io};
-use crate::{turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable};
+use crate::{
+    turso_assert, turso_assert_eq, turso_assert_less_than, turso_assert_reachable,
+    turso_assert_unreachable,
+};
 use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
@@ -65,6 +68,11 @@ use strum::EnumCount;
 use tracing::instrument;
 use tracing::Level;
 use turso_macros::spec;
+use turso_protocols::mvcc_versions as vers;
+use turso_protocols::mvcc_visibility as vis;
+use turso_protocols::{
+    mvcc_commit as cmt, mvcc_durability as dur, mvcc_exclusive as excl, mvcc_txn as txn,
+};
 
 pub mod checkpoint;
 #[cfg(not(nightly))]
@@ -72,6 +80,8 @@ mod version_chain;
 pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointStateMachine};
 
 mod group_commit;
+#[cfg(debug_assertions)]
+mod shadow;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 
 #[cfg(feature = "conn_raw_api")]
@@ -92,7 +102,7 @@ use super::portable_logical::{
 pub mod tests;
 
 /// Sentinel value for `MvStore::exclusive_tx` indicating no exclusive transaction is active.
-const NO_EXCLUSIVE_TX: u64 = 0;
+const NO_EXCLUSIVE_TX: u64 = excl::NO_EXCLUSIVE_TX;
 
 /// Whether a caller already holds the blocking checkpoint read guard.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1223,9 +1233,13 @@ struct SavepointRollbackResult {
 }
 
 /// The version chains that a transaction wrote, in the order of its first write
-/// to each chain. A chain is in the write set exactly when it has a version that
-/// the transaction created or deleted, so a writer adds a chain only when the
-/// chain had no such version before the write. Thus each chain appears once.
+/// to each chain. A chain is in the write set when it has a version that the
+/// transaction created or deleted, so a writer adds a chain only when the chain
+/// had no such version before the write. Thus each chain appears once, with one
+/// exception: the rollback of a transaction that this transaction depends on can
+/// remove the version of the other transaction that this transaction deleted.
+/// A later write then adds the chain again. This transaction must abort then,
+/// and its rollback of a chain a second time does nothing.
 #[derive(Debug)]
 struct WriteSet<A: RowVersionAllocator = TursoAllocator> {
     entries: Vec<(RowID, RowVersions<A>)>,
@@ -1244,12 +1258,19 @@ impl<A: RowVersionAllocator> WriteSet<A> {
         Self::default()
     }
 
-    #[spec(
-        requires: self.entries.len() > 4096
-            || !self.entries.iter().any(|(_, chain)| Arc::ptr_eq(chain, &row_versions)),
-    )]
     fn push(&mut self, id: RowID, row_versions: RowVersions<A>) {
         self.entries.push((id, row_versions));
+    }
+
+    /// Spec helper: true when `row_versions` is not in the write set. Above 4096
+    /// entries it returns true without the search, so that spec runs stay fast.
+    #[cfg(anodized_panic)]
+    fn spec_lacks_chain(&self, row_versions: &RowVersions<A>) -> bool {
+        self.entries.len() > 4096
+            || !self
+                .entries
+                .iter()
+                .any(|(_, chain)| Arc::ptr_eq(chain, row_versions))
     }
 
     fn len(&self) -> usize {
@@ -1320,6 +1341,10 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     portable_logical_changes: bool,
     /// The write counter and the abort flag. The cursors of the transaction keep a clone.
     shared: Arc<TxSharedState>,
+    /// The transactions that this transaction took a commit dependency on, for
+    /// the shadow checker.
+    #[cfg(debug_assertions)]
+    shadow_deps: Mutex<Vec<TxID>>,
 }
 
 /// The state of a transaction that its cursors read. It is in one `Arc`, so that a cursor
@@ -1371,12 +1396,19 @@ impl<A: RowVersionAllocator> Transaction<A> {
             holds_blocking_checkpoint_read: AtomicBool::new(false),
             shared: Arc::new(TxSharedState::new()),
             created_table_ids: Mutex::new(Vec::new()),
+            #[cfg(debug_assertions)]
+            shadow_deps: Mutex::new(Vec::new()),
         }
     }
 
     /// Adds a chain that this transaction just wrote for the first time. The caller
     /// must make sure that the chain had no version of this transaction before the
-    /// write, because the write set does not check for duplicates.
+    /// write, because the write set does not check for duplicates. See [`WriteSet`]
+    /// for the duplicate that a transaction that must abort can add.
+    #[spec(
+        requires: self.shared.abort_now.load(Ordering::SeqCst)
+            || self.write_set.lock().spec_lacks_chain(&row_versions),
+    )]
     fn add_to_write_set(&self, id: RowID, row_versions: RowVersions<A>) {
         turso_assert_eq!(
             self.state,
@@ -1716,7 +1748,7 @@ impl From<TransactionState> for AtomicTransactionState {
 
 impl From<AtomicTransactionState> for TransactionState {
     fn from(state: AtomicTransactionState) -> Self {
-        let encoded = state.state.load(Ordering::Acquire);
+        let encoded = state.state.load(Ordering::SeqCst);
         TransactionState::decode(encoded)
     }
 }
@@ -1742,25 +1774,22 @@ impl std::fmt::Display for TransactionState {
 impl AtomicTransactionState {
     #[spec(requires: transaction_state_transition_is_legal(self.load(), state))]
     fn store(&self, state: TransactionState) {
-        self.state.store(state.encode(), Ordering::Release);
+        self.state.store(state.encode(), Ordering::SeqCst);
     }
 
     fn load(&self) -> TransactionState {
-        TransactionState::decode(self.state.load(Ordering::Acquire))
+        TransactionState::decode(self.state.load(Ordering::SeqCst))
     }
 }
 
 #[allow(clippy::large_enum_variant)]
 pub enum CommitState<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
     Initial,
+    /// `MvccCommitCore` decides the next step of the commit.
+    Core,
+    /// The `CheckConflicts` effect: check the write set for write-write
+    /// conflicts.
     Commit {
-        end_ts: u64,
-    },
-    /// Wait for unresolved commit dependencies before building the durable
-    /// committed view for the logical log.
-    /// Hekaton Section 3.2: "If T passes validation, it must wait for outstanding
-    /// commit dependencies to be resolved."
-    WaitForDependencies {
         end_ts: u64,
     },
     /// Build the committed log record incrementally, yielding every
@@ -1820,21 +1849,12 @@ pub enum CommitState<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocato
         cursor: usize,
         log_record: Option<LogRecord>,
     },
-    CommitEnd {
-        end_ts: u64,
-    },
     /// Publish committed timestamps into the live MVCC chains in chunks
     /// of `MVCC_COMMIT_BATCH_SIZE` rowids, yielding between chunks. The
     /// transaction is already in the Committed state at this point, so
     /// readers consult `txs[tx_id]` to resolve any TxID references that
     /// haven't been rewritten yet.
     RewriteLiveVersions(RewriteLiveVersionsCtx),
-    /// Final post-rewrite cleanup: drain commit dependents, release the
-    /// commit lock, update the global header, finish the tx, and start
-    /// auto-checkpoint if needed.
-    FinalizeCommit {
-        end_ts: u64,
-    },
 }
 
 /// Iteration state for the chunked `BuildLogRecord` step.
@@ -1920,6 +1940,10 @@ pub enum CommitYieldPoint {
 #[repr(u8)]
 pub enum ExclusiveTxYieldPoint {
     AfterTimestampCheckBeforeCas,
+    /// A hook in the prepare step of the commit core, after the commit checks for an exclusive
+    /// transaction and before it stores `Preparing`. The clock lock is held, so the
+    /// hook does not yield.
+    CommitAfterExclusiveCheck,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -1963,6 +1987,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> ProvidesYieldContext
 
 pub struct CommitStateMachine<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
     state: CommitState<Clock, A>,
+    /// Decides the order of the commit steps. `state` holds the effect that
+    /// the core emitted, or `CommitState::Core` when no effect runs.
+    core: cmt::MvccCommitCore,
+    /// The commit timestamp. The prepare step of the core sets it.
+    end_ts: u64,
     is_finalized: bool,
     #[cfg(any(test, injected_yields))]
     yield_instance_id: u64,
@@ -2101,6 +2130,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             .fetch_add(1, Ordering::SeqCst);
         Ok(Self {
             state,
+            core: cmt::MvccCommitCore::new(),
+            end_ts: 0,
             is_finalized: false,
             #[cfg(any(test, injected_yields))]
             yield_instance_id: connection.next_yield_instance_id(),
@@ -2293,6 +2324,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             }
         };
         tx.value().state.store(TransactionState::Committed(end_ts));
+        #[cfg(debug_assertions)]
+        mvcc_store.shadow_on_commit(tx.value(), end_ts);
         drop(tx);
         mvcc_store.rewrite_live_versions_for_committed_tx(owner_tx, end_ts);
         if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
@@ -2394,6 +2427,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 tx.value()
                     .pager_commit_lock_held
                     .store(true, Ordering::Release);
+                #[cfg(debug_assertions)]
+                mvcc_store.shadow.lock().on_commit_lock_acquire(self.tx_id);
                 self.group_batch = Some(GroupBatch::from_lead(writing, rest));
                 let log_record =
                     self.take_writing_log_record(end_ts, mvcc_store.logical_log_allocator());
@@ -2404,6 +2439,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 tx.value()
                     .pager_commit_lock_held
                     .store(true, Ordering::Release);
+                #[cfg(debug_assertions)]
+                mvcc_store.shadow.lock().on_commit_lock_acquire(self.tx_id);
                 self.state = CommitState::SyncGroupPrefix { end_ts, ticket };
                 Ok(TransitionResult::Continue)
             }
@@ -2519,131 +2556,80 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         mvcc_store: &Arc<MvStore<Clock, A>>,
         row_versions: &[RowVersion],
     ) -> Result<()> {
+        let committer = vers::Committer {
+            tx_id: self.tx_id,
+            begin_ts: tx.begin_ts,
+            end_ts,
+        };
         // Check for conflicts - iterate in reverse for faster early termination
         for version in row_versions.iter().rev() {
-            match version.end() {
-                Some(TxTimestampOrID::Timestamp(version_end_ts)) => {
-                    // A row that we are trying to commit was deleted/updated by another
-                    // committed transaction after our begin timestamp. Even if that
-                    // version is now "ended", this is still a write-write conflict.
-                    // If the deletion predates our snapshot, the version is not live.
-                    turso_assert!(
-                        version_end_ts != tx.begin_ts,
-                        "committed end_ts and begin_ts cannot be equal: txn timestamps are strictly monotonic"
-                    );
-                    if version_end_ts > tx.begin_ts {
-                        return Err(LimboError::WriteWriteConflict);
-                    }
+            let end = self.commit_conflict_mark(mvcc_store, version.end());
+            match vers::check_end(committer, end, version.begin().is_none()) {
+                vers::EndCheck::Conflict => return Err(LimboError::WriteWriteConflict),
+                vers::EndCheck::Skip => continue,
+                vers::EndCheck::SkipWithDependency(end_tx_id) => {
+                    register_commit_dependency(&mvcc_store.txs, tx, end_tx_id);
                     continue;
                 }
-                Some(TxTimestampOrID::TxID(end_tx_id)) => {
-                    if end_tx_id == self.tx_id {
-                        // We deleted this version ourselves, so it cannot conflict with our commit.
-                        continue;
-                    }
-                    // The deleting transaction may not have replaced its TxID with
-                    // its end timestamp yet. Resolve it the same way as `is_end_visible`.
-                    match lookup_tx_state(
-                        &mvcc_store.txs,
-                        &mvcc_store.finalized_tx_states,
-                        end_tx_id,
-                    ) {
-                        Some(TransactionState::Committed(committed_end_ts)) => {
-                            turso_assert!(
-                                committed_end_ts != tx.begin_ts,
-                                "committed end_ts and begin_ts cannot be equal: txn timestamps are strictly monotonic"
-                            );
-                            if committed_end_ts > tx.begin_ts {
-                                return Err(LimboError::WriteWriteConflict);
-                            }
-                            continue;
-                        }
-                        // Hekaton speculative ignore: the deletion is in our snapshot
-                        // if the deleting transaction commits, so we commit only if it does.
-                        Some(TransactionState::Preparing(other_end_ts))
-                            if other_end_ts < tx.begin_ts =>
-                        {
-                            register_commit_dependency(&mvcc_store.txs, tx, end_tx_id);
-                            continue;
-                        }
-                        Some(TransactionState::Preparing(other_end_ts)) => {
-                            // The deletion is not in our snapshot. A B-tree tombstone
-                            // (begin: None) acts as a write lock on a B-tree-resident row,
-                            // same as Hekaton's End field: lower end_ts wins. Other
-                            // versions fall through to check begin for conflicts.
-                            if version.begin().is_none() && other_end_ts < end_ts {
-                                return Err(LimboError::WriteWriteConflict);
-                            }
-                        }
-                        _ => {
-                            // Deleting tx is Active, Aborted, or gone.
-                            // The deletion may not stick, so this version may still be live.
-                            // Fall through to check begin for conflicts.
-                        }
-                    }
+                vers::EndCheck::Impossible(vis::Violation::EqualTimestamps) => {
+                    turso_assert_unreachable!(
+                        "committed end_ts and begin_ts cannot be equal: txn timestamps are strictly monotonic"
+                    )
                 }
-                None => {
-                    // No end — version is live. Fall through to check begin.
+                vers::EndCheck::Impossible(
+                    vis::Violation::OwnVersionWhilePreparing
+                    | vis::Violation::LiveStateInFinalizedCache,
+                ) => {
+                    turso_assert_unreachable!("check_end returns no other violation")
+                }
+                vers::EndCheck::CheckBegin => {}
+            }
+            let begin = self.commit_conflict_mark(mvcc_store, version.begin());
+            if let vis::Mark::Tx {
+                id,
+                owner: vis::Owner::Gone,
+            } = begin
+            {
+                if id != self.tx_id {
+                    tracing::debug!(
+                        "check_version_conflicts: missing tx {} for row version {:?}; conservatively treating as conflict",
+                        id,
+                        version
+                    );
                 }
             }
-
-            match version.begin() {
-                Some(TxTimestampOrID::TxID(other_tx_id)) => {
-                    // Skip our own version
-                    if other_tx_id == self.tx_id {
-                        continue;
-                    }
-                    // Another transaction's uncommitted version - check their state
-                    match lookup_tx_state(
-                        &mvcc_store.txs,
-                        &mvcc_store.finalized_tx_states,
-                        other_tx_id,
-                    ) {
-                        // Other tx already committed = conflict
-                        Some(TransactionState::Committed(_)) => {
-                            return Err(LimboError::WriteWriteConflict);
-                        }
-                        // Both preparing - compare end_ts (lower wins)
-                        Some(TransactionState::Preparing(other_end_ts)) => {
-                            if other_end_ts < end_ts {
-                                // Other tx has lower end_ts, they win
-                                return Err(LimboError::WriteWriteConflict);
-                            }
-                            // We have lower end_ts, we win - they'll abort when they validate
-                        }
-                        // Other tx still active - we're already Preparing so we're ahead
-                        // They'll see us in Preparing/Committed when they try to commit
-                        Some(TransactionState::Active) => {}
-                        // Other tx aborted - no conflict
-                        Some(TransactionState::Aborted) | Some(TransactionState::Terminated) => {}
-                        None => {
-                            // TODO: an aborted txn should not affect another one.. properly handle
-                            // this case, but for now be conservative and treat as conflict to avoid
-                            // potential correctness issues
-                            tracing::debug!(
-                                "check_version_conflicts: missing tx {} for row version {:?}; conservatively treating as conflict",
-                                other_tx_id,
-                                version
-                            );
-                            return Err(LimboError::WriteWriteConflict);
-                        }
-                    }
-                }
-                Some(TxTimestampOrID::Timestamp(begin_ts)) => {
-                    // A live committed version with this rowid exists.
-                    // begin_ts >= tx.begin_ts: a concurrent transaction committed a row
-                    //   with this rowid after our snapshot — invisible to NotExists.
-                    // begin_ts < tx.begin_ts: the row predates our snapshot. NotExists
-                    //   should have seen it at INSERT time, so this is a defensive guard.
-                    let _ = begin_ts;
-                    return Err(LimboError::WriteWriteConflict);
-                }
-                None => {
-                    // B-tree tombstone: no begin to check.
-                }
+            match vers::check_begin(committer, begin) {
+                vers::BeginCheck::Conflict => return Err(LimboError::WriteWriteConflict),
+                vers::BeginCheck::Ok => {}
             }
         }
         Ok(())
+    }
+
+    /// Gives a begin or end field of a version to the conflict check. The
+    /// check skips the fields that this transaction wrote before it reads the
+    /// owner, so do not look up this transaction.
+    fn commit_conflict_mark(
+        &self,
+        mvcc_store: &Arc<MvStore<Clock, A>>,
+        field: Option<TxTimestampOrID>,
+    ) -> vis::Mark {
+        match field {
+            None => vis::Mark::Unset,
+            Some(TxTimestampOrID::Timestamp(ts)) => vis::Mark::Ts(ts),
+            Some(TxTimestampOrID::TxID(id)) if id == self.tx_id => vis::Mark::Tx {
+                id,
+                owner: vis::Owner::Gone,
+            },
+            Some(TxTimestampOrID::TxID(id)) => {
+                let owner =
+                    match lookup_tx_state(&mvcc_store.txs, &mvcc_store.finalized_tx_states, id) {
+                        Some(state) => vis::Owner::Live(core_tx_state(state)),
+                        None => vis::Owner::Gone,
+                    };
+                vis::Mark::Tx { id, owner }
+            }
+        }
     }
 
     /// Run one chunked step of `BuildLogRecord`. Processes up to
@@ -3043,8 +3029,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         }
 
         // Move the assembled log record out and transition to
-        // BeginCommitLogicalLog (or directly to CommitEnd if there is nothing
-        // to log).
+        // BeginCommitLogicalLog (or directly back to the commit core if there is
+        // nothing to log).
         let mut log_record = std::mem::replace(
             &mut ctx.log_record,
             LogRecord::empty(end_ts, mvcc_store.logical_log_allocator()),
@@ -3097,12 +3083,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             .expect("MarkDirtyKeys owns the log record until it hands it on");
         if log_record.is_empty() {
             // Nothing to log. We still need to release the commit lock here
-            // if this is an exclusive tx, mirroring the pre-chunk path
-            // through WaitForDependencies.
+            // if this is an exclusive tx.
             if mvcc_store.is_exclusive_tx(&self.tx_id) {
                 mvcc_store.unlock_commit_lock_if_held(tx.value());
             }
-            self.state = CommitState::CommitEnd { end_ts };
+            self.complete_effect();
         } else {
             self.state = CommitState::BeginCommitLogicalLog { end_ts, log_record };
         }
@@ -3391,7 +3376,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         if ctx.cursor < write_set_len {
             return Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())));
         }
-        self.state = CommitState::FinalizeCommit { end_ts };
+        self.complete_effect();
         Ok(TransitionResult::Continue)
     }
 }
@@ -3421,6 +3406,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
     #[tracing::instrument(fields(state = ?self.state), skip(self, mvcc_store), level = Level::DEBUG)]
     fn step(&mut self, mvcc_store: &Self::Context) -> Result<TransitionResult<Self::SMResult>> {
         tracing::trace!("step(state={:?})", self.state);
+        match self.step_state(mvcc_store) {
+            Err(err) if self.runs_effect() => self.fail_effect(mvcc_store, err),
+            result => result,
+        }
+    }
+
+    fn finalize(&mut self, _context: &Self::Context) -> Result<()> {
+        self.is_finalized = true;
+        Ok(())
+    }
+
+    fn is_finalized(&self) -> bool {
+        self.is_finalized
+    }
+}
+
+impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
+    fn step_state(&mut self, mvcc_store: &Arc<MvStore<Clock, A>>) -> Result<TransitionResult<()>> {
         match &self.state {
             CommitState::Initial => {
                 let tx = self
@@ -3434,219 +3437,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         turso_assert_eq!(tx.state, TransactionState::Active);
                     }
                 }
-
-                // Atomically generate end_ts and publish Preparing(end_ts) while the
-                // clock lock is held. This closes the TOCTOU window
-                // Consider the example:
-                //
-                // tx1 (Active): get_ts for end - 10
-                // tx2 (Active): got begin_ts - 11
-                // tx2 (Active): does queries but does not see changes by tx1
-                // tx1 (Preparing): now stores `end_ts(10)`
-                // tx2 (Active): queries again, but now it can see changes by tx1
-                //
-                // hence we want to guard the timestamp generation by a mutex, only allow next
-                // ts to generate when the previous one is used / discarded
-
-                let write_set_is_empty = tx.write_set.lock().is_empty();
-                let header_write = tx.header_dirty.load(Ordering::Acquire);
-                // Read only is not only exclusive to empty write set, we could be writing the
-                // database header here.
-                let read_only = write_set_is_empty && !header_write;
-
-                let mut schema_conflict = false;
-                let mut exclusive_conflict = false;
-
-                let end_ts = mvcc_store.get_commit_timestamp(|ts| {
-                    turso_assert!(
-                        ts > tx.begin_ts,
-                        "end_ts must be strictly greater than begin_ts"
-                    );
-
-                    // First we check if there is exclusive conflict, if there is then we won't
-                    // commit txn.
-                    if !mvcc_store.is_exclusive_tx(&self.tx_id) && mvcc_store.has_exclusive_tx() {
-                        // A non-CONCURRENT transaction is holding the exclusive lock, we must abort.
-                        turso_assert_reachable!("commit aborted due to exclusive tx conflict");
-                        exclusive_conflict = true;
-                    }
-                    // Now check if we saw schema change which would require reprepare. Let's note
-                    // that we check this right after exlusive tx because we update this before we release
-                    // exclusive lock.
-                    let schema_updated = mvcc_store
-                        .last_committed_schema_change_ts
-                        .load(Ordering::Acquire)
-                        > tx.begin_ts;
-                    // last_committed_schema_ts is not enough, we need to check schema cookie
-                    // is the same because e.g:
-                    // T1 CREATE INDEX
-                    // T1 Yield somewhere in middle of commit
-                    // T1 end_ts = x
-                    // T2 BEGIN CONCURRENT; INSERT (same table); COMMIT
-                    // T2 begin_ts = x+1
-                    // T2 begin_ts > end_ts
-                    //
-                    // Therefore even if exclusive tx (T1) finishes right in time
-                    // we will see schema was not updated because we see an younger timestamp and
-                    // ours is older!
-                    //
-                    let our_cookie = tx.header.read().schema_cookie.get();
-                    let global_cookie = {
-                        let h = mvcc_store.global_header.read();
-                        let h = h.as_ref();
-                        turso_assert!(h.is_some(), "global_header should be initialized");
-                        h.unwrap().schema_cookie.get()
-                    };
-
-                    let header_dirty = tx.header_dirty.load(Ordering::Acquire);
-                    turso_assert!(!header_dirty || mvcc_store.is_exclusive_tx(&tx.tx_id), "header_dirty=true implies that tx is exclusive");
-                    if our_cookie != global_cookie && !header_dirty {
-                        tracing::debug!("cookie mismatch in CommitState::Initial tx({our_cookie}) != global(!{global_cookie})");
-                        schema_conflict = true;
-                    }
-
-                    if schema_updated {
-                        tracing::debug!("schema ts is older than our ts");
-                        // Schema changes made after the transaction began always cause a [SchemaConflict] error and the tx must abort.
-                        schema_conflict = true;
-                    }
-
-                    let can_commit_tx = !(exclusive_conflict || schema_conflict);
-                    if can_commit_tx || read_only {
-                        tx.state.store(TransactionState::Preparing(ts));
-                    }
-                });
-                // We allow reads from happening. Exlusive means there is a single writer.
-                if exclusive_conflict && !read_only {
-                    return Err(LimboError::WriteWriteConflict);
-                }
-                if schema_conflict && !read_only {
-                    return Err(LimboError::SchemaConflict);
-                }
-                tracing::trace!("prepare_tx(tx_id={}, end_ts={})", self.tx_id, end_ts);
-                /* In order to implement serializability, we need the following steps:
-                **
-                ** 1. Validate if all read versions are still visible by inspecting the read_set
-                ** 2. Validate if there are no phantoms by walking the scans from scan_set (which we don't even have yet)
-                **    - a phantom is a version that became visible in the middle of our transaction,
-                **      but wasn't taken into account during one of the scans from the scan_set
-                ** 3. Wait for commit dependencies, which we don't even track yet...
-                **    Excerpt from what's a commit dependency and how it's tracked in the original paper:
-                **    """
-                        A transaction T1 has a commit dependency on another transaction
-                        T2, if T1 is allowed to commit only if T2 commits. If T2 aborts,
-                        T1 must also abort, so cascading aborts are possible. T1 acquires a
-                        commit dependency either by speculatively reading or speculatively ignoring a version,
-                        instead of waiting for T2 to commit.
-                        We implement commit dependencies by a register-and-report
-                        approach: T1 registers its dependency with T2 and T2 informs T1
-                        when it has committed or aborted. Each transaction T contains a
-                        counter, CommitDepCounter, that counts how many unresolved
-                        commit dependencies it still has. A transaction cannot commit
-                        until this counter is zero. In addition, T has a Boolean variable
-                        AbortNow that other transactions can set to tell T to abort. Each
-                        transaction T also has a set, CommitDepSet, that stores transaction IDs
-                        of the transactions that depend on T.
-                        To take a commit dependency on a transaction T2, T1 increments
-                        its CommitDepCounter and adds its transaction ID to T2’s CommitDepSet.
-                        When T2 has committed, it locates each transaction in
-                        its CommitDepSet and decrements their CommitDepCounter. If
-                        T2 aborted, it tells the dependent transactions to also abort by
-                        setting their AbortNow flags. If a dependent transaction is not
-                        found, this means that it has already aborted.
-                        Note that a transaction with commit dependencies may not have to
-                        wait at all - the dependencies may have been resolved before it is
-                        ready to commit. Commit dependencies consolidate all waits into
-                        a single wait and postpone the wait to just before commit.
-                        Some transactions may have to wait before commit.
-                        Waiting raises a concern of deadlocks.
-                        However, deadlocks cannot occur because an older transaction never
-                        waits on a younger transaction. In
-                        a wait-for graph the direction of edges would always be from a
-                        younger transaction (higher end timestamp) to an older transaction
-                        (lower end timestamp) so cycles are impossible.
-                    """
-                **  If you're wondering when a speculative read happens, here you go:
-                **  Case 1: speculative read of TB:
-                    """If transaction TB is in the Preparing state, it has acquired an end
-                        timestamp TS which will be V’s begin timestamp if TB commits.
-                        A safe approach in this situation would be to have transaction T
-                        wait until transaction TB commits. However, we want to avoid all
-                        blocking during normal processing so instead we continue with
-                        the visibility test and, if the test returns true, allow T to
-                        speculatively read V. Transaction T acquires a commit dependency on
-                        TB, restricting the serialization order of the two transactions. That
-                        is, T is allowed to commit only if TB commits.
-                    """
-                **  Case 2: speculative ignore of TE:
-                    """
-                        If TE’s state is Preparing, it has an end timestamp TS that will become
-                        the end timestamp of V if TE does commit. If TS is greater than the read
-                        time RT, it is obvious that V will be visible if TE commits. If TE
-                        aborts, V will still be visible, because any transaction that updates
-                        V after TE has aborted will obtain an end timestamp greater than
-                        TS. If TS is less than RT, we have a more complicated situation:
-                        if TE commits, V will not be visible to T but if TE aborts, it will
-                        be visible. We could handle this by forcing T to wait until TE
-                        commits or aborts but we want to avoid all blocking during normal processing.
-                        Instead we allow T to speculatively ignore V and
-                        proceed with its processing. Transaction T acquires a commit
-                        dependency (see Section 2.7) on TE, that is, T is allowed to commit
-                        only if TE commits.
-                    """
-                */
-                /* NOTE: Commit dependencies (Hekaton Section 2.7) are implemented via
-                 ** the register-and-report protocol:
-                 ** - Speculative reads/ignores call register_commit_dependency, which
-                 **   increments CommitDepCounter and adds to CommitDepSet.
-                 ** - WaitForDependencies checks AbortNow and waits for counter == 0.
-                 ** - CommitEnd / rollback_tx drain CommitDepSet, notifying dependents.
-                 **
-                 ** TODO: For full serializability (beyond snapshot isolation), we still need:
-                 ** 1. Validate if all read versions are still visible by inspecting the read_set
-                 ** 2. Validate if there are no phantoms by walking the scans from scan_set
-                 */
-                tracing::trace!("commit_tx(tx_id={})", self.tx_id);
-                // Header-only writes must not take this fast path; they need durable log records.
-                if read_only {
-                    turso_assert!(
-                        tx.commit_dep_set.lock().is_empty(),
-                        "MVCC read only transaction should not have commit dependencies on other txns"
-                    );
-                    // Abort eagerly if requested
-                    if tx.shared.abort_now.load(Ordering::Acquire) {
-                        return Err(LimboError::CommitDependencyAborted);
-                    }
-                    // Even read-only transactions must honour commit dependencies.
-                    // A SELECT during normal processing may have speculatively read
-                    // from a Preparing transaction (Hekaton §2.7), incrementing our
-                    // CommitDepCounter. We must wait for those to resolve.
-                    if tx.commit_dep_counter.load(Ordering::Acquire) > 0 {
-                        // Unresolved dependencies — skip validation (no writes)
-                        // and go straight to WaitForDependencies.
-                        self.state = CommitState::WaitForDependencies { end_ts };
-                        return Ok(TransitionResult::Continue);
-                    }
-                    // Check abort_now AFTER counter: rollback_tx stores abort_now
-                    // (Release) before fetch_sub (AcqRel). Once counter == 0, all
-                    // decrements have completed and the abort_now flag is visible.
-                    if tx.shared.abort_now.load(Ordering::Acquire) {
-                        return Err(LimboError::CommitDependencyAborted);
-                    }
-                    tx.state.store(TransactionState::Committed(end_ts));
-                    if mvcc_store.is_exclusive_tx(&self.tx_id) {
-                        mvcc_store.release_exclusive_tx(&self.tx_id);
-                    }
-                    mvcc_store.unlock_commit_lock_if_held(tx);
-                    mvcc_store.finish_committed_tx(self.tx_id, &self.connection, self.db_id);
-                    inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
-                    self.finalize(mvcc_store)?;
-                    return Ok(TransitionResult::Done(()));
-                }
-                self.state = CommitState::Commit { end_ts };
-                inject_transition_yield!(self, CommitYieldPoint::CommitValidation);
-                Ok(TransitionResult::Continue)
+                self.state = CommitState::Core;
+                self.step_core(mvcc_store)
             }
+            CommitState::Core => self.step_core(mvcc_store),
             CommitState::Commit { end_ts } => {
                 // Check for rowid conflicts before committing (pure optimistic, first-committer-wins)
                 // Ref: Hekaton paper Section 3.2 - validation uses end_ts comparison
@@ -3662,81 +3456,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     }
                 }
 
-                // Validation passed. Wait for commit dependencies before building
-                // the durable commit record. The live row versions must stay on
-                // TxID references until CommitEnd so an abandoned commit can
-                // still be rolled back by matching on TxID(self.tx_id).
-                self.state = CommitState::WaitForDependencies { end_ts: *end_ts };
+                // Validation passed. The core waits for commit dependencies before
+                // the durable commit record is built. The live row versions must
+                // stay on TxID references until the core stores Committed, so an
+                // abandoned commit can still be rolled back by matching on
+                // TxID(self.tx_id).
+                self.complete_effect();
                 inject_transition_yield!(self, CommitYieldPoint::WaitForDependencies);
-                return Ok(TransitionResult::Continue);
-            }
-            CommitState::WaitForDependencies { end_ts } => {
-                let end_ts = *end_ts;
-                let tx = self
-                    .committing_tx(mvcc_store)
-                    .ok_or(LimboError::TxTerminated)?;
-
-                // Eagarly check for abort_now
-                if tx.shared.abort_now.load(Ordering::Acquire) {
-                    return Err(LimboError::CommitDependencyAborted);
-                }
-                // Hekaton Section 2.7: "A transaction cannot commit until this
-                // counter is zero." Deadlock impossible: edges always go from higher
-                // end_ts to lower end_ts, so the wait graph is acyclic.
-                if tx.commit_dep_counter.load(Ordering::Acquire) > 0 {
-                    return Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())));
-                }
-
-                // Check abort_now AFTER counter reaches 0. Memory ordering:
-                // rollback_tx does abort_now.store(true, Release) BEFORE
-                // counter.fetch_sub(1, AcqRel). Our Acquire load of counter==0
-                // synchronizes-with that fetch_sub, making the abort_now store
-                // visible. Checking in the opposite order (abort_now first) has a
-                // TOCTOU race: an aborting dep can set abort_now and decrement
-                // between our two reads, letting us see (false, 0) and commit.
-                if tx.shared.abort_now.load(Ordering::Acquire) {
-                    return Err(LimboError::CommitDependencyAborted);
-                }
-
-                // Read-only fast path: if write_set is empty and header was not mutated, commit without
-                // going through CommitEnd. CommitEnd updates last_committed_tx_ts
-                // which would make a read-only transaction look like a write,
-                // causing spurious Busy errors from acquire_exclusive_tx.
-                if tx.write_set.lock().is_empty() && !tx.header_dirty.load(Ordering::Acquire) {
-                    turso_assert!(
-                        tx.commit_dep_set.lock().is_empty(),
-                        "MVCC read-only transaction should not have other transactions depending on it"
-                    );
-                    tx.state.store(TransactionState::Committed(end_ts));
-                    if mvcc_store.is_exclusive_tx(&self.tx_id) {
-                        mvcc_store.release_exclusive_tx(&self.tx_id);
-                        self.commit_coordinator.unlock_pager_commit_lock();
-                    }
-                    mvcc_store.finish_committed_tx(self.tx_id, &self.connection, self.db_id);
-                    inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
-                    self.finalize(mvcc_store)?;
-                    return Ok(TransitionResult::Done(()));
-                }
-
-                // All dependencies resolved. Initialize an empty log record
-                // (`buf` is grown incrementally during BuildLogRecord) and
-                // snapshot the dirty header for the tail of the payload.
-                // Live row versions stay on TxID references until CommitEnd
-                // so rollback of an abandoned commit can still match them.
-                let pending_header = if tx.header_dirty.load(Ordering::Acquire) {
-                    Some(*tx.header.read())
-                } else {
-                    None
-                };
-                self.state = CommitState::BuildLogRecord(BuildLogRecordCtx {
-                    end_ts,
-                    log_record: LogRecord::new(end_ts, mvcc_store.logical_log_allocator())?,
-                    cursor: 0,
-                    schema_process: true,
-                    pending_header,
-                    schema_entries: None,
-                });
-                return Ok(TransitionResult::Continue);
+                Ok(TransitionResult::Continue)
             }
             // Chunked: yields every MVCC_COMMIT_BATCH_SIZE rowids. Pulled out
             // to a helper because the arm body needs `&mut self` to mutate
@@ -3769,6 +3496,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         return Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())));
                     }
                     tx.pager_commit_lock_held.store(true, Ordering::Release);
+                    #[cfg(debug_assertions)]
+                    mvcc_store.shadow.lock().on_commit_lock_acquire(self.tx_id);
                 }
                 let end_ts = *end_ts;
                 let log_record = match std::mem::replace(
@@ -3955,7 +3684,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // higher, its header has already been published, and our
                 // older write would regress `global_header.schema_cookie`
                 // below the latest committed value. The same monotonicity
-                // applies in FinalizeCommit below.
+                // applies when the commit core publishes the committed tx.
                 let prev_hdr_ts = mvcc_store
                     .last_global_header_ts
                     .fetch_max(*end_ts, Ordering::AcqRel);
@@ -3963,117 +3692,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     self.header.write().replace(tx_header);
                 }
                 tracing::trace!("end_commit_logical_log(tx_id={})", self.tx_id);
-                self.state = CommitState::CommitEnd { end_ts: *end_ts };
-                return Ok(TransitionResult::Continue);
-            }
-            CommitState::CommitEnd { end_ts } => {
-                // The record is in the log and marked written since MarkLogRecordWritten.
-                // Order of operations from here:
-                // 1. Mark transaction Committed
-                // 2. Rewrite live row versions from TxID to Timestamp (chunked
-                //    in `RewriteLiveVersions` so 2M-row write sets don't stall)
-                // 3. Notify dependents
-                // 4. Release commit lock
-                // 5. Update cached global header
-                //
-                // (1) must precede (2): rewriting before marking Committed would
-                // publish the transaction's effects to readers before its fate is
-                // decided, which breaks rollback of abandoned commits.
-                let tx_unlocked = self
-                    .committing_tx(mvcc_store)
-                    .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
-                tx_unlocked
-                    .state
-                    .store(TransactionState::Committed(*end_ts));
-
-                // Hand off to the chunked rewriter. Between chunks readers
-                // resolve any unwritten TxID refs via `txs[tx_id]` which now
-                // reports Committed(end_ts).
-                self.state = CommitState::RewriteLiveVersions(RewriteLiveVersionsCtx {
-                    end_ts: *end_ts,
-                    cursor: 0,
-                });
+                self.complete_effect();
                 Ok(TransitionResult::Continue)
             }
             // Chunked: yields every MVCC_COMMIT_BATCH_SIZE rowids. Same
             // helper-dispatch reason as BuildLogRecord above.
             CommitState::RewriteLiveVersions(_) => self.step_rewrite_live_versions(mvcc_store),
-            CommitState::FinalizeCommit { end_ts } => {
-                let tx_unlocked = self
-                    .committing_tx(mvcc_store)
-                    .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
-
-                // Hekaton Section 3.3: "The transaction then processes all outgoing
-                // commit dependencies listed in its CommitDepSet. If it committed, it
-                // decrements the target transaction's CommitDepCounter."
-                // IOW since this txn committed, let's signal waiting transactions.
-                mvcc_store.notify_committed_dependents(tx_unlocked);
-
-                let appended_to_log = self.wrote_logical_log;
-                mvcc_store.unlock_commit_lock_if_held(tx_unlocked);
-
-                inject_transition_yield!(self, CommitYieldPoint::BeforeGlobalHeaderUpdate);
-
-                mvcc_store.publish_committed_tx(tx_unlocked, *end_ts);
-                if self.did_commit_schema_change {
-                    mvcc_store
-                        .last_committed_schema_change_ts
-                        .fetch_max(*end_ts, Ordering::AcqRel);
-                }
-
-                // We have now updated all the versions with a reference to the
-                // transaction ID to a timestamp and can, therefore, remove the
-                // transaction. Pair removal with the connection cache clear so
-                // an IO yield + abandon during the upcoming checkpoint cannot
-                // strand `conn.mv_tx_id` referencing a tx that's gone from `txs`.
-                //
-                // Release `exclusive_tx` BEFORE `finish_committed_tx` /
-                // `inject_transition_failure!` so an Err at `AfterRemoveTx`
-                // cannot strand the atomic — matches the ordering at the
-                // two fast-path CommitEnd sites.
-                if mvcc_store.is_exclusive_tx(&self.tx_id) {
-                    mvcc_store.release_exclusive_tx(&self.tx_id);
-                }
-                inject_transition_yield!(self, CommitYieldPoint::BeforeFinishCommittedTx);
-                mvcc_store.finish_committed_tx(self.tx_id, &self.connection, self.db_id);
-                inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
-                if appended_to_log && mvcc_store.storage.should_checkpoint() {
-                    let auto_checkpoint_mode = if mvcc_store.uses_passive_checkpoint() {
-                        crate::storage::wal::CheckpointMode::Passive {
-                            upper_bound_inclusive: None,
-                        }
-                    } else {
-                        crate::storage::wal::CheckpointMode::Truncate {
-                            upper_bound_inclusive: None,
-                        }
-                    };
-                    let state_machine = StateMachine::new(CheckpointStateMachine::new(
-                        self.pager.clone(),
-                        mvcc_store.clone(),
-                        self.connection.clone(),
-                        false,
-                        self.sync_mode,
-                        self.db_id,
-                        auto_checkpoint_mode,
-                    ));
-                    let state_machine = Box::new(Mutex::new(state_machine));
-                    self.state = CommitState::Checkpoint { state_machine };
-                    return Ok(TransitionResult::Continue);
-                }
-                // Not checkpointing this commit. Reclaim invisible versions
-                // inline with a bounded, non-blocking GC pass so steady-state
-                // memory stays flat between checkpoints (which only fire on
-                // logical-log byte growth, not version accumulation). The pass
-                // does no I/O and is capped at MAX_CHAINS_PER_GC chains, so it
-                // doesn't meaningfully slow this committing connection. See
-                // `gc_incremental`.
-                if mvcc_store.should_gc() {
-                    mvcc_store.gc_incremental(MvStore::<Clock>::MAX_CHAINS_PER_GC);
-                }
-                tracing::trace!("logged(tx_id={}, end_ts={})", self.tx_id, *end_ts);
-                self.finalize(mvcc_store)?;
-                Ok(TransitionResult::Done(()))
-            }
             CommitState::Checkpoint { state_machine } => {
                 let step_result = {
                     let mut sm = state_machine.lock();
@@ -4082,7 +3706,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     // spin on `Continue` internally and starve pinned readers on the same thread).
                     sm.inner_mut().step(&())
                 };
-                match step_result {
+                let result = match step_result {
                     Ok(TransitionResult::Continue) => {
                         return Ok(TransitionResult::Continue);
                     }
@@ -4091,27 +3715,497 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     }
                     Ok(TransitionResult::Done(_)) => {
                         state_machine.lock().finalize(&())?;
+                        cmt::EffectResult::Ok
                     }
                     Err(err) => {
                         // Auto-checkpoint errors should not surface to the committed statement.
                         tracing::info!("MVCC auto-checkpoint failed: {err}");
-                        self.finalize(mvcc_store)?;
-                        return Ok(TransitionResult::Done(()));
+                        cmt::EffectResult::Err
                     }
-                }
-                self.finalize(mvcc_store)?;
-                return Ok(TransitionResult::Done(()));
+                };
+                self.core.complete(result);
+                self.step_core(mvcc_store)
             }
         }
     }
 
-    fn finalize(&mut self, _context: &Self::Context) -> Result<()> {
-        self.is_finalized = true;
-        Ok(())
+    /// True when `state` runs an effect that the core waits for.
+    fn runs_effect(&self) -> bool {
+        !matches!(
+            self.state,
+            CommitState::Initial | CommitState::Core | CommitState::Checkpoint { .. }
+        )
     }
 
-    fn is_finalized(&self) -> bool {
-        self.is_finalized
+    /// Gives the failure of the running effect to the core, runs the core to
+    /// its Failed phase, and returns `err`, so that the caller sees the error
+    /// of the effect.
+    fn fail_effect(
+        &mut self,
+        mvcc_store: &Arc<MvStore<Clock, A>>,
+        err: LimboError,
+    ) -> Result<TransitionResult<()>> {
+        let result = if matches!(self.state, CommitState::Commit { .. })
+            && matches!(err, LimboError::WriteWriteConflict)
+        {
+            cmt::EffectResult::Conflict
+        } else {
+            cmt::EffectResult::Err
+        };
+        self.core.complete(result);
+        loop {
+            if let Some(step) = self.step_core_once(mvcc_store) {
+                turso_assert!(
+                    matches!(step, cmt::Step::Failed(_)),
+                    "a failed effect fails the commit"
+                );
+                return Err(err);
+            }
+        }
+    }
+
+    /// Runs the commit core until it emits an effect, finishes or fails. The
+    /// yield and failure injection points are between the phases of the core.
+    fn step_core(&mut self, mvcc_store: &Arc<MvStore<Clock, A>>) -> Result<TransitionResult<()>> {
+        loop {
+            let phase = self.core.phase();
+            if self.committing_tx(mvcc_store).is_none() {
+                match phase {
+                    cmt::Phase::Start | cmt::Phase::Prepare | cmt::Phase::WaitDeps => {
+                        return Err(LimboError::TxTerminated);
+                    }
+                    cmt::Phase::MarkCommitted
+                    | cmt::Phase::Notify
+                    | cmt::Phase::Unlock
+                    | cmt::Phase::Publish => {
+                        return Err(LimboError::NoSuchTransactionID(self.tx_id.to_string()));
+                    }
+                    _ => {}
+                }
+            }
+            if !self.core.is_read_only() {
+                match phase {
+                    cmt::Phase::Publish => {
+                        inject_transition_yield!(self, CommitYieldPoint::BeforeGlobalHeaderUpdate)
+                    }
+                    cmt::Phase::Finish => {
+                        inject_transition_yield!(self, CommitYieldPoint::BeforeFinishCommittedTx)
+                    }
+                    _ => {}
+                }
+            }
+            let step = self.step_core_once(mvcc_store);
+            if phase == cmt::Phase::Finish {
+                inject_transition_failure!(self, CommitYieldPoint::AfterRemoveTx);
+            }
+            match step {
+                None => {}
+                Some(cmt::Step::Done) => {
+                    tracing::trace!("logged(tx_id={}, end_ts={})", self.tx_id, self.end_ts);
+                    self.finalize(mvcc_store)?;
+                    return Ok(TransitionResult::Done(()));
+                }
+                Some(cmt::Step::Failed(err)) => {
+                    return Err(match err {
+                        cmt::CommitError::WriteWriteConflict => LimboError::WriteWriteConflict,
+                        cmt::CommitError::SchemaConflict => LimboError::SchemaConflict,
+                        cmt::CommitError::DependencyAborted => LimboError::CommitDependencyAborted,
+                        cmt::CommitError::Validate
+                        | cmt::CommitError::Log
+                        | cmt::CommitError::Rewrite => {
+                            unreachable!("fail_effect returns the error of a failed effect")
+                        }
+                    });
+                }
+                Some(cmt::Step::Emit(effect)) => return self.start_effect(mvcc_store, effect),
+            }
+        }
+    }
+
+    /// Runs one phase of the core, with this state machine as its shell.
+    fn step_core_once(&mut self, mvcc_store: &Arc<MvStore<Clock, A>>) -> Option<cmt::Step> {
+        let mut core = std::mem::take(&mut self.core);
+        let read_only = core.is_read_only();
+        let step = core.step_once(&mut CommitShell {
+            sm: self,
+            mvcc_store,
+            read_only,
+        });
+        self.core = core;
+        step
+    }
+
+    /// Starts the effect that the core emitted. The state of the effect calls
+    /// `complete_effect` when the effect is done.
+    fn start_effect(
+        &mut self,
+        mvcc_store: &Arc<MvStore<Clock, A>>,
+        effect: cmt::Effect,
+    ) -> Result<TransitionResult<()>> {
+        let end_ts = self.end_ts;
+        match effect {
+            cmt::Effect::CheckConflicts => {
+                self.state = CommitState::Commit { end_ts };
+                inject_transition_yield!(self, CommitYieldPoint::CommitValidation);
+                Ok(TransitionResult::Continue)
+            }
+            cmt::Effect::Yield => {
+                self.core.complete(cmt::EffectResult::Ok);
+                Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())))
+            }
+            cmt::Effect::WriteLog => {
+                let Some(tx) = self.committing_tx(mvcc_store) else {
+                    return self.fail_effect(mvcc_store, LimboError::TxTerminated);
+                };
+                // All dependencies resolved. Initialize an empty log record
+                // (`buf` is grown incrementally during BuildLogRecord) and
+                // snapshot the dirty header for the tail of the payload.
+                let pending_header = if tx.header_dirty.load(Ordering::Acquire) {
+                    Some(*tx.header.read())
+                } else {
+                    None
+                };
+                let log_record = match LogRecord::new(end_ts, mvcc_store.logical_log_allocator()) {
+                    Ok(log_record) => log_record,
+                    Err(err) => return self.fail_effect(mvcc_store, err),
+                };
+                self.state = CommitState::BuildLogRecord(BuildLogRecordCtx {
+                    end_ts,
+                    log_record,
+                    cursor: 0,
+                    schema_process: true,
+                    pending_header,
+                    schema_entries: None,
+                });
+                Ok(TransitionResult::Continue)
+            }
+            // The transaction is Committed. Between chunks readers resolve any
+            // unwritten TxID refs via `txs[tx_id]`, which reports Committed(end_ts).
+            cmt::Effect::RewriteVersions => {
+                self.state =
+                    CommitState::RewriteLiveVersions(RewriteLiveVersionsCtx { end_ts, cursor: 0 });
+                Ok(TransitionResult::Continue)
+            }
+            cmt::Effect::Checkpoint => {
+                let auto_checkpoint_mode = if mvcc_store.uses_passive_checkpoint() {
+                    crate::storage::wal::CheckpointMode::Passive {
+                        upper_bound_inclusive: None,
+                    }
+                } else {
+                    crate::storage::wal::CheckpointMode::Truncate {
+                        upper_bound_inclusive: None,
+                    }
+                };
+                let state_machine = StateMachine::new(CheckpointStateMachine::new(
+                    self.pager.clone(),
+                    mvcc_store.clone(),
+                    self.connection.clone(),
+                    false,
+                    self.sync_mode,
+                    self.db_id,
+                    auto_checkpoint_mode,
+                ));
+                let state_machine = Box::new(Mutex::new(state_machine));
+                self.state = CommitState::Checkpoint { state_machine };
+                Ok(TransitionResult::Continue)
+            }
+        }
+    }
+
+    /// Gives the success of the running effect to the core. The next step
+    /// runs the core.
+    fn complete_effect(&mut self) {
+        self.core.complete(cmt::EffectResult::Ok);
+        self.state = CommitState::Core;
+    }
+}
+
+/// The shell of `MvccCommitCore`: it runs each operation of the core on the
+/// MVCC store, for the commit that `sm` runs.
+struct CommitShell<'a, Clock: LogicalClock, A: ConcurrentAllocator> {
+    sm: &'a mut CommitStateMachine<Clock, A>,
+    mvcc_store: &'a Arc<MvStore<Clock, A>>,
+    /// The value that the Start phase of the core read.
+    read_only: bool,
+}
+
+impl<'a, Clock: LogicalClock, A: ConcurrentAllocator> CommitShell<'a, Clock, A> {
+    /// The core reads the transaction only before `finish` removes it, and
+    /// `step_core` checks that the transaction is in `txs` before those phases.
+    fn tx(&self) -> &'a Transaction<A> {
+        self.sm
+            .committing_tx(self.mvcc_store)
+            .expect("step_core checks that the committing transaction is in txs")
+    }
+}
+
+impl<Clock: LogicalClock, A: ConcurrentAllocator> cmt::MvccCommitShared
+    for CommitShell<'_, Clock, A>
+{
+    fn read_only(&mut self) -> bool {
+        let tx = self.tx();
+        // Read only is not only exclusive to empty write set, we could be writing the
+        // database header here. Header-only writes need durable log records.
+        self.read_only = tx.write_set.lock().is_empty() && !tx.header_dirty.load(Ordering::Acquire);
+        self.read_only
+    }
+
+    fn prepare(&mut self, read_only: bool) -> cmt::Conflict {
+        let mvcc_store = self.mvcc_store;
+        let tx = self.tx();
+        let tx_id = self.sm.tx_id;
+        // Atomically generate end_ts and publish Preparing(end_ts) while the
+        // clock lock is held. This closes the TOCTOU window
+        // Consider the example:
+        //
+        // tx1 (Active): get_ts for end - 10
+        // tx2 (Active): got begin_ts - 11
+        // tx2 (Active): does queries but does not see changes by tx1
+        // tx1 (Preparing): now stores `end_ts(10)`
+        // tx2 (Active): queries again, but now it can see changes by tx1
+        //
+        // hence we want to guard the timestamp generation by a mutex, only allow next
+        // ts to generate when the previous one is used / discarded
+        let mut conflict = cmt::Conflict::None;
+        #[cfg(any(test, injected_yields))]
+        let yield_context = self.sm.yield_context();
+        let end_ts = mvcc_store.get_commit_timestamp(|ts| {
+            turso_assert!(
+                ts > tx.begin_ts,
+                "end_ts must be strictly greater than begin_ts"
+            );
+
+            // First we check if there is exclusive conflict, if there is then we won't
+            // commit txn.
+            let exclusive_conflict = mvcc_store.exclusive_commit_conflict(&tx_id);
+            if exclusive_conflict {
+                // A non-CONCURRENT transaction is holding the exclusive lock, we must abort.
+                turso_assert_reachable!("commit aborted due to exclusive tx conflict");
+            }
+            #[cfg(any(test, injected_yields))]
+            if let Some(injector) = yield_context.injector.as_ref() {
+                injector.should_yield(
+                    yield_context.instance_id,
+                    yield_context.selection_key,
+                    ExclusiveTxYieldPoint::CommitAfterExclusiveCheck.point(),
+                );
+            }
+            // Now check if we saw schema change which would require reprepare. Let's note
+            // that we check this right after exlusive tx because we update this before we release
+            // exclusive lock.
+            let mut schema_conflict = false;
+            let schema_updated = mvcc_store
+                .last_committed_schema_change_ts
+                .load(Ordering::Acquire)
+                > tx.begin_ts;
+            // last_committed_schema_ts is not enough, we need to check schema cookie
+            // is the same because e.g:
+            // T1 CREATE INDEX
+            // T1 Yield somewhere in middle of commit
+            // T1 end_ts = x
+            // T2 BEGIN CONCURRENT; INSERT (same table); COMMIT
+            // T2 begin_ts = x+1
+            // T2 begin_ts > end_ts
+            //
+            // Therefore even if exclusive tx (T1) finishes right in time
+            // we will see schema was not updated because we see an younger timestamp and
+            // ours is older!
+            //
+            let our_cookie = tx.header.read().schema_cookie.get();
+            let global_cookie = {
+                let h = mvcc_store.global_header.read();
+                let h = h.as_ref();
+                turso_assert!(h.is_some(), "global_header should be initialized");
+                h.unwrap().schema_cookie.get()
+            };
+
+            let header_dirty = tx.header_dirty.load(Ordering::Acquire);
+            turso_assert!(!header_dirty || mvcc_store.is_exclusive_tx(&tx.tx_id), "header_dirty=true implies that tx is exclusive");
+            if our_cookie != global_cookie && !header_dirty {
+                tracing::debug!("cookie mismatch in commit prepare tx({our_cookie}) != global(!{global_cookie})");
+                schema_conflict = true;
+            }
+
+            if schema_updated {
+                tracing::debug!("schema ts is older than our ts");
+                // Schema changes made after the transaction began always cause a [SchemaConflict] error and the tx must abort.
+                schema_conflict = true;
+            }
+
+            conflict = if exclusive_conflict {
+                cmt::Conflict::Exclusive
+            } else if schema_conflict {
+                cmt::Conflict::Schema
+            } else {
+                cmt::Conflict::None
+            };
+            if cmt::prepare_stores(conflict, read_only) {
+                tx.state.store(TransactionState::Preparing(ts));
+                #[cfg(debug_assertions)]
+                mvcc_store
+                    .shadow
+                    .lock()
+                    .on_prepare(tx_id, ts, mvcc_store.is_exclusive_tx(&tx_id));
+            }
+        });
+        self.sm.end_ts = end_ts;
+        tracing::trace!("prepare_tx(tx_id={}, end_ts={})", tx_id, end_ts);
+        conflict
+    }
+
+    /* In order to implement serializability, we need the following steps:
+    **
+    ** 1. Validate if all read versions are still visible by inspecting the read_set
+    ** 2. Validate if there are no phantoms by walking the scans from scan_set (which we don't even have yet)
+    **    - a phantom is a version that became visible in the middle of our transaction,
+    **      but wasn't taken into account during one of the scans from the scan_set
+    ** 3. Wait for commit dependencies, which we don't even track yet...
+    **    Excerpt from what's a commit dependency and how it's tracked in the original paper:
+    **    """
+            A transaction T1 has a commit dependency on another transaction
+            T2, if T1 is allowed to commit only if T2 commits. If T2 aborts,
+            T1 must also abort, so cascading aborts are possible. T1 acquires a
+            commit dependency either by speculatively reading or speculatively ignoring a version,
+            instead of waiting for T2 to commit.
+            We implement commit dependencies by a register-and-report
+            approach: T1 registers its dependency with T2 and T2 informs T1
+            when it has committed or aborted. Each transaction T contains a
+            counter, CommitDepCounter, that counts how many unresolved
+            commit dependencies it still has. A transaction cannot commit
+            until this counter is zero. In addition, T has a Boolean variable
+            AbortNow that other transactions can set to tell T to abort. Each
+            transaction T also has a set, CommitDepSet, that stores transaction IDs
+            of the transactions that depend on T.
+            To take a commit dependency on a transaction T2, T1 increments
+            its CommitDepCounter and adds its transaction ID to T2’s CommitDepSet.
+            When T2 has committed, it locates each transaction in
+            its CommitDepSet and decrements their CommitDepCounter. If
+            T2 aborted, it tells the dependent transactions to also abort by
+            setting their AbortNow flags. If a dependent transaction is not
+            found, this means that it has already aborted.
+            Note that a transaction with commit dependencies may not have to
+            wait at all - the dependencies may have been resolved before it is
+            ready to commit. Commit dependencies consolidate all waits into
+            a single wait and postpone the wait to just before commit.
+            Some transactions may have to wait before commit.
+            Waiting raises a concern of deadlocks.
+            However, deadlocks cannot occur because an older transaction never
+            waits on a younger transaction. In
+            a wait-for graph the direction of edges would always be from a
+            younger transaction (higher end timestamp) to an older transaction
+            (lower end timestamp) so cycles are impossible.
+        """
+    **  If you're wondering when a speculative read happens, here you go:
+    **  Case 1: speculative read of TB:
+        """If transaction TB is in the Preparing state, it has acquired an end
+            timestamp TS which will be V’s begin timestamp if TB commits.
+            A safe approach in this situation would be to have transaction T
+            wait until transaction TB commits. However, we want to avoid all
+            blocking during normal processing so instead we continue with
+            the visibility test and, if the test returns true, allow T to
+            speculatively read V. Transaction T acquires a commit dependency on
+            TB, restricting the serialization order of the two transactions. That
+            is, T is allowed to commit only if TB commits.
+        """
+    **  Case 2: speculative ignore of TE:
+        """
+            If TE’s state is Preparing, it has an end timestamp TS that will become
+            the end timestamp of V if TE does commit. If TS is greater than the read
+            time RT, it is obvious that V will be visible if TE commits. If TE
+            aborts, V will still be visible, because any transaction that updates
+            V after TE has aborted will obtain an end timestamp greater than
+            TS. If TS is less than RT, we have a more complicated situation:
+            if TE commits, V will not be visible to T but if TE aborts, it will
+            be visible. We could handle this by forcing T to wait until TE
+            commits or aborts but we want to avoid all blocking during normal processing.
+            Instead we allow T to speculatively ignore V and
+            proceed with its processing. Transaction T acquires a commit
+            dependency (see Section 2.7) on TE, that is, T is allowed to commit
+            only if TE commits.
+        """
+    */
+    /* NOTE: Commit dependencies (Hekaton Section 2.7) are implemented via
+     ** the register-and-report protocol:
+     ** - Speculative reads/ignores call register_commit_dependency, which
+     **   increments CommitDepCounter and adds to CommitDepSet.
+     ** - wait_dependencies checks AbortNow and waits for counter == 0.
+     ** - notify_dependents / rollback_tx drain CommitDepSet, notifying dependents.
+     **
+     ** TODO: For full serializability (beyond snapshot isolation), we still need:
+     ** 1. Validate if all read versions are still visible by inspecting the read_set
+     ** 2. Validate if there are no phantoms by walking the scans from scan_set
+     */
+    fn wait_dependencies(&mut self) -> txn::WaitOutcome {
+        // Hekaton Section 2.7: "A transaction cannot commit until this
+        // counter is zero." Deadlock impossible: edges always go from higher
+        // end_ts to lower end_ts, so the wait graph is acyclic. Even read-only
+        // transactions must honour commit dependencies: a SELECT may have
+        // speculatively read from a Preparing transaction.
+        wait_for_commit_dependencies(self.tx())
+    }
+
+    fn store_committed(&mut self) {
+        let tx = self.tx();
+        if self.read_only {
+            turso_assert!(
+                tx.commit_dep_set.lock().is_empty(),
+                "MVCC read-only transaction should not have other transactions depending on it"
+            );
+        }
+        tx.state.store(TransactionState::Committed(self.sm.end_ts));
+        #[cfg(debug_assertions)]
+        self.mvcc_store.shadow_on_commit(tx, self.sm.end_ts);
+    }
+
+    fn notify_dependents(&mut self) {
+        // Hekaton Section 3.3: "The transaction then processes all outgoing
+        // commit dependencies listed in its CommitDepSet. If it committed, it
+        // decrements the target transaction's CommitDepCounter."
+        self.mvcc_store.notify_committed_dependents(self.tx());
+    }
+
+    fn unlock_commit_lock_if_held(&mut self) {
+        self.mvcc_store.unlock_commit_lock_if_held(self.tx());
+    }
+
+    fn publish_committed(&mut self) {
+        let end_ts = self.sm.end_ts;
+        self.mvcc_store.publish_committed_tx(self.tx(), end_ts);
+        if self.sm.did_commit_schema_change {
+            self.mvcc_store
+                .last_committed_schema_change_ts
+                .fetch_max(end_ts, Ordering::AcqRel);
+        }
+    }
+
+    fn release_exclusive_if_held(&mut self) {
+        if self.mvcc_store.is_exclusive_tx(&self.sm.tx_id) {
+            self.mvcc_store.release_exclusive_tx(&self.sm.tx_id);
+        }
+    }
+
+    fn finish(&mut self) {
+        // Pair the removal of the transaction with the clear of the connection
+        // cache, so an IO yield and abandon during the checkpoint cannot strand
+        // `conn.mv_tx_id` on a transaction that is gone from `txs`.
+        self.mvcc_store
+            .finish_committed_tx(self.sm.tx_id, &self.sm.connection, self.sm.db_id);
+    }
+
+    fn should_checkpoint(&mut self) -> bool {
+        self.sm.wrote_logical_log && self.mvcc_store.storage.should_checkpoint()
+    }
+
+    fn collect_garbage(&mut self) {
+        // Reclaim invisible versions inline with a bounded, non-blocking GC
+        // pass so steady-state memory stays flat between checkpoints (which only
+        // fire on logical-log byte growth, not version accumulation). The pass
+        // does no I/O and is capped at MAX_CHAINS_PER_GC chains. See
+        // `gc_incremental`.
+        if self.mvcc_store.should_gc() {
+            self.mvcc_store
+                .gc_incremental(MvStore::<Clock>::MAX_CHAINS_PER_GC);
+        }
     }
 }
 
@@ -4772,6 +4866,9 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// Final state for removed transactions. Readers may still race with stale TxID
     /// references in row versions after a transaction is removed from `txs`.
     finalized_tx_states: SkipMap<TxID, TransactionState, BasicComparator, A>,
+    /// The checker of the properties of the Lean model. See `shadow.rs`.
+    #[cfg(debug_assertions)]
+    shadow: Mutex<shadow::Shadow>,
     /// Allocator backing every skiplist in this store, including lazily
     /// created per-index maps in `index_rows`.
     alloc: A,
@@ -4842,7 +4939,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     last_committed_tx_ts: AtomicU64,
     /// `end_ts` of the most recent tx whose header was written into
     /// `global_header`. Used to gate header writes at both
-    /// `EndCommitLogicalLog` and `FinalizeCommit` so an older commit
+    /// `EndCommitLogicalLog` and `publish_committed_tx` so an older commit
     /// finishing after a newer one cannot regress
     /// `global_header.schema_cookie` below the latest committed value
     /// — which would break `maybe_reparse_schema`'s cookie-mismatch
@@ -5005,6 +5102,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             table_rows_epoch: AtomicU64::new(0),
             txs: SkipMap::new_in(alloc.clone()),
             finalized_tx_states: SkipMap::new_in(alloc.clone()),
+            #[cfg(debug_assertions)]
+            shadow: Mutex::new(shadow::Shadow::default()),
             checkpoint_dirty_table_keys: SkipMap::new_in(alloc.clone()),
             checkpoint_dirty_index_keys: SkipMap::new_in(alloc.clone()),
             alloc,
@@ -6104,15 +6203,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // A transaction cannot delete a version that it cannot see.
             // B-tree deletion markers are not visible versions, but their
             // end fields can still indicate a write-write conflict.
-            let visible = rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states);
-            if (visible || rv.begin().is_none())
-                && is_write_write_conflict(&self.txs, &self.finalized_tx_states, tx, rv)
-            {
-                return Err(LimboError::WriteWriteConflict);
-            }
-            if visible {
-                rv.set_end(Some(TxTimestampOrID::TxID(tx.tx_id)));
-                return Ok(Some(rv.id));
+            let visible =
+                match rv.walk_step(vers::Walk::Delete, tx, &self.txs, &self.finalized_tx_states) {
+                    vers::WalkStep::Decide(visible) => visible,
+                    step => unreachable!("the delete walk cannot give {step:?}"),
+                };
+            let begin_unset = rv.begin().is_none();
+            let conflict = vers::delete_checks_conflict(visible, begin_unset)
+                && is_write_write_conflict(&self.txs, &self.finalized_tx_states, tx, rv);
+            match vers::delete_step(visible, begin_unset, conflict) {
+                vers::DeleteStep::Conflict => return Err(LimboError::WriteWriteConflict),
+                vers::DeleteStep::Mark => {
+                    rv.set_end(Some(TxTimestampOrID::TxID(tx.tx_id)));
+                    return Ok(Some(rv.id));
+                }
+                vers::DeleteStep::Next => {}
             }
         }
         Ok(None)
@@ -6192,7 +6297,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     if let Some(rv) = row_versions
                         .iter()
                         .rev()
-                        .find(|rv| rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states))
+                        .find(|rv| rv.read_finds(tx, &self.txs, &self.finalized_tx_states))
                     {
                         return Ok(Some(rv.row(id)));
                     }
@@ -6227,7 +6332,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         versions
             .iter()
             .rev()
-            .find(|rv| rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states))
+            .find(|rv| rv.read_finds(tx, &self.txs, &self.finalized_tx_states))
             .map(|rv| rv.row(id))
     }
 
@@ -6752,6 +6857,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     tx_id,
                     Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
                 );
+                #[cfg(debug_assertions)]
+                self.shadow.lock().on_begin(tx_id, ts);
             });
             if schema_stale {
                 unlock_checkpoint_guard();
@@ -6788,6 +6895,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     // pinning the LWM forever.
                     if maybe_existing_tx_id.is_none() {
                         self.txs.remove(&tx_id);
+                        #[cfg(debug_assertions)]
+                        self.shadow.lock().on_remove(tx_id);
                     }
                     unlock_checkpoint_guard();
                 })?;
@@ -6819,6 +6928,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 );
                 if maybe_existing_tx_id.is_none() {
                     self.txs.remove(&tx_id);
+                    #[cfg(debug_assertions)]
+                    self.shadow.lock().on_remove(tx_id);
                 }
                 if !already_exclusive {
                     self.release_exclusive_tx(&tx_id);
@@ -6853,6 +6964,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             tx.value()
                 .pager_commit_lock_held
                 .store(true, Ordering::Release);
+            #[cfg(debug_assertions)]
+            if !already_holds_commit_lock {
+                self.shadow.lock().on_commit_lock_acquire(tx_id);
+            }
             *tx.value().header.write() = header;
             tracing::trace!(
                 "begin_exclusive_tx(tx_id={}, begin_ts={}) - upgraded existing transaction",
@@ -6873,6 +6988,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         tx.value()
             .pager_commit_lock_held
             .store(true, Ordering::Release);
+        #[cfg(debug_assertions)]
+        self.shadow.lock().on_commit_lock_acquire(tx_id);
         tracing::trace!(
             "begin_exclusive_tx(tx_id={}, begin_ts={}) - exclusive write logical log transaction",
             tx_id,
@@ -6992,6 +7109,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 tx_id,
                 Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
             );
+            #[cfg(debug_assertions)]
+            self.shadow.lock().on_begin(tx_id, ts);
         });
         if schema_stale || schema_change_unpublished {
             if !passive {
@@ -7016,56 +7135,96 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     pub fn remove_tx(&self, tx_id: TxID) {
-        self.remove_sequence_allocations(tx_id);
-        if let Some(entry) = self.txs.get(&tx_id) {
-            let tx = entry.value();
-            let held_checkpoint_read = tx.holds_blocking_checkpoint_read.load(Ordering::Acquire);
-            if let TransactionState::Committed(commit_ts) = tx.state.load() {
-                // Read-only transactions cannot leave row versions with stale TxID
-                // references, so they do not need finalized-state caching.
-                if !tx.write_set.lock().is_empty() {
+        let mut core = txn::RemoveCore::new();
+        let mut input = txn::RemoveInput::Start;
+        let mut entry = None;
+        loop {
+            input = match core.step(input) {
+                txn::RemoveStep::Emit(txn::RemoveEffect::RemoveSequenceAllocations) => {
+                    self.remove_sequence_allocations(tx_id);
+                    txn::RemoveInput::Ok
+                }
+                txn::RemoveStep::Emit(txn::RemoveEffect::LookupTx) => {
+                    entry = self.txs.get(&tx_id);
+                    txn::RemoveInput::Flag(entry.is_some())
+                }
+                txn::RemoveStep::Emit(txn::RemoveEffect::LoadCheckpointRead) => {
+                    let tx = entry.as_ref().expect("the lookup found the tx").value();
+                    txn::RemoveInput::Flag(
+                        tx.holds_blocking_checkpoint_read.load(Ordering::Acquire),
+                    )
+                }
+                txn::RemoveStep::Emit(txn::RemoveEffect::LoadState) => {
+                    let tx = entry.as_ref().expect("the lookup found the tx").value();
+                    txn::RemoveInput::State(core_tx_state(tx.state.load()))
+                }
+                txn::RemoveStep::Emit(txn::RemoveEffect::LoadHasWrites) => {
+                    // Read-only transactions cannot leave row versions with stale TxID
+                    // references, so they do not need finalized-state caching.
+                    let tx = entry.as_ref().expect("the lookup found the tx").value();
+                    txn::RemoveInput::Flag(!tx.write_set.lock().is_empty())
+                }
+                txn::RemoveStep::Emit(txn::RemoveEffect::InsertFinalized { commit_ts }) => {
                     crate::without_allocation_faults!(self
                         .insert_finalized_tx_state(tx_id, commit_ts)
                         .expect(ALLOC_ERR_MSG));
+                    txn::RemoveInput::Ok
                 }
-            }
-            let dep_set = std::mem::take(&mut *tx.commit_dep_set.lock());
-            // Invariant: commit_dep_set must be drained before removing the transaction.
-            // CommitEnd and rollback_tx both drain the commit_dep_set to notify dependencies.
-            // If we remove a transaction with non-empty commit_dep_set, those dependencies will wait
-            // forever (deadlock).
-            turso_assert!(
-                dep_set.is_empty(),
-                "remove_tx({tx_id}): commit_dep_set is not empty"
-            );
-            // Invariant: a committed writer must be findable in
-            // `finalized_tx_states` before it leaves `txs`. Other transactions'
-            // commit validation (`check_version_conflicts`) and visibility
-            // checks (`is_end_visible`) look a tombstone's TxID marker up in
-            // `txs` first and `finalized_tx_states` second; a writer absent
-            // from both is treated as "no conflict" / "visible", so reordering
-            // the insert above after this remove would let a conflicting
-            // commit through instead of returning WriteWriteConflict.
-            turso_assert!(
-                !matches!(tx.state.load(), TransactionState::Committed(_))
-                    || tx.write_set.lock().is_empty()
-                    || lookup_finalized_tx_state(&self.finalized_tx_states, tx_id).is_some(),
-                "committed writer must be visible in finalized_tx_states before leaving txs",
-                { "tx_id": tx_id }
-            );
-            self.txs.remove(&tx_id);
-            // The epoch collector of `txs` frees the removed transaction later,
-            // often many transactions later. The write set holds a reference to
-            // each version chain that the transaction wrote, so free it now. No
-            // lookup finds the transaction after the remove above, and only the
-            // connection of the transaction reads its write set.
-            drop(tx.write_set.lock().take());
-            if held_checkpoint_read {
-                self.blocking_checkpoint_lock.unlock();
-            }
-            return;
+                txn::RemoveStep::Emit(txn::RemoveEffect::TakeDepSet) => {
+                    let tx = entry.as_ref().expect("the lookup found the tx").value();
+                    let dep_set = std::mem::take(&mut *tx.commit_dep_set.lock());
+                    txn::RemoveInput::Taken(dep_set.len())
+                }
+                txn::RemoveStep::Emit(txn::RemoveEffect::RemoveTx) => {
+                    if let Some(entry) = entry.as_ref() {
+                        let tx = entry.value();
+                        // Invariant: a committed writer must be findable in
+                        // `finalized_tx_states` before it leaves `txs`. Other transactions'
+                        // commit validation (`check_version_conflicts`) and visibility
+                        // checks (`is_end_visible`) look a tombstone's TxID marker up in
+                        // `txs` first and `finalized_tx_states` second; a writer absent
+                        // from both is treated as "no conflict" / "visible", so reordering
+                        // the insert above after this remove would let a conflicting
+                        // commit through instead of returning WriteWriteConflict.
+                        turso_assert!(
+                            !matches!(tx.state.load(), TransactionState::Committed(_))
+                                || tx.write_set.lock().is_empty()
+                                || lookup_finalized_tx_state(&self.finalized_tx_states, tx_id)
+                                    .is_some(),
+                            "committed writer must be visible in finalized_tx_states before leaving txs",
+                            { "tx_id": tx_id }
+                        );
+                    }
+                    self.txs.remove(&tx_id);
+                    // The epoch collector of `txs` frees the removed transaction later,
+                    // often many transactions later. The write set holds a reference to
+                    // each version chain that the transaction wrote, so free it now. No
+                    // lookup finds the transaction after the remove above, and only the
+                    // connection of the transaction reads its write set.
+                    if let Some(entry) = entry.as_ref() {
+                        drop(entry.value().write_set.lock().take());
+                    }
+                    #[cfg(debug_assertions)]
+                    self.shadow.lock().on_remove(tx_id);
+                    txn::RemoveInput::Ok
+                }
+                txn::RemoveStep::Emit(txn::RemoveEffect::UnlockCheckpointRead) => {
+                    self.blocking_checkpoint_lock.unlock();
+                    txn::RemoveInput::Ok
+                }
+                txn::RemoveStep::Done => return,
+                // Invariant: commit_dep_set must be drained before removing the transaction.
+                // The commit and rollback_tx both drain the commit_dep_set to notify dependencies.
+                // If we remove a transaction with non-empty commit_dep_set, those dependencies will wait
+                // forever (deadlock).
+                txn::RemoveStep::Impossible(txn::RemoveViolation::DepSetNotEmpty) => {
+                    turso_assert_unreachable!(
+                        "remove_tx: commit_dep_set is not empty",
+                        { "tx_id": tx_id }
+                    )
+                }
+            };
         }
-        self.txs.remove(&tx_id);
     }
 
     #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::FinalizedTxStateInsert)]
@@ -7373,42 +7532,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         if let Some(connection) = connection {
             connection.set_mv_tx_for_db(db, None);
         }
-        let dirty_stamp = match tx.state.load() {
-            TransactionState::Active => None,
+        let state = tx.state.load();
+        let dirty_stamp = match state {
             // Commits record dirty keys only for the passive checkpoint.
             TransactionState::Preparing(end_ts) => {
                 self.experimental_mvcc_passive_checkpoint.then_some(end_ts)
             }
-            other => {
-                unreachable!("rollback_tx requires Active or Preparing, got {other:?}")
-            }
+            _ => None,
         };
         // Hekaton Section 3.3: "If it aborted, it forces the dependent transactions
         // to also abort by setting their AbortNow flags."
-        let mut dep_set = tx.commit_dep_set.lock();
-        let dependents = std::mem::take(&mut *dep_set);
-        // a txn cannot depend on itself
-        turso_assert!(
-            !dependents.contains(&tx_id),
-            "rollback_tx: transaction has itself in its own commit_dep_set"
-        );
-        for dep_tx_id in &dependents {
-            if let Some(dep_tx_entry) = self.txs.get(dep_tx_id) {
-                let dep_tx = dep_tx_entry.value();
-                dep_tx.shared.abort_now.store(true, Ordering::Release);
-            }
-        }
-        tx.state.store(TransactionState::Aborted);
-        drop(dep_set);
-        tracing::trace!("abort(tx_id={})", tx_id);
-        self.unlock_commit_lock_if_held(tx);
-
-        for dep_tx_id in dependents {
-            if let Some(dep_tx_entry) = self.txs.get(&dep_tx_id) {
-                let dep_tx = dep_tx_entry.value();
-                dep_tx.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
-            }
-        }
+        self.drain_dependents(tx, txn::DrainCore::abort(core_tx_state(state)));
 
         if self.is_exclusive_tx(&tx_id) {
             self.release_exclusive_tx(&tx_id);
@@ -7498,14 +7632,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let before = versions.len();
         let mut restores_rowid = false;
         versions.retain_mut(|version| {
-            restores_rowid |= rollback_restores_rowid(tx_id, version);
-            if version.begin() == Some(TxTimestampOrID::TxID(tx_id)) {
-                return false;
-            }
-            if version.end() == Some(TxTimestampOrID::TxID(tx_id)) {
+            let action = core_rollback_action(tx_id, version);
+            restores_rowid |= action.restores_rowid;
+            if action.clear_end {
                 version.set_end(None);
             }
-            true
+            action.keep
         });
         (before - versions.len(), restores_rowid)
     }
@@ -7528,6 +7660,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             match tx.state.load() {
                 TransactionState::Preparing(end_ts) if tx.log_appended.load(Ordering::Acquire) => {
                     tx.state.store(TransactionState::Committed(end_ts));
+                    #[cfg(debug_assertions)]
+                    self.shadow_on_commit(tx, end_ts);
                     TransactionState::Committed(end_ts)
                 }
                 state => state,
@@ -7574,6 +7708,32 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
+    /// Gives the commit of `tx` to the shadow checker. Call it after the store
+    /// of `Committed(end_ts)`, before the commit notifies its dependents.
+    #[cfg(debug_assertions)]
+    fn shadow_on_commit(&self, tx: &Transaction<A>, end_ts: u64) {
+        let rows = tx
+            .write_set
+            .lock()
+            .iter()
+            .map(|(id, _)| id.clone())
+            .collect();
+        let deps = tx.shadow_deps.lock().clone();
+        self.shadow.lock().on_commit(tx.tx_id, end_ts, rows, &deps);
+    }
+
+    /// Gives the snapshot of a checkpoint to the shadow checker.
+    #[cfg(debug_assertions)]
+    fn shadow_on_checkpoint_snapshot(&self, snapshot_ts: u64) {
+        self.shadow
+            .lock()
+            .on_checkpoint_snapshot(snapshot_ts, |tx_id| {
+                self.txs.get(&tx_id).is_some_and(|tx| {
+                    matches!(tx.value().state.load(), TransactionState::Preparing(_))
+                })
+            });
+    }
+
     /// Raises `last_committed_tx_ts` to `end_ts` and publishes the transaction's
     /// header as the global header, unless a newer commit already did.
     fn publish_committed_tx(&self, tx: &Transaction<A>, end_ts: u64) {
@@ -7595,14 +7755,80 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     fn notify_committed_dependents(&self, tx: &Transaction<A>) {
-        let dependents = std::mem::take(&mut *tx.commit_dep_set.lock());
-        for dep_tx_id in dependents {
-            if let Some(dep_tx_entry) = self.txs.get(&dep_tx_id) {
-                dep_tx_entry
-                    .value()
-                    .commit_dep_counter
-                    .fetch_sub(1, Ordering::AcqRel);
+        self.drain_dependents(tx, txn::DrainCore::commit());
+    }
+
+    /// Runs the effects of `core` on the dependent set of `tx`. The core walks
+    /// the dependents by index from 0, once to set abort flags and once to
+    /// decrement counters, and this function maps each index to the next
+    /// dependent of the set.
+    fn drain_dependents(&self, tx: &Transaction<A>, mut core: txn::DrainCore) {
+        let mut dep_set = None;
+        let mut input = txn::DrainInput::Start;
+        let dependents = loop {
+            match core.step(input) {
+                txn::DrainStep::Emit(txn::DrainEffect::LockDepSet) => {
+                    dep_set = Some(tx.commit_dep_set.lock());
+                    input = txn::DrainInput::Ok;
+                }
+                txn::DrainStep::Emit(txn::DrainEffect::TakeDependents) => {
+                    let dep_set = dep_set.as_mut().expect("the drain locks the set first");
+                    break std::mem::take(&mut **dep_set);
+                }
+                txn::DrainStep::Impossible(txn::DrainViolation::RollbackNotActiveOrPreparing) => {
+                    unreachable!(
+                        "rollback_tx requires Active or Preparing, got {:?}",
+                        core.state
+                    )
+                }
+                step => unreachable!("the drain takes the dependents before {step:?}"),
             }
+        };
+        if core.aborted {
+            // a txn cannot depend on itself
+            turso_assert!(
+                !dependents.contains(&tx.tx_id),
+                "rollback_tx: transaction has itself in its own commit_dep_set"
+            );
+        }
+        input = txn::DrainInput::Taken(dependents.len());
+        let mut walk = dependents.iter();
+        loop {
+            match core.step(input) {
+                txn::DrainStep::Emit(txn::DrainEffect::SetAbortNow { index }) => {
+                    if index == 0 {
+                        walk = dependents.iter();
+                    }
+                    let dep_tx_id = walk.next().expect("the index is below the set size");
+                    if let Some(dep_tx_entry) = self.txs.get(dep_tx_id) {
+                        let dep_tx = dep_tx_entry.value();
+                        dep_tx.shared.abort_now.store(true, Ordering::SeqCst);
+                    }
+                }
+                txn::DrainStep::Emit(txn::DrainEffect::StoreAborted) => {
+                    tx.state.store(TransactionState::Aborted);
+                }
+                txn::DrainStep::Emit(txn::DrainEffect::UnlockDepSet) => {
+                    drop(dep_set.take());
+                }
+                txn::DrainStep::Emit(txn::DrainEffect::ReleaseCommitLock) => {
+                    tracing::trace!("abort(tx_id={})", tx.tx_id);
+                    self.unlock_commit_lock_if_held(tx);
+                }
+                txn::DrainStep::Emit(txn::DrainEffect::DecrementCounter { index }) => {
+                    if index == 0 {
+                        walk = dependents.iter();
+                    }
+                    let dep_tx_id = walk.next().expect("the index is below the set size");
+                    if let Some(dep_tx_entry) = self.txs.get(dep_tx_id) {
+                        let dep_tx = dep_tx_entry.value();
+                        dep_tx.commit_dep_counter.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+                txn::DrainStep::Done => return,
+                step => unreachable!("the drain does not repeat {step:?}"),
+            }
+            input = txn::DrainInput::Ok;
         }
     }
 
@@ -7633,6 +7859,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn unlock_commit_lock_if_held(&self, tx: &Transaction<A>) {
         if tx.pager_commit_lock_held.swap(false, Ordering::AcqRel) {
+            #[cfg(debug_assertions)]
+            self.shadow.lock().on_commit_lock_release(tx.tx_id);
             self.commit_coordinator.unlock_pager_commit_lock();
         }
     }
@@ -7701,8 +7929,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Some(TxSnapshot {
             state: tx.state.load(),
             begin_ts: tx.begin_ts,
-            commit_dep_count: tx.commit_dep_counter.load(Ordering::Acquire),
-            abort_now: tx.shared.abort_now.load(Ordering::Acquire),
+            commit_dep_count: tx.commit_dep_counter.load(Ordering::SeqCst),
+            abort_now: tx.shared.abort_now.load(Ordering::SeqCst),
             log_appended: tx.log_appended.load(Ordering::Acquire),
         })
     }
@@ -7929,13 +8157,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Returns true if the given transaction is the exclusive transaction.
     #[inline]
     pub fn is_exclusive_tx(&self, tx_id: &TxID) -> bool {
-        self.exclusive_tx.load(Ordering::Acquire) == *tx_id
+        excl::is_holder(self.exclusive_tx.load(Ordering::Acquire), *tx_id)
     }
 
-    /// Returns true if there is an exclusive transaction ongoing.
+    /// Returns true if a transaction other than `tx_id` holds the exclusive lock.
     #[inline]
-    fn has_exclusive_tx(&self) -> bool {
-        self.exclusive_tx.load(Ordering::Acquire) != NO_EXCLUSIVE_TX
+    fn exclusive_commit_conflict(&self, tx_id: &TxID) -> bool {
+        excl::commit_conflict(self.exclusive_tx.load(Ordering::Acquire), *tx_id)
     }
 
     /// Returns true if the exclusive transaction is committing a schema cookie other than
@@ -7956,14 +8184,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     fn has_committing_tx_other_than(&self, tx_id: TxID) -> bool {
         let begin_ts = self.txs.get(&tx_id).map(|tx| tx.value().begin_ts);
         self.txs.iter().any(|entry| {
-            *entry.key() != tx_id
-                && match entry.value().state.load() {
-                    TransactionState::Preparing(_) => true,
-                    TransactionState::Committed(end_ts) => {
-                        begin_ts.is_some_and(|begin_ts| end_ts > begin_ts)
-                    }
-                    _ => false,
-                }
+            excl::blocks_acquire(
+                tx_id,
+                begin_ts,
+                *entry.key(),
+                core_tx_state(entry.value().state.load()),
+            )
         })
     }
 
@@ -7975,7 +8201,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> Result<()> {
         #[cfg(not(any(test, injected_yields)))]
         let _ = yield_context;
-        if self.exclusive_tx.load(Ordering::Acquire) == *tx_id {
+        if self.is_exclusive_tx(tx_id) {
             // Re-entrant upgrade attempt for the same transaction.
             return Ok(());
         }
@@ -7991,7 +8217,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // txn gets exclusive txn status. check below after the CAS
         if let Some(tx) = self.txs.get(tx_id) {
             let tx = tx.value();
-            if tx.begin_ts < self.last_committed_tx_ts.load(Ordering::Acquire) {
+            if excl::committed_since_begin(
+                tx.begin_ts,
+                self.last_committed_tx_ts.load(Ordering::Acquire),
+            ) {
                 // Another transaction committed after this transaction's begin timestamp, do not allow exclusive lock.
                 // This mimics regular (non-CONCURRENT) sqlite transaction behavior.
                 return Err(LimboError::Busy);
@@ -8012,12 +8241,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 );
             }
         }
-        match self.exclusive_tx.compare_exchange(
-            NO_EXCLUSIVE_TX,
-            *tx_id,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        // The prepare step of a commit checks `exclusive_tx` and stores `Preparing` while it holds
+        // the clock lock. Do the CAS under the same lock. Then a commit either sees this
+        // exclusive tx and aborts, or it is already `Preparing` when the scan below runs.
+        // Without the lock, a commit can check before the CAS and store `Preparing` after
+        // the scan, and then commit while this tx holds exclusive access.
+        let mut cas_result = Err(NO_EXCLUSIVE_TX);
+        self.clock.get_timestamp(|_| {
+            cas_result = self.exclusive_tx.compare_exchange(
+                NO_EXCLUSIVE_TX,
+                *tx_id,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        });
+        match cas_result {
             Ok(_) => {
                 if self.has_committing_tx_other_than(*tx_id) {
                     self.release_exclusive_tx(tx_id);
@@ -8039,10 +8277,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 // we want to prevent this. so we acquire the exclusive txn and then check again.
                 // we can also be sure that once we get the exclusive txn status, no other txn can sneak in and commit,
                 // because to commit, we make sure that there is no other exclusive txn. Check
-                // `CommitState::Initial`.
+                // `CommitShell::prepare`.
                 if let Some(tx) = self.txs.get(tx_id) {
                     let tx = tx.value();
-                    if tx.begin_ts < self.last_committed_tx_ts.load(Ordering::Acquire) {
+                    if excl::committed_since_begin(
+                        tx.begin_ts,
+                        self.last_committed_tx_ts.load(Ordering::Acquire),
+                    ) {
                         self.release_exclusive_tx(tx_id);
                         return Err(LimboError::Busy);
                     }
@@ -8106,7 +8347,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 })
                 .min()
                 .unwrap_or(u64::MAX);
-            snapshot_ts = last_committed.min(inflight_floor.saturating_sub(1));
+            snapshot_ts = dur::checkpoint_snapshot_ts(last_committed, inflight_floor);
         });
         snapshot_ts
     }
@@ -8404,6 +8645,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .value()
                 .state
                 .store(TransactionState::Preparing(ts));
+            #[cfg(debug_assertions)]
+            self.shadow
+                .lock()
+                .on_prepare(tx_id, ts, self.is_exclusive_tx(&tx_id));
         });
     }
 
@@ -8822,8 +9067,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .iter()
             .filter_map(|entry| {
                 let tx_id = *entry.key();
-                let still_retiring = self.txs.contains_key(&tx_id);
-                (!referenced_tx_ids.contains(&tx_id) && !still_retiring).then_some(tx_id)
+                let keep = vers::prune_keep(
+                    referenced_tx_ids.contains(&tx_id),
+                    self.txs.contains_key(&tx_id),
+                );
+                (!keep).then_some(tx_id)
             })
             .collect();
 
@@ -8864,9 +9112,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> usize {
         let before = versions.len();
 
-        // Rule 1: aborted garbage
-        versions.retain(|rv| !matches!((&rv.begin(), &rv.end()), (None, None)));
-
+        // has_current is computed before rule 1 removes aborted garbage. This
+        // does not change it: a version with no begin field is never current.
         let has_current = versions.iter().any(|rv| {
             matches!(rv.begin(), Some(TxTimestampOrID::Timestamp(_))) && rv.end().is_none()
         });
@@ -8877,42 +9124,32 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             rv.materialized_at() != WalPos::ORIGIN && min_reader_mark >= rv.materialized_at()
         };
 
-        // Rule 2: superseded version (end=Timestamp(e)) no reader can see (e <= lwm).
-        versions.retain(|rv| match &rv.end() {
-            Some(TxTimestampOrID::Timestamp(e)) if *e <= lwm => {
-                if passive {
-                    // Keep until this delete is in the B-tree and reachable by every reader.
-                    !materialized_for_readers(rv)
-                } else {
-                    // Keep until the delete is checkpointed. Tombstones without a committed
-                    // current successor must survive, as must versions already in the B-tree
-                    // (btree_resident, or begin <= ckpt_max). Dropping the latter erases the
-                    // only evidence that a later delete must be written (#7638).
-                    let in_btree = rv.btree_resident
-                        || matches!(&rv.begin(), Some(TxTimestampOrID::Timestamp(b)) if *b <= ckpt_max);
-                    *e > ckpt_max && (in_btree || !has_current)
-                }
-            }
-            _ => true,
+        // Rules 1 and 2: aborted garbage, and superseded versions that no reader can see.
+        versions.retain(|rv| {
+            vers::gc_keep(
+                lwm,
+                ckpt_max,
+                passive,
+                core_field(rv.begin()),
+                core_field(rv.end()),
+                rv.btree_resident,
+                materialized_for_readers(rv),
+                has_current,
+            )
         });
 
         // Rule 3: drop the last current when the B-tree already has it.
-        // Idle-only for both Passive and Truncate: a dual-cursor scan can lose
-        // the row if the SkipMap empties mid-scan while the B-tree side has
-        // already skipped the key as shadowed. `lwm == MAX` is the proof that
-        // no snapshot (hence no dual-cursor) is open. Under load, Rule 2 still
-        // reclaims superseded history; last currents wait for quiescence.
-        if versions.len() == 1 {
-            if let (Some(TxTimestampOrID::Timestamp(b)), None) =
-                (&versions[0].begin(), &versions[0].end())
-            {
-                let stamped_for_readers = materialized_for_readers(&versions[0]);
-                let in_durable_bound = passive || *b <= ckpt_max;
-                let removable = lwm == u64::MAX && stamped_for_readers && in_durable_bound;
-                if removable {
-                    versions.clear();
-                }
-            }
+        if versions.len() == 1
+            && vers::gc_drop_last(
+                lwm,
+                ckpt_max,
+                passive,
+                core_field(versions[0].begin()),
+                core_field(versions[0].end()),
+                materialized_for_readers(&versions[0]),
+            )
+        {
+            versions.clear();
         }
 
         Self::shrink_version_chain_allocation(versions);
@@ -9171,26 +9408,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         for (i, v) in versions.iter().enumerate().rev() {
             let existing_begin = self.resolve_begin_timestamp(&v.begin());
             let new_begin = self.resolve_begin_timestamp(&row_version.begin());
-            if existing_begin <= new_begin {
-                // Recovery can replay multiple operations for the same row from one transaction
-                // (e.g. insert then delete), which share the same begin timestamp.
-                // Keep only the latest version for that begin timestamp so visibility checks don't
-                // surface a stale intermediate version.
-                // Only collapse duplicate "begin" values when both are concrete begins.
-                // `begin=None` is used for committed tombstones over B-tree-resident rows and
-                // must never be conflated with a later statement's transient tombstone.
-                if matches!(
-                    (&versions[i].begin(), &row_version.begin()),
-                    (
-                        Some(TxTimestampOrID::Timestamp(existing)),
-                        Some(TxTimestampOrID::Timestamp(new))
-                    ) if existing == new
-                ) {
+            match vers::insert_scan(
+                existing_begin,
+                new_begin,
+                core_field(v.begin()),
+                core_field(row_version.begin()),
+            ) {
+                vers::InsertScan::Next => {}
+                vers::InsertScan::Replace => {
                     versions[i] = row_version;
                     return Ok(());
                 }
-                position = i + 1;
-                break;
+                vers::InsertScan::InsertAfter => {
+                    position = i + 1;
+                    break;
+                }
             }
         }
         // Memory pre allocated already
@@ -9959,7 +10191,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         captures: [
             ctx.max_commit_ts_seen.max(frame.first().map_or(0, ParsedOp::commit_ts))
                 as expected_max_commit_ts,
-            frame.first().is_some_and(|op| op.commit_ts() > ctx.replay_cutoff_ts) as replayed,
+            frame
+                .first()
+                .is_some_and(|op| dur::replay_frame(op.commit_ts(), ctx.replay_cutoff_ts))
+                as replayed,
             frame
                 .iter()
                 .filter_map(|op| match op {
@@ -10046,7 +10281,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     .expect("next_frame should not return an empty frame"),
             );
             max_commit_ts_seen = max_commit_ts_seen.max(frame_commit_ts);
-            if frame_commit_ts <= replay_cutoff_ts {
+            if !dur::replay_frame(frame_commit_ts, replay_cutoff_ts) {
                 break 'frame;
             }
 
@@ -10275,7 +10510,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             btree_resident,
                         } => {
                             max_commit_ts_seen = max_commit_ts_seen.max(commit_ts);
-                            if commit_ts <= replay_cutoff_ts {
+                            if !dur::replay_frame(commit_ts, replay_cutoff_ts) {
                                 continue;
                             }
                             let is_schema_row = rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID;
@@ -10377,7 +10612,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             rowid, commit_ts, ..
                         } => {
                             max_commit_ts_seen = max_commit_ts_seen.max(commit_ts);
-                            if commit_ts <= replay_cutoff_ts {
+                            if !dur::replay_frame(commit_ts, replay_cutoff_ts) {
                                 continue;
                             }
                             if self.table_id_to_rootpage.get(&rowid.table_id).is_none() {
@@ -10481,7 +10716,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             btree_resident,
                         } => {
                             max_commit_ts_seen = max_commit_ts_seen.max(commit_ts);
-                            if commit_ts <= replay_cutoff_ts {
+                            if !dur::replay_frame(commit_ts, replay_cutoff_ts) {
                                 continue;
                             }
                             let version_id = self.get_version_id();
@@ -10507,7 +10742,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                             ..
                         } => {
                             max_commit_ts_seen = max_commit_ts_seen.max(commit_ts);
-                            if commit_ts <= replay_cutoff_ts {
+                            if !dur::replay_frame(commit_ts, replay_cutoff_ts) {
                                 continue;
                             }
                             let RowKey::Record(sortable_key) = rowid.row_id.clone() else {
@@ -10548,7 +10783,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         }
                         StreamingResult::UpdateHeader { header, commit_ts } => {
                             max_commit_ts_seen = max_commit_ts_seen.max(commit_ts);
-                            if commit_ts <= replay_cutoff_ts {
+                            if !dur::replay_frame(commit_ts, replay_cutoff_ts) {
                                 continue;
                             }
                             // Recovery applies only post-boundary header ops; the same value is later
@@ -10919,7 +11154,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     pub fn tx_should_abort(&self, tx_id: u64) -> bool {
         if let Some(tx) = self.txs.get(&tx_id) {
-            tx.value().shared.abort_now.load(Ordering::Acquire)
+            tx.value().shared.abort_now.load(Ordering::SeqCst)
         } else {
             false
         }
@@ -10927,11 +11162,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 }
 
 fn rollback_restores_rowid(tx_id: u64, rv: &RowVersion) -> bool {
-    let created_by_tx = rv.begin() == Some(TxTimestampOrID::TxID(tx_id));
-    let deleted_by_tx = rv.end() == Some(TxTimestampOrID::TxID(tx_id));
-    // An inserted row already advanced the allocator. If this transaction both created and
-    // deleted the version, rollback restores an older row only when it still exists in the B-tree.
-    deleted_by_tx && (!created_by_tx || rv.btree_resident)
+    core_rollback_action(tx_id, rv).restores_rowid
+}
+
+fn core_rollback_action(tx_id: u64, rv: &RowVersion) -> vers::RollbackAction {
+    vers::rollback_action(
+        tx_id,
+        core_field(rv.begin()),
+        core_field(rv.end()),
+        rv.btree_resident,
+    )
 }
 
 /// True if the transaction that created `new_version` already created or deleted a
@@ -10954,10 +11194,13 @@ fn chain_has_version_written_by(versions: &[RowVersion], tx_id: TxID) -> bool {
 }
 
 /// Spec helper: true when the committed lifetimes in `versions` are well formed.
-/// A version with a `Timestamp` begin has the lifetime `[begin, end)`, where an
-/// end that is not a `Timestamp` is infinite. Each lifetime has `begin <= end`
-/// (one transaction that inserts and deletes a row gives `begin == end`), and no
-/// two non-empty lifetimes overlap.
+/// A version with a `Timestamp` begin has the lifetime `[begin, end)`. An end of
+/// `None` is infinite. An end `TxID` is not known yet: the deleter can be
+/// committed and not have rewritten its ID, and a newer version can commit before
+/// the rewrite. Each known lifetime has `begin <= end` (one transaction that
+/// inserts and deletes a row gives `begin == end`), and no two non-empty
+/// lifetimes overlap. A lifetime with an end that is not known only has to
+/// begin after the lifetimes before it.
 #[cfg(anodized_panic)]
 fn version_chain_well_formed(versions: &[RowVersion]) -> bool {
     let mut lifetimes = Vec::new();
@@ -10966,10 +11209,11 @@ fn version_chain_well_formed(versions: &[RowVersion]) -> bool {
             continue;
         };
         let end = match rv.end() {
-            Some(TxTimestampOrID::Timestamp(end)) => end,
-            None | Some(TxTimestampOrID::TxID(_)) => u64::MAX,
+            Some(TxTimestampOrID::Timestamp(end)) => Some(end),
+            None => Some(u64::MAX),
+            Some(TxTimestampOrID::TxID(_)) => None,
         };
-        if begin > end {
+        if end.is_some_and(|end| begin > end) {
             return false;
         }
         lifetimes.push((begin, end));
@@ -10977,31 +11221,33 @@ fn version_chain_well_formed(versions: &[RowVersion]) -> bool {
     lifetimes.sort_unstable();
     let mut covered_until = 0;
     for (begin, end) in lifetimes {
-        if begin == end {
+        if end == Some(begin) {
             continue;
         }
         if begin < covered_until {
             return false;
         }
-        covered_until = end;
+        covered_until = end.unwrap_or(begin);
     }
     true
 }
 
 /// Spec helper: true when garbage collection removed only versions that no
 /// transaction can see. `before` is the chain before GC, `after` is the chain
-/// after GC. A removed version has no `TxID` stamp, and it is aborted garbage
-/// (no begin and no end), or it ended at or below `lwm`, or it was the last
-/// current version of an idle store (`lwm == u64::MAX`).
+/// after GC. A removed version is aborted garbage (no begin and no end), or it
+/// ended at or below `lwm`, or it was the last current version of an idle store
+/// (`lwm == u64::MAX`). A version with an end timestamp can have a begin `TxID`:
+/// with group commit, the inserter can be committed and not have rewritten its
+/// ID when the deleter commits. The end alone tells if a reader can see it.
 #[cfg(anodized_panic)]
 fn gc_removed_only_dead_versions(before: &[RowVersion], after: &[RowVersion], lwm: u64) -> bool {
     before
         .iter()
         .filter(|old| !after.iter().any(|new| new.id == old.id))
         .all(|removed| match (removed.begin(), removed.end()) {
-            (Some(TxTimestampOrID::TxID(_)), _) | (_, Some(TxTimestampOrID::TxID(_))) => false,
-            (None, None) => true,
             (_, Some(TxTimestampOrID::Timestamp(end))) => end <= lwm,
+            (_, Some(TxTimestampOrID::TxID(_))) | (Some(TxTimestampOrID::TxID(_)), None) => false,
+            (None, None) => true,
             (Some(TxTimestampOrID::Timestamp(_)), None) => lwm == u64::MAX && after.is_empty(),
         })
 }
@@ -11129,35 +11375,25 @@ fn is_write_write_conflict<A: ConcurrentAllocator>(
     tx: &Transaction<A>,
     rv: &RowVersion,
 ) -> bool {
-    match rv.end() {
-        Some(TxTimestampOrID::TxID(rv_end)) => {
-            if rv_end == tx.tx_id {
-                return false;
+    let end = match rv.end() {
+        None => vis::Mark::Unset,
+        Some(TxTimestampOrID::Timestamp(ts)) => vis::Mark::Ts(ts),
+        Some(TxTimestampOrID::TxID(id)) => {
+            let owner = match lookup_tx_state(txs, finalized_tx_states, id) {
+                Some(state) => vis::Owner::Live(core_tx_state(state)),
+                None => vis::Owner::Gone,
+            };
+            if owner == vis::Owner::Gone && id != tx.tx_id {
+                tracing::debug!(
+                    "is_write_write_conflict: missing tx {} for row version {:?}; treating as conflict",
+                    id,
+                    rv
+                );
             }
-            match lookup_tx_state(txs, finalized_tx_states, rv_end) {
-                Some(TransactionState::Aborted) | Some(TransactionState::Terminated) => false,
-                Some(TransactionState::Active)
-                | Some(TransactionState::Preparing(_))
-                | Some(TransactionState::Committed(_)) => true,
-                None => {
-                    tracing::debug!(
-                        "is_write_write_conflict: missing tx {} for row version {:?}; treating as conflict",
-                        rv_end,
-                        rv
-                    );
-                    true
-                }
-            }
+            vis::Mark::Tx { id, owner }
         }
-        // A non-"infinity" end timestamp (here modeled by Some(ts)) functions as a write lock
-        // on the row version, so it cannot be updated by another transaction that still sees it.
-        // Ref: https://www.cs.cmu.edu/~15721-f24/papers/Hekaton.pdf , page 301,
-        // 2.6. Updating a Version.
-        // B-tree deletion markers also reach this check. A deletion committed before
-        // our snapshot does not conflict; one committed after our snapshot does.
-        Some(TxTimestampOrID::Timestamp(end_ts)) => end_ts > tx.begin_ts,
-        None => false,
-    }
+    };
+    vis::write_write_conflict(core_reader(tx), end)
 }
 
 impl RowVersion {
@@ -11262,17 +11498,46 @@ impl RowVersion {
     /// the version.
     #[inline]
     fn rewrite_txid_to_timestamp(&mut self, tx_id: TxID, end_ts: u64) {
-        if let Some(TxTimestampOrID::TxID(rv_id)) = self.begin() {
-            if rv_id == tx_id {
-                self.begin =
-                    crate::mvcc::database::PackedTs::pack(Some(TxTimestampOrID::Timestamp(end_ts)));
-            }
+        let begin = core_field(self.begin());
+        let new_begin = vers::rewrite_field(tx_id, end_ts, begin);
+        if new_begin != begin {
+            self.begin = crate::mvcc::database::PackedTs::pack(shell_field(new_begin));
         }
-        if let Some(TxTimestampOrID::TxID(rv_id)) = self.end() {
-            if rv_id == tx_id {
-                self.end =
-                    crate::mvcc::database::PackedTs::pack(Some(TxTimestampOrID::Timestamp(end_ts)));
+        let end = core_field(self.end());
+        let new_end = vers::rewrite_field(tx_id, end_ts, end);
+        if new_end != end {
+            self.end = crate::mvcc::database::PackedTs::pack(shell_field(new_end));
+        }
+    }
+
+    /// The step of `walk` at this version, as the core of the walk decides it
+    /// from the visibility checks of the begin and end fields.
+    fn walk_step<A: ConcurrentAllocator>(
+        &self,
+        walk: vers::Walk,
+        tx: &Transaction<A>,
+        txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
+        finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    ) -> vers::WalkStep {
+        match vers::walk_begin(walk, is_begin_visible(txs, finalized_tx_states, tx, self)) {
+            vers::WalkStep::CheckEnd => {
+                vers::walk_end(walk, is_end_visible(txs, finalized_tx_states, tx, self))
             }
+            step => step,
+        }
+    }
+
+    /// True when the read walk of `tx` gives this version.
+    fn read_finds<A: ConcurrentAllocator>(
+        &self,
+        tx: &Transaction<A>,
+        txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
+        finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    ) -> bool {
+        match self.walk_step(vers::Walk::Read, tx, txs, finalized_tx_states) {
+            vers::WalkStep::Found => true,
+            vers::WalkStep::Next => false,
+            step => unreachable!("the read walk cannot give {step:?}"),
         }
     }
 
@@ -11383,28 +11648,43 @@ impl RowVersion {
 ///
 /// The lock on `commit_dep_set` serializes with the drain in commit/abort
 /// resolution, preventing the race where we push an entry after the drain.
+/// Checks the commit dependencies of `tx` once. `txn::WaitCore` decides the
+/// order of the loads: abort flag, counter, then abort flag again.
+fn wait_for_commit_dependencies<A: ConcurrentAllocator>(tx: &Transaction<A>) -> txn::WaitOutcome {
+    let mut core = txn::WaitCore::new();
+    let mut input = txn::WaitInput::Start;
+    loop {
+        match core.step(input) {
+            txn::WaitStep::Emit(txn::WaitEffect::LoadAbortNow) => {
+                input = txn::WaitInput::AbortNow(tx.shared.abort_now.load(Ordering::SeqCst));
+            }
+            txn::WaitStep::Emit(txn::WaitEffect::LoadCounter) => {
+                input = txn::WaitInput::Counter(tx.commit_dep_counter.load(Ordering::SeqCst));
+            }
+            txn::WaitStep::Done(outcome) => return outcome,
+        }
+    }
+}
+
 fn register_commit_dependency<A: ConcurrentAllocator>(
     txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
     dependent_tx: &Transaction<A>,
     depended_on_tx_id: TxID,
 ) {
-    turso_assert!(
-        dependent_tx.tx_id != depended_on_tx_id,
-        "transaction cannot depend on itself"
-    );
-    let Some(depended_on) = txs.get(&depended_on_tx_id) else {
-        // Transaction was already committed and removed from the map
-        // (CommitEnd calls remove_tx after setting Committed and draining
-        // CommitDepSet). Dependency is trivially resolved.
-        return;
-    };
-    let depended_on = depended_on.value();
-
+    // None: the transaction was already committed and removed from the map
+    // (the commit calls remove_tx after setting Committed and draining
+    // CommitDepSet).
+    let entry = txs.get(&depended_on_tx_id);
+    let depended_on = entry.as_ref().map(|entry| entry.value());
     // Hold lock while checking state to serialize with the drain in
     // commit/abort postprocessing.
-    let mut dep_set = depended_on.commit_dep_set.lock();
-    match depended_on.state.load() {
-        TransactionState::Preparing(_) => {
+    let dep_set = depended_on.map(|tx| tx.commit_dep_set.lock());
+    let state = depended_on.map(|tx| core_tx_state(tx.state.load()));
+    let action = txn::register_dependency(dependent_tx.tx_id, depended_on_tx_id, state);
+    match action {
+        txn::DepAction::Resolved => {}
+        txn::DepAction::Register => {
+            let mut dep_set = dep_set.expect("a registered dependency has a dependent set");
             // Increment counter BEFORE inserting into dep_set and BEFORE dropping
             // the lock. This prevents underflow: if we inserted first and
             // released the lock, the depended-on tx could drain the dep_set
@@ -11413,7 +11693,9 @@ fn register_commit_dependency<A: ConcurrentAllocator>(
             if dep_set.insert(dependent_tx.tx_id) {
                 dependent_tx
                     .commit_dep_counter
-                    .fetch_add(1, Ordering::AcqRel);
+                    .fetch_add(1, Ordering::SeqCst);
+                #[cfg(debug_assertions)]
+                dependent_tx.shadow_deps.lock().push(depended_on_tx_id);
             }
             drop(dep_set);
             tracing::trace!(
@@ -11422,21 +11704,20 @@ fn register_commit_dependency<A: ConcurrentAllocator>(
                 depended_on_tx_id
             );
         }
-        TransactionState::Active => {
-            turso_assert!(false, "a txn found dependent on active txn");
-        }
-        TransactionState::Committed(_) => {
-            // Already committed — dependency trivially resolved.
-        }
-        TransactionState::Aborted | TransactionState::Terminated => {
-            // Already aborted — cascade abort to dependent.
+        txn::DepAction::CascadeAbort => {
             drop(dep_set);
-            dependent_tx.shared.abort_now.store(true, Ordering::Release);
+            dependent_tx.shared.abort_now.store(true, Ordering::SeqCst);
             tracing::trace!(
                 "register_commit_dependency: tx {} must abort (dep tx {} aborted)",
                 dependent_tx.tx_id,
                 depended_on_tx_id
             );
+        }
+        txn::DepAction::Impossible(txn::DepViolation::SelfDependency) => {
+            turso_assert_unreachable!("transaction cannot depend on itself")
+        }
+        txn::DepAction::Impossible(txn::DepViolation::ActiveDependency) => {
+            turso_assert_unreachable!("a txn found dependent on active txn")
         }
     }
 }
@@ -11474,89 +11755,14 @@ fn is_begin_visible<A: ConcurrentAllocator>(
     tx: &Transaction<A>,
     rv: &RowVersion,
 ) -> bool {
-    match rv.begin() {
-        Some(TxTimestampOrID::Timestamp(rv_begin_ts)) => {
-            turso_assert!(
-                tx.begin_ts != rv_begin_ts,
-                "begin_ts and committed rv_begin_ts cannot be equal: txn timestamps are strictly monotonic"
-            );
-            tx.begin_ts > rv_begin_ts
-        }
-        Some(TxTimestampOrID::TxID(rv_begin)) => {
-            let visible = match txs.get(&rv_begin) {
-                Some(tb_entry) => {
-                    let tb = tb_entry.value();
-                    let visible = match tb.state.load() {
-                        TransactionState::Active => tx.tx_id == tb.tx_id && rv.end().is_none(),
-                        TransactionState::Preparing(end_ts) => {
-                            // Hekaton Table 1 / Section 2.5: speculative read of TB.
-                            // If begin_ts > end_ts, the version would be visible once TB
-                            // commits. Speculatively return true and register a dependency.
-                            // Fixes partial commit visibility (Bug #8).
-                            turso_assert!(
-                                tx.tx_id != tb.tx_id,
-                                "a txn cannot read its own row versions during prepare"
-                            );
-                            turso_assert!(
-                                tx.begin_ts != end_ts,
-                                "begin_ts and preparing end_ts cannot be equal: txn timestamps are strictly monotonic"
-                            );
-                            if tx.begin_ts > end_ts {
-                                register_commit_dependency(txs, tx, rv_begin);
-                                true
-                            } else {
-                                false
-                            }
-                        }
-                        TransactionState::Committed(committed_ts) => {
-                            turso_assert!(
-                                tx.begin_ts != committed_ts,
-                                "begin_ts and committed_ts cannot be equal: txn timestamps are strictly monotonic"
-                            );
-                            tx.begin_ts > committed_ts
-                        }
-                        TransactionState::Aborted => false,
-                        TransactionState::Terminated => {
-                            tracing::debug!(
-                                "TODO: should reread rv's end field - it should have updated the timestamp in the row version by now"
-                            );
-                            false
-                        }
-                    };
-                    tracing::trace!(
-                        "is_begin_visible: tx={tx}, tb={tb} rv = {:?}-{:?} visible = {visible}",
-                        rv.begin(),
-                        rv.end()
-                    );
-                    visible
-                }
-                None => match lookup_finalized_tx_state(finalized_tx_states, rv_begin) {
-                    Some(TransactionState::Committed(committed_ts)) => {
-                        turso_assert!(
-                            tx.begin_ts != committed_ts,
-                            "begin_ts and committed_ts cannot be equal: txn timestamps are strictly monotonic"
-                        );
-                        tx.begin_ts > committed_ts
-                    }
-                    Some(TransactionState::Aborted) | Some(TransactionState::Terminated) => false,
-                    Some(TransactionState::Active) | Some(TransactionState::Preparing(_)) => {
-                        unreachable!(
-                            "is_begin_visible: live tx {} missing from txs but present in finalized cache",
-                            rv_begin
-                        );
-                    }
-                    None => {
-                        // Transaction was removed from the map after converting its TxID refs
-                        // to Timestamps. The begin field should have been updated but we still
-                        // see the stale TxID. Conservative fallback.
-                        false
-                    }
-                },
-            };
-            visible
-        }
-        None => false,
-    }
+    let begin = visibility_mark(txs, finalized_tx_states, rv.begin());
+    let verdict = vis::begin_visible(core_reader(tx), begin, rv.end().is_none());
+    tracing::trace!(
+        "is_begin_visible: tx={tx}, begin={begin:?} rv = {:?}-{:?} verdict = {verdict:?}",
+        rv.begin(),
+        rv.end()
+    );
+    run_verdict(txs, tx, verdict)
 }
 
 fn is_end_visible<A: ConcurrentAllocator>(
@@ -11565,66 +11771,102 @@ fn is_end_visible<A: ConcurrentAllocator>(
     current_tx: &Transaction<A>,
     row_version: &RowVersion,
 ) -> bool {
-    match row_version.end() {
-        Some(TxTimestampOrID::Timestamp(rv_end_ts)) => current_tx.begin_ts < rv_end_ts,
-        Some(TxTimestampOrID::TxID(rv_end)) => {
-            let visible = match txs.get(&rv_end) {
-                Some(other_tx_entry) => {
-                    let other_tx = other_tx_entry.value();
-                    let visible = match other_tx.state.load() {
-                        // V's sharp mind discovered an issue with the hekaton paper which basically states that a
-                        // transaction can see a row version if the end is a TXId only if it isn't the same transaction.
-                        // Source: https://avi.im/blag/2023/hekaton-paper-typo/
-                        TransactionState::Active => current_tx.tx_id != other_tx.tx_id,
-                        // Hekaton Table 2: speculative ignore of TE. If end_ts < begin_ts,
-                        // we speculatively ignore V (treat deletion as committed). Register a
-                        // dependency in case TE aborts (then V should have been visible).
-                        TransactionState::Preparing(end_ts) => {
-                            turso_assert!(
-                                current_tx.tx_id != other_tx.tx_id,
-                                "a txn is reading itself while preparing"
-                            );
-                            let visible = current_tx.begin_ts < end_ts;
-                            if !visible {
-                                register_commit_dependency(txs, current_tx, rv_end);
-                            }
-                            visible
-                        }
-                        TransactionState::Committed(committed_ts) => {
-                            current_tx.begin_ts < committed_ts
-                        }
-                        TransactionState::Aborted => true,
-                        // Table 2 (Hekaton): Reread V's End field. In this codebase Terminated is only
-                        // reachable from Aborted, and abort rollback resets end to None → visible.
-                        TransactionState::Terminated => true,
-                    };
-                    tracing::trace!(
-                        "is_end_visible: tx={current_tx}, te={other_tx} rv = {:?}-{:?}  visible = {visible}",
-                        row_version.begin(),
-                        row_version.end()
-                    );
-                    visible
-                }
-                None => match lookup_finalized_tx_state(finalized_tx_states, rv_end) {
-                    Some(TransactionState::Committed(committed_ts)) => {
-                        current_tx.begin_ts < committed_ts
-                    }
-                    Some(TransactionState::Aborted) | Some(TransactionState::Terminated) => true,
-                    Some(TransactionState::Active) | Some(TransactionState::Preparing(_)) => {
-                        unreachable!(
-                            "is_end_visible: live tx {rv_end} missing from txs but present in finalized cache"
-                        );
-                    }
-                    None => {
-                        // Transaction was removed after converting its TxID refs to Timestamps.
-                        // The end field should have been updated. Conservative fallback.
-                        true
-                    }
+    let end = visibility_mark(txs, finalized_tx_states, row_version.end());
+    let verdict = vis::end_visible(core_reader(current_tx), end);
+    tracing::trace!(
+        "is_end_visible: tx={current_tx}, end={end:?} rv = {:?}-{:?} verdict = {verdict:?}",
+        row_version.begin(),
+        row_version.end()
+    );
+    run_verdict(txs, current_tx, verdict)
+}
+
+/// Gives the begin or end field of a row version to the visibility core, with
+/// the state of its transaction from the live map, else from the finalized cache.
+fn visibility_mark<A: ConcurrentAllocator>(
+    txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
+    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    field: Option<TxTimestampOrID>,
+) -> vis::Mark {
+    match field {
+        None => vis::Mark::Unset,
+        Some(TxTimestampOrID::Timestamp(ts)) => vis::Mark::Ts(ts),
+        Some(TxTimestampOrID::TxID(id)) => {
+            let owner = match txs.get(&id) {
+                Some(entry) => vis::Owner::Live(core_tx_state(entry.value().state.load())),
+                None => match lookup_finalized_tx_state(finalized_tx_states, id) {
+                    Some(state) => vis::Owner::Finalized(core_tx_state(state)),
+                    None => vis::Owner::Gone,
                 },
             };
-            visible
+            vis::Mark::Tx { id, owner }
         }
-        None => true,
+    }
+}
+
+/// Runs the effect of a visibility verdict and returns the decision.
+fn run_verdict<A: ConcurrentAllocator>(
+    txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
+    tx: &Transaction<A>,
+    verdict: vis::Verdict,
+) -> bool {
+    match verdict {
+        vis::Verdict::Visible => true,
+        vis::Verdict::Hidden => false,
+        vis::Verdict::VisibleWithDependency(id) => {
+            register_commit_dependency(txs, tx, id);
+            true
+        }
+        vis::Verdict::HiddenWithDependency(id) => {
+            register_commit_dependency(txs, tx, id);
+            false
+        }
+        vis::Verdict::Impossible(vis::Violation::EqualTimestamps) => {
+            turso_assert_unreachable!(
+                "begin_ts and a commit or end ts cannot be equal: txn timestamps are strictly monotonic"
+            )
+        }
+        vis::Verdict::Impossible(vis::Violation::OwnVersionWhilePreparing) => {
+            turso_assert_unreachable!("a txn cannot read its own row versions during prepare")
+        }
+        vis::Verdict::Impossible(vis::Violation::LiveStateInFinalizedCache) => {
+            turso_assert_unreachable!(
+                "a live tx is missing from txs but present in the finalized cache"
+            )
+        }
+    }
+}
+
+fn core_reader<A: ConcurrentAllocator>(tx: &Transaction<A>) -> vis::Reader {
+    vis::Reader {
+        tx_id: tx.tx_id,
+        begin_ts: tx.begin_ts,
+    }
+}
+
+fn core_field(field: Option<TxTimestampOrID>) -> vers::Field {
+    match field {
+        None => vers::Field::Unset,
+        Some(TxTimestampOrID::Timestamp(ts)) => vers::Field::Ts(ts),
+        Some(TxTimestampOrID::TxID(id)) => vers::Field::Tx(id),
+    }
+}
+
+fn shell_field(field: vers::Field) -> Option<TxTimestampOrID> {
+    match field {
+        vers::Field::Unset => None,
+        vers::Field::Ts(ts) => Some(TxTimestampOrID::Timestamp(ts)),
+        vers::Field::Tx(id) => Some(TxTimestampOrID::TxID(id)),
+    }
+}
+
+fn core_tx_state(state: TransactionState) -> vis::TxState {
+    match state {
+        TransactionState::Active => vis::TxState::Active,
+        TransactionState::Preparing(ts) => vis::TxState::Preparing(ts),
+        TransactionState::Aborted => vis::TxState::Aborted,
+        TransactionState::Terminated => vis::TxState::Terminated,
+        TransactionState::Committed(ts) => vis::TxState::Committed(ts),
     }
 }
 
@@ -11632,11 +11874,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for CommitState<Clock, A
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Initial => write!(f, "Initial"),
+            Self::Core => write!(f, "Core"),
             Self::Commit { end_ts } => f.debug_struct("Commit").field("end_ts", end_ts).finish(),
-            Self::WaitForDependencies { end_ts } => f
-                .debug_struct("WaitForDependencies")
-                .field("end_ts", end_ts)
-                .finish(),
             Self::BuildLogRecord(ctx) => f.debug_tuple("BuildLogRecord").field(ctx).finish(),
             Self::MarkDirtyKeys {
                 end_ts,
@@ -11695,16 +11934,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> Debug for CommitState<Clock, A
                 .field("end_ts", end_ts)
                 .finish(),
             Self::Checkpoint { state_machine: _ } => f.debug_struct("Checkpoint").finish(),
-            Self::CommitEnd { end_ts } => {
-                f.debug_struct("CommitEnd").field("end_ts", end_ts).finish()
-            }
             Self::RewriteLiveVersions(ctx) => {
                 f.debug_tuple("RewriteLiveVersions").field(ctx).finish()
             }
-            Self::FinalizeCommit { end_ts } => f
-                .debug_struct("FinalizeCommit")
-                .field("end_ts", end_ts)
-                .finish(),
         }
     }
 }

@@ -21,6 +21,7 @@ members = [
     "extensions/tests",
     "extensions/fuzzy",
     "macros",
+    "protocols",
     "testing/simulator",
     "bindings/c",
     "testing/stress",
@@ -88,6 +89,7 @@ default-members = [
     "extensions/tests",
     "extensions/fuzzy",
     "macros",
+    "protocols",
     "testing/simulator",
     "bindings/c",
     "testing/stress",
@@ -140,6 +142,7 @@ turso_sync_engine = { path = "sync/engine", version = "0.9.0-pre.9" }
 turso_ext = { path = "extensions/core", version = "0.9.0-pre.9" }
 turso_macros = { path = "macros", version = "0.9.0-pre.9" }
 turso_parser = { path = "sqlite/parser", version = "0.9.0-pre.9" }
+turso_protocols = { path = "protocols", version = "0.9.0-pre.9" }
 turso_sqlite = { path = "sqlite/frontend", version = "0.9.0-pre.9" }
 turso_pg = { path = "postgres/frontend", version = "0.9.0-pre.9" }
 turso_pg_catalog = { path = "postgres/catalog", version = "0.9.0-pre.9" }

@@ -1397,9 +1397,7 @@ enum VacuumInPlacePhase {
         completions: Vec<Completion>,
     },
     /// Fsync the WAL if sync mode requires it.
-    SyncSourceWal {
-        sync_completion: crate::io::Completion,
-    },
+    SyncSourceWal { sync: crate::storage::wal::WalSync },
     /// Publish: commit_prepared_frames + finish_append_frames_commit, release
     /// source WAL write/source snapshot state, keep the VACUUM lock, and drop
     /// temp resources.
@@ -2079,9 +2077,14 @@ fn vacuum_in_place_step(
                     // Header write done — issue the fsync via prepare_wal_finish
                     // to set WAL `initialized = true`.
                     let wal = source_pager.wal.as_ref().unwrap();
-                    let sync_c = wal.prepare_wal_finish(source_pager.get_sync_type())?;
-                    *completion = sync_c;
-                    *fsync_phase = true;
+                    match wal.prepare_wal_finish(source_pager.get_sync_type())? {
+                        crate::storage::wal::WalSync::Started(sync_c) => {
+                            *completion = sync_c;
+                            *fsync_phase = true;
+                        }
+                        // Wait, then request the fsync again.
+                        crate::storage::wal::WalSync::Busy(wait) => *completion = wait,
+                    }
                     continue;
                 }
 
@@ -2274,10 +2277,8 @@ fn vacuum_in_place_step(
                 // pager commit path in Pager::commit_tx / CommitState.
                 let sync_mode = connection.get_sync_mode();
                 if sync_mode == SyncMode::Full {
-                    let sync_c = wal.sync(source_pager.get_sync_type())?;
-                    *phase = VacuumInPlacePhase::SyncSourceWal {
-                        sync_completion: sync_c,
-                    };
+                    let sync = wal.sync(source_pager.get_sync_type())?;
+                    *phase = VacuumInPlacePhase::SyncSourceWal { sync };
                     continue;
                 }
 
@@ -2286,7 +2287,18 @@ fn vacuum_in_place_step(
                 continue;
             }
 
-            VacuumInPlacePhase::SyncSourceWal { sync_completion } => {
+            VacuumInPlacePhase::SyncSourceWal { sync } => {
+                let sync_completion = match sync {
+                    crate::storage::wal::WalSync::Started(c) => c,
+                    crate::storage::wal::WalSync::Busy(wait) => {
+                        if !wait.finished() {
+                            return Ok(IOResult::IO(IOCompletions(wait.clone())));
+                        }
+                        let wal = source_pager.wal.as_ref().unwrap();
+                        *sync = wal.sync(source_pager.get_sync_type())?;
+                        continue;
+                    }
+                };
                 if !sync_completion.finished() {
                     return Ok(IOResult::IO(IOCompletions(sync_completion.clone())));
                 }

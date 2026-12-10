@@ -772,8 +772,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// transaction only goes from false to true, so a false flag gives the same answer
     /// without the lookup of the transaction. [`Self::current_row`] checks it for each row.
     fn tx_should_abort(&self) -> bool {
-        self.tx_shared.abort_now.load(AtomicOrdering::Acquire)
-            && self.db.tx_should_abort(self.tx_id)
+        self.tx_shared.abort_now.load(AtomicOrdering::SeqCst) && self.db.tx_should_abort(self.tx_id)
     }
 
     pub fn read_mvcc_current_row(&self) -> Result<Option<Row>> {

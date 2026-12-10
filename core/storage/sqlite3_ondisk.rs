@@ -56,7 +56,9 @@ use tracing::{instrument, Level};
 
 use super::pager::PageRef;
 pub use super::pager::{PageContent, PageInner};
-use super::wal::{OverflowFallbackCoverage, TursoRwLock, WalSharedMetadata, WalSharedRuntime};
+use super::wal::{
+    OverflowFallbackCoverage, TursoRwLock, WalSharedMetadata, WalSharedRuntime, WalSyncGate,
+};
 use crate::error::LimboError;
 use crate::fast_lock::SpinLock;
 use crate::io::{start_in_group, Buffer, Completion, CompletionGroup, FileSyncType, ReadComplete};
@@ -77,6 +79,9 @@ use crate::{bail_corrupt_error, CompletionError, File, IOContext, Result, WalFil
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::pin::Pin;
+use turso_protocols::wal_recovery::{
+    FrameAction, FrameVerdict, RecoveryAction, RecoveryCore, Then,
+};
 
 /// The minimum size of a cell in bytes.
 pub const MINIMUM_CELL_SIZE: usize = 4;
@@ -1517,18 +1522,15 @@ pub fn write_varint_to_vec(value: u64, payload: &mut Vec<u8>) {
 pub struct BuildSharedWal {
     reader: Option<Arc<StreamingWalReader>>,
     wal_file_shared: Arc<RwLock<WalFileShared>>,
-    file_size: u64,
     phase: BuildSharedWalPhase,
 }
 
 #[derive(Clone)]
 enum BuildSharedWalPhase {
-    /// Issue the WAL header read.
-    NeedHeaderRead,
+    /// Ask the recovery core what to do next.
+    Next,
     /// Waiting on the header read completion.
     AwaitHeader(Completion),
-    /// Decide whether to read the next chunk or finalize.
-    ChunkLoop,
     /// Waiting on a chunk read that began at `offset`.
     AwaitChunk { completion: Completion, offset: u64 },
     /// Recovery complete.
@@ -1576,12 +1578,15 @@ impl BuildSharedWal {
                     OverflowFallbackCoverage::default(),
                 )),
                 checkpoint_frame_cap: SpinLock::new(None),
+                sync_failed: AtomicBool::new(false),
+                sync_gate: SpinLock::new(WalSyncGate::default()),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
         }));
 
-        if size < WAL_HEADER_SIZE as u64 {
+        let core = RecoveryCore::new(size);
+        if core.is_done() {
             wal_file_shared
                 .write()
                 .metadata
@@ -1590,7 +1595,6 @@ impl BuildSharedWal {
             return Ok(Self {
                 reader: None,
                 wal_file_shared,
-                file_size: size,
                 phase: BuildSharedWalPhase::Done,
             });
         }
@@ -1599,14 +1603,13 @@ impl BuildSharedWal {
             file.clone(),
             wal_file_shared.clone(),
             header,
-            size,
+            core,
         ));
 
         Ok(Self {
             reader: Some(reader),
             wal_file_shared,
-            file_size: size,
-            phase: BuildSharedWalPhase::NeedHeaderRead,
+            phase: BuildSharedWalPhase::Next,
         })
     }
 
@@ -1616,13 +1619,27 @@ impl BuildSharedWal {
     pub fn poll(&mut self) -> IOResultOr<Arc<RwLock<WalFileShared>>> {
         loop {
             match self.phase.clone() {
-                BuildSharedWalPhase::NeedHeaderRead => {
+                BuildSharedWalPhase::Next => {
                     let reader = self
                         .reader
                         .clone()
                         .expect("reader must exist outside the Done phase");
-                    let c = reader.read_header()?;
-                    self.phase = BuildSharedWalPhase::AwaitHeader(c);
+                    let action = reader.state.read().core.next_action();
+                    match action {
+                        RecoveryAction::ReadHeader => {
+                            let c = reader.read_header()?;
+                            self.phase = BuildSharedWalPhase::AwaitHeader(c);
+                        }
+                        RecoveryAction::ReadChunk { offset, len } => {
+                            let c = reader.submit_one_chunk(offset, len)?;
+                            self.phase = BuildSharedWalPhase::AwaitChunk {
+                                completion: c,
+                                offset,
+                            };
+                        }
+                        RecoveryAction::Finalize => reader.finalize_loading(),
+                        RecoveryAction::Done => self.phase = BuildSharedWalPhase::Done,
+                    }
                 }
                 BuildSharedWalPhase::AwaitHeader(c) => {
                     if let Some(err) = c.get_error() {
@@ -1631,28 +1648,7 @@ impl BuildSharedWal {
                     if !c.succeeded() {
                         io_yield_one!(c);
                     }
-                    self.phase = BuildSharedWalPhase::ChunkLoop;
-                }
-                BuildSharedWalPhase::ChunkLoop => {
-                    let reader = self
-                        .reader
-                        .clone()
-                        .expect("reader must exist outside the Done phase");
-                    if reader.done.load(Ordering::Acquire) {
-                        self.phase = BuildSharedWalPhase::Done;
-                        continue;
-                    }
-                    let offset = reader.off_atomic.load(Ordering::Acquire);
-                    if offset >= self.file_size {
-                        reader.finalize_loading();
-                        self.phase = BuildSharedWalPhase::Done;
-                        continue;
-                    }
-                    let (_read_size, c) = reader.submit_one_chunk(offset)?;
-                    self.phase = BuildSharedWalPhase::AwaitChunk {
-                        completion: c,
-                        offset,
-                    };
+                    self.phase = BuildSharedWalPhase::Next;
                 }
                 BuildSharedWalPhase::AwaitChunk { completion, offset } => {
                     if let Some(err) = completion.get_error() {
@@ -1665,14 +1661,11 @@ impl BuildSharedWal {
                         .reader
                         .clone()
                         .expect("reader must exist outside the Done phase");
-                    let new_off = reader.off_atomic.load(Ordering::Acquire);
-                    if new_off <= offset {
-                        // No forward progress — treat as end of valid log.
+                    let then = reader.state.read().core.after_chunk(offset);
+                    if then == Then::Finalize {
                         reader.finalize_loading();
-                        self.phase = BuildSharedWalPhase::Done;
-                    } else {
-                        self.phase = BuildSharedWalPhase::ChunkLoop;
                     }
+                    self.phase = BuildSharedWalPhase::Next;
                 }
                 BuildSharedWalPhase::Done => {
                     return Ok(IOResult::Done(self.wal_file_shared.clone()));
@@ -1696,24 +1689,19 @@ pub(super) struct StreamingWalReader {
     file: Arc<dyn File>,
     wal_shared: Arc<RwLock<WalFileShared>>,
     header: Arc<SpinLock<WalHeader>>,
-    file_size: u64,
     state: RwLock<StreamingState>,
-    off_atomic: AtomicU64,
-    page_atomic: AtomicU64,
-    pub(super) done: AtomicBool,
 }
 
 /// Mutable state for streaming reader
 struct StreamingState {
-    frame_idx: u64,
+    /// The recovery decisions: phase, offset, frame numbers, last commit frame.
+    core: RecoveryCore,
     cumulative_checksum: (u32, u32),
     /// checksum of the last valid commit frame
     last_valid_checksum: (u32, u32),
-    last_valid_frame: u64,
+    /// The frames of each page after the last commit frame.
     pending_frames: FxHashMap<u64, Vec<u64>>,
-    page_size: usize,
     use_native_endian: bool,
-    header_valid: bool,
 }
 
 impl StreamingWalReader {
@@ -1721,25 +1709,18 @@ impl StreamingWalReader {
         file: Arc<dyn File>,
         wal_shared: Arc<RwLock<WalFileShared>>,
         header: Arc<SpinLock<WalHeader>>,
-        file_size: u64,
+        core: RecoveryCore,
     ) -> Self {
         Self {
             file,
             wal_shared,
             header,
-            file_size,
-            off_atomic: AtomicU64::new(0),
-            page_atomic: AtomicU64::new(0),
-            done: AtomicBool::new(false),
             state: RwLock::new(StreamingState {
-                frame_idx: 1,
+                core,
                 cumulative_checksum: (0, 0),
                 last_valid_checksum: (0, 0),
-                last_valid_frame: 0,
                 pending_frames: FxHashMap::default(),
-                page_size: 0,
                 use_native_endian: false,
-                header_valid: false,
             }),
         }
     }
@@ -1755,30 +1736,8 @@ impl StreamingWalReader {
         self.file.pread(0, c)
     }
 
-    fn submit_one_chunk(self: Arc<Self>, offset: u64) -> crate::Result<(usize, Completion)> {
-        let page_size = self.page_atomic.load(Ordering::Acquire) as usize;
-        if page_size == 0 {
-            return Err(crate::LimboError::InternalError(
-                "page size not initialized".into(),
-            ));
-        }
-        let frame_size = WAL_FRAME_HEADER_SIZE + page_size;
-        if frame_size == 0 {
-            return Err(crate::LimboError::InternalError(
-                "invalid frame size".into(),
-            ));
-        }
-        const BASE: usize = 16 * 1024 * 1024;
-        let aligned = (BASE / frame_size) * frame_size;
-        let read_size = aligned
-            .max(frame_size)
-            .min((self.file_size - offset) as usize);
-        if read_size == 0 {
-            // end-of-file; let caller finalize
-            return Ok((0, Completion::new_yield()));
-        }
-
-        let buf = Arc::new(Buffer::new_temporary(read_size));
+    fn submit_one_chunk(self: Arc<Self>, offset: u64, len: u64) -> crate::Result<Completion> {
+        let buf = Arc::new(Buffer::new_temporary(len as usize));
         let me = self.clone();
         let completion: Box<ReadComplete> = Box::new(move |res| {
             tracing::debug!("WAL chunk read complete");
@@ -1786,8 +1745,7 @@ impl StreamingWalReader {
             reader.handle_chunk_read(offset, res)
         });
         let c = Completion::new_read(buf, completion);
-        let guard = self.file.pread(offset, c)?;
-        Ok((read_size, guard))
+        self.file.pread(offset, c)
     }
 
     fn handle_header_read(
@@ -1848,22 +1806,20 @@ impl StreamingWalReader {
                 ok
             );
         }
-        if PageSize::new(page_sz).is_none() || !ok {
+        let valid = PageSize::new(page_sz).is_some() && ok;
+        let then = {
+            let mut st = self.state.write();
+            if valid {
+                st.use_native_endian = use_native;
+                st.cumulative_checksum = (c1, c2);
+                st.last_valid_checksum = (c1, c2);
+            }
+            st.core.header_read(valid, page_sz)
+        };
+        if then == Then::Finalize {
             *self.header.lock() = WalHeader::default();
             self.finalize_loading();
-            return None;
         }
-        {
-            let mut st = self.state.write();
-            st.page_size = page_sz as usize;
-            st.use_native_endian = use_native;
-            st.cumulative_checksum = (c1, c2);
-            st.last_valid_checksum = (c1, c2);
-            st.header_valid = true;
-        }
-        self.off_atomic
-            .store(WAL_HEADER_SIZE as u64, Ordering::Release);
-        self.page_atomic.store(page_sz as u64, Ordering::Release);
         None
     }
 
@@ -1894,9 +1850,12 @@ impl StreamingWalReader {
         };
 
         let consumed = self.process_frames(buf_slice, &header_copy, use_native);
-        self.off_atomic.fetch_add(consumed as u64, Ordering::AcqRel);
-        // If we didn’t consume the full chunk, we hit a stop condition
-        if consumed < buf_slice.len() || self.off_atomic.load(Ordering::Acquire) >= self.file_size {
+        let then = self
+            .state
+            .write()
+            .core
+            .chunk_read(consumed as u64, buf_slice.len() as u64);
+        if then == Then::Finalize {
             self.finalize_loading();
         }
         None
@@ -1905,8 +1864,7 @@ impl StreamingWalReader {
     // Processes frames from a buffer, returns bytes processed
     fn process_frames(&self, buf: &[u8], header: &WalHeader, use_native: bool) -> usize {
         let mut st = self.state.write();
-        let page_size = st.page_size;
-        let frame_size = WAL_FRAME_HEADER_SIZE + page_size;
+        let frame_size = WAL_FRAME_HEADER_SIZE + st.core.page_size as usize;
         let mut pos = 0;
 
         while pos + frame_size <= buf.len() {
@@ -1922,66 +1880,78 @@ impl StreamingWalReader {
 
             tracing::debug!("process_frames: page_no={page_no}, db_size={db_size}, s1={s1}, s2={s2}, c1={c1}, c2={c2}");
 
-            if page_no == 0 {
+            // The salt and checksum check is the I/O leaf of recovery. The core
+            // decides what the frame means for the log.
+            let mut calc = (0, 0);
+            let checksum_ok = if s1 != header.salt_1 || s2 != header.salt_2 {
                 tracing::debug!(
-                    "process_frames: unexpected page_no, stop reading WAL at initialization phase"
-                );
-                break;
-            }
-            if s1 != header.salt_1 || s2 != header.salt_2 {
-                tracing::debug!(
-                    "WAL_SCAN stop: frame={} salt mismatch frame=({}, {}) header=({}, {})",
-                    st.frame_idx,
+                    "WAL_SCAN frame={} salt mismatch frame=({}, {}) header=({}, {})",
+                    st.core.scan.next_frame,
                     s1,
                     s2,
                     header.salt_1,
                     header.salt_2
                 );
-                tracing::debug!(
-                    "process_frames: salt mismatch, stop reading WAL at initialization phase"
-                );
-                break;
-            }
+                false
+            } else {
+                let seed = checksum_wal(&fh[0..8], header, st.cumulative_checksum, use_native);
+                calc = checksum_wal(page, header, seed, use_native);
+                if calc != (c1, c2) {
+                    tracing::debug!(
+                        "WAL_SCAN frame={} checksum mismatch calc=({},{}) file=({},{})",
+                        st.core.scan.next_frame,
+                        calc.0,
+                        calc.1,
+                        c1,
+                        c2
+                    );
+                }
+                calc == (c1, c2)
+            };
 
-            let seed = checksum_wal(&fh[0..8], header, st.cumulative_checksum, use_native);
-            let calc = checksum_wal(page, header, seed, use_native);
-            if calc != (c1, c2) {
-                tracing::debug!(
-                    " WAL_SCAN stop: process_frames, checksum mismatch, stop reading WAL at initialization phase: frame={} checksum mismatch calc=({},{}) file=({},{})",
-                    st.frame_idx,
-                    calc.0,
-                    calc.1,
-                    c1,
-                    c2
-                );
-                break;
+            let verdict = FrameVerdict {
+                checksum_ok,
+                page: page_no,
+                db_size,
+            };
+            match st.core.frame(verdict) {
+                FrameAction::Stop => {
+                    tracing::debug!(
+                        "WAL_SCAN stop: frame={} page_no={page_no}, stop reading WAL at initialization phase",
+                        st.core.scan.next_frame
+                    );
+                    break;
+                }
+                FrameAction::Pending(frame_idx) => {
+                    st.cumulative_checksum = calc;
+                    st.pending_frames
+                        .entry(page_no as u64)
+                        .or_default()
+                        .push(frame_idx);
+                }
+                FrameAction::Commit(frame_idx) => {
+                    st.cumulative_checksum = calc;
+                    st.pending_frames
+                        .entry(page_no as u64)
+                        .or_default()
+                        .push(frame_idx);
+                    st.last_valid_checksum = calc;
+                    tracing::debug!(
+                        "WAL_SCAN commit frame={} page_no={} db_size={}",
+                        frame_idx,
+                        page_no,
+                        db_size
+                    );
+                    self.flush_pending_frames(&mut st, frame_idx);
+                }
             }
-
-            st.cumulative_checksum = calc;
-            let frame_idx = st.frame_idx;
-            st.pending_frames
-                .entry(page_no as u64)
-                .or_default()
-                .push(frame_idx);
-
-            if db_size > 0 {
-                st.last_valid_frame = st.frame_idx;
-                st.last_valid_checksum = calc;
-                tracing::debug!(
-                    "WAL_SCAN commit frame={} page_no={} db_size={}",
-                    st.frame_idx,
-                    page_no,
-                    db_size
-                );
-                self.flush_pending_frames(&mut st);
-            }
-            st.frame_idx += 1;
             pos += frame_size;
         }
         pos
     }
 
-    fn flush_pending_frames(&self, state: &mut StreamingState) {
+    /// Publish the pending frames up to the commit frame `max_frame`.
+    fn flush_pending_frames(&self, state: &mut StreamingState, max_frame: u64) {
         if state.pending_frames.is_empty() {
             return;
         }
@@ -1989,34 +1959,33 @@ impl StreamingWalReader {
         let mut frame_cache = wfs.runtime.frame_cache.lock();
         for (page, mut frames) in state.pending_frames.drain() {
             // Only include frames up to last valid commit
-            frames.retain(|&f| f <= state.last_valid_frame);
+            frames.retain(|&f| f <= max_frame);
             if !frames.is_empty() {
                 frame_cache.entry(page).or_default().extend(frames);
             }
         }
-        wfs.metadata
-            .max_frame
-            .store(state.last_valid_frame, Ordering::Release);
+        wfs.metadata.max_frame.store(max_frame, Ordering::Release);
         // Recovery populates `frame_cache` directly (not via `cache_frame`), so
         // seed the high-water with the recovered frames; otherwise the first
         // post-recovery rewind/slot-reuse could go undetected.
         wfs.runtime
             .frame_cache_high_water
-            .fetch_max(state.last_valid_frame, Ordering::AcqRel);
+            .fetch_max(max_frame, Ordering::AcqRel);
     }
 
     /// Finalizes the loading process
     fn finalize_loading(&self) {
         let mut wfs = self.wal_shared.write();
-        let st = self.state.read();
+        let mut st = self.state.write();
+        let recovered = st.core.finalize();
         tracing::debug!(
             "WAL_SCAN finalize last_valid_frame={} pending_pages={} header_valid={}",
-            st.last_valid_frame,
+            recovered.max_frame,
             st.pending_frames.len(),
-            st.header_valid
+            recovered.header_valid
         );
 
-        let max_frame = st.last_valid_frame;
+        let max_frame = recovered.max_frame;
         if max_frame > 0 {
             let mut frame_cache = wfs.runtime.frame_cache.lock();
             for frames in frame_cache.values_mut() {
@@ -2037,16 +2006,15 @@ impl StreamingWalReader {
         wfs.metadata.max_frame.store(max_frame, Ordering::SeqCst);
         // use checksum of last valid commit frame, not necessarily the last frame
         wfs.metadata.last_checksum = st.last_valid_checksum;
-        if st.header_valid {
+        if recovered.header_valid {
             wfs.metadata.initialized.store(true, Ordering::SeqCst);
         }
         wfs.metadata.nbackfills.store(0, Ordering::SeqCst);
         wfs.metadata.loaded.store(true, Ordering::SeqCst);
 
-        self.done.store(true, Ordering::Release);
         tracing::debug!(
             "WAL loading complete: {} frames processed, last commit at frame {}",
-            st.frame_idx - 1,
+            recovered.frames_read,
             max_frame
         );
     }

@@ -112,6 +112,7 @@ chrono = { workspace = true, default-features = false, features = ["clock"] }
 rand = { workspace = true }
 libm = "0.2"
 turso_macros = { workspace = true }
+turso_protocols = { workspace = true }
 turso_ast = { workspace = true }
 miette = { workspace = true }
 strum = { workspace = true }

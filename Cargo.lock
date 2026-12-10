@@ -7378,6 +7378,7 @@ dependencies = [
  "turso_ast",
  "turso_ext",
  "turso_macros",
+ "turso_protocols",
  "twox-hash",
  "uncased",
  "uuid",
@@ -7591,6 +7592,10 @@ dependencies = [
  "turso_ast",
  "turso_pg_catalog",
 ]
+
+[[package]]
+name = "turso_protocols"
+version = "0.9.0-pre.9"
 
 [[package]]
 name = "turso_sdk_kit"
