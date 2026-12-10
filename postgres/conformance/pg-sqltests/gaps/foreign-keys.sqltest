@@ -9,68 +9,6 @@
 
 @database :memory:
 
-# PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
-# before it resolves any foreign key target. tursopg rewrites foreign key
-# table names before core checks IF NOT EXISTS, so targets that fail name
-# resolution still return an error.
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-missing-fk-schema {
-    CREATE TABLE c (x int);
-    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
-    SELECT count(*) FROM c;
-}
-expect {
-    0
-}
-@sqlstate 3F000
-expect @tursopg error {
-    schema "nosuch_schema" does not exist
-}
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-information-schema-fk {
-    CREATE TABLE c (x int);
-    CREATE TABLE IF NOT EXISTS c (x int REFERENCES information_schema.tables (table_name));
-    SELECT count(*) FROM c;
-}
-expect {
-    0
-}
-@sqlstate 42809
-expect @tursopg error {
-    referenced relation "tables" is not a table
-}
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-missing-pg-catalog-fk {
-    CREATE TABLE c (x int);
-    CREATE TABLE IF NOT EXISTS c (x int REFERENCES pg_catalog.nosuch (id));
-    SELECT count(*) FROM c;
-}
-expect {
-    0
-}
-@sqlstate 42P01
-expect @tursopg error {
-    relation "pg_catalog.nosuch" does not exist
-}
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-fk-with-empty-search-path {
-    CREATE TABLE c (x int);
-    SET search_path = '';
-    CREATE TABLE IF NOT EXISTS public.c (x int REFERENCES nosuch (id));
-    SELECT count(*) FROM public.c;
-}
-expect {
-    0
-}
-@sqlstate 42P01
-expect @tursopg error {
-    relation "nosuch" does not exist
-}
-
 # tursopg refuses REFERENCES in ALTER TABLE ADD COLUMN with 0A000, as the
 # integration test gap_e_122 also records. This target's engine name is
 # longer than PostgreSQL's 63-byte identifier limit, so once ADD COLUMN

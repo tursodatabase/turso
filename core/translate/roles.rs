@@ -571,6 +571,15 @@ pub(crate) fn check_pragma_function(resolver: &Resolver, pragma_name: &str) -> R
     )))
 }
 
+/// Fails if the statement is compiled for a role that is not a superuser,
+/// which may not create a relation named `name` in its schema.
+pub(crate) fn check_create_in_schema(resolver: &Resolver, name: &ast::QualifiedName) -> Result<()> {
+    if !resolver.role_is_not_superuser {
+        return Ok(());
+    }
+    Err(permission_denied(create_in_schema_denial(name)))
+}
+
 fn create_in_schema_denial(name: &ast::QualifiedName) -> PermissionDenied {
     let schema = name
         .namespace
