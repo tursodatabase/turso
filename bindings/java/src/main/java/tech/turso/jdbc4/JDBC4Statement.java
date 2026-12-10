@@ -203,7 +203,7 @@ public class JDBC4Statement implements Statement {
             connectionLock.lock();
             statement = connection.prepare(sql);
             final long previousChanges = statement.totalChanges();
-            final boolean result = statement.execute();
+            final boolean result = statement.getResultSet().prefetch();
             updateGeneratedKeys();
             updateCount = statement.totalChanges() - previousChanges;
 

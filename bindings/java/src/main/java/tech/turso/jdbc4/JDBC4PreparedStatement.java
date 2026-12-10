@@ -326,7 +326,7 @@ public final class JDBC4PreparedStatement extends JDBC4Statement implements Prep
     // TODO: check whether this is sufficient
     requireNonNull(statement);
     bindParams(params);
-    boolean result = statement.execute();
+    boolean result = statement.getResultSet().prefetch();
     updateCount = statement.changes();
     return result;
   }

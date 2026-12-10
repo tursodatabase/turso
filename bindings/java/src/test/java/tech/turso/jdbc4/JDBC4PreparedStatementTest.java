@@ -26,6 +26,22 @@ class JDBC4PreparedStatementTest {
   }
 
   @Test
+  void executeKeepsCursorBeforeFirstRow() throws SQLException {
+    try (PreparedStatement stmt =
+        connection.prepareStatement("SELECT 1 UNION ALL SELECT 2 ORDER BY 1")) {
+      assertTrue(stmt.execute());
+      try (ResultSet rs = stmt.getResultSet()) {
+        assertEquals(0, rs.getRow());
+        assertTrue(rs.next());
+        assertEquals(1, rs.getInt(1));
+        assertTrue(rs.next());
+        assertEquals(2, rs.getInt(1));
+        assertFalse(rs.next());
+      }
+    }
+  }
+
+  @Test
   void testSetBoolean() throws SQLException {
     connection.prepareStatement("CREATE TABLE test (col INTEGER)").execute();
     PreparedStatement stmt =

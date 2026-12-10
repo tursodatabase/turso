@@ -56,6 +56,11 @@ public final class TursoResultSet {
     while (next()) {}
   }
 
+  /** Steps the statement so {@link #next()} can return the first row without stepping again. */
+  public boolean prefetch() throws SQLException {
+    return advance(false);
+  }
+
   /**
    * Moves the cursor forward one row from its current position. A {@link TursoResultSet} cursor is
    * initially positioned before the first fow; the first call to the method <code>next</code> makes
@@ -70,6 +75,10 @@ public final class TursoResultSet {
    * @throws SQLException if a database access error occurs
    */
   public boolean next() throws SQLException {
+    return advance(true);
+  }
+
+  private boolean advance(boolean consumeRow) throws SQLException {
     if (!open) {
       throw new SQLException("The resultSet is not open");
     }
@@ -82,23 +91,28 @@ public final class TursoResultSet {
       return false;
     }
 
-    lastStepResult = this.statement.step();
-    log.debug("lastStepResult: {}", lastStepResult);
-    if (lastStepResult.isRow()) {
+    TursoStepResult stepResult = lastStepResult;
+    if (row != 0 || stepResult == null || !stepResult.isRow()) {
+      stepResult = statement.step();
+      lastStepResult = stepResult;
+      log.debug("lastStepResult: {}", stepResult);
+    }
+
+    if (consumeRow && stepResult.isRow()) {
       row++;
     }
 
-    if (lastStepResult.isInInvalidState()) {
+    if (stepResult.isInInvalidState()) {
       open = false;
-      String errorMessage = lastStepResult.getErrorMessage();
+      String errorMessage = stepResult.getErrorMessage();
       if (errorMessage != null && !errorMessage.isEmpty()) {
         throw new SQLException("step() returned invalid result: " + errorMessage);
       } else {
-        throw new SQLException("step() returned invalid result: " + lastStepResult);
+        throw new SQLException("step() returned invalid result: " + stepResult);
       }
     }
 
-    pastLastRow = lastStepResult.isDone();
+    pastLastRow = stepResult.isDone();
     if (pastLastRow && row == 0) {
       isEmptyResultSet = true;
     }
@@ -161,7 +175,7 @@ public final class TursoResultSet {
       throw new SQLException("ResultSet is not open");
     }
 
-    if (this.lastStepResult == null || this.lastStepResult.getResult() == null) {
+    if (row == 0 || this.lastStepResult == null || this.lastStepResult.getResult() == null) {
       throw new SQLException("ResultSet is null");
     }
 
