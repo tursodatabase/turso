@@ -1700,6 +1700,16 @@ fn bind_node(
                             };
                             referenced_tables.mark_column_used(tbl_id, col_idx);
                             resolved_as_db_table_col = true;
+                        } else if !resolver
+                            .catalog
+                            .dialect
+                            .unknown_qualifier_is_missing_table()
+                        {
+                            // SQLite finds a schema name only on a table of
+                            // the FROM clause (lookupName).
+                            return Err(LimboError::ParseError(format!(
+                                "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
+                            )));
                         } else {
                             // Table exists in database but not in FROM clause
                             return Err(LimboError::ParseError(format!(
