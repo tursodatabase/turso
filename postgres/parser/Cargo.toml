@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "PostgreSQL parser for Turso"
+# It depends on our fork of pg_query, which is not on crates.io.
+publish = false
 
 [lints]
 workspace = true

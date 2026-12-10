@@ -155,6 +155,16 @@ postgres/frontend/copy/pgwire_text.rs, with local buffer and API adaptations:
 * License: licenses/pgwire-mit-license.md (MIT License)
 * Homepage: https://github.com/sunng87/pgwire
 
+The PostgreSQL frontend depends on pg_query, distributed by pganalyze, through our
+fork tursodatabase/pg_query.rs. pg_query bundles libpg_query, which contains parts
+of the source code of PostgreSQL:
+
+* License: licenses/pg_query-mit-license.md (MIT License)
+* License: licenses/libpg_query-bsd-license.md (BSD 3-Clause License)
+* License: licenses/postgres-license.md (PostgreSQL License)
+* Homepage: https://github.com/pganalyze/pg_query.rs
+* Homepage: https://github.com/pganalyze/libpg_query
+
 The PostgreSQL frontend depends on hex, distributed by its authors:
 
 * License: licenses/hex-mit-license.md (MIT License)
