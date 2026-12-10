@@ -29,20 +29,20 @@ pub use crate::functions::builtin::{
 pub use crate::translate::schema::SqliteCatalog;
 pub use catalog::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
-    CatalogCmd, CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema,
-    CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
-    Dependent, DependentObject, DropColumn, DropIndex, DropSchema, DropSequence, DropTable,
-    DropTrigger, DropType, DropView, EnumLabelChange, NewOwner, OwnerColumn, RelationName,
-    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, TableText,
-    TempTriggerOfRenamedTable,
+    CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
+    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
+    CreateVirtualTable, Dependent, DependentObject, DropColumn, DropFunction, DropIndex,
+    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
+    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
+    RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
 pub use checks::DialectChecks;
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
-use crate::ast::{self, Cmd, CreateTableBody, IdentityKind, Privilege, QualifiedName, Stmt};
+use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
 use crate::{
     function::ScalarFunc,
-    namespace::NamespaceId,
+    namespace::{NamespaceId, NamespaceRef, Qualifiers},
     schema::{BTreeTable, Schema, SchemaBuilder, TypeDef},
     security::{policy::RowPolicy, roles::RoleId},
     vdbe::Register,
@@ -54,6 +54,41 @@ use std::{cell::Cell, sync::Arc};
 /// Prefix the PostgreSQL frontend puts before the `CREATE TABLE` text it
 /// stores in `sqlite_schema`.
 pub const POSTGRES_TABLE_SQL_PREFIX: &str = "/* turso_frontend:postgres */ ";
+
+/// What a dialect looks its own functions up in when a statement calls one.
+pub struct FunctionScope<'a> {
+    pub schema: &'a Schema,
+    /// The names that can qualify a function name, with their namespaces.
+    pub qualifiers: &'a Qualifiers,
+    /// The namespaces that a function name without a qualifier is looked up
+    /// in, in order.
+    pub search_order: &'a [NamespaceRef],
+}
+
+/// A function that a user defined with an SQL expression, as a dialect
+/// finds it for a call. The engine does not call such a function: it
+/// compiles the body in place of the call, with the arguments in place of
+/// the parameters, so the optimizer sees what the function computes.
+pub struct SqlFunction {
+    /// A name that finds this function with any search path, such as
+    /// `public.f`. An expression stored in the schema calls the function
+    /// by this name, so the expression keeps its function when the search
+    /// path changes.
+    pub qualified_name: String,
+    /// The type of the value that a call returns. A call that the engine
+    /// has not compiled the body in place of yet, such as one in a column
+    /// default that is checked against its column, has this type.
+    pub return_type: ast::Type,
+    /// The expression that a call computes. The variable with the number n
+    /// in it is parameter n of the function. The dialect puts in it the
+    /// conversions that a parameter or the result needs.
+    ///
+    /// The body has no subquery. The engine compiles it in places that
+    /// cannot run a subquery, such as a CHECK constraint, and it would
+    /// compute the subquery by the rules of the statement that has the
+    /// call, not as a query of the function.
+    pub body: Expr,
+}
 
 /// What a scalar function may read besides its arguments.
 pub struct ScalarFuncContext<'a> {
@@ -312,6 +347,14 @@ pub trait Dialect: Send + Sync + 'static {
     /// word that the dialect does not know is an error in an expression.
     fn is_value_keyword(&self, word: &str) -> bool;
 
+    /// Whether `expr` is a constant that cannot fail: it reads no row,
+    /// gives the same value each time, and raises no error. The engine
+    /// asks about an expression that it cannot decide itself, such as a
+    /// cast of a literal, where the dialect knows which text the type
+    /// accepts. The engine can leave such an expression out of a statement
+    /// when nothing reads its value.
+    fn is_constant_that_cannot_fail(&self, expr: &ast::Expr) -> bool;
+
     /// Run built-in scalar function `func` on the registers that hold its
     /// arguments.
     ///
@@ -342,6 +385,18 @@ pub trait Dialect: Send + Sync + 'static {
     ) -> Result<Value> {
         Err(LimboError::ParseError(format!("no such function: {name}")))
     }
+
+    /// The SQL function that a call of `name` with `argument_count`
+    /// arguments calls, or None when the dialect has no such function. A
+    /// dialect uses it for functions that users define with an SQL
+    /// expression. Consulted for a name that [`Dialect::resolve_function`]
+    /// does not resolve, before extension functions.
+    fn resolve_sql_function(
+        &self,
+        scope: &FunctionScope<'_>,
+        name: &str,
+        argument_count: usize,
+    ) -> Result<Option<SqlFunction>>;
 
     /// Whether this dialect needs the custom-type machinery (ENCODE,
     /// affinity metadata) regardless of the experimental database flag.
@@ -425,8 +480,9 @@ pub trait Dialect: Send + Sync + 'static {
     fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules;
 
     /// Whether an expression stored in the schema is bound when it is
-    /// created. A sequence named without a schema is bound to the schema it
-    /// is found in, and a call in a column DEFAULT is chosen and checked.
+    /// created. A sequence, or an SQL function of the dialect, named without
+    /// a schema is bound to the schema it is found in, and a call in a
+    /// column DEFAULT is chosen and checked.
     ///
     /// SQLite stores such an expression as written and resolves it when a
     /// statement uses it, so a database can hold a DEFAULT that names no

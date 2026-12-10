@@ -159,9 +159,12 @@ NULL` constraint.
 
 Policies cannot use subqueries with `FROM`, parameters, aggregate or window
 functions, or generated columns that are computed when they are read. A
-column that a policy uses cannot be renamed, dropped or changed, unlike in
-PostgreSQL, which renames it in the policy too. Renaming the table keeps its
-policies, and dropping the table drops them.
+policy can call a function made with `CREATE FUNCTION`. The policy keeps
+the call, so `CREATE OR REPLACE FUNCTION` changes what the policy lets
+through, as in PostgreSQL, and `DROP FUNCTION` fails while a policy calls
+the function. A column that a policy uses cannot be renamed, dropped or
+changed, unlike in PostgreSQL, which renames it in the policy too. Renaming
+the table keeps its policies, and dropping the table drops them.
 
 A policy whose expression is nested too deeply, such as a hundred conditions
 joined with `OR`, is rejected; write it with `IN` instead.
@@ -180,8 +183,12 @@ Conditions are printed this way when they use columns of type `boolean`,
 `smallint`, `integer`, `bigint`, `numeric(p, s)`, `text` or `varchar`,
 constants, comparisons, arithmetic, `AND`, `OR`, `NOT`, `IS [NOT] NULL`,
 `IN` with a list of constants, `BETWEEN`, `LIKE`, role keywords such as
-`current_user`, `lower`, `upper`, `length`, `abs`, `COALESCE` and
-`(SELECT ...)` without `FROM`; other conditions, such as ones with other
+`current_user`, `lower`, `upper`, `length`, `abs`, `COALESCE`,
+`(SELECT ...)` without `FROM`, and calls of functions made with
+`CREATE FUNCTION`. Such a call is printed with the schema of the function
+when the search path does not find the function without it, as in
+PostgreSQL, and only when each argument has the type of its parameter. Other
+conditions, such as ones with other
 functions, casts or `CASE`, are shown as `CREATE POLICY` wrote them, which
 PostgreSQL reads back but prints differently. `pg_policies` shows the same
 policies by schema, table and role names, with their conditions printed the
@@ -240,6 +247,169 @@ Only the owner of the table or a superuser may drop its policies.
 ```sql
 DROP POLICY own_docs ON docs;
 ```
+
+### `CREATE FUNCTION` — define a function in SQL
+
+```sql
+CREATE [ OR REPLACE ] FUNCTION name ( [ [ argname ] argtype [, ...] ] )
+    RETURNS rettype
+    LANGUAGE sql
+    [ IMMUTABLE | STABLE | VOLATILE ]
+    AS 'SELECT expression'
+```
+
+Defines a function whose value is one SQL expression. The body is one
+`SELECT` of one expression, without `FROM` or any other clause. The body
+reads a parameter by its name or as `$1`, `$2`, and so on.
+
+```sql
+CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE sql IMMUTABLE
+    AS 'SELECT x + 1';
+
+CREATE FUNCTION current_tenant() RETURNS int LANGUAGE sql STABLE
+    AS $$ SELECT nullif(current_setting('app.tenant', true), '')::int $$;
+
+SELECT * FROM notes WHERE tenant = current_tenant();
+```
+
+tursopg does not run the function when it is called. It puts the body's
+expression where the call is, with each argument in place of its parameter.
+PostgreSQL does the same with such functions. tursopg also casts the
+expression to the return type, and each argument to the type of its
+parameter. The planner sees the expression, so `tenant = current_tenant()`
+can use an index on `tenant`.
+
+Because of this, some things that PostgreSQL accepts are errors with
+SQLSTATE `0A000`:
+
+- A language other than `sql`, and a body written with `RETURN` or
+  `BEGIN ATOMIC`.
+- A body that is not one `SELECT` of one expression: one with `FROM`,
+  several statements, or `INSERT`, `UPDATE` or `DELETE`.
+- A subquery in the body, such as `SELECT (SELECT max(id) FROM t)`. A body
+  cannot read a table. PostgreSQL runs such a body as a query of its own
+  for each call, and tursopg can only put a body where the call is.
+- An aggregate or window function in the body, such as `sum(x)`,
+  `stddev(x)` or `mode() WITHIN GROUP (ORDER BY x)`.
+- An argument other than a literal or a parameter, such as `count(*)` or a
+  column, for a parameter that the body does not read. The call fails. A
+  number, `true`, `false`, `NULL` and a string are literals. A literal with
+  a type, such as `date '2020-01-01'`, and a cast are not.
+- A function that calls itself, directly or through other functions. A
+  call of it fails. `CREATE FUNCTION` fails for a new function whose body
+  calls the function, because the function does not exist when tursopg
+  checks the body. PostgreSQL creates the function in each case, and a call
+  of it fails there too.
+- An expression that is nested more than 48 levels deep with the bodies
+  of its functions in place of the calls. Each `(`, operator, cast and
+  call is a level, in the statement and in each body. The statement fails,
+  and so does `CREATE FUNCTION` for a body that makes such a call.
+- A call that stands for more than 10000 expressions with the bodies of
+  its functions in place of the calls. Each operator, cast, call, name and
+  literal is an expression. A body that reads a parameter more than once
+  has a copy of the argument for each time, so with a body that reads `x`
+  100 times, `f(f(concat('a', 'b')))` has 10000 copies of the `concat`
+  call. The statement fails, and so does `CREATE FUNCTION` for a body that
+  makes such a call.
+- An uppercase letter or a dot in the name of the function or of its
+  schema.
+- A function in the schema `pg_catalog` or `information_schema`.
+- A function with the name and number of parameters of a function that
+  tursopg or PostgreSQL has built in, such as `hex(x)`, `abs(a, b)` or
+  `left(a, b)`, in any schema. PostgreSQL creates the function, and a call
+  chooses between the two functions by the types of the arguments.
+- A function with the name of a function that tursopg has built in for a
+  schema, and another return type than the built-in one. The built-in
+  `auth.uid()` returns `uuid`, `auth.email()` returns `text` and
+  `auth.jwt()` returns `jsonb`. A function of yours with one of these names
+  and the same return type takes the place of the built-in one.
+- A call of a function in an index expression, in the `WHERE` clause of a
+  partial index, in a generated column, or in the `CHECK` or `DEFAULT` of a
+  domain.
+- `RETURNS SETOF`, `RETURNS TABLE`, `RETURNS void`, and `OUT`, `INOUT`,
+  `VARIADIC` and polymorphic (`anyelement`) parameters, and defaults for
+  parameters.
+- Parameters and results of array types or written with `%TYPE`, and of
+  types that you define, such as an enum or a domain.
+- `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM`, `WINDOW`, and `STRICT`
+  on a function with parameters.
+- Two functions of one schema with the same name and the same number of
+  parameters. Functions with different numbers of parameters can share a
+  name.
+- A call without a schema of a function that two schemas of the search
+  path define with the same name and number of parameters, but with
+  different parameter types. PostgreSQL chooses the function by the types
+  of the arguments. tursopg takes the first schema that has the function,
+  which is the same function only when the parameter types are the same.
+  Write the schema in the call.
+- A call whose argument can give a different value each time it is
+  computed, such as `random()`, for a parameter that the body reads more
+  than once. PostgreSQL computes the argument once. A function that
+  PostgreSQL declares `STABLE` or `IMMUTABLE`, such as `now()` or
+  `current_setting()`, an aggregate and a window function are accepted in
+  such an argument. A `VOLATILE` function, such as `random()` or
+  `clock_timestamp()`, and a subquery are refused. For a function made
+  with `CREATE FUNCTION` in such an argument, what its body calls decides,
+  not its declaration: a `STABLE` function whose body calls `random()` is
+  refused, and a `VOLATILE` function whose body calls no such function is
+  accepted.
+
+A call with `DISTINCT`, `ORDER BY`, `FILTER` or `OVER` is an error with
+SQLSTATE `42809`, as in PostgreSQL, because the function is not an
+aggregate or window function.
+
+The body is checked when the function is created: a function, table or
+column that it names has to exist. The value that the body selects is cast
+to the return type, also where PostgreSQL would report that the types do
+not match. A length or scale in the return type or in the type of a
+parameter, as in `varchar(2)` or `numeric(5,1)`, has no effect, as in
+PostgreSQL.
+
+An argument is cast to the type of its parameter, also where PostgreSQL
+finds no function for the types of the arguments: `add_one(1.5)` for
+`add_one(x int)` rounds the argument, and PostgreSQL reports `42883`.
+
+A default, a `CHECK` constraint or a view that calls a function without a
+schema keeps the function that the name finds when it is created, as in
+PostgreSQL. A later change of the search path does not change it.
+
+A function is created in the schema that its name gives, or else in the
+first schema of the search path. A call without a schema finds a built-in
+function of that name first, then looks in the schemas of the search path.
+`CREATE OR REPLACE` keeps the function's oid and cannot change its return
+type or the name of a parameter. Only a superuser creates, replaces or drops
+a function. Every role may call a function, and the body runs with the
+privileges of the caller.
+
+Functions are listed in `pg_proc`. Creating a function can be rolled back.
+
+### `DROP FUNCTION` — remove a function
+
+```sql
+DROP FUNCTION [ IF EXISTS ] name [ ( [ argtype [, ...] ] ) ] [, ...]
+```
+
+Removes functions made with `CREATE FUNCTION`. With an argument list, the
+function whose parameters have those types is removed. The types are
+compared by name, without their schema. Without a list, the name has to
+belong to one function. A function that the statement names twice is
+dropped once.
+
+A built-in function of PostgreSQL, such as `lower(text)`, cannot be
+dropped: the statement fails with `2BP01`, as in PostgreSQL, also with
+`IF EXISTS`. A function that does not exist is reported before the role is
+checked, as in PostgreSQL.
+
+`DROP FUNCTION` fails with `2BP01` while a default, a `CHECK` constraint or
+a view calls the function, as in PostgreSQL. The error names each object
+that calls it. With `CASCADE`, PostgreSQL
+drops that default, constraint or view too; tursopg fails with `0A000`.
+Drop the object that calls the function first. The body of another function
+that calls the function does not keep it: as in PostgreSQL, the function is
+dropped, and a call of the other function then fails.
+
+`DROP SCHEMA` needs `CASCADE` for a schema that has functions. It fails with
+`0A000` while an object of another schema calls one of them.
 
 ### `CREATE ROLE` — create a role
 

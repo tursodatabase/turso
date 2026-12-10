@@ -46,6 +46,7 @@ use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table
 use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
+use crate::translate::stored_names::StoredNames;
 use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
 use crate::types::Conversion;
 use crate::util::{
@@ -690,7 +691,9 @@ fn validate(
             let col_i = &columns[i];
             for constraint in &col_i.constraints {
                 match &constraint.constraint {
-                    ast::ColumnConstraint::Default(expr) => validate_default_expr(expr, col_i)?,
+                    ast::ColumnConstraint::Default(expr) => {
+                        validate_default_expr(expr, col_i)?;
+                    }
                     ast::ColumnConstraint::Collate { collation_name } => {
                         let collation = resolver.resolve_collation(collation_name.as_str())?;
                         if collation.is_custom() {
@@ -1566,7 +1569,7 @@ pub fn translate_create_table(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
-    bound_sequence_names: bool,
+    stored_names: StoredNames,
 ) -> Result<()> {
     // For CTAS, extract the SELECT, determine column info, and convert to a
     // regular ColumnsAndConstraints body + separate SELECT for data insertion.
@@ -1864,7 +1867,7 @@ pub fn translate_create_table(
         .collect();
     let text = if let Some(ref info) = ctas_info {
         TableText::FromSelect(&info.schema_sql)
-    } else if bound_sequence_names {
+    } else if stored_names == StoredNames::Bound {
         TableText::Rewritten
     } else {
         TableText::Statement(input)
@@ -3061,6 +3064,14 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                 if filter_over.over_clause.is_some() {
                     bail_parse_error!("window functions prohibited in {kind} expressions");
                 }
+                // An SQL function could cast to the type, and the cast would
+                // then inline the function again, without end. A domain or
+                // type also keeps values that the function computed.
+                resolver.refuse_sql_function_call(
+                    name.as_str(),
+                    args.len(),
+                    &format!("{kind} expressions"),
+                )?;
                 if let Some(func) = resolver.resolve_function(name.as_str(), args.len())? {
                     if func.is_aggregate() {
                         bail_parse_error!(

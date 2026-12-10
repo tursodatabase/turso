@@ -65,6 +65,7 @@ pub use builtin_catalog::{
 pub use float_out::{float4_text, float8_text, float_numeric_text, printf_g};
 pub use generated::*;
 pub use pinned::PinRule;
+pub use text_out::push_array;
 
 /// The oid of the schema pg_catalog in `pg_namespace`.
 pub const PG_CATALOG_NAMESPACE: Oid = 11;

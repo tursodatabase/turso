@@ -96,7 +96,7 @@ pub mod vtab;
 
 #[cfg(any(feature = "fuzz", feature = "bench"))]
 pub use function::MathFunc;
-pub use function::{ExternalFunc, Func, ScalarFunc};
+pub use function::{Deterministic, ExternalFunc, Func, ScalarFunc};
 /// The ENCODE of the built-in date and time types, also used by the PostgreSQL
 /// frontend to check input in `pg_input_is_valid`.
 /// The printf engine backing the SQL printf()/format() functions, also used
@@ -151,12 +151,13 @@ pub(crate) use database::{DatabaseCatalog, InitState};
 pub(crate) use database::{DatabaseKey, RegistryEntry, DATABASE_MANAGER};
 pub use dialect::{
     AccessStatement, AddColumn, AddConstraint, AlterColumn, AutomaticIndex, Catalog, CatalogApply,
-    CatalogCmd, CmdContext, CmdOrigin, CreateIndex, CreateMaterializedView, CreateSchema,
-    CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView, CreateVirtualTable,
-    Dependent, DependentObject, Dialect, DialectChecks, DialectTyping, DropColumn, DropIndex,
-    DropSchema, DropSequence, DropTable, DropTrigger, DropType, DropView, EnumLabelChange,
-    NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
-    RewrittenView, SqliteCatalog, StatementTimes, TableText, TempTriggerOfRenamedTable,
+    CatalogCmd, CmdContext, CmdOrigin, CreateFunction, CreateIndex, CreateMaterializedView,
+    CreateSchema, CreateSequence, CreateTable, CreateTrigger, CreateType, CreateView,
+    CreateVirtualTable, Dependent, DependentObject, Dialect, DialectChecks, DialectTyping,
+    DropColumn, DropFunction, DropIndex, DropSchema, DropSequence, DropTable, DropTrigger,
+    DropType, DropView, EnumLabelChange, FunctionScope, NewOwner, OwnerColumn, RelationName,
+    RenameColumn, RenameTable, RewrittenTrigger, RewrittenView, SqlFunction, SqliteCatalog,
+    StatementTimes, TableText, TempTriggerOfRenamedTable,
 };
 pub use error::{
     io_error, AggregateClause, CompletionError, ConstraintKind, ConstraintViolation, DialectError,
@@ -224,7 +225,10 @@ pub use types::array_text::{
     read_text_array_of_texts, text_array_literal, ArrayTextError,
 };
 pub use types::{IOResult, Value, ValueBlob, ValueRef};
-pub use util::{database_path_from_uri, rewrite_select_expressions, IOExt};
+pub use util::{
+    database_path_from_uri, rewrite_select_expressions, walk_schema_expressions, IOExt,
+    SchemaExprOwner,
+};
 pub use vdbe::array::{array_contains_all, array_leaves, array_values_from_any};
 pub use vdbe::array_value::ArrayValue;
 pub use vdbe::builder::{CursorType, ProgramBuilder};

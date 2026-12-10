@@ -29,6 +29,19 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn is_constant_that_cannot_fail(&self, _expr: &ast::Expr) -> bool {
+        false
+    }
+
+    fn resolve_sql_function(
+        &self,
+        _scope: &crate::dialect::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> crate::Result<Option<crate::dialect::SqlFunction>> {
+        Ok(None)
+    }
+
     fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
         false
     }

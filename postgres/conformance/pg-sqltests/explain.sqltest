@@ -263,3 +263,33 @@ test explain-select-seeks-index-with-subquery-of-policy {
 expect {
     1|0|0|SEARCH explain_policy_subquery_docs USING COVERING INDEX explain_policy_subquery_docs_owner (owner=?)
 }
+
+# The body of an SQL function takes the place of the call, so the planner
+# seeks the index with the value that the body computes.
+test explain-select-seeks-index-with-a-call-of-a-sql-function {
+    CREATE TABLE explain_function_notes (id int primary key, tenant text, body text);
+    CREATE INDEX explain_function_notes_tenant ON explain_function_notes (tenant);
+    CREATE FUNCTION current_tenant() RETURNS text LANGUAGE sql STABLE
+        AS $$ SELECT nullif(current_setting('app.tenant', true), '') $$;
+    EXPLAIN SELECT * FROM explain_function_notes WHERE tenant = current_tenant();
+}
+expect {
+    1|0|0|SEARCH explain_function_notes USING INDEX explain_function_notes_tenant (tenant=?)
+}
+
+# A policy that calls an SQL function also lets the planner seek the index.
+test explain-select-seeks-index-of-policy-that-calls-a-sql-function {
+    CREATE ROLE explain_function_policy_role;
+    CREATE TABLE explain_function_policy_docs (id int primary key, owner text);
+    CREATE INDEX explain_function_policy_docs_owner ON explain_function_policy_docs (owner);
+    CREATE FUNCTION current_owner() RETURNS text LANGUAGE sql STABLE
+        AS $$ SELECT nullif(current_setting('app.owner', true), '') $$;
+    ALTER TABLE explain_function_policy_docs ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY own ON explain_function_policy_docs USING (owner = current_owner());
+    GRANT SELECT ON explain_function_policy_docs TO explain_function_policy_role;
+    SET ROLE explain_function_policy_role;
+    EXPLAIN SELECT id FROM explain_function_policy_docs;
+}
+expect {
+    1|0|0|SEARCH explain_function_policy_docs USING COVERING INDEX explain_function_policy_docs_owner (owner=?)
+}

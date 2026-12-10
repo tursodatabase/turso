@@ -55,6 +55,11 @@ pub struct TranslateResult {
     /// prepare a statement again from its text, and a new translation can
     /// choose another name. So the text must name the constraint.
     pub chosen_constraint_name: Option<(usize, String)>,
+    /// The name and number of arguments of each call that the statement
+    /// writes with the schema pg_catalog. The translation drops that
+    /// schema, so a frontend that knows functions of other schemas checks
+    /// these calls.
+    pub catalog_qualified_calls: Vec<(String, usize)>,
 }
 
 /// The sequence of a serial column of a CREATE TABLE statement.
@@ -110,6 +115,8 @@ pub struct PostgreSQLTranslator {
     translating_table_definition: std::cell::Cell<bool>,
     /// `TranslateResult::chosen_constraint_name` of the translation.
     chosen_constraint_name: std::cell::RefCell<Option<(usize, String)>>,
+    /// `TranslateResult::catalog_qualified_calls` of the translation.
+    catalog_qualified_calls: std::cell::RefCell<Vec<(String, usize)>>,
     /// None when nothing is known about the schema, as in tests.
     relation_name_is_taken: Option<RelationNameCheck>,
     /// None when nothing is known about the functions, as when a table
@@ -373,6 +380,7 @@ impl PostgreSQLTranslator {
             postreqs: vec![],
             serial_sequences: vec![],
             chosen_constraint_name: self.chosen_constraint_name.take(),
+            catalog_qualified_calls: self.catalog_qualified_calls.take(),
         })
     }
 
@@ -911,6 +919,7 @@ impl PostgreSQLTranslator {
             postreqs,
             serial_sequences,
             chosen_constraint_name: None,
+            catalog_qualified_calls: self.catalog_qualified_calls.take(),
         })
     }
 
@@ -3435,7 +3444,11 @@ impl PostgreSQLTranslator {
             }
         };
 
+        // A function that a user defines returns one value, so none can be
+        // in the FROM clause, and the functions of tursopg are in no schema.
+        object_name(&func_call.funcname, is_pg_catalog, "function")?;
         let func_name = function_name(&func_call.funcname)?;
+        self.note_catalog_qualified_call(func_call);
         let func_name = func_name.as_str();
         if func_call.func_variadic
             || func_call.agg_star
@@ -4650,6 +4663,46 @@ impl PostgreSQLTranslator {
         }
     }
 
+    /// Whether `expr` is a number or a boolean as [Self::translate_const]
+    /// writes it, with or without a sign. The text of such a constant gives
+    /// its value, so the expression cannot fail. A cast that a user writes,
+    /// such as `'1.5'::numeric`, is the same expression. A cast of other
+    /// text, such as `'abc'::numeric` or `date '2020-01-01'`, is not such a
+    /// constant: only the type knows if it accepts the text.
+    pub fn is_constant_that_cannot_fail(expr: &ast::Expr) -> bool {
+        let is_number = |expr: &ast::Expr| match expr {
+            ast::Expr::Literal(ast::Literal::Numeric(_)) => true,
+            ast::Expr::Cast {
+                expr,
+                type_name: Some(type_name),
+            } if type_name.name == "numeric"
+                && type_name.size.is_none()
+                && type_name.array_dimensions == 0 =>
+            {
+                matches!(&**expr, ast::Expr::Literal(ast::Literal::String(quoted))
+                    if is_decimal_number(quoted.trim_matches('\'')))
+            }
+            _ => false,
+        };
+        match expr {
+            ast::Expr::Unary(
+                ast::UnaryOperator::Positive | ast::UnaryOperator::Negative,
+                operand,
+            ) => is_number(operand),
+            ast::Expr::Cast {
+                expr,
+                type_name: Some(type_name),
+            } if type_name.name == "boolean"
+                && type_name.size.is_none()
+                && type_name.array_dimensions == 0 =>
+            {
+                matches!(&**expr, ast::Expr::Literal(ast::Literal::Numeric(value))
+                    if value == "0" || value == "1")
+            }
+            _ => is_number(expr),
+        }
+    }
+
     fn translate_a_expr(
         &self,
         a_expr: &pg_query::protobuf::AExpr,
@@ -5279,11 +5332,79 @@ impl PostgreSQLTranslator {
         })
     }
 
+    /// The expression that a call of a function with the body `source`
+    /// computes: the one expression the body selects, cast to `return_type`.
+    fn translate_function_body(
+        &self,
+        source: &str,
+        return_type: &pg_query::protobuf::TypeName,
+    ) -> Result<ast::Expr, ParseError> {
+        use pg_query::protobuf::node::Node;
+        use pg_query::protobuf::SetOperation;
+
+        let unsupported = || {
+            ParseError::not_supported("a function body that is not one SELECT of one expression")
+        };
+        let parse_result = crate::parse(source)?;
+        let [statement] = parse_result.protobuf.stmts.as_slice() else {
+            return Err(unsupported());
+        };
+        let Some(Node::SelectStmt(select)) = statement.stmt.as_ref().and_then(|s| s.node.as_ref())
+        else {
+            return Err(unsupported());
+        };
+        let has_other_clauses = !select.from_clause.is_empty()
+            || select.where_clause.is_some()
+            || !select.group_clause.is_empty()
+            || select.having_clause.is_some()
+            || !select.window_clause.is_empty()
+            || !select.distinct_clause.is_empty()
+            || !select.values_lists.is_empty()
+            || !select.sort_clause.is_empty()
+            || select.limit_count.is_some()
+            || select.limit_offset.is_some()
+            || !select.locking_clause.is_empty()
+            || select.with_clause.is_some()
+            || select.into_clause.is_some()
+            || select.op() != SetOperation::SetopNone;
+        if has_other_clauses {
+            return Err(unsupported());
+        }
+        let [target] = select.target_list.as_slice() else {
+            return Err(unsupported());
+        };
+        if is_bare_star(target) {
+            return Err(unsupported());
+        }
+        let Some(Node::ResTarget(target)) = &target.node else {
+            return Err(unsupported());
+        };
+        let value = target.val.as_deref().ok_or_else(unsupported)?;
+        // A body that already ends in a cast to the return type needs no
+        // second one.
+        let is_cast_to_return_type = matches!(
+            &value.node,
+            Some(Node::TypeCast(cast)) if cast.type_name.as_ref() == Some(return_type)
+        );
+        if is_cast_to_return_type {
+            return self.translate_expr(value);
+        }
+        // FIXME(pg-catalog): The body is cast to the return type with an explicit cast, so a body of another type is accepted: `RETURNS int AS 'SELECT ''abc''::text'` is created, and a call fails when the text is not a number. PostgreSQL's check_sql_fn_retval accepts the body only when its type is the return type or has an implicit or assignment cast to it (pg_cast.castcontext 'i' or 'a'), and fails with 42P13 "return type mismatch" otherwise; there is no such cast from text to integer. An expression tree that carries PostgreSQL types, with the casts of pg_cast, replaces the explicit cast.
+        self.translate_expr(&pg_query::protobuf::Node {
+            node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+                arg: Some(Box::new(value.clone())),
+                type_name: Some(return_type.clone()),
+                location: -1,
+            }))),
+        })
+    }
+
     fn translate_func_call(
         &self,
         func_call: &pg_query::protobuf::FuncCall,
     ) -> Result<ast::Expr, ParseError> {
         let func_name = function_name(&func_call.funcname)?;
+        self.note_catalog_qualified_call(func_call);
         if self
             .is_internal_function
             .as_ref()
@@ -5534,6 +5655,29 @@ impl PostgreSQLTranslator {
             filter_over,
             schema_expr: Default::default(),
         })
+    }
+
+    /// Records `call` for [`TranslateResult::catalog_qualified_calls`] when
+    /// its name is written with the schema pg_catalog.
+    // FIXME(pg-search-path): A function call of the translated statement names
+    // no schema when the statement names pg_catalog, so it finds a function of
+    // the search path too. Keeping the schema in the call, for the lookup to
+    // search only pg_catalog, would replace this list.
+    fn note_catalog_qualified_call(&self, call: &pg_query::protobuf::FuncCall) {
+        use pg_query::protobuf::node::Node;
+
+        let [schema, name] = call.funcname.as_slice() else {
+            return;
+        };
+        let (Some(Node::String(schema)), Some(Node::String(name))) = (&schema.node, &name.node)
+        else {
+            return;
+        };
+        if is_pg_catalog(&schema.sval) {
+            self.catalog_qualified_calls
+                .borrow_mut()
+                .push((name.sval.clone(), call.args.len()));
+        }
     }
 
     /// Translate the WINDOW clause (named window definitions) from a SELECT statement.
@@ -8735,6 +8879,25 @@ fn numeric_literal_exceeds_int8(literal: &str) -> bool {
     magnitude > limit
 }
 
+/// Whether `text` is digits with at most one decimal point, with or
+/// without a sign before them, and then at most an exponent of three
+/// digits. The type numeric accepts each such number: its largest value has
+/// more than 100000 digits. The PostgreSQL parser puts the minus sign of a
+/// negative number into the text of the constant.
+fn is_decimal_number(text: &str) -> bool {
+    let text = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (text, None),
+    };
+    let digits = mantissa.replacen('.', "", 1);
+    let exponent_fits = exponent.is_none_or(|exponent| {
+        let digits = exponent.strip_prefix(['+', '-']).unwrap_or(exponent);
+        (1..=3).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit()) && exponent_fits
+}
+
 /// Writes a hex (`0x`), octal (`0o`) or binary (`0b`) integer literal in
 /// decimal digits. Turso's numeric literal parser reads only decimal and hex
 /// text, and reads hex the SQLite way, so a value above i64 wraps around.
@@ -10654,6 +10817,7 @@ fn catalog_oid(catalog: &ast::Expr) -> ast::Expr {
         when_then_pairs: [
             ("pg_class", PG_CLASS_OID),
             ("pg_namespace", PG_NAMESPACE_OID),
+            ("pg_proc", PG_PROC_OID),
         ]
         .iter()
         .map(|(name, oid)| {
@@ -10676,6 +10840,10 @@ pub const PG_CLASS_OID: i64 = 1259;
 /// PostgreSQL's oid of `pg_namespace`, the `classoid` of a comment on a
 /// schema.
 pub const PG_NAMESPACE_OID: i64 = 2615;
+
+/// PostgreSQL's oid of `pg_proc`, the `classoid` of a comment on a
+/// function.
+pub const PG_PROC_OID: i64 = 1255;
 
 /// A COMMENT ON statement.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -10701,6 +10869,7 @@ pub enum PgCommentObject {
         column: String,
     },
     Schema(String),
+    Function(PgFunctionTarget),
     /// A kind of object whose comments are not stored, named as the
     /// statement names it, such as `TYPE`.
     Unsupported(&'static str),
@@ -10754,6 +10923,17 @@ pub fn try_extract_comment_on(parse_result: &ParseResult) -> Option<PgCommentOnS
             }
         }
         (None, Some(ObjectType::ObjectSchema), [schema]) => PgCommentObject::Schema(schema.clone()),
+        (None, Some(ObjectType::ObjectFunction), [_] | [_, _]) => {
+            let Some(pg_query::NodeEnum::ObjectWithArgs(function)) =
+                comment.object.as_ref().and_then(|node| node.node.as_ref())
+            else {
+                return None;
+            };
+            match function_target(function) {
+                Ok(target) => PgCommentObject::Function(target),
+                Err(_) => PgCommentObject::Unsupported("FUNCTION"),
+            }
+        }
         _ => PgCommentObject::Unsupported(match object_type {
             Some(ObjectType::ObjectType) => "TYPE",
             Some(ObjectType::ObjectDomain) => "DOMAIN",
@@ -10965,6 +11145,8 @@ pub enum FrontendStmt {
     CreateSchema(PgCreateSchemaStmt),
     DropSchema(PgDropSchemaStmt),
     DropRelations(PgDropRelationsStmt),
+    CreateFunction(Box<PgCreateFunctionStmt>),
+    DropFunction(PgDropFunctionStmt),
     RefreshMatview(PgRefreshMatviewStmt),
     CommentOn(PgCommentOnStmt),
     Grant(PgGrantStmt),
@@ -10980,10 +11162,8 @@ pub fn frontend_stmt(
     sql: &str,
     parse_result: &ParseResult,
 ) -> Result<Option<FrontendStmt>, ParseError> {
-    if let Some(NodeRef::CreateFunctionStmt(stmt)) =
-        parse_result.protobuf.nodes().first().map(|(node, ..)| node)
-    {
-        return Err(crate::create_function::reject_create_function(sql, stmt));
+    if let Some(stmt) = try_extract_create_function(sql, parse_result)? {
+        return Ok(Some(FrontendStmt::CreateFunction(Box::new(stmt))));
     }
     if let Some(stmt) = crate::prepared::try_extract_prepare(parse_result)? {
         return Ok(Some(FrontendStmt::Prepare(stmt)));
@@ -11012,6 +11192,9 @@ pub fn frontend_stmt(
     if let Some(stmt) = try_extract_drop_schema(parse_result) {
         return Ok(Some(FrontendStmt::DropSchema(stmt)));
     }
+    if let Some(stmt) = try_extract_drop_function(parse_result)? {
+        return Ok(Some(FrontendStmt::DropFunction(stmt)));
+    }
     if let Some(stmt) = try_extract_drop_relations(parse_result) {
         return Ok(Some(FrontendStmt::DropRelations(stmt)));
     }
@@ -11031,6 +11214,394 @@ pub fn frontend_stmt(
         return Ok(Some(FrontendStmt::CopyTo(stmt)));
     }
     Ok(None)
+}
+
+/// A CREATE FUNCTION statement for a function written in SQL.
+#[derive(Debug, Clone)]
+pub struct PgCreateFunctionStmt {
+    /// The schema the statement names, None when it names none.
+    pub schema: Option<String>,
+    pub name: String,
+    pub or_replace: bool,
+    pub definition: SqlFunctionDefinition,
+    /// The statement's own text, which is what the frontend stores.
+    pub sql: String,
+}
+
+/// What a `CREATE FUNCTION ... LANGUAGE sql` statement defines, apart from
+/// the function's name.
+#[derive(Debug, Clone)]
+pub struct SqlFunctionDefinition {
+    pub parameters: Vec<SqlFunctionParameter>,
+    /// The return type as PostgreSQL names it, such as `uuid` or `int4`.
+    pub return_type: String,
+    pub volatility: FunctionVolatility,
+    /// The body as written, PostgreSQL's `pg_proc.prosrc`.
+    pub source: String,
+    /// The expression that the body selects, cast to the return type. A
+    /// parameter is in it as written: `$1` as a variable, a name as a column.
+    pub body: ast::Expr,
+    pub hints: FunctionPlannerHints,
+    /// The name and number of arguments of each call that the body writes
+    /// with the schema pg_catalog, as
+    /// [`TranslateResult::catalog_qualified_calls`] has them for a
+    /// statement.
+    pub catalog_qualified_calls: Vec<(String, usize)>,
+}
+
+/// What CREATE FUNCTION says about how the planner may treat a function.
+/// tursopg inlines the function where it is called, so these only show in
+/// `pg_proc`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionPlannerHints {
+    /// STRICT, which tursopg allows only for a function without parameters.
+    pub strict: bool,
+    pub leakproof: bool,
+    /// The letter of `pg_proc.proparallel`: `s`afe, `r`estricted or `u`nsafe.
+    pub parallel: char,
+    pub cost: f64,
+}
+
+impl Default for FunctionPlannerHints {
+    /// PostgreSQL's defaults for a function in the SQL language.
+    fn default() -> Self {
+        Self {
+            strict: false,
+            leakproof: false,
+            parallel: 'u',
+            cost: 100.0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SqlFunctionParameter {
+    pub name: Option<String>,
+    /// The type as PostgreSQL names it, such as `text` or `int4`.
+    pub type_name: String,
+    /// What the body reads for the parameter: the argument, which is the
+    /// variable with the parameter's number in this expression, cast to the
+    /// parameter's type.
+    pub value: ast::Expr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FunctionVolatility {
+    Immutable,
+    Stable,
+    Volatile,
+}
+
+impl FunctionVolatility {
+    /// The letter of `pg_proc.provolatile`.
+    pub fn letter(self) -> &'static str {
+        match self {
+            Self::Immutable => "i",
+            Self::Stable => "s",
+            Self::Volatile => "v",
+        }
+    }
+}
+
+/// The CREATE FUNCTION statement of `parse_result`, whose text is `sql`, or
+/// None if the statement is another kind. Errors for a function that
+/// tursopg cannot define: only a function in the SQL language, whose body
+/// is one SELECT of one expression without FROM, can be inlined where it is
+/// called.
+pub fn try_extract_create_function(
+    sql: &str,
+    parse_result: &ParseResult,
+) -> Result<Option<PgCreateFunctionStmt>, ParseError> {
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
+        return Ok(None);
+    };
+    crate::create_function::check_create_function(create)?;
+    let (schema, name) = match extract_key_columns(&create.funcname)?.as_slice() {
+        [name] => (None, name.clone()),
+        [schema, name] => (Some(schema.clone()), name.clone()),
+        names => unreachable!("check_create_function rejects the function name {names:?}"),
+    };
+    // A call names a function of a schema by the schema and the function in
+    // one name, so a dot in either would read as another schema and
+    // function. Function names are looked up without regard to case. The
+    // schema of a function is looked up by its name as written, where the
+    // schema of a table is found without regard to case, so a schema name
+    // with an uppercase letter would not be found.
+    if name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+        || schema
+            .as_deref()
+            .is_some_and(|schema| schema.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR))
+    {
+        return Err(ParseError::not_supported(
+            "a dot in the function or schema name of CREATE FUNCTION",
+        ));
+    }
+    if schema
+        .iter()
+        .chain([&name])
+        .any(|name| name.bytes().any(|b| b.is_ascii_uppercase()))
+    {
+        return Err(ParseError::not_supported(
+            "an uppercase letter in the function or schema name of CREATE FUNCTION",
+        ));
+    }
+    let definition = sql_function_definition(create)?;
+    Ok(Some(PgCreateFunctionStmt {
+        schema,
+        name,
+        or_replace: create.replace,
+        definition,
+        sql: sql.trim().trim_end_matches(';').trim_end().to_string(),
+    }))
+}
+
+/// The name of the function that the CREATE FUNCTION statement text `sql`
+/// defines, without its schema, and what the statement defines. The
+/// frontend stores the statement's text and reads the definition back from
+/// it.
+pub fn parse_sql_function_definition(
+    sql: &str,
+) -> Result<(String, SqlFunctionDefinition), ParseError> {
+    let parse_result = crate::parse(sql)?;
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::CreateFunctionStmt(create), ..)) = nodes.first() else {
+        return Err(ParseError::internal_error(
+            "not a CREATE FUNCTION statement",
+        ));
+    };
+    let name = extract_key_columns(&create.funcname)?
+        .pop()
+        .ok_or_else(|| ParseError::internal_error("a function without a name"))?;
+    Ok((name, sql_function_definition(create)?))
+}
+
+/// What `create` defines. Gives an internal error for a part of the
+/// statement that it cannot read. For the statement of a user,
+/// [`crate::create_function::check_create_function`] reports such a part
+/// first, with the error of PostgreSQL.
+fn sql_function_definition(
+    create: &pg_query::protobuf::CreateFunctionStmt,
+) -> Result<SqlFunctionDefinition, ParseError> {
+    use pg_query::protobuf::node::Node;
+
+    let parameters = create
+        .parameters
+        .iter()
+        .zip(1..)
+        .map(|(parameter, number)| match &parameter.node {
+            Some(Node::FunctionParameter(parameter)) => sql_function_parameter(parameter, number),
+            _ => Err(ParseError::internal_error("expected a function parameter")),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let return_type = create
+        .return_type
+        .as_ref()
+        .ok_or_else(|| ParseError::internal_error("a function without RETURNS"))?;
+    // PostgreSQL ignores a type modifier of the return type, as it does for
+    // a parameter: a function that returns varchar(2) can return a longer
+    // text, and one that returns numeric(5,1) does not round its result.
+    let return_type = &pg_query::protobuf::TypeName {
+        typmods: Vec::new(),
+        ..return_type.clone()
+    };
+    let return_type_name = written_type_name(return_type)?;
+    let mut source = None;
+    let mut volatility = FunctionVolatility::Volatile;
+    let mut hints = FunctionPlannerHints::default();
+    for option in &create.options {
+        let Some(Node::DefElem(option)) = &option.node else {
+            continue;
+        };
+        match option.defname.as_str() {
+            "as" => source = Some(function_source(option)?),
+            "volatility" => {
+                volatility = match def_elem_string_val(option).as_deref() {
+                    Some("immutable") => FunctionVolatility::Immutable,
+                    Some("stable") => FunctionVolatility::Stable,
+                    _ => FunctionVolatility::Volatile,
+                }
+            }
+            "strict" => hints.strict = extract_def_elem_bool(option),
+            "leakproof" => hints.leakproof = extract_def_elem_bool(option),
+            "parallel" => {
+                hints.parallel = match def_elem_string_val(option).as_deref() {
+                    Some("safe") => 's',
+                    Some("restricted") => 'r',
+                    _ => 'u',
+                }
+            }
+            "cost" => {
+                hints.cost = match option.arg.as_ref().and_then(|arg| arg.node.as_ref()) {
+                    Some(Node::Integer(integer)) => f64::from(integer.ival),
+                    Some(Node::Float(float)) => float.fval.parse().map_err(|_| {
+                        ParseError::sqlstate(
+                            SQLSTATE_FEATURE_NOT_SUPPORTED,
+                            format!("invalid number: {}", float.fval),
+                        )
+                    })?,
+                    _ => return Err(ParseError::internal_error("COST requires a number")),
+                }
+            }
+            _ => {}
+        }
+    }
+    let source = source.ok_or_else(|| ParseError::internal_error("a function without a body"))?;
+    let translator = PostgreSQLTranslator::new();
+    let body = translator.translate_function_body(&source, return_type)?;
+    Ok(SqlFunctionDefinition {
+        parameters,
+        return_type: return_type_name,
+        volatility,
+        source,
+        body,
+        hints,
+        catalog_qualified_calls: translator.catalog_qualified_calls.take(),
+    })
+}
+
+// FIXME(pg-catalog): The value of a parameter is its argument with an explicit cast to the type of the parameter, so a call is found by its number of arguments and takes an argument of any type that the cast converts: `add_one(1.5)` for `add_one(integer)` is 3. PostgreSQL finds a function by the types of the arguments (pg_proc.proargtypes) and converts an argument only with an implicit cast (pg_cast.castcontext 'i'), so that call fails with 42883: the cast from numeric to integer is an assignment cast. A lookup of the function in pg_proc by argument types, with the casts of pg_cast, replaces the explicit cast.
+fn sql_function_parameter(
+    parameter: &pg_query::protobuf::FunctionParameter,
+    number: i32,
+) -> Result<SqlFunctionParameter, ParseError> {
+    use pg_query::protobuf::node::Node;
+
+    let type_name = parameter
+        .arg_type
+        .as_ref()
+        .ok_or_else(|| ParseError::internal_error("function parameter has no type"))?;
+    let type_name_text = written_type_name(type_name)?;
+    let argument = pg_query::protobuf::Node {
+        node: Some(Node::ParamRef(pg_query::protobuf::ParamRef {
+            number,
+            location: -1,
+        })),
+    };
+    // PostgreSQL ignores a type modifier of a parameter: an argument for a
+    // varchar(3) parameter is not cut to three characters.
+    let cast_type = pg_query::protobuf::TypeName {
+        typmods: Vec::new(),
+        ..type_name.clone()
+    };
+    let value = PostgreSQLTranslator::new().translate_expr(&pg_query::protobuf::Node {
+        node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
+            arg: Some(Box::new(argument)),
+            type_name: Some(cast_type),
+            location: -1,
+        }))),
+    })?;
+    Ok(SqlFunctionParameter {
+        name: (!parameter.name.is_empty()).then(|| parameter.name.clone()),
+        type_name: type_name_text,
+        value,
+    })
+}
+
+/// The body in the AS clause of CREATE FUNCTION.
+fn function_source(option: &pg_query::protobuf::DefElem) -> Result<String, ParseError> {
+    use pg_query::protobuf::node::Node;
+
+    let Some(Node::List(list)) = option.arg.as_ref().and_then(|arg| arg.node.as_ref()) else {
+        return Err(ParseError::internal_error("function body is not text"));
+    };
+    match list.items.as_slice() {
+        [pg_query::protobuf::Node {
+            node: Some(Node::String(source)),
+        }] => Ok(source.sval.clone()),
+        _ => Err(ParseError::not_supported("a function in an object file")),
+    }
+}
+
+/// A DROP FUNCTION statement.
+#[derive(Debug, Clone)]
+pub struct PgDropFunctionStmt {
+    pub functions: Vec<PgFunctionTarget>,
+    pub if_exists: bool,
+    pub cascade: bool,
+}
+
+/// A function that DROP FUNCTION or COMMENT ON FUNCTION names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgFunctionTarget {
+    /// The schema the statement names, None when it names none.
+    pub schema: Option<String>,
+    pub name: String,
+    /// The types of the arguments the statement lists, as it names them,
+    /// None when it has no list, as in `DROP FUNCTION f`.
+    pub argument_types: Option<Vec<String>>,
+}
+
+/// Extracts a DROP FUNCTION statement.
+pub fn try_extract_drop_function(
+    parse_result: &ParseResult,
+) -> Result<Option<PgDropFunctionStmt>, ParseError> {
+    use pg_query::protobuf::node::Node;
+    use pg_query::protobuf::ObjectType;
+
+    let nodes = parse_result.protobuf.nodes();
+    let Some((NodeRef::DropStmt(drop), ..)) = nodes.first() else {
+        return Ok(None);
+    };
+    if ObjectType::try_from(drop.remove_type) != Ok(ObjectType::ObjectFunction) {
+        return Ok(None);
+    }
+    let functions = drop
+        .objects
+        .iter()
+        .map(|object| {
+            let Some(Node::ObjectWithArgs(function)) = &object.node else {
+                return Err(ParseError::internal_error("expected a function name"));
+            };
+            function_target(function)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(PgDropFunctionStmt {
+        functions,
+        if_exists: drop.missing_ok,
+        cascade: drop.behavior == pg_query::protobuf::DropBehavior::DropCascade as i32,
+    }))
+}
+
+/// The function that `function` names in DROP FUNCTION or COMMENT ON
+/// FUNCTION.
+fn function_target(
+    function: &pg_query::protobuf::ObjectWithArgs,
+) -> Result<PgFunctionTarget, ParseError> {
+    use pg_query::protobuf::node::Node;
+
+    let (schema, name) = match extract_key_columns(&function.objname)?.as_slice() {
+        [name] => (None, name.clone()),
+        [schema, name] => (Some(schema.clone()), name.clone()),
+        _ => return Err(ParseError::not_supported("a function name with a database")),
+    };
+    let argument_types = if function.args_unspecified {
+        None
+    } else {
+        Some(
+            function
+                .objargs
+                .iter()
+                .map(|argument| match &argument.node {
+                    Some(Node::TypeName(type_name)) => written_type_name(type_name),
+                    _ => Err(ParseError::internal_error("expected a type name")),
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        )
+    };
+    Ok(PgFunctionTarget {
+        schema,
+        name,
+        argument_types,
+    })
+}
+
+/// The name of the type `type_name` of a function's signature as the
+/// statement wrote it, with a `[]` for each array dimension.
+fn written_type_name(type_name: &pg_query::protobuf::TypeName) -> Result<String, ParseError> {
+    Ok(PostgreSQLTranslator::new()
+        .read_type_name(type_name)?
+        .sql_name())
 }
 
 fn copy_string_option(def: &pg_query::protobuf::DefElem) -> Result<String, ParseError> {
@@ -11885,15 +12456,21 @@ fn no_such_function(name: &str) -> ParseError {
     )
 }
 
-/// The name of a function call, in the FROM clause or in an expression.
+/// The name of a function call, in the FROM clause or in an expression. A
+/// function of a schema other than the catalog is one that a user defined,
+/// and is named `schema.function`, which is how the frontend looks it up.
 fn function_name(names: &[pg_query::protobuf::Node]) -> Result<String, ParseError> {
     if let [schema, name] = extract_key_columns(names)?.as_slice() {
-        if schema == "auth" {
+        if !is_pg_catalog(schema) {
             let qualified_name = qualified_function_name(schema, name);
-            return match name.as_str() {
-                "uid" | "email" | "jwt" => Ok(qualified_name),
-                _ => Err(no_such_function(&qualified_name)),
-            };
+            // CREATE FUNCTION refuses a name with a dot, which would read
+            // as another schema and function.
+            if schema.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+                || name.contains(QUALIFIED_FUNCTION_NAME_SEPARATOR)
+            {
+                return Err(no_such_function(&qualified_name));
+            }
+            return Ok(qualified_name);
         }
     }
     let name = object_name(names, is_pg_catalog, "function")?;
@@ -11920,7 +12497,7 @@ const QUALIFIED_FUNCTION_NAME_SEPARATOR: char = '.';
 
 /// The name that a call of function `name` of schema `schema` has in the
 /// translated statement.
-fn qualified_function_name(schema: &str, name: &str) -> String {
+pub fn qualified_function_name(schema: &str, name: &str) -> String {
     format!("{schema}{QUALIFIED_FUNCTION_NAME_SEPARATOR}{name}")
 }
 
@@ -11981,6 +12558,8 @@ mod tests {
                 FrontendStmt::CreateSchema(_) => "create schema",
                 FrontendStmt::DropSchema(_) => "drop schema",
                 FrontendStmt::DropRelations(_) => "drop relations",
+                FrontendStmt::CreateFunction(_) => "create function",
+                FrontendStmt::DropFunction(_) => "drop function",
                 FrontendStmt::RefreshMatview(_) => "refresh matview",
                 FrontendStmt::CommentOn(_) => "comment on",
                 FrontendStmt::Grant(_) => "grant",
@@ -12002,6 +12581,11 @@ mod tests {
             ("DISCARD ALL", "discard all"),
             ("CREATE SCHEMA IF NOT EXISTS app", "create schema"),
             ("DROP SCHEMA app CASCADE", "drop schema"),
+            (
+                "CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1'",
+                "create function",
+            ),
+            ("DROP FUNCTION IF EXISTS app.f(int)", "drop function"),
             ("REFRESH MATERIALIZED VIEW mv", "refresh matview"),
             ("COMMENT ON TABLE t IS 'x'", "comment on"),
             ("GRANT SELECT ON t TO alice", "grant"),
@@ -14820,8 +15404,20 @@ mod tests {
                 PgCommentObject::Unsupported("TYPE"),
             ),
             (
-                "COMMENT ON FUNCTION f(int) IS 'x'",
-                PgCommentObject::Unsupported("FUNCTION"),
+                "COMMENT ON FUNCTION s.f(int) IS 'x'",
+                PgCommentObject::Function(PgFunctionTarget {
+                    schema: Some("s".to_string()),
+                    name: "f".to_string(),
+                    argument_types: Some(vec!["int4".to_string()]),
+                }),
+            ),
+            (
+                "COMMENT ON FUNCTION f IS 'x'",
+                PgCommentObject::Function(PgFunctionTarget {
+                    schema: None,
+                    name: "f".to_string(),
+                    argument_types: None,
+                }),
             ),
             (
                 "COMMENT ON ROLE r IS 'x'",
@@ -16177,8 +16773,17 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_schema_qualified_functions() {
-        assert_not_supported("SELECT myschema.f(1)", "schema-qualified function");
+    fn schema_qualified_functions_are_scalar_only() {
+        // A function of a schema is one that a user defined. The frontend
+        // looks it up by the schema and the name together.
+        let parsed = crate::parse("SELECT myschema.f(1)").unwrap();
+        let translated = PostgreSQLTranslator::new().translate(&parsed).unwrap();
+        assert!(
+            translated.to_string().contains("myschema.f"),
+            "{translated}"
+        );
+        assert_eq!(split_function_name("myschema.f"), (Some("myschema"), "f"));
+        assert_eq!(split_function_name("f"), (None, "f"));
         assert_not_supported(
             "SELECT * FROM myschema.generate_series(1, 3)",
             "schema-qualified function",
