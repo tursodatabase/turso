@@ -7519,6 +7519,7 @@ dependencies = [
  "criterion",
  "pg_query",
  "phf",
+ "prost 0.13.5",
  "stacker",
  "thiserror 2.0.16",
  "turso_ast",
