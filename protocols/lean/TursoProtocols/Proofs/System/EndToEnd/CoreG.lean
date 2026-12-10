@@ -26,6 +26,25 @@ theorem linked_take {p : Nat} {l : List Frame} (k : Nat) (h : linked p l) : link
   rw [← List.take_append_drop k l, linked_append] at h
   exact h.1
 
+/-- The frames of `X` are not commit frames, so they can be stale frames:
+a rollback drops them from the frames of this generation. -/
+theorem Norm.drop_x {s : Sys} {B g P X W} (h : Norm s B g P X W) (hX : ∀ x ∈ X, x.2.2 = false) :
+    Norm s B g P [] W := by
+  obtain ⟨A, J, he, hc, hk, hA, hJ, hwt⟩ := h
+  have hd : (A.drop (flat P).length).map cnt = X := by
+    rw [List.map_drop, hc, List.drop_left]
+  refine ⟨A.take (flat P).length, A.drop (flat P).length ++ J,
+    by rw [he, ← List.append_assoc, List.take_append_drop], ?_, linked_take _ hk,
+    fun f hf => hA f (List.mem_of_mem_take hf), ?_, hwt⟩
+  · rw [List.append_nil, List.map_take, hc, List.take_left]
+  · have e : (A.take (flat P).length).drop (flat P).length = [] := by simp
+    rw [e]
+    intro f hf
+    rcases List.mem_append.1 hf with hf | hf
+    · have hm : cnt f ∈ X := hd ▸ List.mem_map_of_mem hf
+      exact .inr ⟨hX _ hm, fun _ hq => by simp at hq⟩
+    · exact (hJ f hf).imp_right fun h => ⟨h.1, fun _ hq => by simp at hq⟩
+
 theorem take_write {w nf : List Frame} {a k : Nat} (ha : a ≤ w.length) (hk : k ≤ a) :
     (w.take a ++ nf ++ w.drop (a + nf.length)).take k = w.take k := by
   rw [List.append_assoc, List.take_append_of_le_length (by simp; omega), List.take_take, Nat.min_eq_left hk]

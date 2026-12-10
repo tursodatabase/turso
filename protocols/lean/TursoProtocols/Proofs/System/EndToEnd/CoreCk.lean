@@ -1495,7 +1495,7 @@ theorem G_restart {sc z} {s : Sys} {B g P} {i : Nat} {J : Job} {wl : List Frame}
     · subst hni; rw [hci] at ht; exact hG.scr n hn t ht
     · rw [hc n hni] at ht; exact hG.scr n hn t ht
   · obtain ⟨A, J', -, -, -, -, -, hwr⟩ := hG.idle hwn hsf
-    refine ⟨[], wl, rfl, by simp [flat], by simp [linked], by simp, fun x hx => (hwal x hx).2, ?_⟩
+    refine ⟨[], wl, rfl, by simp [flat], by simp [linked], by simp, fun x hx => .inl (hwal x hx).2, ?_⟩
     simp only [List.append_nil] at hwr ⊢
     exact hwr
   · intro n hn _
