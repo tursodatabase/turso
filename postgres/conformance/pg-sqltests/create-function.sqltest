@@ -83,7 +83,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a PL/pgSQL function that does not return trigger is not supported
 }
 
 @compat-gap "syntax:create-function"
@@ -173,6 +173,15 @@ test sql-function-with-two-as-items {
 @sqlstate 42P13
 expect error {
     only one AS item needed for language "sql"
+}
+
+# Only a function in C has a second AS item, the symbol of its code.
+test plpgsql-function-with-two-as-items {
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'garbage', 'begin return new; end';
+}
+@sqlstate 42P13
+expect error {
+    only one AS item needed for language "plpgsql"
 }
 
 test function-body-with-syntax-error {

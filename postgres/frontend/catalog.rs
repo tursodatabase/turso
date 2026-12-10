@@ -2484,7 +2484,7 @@ fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
                 Value::build_text(row.proname.into_owned()),              // proname
                 oid(row.pronamespace),                                    // pronamespace
                 Value::from_i64(role_oid(function.owner)),                // proowner
-                oid(crate::type_catalog::SQL_LANGUAGE_OID),               // prolang
+                oid(definition.language()),                               // prolang
                 Value::from_f64(definition.hints.cost),                   // procost
                 Value::from_f64(0.0),                                     // prorows
                 oid(row.provariadic),                                     // provariadic
