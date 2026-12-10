@@ -293,6 +293,54 @@ fn test_wal_checkpoint_truncate_db_file_contains_data() {
     );
 }
 
+/// The checkpointer connection last read an old snapshot, and another
+/// connection then grew the database. The TRUNCATE checkpoint must not cut
+/// the database file to the size that the old snapshot shows.
+#[test]
+fn test_truncate_checkpoint_from_stale_snapshot_keeps_db_size() {
+    let (db, path) = get_database();
+    let dbpath = path.path().join("test.db");
+    let checkpointer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let writer = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+
+    checkpointer
+        .execute("create table test(id integer primary key, value blob)")
+        .unwrap();
+    for _ in 0..20 {
+        writer
+            .execute("insert into test(value) values (randomblob(4096))")
+            .unwrap();
+    }
+    let page_count: i64 = {
+        let mut stmt = writer.prepare("pragma page_count").unwrap();
+        let mut n = 0;
+        stmt.run_with_row_callback(|row| {
+            n = row.get(0).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        n
+    };
+
+    run_checkpoint_until_done(
+        &checkpointer.get_pager(),
+        CheckpointMode::Truncate {
+            upper_bound_inclusive: None,
+        },
+    );
+
+    let db_file_size = std::fs::metadata(&dbpath).unwrap().len();
+    assert!(
+        db_file_size >= page_count as u64 * 4096,
+        "database file has {db_file_size} bytes, but {page_count} pages need more"
+    );
+    assert_eq!(count_test_table(&writer), 20);
+}
+
 fn read_wal_header(path: &std::path::Path) -> sqlite3_ondisk::WalHeader {
     use std::{fs::File, io::Read};
     let mut hdr = [0u8; 32];
@@ -512,12 +560,13 @@ fn test_wal_restart_blocks_readers() {
             .execute(format!("insert into test(value) values ('value{i}')"))
             .unwrap();
     }
-    // now that we have some frames to checkpoint, try again
+    // now that we have some frames to checkpoint, try again. The restart
+    // takes the read slots only after the DB file is synced, in the pager
+    // part of the checkpoint, so run the whole checkpoint.
     conn2.get_pager().begin_read_tx().unwrap();
     let p = conn1.get_pager();
-    let w = p.wal().unwrap();
     loop {
-        match w.checkpoint(&p, CheckpointMode::Restart, SyncMode::Full) {
+        match p.checkpoint(CheckpointMode::Restart, SyncMode::Full, true) {
             Ok(IOResult::IO(io)) => {
                 io.wait(db.io.as_ref()).unwrap();
             }

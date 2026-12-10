@@ -2481,6 +2481,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
 
                 if passive {
                     self.snapshot_ts = self.mvstore.checkpoint_snapshot_ts();
+                    #[cfg(debug_assertions)]
+                    self.mvstore.shadow_on_checkpoint_snapshot(self.snapshot_ts);
                     self.full_scan_generation = self.mvstore.checkpoint_full_scan_generation();
                     // Checkpoint state machines can be created before they are run.
                     // Resample after serializing so already-durable index deletes are not replayed.
@@ -2506,6 +2508,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 // Sample the snapshot only after the stop-the-world lock: no concurrent
                 // commits can land between snapshot_ts and collection on this path.
                 self.snapshot_ts = self.mvstore.checkpoint_snapshot_ts();
+                #[cfg(debug_assertions)]
+                self.mvstore.shadow_on_checkpoint_snapshot(self.snapshot_ts);
                 self.full_scan_generation = self.mvstore.checkpoint_full_scan_generation();
                 // Checkpoint state machines can be created before they are run.
                 // Resample after serializing with other checkpoints so already-durable

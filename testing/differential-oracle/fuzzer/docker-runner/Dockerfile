@@ -17,6 +17,7 @@ COPY core ./core/
 COPY bindings ./bindings/
 COPY extensions ./extensions/
 COPY macros ./macros/
+COPY protocols ./protocols/
 COPY sync ./sync
 COPY sqlite/parser ./sqlite/parser/
 COPY perf/encryption ./perf/encryption
@@ -43,6 +44,7 @@ COPY --from=planner /app/ast ./ast/
 COPY --from=planner /app/core ./core/
 COPY --from=planner /app/extensions ./extensions/
 COPY --from=planner /app/macros ./macros/
+COPY --from=planner /app/protocols ./protocols/
 COPY --from=planner /app/sqlite/parser ./sqlite/parser/
 COPY --from=planner /app/perf/encryption ./perf/encryption
 COPY --from=planner /app/perf/throughput/rusqlite ./perf/throughput/rusqlite

@@ -2299,20 +2299,17 @@ impl Connection {
                 pager
                     .io
                     .block(|| {
-                        return_if_io!(pager.commit_wal(
-                            WalAutoActions::empty(),
-                            self.get_wal_autocheckpoint(),
-                            self.get_sync_mode(),
-                            self.get_data_sync_retry(),
-                        ));
+                        return_if_io!(
+                            pager.commit_wal(self.get_sync_mode(), self.get_data_sync_retry(),)
+                        );
                         pager.commit_wal_end();
                         Ok(IOResult::Done(()))
                     })
                     .err()
             } else if self.get_sync_mode() == SyncMode::Full && wal.is_dirty() {
-                let synced = wal
-                    .sync(pager.get_sync_type())
-                    .and_then(|c| pager.io.wait_for_completion(c));
+                let synced = crate::storage::wal::wait_for_wal_sync(pager.io.as_ref(), || {
+                    wal.sync(pager.get_sync_type())
+                });
                 if let Err(err) = &synced {
                     crate::storage::pager::assert_sync_error_may_retry(
                         self.get_data_sync_retry(),

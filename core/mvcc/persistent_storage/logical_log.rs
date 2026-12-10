@@ -1122,7 +1122,10 @@ impl LogicalLog {
     ) -> Result<(Completion, super::LogicalLogTruncateOutcome)> {
         use super::LogicalLogTruncateOutcome;
         self.publish_finished_header_change();
-        if self.max_appended_commit_ts > checkpointed_through_ts {
+        if !turso_protocols::mvcc_durability::log_truncate_ok(
+            self.max_appended_commit_ts,
+            checkpointed_through_ts,
+        ) {
             // Uncheckpointed frames remain — skip truncation.
             let c = Completion::new_trunc(|_| {});
             c.complete(0);
