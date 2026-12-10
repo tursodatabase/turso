@@ -209,11 +209,12 @@ theorem Guard.congr {s s' : Sys} (h : Guard s) (hn : s'.conns.length = s.conns.l
 /-- `G` holds after a change of the parts of the state that it does not read. -/
 theorem G_frame {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P)
     (h : { s' with errPending := s.errPending, errs := s.errs,
-                   ckpts := s.ckpts, cur := s.cur } = s) : G sc z s' B g P := by
+                   ckpts := s.ckpts, cur := s.cur, cache := s.cache, cacheHw := s.cacheHw } = s) :
+    G sc z s' B g P := by
   cases s; cases s'
   simp only [Sys.mk.injEq] at h
   obtain ⟨rfl, rfl, rfl, rfl, -, -, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, -, -, rfl, rfl,
-    rfl, rfl⟩ := h
+    rfl, rfl, -, -⟩ := h
   exact { hG with
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'

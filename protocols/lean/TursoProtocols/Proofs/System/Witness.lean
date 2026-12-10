@@ -1,4 +1,5 @@
 import TursoProtocols.Proofs.System.EndToEnd.StepCore
+import TursoProtocols.Proofs.System.EndToEnd.CoreW
 import TursoProtocols.Proofs.System.EndToEnd.Base
 import TursoProtocols.Proofs.System.EndToEnd.CkLoops
 
@@ -15,6 +16,7 @@ open turso_protocols turso_protocols.wal_commit
 namespace TursoProtocols.System.Witness
 open TursoProtocols.System TursoProtocols.System.EndToEnd TursoProtocols.System.CkLoops
 open turso_protocols.wal_checkpoint (WalCkptCore PagerCkptCore CkptMode)
+open TursoProtocols.System.Durability (cacheFrames cacheFrames_eq)
 
 abbrev NU := wal_read.READMARK_NOT_USED
 
@@ -45,12 +47,16 @@ theorem add01' : (0#u64 : U64) + core.convert.num.FromU64U32.from (u32 1) = ok 1
 theorem e_rr (s : Sys) (i : Nat) (tx : Tx) (h : (s.conn i).localMax = 0#u64) :
     (coreStep gateOpts s i tx false ⟨.ReserveRange (u32 1) (u32 1), commitCfg, none, 0#u32, none⟩).2 =
       setJ (({ writeFrames { s with cur := i } 1 tx.pages tx.id true with
-          written := (writeFrames { s with cur := i } 1 tx.pages tx.id true).written ++ [tx.id] }).updConn i fun k => { k with dirty := true })
+          written := (writeFrames { s with cur := i } 1 tx.pages tx.id true).written ++ [tx.id],
+          cache := (cacheFrames (writeFrames { s with cur := i } 1 tx.pages tx.id true) 1 tx.pages).cache,
+          cacheHw := (cacheFrames (writeFrames { s with cur := i } 1 tx.pages tx.id true) 1 tx.pages).cacheHw }).updConn i
+          fun k => { k with dirty := true })
         i tx false ⟨.AwaitWrites, commitCfg, some r1, 0#u32, some .Ok⟩ false := by
   have hl : ({ s with cur := i }.conn { s with cur := i }.cur).localMax = 0#u64 := h
   rw [coreStep_emit gateOpts s i tx false _ ⟨.AwaitWrites, commitCfg, some r1, 0#u32, none⟩ { s with cur := i }
     (.WriteFrames r1 (u32 1)) (by simp [hl, add01, add01', r1])]
-  simp [effect, complete, r1]
+  rw [e_wc _ _ _ _ _ _ rfl]
+  rfl
 
 /-- The state after the kernel check of the first WAL fsync in flight. -/
 def kc (s : Sys) : Sys :=
@@ -161,11 +167,11 @@ attribute [local simp] u32_0 u32_1 u64_0 U32.rMax NU_val c32_1 c32_2 c64_0 c64_1
 
 
 
-theorem crs_mark1 (w : Option Nat) :
+theorem crs_mark1 (w : Option Nat) (ca : List (Nat × Nat)) (ch : Nat) :
     wal_read.claim_read_slot (readSlotsInst true)
-      ⟨1#u64, 0, w, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0⟩ 1#u64 (u64 0) =
+      ⟨1#u64, 0, w, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0, ca, ch⟩ 1#u64 (u64 0) =
       ok (some (.Mark 1#usize),
-        ⟨1#u64, 0, w, false, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, [0, 1, 0, 0, 0]⟩) := by
+        ⟨1#u64, 0, w, false, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, [0, 1, 0, 0, 0], ca, ch⟩) := by
   unfold wal_read.claim_read_slot
   simp [lift, massert, wal_read.claim_read_slot_loop3, wal_read.claim_read_slot_loop4]
   repeat
@@ -176,10 +182,11 @@ theorem crs_mark1 (w : Option Nat) :
 
 
 theorem e_rb1 (s : Sys) (r ls : Nat)
-    (hck : s.ck = ⟨1#u64, 0, s.writer, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0⟩)
+    (hck : s.ck = ⟨1#u64, 0, s.writer, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0,
+      [(0, 1)], 1⟩)
     (hm : s.maxFrame = 1#u64) (hn : s.nbackfill = 0) (hls : lastSeq s = ls) :
     rbeginStep s r 1 0 ls = (.rbegin r, (s.setCk ⟨1#u64, 0, s.writer, false, false, [u32 0, u32 1, NU, NU, NU],
-      List.replicate 5 false, [0, 1, 0, 0, 0]⟩).updRdr r fun d => { d with st := .active 1 1 1 }) := by
+      List.replicate 5 false, [0, 1, 0, 0, 0], [(0, 1)], 1⟩).updRdr r fun d => { d with st := .active 1 1 1 }) := by
   unfold rbeginStep
   rw [hck, hm, hn, hls, show u64 1 = 1#u64 from rfl]
   simp only [show ((1#u64 : U64).val == 1) = true from rfl, beq_self_eq_true, Bool.and_self]
@@ -197,12 +204,16 @@ theorem add11'' : (1#u64 : U64) + core.convert.num.FromU64U32.from 1#u32 = ok 2#
 theorem e_rr2 (s : Sys) (i : Nat) (tx : Tx) (h : (s.conn i).localMax = 1#u64) :
     (coreStep gateOpts s i tx false ⟨.ReserveRange (u32 1) (u32 1), commitCfg, none, 0#u32, none⟩).2 =
       setJ (({ writeFrames { s with cur := i } 2 tx.pages tx.id true with
-          written := (writeFrames { s with cur := i } 2 tx.pages tx.id true).written ++ [tx.id] }).updConn i fun k => { k with dirty := true })
+          written := (writeFrames { s with cur := i } 2 tx.pages tx.id true).written ++ [tx.id],
+          cache := (cacheFrames (writeFrames { s with cur := i } 2 tx.pages tx.id true) 2 tx.pages).cache,
+          cacheHw := (cacheFrames (writeFrames { s with cur := i } 2 tx.pages tx.id true) 2 tx.pages).cacheHw }).updConn i
+          fun k => { k with dirty := true })
         i tx false ⟨.AwaitWrites, commitCfg, some r2, 0#u32, some .Ok⟩ false := by
   have hl : ({ s with cur := i }.conn { s with cur := i }.cur).localMax = 1#u64 := h
   rw [coreStep_emit gateOpts s i tx false _ ⟨.AwaitWrites, commitCfg, some r2, 0#u32, none⟩ { s with cur := i }
     (.WriteFrames r2 (u32 1)) (by simp [hl, add11, add11'', r2])]
-  simp [effect, complete, r2]
+  rw [e_wc _ _ _ _ _ _ rfl]
+  rfl
 
 theorem e_d1t (s : Sys) (i : Nat) (tx : Tx) rg pg
     (h : 0 < (u32 1).val ∧ (u32 1).val + s.nbackfill < s.maxFrame.val) :
@@ -226,7 +237,8 @@ local macro "ck_eval" : tactic => `(tactic| (
     simp [wal_checkpoint.max_safe_frame_loop.body, slotsInst, lift, massert, wal_read.READ_SLOTS,
       add_1_1, add_2_1, add_3_1, add_4_1, add01]))
 
-def K1 : CkSh := ⟨2#u64, 0, none, false, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, [0, 1, 0, 0, 0]⟩
+def K1 : CkSh := ⟨2#u64, 0, none, false, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, [0, 1, 0, 0, 0],
+  [(0, 1), (0, 2)], 2⟩
 def K1L : CkSh := { K1 with ckptLock := true }
 def cfgP : wal_checkpoint.WalCkptCfg := { mode := .Passive none, sync_off := false, held_lock := false }
 def wc (ph : wal_checkpoint.WalCkptPhase) (wm : U64) (r : Option wal_checkpoint.WalCkptEffectResult) :

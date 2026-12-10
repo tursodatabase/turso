@@ -43,14 +43,14 @@ theorem G_ckDb {sc z} {s : Sys} {B g P} {i : Nat} {k : CkSh} {f : Conn → Conn}
       CkJ (s.setCk k) k' j (f (s.conn i)).job)
     (hrd : RdP k.marks s.nbackfill k.ckptLock k.slotW k.slotR s.rdrs)
     (hguard : Guard ((s.setCk k).updConn i f)) : G sc z ((s.setCk k).updConn i f) B g P := by
-  obtain ⟨m, nb, wr, cl, cw, mk, sl, sr⟩ := k
+  obtain ⟨m, nb, wr, cl, cw, mk, sl, sr, ca, ch⟩ := k
   simp only at hmf hnb
   subst hmf hnb
-  have hc : ∀ j, j ≠ i → ((s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr⟩).updConn i f).conn j = s.conn j :=
+  have hc : ∀ j, j ≠ i → ((s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr, ca, ch⟩).updConn i f).conn j = s.conn j :=
     fun j h => conn_upd_ne _ i j f h
-  have hci : ((s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr⟩).updConn i f).conn i = f (s.conn i) :=
+  have hci : ((s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr, ca, ch⟩).updConn i f).conn i = f (s.conn i) :=
     conn_upd_self _ i f hi
-  have hl := length_upd (s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr⟩) i f
+  have hl := length_upd (s.setCk ⟨s.maxFrame, s.nbackfill, wr, cl, cw, mk, sl, sr, ca, ch⟩) i f
   obtain ⟨k, j, d1, d2, d3, d4, d5, d6, d7⟩ := hdb
   refine { hG with
     db := ⟨k, j, d1, d2, d3, d4, fun n hn hp => by
@@ -533,9 +533,9 @@ theorem G_wck_start {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
           massert, lift, requires_all_eq, a2, hNB, hle, hacq', hbig, hR0]
     simp only [wckStep, e, Result.match.fail]; exact hG
   obtain ⟨r, sh', hmsf, hI⟩ := max_safe_frame_readers
-    ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, s.marks, s.slotW, s.slotR⟩
+    ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, s.marks, s.slotW, s.slotR, s.cache, s.cacheHw⟩
     s.maxFrame hsm hM hW (fun n _ _ => hfree n)
-  obtain ⟨M, hsh⟩ : ∃ M, sh' = ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, M, s.slotW, s.slotR⟩ :=
+  obtain ⟨M, hsh⟩ : ∃ M, sh' = ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, M, s.slotW, s.slotR, s.cache, s.cacheHw⟩ :=
     ⟨sh'.marks, hI.frame⟩
   subst hsh
   have hrm : r.val ≤ s.maxFrame.val := hI.lem
@@ -549,7 +549,7 @@ theorem G_wck_start {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
       cfg.mode = .Truncate none := by simpa [ckModes] using a3
   have e : WalCkptCore.step_once walCkInst ⟨.Start, cfg, mn, mx, wm, false, none⟩ s.ck =
       ok (some (.Emit (.PrepareBackfill X r)), ⟨.AwaitPages, cfg, X, r, wm, true, none⟩,
-        ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, M, s.slotW, s.slotR⟩) := by
+        ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, M, s.slotW, s.slotR, s.cache, s.cacheHw⟩) := by
     by_cases hle : s.maxFrame.val ≤ s.nbackfill
     · have hr : restarts cfg.mode = true := by
         cases h : restarts cfg.mode
@@ -569,7 +569,7 @@ theorem G_wck_start {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     simp [completeW, WalCkptCore.complete, massert, core.option.Option.is_none]
   rw [hcw]
   generalize hK : (⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, M,
-    s.slotW, s.slotR⟩ : CkSh) = K
+    s.slotW, s.slotR, s.cache, s.cacheHw⟩ : CkSh) = K
   have hfr0 : r.val ≤ s.nbackfill →
       frameRange (s.setCk K) X.bv.toNat r.bv.toNat = [] := fun h => by
     subst hK
@@ -584,14 +584,14 @@ theorem G_wck_start {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     exact h0 rfl
   subst hK
   have hci := conn_upd_self (s.setCk ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode,
-    M, s.slotW, s.slotR⟩) i
+    M, s.slotW, s.slotR, s.cache, s.cacheHw⟩) i
     (fun k => { k with job := .wck ⟨.AwaitPages, cfg, X, r, wm, true, some (.Pages N)⟩ false ret }) hi
   have hc : ∀ n, n ≠ i → ((s.setCk ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode,
-      M, s.slotW, s.slotR⟩).updConn i fun k =>
+      M, s.slotW, s.slotR, s.cache, s.cacheHw⟩).updConn i fun k =>
         { k with job := .wck ⟨.AwaitPages, cfg, X, r, wm, true, some (.Pages N)⟩ false ret }).conn n =
       s.conn n := fun n h => conn_upd_ne _ i n _ h
   have hl' := length_upd (s.setCk ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode,
-    M, s.slotW, s.slotR⟩) i
+    M, s.slotW, s.slotR, s.cache, s.cacheHw⟩) i
     (fun k => { k with job := .wck ⟨.AwaitPages, cfg, X, r, wm, true, some (.Pages N)⟩ false ret })
   refine G_ckDb hG hi hw hown (fun t ht => ht) hret rfl rfl (fun n hn _ => hoth n hn)
     ⟨k, j, d1, d2, ⟨d3.1, fun n h1 h5 _ => le_trans hjr (hrM n h1 h5)⟩, d4, fun h => absurd h.2 (by simp),
@@ -1331,7 +1331,7 @@ theorem G_pck_proof {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
     · have hrh := pckInv_rh hinv hgh (by simp) (by simp)
       have e : PagerCkptCore.step_once pagerCkInst ⟨.AwaitProof, cfg, w, some .Ok⟩ s.ck =
           ok (none, ⟨if restarts cfg.mode then .LockRestart else .Finalize, cfg, w, none⟩,
-            ⟨s.maxFrame, w.total.val, s.writer, s.ckptLock, s.ckW, s.marks, s.slotW, s.slotR⟩) := by
+            ⟨s.maxFrame, w.total.val, s.writer, s.ckptLock, s.ckW, s.marks, s.slotW, s.slotR, s.cache, s.cacheHw⟩) := by
         cases hr : restarts cfg.mode <;>
           simp [PagerCkptCore.step_once, PagerCkptCore.take_result, core.option.Option.take,
             core.option.Option.expect, PagerCkptCore.after_publish, restarts_log_eq, hr, pagerCkInst,

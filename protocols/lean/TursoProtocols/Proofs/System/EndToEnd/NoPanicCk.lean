@@ -550,7 +550,7 @@ theorem core_keeps_np {sc z} (hgd : GoodScripts sc) : CoreKeepsNP sc z := by
       rw [e_c11]
       exact hU rfl rfl rfl rfl rfl (fun _ => rfl) (fun _ => rfl) (by simp [wrote, preW]) (by simp)
     | c12 => rw [e_c12]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
-    | c13 => rw [e_c13]; exact NP_drop hN hi (by rw [hj]; rfl) rfl rfl hk rfl rfl
+    | c13 => rw [e_c13]; exact NP_undo hN hi rfl rfl hk rfl rfl
     | c14 => rw [e_c14]; exact hJ rfl rfl hk rfl rfl (by simp [wrote, preW]) (by simp)
   · have hN' : NJ B P (s.conn i).job := hG.oth i hi hw
     rw [hj] at hN'

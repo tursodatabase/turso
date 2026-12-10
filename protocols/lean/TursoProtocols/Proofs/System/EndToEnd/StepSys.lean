@@ -61,11 +61,11 @@ in-flight fsyncs are still good. -/
 theorem G_wal {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P) (hw : List.Forall₂ SameF s.wal s'.wal)
     (hsf : s.syncFailed = true → s'.syncFailed = true)
     (h : { s' with wal := s.wal, ops := s.ops, syncFailed := s.syncFailed, errPending := s.errPending,
-                   errs := s.errs, ckpts := s.ckpts, cur := s.cur } = s)
+                   errs := s.errs, ckpts := s.ckpts, cur := s.cur, cache := s.cache, cacheHw := s.cacheHw } = s)
     (htail : TI sc s' B g P) (hops : OpsOk s') : G sc z s' B g P := by
   cases s; cases s'
   simp only [Sys.mk.injEq] at h
-  obtain ⟨rfl, -, rfl, -, -, -, rfl, rfl, rfl, rfl, -, rfl, rfl, rfl, rfl, rfl, -, -, rfl, rfl, rfl, rfl⟩ := h
+  obtain ⟨rfl, -, rfl, -, -, -, rfl, rfl, rfl, rfl, -, rfl, rfl, rfl, rfl, rfl, -, -, rfl, rfl, rfl, rfl, -, -⟩ := h
   exact { hG with
     leM := hw.length_eq ▸ hG.leM
     shape := (cnt_sameF (List.forall₂_take _ hw)).trans hG.shape
@@ -91,7 +91,9 @@ theorem G_ops {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P)
     (hops : OpsOk s') : G sc z s' B g P := by
   have hw : s'.wal = s.wal := by have := congrArg Sys.wal h; exact this
   have hwr : s'.written = s.written := by have := congrArg Sys.written h; exact this
-  exact G_wal hG (hw ▸ sameF_refl _) hsf (by rw [← hw]; exact h)
+  have hc : s'.cache = s.cache := by have := congrArg Sys.cache h; exact this
+  have hh : s'.cacheHw = s.cacheHw := by have := congrArg Sys.cacheHw h; exact this
+  exact G_wal hG (hw ▸ sameF_refl _) hsf (by rw [← hw, ← hc, ← hh]; exact h)
     (hG.tail.congr hw ⟨[], by rw [List.append_nil, hwr]⟩) hops
 
 /-! ## The tail when no fsync failed -/
