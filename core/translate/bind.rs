@@ -12,6 +12,13 @@ pub(crate) struct BindContext<'a> {
     /// The number of subqueries of expressions, as `EXISTS (SELECT ...)`,
     /// around the query that is bound.
     expression_subqueries: usize,
+    /// The error of the first call that the binder refused while ALTER TABLE
+    /// checks the names of a view (`checks_view_names` of the resolver).
+    /// SQLite's rename test reports no error for such a call, and resolves
+    /// every name after it. So the binder goes on, and the statement fails
+    /// with this error only when all of it is bound. The box keeps the
+    /// binder small, as it is on the stack for each level of nested trigger.
+    refused_call_error: Option<Box<crate::LimboError>>,
 }
 
 impl<'a> BindContext<'a> {
@@ -28,7 +35,21 @@ impl<'a> BindContext<'a> {
             next_cte_id,
             views_being_expanded: Vec::new(),
             expression_subqueries: 0,
+            refused_call_error: None,
         }
+    }
+
+    /// Holds `error`, the error of a call that the binder refused, unless the
+    /// binder holds the error of an earlier call.
+    pub(super) fn hold_refused_call_error(&mut self, error: crate::LimboError) {
+        if self.refused_call_error.is_none() {
+            self.refused_call_error = Some(Box::new(error));
+        }
+    }
+
+    /// The error that [Self::hold_refused_call_error] holds.
+    pub(super) fn take_refused_call_error(&mut self) -> Option<crate::LimboError> {
+        self.refused_call_error.take().map(|error| *error)
     }
 
     pub(super) fn alloc_cte_id(&mut self) -> usize {

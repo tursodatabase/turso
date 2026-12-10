@@ -54,6 +54,7 @@ pub(super) fn translate_like_base(
                 func: FuncCtx::new(Func::Scalar(func), arg_count),
             });
         }
+        // SQLite refuses such a MATCH only when it codes the query.
         #[cfg(all(feature = "fts", not(target_family = "wasm")))]
         ast::LikeOperator::Match => {
             crate::bail_parse_error!("MATCH requires an FTS index query")

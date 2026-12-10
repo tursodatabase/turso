@@ -172,6 +172,13 @@ pub struct Resolver<'a> {
     pub(super) automatic_index: bool,
     /// Whether `PRAGMA defer_foreign_keys` is on for the connection.
     pub(super) defer_foreign_keys: bool,
+    /// The statement reads a view so that ALTER TABLE can check the names of
+    /// the view ([crate::Connection::check_views]). As in SQLite's rename
+    /// test, the binder then does not refuse a call of a function that the
+    /// connection does not have, or a call with a wrong number of arguments,
+    /// so it resolves the names after the call. The translation of the call
+    /// refuses it.
+    pub(super) checks_view_names: bool,
     #[cfg(feature = "simulator")]
     subquery_unnesting_mode: crate::SubqueryUnnestingMode,
     /// The state that the resolver shares with its forks.
@@ -212,6 +219,10 @@ pub(super) struct ForkShared {
     pub(super) trigger_bodies: TriggerBodies,
     /// Number of active SELECT scopes, including the outermost query.
     query_nesting_depth: Cell<usize>,
+    /// The message of an error that SQLite's rename test of ALTER TABLE
+    /// finds after the names of a view resolve, as an INDEXED BY of an index
+    /// that does not exist, see [Resolver::rename_test_error].
+    rename_test_error: RefCell<Option<String>>,
 }
 
 /// The column a register stands for in [Resolver::register_columns].
@@ -438,6 +449,7 @@ impl<'a> Resolver<'a> {
             dqs_dml,
             automatic_index: true,
             defer_foreign_keys: false,
+            checks_view_names: false,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: crate::SubqueryUnnestingMode::Auto,
             fork_shared: Rc::default(),
@@ -530,6 +542,7 @@ impl<'a> Resolver<'a> {
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
+            checks_view_names: self.checks_view_names,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fork_shared: Rc::clone(&self.fork_shared),
@@ -553,6 +566,7 @@ impl<'a> Resolver<'a> {
             dqs_dml: self.dqs_dml,
             automatic_index: self.automatic_index,
             defer_foreign_keys: self.defer_foreign_keys,
+            checks_view_names: self.checks_view_names,
             #[cfg(feature = "simulator")]
             subquery_unnesting_mode: self.subquery_unnesting_mode,
             fork_shared: Rc::clone(&self.fork_shared),
@@ -570,6 +584,27 @@ impl<'a> Resolver<'a> {
         let mut fork = self.fork_with_expr_cache();
         fork.query_level = self.query_level + 1;
         fork
+    }
+
+    /// Records `error`, an error that SQLite's rename test of ALTER TABLE
+    /// finds after the names of a view resolve, and returns it: an INDEXED BY
+    /// of an index that does not exist. The test resolves the names of a view
+    /// and does not code it, so it finds no other error after the names, see
+    /// [crate::Connection::prepare_checked_view]. The binder finds a
+    /// comparison of row values of different sizes while it resolves the
+    /// names.
+    pub(super) fn rename_test_error(&self, error: LimboError) -> LimboError {
+        *self.fork_shared.rename_test_error.borrow_mut() = Some(error.to_string());
+        error
+    }
+
+    /// Whether `error` is the error that [Self::rename_test_error] recorded.
+    pub(super) fn is_rename_test_error(&self, error: &LimboError) -> bool {
+        self.fork_shared
+            .rename_test_error
+            .borrow()
+            .as_deref()
+            .is_some_and(|message| *message == error.to_string())
     }
 
     /// Counts a SELECT until the binder leaves its scope.

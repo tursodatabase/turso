@@ -108,7 +108,10 @@ PRAGMA user_version = 3;
 
 ### table_info
 
-Returns one row for each column in the named table.
+Returns one row for each column in the named table. For a view, it returns one row
+for each column of the view. As in SQLite, a TEMP view finds the tables of its body in
+temp, then in main, then in the attached databases, so it has the columns of a table of
+main that it reads.
 
 The table-valued form, `pragma_table_info('table-name')`, takes the table name as
 its first argument. Constraining only its hidden `schema` column does not supply
@@ -149,7 +152,8 @@ Returns the same columns as `table_info` plus a `hidden` column (0 for normal co
 ### table_list
 
 Returns one row for each table and view in the database. `name` has the case that the
-`CREATE` statement gave the name.
+`CREATE` statement gave the name. `ncol` of a view is the number of rows that `table_info`
+returns for it.
 
 ```sql
 PRAGMA table_list;
