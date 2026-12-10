@@ -68,6 +68,7 @@ theorem CacheOk.empty {t : Sys} (hw : t.writer = Option.none) (hc : t.cache = []
   none := fun _ => by simp only [mf, hm, hh]
   pub := by intro w _ _ _ _ h; rw [hw] at h; cases h
   rel := by intro w _ _ _ _ h; rw [hw] at h; cases h
+  app := by intro w _ _ _ h; rw [hw] at h; cases h
 
 macro "fr_tac" : tactic => `(tactic|
   (refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩ <;> (try intro _ _) <;>
@@ -146,10 +147,12 @@ theorem cache_begin {s : Sys} (h : CacheOk s) {i : Nat} (tx : Tx) (hi : i < s.co
   have hr : (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).range = Option.none := by
     split <;> simp [newCore_commit, newCore_append]
   have hp : (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).phase ≠ .PublishCommit ∧
-      (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).phase ≠ .ReleaseLocks := by
+      (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).phase ≠ .ReleaseLocks ∧
+      (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).phase ≠ .AwaitMarkSpilled ∧
+      (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)).phase ≠ .Done .Appended := by
     split <;> simp [newCore_commit, newCore_append]
   have hwr : (beginTx s i tx).writer = some i := rfl
-  refine ⟨h.eq, h.ge, ?_, ?_, ?_, ?_⟩
+  refine ⟨h.eq, h.ge, ?_, ?_, ?_, ?_, ?_⟩
   · intro w hw'
     rw [hwr, Option.some.injEq] at hw'
     subst hw'
@@ -168,7 +171,15 @@ theorem cache_begin {s : Sys} (h : CacheOk s) {i : Nat} (tx : Tx) (hi : i < s.co
     subst hw'
     rw [hj, Job.core.injEq] at hj'
     obtain ⟨-, -, rfl, -⟩ := hj'
-    exact absurd hph hp.2
+    exact absurd hph hp.2.1
+  · intro w tx' c b hw' hj' hph
+    rw [hwr, Option.some.injEq] at hw'
+    subst hw'
+    rw [hj, Job.core.injEq] at hj'
+    obtain ⟨-, -, rfl, -⟩ := hj'
+    rcases hph with hph | hph
+    · exact absurd hph hp.2.2.1
+    · exact absurd hph hp.2.2.2
 
 theorem fr_ckptStart (s : Sys) (i : Nat) (m) (ret) : Fr i s (ckptStart s i m ret) := by
   fr_tac
