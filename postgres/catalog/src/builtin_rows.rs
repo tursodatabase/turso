@@ -194,19 +194,17 @@ impl ToValue for bool {
     }
 }
 
-/// A `"char"`, which the generator makes sure is ASCII. The zero byte is
-/// an empty text, as PostgreSQL prints it.
+/// A `"char"`, which the generator makes sure is ASCII. The value is the
+/// byte, which is the stored form of the type `"char"` that the PostgreSQL
+/// frontend registers, so the column of `CREATE_SQL` gets the value that a
+/// stored row has.
 impl ToValue for char {
     fn write(self, out: &mut dyn RowSink) {
         assert!(
             self.is_ascii(),
             "a \"char\" of a catalog is ASCII: {self:?}"
         );
-        if self == '\0' {
-            return out.text("");
-        }
-        let byte = self as usize;
-        out.text(&ASCII[byte..byte + 1]);
+        out.integer(i64::from(u32::from(self)));
     }
 }
 
@@ -262,23 +260,6 @@ fn write_array<T: std::fmt::Display>(elements: &[T], out: &mut dyn RowSink) {
     out.text_owned(text);
 }
 
-/// Each ASCII character, at its own position, so that the text of a
-/// `"char"` is a slice of it and needs no allocation.
-static ASCII: &str = match std::str::from_utf8(&ASCII_BYTES) {
-    Ok(text) => text,
-    Err(_) => panic!("ASCII is UTF-8"),
-};
-
-const ASCII_BYTES: [u8; 128] = {
-    let mut bytes = [0; 128];
-    let mut byte = 0;
-    while byte < 128 {
-        bytes[byte] = byte as u8;
-        byte += 1;
-    }
-    bytes
-};
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -302,8 +283,9 @@ mod tests {
         assert_eq!(value(0.01f32), Cell::Real(0.01));
         assert_eq!(value(true), Cell::Integer(1));
         assert_eq!(value(false), Cell::Integer(0));
-        assert_eq!(value('b'), Cell::text("b"));
-        assert_eq!(value(','), Cell::text(","));
+        assert_eq!(value('b'), Cell::Integer(98));
+        assert_eq!(value(','), Cell::Integer(44));
+        assert_eq!(value('\0'), Cell::Integer(0));
         assert_eq!(value("bool"), Cell::text("bool"));
         assert_eq!(value(None::<&'static str>), Cell::Null);
         assert_eq!(value(Some(7u32)), Cell::Integer(7));
@@ -322,13 +304,6 @@ mod tests {
         );
         assert_eq!(value(Array::<f32>(&[0.5, 1e10])), Cell::text("{0.5,1e+10}"));
         assert_eq!(value(Some(Array::<Oid>(&[]))), Cell::text("{}"));
-    }
-
-    #[test]
-    fn the_ascii_table_has_each_character_at_its_position() {
-        for byte in 0u8..128 {
-            assert_eq!(ASCII.as_bytes()[usize::from(byte)], byte);
-        }
     }
 
     struct Row(Oid);

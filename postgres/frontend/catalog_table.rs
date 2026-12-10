@@ -182,10 +182,14 @@ pub(crate) struct Catalog {
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
         // FIXME(registered-types): see parse_catalog_sql.
-        let table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
+        let mut table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
             .unwrap_or_else(|error| {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
             });
+        // A column of a registered type, such as `"char"`, has that type
+        // only in a STRICT table. Its values are then stored in the stored
+        // form of the type, as the built-in rows give them.
+        table.is_strict = true;
         let columns = column_names(&table);
         assert_eq!(
             C::COLUMN_TYPES.len(),
@@ -474,10 +478,12 @@ fn declared_type(bki_type: &str) -> Option<&'static str> {
 /// the generator writes for a catalog.
 ///
 /// FIXME(registered-types): The generator writes the SQL of a catalog in
-/// SQLite syntax, with SQLite types (INTEGER, TEXT, REAL) in place of the
-/// types of PostgreSQL, so it is parsed with the SQLite dialect. Once the
-/// types of the catalogs are registered, the generator writes the types of
-/// PostgreSQL, and the PostgreSQL dialect parses this SQL.
+/// SQLite syntax, with SQLite types (INTEGER, TEXT, REAL) in place of most
+/// types of PostgreSQL, so it is parsed with the SQLite dialect. Only
+/// `"char"` is a registered type already, and the SQLite dialect reads its
+/// quoted name as the name of a type. Once the other types of the catalogs
+/// are registered, the generator writes the types of PostgreSQL, and the
+/// PostgreSQL dialect parses this SQL.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
     match parse_statement(&SqliteDialect, sql) {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
@@ -528,9 +534,9 @@ impl VirtualTableModule for CatalogVTab {
     type Table = Self;
 
     /// The `CREATE TABLE` statement of the catalog, with the declared type
-    /// of each column and the column `tableoid` after its columns. A
-    /// catalog with a declared type is STRICT, so that its columns have
-    /// these types.
+    /// of each column and the column `tableoid` after its columns. It is
+    /// STRICT, as the stored table is, so that its columns have these types
+    /// and the registered types of the stored table.
     fn schema(&self, _args: &[Value]) -> Result<String> {
         let mut table = self.0.table.clone();
         let mut columns = table.columns_mut();
@@ -541,14 +547,11 @@ impl VirtualTableModule for CatalogVTab {
             }
         }
         drop(columns);
+        // STRICT goes after the column `tableoid`.
+        table.is_strict = false;
         let mut create_sql = table.to_sql();
         create_sql.truncate(create_sql.len() - 1);
-        let strict = if self.0.declared_types.iter().all(Option::is_none) {
-            ""
-        } else {
-            " STRICT"
-        };
-        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN){strict}"))
+        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN) STRICT"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -983,7 +986,7 @@ mod tests {
             [
                 "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
                  classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, \
-                 description TEXT NOT NULL)",
+                 description TEXT NOT NULL) STRICT",
                 "CREATE UNIQUE INDEX pg_description_o_c_o_index \
                  ON pg_description (objoid, classoid, objsubid)",
             ]
@@ -1009,7 +1012,7 @@ mod tests {
     }
 
     /// The overlay declares the `name` columns of a catalog as `name`, and
-    /// keeps the SQLite type of its other columns.
+    /// keeps the type of the stored table for its other columns.
     #[test]
     fn the_overlay_declares_the_types_of_the_columns() {
         let schema = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
@@ -1019,13 +1022,19 @@ mod tests {
              enumsortorder REAL NOT NULL, enumlabel name NOT NULL, \
              tableoid INTEGER HIDDEN) STRICT"
         );
-        // pg_description has no column of a declared type, so it is not
-        // STRICT.
         assert_eq!(
             schema(catalog::<PgDescription>()),
             "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
              classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, \
-             description TEXT NOT NULL, tableoid INTEGER HIDDEN)"
+             description TEXT NOT NULL, tableoid INTEGER HIDDEN) STRICT"
+        );
+        // privtype has the registered type "char" in the stored table.
+        assert_eq!(
+            schema(catalog::<PgInitPrivs>()),
+            "CREATE TABLE pg_init_privs (objoid INTEGER NOT NULL, \
+             classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, \
+             privtype \"char\" NOT NULL, initprivs TEXT NOT NULL, \
+             tableoid INTEGER HIDDEN) STRICT"
         );
         assert_eq!(declared_column_type("pg_enum", "enumlabel"), Some("name"));
         assert_eq!(declared_column_type("pg_enum", "enumtypid"), None);

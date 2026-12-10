@@ -351,8 +351,9 @@ impl ColumnValue {
             Self::Int8(value) => SqlValue::Integer(*value),
             Self::Float4(value) => SqlValue::Real(float4_as_f64(*value)),
             Self::Bool(value) => SqlValue::Integer(i64::from(*value)),
-            Self::Char('\0') => SqlValue::Text(String::new()),
-            Self::Char(value) => SqlValue::Text(value.to_string()),
+            // The stored form of the registered type `"char"`: the byte.
+            // `one_char` gives only ASCII, which is one byte.
+            Self::Char(value) => SqlValue::Integer(i64::from(u32::from(*value))),
             Self::Text(value) => SqlValue::Text(value.clone()),
             Self::Oids(values) => list(values, vector),
             Self::Int2s(values) => list(values, vector),
@@ -636,9 +637,10 @@ mod tests {
             ("bool", bare("FLOAT8PASSBYVAL"), SqlValue::Integer(1)),
             ("float4", bare("0.01"), SqlValue::Real(0.01)),
             ("float4", bare("1"), SqlValue::Real(1.0)),
-            ("char", bare("b"), text("b")),
-            ("char", quoted(","), text(",")),
-            ("char", bare("ALIGNOF_POINTER"), text("d")),
+            ("char", bare("b"), SqlValue::Integer(98)),
+            ("char", quoted(","), SqlValue::Integer(44)),
+            ("char", bare("ALIGNOF_POINTER"), SqlValue::Integer(100)),
+            ("char", quoted(""), SqlValue::Integer(0)),
             ("name", bare("bool"), text("bool")),
             ("name", bare("POSTGRES"), text("postgres")),
             (

@@ -228,7 +228,7 @@ pub static PG_AGGREGATE: [PgAggregate; 161] = [
 
 impl PgAggregate {
     /// The `CREATE TABLE` statement of `pg_aggregate` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_aggregate(aggfnoid INTEGER NOT NULL, aggkind TEXT NOT NULL, aggnumdirectargs INTEGER NOT NULL, aggtransfn INTEGER NOT NULL, aggfinalfn INTEGER NOT NULL, aggcombinefn INTEGER NOT NULL, aggserialfn INTEGER NOT NULL, aggdeserialfn INTEGER NOT NULL, aggmtransfn INTEGER NOT NULL, aggminvtransfn INTEGER NOT NULL, aggmfinalfn INTEGER NOT NULL, aggfinalextra BOOLEAN NOT NULL, aggmfinalextra BOOLEAN NOT NULL, aggfinalmodify TEXT NOT NULL, aggmfinalmodify TEXT NOT NULL, aggsortop INTEGER NOT NULL, aggtranstype INTEGER NOT NULL, aggtransspace INTEGER NOT NULL, aggmtranstype INTEGER NOT NULL, aggmtransspace INTEGER NOT NULL, agginitval TEXT, aggminitval TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_aggregate(aggfnoid INTEGER NOT NULL, aggkind \"char\" NOT NULL, aggnumdirectargs INTEGER NOT NULL, aggtransfn INTEGER NOT NULL, aggfinalfn INTEGER NOT NULL, aggcombinefn INTEGER NOT NULL, aggserialfn INTEGER NOT NULL, aggdeserialfn INTEGER NOT NULL, aggmtransfn INTEGER NOT NULL, aggminvtransfn INTEGER NOT NULL, aggmfinalfn INTEGER NOT NULL, aggfinalextra BOOLEAN NOT NULL, aggmfinalextra BOOLEAN NOT NULL, aggfinalmodify \"char\" NOT NULL, aggmfinalmodify \"char\" NOT NULL, aggsortop INTEGER NOT NULL, aggtranstype INTEGER NOT NULL, aggtransspace INTEGER NOT NULL, aggmtranstype INTEGER NOT NULL, aggmtransspace INTEGER NOT NULL, agginitval TEXT, aggminitval TEXT)";
     /// The `CREATE INDEX` statements of `pg_aggregate` in SQLite syntax: one for each index of `postgres.bki`.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_aggregate_fnoid_index ON pg_aggregate(aggfnoid)",
@@ -254,7 +254,7 @@ pub const PG_AGGREGATE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2600,
     create_sql: PgAggregate::CREATE_SQL,
     index_sql: PgAggregate::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AGGREGATE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.aggfnoid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgProc as CatalogTable>::OID, row.aggfnoid)), 0x34fb32c2),
+    rows: &CatalogRows::new(&PG_AGGREGATE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.aggfnoid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgProc as CatalogTable>::OID, row.aggfnoid)), 0xaea50fd9),
 };
 
 impl CatalogTable for PgAggregate {
@@ -289,7 +289,7 @@ pub static PG_AM: [PgAm; 7] = [
 
 impl PgAm {
     /// The `CREATE TABLE` statement of `pg_am` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_am(oid INTEGER PRIMARY KEY, amname TEXT NOT NULL, amhandler INTEGER NOT NULL, amtype TEXT NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_am(oid INTEGER PRIMARY KEY, amname TEXT NOT NULL, amhandler INTEGER NOT NULL, amtype \"char\" NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_am` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_am_name_index ON pg_am(amname)",
@@ -313,7 +313,7 @@ pub const PG_AM_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2601,
     create_sql: PgAm::CREATE_SQL,
     index_sql: PgAm::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AM, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAm as CatalogTable>::OID, row.oid)), 0xc29f9c3b),
+    rows: &CatalogRows::new(&PG_AM, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAm as CatalogTable>::OID, row.oid)), 0xcb727736),
 };
 
 impl CatalogTable for PgAm {
@@ -1291,7 +1291,7 @@ pub static PG_AMOP: [PgAmop; 945] = [
 
 impl PgAmop {
     /// The `CREATE TABLE` statement of `pg_amop` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_amop(oid INTEGER PRIMARY KEY, amopfamily INTEGER NOT NULL, amoplefttype INTEGER NOT NULL, amoprighttype INTEGER NOT NULL, amopstrategy INTEGER NOT NULL, amoppurpose TEXT NOT NULL, amopopr INTEGER NOT NULL, amopmethod INTEGER NOT NULL, amopsortfamily INTEGER NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_amop(oid INTEGER PRIMARY KEY, amopfamily INTEGER NOT NULL, amoplefttype INTEGER NOT NULL, amoprighttype INTEGER NOT NULL, amopstrategy INTEGER NOT NULL, amoppurpose \"char\" NOT NULL, amopopr INTEGER NOT NULL, amopmethod INTEGER NOT NULL, amopsortfamily INTEGER NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_amop` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_amop_fam_strat_index ON pg_amop(amopfamily, amoplefttype, amoprighttype, amopstrategy)",
@@ -1316,7 +1316,7 @@ pub const PG_AMOP_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2602,
     create_sql: PgAmop::CREATE_SQL,
     index_sql: PgAmop::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_AMOP, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAmop as CatalogTable>::OID, row.oid)), 0xbc70c4ad),
+    rows: &CatalogRows::new(&PG_AMOP, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgAmop as CatalogTable>::OID, row.oid)), 0xdced02aa),
 };
 
 impl CatalogTable for PgAmop {
@@ -5346,7 +5346,7 @@ pub static PG_ATTRIBUTE: [PgAttribute; 3161] = [
 
 impl PgAttribute {
     /// The `CREATE TABLE` statement of `pg_attribute` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_attribute(attrelid INTEGER NOT NULL, attname TEXT NOT NULL, atttypid INTEGER NOT NULL, attlen INTEGER NOT NULL, attnum INTEGER NOT NULL, atttypmod INTEGER NOT NULL, attndims INTEGER NOT NULL, attbyval BOOLEAN NOT NULL, attalign TEXT NOT NULL, attstorage TEXT NOT NULL, attcompression TEXT NOT NULL, attnotnull BOOLEAN NOT NULL, atthasdef BOOLEAN NOT NULL, atthasmissing BOOLEAN NOT NULL, attidentity TEXT NOT NULL, attgenerated TEXT NOT NULL, attisdropped BOOLEAN NOT NULL, attislocal BOOLEAN NOT NULL, attinhcount INTEGER NOT NULL, attcollation INTEGER NOT NULL, attstattarget INTEGER, attacl TEXT, attoptions TEXT, attfdwoptions TEXT, attmissingval TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_attribute(attrelid INTEGER NOT NULL, attname TEXT NOT NULL, atttypid INTEGER NOT NULL, attlen INTEGER NOT NULL, attnum INTEGER NOT NULL, atttypmod INTEGER NOT NULL, attndims INTEGER NOT NULL, attbyval BOOLEAN NOT NULL, attalign \"char\" NOT NULL, attstorage \"char\" NOT NULL, attcompression \"char\" NOT NULL, attnotnull BOOLEAN NOT NULL, atthasdef BOOLEAN NOT NULL, atthasmissing BOOLEAN NOT NULL, attidentity \"char\" NOT NULL, attgenerated \"char\" NOT NULL, attisdropped BOOLEAN NOT NULL, attislocal BOOLEAN NOT NULL, attinhcount INTEGER NOT NULL, attcollation INTEGER NOT NULL, attstattarget INTEGER, attacl TEXT, attoptions TEXT, attfdwoptions TEXT, attmissingval TEXT)";
     /// The `CREATE INDEX` statements of `pg_attribute` in SQLite syntax: one for each index of `postgres.bki`.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_attribute_relid_attnam_index ON pg_attribute(attrelid, attname)",
@@ -5366,7 +5366,7 @@ pub const PG_ATTRIBUTE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1249,
     create_sql: PgAttribute::CREATE_SQL,
     index_sql: PgAttribute::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_ATTRIBUTE, None, &[0, 4], Some(|row, column| match column { 0 => i64::from(row.attrelid), 1 => i64::from(row.attnum), _ => unreachable!("the key has 2 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.attrelid)), 0x46724f0f),
+    rows: &CatalogRows::new(&PG_ATTRIBUTE, None, &[0, 4], Some(|row, column| match column { 0 => i64::from(row.attrelid), 1 => i64::from(row.attnum), _ => unreachable!("the key has 2 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.attrelid)), 0x23b7cd3e),
 };
 
 impl CatalogTable for PgAttribute {
@@ -5768,7 +5768,7 @@ pub static PG_CAST: [PgCast; 235] = [
 
 impl PgCast {
     /// The `CREATE TABLE` statement of `pg_cast` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, castcontext TEXT NOT NULL, castmethod TEXT NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_cast` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_cast_source_target_index ON pg_cast(castsource, casttarget)",
@@ -5792,7 +5792,7 @@ pub const PG_CAST_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2605,
     create_sql: PgCast::CREATE_SQL,
     index_sql: PgCast::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CAST, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCast as CatalogTable>::OID, row.oid)), 0x1b33f10c),
+    rows: &CatalogRows::new(&PG_CAST, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCast as CatalogTable>::OID, row.oid)), 0x025a25aa),
 };
 
 impl CatalogTable for PgCast {
@@ -6265,7 +6265,7 @@ pub static PG_CLASS: [PgClass; 415] = [
 
 impl PgClass {
     /// The `CREATE TABLE` statement of `pg_class` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_class(oid INTEGER PRIMARY KEY, relname TEXT NOT NULL, relnamespace INTEGER NOT NULL, reltype INTEGER NOT NULL, reloftype INTEGER NOT NULL, relowner INTEGER NOT NULL, relam INTEGER NOT NULL, relfilenode INTEGER NOT NULL, reltablespace INTEGER NOT NULL, relpages INTEGER NOT NULL, reltuples REAL NOT NULL, relallvisible INTEGER NOT NULL, relallfrozen INTEGER NOT NULL, reltoastrelid INTEGER NOT NULL, relhasindex BOOLEAN NOT NULL, relisshared BOOLEAN NOT NULL, relpersistence TEXT NOT NULL, relkind TEXT NOT NULL, relnatts INTEGER NOT NULL, relchecks INTEGER NOT NULL, relhasrules BOOLEAN NOT NULL, relhastriggers BOOLEAN NOT NULL, relhassubclass BOOLEAN NOT NULL, relrowsecurity BOOLEAN NOT NULL, relforcerowsecurity BOOLEAN NOT NULL, relispopulated BOOLEAN NOT NULL, relreplident TEXT NOT NULL, relispartition BOOLEAN NOT NULL, relrewrite INTEGER NOT NULL, relfrozenxid INTEGER NOT NULL, relminmxid INTEGER NOT NULL, relacl TEXT, reloptions TEXT, relpartbound TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_class(oid INTEGER PRIMARY KEY, relname TEXT NOT NULL, relnamespace INTEGER NOT NULL, reltype INTEGER NOT NULL, reloftype INTEGER NOT NULL, relowner INTEGER NOT NULL, relam INTEGER NOT NULL, relfilenode INTEGER NOT NULL, reltablespace INTEGER NOT NULL, relpages INTEGER NOT NULL, reltuples REAL NOT NULL, relallvisible INTEGER NOT NULL, relallfrozen INTEGER NOT NULL, reltoastrelid INTEGER NOT NULL, relhasindex BOOLEAN NOT NULL, relisshared BOOLEAN NOT NULL, relpersistence \"char\" NOT NULL, relkind \"char\" NOT NULL, relnatts INTEGER NOT NULL, relchecks INTEGER NOT NULL, relhasrules BOOLEAN NOT NULL, relhastriggers BOOLEAN NOT NULL, relhassubclass BOOLEAN NOT NULL, relrowsecurity BOOLEAN NOT NULL, relforcerowsecurity BOOLEAN NOT NULL, relispopulated BOOLEAN NOT NULL, relreplident \"char\" NOT NULL, relispartition BOOLEAN NOT NULL, relrewrite INTEGER NOT NULL, relfrozenxid INTEGER NOT NULL, relminmxid INTEGER NOT NULL, relacl TEXT, reloptions TEXT, relpartbound TEXT)";
     /// The `CREATE INDEX` statements of `pg_class` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_class_relname_nsp_index ON pg_class(relname, relnamespace)",
@@ -6290,7 +6290,7 @@ pub const PG_CLASS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1259,
     create_sql: PgClass::CREATE_SQL,
     index_sql: PgClass::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CLASS, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.oid)), 0x8491b859),
+    rows: &CatalogRows::new(&PG_CLASS, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgClass as CatalogTable>::OID, row.oid)), 0x2dbe73f5),
 };
 
 impl CatalogTable for PgClass {
@@ -7206,7 +7206,7 @@ pub static PG_COLLATION: [PgCollation; 880] = [
 
 impl PgCollation {
     /// The `CREATE TABLE` statement of `pg_collation` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_collation(oid INTEGER PRIMARY KEY, collname TEXT NOT NULL, collnamespace INTEGER NOT NULL, collowner INTEGER NOT NULL, collprovider TEXT NOT NULL, collisdeterministic BOOLEAN NOT NULL, collencoding INTEGER NOT NULL, collcollate TEXT, collctype TEXT, colllocale TEXT, collicurules TEXT, collversion TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_collation(oid INTEGER PRIMARY KEY, collname TEXT NOT NULL, collnamespace INTEGER NOT NULL, collowner INTEGER NOT NULL, collprovider \"char\" NOT NULL, collisdeterministic BOOLEAN NOT NULL, collencoding INTEGER NOT NULL, collcollate TEXT, collctype TEXT, colllocale TEXT, collicurules TEXT, collversion TEXT)";
     /// The `CREATE INDEX` statements of `pg_collation` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_collation_name_enc_nsp_index ON pg_collation(collname, collencoding, collnamespace)",
@@ -7230,7 +7230,7 @@ pub const PG_COLLATION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3456,
     create_sql: PgCollation::CREATE_SQL,
     index_sql: PgCollation::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_COLLATION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCollation as CatalogTable>::OID, row.oid)), 0x58d2109b),
+    rows: &CatalogRows::new(&PG_COLLATION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgCollation as CatalogTable>::OID, row.oid)), 0xa5205be0),
 };
 
 impl CatalogTable for PgCollation {
@@ -7476,7 +7476,7 @@ pub static PG_CONSTRAINT: [PgConstraint; 194] = [
 
 impl PgConstraint {
     /// The `CREATE TABLE` statement of `pg_constraint` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_constraint(oid INTEGER PRIMARY KEY, conname TEXT NOT NULL, connamespace INTEGER NOT NULL, contype TEXT NOT NULL, condeferrable BOOLEAN NOT NULL, condeferred BOOLEAN NOT NULL, conenforced BOOLEAN NOT NULL, convalidated BOOLEAN NOT NULL, conrelid INTEGER NOT NULL, contypid INTEGER NOT NULL, conindid INTEGER NOT NULL, conparentid INTEGER NOT NULL, confrelid INTEGER NOT NULL, confupdtype TEXT NOT NULL, confdeltype TEXT NOT NULL, confmatchtype TEXT NOT NULL, conislocal BOOLEAN NOT NULL, coninhcount INTEGER NOT NULL, connoinherit BOOLEAN NOT NULL, conperiod BOOLEAN NOT NULL, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, confdelsetcols TEXT, conexclop TEXT, conbin TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_constraint(oid INTEGER PRIMARY KEY, conname TEXT NOT NULL, connamespace INTEGER NOT NULL, contype \"char\" NOT NULL, condeferrable BOOLEAN NOT NULL, condeferred BOOLEAN NOT NULL, conenforced BOOLEAN NOT NULL, convalidated BOOLEAN NOT NULL, conrelid INTEGER NOT NULL, contypid INTEGER NOT NULL, conindid INTEGER NOT NULL, conparentid INTEGER NOT NULL, confrelid INTEGER NOT NULL, confupdtype \"char\" NOT NULL, confdeltype \"char\" NOT NULL, confmatchtype \"char\" NOT NULL, conislocal BOOLEAN NOT NULL, coninhcount INTEGER NOT NULL, connoinherit BOOLEAN NOT NULL, conperiod BOOLEAN NOT NULL, conkey TEXT, confkey TEXT, conpfeqop TEXT, conppeqop TEXT, conffeqop TEXT, confdelsetcols TEXT, conexclop TEXT, conbin TEXT)";
     /// The `CREATE INDEX` statements of `pg_constraint` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE INDEX pg_constraint_conname_nsp_index ON pg_constraint(conname, connamespace)",
@@ -7503,7 +7503,7 @@ pub const PG_CONSTRAINT_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2606,
     create_sql: PgConstraint::CREATE_SQL,
     index_sql: PgConstraint::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_CONSTRAINT, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgConstraint as CatalogTable>::OID, row.oid)), 0x43350e73),
+    rows: &CatalogRows::new(&PG_CONSTRAINT, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgConstraint as CatalogTable>::OID, row.oid)), 0x2b282791),
 };
 
 impl CatalogTable for PgConstraint {
@@ -7733,7 +7733,7 @@ pub static PG_DATABASE: [PgDatabase; 3] = [
 
 impl PgDatabase {
     /// The `CREATE TABLE` statement of `pg_database` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_database(oid INTEGER PRIMARY KEY, datname TEXT NOT NULL, datdba INTEGER NOT NULL, encoding INTEGER NOT NULL, datlocprovider TEXT NOT NULL, datistemplate BOOLEAN NOT NULL, datallowconn BOOLEAN NOT NULL, dathasloginevt BOOLEAN NOT NULL, datconnlimit INTEGER NOT NULL, datfrozenxid INTEGER NOT NULL, datminmxid INTEGER NOT NULL, dattablespace INTEGER NOT NULL, datcollate TEXT NOT NULL, datctype TEXT NOT NULL, datlocale TEXT, daticurules TEXT, datcollversion TEXT, datacl TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_database(oid INTEGER PRIMARY KEY, datname TEXT NOT NULL, datdba INTEGER NOT NULL, encoding INTEGER NOT NULL, datlocprovider \"char\" NOT NULL, datistemplate BOOLEAN NOT NULL, datallowconn BOOLEAN NOT NULL, dathasloginevt BOOLEAN NOT NULL, datconnlimit INTEGER NOT NULL, datfrozenxid INTEGER NOT NULL, datminmxid INTEGER NOT NULL, dattablespace INTEGER NOT NULL, datcollate TEXT NOT NULL, datctype TEXT NOT NULL, datlocale TEXT, daticurules TEXT, datcollversion TEXT, datacl TEXT)";
     /// The `CREATE INDEX` statements of `pg_database` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_database_datname_index ON pg_database(datname)",
@@ -7757,7 +7757,7 @@ pub const PG_DATABASE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1262,
     create_sql: PgDatabase::CREATE_SQL,
     index_sql: PgDatabase::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DATABASE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDatabase as CatalogTable>::OID, row.oid)), 0xa1e9d710),
+    rows: &CatalogRows::new(&PG_DATABASE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDatabase as CatalogTable>::OID, row.oid)), 0xa8bab332),
 };
 
 impl CatalogTable for PgDatabase {
@@ -7832,7 +7832,7 @@ pub static PG_DEFAULT_ACL: [PgDefaultAcl; 0] = [
 
 impl PgDefaultAcl {
     /// The `CREATE TABLE` statement of `pg_default_acl` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_default_acl(oid INTEGER PRIMARY KEY, defaclrole INTEGER NOT NULL, defaclnamespace INTEGER NOT NULL, defaclobjtype TEXT NOT NULL, defaclacl TEXT NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_default_acl(oid INTEGER PRIMARY KEY, defaclrole INTEGER NOT NULL, defaclnamespace INTEGER NOT NULL, defaclobjtype \"char\" NOT NULL, defaclacl TEXT NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_default_acl` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_default_acl_role_nsp_obj_index ON pg_default_acl(defaclrole, defaclnamespace, defaclobjtype)",
@@ -7856,7 +7856,7 @@ pub const PG_DEFAULT_ACL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 826,
     create_sql: PgDefaultAcl::CREATE_SQL,
     index_sql: PgDefaultAcl::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DEFAULT_ACL, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDefaultAcl as CatalogTable>::OID, row.oid)), 0x4119d77d),
+    rows: &CatalogRows::new(&PG_DEFAULT_ACL, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgDefaultAcl as CatalogTable>::OID, row.oid)), 0x7127e036),
 };
 
 impl CatalogTable for PgDefaultAcl {
@@ -9612,7 +9612,7 @@ pub static PG_DEPEND: [PgDepend; 1725] = [
 
 impl PgDepend {
     /// The `CREATE TABLE` statement of `pg_depend` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_depend(classid INTEGER NOT NULL, objid INTEGER NOT NULL, objsubid INTEGER NOT NULL, refclassid INTEGER NOT NULL, refobjid INTEGER NOT NULL, refobjsubid INTEGER NOT NULL, deptype TEXT NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_depend(classid INTEGER NOT NULL, objid INTEGER NOT NULL, objsubid INTEGER NOT NULL, refclassid INTEGER NOT NULL, refobjid INTEGER NOT NULL, refobjsubid INTEGER NOT NULL, deptype \"char\" NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_depend` in SQLite syntax: one for each index of `postgres.bki`.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE INDEX pg_depend_depender_index ON pg_depend(classid, objid, objsubid)",
@@ -9632,7 +9632,7 @@ pub const PG_DEPEND_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2608,
     create_sql: PgDepend::CREATE_SQL,
     index_sql: PgDepend::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_DEPEND, None, &[], None, Some(|row| (row.classid, row.objid)), 0x241e32bb),
+    rows: &CatalogRows::new(&PG_DEPEND, None, &[], None, Some(|row| (row.classid, row.objid)), 0x20a5f722),
 };
 
 impl CatalogTable for PgDepend {
@@ -15135,7 +15135,7 @@ pub static PG_EVENT_TRIGGER: [PgEventTrigger; 0] = [
 
 impl PgEventTrigger {
     /// The `CREATE TABLE` statement of `pg_event_trigger` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_event_trigger(oid INTEGER PRIMARY KEY, evtname TEXT NOT NULL, evtevent TEXT NOT NULL, evtowner INTEGER NOT NULL, evtfoid INTEGER NOT NULL, evtenabled TEXT NOT NULL, evttags TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_event_trigger(oid INTEGER PRIMARY KEY, evtname TEXT NOT NULL, evtevent TEXT NOT NULL, evtowner INTEGER NOT NULL, evtfoid INTEGER NOT NULL, evtenabled \"char\" NOT NULL, evttags TEXT)";
     /// The `CREATE INDEX` statements of `pg_event_trigger` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_event_trigger_evtname_index ON pg_event_trigger(evtname)",
@@ -15159,7 +15159,7 @@ pub const PG_EVENT_TRIGGER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3466,
     create_sql: PgEventTrigger::CREATE_SQL,
     index_sql: PgEventTrigger::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_EVENT_TRIGGER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgEventTrigger as CatalogTable>::OID, row.oid)), 0xbcc20d47),
+    rows: &CatalogRows::new(&PG_EVENT_TRIGGER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgEventTrigger as CatalogTable>::OID, row.oid)), 0xbb018b5a),
 };
 
 impl CatalogTable for PgEventTrigger {
@@ -15923,7 +15923,7 @@ pub static PG_INIT_PRIVS: [PgInitPrivs; 229] = [
 
 impl PgInitPrivs {
     /// The `CREATE TABLE` statement of `pg_init_privs` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_init_privs(objoid INTEGER NOT NULL, classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, privtype TEXT NOT NULL, initprivs TEXT NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_init_privs(objoid INTEGER NOT NULL, classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, privtype \"char\" NOT NULL, initprivs TEXT NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_init_privs` in SQLite syntax: one for each index of `postgres.bki`.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_init_privs_o_c_o_index ON pg_init_privs(objoid, classoid, objsubid)",
@@ -15942,7 +15942,7 @@ pub const PG_INIT_PRIVS_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3394,
     create_sql: PgInitPrivs::CREATE_SQL,
     index_sql: PgInitPrivs::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_INIT_PRIVS, None, &[0, 1, 2], Some(|row, column| match column { 0 => i64::from(row.objoid), 1 => i64::from(row.classoid), 2 => i64::from(row.objsubid), _ => unreachable!("the key has 3 columns") }), Some(|row| (row.classoid, row.objoid)), 0xa40a49c6),
+    rows: &CatalogRows::new(&PG_INIT_PRIVS, None, &[0, 1, 2], Some(|row, column| match column { 0 => i64::from(row.objoid), 1 => i64::from(row.classoid), 2 => i64::from(row.objsubid), _ => unreachable!("the key has 3 columns") }), Some(|row| (row.classoid, row.objoid)), 0x3e26e7d8),
 };
 
 impl CatalogTable for PgInitPrivs {
@@ -17228,7 +17228,7 @@ pub static PG_OPERATOR: [PgOperator; 799] = [
 
 impl PgOperator {
     /// The `CREATE TABLE` statement of `pg_operator` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_operator(oid INTEGER PRIMARY KEY, oprname TEXT NOT NULL, oprnamespace INTEGER NOT NULL, oprowner INTEGER NOT NULL, oprkind TEXT NOT NULL, oprcanmerge BOOLEAN NOT NULL, oprcanhash BOOLEAN NOT NULL, oprleft INTEGER NOT NULL, oprright INTEGER NOT NULL, oprresult INTEGER NOT NULL, oprcom INTEGER NOT NULL, oprnegate INTEGER NOT NULL, oprcode INTEGER NOT NULL, oprrest INTEGER NOT NULL, oprjoin INTEGER NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_operator(oid INTEGER PRIMARY KEY, oprname TEXT NOT NULL, oprnamespace INTEGER NOT NULL, oprowner INTEGER NOT NULL, oprkind \"char\" NOT NULL, oprcanmerge BOOLEAN NOT NULL, oprcanhash BOOLEAN NOT NULL, oprleft INTEGER NOT NULL, oprright INTEGER NOT NULL, oprresult INTEGER NOT NULL, oprcom INTEGER NOT NULL, oprnegate INTEGER NOT NULL, oprcode INTEGER NOT NULL, oprrest INTEGER NOT NULL, oprjoin INTEGER NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_operator` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_operator_oprname_l_r_n_index ON pg_operator(oprname, oprleft, oprright, oprnamespace)",
@@ -17252,7 +17252,7 @@ pub const PG_OPERATOR_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2617,
     create_sql: PgOperator::CREATE_SQL,
     index_sql: PgOperator::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_OPERATOR, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOperator as CatalogTable>::OID, row.oid)), 0x50244ec3),
+    rows: &CatalogRows::new(&PG_OPERATOR, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgOperator as CatalogTable>::OID, row.oid)), 0x2648c14f),
 };
 
 impl CatalogTable for PgOperator {
@@ -17534,7 +17534,7 @@ pub static PG_PARTITIONED_TABLE: [PgPartitionedTable; 0] = [
 
 impl PgPartitionedTable {
     /// The `CREATE TABLE` statement of `pg_partitioned_table` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_partitioned_table(partrelid INTEGER NOT NULL, partstrat TEXT NOT NULL, partnatts INTEGER NOT NULL, partdefid INTEGER NOT NULL, partattrs TEXT NOT NULL, partclass TEXT NOT NULL, partcollation TEXT NOT NULL, partexprs TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_partitioned_table(partrelid INTEGER NOT NULL, partstrat \"char\" NOT NULL, partnatts INTEGER NOT NULL, partdefid INTEGER NOT NULL, partattrs TEXT NOT NULL, partclass TEXT NOT NULL, partcollation TEXT NOT NULL, partexprs TEXT)";
     /// The `CREATE INDEX` statements of `pg_partitioned_table` in SQLite syntax: one for each index of `postgres.bki`.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_partitioned_table_partrelid_index ON pg_partitioned_table(partrelid)",
@@ -17560,7 +17560,7 @@ pub const PG_PARTITIONED_TABLE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3350,
     create_sql: PgPartitionedTable::CREATE_SQL,
     index_sql: PgPartitionedTable::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PARTITIONED_TABLE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.partrelid), _ => unreachable!("the key has 1 columns") }), None, 0xffebc6b1),
+    rows: &CatalogRows::new(&PG_PARTITIONED_TABLE, None, &[0], Some(|row, column| match column { 0 => i64::from(row.partrelid), _ => unreachable!("the key has 1 columns") }), None, 0xf43354aa),
 };
 
 impl CatalogTable for PgPartitionedTable {
@@ -17592,7 +17592,7 @@ pub static PG_POLICY: [PgPolicy; 0] = [
 
 impl PgPolicy {
     /// The `CREATE TABLE` statement of `pg_policy` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_policy(oid INTEGER PRIMARY KEY, polname TEXT NOT NULL, polrelid INTEGER NOT NULL, polcmd TEXT NOT NULL, polpermissive BOOLEAN NOT NULL, polroles TEXT NOT NULL, polqual TEXT, polwithcheck TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_policy(oid INTEGER PRIMARY KEY, polname TEXT NOT NULL, polrelid INTEGER NOT NULL, polcmd \"char\" NOT NULL, polpermissive BOOLEAN NOT NULL, polroles TEXT NOT NULL, polqual TEXT, polwithcheck TEXT)";
     /// The `CREATE INDEX` statements of `pg_policy` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_policy_polrelid_polname_index ON pg_policy(polrelid, polname)",
@@ -17616,7 +17616,7 @@ pub const PG_POLICY_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 3256,
     create_sql: PgPolicy::CREATE_SQL,
     index_sql: PgPolicy::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_POLICY, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPolicy as CatalogTable>::OID, row.oid)), 0xc1a4aa75),
+    rows: &CatalogRows::new(&PG_POLICY, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPolicy as CatalogTable>::OID, row.oid)), 0xe7f54b18),
 };
 
 impl CatalogTable for PgPolicy {
@@ -21083,7 +21083,7 @@ pub static PG_PROC: [PgProc; 3413] = [
 
 impl PgProc {
     /// The `CREATE TABLE` statement of `pg_proc` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_proc(oid INTEGER PRIMARY KEY, proname TEXT NOT NULL, pronamespace INTEGER NOT NULL, proowner INTEGER NOT NULL, prolang INTEGER NOT NULL, procost REAL NOT NULL, prorows REAL NOT NULL, provariadic INTEGER NOT NULL, prosupport INTEGER NOT NULL, prokind TEXT NOT NULL, prosecdef BOOLEAN NOT NULL, proleakproof BOOLEAN NOT NULL, proisstrict BOOLEAN NOT NULL, proretset BOOLEAN NOT NULL, provolatile TEXT NOT NULL, proparallel TEXT NOT NULL, pronargs INTEGER NOT NULL, pronargdefaults INTEGER NOT NULL, prorettype INTEGER NOT NULL, proargtypes TEXT NOT NULL, proallargtypes TEXT, proargmodes TEXT, proargnames TEXT, proargdefaults TEXT, protrftypes TEXT, prosrc TEXT NOT NULL, probin TEXT, prosqlbody TEXT, proconfig TEXT, proacl TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_proc(oid INTEGER PRIMARY KEY, proname TEXT NOT NULL, pronamespace INTEGER NOT NULL, proowner INTEGER NOT NULL, prolang INTEGER NOT NULL, procost REAL NOT NULL, prorows REAL NOT NULL, provariadic INTEGER NOT NULL, prosupport INTEGER NOT NULL, prokind \"char\" NOT NULL, prosecdef BOOLEAN NOT NULL, proleakproof BOOLEAN NOT NULL, proisstrict BOOLEAN NOT NULL, proretset BOOLEAN NOT NULL, provolatile \"char\" NOT NULL, proparallel \"char\" NOT NULL, pronargs INTEGER NOT NULL, pronargdefaults INTEGER NOT NULL, prorettype INTEGER NOT NULL, proargtypes TEXT NOT NULL, proallargtypes TEXT, proargmodes TEXT, proargnames TEXT, proargdefaults TEXT, protrftypes TEXT, prosrc TEXT NOT NULL, probin TEXT, prosqlbody TEXT, proconfig TEXT, proacl TEXT)";
     /// The `CREATE INDEX` statements of `pg_proc` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_proc_proname_args_nsp_index ON pg_proc(proname, proargtypes, pronamespace)",
@@ -21107,7 +21107,7 @@ pub const PG_PROC_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1255,
     create_sql: PgProc::CREATE_SQL,
     index_sql: PgProc::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PROC, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgProc as CatalogTable>::OID, row.oid)), 0xef20e5fd),
+    rows: &CatalogRows::new(&PG_PROC, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgProc as CatalogTable>::OID, row.oid)), 0xeaa5ac87),
 };
 
 impl CatalogTable for PgProc {
@@ -21141,7 +21141,7 @@ pub static PG_PUBLICATION: [PgPublication; 0] = [
 
 impl PgPublication {
     /// The `CREATE TABLE` statement of `pg_publication` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_publication(oid INTEGER PRIMARY KEY, pubname TEXT NOT NULL, pubowner INTEGER NOT NULL, puballtables BOOLEAN NOT NULL, pubinsert BOOLEAN NOT NULL, pubupdate BOOLEAN NOT NULL, pubdelete BOOLEAN NOT NULL, pubtruncate BOOLEAN NOT NULL, pubviaroot BOOLEAN NOT NULL, pubgencols TEXT NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_publication(oid INTEGER PRIMARY KEY, pubname TEXT NOT NULL, pubowner INTEGER NOT NULL, puballtables BOOLEAN NOT NULL, pubinsert BOOLEAN NOT NULL, pubupdate BOOLEAN NOT NULL, pubdelete BOOLEAN NOT NULL, pubtruncate BOOLEAN NOT NULL, pubviaroot BOOLEAN NOT NULL, pubgencols \"char\" NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_publication` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_publication_pubname_index ON pg_publication(pubname)",
@@ -21165,7 +21165,7 @@ pub const PG_PUBLICATION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6104,
     create_sql: PgPublication::CREATE_SQL,
     index_sql: PgPublication::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_PUBLICATION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublication as CatalogTable>::OID, row.oid)), 0x922071bf),
+    rows: &CatalogRows::new(&PG_PUBLICATION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgPublication as CatalogTable>::OID, row.oid)), 0x51fa2822),
 };
 
 impl CatalogTable for PgPublication {
@@ -21423,7 +21423,7 @@ pub static PG_REWRITE: [PgRewrite; 0] = [
 
 impl PgRewrite {
     /// The `CREATE TABLE` statement of `pg_rewrite` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_rewrite(oid INTEGER PRIMARY KEY, rulename TEXT NOT NULL, ev_class INTEGER NOT NULL, ev_type TEXT NOT NULL, ev_enabled TEXT NOT NULL, is_instead BOOLEAN NOT NULL, ev_qual TEXT NOT NULL, ev_action TEXT NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_rewrite(oid INTEGER PRIMARY KEY, rulename TEXT NOT NULL, ev_class INTEGER NOT NULL, ev_type \"char\" NOT NULL, ev_enabled \"char\" NOT NULL, is_instead BOOLEAN NOT NULL, ev_qual TEXT NOT NULL, ev_action TEXT NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_rewrite` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_rewrite_rel_rulename_index ON pg_rewrite(ev_class, rulename)",
@@ -21447,7 +21447,7 @@ pub const PG_REWRITE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2618,
     create_sql: PgRewrite::CREATE_SQL,
     index_sql: PgRewrite::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_REWRITE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgRewrite as CatalogTable>::OID, row.oid)), 0x6a9349c7),
+    rows: &CatalogRows::new(&PG_REWRITE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgRewrite as CatalogTable>::OID, row.oid)), 0x3fd18a8f),
 };
 
 impl CatalogTable for PgRewrite {
@@ -21584,7 +21584,7 @@ pub static PG_SHDEPEND: [PgShdepend; 0] = [
 
 impl PgShdepend {
     /// The `CREATE TABLE` statement of `pg_shdepend` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_shdepend(dbid INTEGER NOT NULL, classid INTEGER NOT NULL, objid INTEGER NOT NULL, objsubid INTEGER NOT NULL, refclassid INTEGER NOT NULL, refobjid INTEGER NOT NULL, deptype TEXT NOT NULL)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_shdepend(dbid INTEGER NOT NULL, classid INTEGER NOT NULL, objid INTEGER NOT NULL, objsubid INTEGER NOT NULL, refclassid INTEGER NOT NULL, refobjid INTEGER NOT NULL, deptype \"char\" NOT NULL)";
     /// The `CREATE INDEX` statements of `pg_shdepend` in SQLite syntax: one for each index of `postgres.bki`.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE INDEX pg_shdepend_depender_index ON pg_shdepend(dbid, classid, objid, objsubid)",
@@ -21604,7 +21604,7 @@ pub const PG_SHDEPEND_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1214,
     create_sql: PgShdepend::CREATE_SQL,
     index_sql: PgShdepend::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SHDEPEND, None, &[], None, None, 0xd5d04f0d),
+    rows: &CatalogRows::new(&PG_SHDEPEND, None, &[], None, None, 0xffa85e12),
 };
 
 impl CatalogTable for PgShdepend {
@@ -21923,7 +21923,7 @@ pub static PG_SUBSCRIPTION: [PgSubscription; 0] = [
 
 impl PgSubscription {
     /// The `CREATE TABLE` statement of `pg_subscription` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_subscription(oid INTEGER PRIMARY KEY, subdbid INTEGER NOT NULL, subskiplsn TEXT NOT NULL, subname TEXT NOT NULL, subowner INTEGER NOT NULL, subenabled BOOLEAN NOT NULL, subbinary BOOLEAN NOT NULL, substream TEXT NOT NULL, subtwophasestate TEXT NOT NULL, subdisableonerr BOOLEAN NOT NULL, subpasswordrequired BOOLEAN NOT NULL, subrunasowner BOOLEAN NOT NULL, subfailover BOOLEAN NOT NULL, subconninfo TEXT NOT NULL, subslotname TEXT, subsynccommit TEXT NOT NULL, subpublications TEXT NOT NULL, suborigin TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_subscription(oid INTEGER PRIMARY KEY, subdbid INTEGER NOT NULL, subskiplsn TEXT NOT NULL, subname TEXT NOT NULL, subowner INTEGER NOT NULL, subenabled BOOLEAN NOT NULL, subbinary BOOLEAN NOT NULL, substream \"char\" NOT NULL, subtwophasestate \"char\" NOT NULL, subdisableonerr BOOLEAN NOT NULL, subpasswordrequired BOOLEAN NOT NULL, subrunasowner BOOLEAN NOT NULL, subfailover BOOLEAN NOT NULL, subconninfo TEXT NOT NULL, subslotname TEXT, subsynccommit TEXT NOT NULL, subpublications TEXT NOT NULL, suborigin TEXT)";
     /// The `CREATE INDEX` statements of `pg_subscription` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_subscription_subname_index ON pg_subscription(subdbid, subname)",
@@ -21947,7 +21947,7 @@ pub const PG_SUBSCRIPTION_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6100,
     create_sql: PgSubscription::CREATE_SQL,
     index_sql: PgSubscription::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SUBSCRIPTION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgSubscription as CatalogTable>::OID, row.oid)), 0xa99dc474),
+    rows: &CatalogRows::new(&PG_SUBSCRIPTION, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgSubscription as CatalogTable>::OID, row.oid)), 0x5ec83394),
 };
 
 impl CatalogTable for PgSubscription {
@@ -21975,7 +21975,7 @@ pub static PG_SUBSCRIPTION_REL: [PgSubscriptionRel; 0] = [
 
 impl PgSubscriptionRel {
     /// The `CREATE TABLE` statement of `pg_subscription_rel` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_subscription_rel(srsubid INTEGER NOT NULL, srrelid INTEGER NOT NULL, srsubstate TEXT NOT NULL, srsublsn TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_subscription_rel(srsubid INTEGER NOT NULL, srrelid INTEGER NOT NULL, srsubstate \"char\" NOT NULL, srsublsn TEXT)";
     /// The `CREATE INDEX` statements of `pg_subscription_rel` in SQLite syntax: one for each index of `postgres.bki`.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_subscription_rel_srrelid_srsubid_index ON pg_subscription_rel(srrelid, srsubid)",
@@ -21994,7 +21994,7 @@ pub const PG_SUBSCRIPTION_REL_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 6102,
     create_sql: PgSubscriptionRel::CREATE_SQL,
     index_sql: PgSubscriptionRel::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_SUBSCRIPTION_REL, None, &[1, 0], Some(|row, column| match column { 0 => i64::from(row.srrelid), 1 => i64::from(row.srsubid), _ => unreachable!("the key has 2 columns") }), None, 0x853ed20e),
+    rows: &CatalogRows::new(&PG_SUBSCRIPTION_REL, None, &[1, 0], Some(|row, column| match column { 0 => i64::from(row.srrelid), 1 => i64::from(row.srsubid), _ => unreachable!("the key has 2 columns") }), None, 0xb6a40a43),
 };
 
 impl CatalogTable for PgSubscriptionRel {
@@ -22145,7 +22145,7 @@ pub static PG_TRIGGER: [PgTrigger; 0] = [
 
 impl PgTrigger {
     /// The `CREATE TABLE` statement of `pg_trigger` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_trigger(oid INTEGER PRIMARY KEY, tgrelid INTEGER NOT NULL, tgparentid INTEGER NOT NULL, tgname TEXT NOT NULL, tgfoid INTEGER NOT NULL, tgtype INTEGER NOT NULL, tgenabled TEXT NOT NULL, tgisinternal BOOLEAN NOT NULL, tgconstrrelid INTEGER NOT NULL, tgconstrindid INTEGER NOT NULL, tgconstraint INTEGER NOT NULL, tgdeferrable BOOLEAN NOT NULL, tginitdeferred BOOLEAN NOT NULL, tgnargs INTEGER NOT NULL, tgattr TEXT NOT NULL, tgargs BLOB NOT NULL, tgqual TEXT, tgoldtable TEXT, tgnewtable TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_trigger(oid INTEGER PRIMARY KEY, tgrelid INTEGER NOT NULL, tgparentid INTEGER NOT NULL, tgname TEXT NOT NULL, tgfoid INTEGER NOT NULL, tgtype INTEGER NOT NULL, tgenabled \"char\" NOT NULL, tgisinternal BOOLEAN NOT NULL, tgconstrrelid INTEGER NOT NULL, tgconstrindid INTEGER NOT NULL, tgconstraint INTEGER NOT NULL, tgdeferrable BOOLEAN NOT NULL, tginitdeferred BOOLEAN NOT NULL, tgnargs INTEGER NOT NULL, tgattr TEXT NOT NULL, tgargs BLOB NOT NULL, tgqual TEXT, tgoldtable TEXT, tgnewtable TEXT)";
     /// The `CREATE INDEX` statements of `pg_trigger` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE INDEX pg_trigger_tgconstraint_index ON pg_trigger(tgconstraint)",
@@ -22170,7 +22170,7 @@ pub const PG_TRIGGER_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 2620,
     create_sql: PgTrigger::CREATE_SQL,
     index_sql: PgTrigger::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TRIGGER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTrigger as CatalogTable>::OID, row.oid)), 0xe6f15829),
+    rows: &CatalogRows::new(&PG_TRIGGER, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgTrigger as CatalogTable>::OID, row.oid)), 0xa2fd21ce),
 };
 
 impl CatalogTable for PgTrigger {
@@ -23746,7 +23746,7 @@ pub static PG_TYPE: [PgType; 621] = [
 
 impl PgType {
     /// The `CREATE TABLE` statement of `pg_type` in SQLite syntax, with the columns in the order of `postgres.bki`.
-    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_type(oid INTEGER PRIMARY KEY, typname TEXT NOT NULL, typnamespace INTEGER NOT NULL, typowner INTEGER NOT NULL, typlen INTEGER NOT NULL, typbyval BOOLEAN NOT NULL, typtype TEXT NOT NULL, typcategory TEXT NOT NULL, typispreferred BOOLEAN NOT NULL, typisdefined BOOLEAN NOT NULL, typdelim TEXT NOT NULL, typrelid INTEGER NOT NULL, typsubscript INTEGER NOT NULL, typelem INTEGER NOT NULL, typarray INTEGER NOT NULL, typinput INTEGER NOT NULL, typoutput INTEGER NOT NULL, typreceive INTEGER NOT NULL, typsend INTEGER NOT NULL, typmodin INTEGER NOT NULL, typmodout INTEGER NOT NULL, typanalyze INTEGER NOT NULL, typalign TEXT NOT NULL, typstorage TEXT NOT NULL, typnotnull BOOLEAN NOT NULL, typbasetype INTEGER NOT NULL, typtypmod INTEGER NOT NULL, typndims INTEGER NOT NULL, typcollation INTEGER NOT NULL, typdefaultbin TEXT, typdefault TEXT, typacl TEXT)";
+    pub const CREATE_SQL: &'static str = "CREATE TABLE pg_type(oid INTEGER PRIMARY KEY, typname TEXT NOT NULL, typnamespace INTEGER NOT NULL, typowner INTEGER NOT NULL, typlen INTEGER NOT NULL, typbyval BOOLEAN NOT NULL, typtype \"char\" NOT NULL, typcategory \"char\" NOT NULL, typispreferred BOOLEAN NOT NULL, typisdefined BOOLEAN NOT NULL, typdelim \"char\" NOT NULL, typrelid INTEGER NOT NULL, typsubscript INTEGER NOT NULL, typelem INTEGER NOT NULL, typarray INTEGER NOT NULL, typinput INTEGER NOT NULL, typoutput INTEGER NOT NULL, typreceive INTEGER NOT NULL, typsend INTEGER NOT NULL, typmodin INTEGER NOT NULL, typmodout INTEGER NOT NULL, typanalyze INTEGER NOT NULL, typalign \"char\" NOT NULL, typstorage \"char\" NOT NULL, typnotnull BOOLEAN NOT NULL, typbasetype INTEGER NOT NULL, typtypmod INTEGER NOT NULL, typndims INTEGER NOT NULL, typcollation INTEGER NOT NULL, typdefaultbin TEXT, typdefault TEXT, typacl TEXT)";
     /// The `CREATE INDEX` statements of `pg_type` in SQLite syntax: one for each index of `postgres.bki`, except the unique index on `oid`, which the `INTEGER PRIMARY KEY` replaces.
     pub const INDEX_SQL: &'static [&'static str] = &[
         "CREATE UNIQUE INDEX pg_type_typname_nsp_index ON pg_type(typname, typnamespace)",
@@ -23770,7 +23770,7 @@ pub const PG_TYPE_CATALOG: BuiltinCatalog = BuiltinCatalog {
     oid: 1247,
     create_sql: PgType::CREATE_SQL,
     index_sql: PgType::INDEX_SQL,
-    rows: &CatalogRows::new(&PG_TYPE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgType as CatalogTable>::OID, row.oid)), 0x3c8be152),
+    rows: &CatalogRows::new(&PG_TYPE, Some(|row| row.oid), &[0], Some(|row, column| match column { 0 => i64::from(row.oid), _ => unreachable!("the key has 1 columns") }), Some(|row| (<PgType as CatalogTable>::OID, row.oid)), 0xaf19f300),
 };
 
 impl CatalogTable for PgType {

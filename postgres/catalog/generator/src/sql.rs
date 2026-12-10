@@ -72,16 +72,18 @@ impl TableSql {
     }
 }
 
-/// The SQLite column type of a bki type. These are the types that the
-/// PostgreSQL frontend gives its catalog tables. An array is TEXT, because
-/// SQLite has no array type and core decodes arrays only in STRICT tables,
-/// which a built-in catalog cannot be.
+/// The column type of a bki type. These are the types that the PostgreSQL
+/// frontend gives its catalog tables. `"char"` is the type of that name
+/// that the frontend registers. Its values are stored as numbers, so the
+/// built-in rows give a number for it. The other types are SQLite types,
+/// and an array is TEXT.
 fn column_type(bki_type: &str) -> Option<&'static str> {
     Some(match bki_type {
         "oid" | "regproc" | "xid" | "int2" | "int4" | "int8" => "INTEGER",
         "bool" => "BOOLEAN",
         "float4" => "REAL",
-        "char" | "name" | "text" | "pg_node_tree" => "TEXT",
+        "char" => "\"char\"",
+        "name" | "text" | "pg_node_tree" => "TEXT",
         "oidvector" | "int2vector" | "_oid" | "_int2" | "_float4" | "_char" | "_text"
         | "_aclitem" => "TEXT",
         "timestamptz" | "pg_lsn" | "anyarray" | "_pg_statistic" | "pg_ndistinct"
@@ -126,8 +128,8 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
         assert_eq!(
             sql.create_sql,
             "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
-             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, castcontext TEXT NOT NULL, \
-             castmethod TEXT NOT NULL)"
+             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, \
+             castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL)"
         );
         assert_eq!(
             sql.index_sql,
@@ -191,7 +193,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
             ("int8", "INTEGER"),
             ("bool", "BOOLEAN"),
             ("float4", "REAL"),
-            ("char", "TEXT"),
+            ("char", "\"char\""),
             ("name", "TEXT"),
             ("text", "TEXT"),
             ("pg_node_tree", "TEXT"),

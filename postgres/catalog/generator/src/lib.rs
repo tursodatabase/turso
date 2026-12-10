@@ -72,20 +72,22 @@
 //! The column types are those that the PostgreSQL frontend gives its
 //! catalog tables:
 //!
-//! | bki type                                          | SQLite type |
+//! | bki type                                          | column type |
 //! |---------------------------------------------------|-------------|
 //! | `oid`, `regproc`, `xid`, `int2`, `int4`, `int8`   | `INTEGER`   |
 //! | `bool`                                            | `BOOLEAN`   |
 //! | `float4`                                          | `REAL`      |
-//! | `char`, `name`, `text`, `pg_node_tree`            | `TEXT`      |
+//! | `char`                                            | `"char"`    |
+//! | `name`, `text`, `pg_node_tree`                    | `TEXT`      |
 //! | `oidvector`, `int2vector` and each array type     | `TEXT`      |
 //! | `timestamptz`, `pg_lsn`, `anyarray`, `_pg_statistic`, `pg_ndistinct`, `pg_dependencies`, `pg_mcv_list` | `TEXT` |
 //! | `bytea`                                           | `BLOB`      |
 //!
-//! An array is `TEXT` and not an array type such as `TEXT[]`, because core
-//! decodes arrays only in STRICT tables, and a built-in catalog cannot be
-//! STRICT. A `regproc` holds the oid of a function, as PostgreSQL stores
-//! it.
+//! `"char"` is the type that the PostgreSQL frontend registers, and the
+//! other column types are SQLite types. The type `"char"` applies only in a
+//! STRICT table, and the frontend makes the stored table of a catalog
+//! STRICT. An array is `TEXT` and not an array type such as `TEXT[]`. A
+//! `regproc` holds the oid of a function, as PostgreSQL stores it.
 
 //!
 //! # The built-in rows of a catalog
@@ -94,14 +96,14 @@
 //! for `pg_cast`, with `CREATE_SQL`, `INDEX_SQL` and the built-in rows of the
 //! table of the catalog. `BUILTIN_CATALOGS` has them all. The built-in rows write the
 //! values of a row in the order of the columns of `CREATE_SQL`, as
-//! PostgreSQL 18 prints them in its text output format:
+//! PostgreSQL 18 prints them in its text output format, except `char`:
 //!
 //! | bki type                                    | SQL value                         |
 //! |---------------------------------------------|-----------------------------------|
 //! | `oid`, `regproc`, `xid`, `int2`, `int4`, `int8` | integer                       |
 //! | `bool`                                      | integer 1 or 0                    |
 //! | `float4`                                    | real: the `f64` of the shortest text of the `f32`, so `0.01` and not `0.009999999776482582` |
-//! | `char`                                      | text of one ASCII character, and an empty text for the zero byte |
+//! | `char`                                      | integer: the byte of the one ASCII character, and 0 for the zero byte. This is the stored form of the registered type `"char"`, and the frontend prints it as PostgreSQL does |
 //! | `name`, `text`, `pg_node_tree`              | text, as in the file              |
 //! | `oidvector`, `int2vector`                   | text: the elements separated by spaces, such as `23 25`, and an empty text for no elements |
 //! | `_oid`, `_int2`, `_float4`, `_char`, `_text`, `_aclitem` | text: the elements in braces, separated by commas, such as `{i,o}`, with the quotes of `array_out` |
@@ -315,8 +317,8 @@ mod tests {
                 SqlValue::Integer(20),
                 SqlValue::Integer(21),
                 SqlValue::Integer(714),
-                SqlValue::Text("a".to_string()),
-                SqlValue::Text("f".to_string()),
+                SqlValue::Integer(97),
+                SqlValue::Integer(102),
             ]
         );
         let (_, pg_rewrite) = values

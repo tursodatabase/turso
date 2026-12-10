@@ -345,12 +345,12 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_has_the_sql_of_a_sqlite_table() {
+    fn a_catalog_has_the_sql_of_its_table() {
         assert_eq!(
             PgCast::CREATE_SQL,
             "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
              casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, \
-             castcontext TEXT NOT NULL, castmethod TEXT NOT NULL)"
+             castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL)"
         );
         assert_eq!(
             PgCast::INDEX_SQL,
@@ -551,13 +551,14 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(bool_type[column("pg_type", "typbyval")], int(1));
-        assert_eq!(bool_type[column("pg_type", "typcategory")], text("B"));
+        // A "char" is its byte, the stored form of the registered type.
+        assert_eq!(bool_type[column("pg_type", "typcategory")], int(66));
         assert_eq!(bool_type[column("pg_type", "typinput")], int(1242));
         assert_eq!(bool_type[column("pg_type", "typacl")], Cell::Null);
 
         assert_eq!(
             row("pg_cast", 10000),
-            [int(10000), int(20), int(21), int(714), text("a"), text("f")]
+            [int(10000), int(20), int(21), int(714), int(97), int(102)]
         );
 
         // regexp_replace(text, text, text): an oidvector and an array.
