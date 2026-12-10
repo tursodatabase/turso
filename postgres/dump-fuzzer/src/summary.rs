@@ -259,6 +259,8 @@ impl Generated {
                     continue;
                 }
                 N::VariableSetStmt(_) => "set",
+                N::CreateSeqStmt(_) => "create_sequence",
+                N::SelectStmt(select) if select.values_lists.is_empty() => "select",
                 _ => "other",
             };
             result.feature(feature);
@@ -299,6 +301,8 @@ impl Generated {
                 ["pg_catalog", "int8"] => "bigint",
                 ["pg_catalog", "bool"] => "boolean",
                 ["text"] | ["pg_catalog", "text"] => "text",
+                ["serial"] => "serial",
+                ["bigserial"] => "bigserial",
                 _ => "other",
             };
             self.feature(&format!(
