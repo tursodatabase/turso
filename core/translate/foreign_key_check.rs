@@ -1,4 +1,5 @@
 use crate::alloc::{vec, Arc, TursoIteratorExt, Vec};
+use crate::mvcc::database::read_set::FkRead;
 use crate::namespace::NamespaceId;
 use crate::schema::{BTreeTable, FkCheckItem, FkCheckParent, Index, Schema, Table};
 use crate::translate::emitter::{emit_columns_and_dependencies, Resolver};
@@ -36,6 +37,8 @@ pub fn translate_foreign_key_check(
             database_id,
             &child.table,
             &child.items,
+            // The pragma checks no write, so its reads decide nothing that COMMIT checks.
+            None,
             |program, item, _, rowid_reg| {
                 program.emit_string8(child.table.name.as_str().to_string(), result_base);
                 program.emit_insn(Insn::Copy {
@@ -122,13 +125,17 @@ enum OpenParent {
 /// `items` that the row breaks, the loop runs the bytecode of `on_violation`. A
 /// row breaks a foreign key when its key has no NULL and no parent row has that
 /// key. `on_violation` gets the foreign key, the registers of the columns of
-/// the row and the register of its rowid.
+/// the row and the register of its rowid. `child_read` is how the cursor of
+/// `table` reads for the check of a write, or None when the loop does not check
+/// a write, as PRAGMA foreign_key_check does. When it is not None, the cursors
+/// of the parents read as probes.
 pub(crate) fn emit_check_of_child(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     database_id: usize,
     table: &Arc<BTreeTable>,
     items: &[FkCheckItem],
+    child_read: Option<FkRead>,
     mut on_violation: impl FnMut(
         &mut ProgramBuilder,
         &FkCheckItem,
@@ -136,21 +143,23 @@ pub(crate) fn emit_check_of_child(
         usize,
     ) -> Result<()>,
 ) -> Result<()> {
-    let child_cursor_id = open_read_table(program, table, database_id);
-    let parents: Vec<OpenParent> = items
-        .iter()
-        .map(|item| match &item.parent {
+    let child_cursor_id = open_read_table(program, table, database_id, child_read)?;
+    let parent_read = child_read.map(|_| FkRead::Probe);
+    let mut parents: Vec<OpenParent> = vec![];
+    parents.try_reserve_exact(items.len())?;
+    for item in items {
+        parents.push(match &item.parent {
             FkCheckParent::Missing => OpenParent::Missing,
             FkCheckParent::Rowid { parent_tbl } => OpenParent::Rowid {
-                cursor_id: open_read_table(program, parent_tbl, database_id),
+                cursor_id: open_read_table(program, parent_tbl, database_id, parent_read)?,
             },
             FkCheckParent::Index { parent_tbl, index } => OpenParent::Index {
-                cursor_id: open_read_index(program, index, database_id),
+                cursor_id: open_read_index(program, index, database_id, parent_read)?,
                 parent_tbl: parent_tbl.clone(),
                 index: index.clone(),
             },
-        })
-        .try_collect()?;
+        });
+    }
 
     let rowid_reg = program.alloc_register();
     let loop_end = program.allocate_label();

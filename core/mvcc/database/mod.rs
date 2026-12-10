@@ -74,6 +74,9 @@ pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointSt
 
 mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
+pub(crate) mod read_set;
+pub use read_set::RangeCheck;
+use read_set::{ReadTracking, TxReadSet};
 
 #[cfg(feature = "conn_raw_api")]
 use super::persistent_storage::logical_log::{
@@ -1338,13 +1341,25 @@ pub(crate) struct TxSharedState {
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
     /// It only goes from false to true.
     pub(crate) abort_now: AtomicBool,
+    /// Which reads the cursors of this transaction record. It is fixed when the
+    /// transaction begins.
+    pub(crate) read_tracking: ReadTracking,
+    /// The key ranges that the closed cursors of this transaction read. `ROLLBACK TO` and
+    /// a statement rollback keep them, because the reads before the savepoint can still
+    /// have decided the writes that the transaction keeps. A cursor that writes a key that
+    /// it just probed moves the point of the probe aside, because the check of the write
+    /// set covers it. A rollback that removes the write puts that point back (see
+    /// [`TxReadSet::write_removed`]).
+    pub(crate) read_set: Mutex<TxReadSet>,
 }
 
 impl TxSharedState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(read_tracking: ReadTracking) -> Self {
         Self {
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
+            read_tracking,
+            read_set: Mutex::new(TxReadSet::default()),
         }
     }
 }
@@ -1357,6 +1372,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         read_mark: WalPos,
         portable_logical_changes: bool,
         isolation: IsolationLevel,
+        read_tracking: ReadTracking,
     ) -> Transaction<A> {
         Transaction {
             state: TransactionState::Active.into(),
@@ -1374,7 +1390,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
             holds_blocking_checkpoint_read: AtomicBool::new(false),
-            shared: Arc::new(TxSharedState::new()),
+            shared: Arc::new(TxSharedState::new(read_tracking)),
             created_table_ids: Mutex::new(Vec::new()),
         }
     }
@@ -6763,6 +6779,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         portable_logical_changes,
                         // The exclusive transaction is the only writer.
                         IsolationLevel::Serializable,
+                        // An exclusive transaction is serial, so no check reads its reads.
+                        ReadTracking::Off,
                     ),
                 );
             });
@@ -6919,6 +6937,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             CheckpointReadLockState::NotHeld,
             false,
             IsolationLevel::Snapshot,
+            ReadTracking::Off,
         )
     }
 
@@ -6939,6 +6958,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         checkpoint_read_guard: CheckpointReadLockState,
         portable_logical_changes: bool,
         isolation: IsolationLevel,
+        read_tracking: ReadTracking,
     ) -> Result<TxID> {
         turso_assert!(
             !checkpoint_read_guard.is_held() || !self.experimental_mvcc_passive_checkpoint,
@@ -7012,6 +7032,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     read_mark,
                     portable_logical_changes,
                     isolation,
+                    read_tracking,
                 ),
             );
         });
@@ -7803,6 +7824,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             deleted_index_versions.len()
         );
 
+        let tx_entry = self
+            .txs
+            .get(&tx_id)
+            .unwrap_or_else(|| panic!("Transaction {tx_id} not found while restoring savepoint"));
+        let tx = tx_entry.value();
+        if tx.shared.read_tracking != ReadTracking::Off {
+            // A cursor moves a point aside only after an insert, and the insert creates a
+            // version. So only the removal of a created version removes the write that
+            // covers a point.
+            let mut read_set = tx.shared.read_set.lock();
+            for (rowid, _) in &created_table_versions {
+                read_set.write_removed(rowid.table_id, &rowid.row_id);
+            }
+            for ((table_id, key), _) in &created_index_versions {
+                read_set.write_removed(*table_id, &RowKey::Record(key.clone()));
+            }
+        }
+
         let undoes_table_versions =
             !created_table_versions.is_empty() || !deleted_table_versions.is_empty();
         let undoes_index_versions =
@@ -7894,14 +7933,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             self.bump_index_rows_epoch();
         }
 
-        let tx = self
-            .txs
-            .get(&tx_id)
-            .unwrap_or_else(|| panic!("Transaction {tx_id} not found while restoring savepoint"));
         if undoes_table_versions || undoes_index_versions {
-            tx.value().note_write();
+            tx.note_write();
         }
-        let tx = tx.value();
         Self::remove_rolled_back_chains_from_write_set(tx, write_set_len_at_begin);
         *tx.header.write() = header;
         tx.header_dirty.store(header_dirty, Ordering::Release);
@@ -9125,6 +9159,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .get(&tx_id)
             .map(|tx| tx.value().isolation)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
+    }
+
+    /// The number of key ranges with `check` that the closed cursors of transaction
+    /// `tx_id` recorded for its COMMIT check. A table that the transaction read whole
+    /// counts as one.
+    #[cfg(any(test, debug_assertions))]
+    pub fn tx_read_range_count(&self, tx_id: TxID, check: RangeCheck) -> Result<usize> {
+        Ok(self
+            .tx_shared_state(tx_id)?
+            .read_set
+            .lock()
+            .range_count(check))
     }
 
     /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].

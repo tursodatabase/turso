@@ -16,6 +16,7 @@ use crate::storage::sqlite3_ondisk::DatabaseHeader;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::Mutex;
 use crate::sync::RwLock;
+use crate::types::SeekPurpose;
 use crate::{Completion, ConnectOpts, DatabaseOpts, LimboError, OpenFlags};
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
@@ -865,6 +866,7 @@ use crate::mvcc::database::{MvStore, Row, RowID};
 use crate::schema::IndexColumn;
 use crate::security::roles::SessionRole;
 use crate::types::Text;
+use crate::types::{SeekKey, SeekOp};
 use crate::Database;
 use crate::MemoryIO;
 use crate::Value;
@@ -920,6 +922,7 @@ fn test_mvcc_cursor_next_yields_with_injected_yield() {
             -i64::from(table_id),
             1,
         )),
+        read_set::CursorReads::Ranges(None),
     )
     .unwrap();
 
@@ -980,6 +983,7 @@ fn test_lazy_scan_cursor_basic() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges(None),
     )
     .unwrap();
 
@@ -1033,6 +1037,7 @@ fn test_lazy_scan_cursor_with_gaps() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges(None),
     )
     .unwrap();
 
@@ -1093,6 +1098,7 @@ fn test_cursor_basic() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges(None),
     )
     .unwrap();
 
@@ -1151,6 +1157,7 @@ fn test_prev_after_failed_exists_does_not_panic() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges(None),
     )
     .unwrap();
 
@@ -1170,6 +1177,730 @@ fn test_prev_after_failed_exists_does_not_panic() {
         rowids.push(rowid);
     }
     assert_eq!(rowids, vec![3, 2, 1]);
+}
+
+/// Commits a table with `keys`, then begins a transaction whose cursors record all their
+/// reads, as a SERIALIZABLE BEGIN CONCURRENT transaction does.
+fn setup_recording_db(keys: &[i64]) -> (MvccTestDb, u64, MVTableId) {
+    let (db, plain_tx_id, table_id, _) = setup_lazy_db(keys);
+    let pager = db.conn.pager.load().clone();
+    db.mvcc_store
+        .rollback_tx(plain_tx_id, pager.clone(), db.conn.as_ref(), 0);
+    let tx_id = db
+        .mvcc_store
+        .begin_tx_with_schema_generation_and_checkpoint_read_guard(
+            pager,
+            None,
+            CheckpointReadLockState::NotHeld,
+            false,
+            IsolationLevel::Serializable,
+            ReadTracking::All,
+        )
+        .unwrap();
+    (db, tx_id, table_id)
+}
+
+/// A table cursor that records its reads.
+fn recording_table_cursor(
+    db: &MvccTestDb,
+    tx_id: u64,
+    table_id: MVTableId,
+) -> MvccLazyCursor<MvccClock, crate::alloc::DynAllocator> {
+    MvccLazyCursor::new(
+        db.mvcc_store.clone(),
+        &db.conn,
+        tx_id,
+        i64::from(table_id),
+        MvccCursorType::Table,
+        Box::new(BTreeCursor::new(
+            db.conn.pager.load().clone(),
+            -i64::from(table_id),
+            1,
+        )),
+        read_set::CursorReads::Ranges(None),
+    )
+    .unwrap()
+}
+
+/// A read range of rowids: its lower and upper bound.
+type IntRange = (Bound<i64>, Bound<i64>);
+
+/// The ranges that the closed cursors of `tx_id` recorded for `table_id`, as integer
+/// bounds, and whether they are the whole table.
+fn recorded_int_ranges(db: &MvccTestDb, tx_id: u64, table_id: MVTableId) -> (Vec<IntRange>, bool) {
+    let shared = db.mvcc_store.tx_shared_state(tx_id).unwrap();
+    let read_set = shared.read_set.lock();
+    let (ranges, whole_table, open_cursors) = read_set
+        .table_ranges(table_id, read_set::RangeCheck::Versions)
+        .unwrap();
+    assert_eq!(open_cursors, 0, "a cursor is still open");
+    let int = |bound: &Bound<RowKey>| bound.as_ref().map(RowKey::to_int_or_panic);
+    let ranges = ranges
+        .iter()
+        .map(|range| (int(&range.lo), int(&range.hi)))
+        .collect();
+    (ranges, whole_table)
+}
+
+fn step_n(cursor: &mut impl CursorTrait, dir: IterationDirection, n: usize) {
+    for _ in 0..n {
+        let res = match dir {
+            IterationDirection::Forwards => cursor.next(),
+            IterationDirection::Backwards => cursor.prev(),
+        };
+        assert!(matches!(res.unwrap(), IOResult::Done(())));
+    }
+}
+
+fn current_rowid(cursor: &mut impl CursorTrait) -> Option<i64> {
+    let IOResult::Done(rowid) = cursor.rowid().unwrap() else {
+        panic!("rowid needs no IO for an MvStore row");
+    };
+    rowid
+}
+
+/// Only a BEGIN CONCURRENT transaction records reads: all of them at SERIALIZABLE, and
+/// those of foreign key cursors at SNAPSHOT. A foreign key probe checks the existence of
+/// keys, and each other read checks versions.
+#[test]
+fn test_read_tracking_at_begin() {
+    use crate::TransactionMode;
+    use read_set::{FkRead, RangeCheck};
+    let cases = [
+        (
+            TransactionMode::Concurrent,
+            IsolationLevel::Serializable,
+            ReadTracking::All,
+        ),
+        (
+            TransactionMode::Concurrent,
+            IsolationLevel::Snapshot,
+            ReadTracking::FkOnly,
+        ),
+        (
+            TransactionMode::Read,
+            IsolationLevel::Serializable,
+            ReadTracking::Off,
+        ),
+        (
+            TransactionMode::Write,
+            IsolationLevel::Serializable,
+            ReadTracking::Off,
+        ),
+        (
+            TransactionMode::None,
+            IsolationLevel::Serializable,
+            ReadTracking::Off,
+        ),
+    ];
+    for (mode, isolation, expected) in cases {
+        assert_eq!(
+            ReadTracking::at_begin(mode, isolation),
+            expected,
+            "{mode:?} {isolation:?}"
+        );
+    }
+    let checks = [ReadTracking::Off, ReadTracking::FkOnly, ReadTracking::All].map(|tracking| {
+        [None, Some(FkRead::Probe), Some(FkRead::Scan)].map(|fk_read| tracking.range_check(fk_read))
+    });
+    assert_eq!(
+        checks,
+        [
+            [None, None, None],
+            [
+                None,
+                Some(RangeCheck::Existence),
+                Some(RangeCheck::Versions)
+            ],
+            [
+                Some(RangeCheck::Versions),
+                Some(RangeCheck::Existence),
+                Some(RangeCheck::Versions)
+            ],
+        ]
+    );
+}
+
+/// A forward seek records one range from the seek key to the row where the cursor stops,
+/// and the steps in between record nothing.
+#[test]
+fn test_read_range_of_forward_seek_ends_at_last_row() {
+    let (db, tx_id, table_id) = setup_recording_db(&(1..=12).collect::<Vec<_>>());
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let found = cursor
+        .seek(SeekKey::TableRowId(5), SeekOp::GE { eq_only: false })
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+    step_n(&mut cursor, IterationDirection::Forwards, 4);
+    assert_eq!(current_rowid(&mut cursor), Some(9));
+    drop(cursor);
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (vec![(Bound::Included(5), Bound::Included(9))], false)
+    );
+}
+
+/// A backward walk records its range with the low key first.
+#[test]
+fn test_read_range_of_backward_seek_is_ordered_by_key() {
+    let (db, tx_id, table_id) = setup_recording_db(&(1..=12).collect::<Vec<_>>());
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let found = cursor
+        .seek(SeekKey::TableRowId(9), SeekOp::LE { eq_only: false })
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+    step_n(&mut cursor, IterationDirection::Backwards, 4);
+    assert_eq!(current_rowid(&mut cursor), Some(5));
+    drop(cursor);
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (vec![(Bound::Included(5), Bound::Included(9))], false)
+    );
+}
+
+/// An equality seek that finds no row records the point of its key.
+#[test]
+fn test_read_range_of_missed_equality_seek_is_its_key() {
+    let (db, tx_id, table_id) = setup_recording_db(&[1, 2, 3, 4, 5, 6, 8, 9]);
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let found = cursor
+        .seek(SeekKey::TableRowId(7), SeekOp::GE { eq_only: true })
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::NotFound)));
+    drop(cursor);
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (vec![(Bound::Included(7), Bound::Included(7))], false)
+    );
+}
+
+/// A rewind and a walk to the end record the whole key space of the table.
+#[test]
+fn test_read_range_of_full_scan_is_unbounded() {
+    let (db, tx_id, table_id) = setup_recording_db(&[1, 2, 3]);
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    assert!(matches!(cursor.rewind().unwrap(), IOResult::Done(())));
+    step_n(&mut cursor, IterationDirection::Forwards, 3);
+    assert!(!cursor.has_record());
+    drop(cursor);
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (vec![(Bound::Unbounded, Bound::Unbounded)], false)
+    );
+}
+
+/// A walk that turns ends its range where it turns and starts a range there in the
+/// other direction.
+#[test]
+fn test_read_range_ends_where_walk_turns() {
+    let (db, tx_id, table_id) = setup_recording_db(&(1..=12).collect::<Vec<_>>());
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let found = cursor
+        .seek(SeekKey::TableRowId(5), SeekOp::GE { eq_only: false })
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+    step_n(&mut cursor, IterationDirection::Forwards, 1);
+    step_n(&mut cursor, IterationDirection::Backwards, 2);
+    assert_eq!(current_rowid(&mut cursor), Some(4));
+    drop(cursor);
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (
+            vec![
+                (Bound::Included(5), Bound::Included(6)),
+                (Bound::Included(4), Bound::Included(6)),
+            ],
+            false
+        )
+    );
+}
+
+/// An insert of a key that an existence probe just missed removes the point of the
+/// probe, because the check of the write set covers the key. A probe that found its
+/// key keeps its point.
+#[test]
+fn test_insert_after_missed_probe_removes_probe_range() {
+    let (db, tx_id, table_id) = setup_recording_db(&[1, 2, 3]);
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    assert!(matches!(
+        cursor.exists(&Value::from_i64(3)).unwrap(),
+        IOResult::Done(true)
+    ));
+    assert!(matches!(
+        cursor.exists(&Value::from_i64(100)).unwrap(),
+        IOResult::Done(false)
+    ));
+    let record = generate_simple_string_record("new_row");
+    assert!(matches!(
+        cursor
+            .insert(&BTreeKey::TableRowId((100, Some(&record))))
+            .unwrap(),
+        IOResult::Done(())
+    ));
+    drop(cursor);
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (vec![(Bound::Included(3), Bound::Included(3))], false)
+    );
+}
+
+/// A savepoint rollback removes an insert from the write set. The insert had removed the
+/// point of the probe that decided it, so the rollback puts that point back.
+#[test]
+fn test_savepoint_rollback_restores_point_of_probe_before_insert() {
+    let (db, tx_id, table_id) = setup_recording_db(&[1, 2, 3]);
+    db.mvcc_store.begin_savepoint(tx_id);
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    assert!(matches!(
+        cursor.exists(&Value::from_i64(100)).unwrap(),
+        IOResult::Done(false)
+    ));
+    let record = generate_simple_string_record("new_row");
+    assert!(matches!(
+        cursor
+            .insert(&BTreeKey::TableRowId((100, Some(&record))))
+            .unwrap(),
+        IOResult::Done(())
+    ));
+    drop(cursor);
+    assert_eq!(recorded_int_ranges(&db, tx_id, table_id), (vec![], false));
+    assert!(db.mvcc_store.rollback_first_savepoint(tx_id).unwrap());
+    let row = db
+        .mvcc_store
+        .read(tx_id, &RowID::new(table_id, RowKey::Int(100)))
+        .unwrap();
+    assert!(row.is_none());
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (vec![(Bound::Included(100), Bound::Included(100))], false)
+    );
+}
+
+/// An INSERT into a UNIQUE index probes the indexed columns, a prefix of the index key,
+/// and then inserts the full key with the rowid. The insert removes the point of the
+/// prefix. A savepoint rollback that removes the insert puts back the point of the
+/// prefix, so the range covers a key with the same value and another rowid.
+#[test]
+fn test_savepoint_rollback_restores_unique_prefix_point() {
+    let db = MvccTestDb::new();
+    let index_id = new_uncheckpointed_table_id(&db);
+    let index_info = Arc::new(
+        IndexInfo::new(
+            std::array::from_fn::<_, 2, _>(|_| crate::types::KeyInfo {
+                sort_order: crate::ast::SortOrder::Asc,
+                collation: CollationSeq::BINARY,
+                nulls_order: None,
+            }),
+            true,
+            2,
+            true,
+        )
+        .unwrap(),
+    );
+    let pager = db.conn.pager.load().clone();
+    let tx_id = db
+        .mvcc_store
+        .begin_tx_with_schema_generation_and_checkpoint_read_guard(
+            pager.clone(),
+            None,
+            CheckpointReadLockState::NotHeld,
+            false,
+            IsolationLevel::Serializable,
+            ReadTracking::All,
+        )
+        .unwrap();
+    db.mvcc_store.begin_savepoint(tx_id);
+    let mut cursor = MvccLazyCursor::new(
+        db.mvcc_store.clone(),
+        &db.conn,
+        tx_id,
+        i64::from(index_id),
+        MvccCursorType::Index(index_info),
+        Box::new(BTreeCursor::new(pager, -i64::from(index_id), 2)),
+        read_set::CursorReads::Ranges(None),
+    )
+    .unwrap();
+    // The probe of NoConflict for the indexed column u = 5.
+    let prefix = ImmutableRecord::from_values(&[Value::from_i64(5)], 1).unwrap();
+    let found = cursor
+        .seek(
+            SeekKey::IndexKey(prefix.as_record_ref()),
+            SeekOp::GE { eq_only: true },
+        )
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::NotFound)));
+    // The IdxInsert of (5, rowid 100).
+    let full =
+        ImmutableRecord::from_values(&[Value::from_i64(5), Value::from_i64(100)], 2).unwrap();
+    let found = cursor
+        .seek_for(
+            SeekKey::IndexKey(full.as_record_ref()),
+            SeekOp::GE { eq_only: true },
+            SeekPurpose::Write,
+        )
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::NotFound)));
+    assert!(matches!(
+        cursor
+            .insert(&BTreeKey::new_index_key(full.as_record_ref()))
+            .unwrap(),
+        IOResult::Done(())
+    ));
+    drop(cursor);
+
+    let recorded = || {
+        let shared = db.mvcc_store.tx_shared_state(tx_id).unwrap();
+        let read_set = shared.read_set.lock();
+        let (ranges, whole_table, open_cursors) = read_set
+            .table_ranges(index_id, read_set::RangeCheck::Versions)
+            .unwrap();
+        assert_eq!((whole_table, open_cursors), (false, 0));
+        let values = |bound: &Bound<RowKey>| match bound {
+            Bound::Included(RowKey::Record(key)) => key
+                .key
+                .get_values_inline()
+                .unwrap()
+                .iter()
+                .map(|value| value.to_owned().unwrap())
+                .collect::<Vec<Value>>(),
+            other => panic!("expected an included index key, got {other:?}"),
+        };
+        ranges
+            .iter()
+            .map(|range| (values(&range.lo), values(&range.hi)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(recorded(), vec![]);
+    assert!(db.mvcc_store.rollback_first_savepoint(tx_id).unwrap());
+    assert_eq!(
+        recorded(),
+        vec![(vec![Value::from_i64(5)], vec![Value::from_i64(5)])]
+    );
+}
+
+/// A savepoint rollback of an insert that removed no point of a probe records nothing.
+#[test]
+fn test_savepoint_rollback_of_insert_without_probe_records_nothing() {
+    let (db, tx_id, table_id) = setup_recording_db(&[1, 2, 3]);
+    db.mvcc_store.begin_savepoint(tx_id);
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let record = generate_simple_string_record("new_row");
+    assert!(matches!(
+        cursor
+            .insert(&BTreeKey::TableRowId((100, Some(&record))))
+            .unwrap(),
+        IOResult::Done(())
+    ));
+    drop(cursor);
+    assert!(db.mvcc_store.rollback_first_savepoint(tx_id).unwrap());
+    assert_eq!(recorded_int_ranges(&db, tx_id, table_id), (vec![], false));
+}
+
+/// A seek that positions the cursor for a write records nothing. A step after it reads,
+/// so it records a range from the position of the write.
+#[test]
+fn test_seek_to_write_records_only_later_steps() {
+    let (db, tx_id, table_id) = setup_recording_db(&(1..=12).collect::<Vec<_>>());
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let found = cursor
+        .seek_for(
+            SeekKey::TableRowId(5),
+            SeekOp::GE { eq_only: true },
+            SeekPurpose::Write,
+        )
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+    assert!(matches!(cursor.seek_to_last().unwrap(), IOResult::Done(())));
+    drop(cursor);
+    assert_eq!(recorded_int_ranges(&db, tx_id, table_id), (vec![], false));
+
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let found = cursor
+        .seek_for(
+            SeekKey::TableRowId(5),
+            SeekOp::GE { eq_only: true },
+            SeekPurpose::Write,
+        )
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+    step_n(&mut cursor, IterationDirection::Forwards, 1);
+    assert_eq!(current_rowid(&mut cursor), Some(6));
+    drop(cursor);
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (vec![(Bound::Included(5), Bound::Included(6))], false)
+    );
+}
+
+/// A seek for a write to the row that the cursor is on, as IdxDelete does in a DELETE
+/// loop, keeps the open range. So the cursor walks on from the row as a cursor that does
+/// not record does, without a seek past the row.
+#[test]
+fn test_seek_to_write_at_current_row_keeps_open_range() {
+    use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWork};
+    let keys: Vec<i64> = (1..=12).collect();
+    let (plain_db, plain_tx_id, plain_table_id, _) = setup_lazy_db(&keys);
+    let (db, tx_id, table_id) = setup_recording_db(&keys);
+    let work_of_walk = |db: &MvccTestDb, tx_id: u64, table_id: MVTableId| -> CursorWork {
+        let work = new_cursor_work_handle();
+        let mut cursor = MvccLazyCursor::new(
+            db.mvcc_store.clone(),
+            &db.conn,
+            tx_id,
+            i64::from(table_id),
+            MvccCursorType::Table,
+            Box::new(BTreeCursor::new(
+                db.conn.pager.load().clone(),
+                -i64::from(table_id),
+                1,
+            )),
+            read_set::CursorReads::Ranges(None),
+        )
+        .unwrap()
+        .with_work_counters(work.clone());
+        let found = cursor
+            .seek(SeekKey::TableRowId(5), SeekOp::GE { eq_only: false })
+            .unwrap();
+        assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+        step_n(&mut cursor, IterationDirection::Forwards, 1);
+        let found = cursor
+            .seek_for(
+                SeekKey::TableRowId(6),
+                SeekOp::GE { eq_only: true },
+                SeekPurpose::Write,
+            )
+            .unwrap();
+        assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+        step_n(&mut cursor, IterationDirection::Forwards, 2);
+        assert_eq!(current_rowid(&mut cursor), Some(8));
+        drop(cursor);
+        cursor_work(&work).get()
+    };
+    let (plain, recording) = (
+        work_of_walk(&plain_db, plain_tx_id, plain_table_id),
+        work_of_walk(&db, tx_id, table_id),
+    );
+    assert_eq!(
+        (recording.seeks(), recording.entries_examined()),
+        (plain.seeks(), plain.entries_examined())
+    );
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (vec![(Bound::Included(5), Bound::Included(8))], false)
+    );
+}
+
+/// Seeks at keys that follow each other join into one range. Past
+/// `MAX_RANGES_PER_CURSOR` ranges, the cursor records the whole table and stops
+/// recording.
+#[test]
+fn test_read_ranges_join_and_widen_to_whole_table() {
+    let (db, tx_id, table_id) = setup_recording_db(&(1..=12).collect::<Vec<_>>());
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    for key in [2, 3, 4, 8] {
+        let found = cursor
+            .seek(SeekKey::TableRowId(key), SeekOp::GE { eq_only: true })
+            .unwrap();
+        assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+    }
+    drop(cursor);
+    assert_eq!(
+        recorded_int_ranges(&db, tx_id, table_id),
+        (
+            vec![
+                (Bound::Included(2), Bound::Included(4)),
+                (Bound::Included(8), Bound::Included(8)),
+            ],
+            false
+        )
+    );
+
+    let mut cursor = recording_table_cursor(&db, tx_id, table_id);
+    let seeks = read_set::MAX_RANGES_PER_CURSOR as i64 + 10;
+    for i in 0..seeks {
+        let found = cursor
+            .seek(
+                SeekKey::TableRowId(1000 + 2 * i),
+                SeekOp::GE { eq_only: true },
+            )
+            .unwrap();
+        assert!(matches!(found, IOResult::Done(SeekResult::NotFound)));
+    }
+    drop(cursor);
+    assert_eq!(recorded_int_ranges(&db, tx_id, table_id), (vec![], true));
+}
+
+/// An equality seek with a prefix of an index key records the prefix at both ends, so
+/// the range covers each entry with that prefix.
+#[test]
+fn test_read_range_of_index_prefix_seek_is_the_prefix() {
+    let db = MvccTestDb::new();
+    let index_id = new_uncheckpointed_table_id(&db);
+    let index_info = Arc::new(
+        IndexInfo::new(
+            std::array::from_fn::<_, 2, _>(|_| crate::types::KeyInfo {
+                sort_order: crate::ast::SortOrder::Asc,
+                collation: CollationSeq::BINARY,
+                nulls_order: None,
+            }),
+            true,
+            2,
+            false,
+        )
+        .unwrap(),
+    );
+    let index_key = |values: &[i64]| {
+        let values: Vec<Value> = values.iter().map(|v| Value::from_i64(*v)).collect();
+        let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
+        Arc::new(
+            SortableIndexKey::new_from_payload_in(
+                record.get_payload(),
+                index_info.clone(),
+                crate::alloc::TursoAllocator,
+            )
+            .unwrap(),
+        )
+    };
+    let pager = db.conn.pager.load().clone();
+    let writer = db.mvcc_store.begin_tx(pager.clone()).unwrap();
+    for key in [[2, 1], [3, 1], [3, 2], [4, 1]] {
+        let row = Row::new_index_row(RowID::new(index_id, RowKey::Record(index_key(&key))));
+        db.mvcc_store
+            .insert_to_table_or_index(writer, row, Some(index_id))
+            .unwrap();
+    }
+    commit_tx(db.mvcc_store.clone(), &db.conn, writer).unwrap();
+    let tx_id = db
+        .mvcc_store
+        .begin_tx_with_schema_generation_and_checkpoint_read_guard(
+            pager.clone(),
+            None,
+            CheckpointReadLockState::NotHeld,
+            false,
+            IsolationLevel::Serializable,
+            ReadTracking::All,
+        )
+        .unwrap();
+
+    let mut cursor = MvccLazyCursor::new(
+        db.mvcc_store.clone(),
+        &db.conn,
+        tx_id,
+        i64::from(index_id),
+        MvccCursorType::Index(index_info.clone()),
+        Box::new(BTreeCursor::new(pager, -i64::from(index_id), 2)),
+        read_set::CursorReads::Ranges(None),
+    )
+    .unwrap();
+    let prefix = ImmutableRecord::from_values(&[Value::from_i64(3)], 1).unwrap();
+    let found = cursor
+        .seek(
+            SeekKey::IndexKey(prefix.as_record_ref()),
+            SeekOp::GE { eq_only: true },
+        )
+        .unwrap();
+    assert!(matches!(found, IOResult::Done(SeekResult::Found)));
+    // The VDBE keeps the bound of SeekGE, so the loop ends at the first key past it.
+    cursor.keep_eq_bound();
+    step_n(&mut cursor, IterationDirection::Forwards, 2);
+    assert!(!cursor.has_record());
+    drop(cursor);
+
+    let shared = db.mvcc_store.tx_shared_state(tx_id).unwrap();
+    let read_set = shared.read_set.lock();
+    let (ranges, whole_table, open_cursors) = read_set
+        .table_ranges(index_id, read_set::RangeCheck::Versions)
+        .unwrap();
+    assert_eq!((whole_table, open_cursors), (false, 0));
+    let values = |bound: &Bound<RowKey>| match bound {
+        Bound::Included(RowKey::Record(key)) => key
+            .key
+            .get_values_inline()
+            .unwrap()
+            .iter()
+            .map(|value| value.to_owned().unwrap())
+            .collect::<Vec<Value>>(),
+        other => panic!("expected an included index key, got {other:?}"),
+    };
+    let ranges: Vec<_> = ranges
+        .iter()
+        .map(|range| (values(&range.lo), values(&range.hi)))
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![(vec![Value::from_i64(3)], vec![Value::from_i64(3)])]
+    );
+}
+
+/// A prefix key compares equal to each key that starts with it. A range of a prefix
+/// starts before and ends after each key with that prefix, so a join must not keep the
+/// bounds of a range of such keys.
+#[test]
+fn test_read_ranges_of_prefix_join_at_the_bounds_of_the_prefix() {
+    // As the cursor does for a seek key, a key has the IndexInfo of its own length.
+    let index_key = |values: &[i64]| {
+        let index_info = Arc::new(
+            IndexInfo::new(
+                std::array::from_fn::<_, 2, _>(|_| crate::types::KeyInfo {
+                    sort_order: crate::ast::SortOrder::Asc,
+                    collation: CollationSeq::BINARY,
+                    nulls_order: None,
+                }),
+                true,
+                values.len(),
+                false,
+            )
+            .unwrap(),
+        );
+        let values: Vec<Value> = values.iter().map(|v| Value::from_i64(*v)).collect();
+        let record = ImmutableRecord::from_values(&values, values.len()).unwrap();
+        RowKey::Record(Arc::new(
+            SortableIndexKey::new_from_payload_in(
+                record.get_payload(),
+                index_info,
+                crate::alloc::TursoAllocator,
+            )
+            .unwrap(),
+        ))
+    };
+    let mut ranges = read_set::CursorReadRanges::new(read_set::RangeCheck::Versions);
+    let forwards = IterationDirection::Forwards;
+    assert!(ranges.push(
+        Bound::Included(index_key(&[3, 7])),
+        Bound::Included(index_key(&[3, 9])),
+        forwards,
+    ));
+    assert!(ranges.push(
+        Bound::Included(index_key(&[3])),
+        Bound::Included(index_key(&[3])),
+        forwards,
+    ));
+    // This range starts in the prefix range and ends past it, so it widens it.
+    assert!(ranges.push(
+        Bound::Included(index_key(&[3, 2])),
+        Bound::Included(index_key(&[4, 1])),
+        forwards,
+    ));
+
+    let values = |bound: &Bound<RowKey>| match bound {
+        Bound::Included(RowKey::Record(key)) => key
+            .key
+            .get_values_inline()
+            .unwrap()
+            .iter()
+            .map(|value| value.to_owned().unwrap().as_int().unwrap())
+            .collect::<Vec<i64>>(),
+        other => panic!("expected an included index key, got {other:?}"),
+    };
+    let ranges: Vec<_> = ranges
+        .ranges
+        .iter()
+        .map(|range| (values(&range.lo), values(&range.hi)))
+        .collect();
+    assert_eq!(
+        ranges,
+        vec![(vec![3, 7], vec![3, 9]), (vec![3], vec![4, 1])]
+    );
 }
 
 /// What this test checks: Cursor traversal and seek operations honor MVCC visibility and key ordering under updates/deletes.
@@ -1197,6 +1928,7 @@ fn test_cursor_with_empty_table() {
         table_id,
         MvccCursorType::Table,
         Box::new(BTreeCursor::new(db.conn.pager.load().clone(), -table_id, 1)),
+        read_set::CursorReads::Ranges(None),
     )
     .unwrap();
     assert!(cursor.is_empty());
@@ -1222,6 +1954,7 @@ fn test_cursor_modification_during_scan() {
             btree_root_page,
             1,
         )),
+        read_set::CursorReads::Ranges(None),
     )
     .unwrap();
 
@@ -1337,7 +2070,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(super::ReadTracking::Off)),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -2503,7 +3236,7 @@ fn transaction_display() {
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(super::ReadTracking::Off)),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,

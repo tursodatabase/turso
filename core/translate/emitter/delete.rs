@@ -1,5 +1,6 @@
 use super::{emit_columns_and_dependencies, Resolver, Result, TranslateCtx};
 use crate::ast::{TableInternalId, TriggerEvent};
+use crate::mvcc::database::read_set::FkRead;
 use crate::namespace::NamespaceRef;
 use crate::{
     emit_explain,
@@ -461,7 +462,7 @@ pub fn emit_fk_child_decrement_for_key(
                 s.get_btree_table(fk_ref.fk.parent_namespace, fk_ref.fk.parent_table.as_str())
             })
             .expect("parent btree");
-        let pcur = open_read_table(program, &parent_tbl, database_id);
+        let pcur = open_read_table(program, &parent_tbl, database_id, Some(FkRead::Probe))?;
 
         let tmpi = program.alloc_register();
         program.emit_insn(Insn::Copy {
@@ -501,7 +502,7 @@ pub fn emit_fk_child_decrement_for_key(
             })
             .expect("parent btree");
         let idx = fk_ref.parent_unique_index.as_ref().expect("unique index");
-        let icur = open_read_index(program, idx, database_id);
+        let icur = open_read_index(program, idx, database_id, Some(FkRead::Probe))?;
 
         // Build probe from current child row
         let n = fk_ref.fk.child_columns.len();
