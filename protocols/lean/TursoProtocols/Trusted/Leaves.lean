@@ -132,7 +132,7 @@ The frames of the WAL file stay. The next commit writes from position 1 and
 starts a new checksum chain. The restart clears the frame cache and sets its
 high-water mark to 0. -/
 leaf applyRestart (rust := "core/storage/wal.rs:1470-1481 apply_restart" "core/storage/wal.rs:6293-6319 restart_wal_header"
-    "core/storage/wal.rs:6309-6312 restart_wal_header" "core/storage/wal.rs:2152-2190 restart_snapshot_from_authority")
+    "core/storage/wal.rs:6293-6312 restart_wal_header" "core/storage/wal.rs:2152-2190 restart_snapshot_from_authority")
     (s : CkSh) : CkSh :=
   { s with maxFrame := u64 0, nbackfill := 0, marks := restartMarks, cache := [], cacheHw := 0 }
 

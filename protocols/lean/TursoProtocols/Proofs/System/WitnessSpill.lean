@@ -18,6 +18,7 @@ open turso_protocols turso_protocols.wal_commit
 namespace TursoProtocols.System.WitnessSpill
 open TursoProtocols.System TursoProtocols.System.EndToEnd TursoProtocols.System.Witness
 open turso_protocols.wal_checkpoint (WalCkptCore PagerCkptCore CkptMode)
+open TursoProtocols.System.Durability (cacheFrames)
 
 attribute [local simp] CommitCore.step_once CommitCore.emit CommitCore.take_result
   CommitCore.after_sync CommitCore.after_header CommitCore.sync_error CommitCore.committed_range
@@ -34,13 +35,16 @@ theorem e_sb (s : Sys) (i : Nat) (tx : Tx) (h : tx.spill.isEmpty = false) :
 
 theorem e_s4 (s : Sys) (i : Nat) (tx : Tx) (h : (s.conn i).localMax = 0#u64) (hl : tx.spill.length = 1) :
     (coreStep gateOpts s i tx true ⟨.ReserveRange 0#u32 (u32 tx.spill.length), appendCfg, none, u32 tx.spill.length, none⟩).2 =
-      setJ ((writeFrames { s with cur := i } 1 tx.spill tx.id false).updConn i fun k => { k with dirty := true })
+      setJ (({ writeFrames { s with cur := i } 1 tx.spill tx.id false with
+          cache := (cacheFrames (writeFrames { s with cur := i } 1 tx.spill tx.id false) 1 tx.spill).cache,
+          cacheHw := (cacheFrames (writeFrames { s with cur := i } 1 tx.spill tx.id false) 1 tx.spill).cacheHw }).updConn i
+          fun k => { k with dirty := true })
         i tx true ⟨.AwaitWrites, appendCfg, some r1, u32 tx.spill.length, some .Ok⟩ false := by
   have hl' : ({ s with cur := i }.conn { s with cur := i }.cur).localMax = 0#u64 := h
   rw [hl]
   rw [coreStep_emit gateOpts s i tx true _ ⟨.AwaitWrites, appendCfg, some r1, u32 1, none⟩ { s with cur := i }
     (.WriteFrames r1 0#u32) (by simp [hl', add01, add01', r1])]
-  simp [effect, complete, r1]
+  rw [e_ws _ _ _ _ _ _ rfl]; rfl
 
 /-- The first `step_once` of a PASSIVE checkpoint fails when a reader holds
 read slot 0 and the WAL has frames to copy. -/

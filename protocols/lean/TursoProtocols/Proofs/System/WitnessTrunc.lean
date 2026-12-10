@@ -42,14 +42,14 @@ local macro "ck_eval" : tactic => `(tactic| (
       add_1_1, add_2_1, add_3_1, add_4_1, add01]))
 
 /-- The checkpoint part after the commit of `tx1`. -/
-def K0 : CkSh := ⟨1#u64, 0, none, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0⟩
+def K0 : CkSh := ⟨1#u64, 0, none, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0, [(0, 1)], 1⟩
 /-- After the guard: slot 1 moved up to frame 1. -/
-def KT : CkSh := ⟨1#u64, 0, none, true, true, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, List.replicate 5 0⟩
+def KT : CkSh := ⟨1#u64, 0, none, true, true, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, List.replicate 5 0, [(0, 1)], 1⟩
 /-- After `lock_restart`: slots 1..4 held exclusively. -/
 def KR : CkSh := ⟨1#u64, 0, none, true, true, [u32 0, NU, NU, NU, NU], [false, true, true, true, true],
-  List.replicate 5 0⟩
+  List.replicate 5 0, [(0, 1)], 1⟩
 /-- After `finish_restart`: the new WAL generation. -/
-def KA : CkSh := ⟨0#u64, 0, none, true, true, restartMarks, List.replicate 5 false, List.replicate 5 0⟩
+def KA : CkSh := ⟨0#u64, 0, none, true, true, restartMarks, List.replicate 5 false, List.replicate 5 0, [], 0⟩
 
 def cfgT : wal_checkpoint.WalCkptCfg := { mode := .Truncate none, sync_off := false, held_lock := false }
 def wt (ph : wal_checkpoint.WalCkptPhase) (wm : U64) (r : Option wal_checkpoint.WalCkptEffectResult) :

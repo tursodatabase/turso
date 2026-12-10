@@ -262,8 +262,8 @@ theorem coreStep_nb (s : Sys) (i tx sp c) : (coreStep gateOpts s i tx sp c).2.nb
   · rename_i h; have := step_once_nb (Result.match.isOk.1 h)
     rw [(effect_eq _ _ _ _ _ _).2]; simpa using this
   · rename_i h; have := step_once_nb (Result.match.isOk.1 h)
-    split <;> (try split) <;> simpa [Sys.updConn, rollbackTx_eq] using this
-  · rename_i h; have := step_once_nb (Result.match.isOk.1 h); simpa [Sys.updConn] using this
+    split <;> (try split) <;> (try rw [rollbackTx_eq]) <;> simpa [Sys.updConn] using this
+  · rename_i h; have := step_once_nb (Result.match.isOk.1 h); (try rw [rollbackTx_eq]); simpa [Sys.updConn] using this
   · rfl
 
 theorem flat_prefix_le {P P' : List Tx} (h : P <+: P') : (flat P).length ≤ (flat P').length := by
