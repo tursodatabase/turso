@@ -353,6 +353,35 @@ property SpillAckReachable
       GoodScripts scripts ∧ Reach scripts pages errs ckpts reads s ∧
       InS scripts t ∧ t.spill ≠ [] ∧ t.id ∈ s.acked
 
+/-- Rollback after a spill: a transaction that runs `ROLLBACK` after its spill
+(`Tx.undo`) writes no commit frame and is not acked. Each frame below
+`maxFrame` comes from another transaction, so a reader that reads up to
+`maxFrame` or less does not see its frames. A crash recovers a database that
+does not include it. The spill frames can stay in the WAL above `maxFrame`. -/
+property RollbackHidden (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat)
+    (s : Sys) (t : Tx)
+  requires
+    GoodScripts scripts
+    Reach scripts pages errs ckpts reads s
+    InS scripts t
+    t.spill ≠ []
+    t.undo = true
+  ensures
+    t.id ∉ s.written
+    t.id ∉ s.acked
+    ∀ (n : Nat) (h : n < s.wal.length), n < s.maxFrame.val → s.wal[n].val ≠ t.id
+    s.wal.length < 2^32 → ∃ S : List Tx, recover s = dbAfter pages S ∧ t ∉ S
+
+/-- A witness for `RollbackHidden`: a run reaches a state where a transaction
+rolled back after its spill, no transaction holds the write lock, and a spill
+frame of the transaction is still in the WAL. -/
+property RollbackReachable
+  ensures
+    ∃ (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat) (s : Sys) (t : Tx),
+      GoodScripts scripts ∧ Reach scripts pages errs ckpts reads s ∧
+      InS scripts t ∧ t.spill ≠ [] ∧ t.undo = true ∧ s.writer = none ∧
+      ∃ (n : Nat) (h : n < s.wal.length), s.wal[n].val = t.id
+
 /-! ## The WAL commit core alone
 
 In each property below, `env l e` is the result that the shell gives for the
