@@ -93,15 +93,47 @@ pub(crate) fn trace_remaining(_label: &'static str) {}
 /// stack that is left. It is the message of PostgreSQL's error.
 pub const STACK_DEPTH_LIMIT_EXCEEDED: &str = "stack depth limit exceeded";
 
-/// The planner stops when less stack than this is left.
+/// The planner stops when less stack than this is left, if the thread had at
+/// least two times this much stack when the statement started.
 const STACK_RESERVE: usize = 256 * 1024;
+
+std::thread_local! {
+    /// The reserve of the statement that this thread plans now, or None when
+    /// no check is active on this thread. The outermost check sets it, and its
+    /// guard clears it.
+    static STATEMENT_RESERVE: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Clears the reserve of the statement when the outermost check that set it
+/// ends.
+#[must_use]
+pub(crate) struct StackCheckGuard {
+    outermost: bool,
+}
+
+impl Drop for StackCheckGuard {
+    fn drop(&mut self) {
+        if self.outermost {
+            STATEMENT_RESERVE.with(|reserve| reserve.set(None));
+        }
+    }
+}
 
 /// Refuses to plan one more level of nested query, or to code one more level
 /// of nested expression, when the stack is almost used. The frontends bound
 /// the depth of queries and expressions, but on a thread with a small stack,
 /// such as a server worker, a query within these bounds can still use all of
 /// the stack.
-pub(crate) fn check_stack_depth() -> crate::Result<()> {
+///
+/// The first check of a statement on a thread is the outermost one. It sets
+/// the reserve to [STACK_RESERVE], or to half of the stack that is left if
+/// that is less. A fixed reserve refuses every statement on a thread whose
+/// whole stack is smaller than the reserve, and the planner of a usual
+/// statement does not need such a large part of a small stack. The checks
+/// that the outermost check calls, directly or not, use the same reserve.
+/// Keep the returned guard until the level that the check is for ends.
+pub(crate) fn check_stack_depth() -> crate::Result<StackCheckGuard> {
     // stacker reads the bounds of the thread's own stack. Code that runs on a
     // different stack, such as a shuttle task, reads 0 because stacker clips a
     // stack pointer below these bounds to 0. On the thread's own stack the
@@ -109,10 +141,17 @@ pub(crate) fn check_stack_depth() -> crate::Result<()> {
     // a reading of 0 means that the stack is not known, and the check passes.
     // On wasm, stacker cannot read the stack and gives None, so the check
     // passes.
-    if stacker::remaining_stack().is_some_and(|left| (1..STACK_RESERVE).contains(&left)) {
-        return Err(stack_depth_limit_exceeded_error());
-    }
-    Ok(())
+    let Some(left) = stacker::remaining_stack().filter(|&left| left != 0) else {
+        return Ok(StackCheckGuard { outermost: false });
+    };
+    STATEMENT_RESERVE.with(|reserve| match reserve.get() {
+        Some(limit) if left < limit => Err(stack_depth_limit_exceeded_error()),
+        Some(_) => Ok(StackCheckGuard { outermost: false }),
+        None => {
+            reserve.set(Some(STACK_RESERVE.min(left / 2)));
+            Ok(StackCheckGuard { outermost: true })
+        }
+    })
 }
 
 #[cold]
