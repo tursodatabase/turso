@@ -11,6 +11,7 @@ mod bytea_functions;
 mod datetime;
 mod float;
 mod float_operators;
+mod format_parser;
 mod integer;
 mod integer_casts;
 mod integer_comparisons;
