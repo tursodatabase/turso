@@ -613,15 +613,57 @@ pub fn reg_constants_to_resolve(parse_result: &ParseResult) -> Vec<RegConstant> 
             collect_stored_expressions(node, &mut stored);
         }
     }
-    let mut constants: Vec<RegConstant> = stored
-        .expressions
-        .iter()
-        .flat_map(|expression| expression.nodes())
-        .filter_map(|(node, ..)| reg_constant(node))
+    let nodes = || {
+        stored
+            .expressions
+            .iter()
+            .flat_map(|expression| expression.nodes())
+            .map(|(node, ..)| node)
+    };
+    let sequence_names: Vec<usize> = nodes().filter_map(sequence_name_location).collect();
+    let mut constants: Vec<RegConstant> = nodes()
+        .filter_map(reg_constant)
+        .filter(|constant| !sequence_names.contains(&constant.location))
         .chain(stored.defaults)
         .collect();
     constants.sort_by_key(|constant| constant.location);
     constants
+}
+
+/// Whether the engine runs the function `name` with `argument_count`
+/// arguments as one of its sequence functions, which take the name of the
+/// sequence as text where `pg_proc` has a regclass parameter.
+pub(crate) fn takes_sequence_name(name: &str, argument_count: usize) -> bool {
+    const SEQUENCE_SOURCES: [&str; 4] = ["nextval_oid", "currval_oid", "setval_oid", "setval3_oid"];
+    turso_pg_catalog::PG_PROC.iter().any(|row| {
+        row.pronamespace == turso_pg_catalog::PG_CATALOG_NAMESPACE
+            && usize::try_from(row.pronargs) == Ok(argument_count)
+            && row.proname.eq_ignore_ascii_case(name)
+            && SEQUENCE_SOURCES.contains(&row.prosrc)
+    })
+}
+
+/// The location of the string constant that a call of a sequence function
+/// casts to regclass, which the call reads as the name of the sequence.
+fn sequence_name_location(node: pg_query::NodeRef) -> Option<usize> {
+    let pg_query::NodeRef::FuncCall(call) = node else {
+        return None;
+    };
+    let name = call.funcname.last()?;
+    let Some(NodeEnum::String(name)) = &name.node else {
+        return None;
+    };
+    if !takes_sequence_name(&name.sval, call.args.len()) {
+        return None;
+    }
+    let Some(NodeEnum::TypeCast(cast)) = call.args.first()?.node.as_ref() else {
+        return None;
+    };
+    let constant = string_constant(
+        cast.arg.as_ref()?.node.as_ref()?,
+        reg_kind(cast.type_name.as_ref()?)?,
+    )?;
+    Some(constant.location)
 }
 
 /// What a statement stores: the expressions it keeps, and the string
@@ -1004,6 +1046,14 @@ mod tests {
                 .map(|constant| constant.kind)
                 .collect::<Vec<_>>(),
             [RegKind::Type, RegKind::Class]
+        );
+        let sequence = "CREATE TABLE r (c bigint DEFAULT nextval('s'::regclass), d regclass DEFAULT 't', e bigint DEFAULT setval('s'::regclass, 1) + abs('u'::regclass::oid))";
+        assert_eq!(
+            constants(sequence),
+            [
+                (sequence.find("'t'").unwrap(), "t".to_string()),
+                (sequence.find("'u'").unwrap(), "u".to_string()),
+            ]
         );
         assert!(constants("SELECT 't'::regclass").is_empty());
         assert!(constants("CREATE TABLE s AS SELECT 't'::regclass").is_empty());

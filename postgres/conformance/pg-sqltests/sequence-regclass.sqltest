@@ -1,0 +1,50 @@
+# Sequence functions called with the sequence as a regclass.
+
+@database :memory:
+
+test regclass-cast-default-inserts-the-next-values {
+    CREATE SEQUENCE cast_ins_seq;
+    CREATE TABLE cast_ins (id bigint DEFAULT nextval('cast_ins_seq'::regclass));
+    INSERT INTO cast_ins DEFAULT VALUES;
+    INSERT INTO cast_ins DEFAULT VALUES;
+    SELECT id FROM cast_ins ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+test regclass-cast-default-keeps-its-sequence-after-the-search-path-changes {
+    CREATE SCHEMA cast_sp;
+    CREATE SEQUENCE cast_sp.s;
+    SET search_path = cast_sp, public;
+    CREATE TABLE public.cast_sp_t (id bigint DEFAULT nextval('s'::regclass));
+    RESET search_path;
+    INSERT INTO cast_sp_t DEFAULT VALUES;
+    SELECT id FROM cast_sp_t;
+}
+expect {
+    1
+}
+
+test sequence-functions-take-a-regclass-cast {
+    CREATE SEQUENCE cast_fn_seq;
+    SELECT setval('cast_fn_seq'::regclass, 5);
+    SELECT nextval('cast_fn_seq'::regclass);
+    SELECT currval('cast_fn_seq'::regclass);
+}
+expect {
+    5
+    6
+    6
+}
+
+test drop-sequence-is-refused-while-a-regclass-cast-default-uses-it {
+    CREATE SEQUENCE cast_drop_seq;
+    CREATE TABLE cast_drop (id bigint DEFAULT nextval('cast_drop_seq'::regclass));
+    DROP SEQUENCE cast_drop_seq;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop sequence cast_drop_seq because other objects depend on it
+}
