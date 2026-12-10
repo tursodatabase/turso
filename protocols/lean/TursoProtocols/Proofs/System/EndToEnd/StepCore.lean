@@ -44,50 +44,98 @@ theorem so_c4 (x : U32) (sh : Sys) (h : x ≠ 0#u32) :
   · exact absurd rfl h
   · rfl
 
-theorem e_s1 (s : Sys) (i : Nat) (tx : Tx) :
+/-- The pages of the append run of the writer `i`. -/
+abbrev runQ (s : Sys) (i : Nat) (tx : Tx) : List Nat :=
+  if (s.conn i).svp.isSome then tx.undone else tx.spill
+
+theorem e_s1 (s : Sys) (i : Nat) (tx : Tx) {Q : List Nat} (hQ : runQ s i tx = Q) :
     (coreStep gateOpts s i tx true ⟨.LoadPages, appendCfg, none, 0#u32, none⟩).2 =
       setJ { s with cur := i } i tx true
-        ⟨.AwaitPages 0#u32, appendCfg, none, 0#u32, some (.Pages (u32 tx.spill.length))⟩ false := by
-  simp [coreStep, effect, appendCfg, complete]
+        ⟨.AwaitPages 0#u32, appendCfg, none, 0#u32, some (.Pages (u32 Q.length))⟩ false := by
+  subst hQ
+  simp only [runQ]
+  split <;> simp_all [coreStep, effect, appendCfg, complete, Sys.conn]
 
-theorem e_s2 (s : Sys) (i : Nat) (tx : Tx) (h : u32 tx.spill.length ≠ 0#u32) :
-    (coreStep gateOpts s i tx true ⟨.AwaitPages 0#u32, appendCfg, none, 0#u32, some (.Pages (u32 tx.spill.length))⟩).2 =
-      setJ { s with cur := i } i tx true ⟨.CheckHeader, appendCfg, none, u32 tx.spill.length, none⟩ false := by
+theorem e_s2 (s : Sys) (i : Nat) (tx : Tx) {x : U32} (h : x ≠ 0#u32) :
+    (coreStep gateOpts s i tx true ⟨.AwaitPages 0#u32, appendCfg, none, 0#u32, some (.Pages x)⟩).2 =
+      setJ { s with cur := i } i tx true ⟨.CheckHeader, appendCfg, none, x, none⟩ false := by
   simp only [coreStep, so_s2 _ _ h]
   simp
 
-theorem e_s3 (s : Sys) (i : Nat) (tx : Tx) :
-    (coreStep gateOpts s i tx true ⟨.CheckHeader, appendCfg, none, u32 tx.spill.length, none⟩).2 =
-      setJ { s with cur := i } i tx true ⟨.ReserveRange 0#u32 (u32 tx.spill.length), appendCfg, none, u32 tx.spill.length, none⟩ false := by
+theorem e_s3 (s : Sys) (i : Nat) (tx : Tx) (x : U32) :
+    (coreStep gateOpts s i tx true ⟨.CheckHeader, appendCfg, none, x, none⟩).2 =
+      setJ { s with cur := i } i tx true ⟨.ReserveRange 0#u32 x, appendCfg, none, x, none⟩ false := by
   simp [coreStep, effect, appendCfg, complete]
 
-theorem e_s5 (s : Sys) (i : Nat) (tx : Tx) r :
-    (coreStep gateOpts s i tx true ⟨.AwaitWrites, appendCfg, some r, u32 tx.spill.length, some .Ok⟩).2 =
-      setJ { s with cur := i } i tx true ⟨.PublishFrames, appendCfg, some r, u32 tx.spill.length, none⟩ false := by
+theorem e_s5 (s : Sys) (i : Nat) (tx : Tx) r (x : U32) :
+    (coreStep gateOpts s i tx true ⟨.AwaitWrites, appendCfg, some r, x, some .Ok⟩).2 =
+      setJ { s with cur := i } i tx true ⟨.PublishFrames, appendCfg, some r, x, none⟩ false := by
   simp [coreStep, effect, appendCfg, complete]
 
-theorem e_s6 (s : Sys) (i : Nat) (tx : Tx) r :
-    (coreStep gateOpts s i tx true ⟨.PublishFrames, appendCfg, some r, u32 tx.spill.length, none⟩).2 =
+theorem e_s6 (s : Sys) (i : Nat) (tx : Tx) r (x : U32) :
+    (coreStep gateOpts s i tx true ⟨.PublishFrames, appendCfg, some r, x, none⟩).2 =
       setJ ({ s with cur := i }.updConn i fun k => { k with localMax := r.last }) i tx true
-        ⟨.AwaitMarkSpilled, appendCfg, some r, u32 tx.spill.length, some .Ok⟩ false := by
+        ⟨.AwaitMarkSpilled, appendCfg, some r, x, some .Ok⟩ false := by
   simp [coreStep, effect, appendCfg, complete]
 
-theorem e_s7 (s : Sys) (i : Nat) (tx : Tx) r :
-    (coreStep gateOpts s i tx true ⟨.AwaitMarkSpilled, appendCfg, some r, u32 tx.spill.length, some .Ok⟩).2 =
-      setJ { s with cur := i } i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩ false := by
+theorem e_s7 (s : Sys) (i : Nat) (tx : Tx) r (x : U32) :
+    (coreStep gateOpts s i tx true ⟨.AwaitMarkSpilled, appendCfg, some r, x, some .Ok⟩).2 =
+      setJ { s with cur := i } i tx true ⟨.Done .Appended, appendCfg, some r, x, none⟩ false := by
   simp [coreStep, effect, appendCfg, complete]
 
-theorem e_s8 (s : Sys) (i : Nat) (tx : Tx) r (hu : tx.undo = false) :
-    (coreStep gateOpts s i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩).2 =
+theorem e_s8 (s : Sys) (i : Nat) (tx : Tx) r x (hsv : (s.conn i).svp = none) (hu : tx.undo = false)
+    (hd : tx.undone = []) :
+    (coreStep gateOpts s i tx true ⟨.Done .Appended, appendCfg, some r, x, none⟩).2 =
       setJ { s with cur := i } i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false := by
-  simp [coreStep, effect, appendCfg, newCore_commit, hu]
+  have hsv' : ({ s with cur := i }.conn i).svp = none := hsv
+  simp [coreStep, appendCfg, newCore_commit, hu, hd, hsv']
 
-theorem e_s8u (s : Sys) (i : Nat) (tx : Tx) r (hu : tx.undo = true) :
-    (coreStep gateOpts s i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩).2 =
+/-- After its spill, the writer takes a savepoint and starts the append run of
+the pages that the rollback to the savepoint drops. -/
+theorem e_s8v (s : Sys) (i : Nat) (tx : Tx) r x (hsv : (s.conn i).svp = none) (hu : tx.undo = false)
+    (hd : tx.undone ≠ []) :
+    (coreStep gateOpts s i tx true ⟨.Done .Appended, appendCfg, some r, x, none⟩).2 =
+      setJ ({ s with cur := i }.updConn i fun k => { k with svp := some (k.localMax, u32 s.gen) })
+        i tx true ⟨.LoadPages, appendCfg, none, 0#u32, none⟩ false := by
+  have hsv' : ({ s with cur := i }.conn i).svp = none := hsv
+  have hd' : tx.undone.isEmpty = false := by simpa using hd
+  rw [← newCore_append]
+  simp [coreStep, appendCfg, hu, hd', hsv', savepointPos]
+
+theorem e_s8u (s : Sys) (i : Nat) (tx : Tx) r x (hsv : (s.conn i).svp = none) (hu : tx.undo = true) :
+    (coreStep gateOpts s i tx true ⟨.Done .Appended, appendCfg, some r, x, none⟩).2 =
       { s with cur := i, writer := none, cache := (rollbackCache s s.maxFrame.val).cache,
                cacheHw := (rollbackCache s s.maxFrame.val).cacheHw }.updConn i fun k =>
         { k with job := .idle, script := k.script.drop 1, localMax := s.maxFrame } := by
-  simp [coreStep, appendCfg, hu, rollbackTx_eq]
+  have hsv' : ({ s with cur := i }.conn i).svp = none := hsv
+  simp [coreStep, appendCfg, hu, rollbackTx_eq, hsv']
+
+theorem rollbackSavepoint_eq (s : Sys) (i : Nat) (tx : Tx) (m : U64)
+    (hm : s.maxFrame.val ≤ m.val) (hl : m.val ≤ (s.conn i).localMax.val) :
+    rollbackSavepoint s i tx (m, u32 s.gen) = (.core i "rollback to savepoint",
+      setJ (Sys.updConn { s with cache := (rollbackCache s m.val).cache, cacheHw := (rollbackCache s m.val).cacheHw }
+          i fun k => { k with localMax := m, svp := none })
+        i tx false (newCore commitCfg) false) := by
+  have hlt : ¬ ((s.conn i).localMax.val < m.val) := by omega
+  have hlt' : ¬ (m < s.maxFrame) := by
+    intro h; have : m.val < s.maxFrame.val := h; omega
+  unfold rollbackSavepoint
+  rw [if_neg hlt]
+  simp [wal_rollback.plan, hlt']
+  by_cases h : s.cacheHw ≤ m.val <;> simp [rollbackCache, h]
+
+/-- At the end of the append run after a savepoint, the writer rolls back to
+the savepoint and starts the commit run. -/
+theorem e_s8r (s : Sys) (i : Nat) (tx : Tx) r x (m : U64) (hsv : (s.conn i).svp = some (m, u32 s.gen))
+    (hm : s.maxFrame.val ≤ m.val) (hl : m.val ≤ (s.conn i).localMax.val) :
+    (coreStep gateOpts s i tx true ⟨.Done .Appended, appendCfg, some r, x, none⟩).2 =
+      setJ (Sys.updConn
+          { s with cur := i, cache := (rollbackCache s m.val).cache, cacheHw := (rollbackCache s m.val).cacheHw }
+          i fun k => { k with localMax := m, svp := none })
+        i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false := by
+  have hsv' : ({ s with cur := i }.conn i).svp = some (m, u32 s.gen) := hsv
+  have e := rollbackSavepoint_eq { s with cur := i } i tx m hm hl
+  simp [coreStep, appendCfg, hsv', e, newCore_commit]
 
 theorem e_c1 (s : Sys) (i : Nat) (tx : Tx) :
     (coreStep gateOpts s i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩).2 =

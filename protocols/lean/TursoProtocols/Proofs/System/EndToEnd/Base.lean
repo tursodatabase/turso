@@ -343,31 +343,41 @@ def wtop (k : Conn) : Nat :=
   | .core _ _ c _ => max k.localMax.val ((c.range.map (·.last.val)).getD 0)
   | _ => k.localMax.val
 
+/-- The append run of the writer `i` that runs `tx`: it writes the pages `Q` after
+the frame `L`, and `X0` are the frames of `tx` before the run. Without a savepoint,
+the run writes the spill after the max frame. After a savepoint at the frame `L`
+of this WAL generation, the run writes the pages that the rollback to the
+savepoint drops. -/
+def Run (s : Sys) (i : Nat) (tx : Tx) (Q : List Nat) (L : Nat) (X0 : List Cnt) : Prop :=
+  ((s.conn i).svp = none ∧ Q = tx.spill ∧ L = mf s ∧ X0 = []) ∨
+  (∃ m : U64, (s.conn i).svp = some (m, u32 s.gen) ∧ m.val = L ∧ L = mf s + tx.spill.length ∧
+    L ≤ s.wal.length ∧ Q = tx.undone ∧ X0 = segS tx ∧ (tx.spill = [] ∨ tx.undo = false))
+
 /-- The stages of the core of the writer `i` that runs `tx`. `B` are the
 transactions of the earlier WAL generations, `g` the sequence number at the
 last restart, `P` the published transactions of this generation. -/
 inductive WSt (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (i : Nat) :
     Tx → Bool → CommitCore → Bool → Prop
-  | s1 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s B g P [] [] →
+  | s1 {tx Q L X0} : Q ≠ [] → lmx s i = L → NormIf s B g P X0 [] → Run s i tx Q L X0 →
       WSt s B g P i tx true ⟨.LoadPages, appendCfg, none, 0#u32, none⟩ false
-  | s2 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s B g P [] [] →
-      WSt s B g P i tx true ⟨.AwaitPages 0#u32, appendCfg, none, 0#u32, some (.Pages (u32 tx.spill.length))⟩ false
-  | s3 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s B g P [] [] →
-      WSt s B g P i tx true ⟨.CheckHeader, appendCfg, none, u32 tx.spill.length, none⟩ false
-  | s4 {tx} : tx.spill ≠ [] → lmx s i = mf s → NormIf s B g P [] [] →
-      WSt s B g P i tx true ⟨.ReserveRange 0#u32 (u32 tx.spill.length), appendCfg, none, u32 tx.spill.length, none⟩ false
-  | s5 {tx} (r : FrameRange) : tx.spill ≠ [] → lmx s i = mf s → r.last.val = mf s + tx.spill.length →
-      mf s + tx.spill.length ≤ s.wal.length → NormIf s B g P (segS tx) [] →
-      WSt s B g P i tx true ⟨.AwaitWrites, appendCfg, some r, u32 tx.spill.length, some .Ok⟩ false
-  | s6 {tx} (r : FrameRange) : tx.spill ≠ [] → lmx s i = mf s → r.last.val = mf s + tx.spill.length →
-      mf s + tx.spill.length ≤ s.wal.length → NormIf s B g P (segS tx) [] →
-      WSt s B g P i tx true ⟨.PublishFrames, appendCfg, some r, u32 tx.spill.length, none⟩ false
-  | s7 {tx} (r : FrameRange) : tx.spill ≠ [] → lmx s i = mf s + tx.spill.length →
-      mf s + tx.spill.length ≤ s.wal.length → NormIf s B g P (segS tx) [] →
-      WSt s B g P i tx true ⟨.AwaitMarkSpilled, appendCfg, some r, u32 tx.spill.length, some .Ok⟩ false
-  | s8 {tx} (r : FrameRange) : tx.spill ≠ [] → lmx s i = mf s + tx.spill.length →
-      mf s + tx.spill.length ≤ s.wal.length → NormIf s B g P (segS tx) [] →
-      WSt s B g P i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩ false
+  | s2 {tx Q L X0} : Q ≠ [] → lmx s i = L → NormIf s B g P X0 [] → Run s i tx Q L X0 →
+      WSt s B g P i tx true ⟨.AwaitPages 0#u32, appendCfg, none, 0#u32, some (.Pages (u32 Q.length))⟩ false
+  | s3 {tx Q L X0} : Q ≠ [] → lmx s i = L → NormIf s B g P X0 [] → Run s i tx Q L X0 →
+      WSt s B g P i tx true ⟨.CheckHeader, appendCfg, none, u32 Q.length, none⟩ false
+  | s4 {tx Q L X0} : Q ≠ [] → lmx s i = L → NormIf s B g P X0 [] → Run s i tx Q L X0 →
+      WSt s B g P i tx true ⟨.ReserveRange 0#u32 (u32 Q.length), appendCfg, none, u32 Q.length, none⟩ false
+  | s5 {tx Q L X0} (r : FrameRange) : Q ≠ [] → lmx s i = L → r.last.val = L + Q.length →
+      L + Q.length ≤ s.wal.length → NormIf s B g P (X0 ++ seg Q tx.id false) [] → Run s i tx Q L X0 →
+      WSt s B g P i tx true ⟨.AwaitWrites, appendCfg, some r, u32 Q.length, some .Ok⟩ false
+  | s6 {tx Q L X0} (r : FrameRange) : Q ≠ [] → lmx s i = L → r.last.val = L + Q.length →
+      L + Q.length ≤ s.wal.length → NormIf s B g P (X0 ++ seg Q tx.id false) [] → Run s i tx Q L X0 →
+      WSt s B g P i tx true ⟨.PublishFrames, appendCfg, some r, u32 Q.length, none⟩ false
+  | s7 {tx Q L X0} (r : FrameRange) : Q ≠ [] → lmx s i = L + Q.length →
+      L + Q.length ≤ s.wal.length → NormIf s B g P (X0 ++ seg Q tx.id false) [] → Run s i tx Q L X0 →
+      WSt s B g P i tx true ⟨.AwaitMarkSpilled, appendCfg, some r, u32 Q.length, some .Ok⟩ false
+  | s8 {tx Q L X0} (r : FrameRange) : Q ≠ [] → lmx s i = L + Q.length →
+      L + Q.length ≤ s.wal.length → NormIf s B g P (X0 ++ seg Q tx.id false) [] → Run s i tx Q L X0 →
+      WSt s B g P i tx true ⟨.Done .Appended, appendCfg, some r, u32 Q.length, none⟩ false
   | c1 {tx} : lmx s i = mf s + tx.spill.length → mf s + tx.spill.length ≤ s.wal.length →
       NormIf s B g P (segS tx) [] → (tx.spill = [] ∨ tx.undo = false) →
       WSt s B g P i tx false ⟨.CheckHeader, commitCfg, none, 0#u32, none⟩ false

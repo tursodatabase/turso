@@ -65,7 +65,7 @@ theorem G_wal {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P) (hw : List.Foral
     (htail : TI sc s' B g P) (hops : OpsOk s') : G sc z s' B g P := by
   cases s; cases s'
   simp only [Sys.mk.injEq] at h
-  obtain ⟨rfl, -, rfl, -, -, -, rfl, rfl, rfl, rfl, -, rfl, rfl, rfl, rfl, rfl, -, -, rfl, rfl, rfl, rfl, -, -⟩ := h
+  obtain ⟨rfl, -, rfl, -, -, -, rfl, rfl, rfl, rfl, -, rfl, rfl, rfl, rfl, rfl, -, -, rfl, rfl, rfl, rfl, -, -, rfl⟩ := h
   exact { hG with
     leM := hw.length_eq ▸ hG.leM
     shape := (cnt_sameF (List.forall₂_take _ hw)).trans hG.shape
@@ -78,7 +78,7 @@ theorem G_wal {sc z} {s s' : Sys} {B g P} (hG : G sc z s B g P) (hw : List.Foral
     idle := fun h => (hG.idle h).congr hw rfl hsf
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl hw (dur_sameF hw) rfl hsf⟩
+      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl hw (dur_sameF hw) rfl hsf rfl rfl⟩
     ops := hops
     guard := hG.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl }
 
@@ -236,7 +236,11 @@ theorem G_normT {sc z} {s : Sys} {B g P} (hG : G sc z s B g P) (hsf : s.syncFail
     have h2 : Norm s B g P (segs tx) [tx.id] → ∃ X W, Norm s B g P X W ∧ ((∀ x ∈ X, x.2.2 = false) ∨
         ∃ F, X = segs F ∧ InS sc F ∧ ids (B ++ P) ++ [F.id] <+: s.written) :=
       fun h => ⟨segs tx, [tx.id], h, .inr ⟨tx, rfl, hin, by rw [h.written]⟩⟩
-    cases hst <;> first
+    cases hst with
+    | s1 _ _ h3 hR | s2 _ _ h3 hR | s3 _ _ h3 hR | s4 _ _ h3 hR => exact ⟨_, [], h3 hsf, .inl hR.nc0⟩
+    | s5 _ _ _ _ _ h3 hR | s6 _ _ _ _ _ h3 hR | s7 _ _ _ _ h3 hR | s8 _ _ _ _ h3 hR =>
+      exact ⟨_, [], h3 hsf, .inl hR.nc⟩
+    | _ => first
       | exact ⟨[], [], by assumption, .inl (by simp)⟩ | exact h1 _ (by assumption)
       | exact h2 (by assumption)
       | exact ⟨[], [], ‹NormIf _ _ _ _ _ _› hsf, .inl (by simp)⟩ | exact h1 _ (‹NormIf _ _ _ _ _ _› hsf)
@@ -592,24 +596,36 @@ theorem foldl_set_length (fs : List Frame) : ∀ v : List (Option Nat),
 /-! ## The start of a transaction -/
 
 theorem wst_begin {s : Sys} {B g P i tx} (hl : lmx s i = mf s) (hle : mf s ≤ s.wal.length)
-    (hn : NormIf s B g P [] []) :
-    WSt s B g P i tx (!tx.spill.isEmpty) (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)) false := by
+    (hn : NormIf s B g P [] [])
+    (hsv : (s.conn i).svp = if (tx.spill.isEmpty && !tx.undone.isEmpty) then some (s.maxFrame, u32 s.gen) else none) :
+    WSt s B g P i tx (!(tx.spill.isEmpty && tx.undone.isEmpty))
+      (newCore (if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg)) false := by
   by_cases he : tx.spill = []
   · have h0 : segS tx = [] := by simp [segS, seg, he]
-    simp only [he, List.isEmpty_nil, Bool.not_true, ↓reduceIte, newCore_commit]
-    exact .c1 (by rw [he, List.length_nil, Nat.add_zero]; exact hl)
-      (by rw [he, List.length_nil, Nat.add_zero]; exact hle) (h0 ▸ hn) (.inl he)
+    by_cases hd : tx.undone = []
+    · simp only [he, hd, List.isEmpty_nil, Bool.and_self, Bool.not_true, ↓reduceIte, newCore_commit]
+      exact .c1 (by rw [he, List.length_nil, Nat.add_zero]; exact hl)
+        (by rw [he, List.length_nil, Nat.add_zero]; exact hle) (h0 ▸ hn) (.inl he)
+    · have hd' : tx.undone.isEmpty = false := by simpa using hd
+      simp only [he, hd', List.isEmpty_nil, Bool.true_and, Bool.not_false, Bool.false_eq_true,
+        ↓reduceIte, newCore_append]
+      simp only [he, hd', List.isEmpty_nil, Bool.not_false, Bool.and_self, ↓reduceIte] at hsv
+      exact .s1 (X0 := segS tx) hd hl (by rw [h0]; exact hn)
+        (.inr ⟨s.maxFrame, hsv, rfl, by rw [he]; rfl, hle, rfl, rfl, .inl he⟩)
   · have he' : tx.spill.isEmpty = false := by simpa using he
-    simp only [he', Bool.not_false, Bool.false_eq_true, ↓reduceIte, newCore_append]
-    exact .s1 he hl hn
+    simp only [he', Bool.false_and, Bool.not_false, Bool.false_eq_true, ↓reduceIte, newCore_append]
+    simp only [he', Bool.false_and, Bool.false_eq_true, ↓reduceIte] at hsv
+    exact .s1 he hl hn (.inl ⟨hsv, rfl, rfl, rfl⟩)
 
 
 theorem G_begin {sc z} {s : Sys} {B g P} {i tx rest} {f : Conn → Conn} (hG : G sc z s B g P)
     (hi : i < s.conns.length) (hj : (s.conn i).job = .idle) (hs : (s.conn i).script = tx :: rest)
     (hw : s.writer = none) (hck : s.ckW = false) (hfl : (f (s.conn i)).localMax = s.maxFrame)
     (hfs : (f (s.conn i)).script = (s.conn i).script)
-    (hfj : (f (s.conn i)).job =
-      .core tx (!tx.spill.isEmpty) (newCore (if tx.spill.isEmpty then commitCfg else appendCfg)) false) :
+    (hfj : (f (s.conn i)).job = .core tx (!(tx.spill.isEmpty && tx.undone.isEmpty))
+      (newCore (if tx.spill.isEmpty && tx.undone.isEmpty then commitCfg else appendCfg)) false)
+    (hfv : (f (s.conn i)).svp =
+      if (tx.spill.isEmpty && !tx.undone.isEmpty) then some (s.maxFrame, u32 s.gen) else none) :
     G sc z { s.updConn i f with writer := some i } B g P := by
   have hown : ∀ op ∈ s.ops, op.owner ≠ i := hG.ops.not_owner (by simp [hj]) (by simp [hj])
   have hin : InS sc tx := hG.scr i hi tx (by rw [hs]; simp)
@@ -646,7 +662,8 @@ theorem G_begin {sc z} {s : Sys} {B g P} {i tx rest} {f : Conn → Conn} (hG : G
     subst hwi
     show ∀ x ∈ List.take (wtop (Sys.conn _ w)) s.wal, g < x.seq
     have htop : wtop (f (s.conn w)) = mf s := by
-      by_cases he : tx.spill.isEmpty <;> simp [wtop, hfj, he, newCore_commit, newCore_append, hfl]
+      cases hc : (tx.spill.isEmpty && tx.undone.isEmpty) <;> rw [hc] at hfj <;>
+        simp [wtop, hfj, newCore_commit, newCore_append, hfl]
     rw [hci, htop]; exact hG.gen
   · rw [hl] at hn
     refine CkJ.congr (s := s) ?_ rfl rfl rfl
@@ -661,9 +678,11 @@ theorem G_begin {sc z} {s : Sys} {B g P} {i tx rest} {f : Conn → Conn} (hG : G
   · intro w hw'
     have hwi : w = i := (Option.some.inj hw').symm
     subst hwi
-    refine ⟨hl ▸ hi, tx, _, _, false, by rw [hci, hfj], hin, wst_begin ?_ hG.leM (hG.idle hw)⟩
-    show (Sys.conn _ w).localMax.val = s.maxFrame.val
-    rw [hci, hfl]
+    refine ⟨hl ▸ hi, tx, _, _, false, by rw [hci, hfj], hin, wst_begin ?_ hG.leM (hG.idle hw) ?_⟩
+    · show (Sys.conn _ w).localMax.val = s.maxFrame.val
+      rw [hci, hfl]
+    · show (Sys.conn _ w).svp = _
+      rw [hci, hfv]; rfl
   · intro j hj' hwj
     rw [hl] at hj'
     have hji : j ≠ i := by rintro rfl; exact hwj rfl

@@ -93,7 +93,7 @@ theorem G_crs {sc z} {s : Sys} {B g P} {u : Bool} {mf nb : U64} {res} {k : CkSh}
     db := ⟨k, j, d1, d2, hT j d3, d4, d5, fun n hn => (d6 n hn).tgt rfl rfl rfl hT⟩
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id⟩
+      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id rfl rfl⟩
     guard := hG.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl hML hR
     rd := hrd }
 
@@ -112,7 +112,7 @@ theorem G_rload {sc z} {s : Sys} {B g P} (hG : G sc z s B g P) (r : Nat) (hr : r
     rd := hG.rd.swap hr (fun n => by rw [hst']; rfl) _ (fun _ _ => rfl) (fun _ => trivial)
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id⟩
+      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id rfl rfl⟩
     guard := hG.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl rfl }
 
 /-- A reader that starts a read transaction on a loaded snapshot keeps `G`. -/
@@ -192,7 +192,7 @@ theorem G_rend {sc z} {s : Sys} {B g P} (hG : G sc z s B g P) (r slot : Nat) {m 
     rd := hG.rd.drop hr hst' _ (fun _ => rfl)
     wtr := fun w hw' => by
       obtain ⟨a, tx, sp, c, b, h1, h2, h3⟩ := hG.wtr w hw'
-      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id⟩
+      exact ⟨a, tx, sp, c, b, h1, h2, h3.congr rfl rfl (sameF_refl _) id rfl id rfl rfl⟩
     guard := hG.guard.congr rfl (fun _ => rfl) (fun _ => rfl) rfl rfl (fun _ => rfl) rfl rfl
       (hsr := List.length_modify _ _ _) }
 
