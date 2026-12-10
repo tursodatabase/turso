@@ -1760,14 +1760,16 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             result
         );
         if result.wal_max_frame < watermark {
-            // A TRUNCATE or RESTART checkpoint on an app connection can empty the WAL after
-            // the salt read above. The next sync operation sees the new salt.
-            if self.main_wal_salt(coro).await? != main_wal_salt {
-                return Err(LimboError::Busy.into());
-            }
-            return Err(Error::DatabaseSyncEngineError(
-                format!("unable to checkpoint synced portion of WAL: result={result:?}, watermark={watermark}"),
-            ));
+            // The WAL has fewer frames than the watermark counts, so a TRUNCATE or RESTART
+            // checkpoint on an app connection restarted it. A restart copies every frame to the
+            // DB file first, so treat it as a new WAL, as above. The salt check above can miss
+            // it: after RESTART, the WAL file keeps its old salt until the next write.
+            self.update_meta(coro, |meta| {
+                meta.revert_since_wal_watermark = 0;
+                meta.revert_since_wal_salt = None;
+            })
+            .await?;
+            return Ok(SyncedWalCheckpoint::new(0, 0, None));
         }
         Ok(SyncedWalCheckpoint::new(
             watermark,
