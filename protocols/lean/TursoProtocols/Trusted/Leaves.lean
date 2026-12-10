@@ -129,12 +129,13 @@ leaf walCkInst (rust := "core/storage/wal.rs:437-474 WalCkptShared") : wal_check
 
 /-- `apply_restart` and `restart_wal_header`: a new WAL generation in memory.
 The frames of the WAL file stay. The next commit writes from position 1 and
-starts a new checksum chain. The restart clears the frame cache and sets its
-high-water mark to 0. -/
+starts a new checksum chain. The restart clears the frame cache, sets its
+high-water mark to 0 and adds 1 to the generation (`checkpoint_seq`). -/
 leaf applyRestart (rust := "core/storage/wal.rs:1470-1481 apply_restart" "core/storage/wal.rs:6293-6319 restart_wal_header"
-    "core/storage/wal.rs:6293-6312 restart_wal_header" "core/storage/wal.rs:2152-2190 restart_snapshot_from_authority")
+    "core/storage/wal.rs:6293-6312 restart_wal_header" "core/storage/wal.rs:2152-2190 restart_snapshot_from_authority"
+    "core/storage/wal.rs:2157 checkpoint_seq")
     (s : CkSh) : CkSh :=
-  { s with maxFrame := u64 0, nbackfill := 0, marks := restartMarks, cache := [], cacheHw := 0 }
+  { s with maxFrame := u64 0, nbackfill := 0, marks := restartMarks, cache := [], cacheHw := 0, gen := s.gen + 1 }
 
 /-- `RestartShared for RestartShell`. -/
 leaf restartInst (rust := "core/storage/wal.rs:482-498 RestartShared") : wal_checkpoint.RestartShared CkSh where

@@ -167,11 +167,11 @@ attribute [local simp] u32_0 u32_1 u64_0 U32.rMax NU_val c32_1 c32_2 c64_0 c64_1
 
 
 
-theorem crs_mark1 (w : Option Nat) (ca : List (Nat × Nat)) (ch : Nat) :
+theorem crs_mark1 (w : Option Nat) (ca : List (Nat × Nat)) (ch gn : Nat) :
     wal_read.claim_read_slot (readSlotsInst true)
-      ⟨1#u64, 0, w, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0, ca, ch⟩ 1#u64 (u64 0) =
+      ⟨1#u64, 0, w, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0, ca, ch, gn⟩ 1#u64 (u64 0) =
       ok (some (.Mark 1#usize),
-        ⟨1#u64, 0, w, false, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, [0, 1, 0, 0, 0], ca, ch⟩) := by
+        ⟨1#u64, 0, w, false, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, [0, 1, 0, 0, 0], ca, ch, gn⟩) := by
   unfold wal_read.claim_read_slot
   simp [lift, massert, wal_read.claim_read_slot_loop3, wal_read.claim_read_slot_loop4]
   repeat
@@ -183,10 +183,10 @@ theorem crs_mark1 (w : Option Nat) (ca : List (Nat × Nat)) (ch : Nat) :
 
 theorem e_rb1 (s : Sys) (r ls : Nat)
     (hck : s.ck = ⟨1#u64, 0, s.writer, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0,
-      [(0, 1)], 1⟩)
+      [(0, 1)], 1, 0⟩)
     (hm : s.maxFrame = 1#u64) (hn : s.nbackfill = 0) (hls : lastSeq s = ls) :
     rbeginStep s r 1 0 ls = (.rbegin r, (s.setCk ⟨1#u64, 0, s.writer, false, false, [u32 0, u32 1, NU, NU, NU],
-      List.replicate 5 false, [0, 1, 0, 0, 0], [(0, 1)], 1⟩).updRdr r fun d => { d with st := .active 1 1 1 }) := by
+      List.replicate 5 false, [0, 1, 0, 0, 0], [(0, 1)], 1, 0⟩).updRdr r fun d => { d with st := .active 1 1 1 }) := by
   unfold rbeginStep
   rw [hck, hm, hn, hls, show u64 1 = 1#u64 from rfl]
   simp only [show ((1#u64 : U64).val == 1) = true from rfl, beq_self_eq_true, Bool.and_self]
@@ -238,7 +238,7 @@ local macro "ck_eval" : tactic => `(tactic| (
       add_1_1, add_2_1, add_3_1, add_4_1, add01]))
 
 def K1 : CkSh := ⟨2#u64, 0, none, false, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, [0, 1, 0, 0, 0],
-  [(0, 1), (0, 2)], 2⟩
+  [(0, 1), (0, 2)], 2, 0⟩
 def K1L : CkSh := { K1 with ckptLock := true }
 def cfgP : wal_checkpoint.WalCkptCfg := { mode := .Passive none, sync_off := false, held_lock := false }
 def wc (ph : wal_checkpoint.WalCkptPhase) (wm : U64) (r : Option wal_checkpoint.WalCkptEffectResult) :

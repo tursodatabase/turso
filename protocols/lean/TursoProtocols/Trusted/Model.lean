@@ -392,7 +392,7 @@ checksum and the generation of the position are 0. `msg` is the label. -/
 leaf rollbackTx (rust := "core/storage/pager.rs:3940-3966 rollback_tx" "core/storage/wal.rs:4539-4596 rollback"
     "core/storage/wal.rs:4590 rollback_cache")
     (s : Sys) (i : Nat) (msg : String) : Label × Sys :=
-  match (wal_rollback.plan ⟨s.maxFrame, (0#u32, 0#u32), 0#u32⟩ none).match with
+  match (wal_rollback.plan ⟨s.maxFrame, (0#u32, 0#u32), u32 s.gen⟩ none).match with
   | .ok (.Ok p) =>
     (.core i msg, { rollbackCache s p.max_frame.val with writer := none }.updConn i fun k =>
       { k with job := .idle, script := k.script.drop 1, localMax := p.max_frame })
