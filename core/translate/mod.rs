@@ -531,17 +531,22 @@ fn translate_statement(
     }
 
     if !program.flags.reads_stored_values() {
-        let branches: Vec<&[plan::ResultSetColumn]> = if program.result_column_branches.is_empty() {
-            vec![&program.result_columns]
+        // Most statements have one branch, which needs no list of its own.
+        let one_branch;
+        let many_branches: Vec<&[plan::ResultSetColumn]>;
+        let branches: &[&[plan::ResultSetColumn]] = if program.result_column_branches.is_empty() {
+            one_branch = [program.result_columns.as_slice()];
+            &one_branch
         } else {
-            program
+            many_branches = program
                 .result_column_branches
                 .iter()
                 .map(Vec::as_slice)
-                .collect()
+                .collect();
+            &many_branches
         };
         program.result_array_decode =
-            result_row::array_decode_for_results(&branches, &program.table_references, resolver);
+            result_row::array_decode_for_results(branches, &program.table_references, resolver);
     }
 
     if connection.experimental_custom_types_enabled() {
