@@ -55,9 +55,10 @@ pub(crate) struct CatalogContext<'a> {
     usage_role: Cell<Option<RoleId>>,
 }
 
-/// How deep an expression may be after the calls of SQL functions in it
-/// are inlined, counted in expressions that hold one another, from the top
-/// of the expression down. Inlining puts the body of a function in the
+/// How deep the expression that takes the place of a call of an SQL
+/// function may reach, counted in expressions that hold one another from
+/// the top of the expression that has the call. The other parts of that
+/// expression are not counted. Inlining puts the body of a function in the
 /// place of its call, so it can make an expression deeper than the
 /// statement that was written. The code that compiles an expression calls
 /// itself for each level, and a level that is a function call takes about
@@ -297,8 +298,7 @@ impl<'a> CatalogContext<'a> {
     /// subqueries of `args`, which are compiled on their own.
     ///
     /// `depth` expressions hold the call in the expression that it is a
-    /// part of: the top has 0. A caller that does not know the depth gives
-    /// 0 and checks the whole expression with [check_inlined_depth].
+    /// part of: the top has 0.
     pub(crate) fn inline_function_call(
         &self,
         name: &str,
@@ -1063,42 +1063,6 @@ impl AggregateClauses {
             })
         })
     }
-}
-
-/// Fails when `expr`, in which the calls of SQL functions are inlined, is
-/// more than [MAX_INLINE_DEPTH] levels deep. `expr` is the top of an
-/// expression. A subquery in it is compiled on its own, so its depth is
-/// not counted.
-pub(crate) fn check_inlined_depth(expr: &ast::Expr) -> Result<()> {
-    if is_deeper_than(expr, MAX_INLINE_DEPTH)? {
-        return Err(LimboError::NotSupported(format!(
-            "an expression that is nested more than {MAX_INLINE_DEPTH} levels deep after the \
-             calls of SQL functions in it are inlined is not supported"
-        )));
-    }
-    Ok(())
-}
-
-/// Whether `expr` is more than `levels` levels deep. It calls itself for
-/// at most `levels` levels.
-fn is_deeper_than(expr: &ast::Expr, levels: usize) -> Result<bool> {
-    use crate::translate::expr::{walk_expr, WalkControl};
-
-    if levels == 0 {
-        return Ok(true);
-    }
-    // The walk gives `expr` first and then each expression that `expr`
-    // holds.
-    let mut is_expr_itself = true;
-    let mut is_deeper = false;
-    walk_expr(expr, &mut |inner| {
-        if std::mem::take(&mut is_expr_itself) {
-            return Ok(WalkControl::Continue);
-        }
-        is_deeper = is_deeper || is_deeper_than(inner, levels - 1)?;
-        Ok(WalkControl::SkipChildren)
-    })?;
-    Ok(is_deeper)
 }
 
 /// Fails when `body`, the body of SQL function `name`, calls an aggregate
