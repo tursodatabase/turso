@@ -37,6 +37,7 @@ use crate::{
     Connection,
 };
 use tracing::{instrument, Level};
+use turso_macros::turso_assert;
 
 #[instrument(skip_all, level = Level::DEBUG)]
 pub fn emit_program_for_delete(
@@ -356,14 +357,10 @@ fn emit_clear_btree_delete(
     if has_dependent_views {
         return Ok(false);
     }
-    if connection.foreign_keys_enabled() {
-        let has_foreign_keys = resolver.with_schema(table_ref.namespace.database_id, |schema| {
-            schema.has_foreign_keys(table_ref.namespace.id, &table_name)
-        });
-        if has_foreign_keys {
-            return Ok(false);
-        }
-    }
+    turso_assert!(
+        !plan.fk_required,
+        "a DELETE from a child or parent table without a WHERE clause scans the table, so record_delete_optimizer_safety requires a RowSet"
+    );
 
     for index in &plan.indexes {
         program.emit_insn(Insn::ClearBtree {

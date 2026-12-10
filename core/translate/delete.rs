@@ -177,7 +177,7 @@ pub fn plan_delete(
     if let Plan::Delete(delete_plan_inner) = &mut delete_plan {
         // Re-check after optimization: chosen access paths can make "delete while scanning"
         // unsafe, so we may need to collect rowids first.
-        record_delete_optimizer_safety(delete_plan_inner, resolver, connection)?;
+        record_delete_optimizer_safety(delete_plan_inner, resolver)?;
         if delete_plan_inner.safety.requires_stable_write_set() {
             ensure_delete_uses_rowset(program, delete_plan_inner);
         }
@@ -393,7 +393,7 @@ pub fn prepare_delete_plan(
         })
         .unwrap_or(false);
 
-    let has_foreign_keys = connection.foreign_keys_enabled()
+    let fk_required = connection.foreign_keys_enabled()
         && btree_table_for_triggers.as_ref().is_some_and(|bt| {
             resolver.with_schema(database_id, |s| {
                 s.has_foreign_keys(namespace.id, bt.name.as_str())
@@ -403,7 +403,7 @@ pub fn prepare_delete_plan(
     // call sqlite3WhereBegin() then, so it never checks whether it can use
     // the INDEXED BY index.
     let sqlite_erases_table_without_scan =
-        !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !has_foreign_keys;
+        !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !fk_required;
     let joined_table = &mut table_references.joined_tables_mut()[0];
     if let Some(ast::Indexed::IndexedBy(name)) = &joined_table.indexed {
         let names_partial_index = indexes
@@ -432,6 +432,7 @@ pub fn prepare_delete_plan(
         rowset_reg: None,
         non_from_clause_subqueries,
         safety,
+        fk_required,
     };
 
     if delete_plan.safety.requires_stable_write_set() {
@@ -453,48 +454,39 @@ fn estimate_num_instructions(plan: &DeletePlan) -> usize {
 }
 
 /// Add post-optimizer reasons that force "collect rowids first, then delete".
-fn record_delete_optimizer_safety(
-    plan: &mut DeletePlan,
-    resolver: &Resolver,
-    connection: &Arc<crate::Connection>,
-) -> Result<()> {
+fn record_delete_optimizer_safety(plan: &mut DeletePlan, resolver: &Resolver) -> Result<()> {
     let table = plan
         .table_references
         .joined_tables()
         .first()
         .expect("DELETE should have one target table");
-    if connection.foreign_keys_enabled() {
-        if let Some(bt) = table.btree() {
-            if !table.op.affects_max_1_row() {
-                // When foreign key constraints are on and the table is the child
-                // or the parent of a foreign key, SQLite collects the rowids first
-                // and deletes the rows in rowid order instead of in the order of
-                // the scan, unless the WHERE clause finds at most one row
-                // (sqlite3FkRequired in fkey.c, bComplex in delete.c). The order
-                // decides whether a self-referencing RESTRICT key fails: it fails
-                // when a parent row goes before a row that references it.
-                if resolver.with_schema(table.namespace.database_id, |s| {
-                    s.has_foreign_keys(table.namespace.id, bt.name.as_str())
-                }) {
-                    plan.safety.require(DmlSafetyReason::ForeignKeyChange);
-                }
-            } else if !matches!(table.op, Operation::Search(Search::RowidEq { .. })) {
-                // FK actions fire after the row is deleted and can write the
-                // target table while the scan is open. A unique index search
-                // still steps to a next index entry, so it can then visit a row
-                // that an action wrote. A rowid equality search never steps to a
-                // next row, so it keeps the scan.
-                let has_fk_actions = resolver
-                    .with_schema(table.namespace.database_id, |s| {
-                        s.resolved_fks_referencing(table.namespace.id, bt.name.as_str())
-                    })?
-                    .iter()
-                    .any(|fk_ref| {
-                        !matches!(fk_ref.fk.on_delete, RefAct::NoAction | RefAct::Restrict)
-                    });
-                if has_fk_actions {
-                    plan.safety.require(DmlSafetyReason::FkCascade);
-                }
+    if plan.fk_required {
+        if !table.op.affects_max_1_row() {
+            // When foreign key constraints are on and the table is the child or
+            // the parent of a foreign key, SQLite collects the rowids first and
+            // deletes the rows in rowid order instead of in the order of the
+            // scan, unless the WHERE clause finds at most one row
+            // (sqlite3FkRequired in fkey.c, bComplex in delete.c). The order
+            // decides whether a self-referencing RESTRICT key fails: it fails
+            // when a parent row goes before a row that references it.
+            plan.safety.require(DmlSafetyReason::ForeignKeyChange);
+        } else if !matches!(table.op, Operation::Search(Search::RowidEq { .. })) {
+            // FK actions fire after the row is deleted and can write the target
+            // table while the scan is open. A unique index search still steps
+            // to a next index entry, so it can then visit a row that an action
+            // wrote. A rowid equality search never steps to a next row, so it
+            // keeps the scan.
+            let bt = table
+                .btree()
+                .expect("fk_required is only set for a B-tree table");
+            let has_fk_actions = resolver
+                .with_schema(table.namespace.database_id, |s| {
+                    s.resolved_fks_referencing(table.namespace.id, bt.name.as_str())
+                })?
+                .iter()
+                .any(|fk_ref| !matches!(fk_ref.fk.on_delete, RefAct::NoAction | RefAct::Restrict));
+            if has_fk_actions {
+                plan.safety.require(DmlSafetyReason::FkCascade);
             }
         }
     }

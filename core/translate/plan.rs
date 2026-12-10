@@ -1329,6 +1329,9 @@ pub struct DeletePlan {
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this DELETE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
+    /// Foreign key constraints are on, and the target table is the child or the parent
+    /// of a foreign key (sqlite3FkRequired in SQLite).
+    pub fk_required: bool,
 }
 
 #[derive(Debug, Clone)]
