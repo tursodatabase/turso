@@ -179,6 +179,41 @@ fn a_function_row_that_disagrees_with_its_statement_is_corrupt() {
     }
 }
 
+/// CREATE FUNCTION refuses a PL/pgSQL function that is not a trigger
+/// function. Thus, only a damaged database can contain this type of
+/// function. The test makes a damaged database. First, the test creates an
+/// SQL function. Then the test replaces the statement of this function in
+/// `__turso_internal_functions` with the statement of a PL/pgSQL function
+/// that returns int. When the database opens again, a call of the function
+/// fails with the error for a damaged row.
+#[test]
+fn a_function_row_with_a_statement_in_plpgsql_is_corrupt() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 42'")
+        .unwrap();
+    drop(conn);
+    db.connect_limbo()
+        .prepare_engine_schema_statement(
+            "UPDATE __turso_internal_functions SET sql = 'CREATE FUNCTION answer() \
+             RETURNS int LANGUAGE plpgsql AS ''BEGIN RETURN 42; END'''",
+        )
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    let error = match conn.prepare("SELECT answer()") {
+        Ok(mut stmt) => stmt
+            .run_collect_rows()
+            .expect_err("a call of a damaged function"),
+        Err(error) => error,
+    };
+    let message = error.to_string();
+    assert!(message.contains("is in PL/pgSQL"), "{message}");
+}
+
 #[test]
 fn what_tursopg_cannot_define_is_refused_as_not_supported() {
     let db = TempDatabase::builder().build();
