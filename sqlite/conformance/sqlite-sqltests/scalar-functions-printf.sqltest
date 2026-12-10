@@ -364,6 +364,23 @@ expect {
     |      3.14|
 }
 
+test printf-dynamic-precision-int-min {
+    SELECT printf('(%.*s)', -2147483648, 'This is the string'),
+           printf('%.*f', -2147483648, 1.5);
+}
+expect {
+    (This is the string)|1.500000
+}
+
+test printf-float-precision-over-1000 {
+    SELECT length(printf('%.2000f', 1.5)),
+           length(printf('%.2000e', 1.5)),
+           length(printf('%#.2000g', 1.5));
+}
+expect {
+    2002|2006|2001
+}
+
 # ============================================
 # Hexadecimal formatting
 # ============================================
