@@ -22,7 +22,7 @@ use turso_core::ast::{ColumnConstraint, SortOrder};
 use turso_core::schema::SEQ_BACKING_TABLE_PREFIX;
 use turso_core::{
     CheckpointMode, CipherMode, ConnectOpts, Connection, Database, DatabaseOpts, EncryptionKey,
-    EncryptionOpts, IO, LimboError, OpenFlags, Statement, Value,
+    EncryptionOpts, IO, IsolationLevel, LimboError, OpenFlags, Statement, Value,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -305,6 +305,9 @@ pub struct WhopperOpts {
     /// Database immediately after open. A small value makes checkpoints fire often enough for
     /// short runs to exercise them. Ignored when `disable_mvcc_auto_checkpoint` is true.
     pub mvcc_checkpoint_threshold: Option<i64>,
+    /// If set, each connection runs `PRAGMA default_transaction_isolation` with this level
+    /// when it opens. The level applies to `BEGIN CONCURRENT` transactions in MVCC mode.
+    pub transaction_isolation: Option<IsolationLevel>,
     /// If false, don't close connections before dropping them
     pub close_connections_gracefully: bool,
     /// Probabilty of a reopen fault.
@@ -365,6 +368,7 @@ impl Default for WhopperOpts {
             schema_bias: SchemaBias::default(),
             disable_mvcc_auto_checkpoint: false,
             mvcc_checkpoint_threshold: None,
+            transaction_isolation: None,
             close_connections_gracefully: true,
             reopen_probability: 0.0,
             allocation_fault_probability: 0.0,
@@ -490,6 +494,11 @@ impl WhopperOpts {
         self
     }
 
+    pub fn with_transaction_isolation(mut self, level: Option<IsolationLevel>) -> Self {
+        self.transaction_isolation = level;
+        self
+    }
+
     pub fn with_enable_encryption(mut self, enable: bool) -> Self {
         self.enable_encryption = enable;
         self
@@ -574,6 +583,26 @@ pub struct Stats {
     pub checkpoint_probes: usize,
     /// Completed comparisons between the access paths of `scan_sim`
     pub scan_checks: usize,
+    /// COMMIT statements that succeeded
+    pub commits: usize,
+    /// Statements that failed with a write-write conflict
+    pub write_write_conflicts: usize,
+    /// Statements that failed with a read-write conflict
+    pub read_write_conflicts: usize,
+    /// Statements that failed with another error
+    pub other_errors: usize,
+}
+
+impl Stats {
+    fn record_op_result(&mut self, op: &Operation, result: &OpResult) {
+        match result {
+            Ok(_) if matches!(op, Operation::Commit) => self.commits += 1,
+            Ok(_) => {}
+            Err(LimboError::WriteWriteConflict) => self.write_write_conflicts += 1,
+            Err(LimboError::ReadWriteConflict) => self.read_write_conflicts += 1,
+            Err(_) => self.other_errors += 1,
+        }
+    }
 }
 
 /// Result of a single simulation step.
@@ -693,6 +722,8 @@ pub struct Whopper {
     disable_mvcc_auto_checkpoint: bool,
     /// If set, overrides the MVCC auto-checkpoint threshold (bytes of logical log) after open.
     mvcc_checkpoint_threshold: Option<i64>,
+    /// See [`WhopperOpts::transaction_isolation`].
+    transaction_isolation: Option<IsolationLevel>,
     /// Open databases with the experimental non-blocking (passive) MVCC checkpoint enabled.
     experimental_mvcc_passive_checkpoint: bool,
     /// If false, drop fiber connections without first closing them.
@@ -878,6 +909,7 @@ impl Whopper {
             chaotic_profiles: opts.chaotic_profiles,
             disable_mvcc_auto_checkpoint: opts.disable_mvcc_auto_checkpoint,
             mvcc_checkpoint_threshold: opts.mvcc_checkpoint_threshold,
+            transaction_isolation: opts.transaction_isolation,
             experimental_mvcc_passive_checkpoint: opts.experimental_mvcc_passive_checkpoint,
             close_connections_gracefully: opts.close_connections_gracefully,
             allocation_fault_injector,
@@ -1748,6 +1780,13 @@ impl Whopper {
                     ),
                 )
                 .map_err(|e| anyhow::anyhow!("Failed to create fiber connection {}: {}", i, e))?;
+            if let Some(level) = self.transaction_isolation {
+                conn.execute(format!(
+                    "PRAGMA default_transaction_isolation = '{}'",
+                    level.as_str()
+                ))?;
+                assert_eq!(conn.default_transaction_isolation(), level);
+            }
             self.context.fibers.push(SimulatorFiber {
                 connection: conn,
                 yield_injector: Arc::new(SimulatorYieldInjector::new(fiber_yield_seed(

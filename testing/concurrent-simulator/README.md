@@ -181,3 +181,37 @@ java -jar /tmp/elle-cli/target/elle-cli-0.1.9-standalone.jar \
     --directory elle-results \
     elle-history.edn
 ```
+
+### SERIALIZABLE transactions
+
+By default, MVCC `BEGIN CONCURRENT` transactions use the level `snapshot` (snapshot isolation).
+With `--transaction-isolation serializable`, each connection runs
+`PRAGMA default_transaction_isolation = 'serializable'` when it opens, also after a reopen.
+Then COMMIT also checks the key ranges that the transaction read, and the history must be serializable.
+The flag requires `--enable-mvcc`.
+
+```shell
+SEED=14201626211019268779 ./target/debug/turso_whopper \
+    --elle list-append \
+    --elle-output elle-history.edn \
+    --max-steps 100000 \
+    --enable-mvcc \
+    --transaction-isolation serializable
+
+java -jar /tmp/elle-cli/target/elle-cli-0.1.9-standalone.jar \
+    --model list-append \
+    --consistency-models serializable \
+    --verbose \
+    --directory elle-results \
+    elle-history.edn
+```
+
+The history records a transaction that fails with a write-write or a read-write conflict as `:fail`.
+At the end of a run, the output shows the number of commits and the number of statements that failed with each conflict:
+
+```text
+281 commits; failed statements: 133 write-write conflicts, 9 read-write conflicts, 177 other errors
+```
+
+CI runs the Elle workloads in the modes `default`, `mvcc`, `mvcc-passive` and `mvcc-serializable`.
+It checks the `default` and `mvcc-serializable` histories for `serializable`, and the other MVCC histories for `snapshot-isolation`.
