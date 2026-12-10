@@ -12,6 +12,7 @@ use crate::translate::plan::{
     QueryDestination, ResultSetColumn, Scan, Search, SelectPlan, SubqueryOrigin,
 };
 use crate::translate::planner::parse_where;
+use crate::translate::stmt_journal::table_has_fks;
 use crate::translate::subquery::{
     plan_subqueries_from_returning, plan_subqueries_from_select_plan,
 };
@@ -393,17 +394,14 @@ pub fn prepare_delete_plan(
         })
         .unwrap_or(false);
 
-    let fk_required = connection.foreign_keys_enabled()
-        && btree_table_for_triggers.as_ref().is_some_and(|bt| {
-            resolver.with_schema(database_id, |s| {
-                s.has_foreign_keys(namespace.id, bt.name.as_str())
-            })
-        });
+    let checks_fks = btree_table_for_triggers
+        .as_ref()
+        .is_some_and(|bt| table_has_fks(connection, resolver, namespace, bt.name.as_str()));
     // SQLite erases the whole table with OP_Clear in this case. It does not
     // call sqlite3WhereBegin() then, so it never checks whether it can use
     // the INDEXED BY index.
     let sqlite_erases_table_without_scan =
-        !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !fk_required;
+        !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !checks_fks;
     let joined_table = &mut table_references.joined_tables_mut()[0];
     if let Some(ast::Indexed::IndexedBy(name)) = &joined_table.indexed {
         let names_partial_index = indexes
@@ -432,7 +430,7 @@ pub fn prepare_delete_plan(
         rowset_reg: None,
         non_from_clause_subqueries,
         safety,
-        fk_required,
+        checks_fks,
     };
 
     if delete_plan.safety.requires_stable_write_set() {
@@ -460,7 +458,7 @@ fn record_delete_optimizer_safety(plan: &mut DeletePlan, resolver: &Resolver) ->
         .joined_tables()
         .first()
         .expect("DELETE should have one target table");
-    if plan.fk_required {
+    if plan.checks_fks {
         if !table.op.affects_max_1_row() {
             // When foreign key constraints are on and the table is the child or
             // the parent of a foreign key, SQLite collects the rowids first and
@@ -478,7 +476,7 @@ fn record_delete_optimizer_safety(plan: &mut DeletePlan, resolver: &Resolver) ->
             // keeps the scan.
             let bt = table
                 .btree()
-                .expect("fk_required is only set for a B-tree table");
+                .expect("checks_fks is only set for a B-tree table");
             let has_fk_actions = resolver
                 .with_schema(table.namespace.database_id, |s| {
                     s.resolved_fks_referencing(table.namespace.id, bt.name.as_str())

@@ -1331,7 +1331,7 @@ pub struct DeletePlan {
     pub safety: DmlSafety,
     /// Foreign key constraints are on, and the target table is the child or the parent
     /// of a foreign key (sqlite3FkRequired in SQLite).
-    pub fk_required: bool,
+    pub checks_fks: bool,
 }
 
 #[derive(Debug, Clone)]

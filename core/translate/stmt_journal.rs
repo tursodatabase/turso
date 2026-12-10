@@ -59,8 +59,9 @@ pub(crate) fn any_effective_replace(
     }
 }
 
-/// Check whether a table has any FK relationships (child or parent side).
-fn table_has_fks(
+/// Returns true if foreign key constraints are on and the table is the child or
+/// the parent of a foreign key (sqlite3FkRequired in SQLite).
+pub(crate) fn table_has_fks(
     connection: &crate::Connection,
     resolver: &Resolver,
     namespace: NamespaceRef,

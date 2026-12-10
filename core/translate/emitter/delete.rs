@@ -358,7 +358,7 @@ fn emit_clear_btree_delete(
         return Ok(false);
     }
     turso_assert!(
-        !plan.fk_required,
+        !plan.checks_fks,
         "a DELETE from a child or parent table without a WHERE clause scans the table, so record_delete_optimizer_safety requires a RowSet"
     );
 
