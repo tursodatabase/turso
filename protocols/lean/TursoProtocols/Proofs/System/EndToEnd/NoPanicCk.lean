@@ -409,6 +409,24 @@ theorem NP_drop {s s0 : Sys} {i : Nat} (hN : NP s) (hi : i < s.conns.length)
     (fun _ h => by simp [jtx] at h) (fun _ _ _ h => by simp at h)
     (fun _ _ h => by simp at h) (fun _ _ h => by simp at h)
 
+/-- `NP` after a rollback of the job of `i`: the head of its script leaves the
+pending ids, and `written` does not change. -/
+theorem NP_undo {s s0 : Sys} {i : Nat} {m : Std.U64} (hN : NP s) (hi : i < s.conns.length)
+    (h0 : s0.conns = s.conns) (h1 : s0.written = s.written)
+    (h2 : ∀ j, j ≠ i → s.writer = some j → s0.writer = some j) (h3 : s0.rdrs = s.rdrs)
+    (h4 : s0.nbackfill = s.nbackfill) :
+    NP (s0.updConn i fun k => { k with job := .idle, script := k.script.drop 1, localMax := m }) :=
+  NP_upd (f := fun k => { k with job := .idle, script := k.script.drop 1, localMax := m }) hN hi
+    (by simp only [Sys.updConn, h0]) h1 (fun _ _ _ _ _ _ => h4) h3 h2
+    (by
+      unfold pend
+      simp only [show wrote .idle = false from rfl, Bool.false_eq_true, ite_false]
+      cases (wrote (s.conn i).job)
+      · exact (List.drop_sublist 1 _).map _
+      · exact List.Sublist.refl _)
+    (fun _ h => by simp [jtx] at h) (fun _ _ _ h => by simp at h)
+    (fun _ _ h => by simp at h) (fun _ _ h => by simp at h)
+
 theorem flatMap_modify_perm {α β} (g : α → List β) (f : α → α) (a : β) :
     ∀ (l : List α) (i : Nat) (h : i < l.length), g l[i] = a :: g (f l[i]) →
       (a :: (l.modify i f).flatMap g).Perm (l.flatMap g)
@@ -490,7 +508,11 @@ theorem core_keeps_np {sc z} (hgd : GoodScripts sc) : CoreKeepsNP sc z := by
       rw [e_s6]
       exact hU rfl rfl rfl rfl rfl (fun _ => rfl) (fun _ => rfl) (by simp [wrote, preW]) (by simp)
     | s7 => rw [e_s7]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
-    | s8 => rw [e_s8]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
+    | s8 =>
+      cases hu : tx.undo
+      · rw [e_s8 _ _ _ _ hu]
+        exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
+      · rw [e_s8u _ _ _ _ hu]; exact NP_undo hN hi rfl rfl hk rfl rfl
     | c1 => rw [e_c1]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
     | c2 => rw [e_c2]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
     | c3 => rw [e_c3]; exact hJ rfl rfl (fun _ _ h => h) rfl rfl (by simp [wrote, preW]) (by simp)
