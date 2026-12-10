@@ -75,3 +75,43 @@ fn nested_scalar_subqueries_64_deep_run_through_the_postgresql_parser() {
         .join()
         .expect("worker thread panicked");
 }
+
+/// Usual statements on threads whose whole stack is smaller than the reserve
+/// of the stack checks. A host program can make such a thread, for example
+/// with the default stack of musl (128 KiB). The checks must not refuse these
+/// statements, because they do not go near the end of the stack.
+#[test]
+fn usual_statements_run_on_a_stack_smaller_than_the_reserve() {
+    for kib in [192, 240] {
+        std::thread::Builder::new()
+            .stack_size(kib << 10)
+            .spawn(move || {
+                let db = Database::open(
+                    Arc::new(MemoryIO::new()),
+                    ":memory:",
+                    OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default())),
+                )
+                .unwrap();
+                let conn = db
+                    .connect(ConnectOpts::new(SessionRole::Superuser))
+                    .unwrap();
+                for sql in [
+                    "SELECT 1::bigint + 1",
+                    "CREATE TABLE t (a bigint PRIMARY KEY, b text)",
+                    "CREATE INDEX t_b ON t (b)",
+                    "INSERT INTO t VALUES (1, 'x'), (2, 'y')",
+                    "SELECT b FROM t WHERE a IN (SELECT a FROM t WHERE b > 'a') ORDER BY b",
+                    "WITH c AS (SELECT a FROM t) SELECT count(*) FROM c",
+                    "UPDATE t SET b = upper(b) WHERE a = 1",
+                    "DELETE FROM t WHERE a = 2",
+                ] {
+                    if let Err(err) = conn.execute(sql) {
+                        panic!("{kib} KiB: {sql}: {err}");
+                    }
+                }
+            })
+            .expect("failed to spawn worker thread")
+            .join()
+            .expect("worker thread panicked");
+    }
+}
