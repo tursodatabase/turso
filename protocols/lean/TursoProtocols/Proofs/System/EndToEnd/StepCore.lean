@@ -84,7 +84,8 @@ theorem e_s8 (s : Sys) (i : Nat) (tx : Tx) r (hu : tx.undo = false) :
 
 theorem e_s8u (s : Sys) (i : Nat) (tx : Tx) r (hu : tx.undo = true) :
     (coreStep gateOpts s i tx true ⟨.Done .Appended, appendCfg, some r, u32 tx.spill.length, none⟩).2 =
-      { s with cur := i, writer := none }.updConn i fun k =>
+      { s with cur := i, writer := none, cache := (rollbackCache s s.maxFrame.val).cache,
+               cacheHw := (rollbackCache s s.maxFrame.val).cacheHw }.updConn i fun k =>
         { k with job := .idle, script := k.script.drop 1, localMax := s.maxFrame } := by
   simp [coreStep, appendCfg, hu, rollbackTx_eq]
 
@@ -150,8 +151,10 @@ theorem e_c12 (s : Sys) (i : Nat) (tx : Tx) r :
 
 theorem e_c13 (s : Sys) (i : Nat) (tx : Tx) r e :
     (coreStep gateOpts s i tx false ⟨.Failed e, commitCfg, some r, 0#u32, none⟩).2 =
-      { s with cur := i, writer := none }.updConn i fun k => { k with job := .idle, script := k.script.drop 1 } := by
-  simp [coreStep]
+      { s with cur := i, writer := none, cache := (rollbackCache s s.maxFrame.val).cache,
+               cacheHw := (rollbackCache s s.maxFrame.val).cacheHw }.updConn i fun k =>
+        { k with job := .idle, script := k.script.drop 1, localMax := s.maxFrame } := by
+  simp [coreStep, rollbackTx_eq]
 
 theorem e_c14 (s : Sys) (i : Nat) (tx : Tx) r :
     (coreStep gateOpts s i tx false ⟨.ReleaseLocks, commitCfg, some r, 0#u32, some .Ok⟩).2 =

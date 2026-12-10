@@ -462,6 +462,23 @@ theorem cacheFold_eq (pages : List Nat) (a : Nat) (l : List Nat) (s : Sys) :
     obtain ⟨c, h, e⟩ := ih (cacheFrame s (pages.getD j 0) (a + j))
     exact ⟨c, h, by rw [List.foldl_cons, e]; rfl⟩
 
+@[simp] theorem rollbackCache_cache (s : Sys) (m : Nat) :
+    (rollbackCache s m).cache = if s.cacheHw ≤ m then s.cache else s.cache.filter (·.2 ≤ m) := by
+  unfold rollbackCache; split <;> simp_all
+
+@[simp] theorem rollbackCache_cacheHw (s : Sys) (m : Nat) :
+    (rollbackCache s m).cacheHw = if s.cacheHw ≤ m then s.cacheHw else m := by
+  unfold rollbackCache; split <;> simp_all
+
+/-- The frame cache after a `WriteFrames` effect adds the frames `pages` from position `a`. -/
+def cacheFrames (s : Sys) (a : Nat) (pages : List Nat) : Sys :=
+  (List.range pages.length).foldl (fun s j => cacheFrame s (pages.getD j 0) (a + j)) s
+
+theorem cacheFrames_eq (s : Sys) (a : Nat) (pages : List Nat) : cacheFrames s a pages =
+    { s with cache := (cacheFrames s a pages).cache, cacheHw := (cacheFrames s a pages).cacheHw } := by
+  obtain ⟨c, h, e⟩ := cacheFold_eq pages a (List.range pages.length) s
+  unfold cacheFrames; rw [e]
+
 theorem rollbackTx_mono (s : Sys) (i msg) : Mono s (rollbackTx s i msg).2 := by
   rw [rollbackTx_eq]; exact Mono.refl s
 

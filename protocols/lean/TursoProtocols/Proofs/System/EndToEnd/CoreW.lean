@@ -42,16 +42,30 @@ theorem G_setg {sc z} {u : Sys} {B g P} {i tx sp c sp' c' b'} {f : Conn → Conn
 
 theorem e_ws (s : Sys) (i : Nat) (tx : Tx) (c : CommitCore) (r : FrameRange) d (hc : c.result = none) :
     effect s i tx true c (.WriteFrames r d) =
-      setJ ((writeFrames s r.first.bv.toNat tx.spill tx.id false).updConn i fun k => { k with dirty := true })
+      setJ (({ writeFrames s r.first.bv.toNat tx.spill tx.id false with
+          cache := (cacheFrames (writeFrames s r.first.bv.toNat tx.spill tx.id false) r.first.bv.toNat tx.spill).cache,
+          cacheHw := (cacheFrames (writeFrames s r.first.bv.toNat tx.spill tx.id false) r.first.bv.toNat
+            tx.spill).cacheHw }).updConn i fun k => { k with dirty := true })
         i tx true { c with result := some .Ok } false := by
-  simp only [effect, complete_none _ hc]; rfl
+  have e := cacheFrames_eq (writeFrames s r.first.bv.toNat tx.spill tx.id false) r.first.bv.toNat tx.spill
+  unfold cacheFrames at e
+  simp only [effect, complete_none _ hc, if_true, if_false, Bool.not_true, Bool.not_false,
+    Bool.false_eq_true]
+  rw [e]; rfl
 
 theorem e_wc (s : Sys) (i : Nat) (tx : Tx) (c : CommitCore) (r : FrameRange) d (hc : c.result = none) :
     effect s i tx false c (.WriteFrames r d) =
       setJ ({ writeFrames s r.first.bv.toNat tx.pages tx.id true with
-          written := (writeFrames s r.first.bv.toNat tx.pages tx.id true).written ++ [tx.id] }.updConn i
+          written := (writeFrames s r.first.bv.toNat tx.pages tx.id true).written ++ [tx.id],
+          cache := (cacheFrames (writeFrames s r.first.bv.toNat tx.pages tx.id true) r.first.bv.toNat tx.pages).cache,
+          cacheHw := (cacheFrames (writeFrames s r.first.bv.toNat tx.pages tx.id true) r.first.bv.toNat
+            tx.pages).cacheHw }.updConn i
           fun k => { k with dirty := true }) i tx false { c with result := some .Ok } false := by
-  simp only [effect, complete_none _ hc]; rfl
+  have e := cacheFrames_eq (writeFrames s r.first.bv.toNat tx.pages tx.id true) r.first.bv.toNat tx.pages
+  unfold cacheFrames at e
+  simp only [effect, complete_none _ hc, if_true, if_false, Bool.not_true, Bool.not_false,
+    Bool.false_eq_true]
+  rw [e]; rfl
 
 theorem norm_write {s U : Sys} {B g P X W W'} {nf : List Frame} {a : Nat} {sg : List Cnt}
     (hN : Norm s B g P X W) (hla : (flat P ++ X).length = a)

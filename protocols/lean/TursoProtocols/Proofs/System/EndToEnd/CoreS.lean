@@ -217,7 +217,9 @@ theorem G_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) (hG 
     cases hu : tx.undo
     · rw [e_s8 _ _ _ _ hu]; exact G_stage hG hw hj hin (by simp [wtop, hj]) (.c1 (hl.trans h2) h3 h4 (.inr hu))
     · rw [e_s8u _ _ _ _ hu]
-      exact G_release (s := { s with cur := i }) hG1 hi hw hown
+      exact G_release
+        (s := { s with cur := i, cache := (rollbackCache s s.maxFrame.val).cache,
+                       cacheHw := (rollbackCache s s.maxFrame.val).cacheHw }) (G_frame hG1 rfl) hi hw hown
         (fun hs => (h4 hs).drop_x (seg_nocommit _ _)) (fun _ h => List.mem_of_mem_drop h) trivial
         (fun _ _ => trivial) rfl rfl
   | c1 h1 h2 h3 h4 =>
@@ -265,7 +267,9 @@ theorem G_wcore {sc z} {s : Sys} {B g P} {i tx sp c} (hgd : GoodScripts sc) (hG 
   | c13 r e h1 =>
     refine ⟨P, List.prefix_refl _, ?_⟩
     rw [e_c13]
-    exact G_release (s := { s with cur := i }) hG1 hi hw hown
+    exact G_release
+      (s := { s with cur := i, cache := (rollbackCache s s.maxFrame.val).cache,
+                     cacheHw := (rollbackCache s s.maxFrame.val).cacheHw }) (G_frame hG1 rfl) hi hw hown
       (fun h => absurd (h1.symm.trans h) (by decide)) (fun _ h => List.mem_of_mem_drop h) trivial
       (fun _ _ => trivial) rfl rfl
   | c14 r h1 h2 =>
