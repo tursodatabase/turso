@@ -2566,6 +2566,8 @@ pub struct PrepareContext {
     /// attach/detach, extension registration, etc.) without rebuilding the full
     /// context on every step.
     generation: u64,
+    /// Main database schema version snapshot taken at prepare time.
+    schema_version: u32,
 }
 
 impl PrepareContext {
@@ -2573,6 +2575,7 @@ impl PrepareContext {
         Self {
             database_ptr: connection.database_ptr(),
             generation: connection.prepare_context_generation(),
+            schema_version: connection.schema.read().schema_version,
         }
     }
 
@@ -2580,6 +2583,11 @@ impl PrepareContext {
     pub fn matches_connection(&self, connection: &Connection) -> bool {
         self.database_ptr == connection.database_ptr()
             && self.generation == connection.prepare_context_generation()
+    }
+
+    #[inline]
+    pub fn matches_schema_version(&self, connection: &Connection) -> bool {
+        self.schema_version == connection.schema.read().schema_version
     }
 }
 

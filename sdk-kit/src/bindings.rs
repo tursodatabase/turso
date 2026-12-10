@@ -567,6 +567,13 @@ unsafe extern "C" {
     ) -> turso_status_code_t;
 }
 unsafe extern "C" {
+    #[doc = " Reprepare a statement if the schema or connection settings changed since it was compiled,\n without executing any bytecode."]
+    pub fn turso_statement_reprepare_if_needed(
+        self_: *const turso_statement_t,
+        error_opt_out: *mut *const ::std::os::raw::c_char,
+    ) -> turso_status_code_t;
+}
+unsafe extern "C" {
     #[doc = " Finalize a statement\n finalize returns TURSO_DONE if finalization completed\n This method must be called in the end of statement execution (either successfull or not)"]
     pub fn turso_statement_finalize(
         self_: *const turso_statement_t,

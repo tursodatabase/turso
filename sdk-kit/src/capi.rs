@@ -526,6 +526,22 @@ pub extern "C" fn turso_statement_reset(
 
 #[no_mangle]
 #[signature(c)]
+pub extern "C" fn turso_statement_reprepare_if_needed(
+    statement: *const c::turso_statement_t,
+    error_opt_out: *mut *const std::ffi::c_char,
+) -> c::turso_status_code_t {
+    let statement = match unsafe { TursoStatement::ref_from_capi(statement) } {
+        Ok(statement) => statement,
+        Err(err) => return unsafe { err.to_capi(error_opt_out) },
+    };
+    match statement.reprepare_if_needed() {
+        Ok(()) => c::turso_status_code_t::TURSO_OK,
+        Err(err) => unsafe { err.to_capi(error_opt_out) },
+    }
+}
+
+#[no_mangle]
+#[signature(c)]
 pub extern "C" fn turso_statement_finalize(
     statement: *const c::turso_statement_t,
     error_opt_out: *mut *const std::ffi::c_char,
@@ -1053,10 +1069,11 @@ mod tests {
             turso_statement_bind_positional_blob, turso_statement_bind_positional_double,
             turso_statement_bind_positional_int, turso_statement_bind_positional_null,
             turso_statement_bind_positional_text, turso_statement_column_count,
-            turso_statement_deinit, turso_statement_execute, turso_statement_n_change,
-            turso_statement_named_position, turso_statement_parameters_count,
-            turso_statement_run_io, turso_statement_step, turso_status_code_t, turso_str_deinit,
-            turso_version,
+            turso_statement_column_name, turso_statement_deinit, turso_statement_execute,
+            turso_statement_finalize, turso_statement_n_change, turso_statement_named_position,
+            turso_statement_parameters_count, turso_statement_reprepare_if_needed,
+            turso_statement_row_value_int, turso_statement_run_io, turso_statement_step,
+            turso_status_code_t, turso_str_deinit, turso_version,
         },
         value_from_c_value,
     };
@@ -1759,6 +1776,150 @@ mod tests {
             );
 
             turso_statement_deinit(statement);
+            turso_connection_deinit(connection);
+            turso_database_deinit(db);
+        }
+    }
+
+    #[test]
+    pub fn test_db_stmt_reprepare_if_needed() {
+        unsafe {
+            // Null pointer returns TURSO_MISUSE and populates error_opt_out.
+            let mut error = std::ptr::null();
+            assert_eq!(
+                turso_statement_reprepare_if_needed(std::ptr::null(), &mut error),
+                turso_status_code_t::TURSO_MISUSE
+            );
+            assert!(!error.is_null());
+            turso_str_deinit(error);
+
+            let path = CString::new(":memory:").unwrap();
+            let config = c::turso_database_config_t {
+                path: path.as_ptr(),
+                ..Default::default()
+            };
+            let mut db = std::ptr::null();
+            assert_eq!(
+                turso_database_new(&config, &mut db, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            assert_eq!(
+                turso_database_open(db, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            let mut connection = std::ptr::null_mut();
+            assert_eq!(
+                turso_database_connect(db, &mut connection, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+
+            let exec = |sql: &std::ffi::CStr| {
+                let mut stmt = std::ptr::null_mut();
+                assert_eq!(
+                    turso_connection_prepare_single(
+                        connection,
+                        sql.as_ptr(),
+                        &mut stmt,
+                        std::ptr::null_mut(),
+                    ),
+                    turso_status_code_t::TURSO_OK
+                );
+                let mut rows_changed = 0;
+                assert_eq!(
+                    turso_statement_execute(stmt, &mut rows_changed, std::ptr::null_mut()),
+                    turso_status_code_t::TURSO_DONE
+                );
+                turso_statement_deinit(stmt);
+            };
+
+            let read_column_name = |stmt: *const c::turso_statement_t, idx: usize| -> String {
+                let ptr = turso_statement_column_name(stmt, idx);
+                assert!(!ptr.is_null());
+                let name = CStr::from_ptr(ptr).to_str().unwrap().to_string();
+                turso_str_deinit(ptr);
+                name
+            };
+
+            exec(c"CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)");
+
+            // Prepared write with RETURNING *: reprepare updates column metadata without executing.
+            let mut ins_stmt = std::ptr::null_mut();
+            assert_eq!(
+                turso_connection_prepare_single(
+                    connection,
+                    c"INSERT INTO items (name) VALUES ('a') RETURNING *".as_ptr(),
+                    &mut ins_stmt,
+                    std::ptr::null_mut(),
+                ),
+                turso_status_code_t::TURSO_OK
+            );
+            assert_eq!(turso_statement_column_count(ins_stmt), 2);
+
+            exec(c"ALTER TABLE items ADD COLUMN extra TEXT DEFAULT 'ok'");
+
+            assert_eq!(
+                turso_statement_reprepare_if_needed(ins_stmt, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            assert_eq!(turso_statement_column_count(ins_stmt), 3);
+            assert_eq!(read_column_name(ins_stmt, 0), "id");
+            assert_eq!(read_column_name(ins_stmt, 1), "name");
+            assert_eq!(read_column_name(ins_stmt, 2), "extra");
+
+            // Confirm zero rows were inserted by reprepare_if_needed.
+            let mut count_stmt = std::ptr::null_mut();
+            assert_eq!(
+                turso_connection_prepare_single(
+                    connection,
+                    c"SELECT COUNT(*) FROM items".as_ptr(),
+                    &mut count_stmt,
+                    std::ptr::null_mut(),
+                ),
+                turso_status_code_t::TURSO_OK
+            );
+            assert_eq!(
+                turso_statement_step(count_stmt, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_ROW
+            );
+            assert_eq!(turso_statement_row_value_int(count_stmt, 0), 0);
+            turso_statement_deinit(count_stmt);
+
+            // DROP TABLE propagates error via error_opt_out; recreating table allows recovery.
+            exec(c"DROP TABLE items");
+            let mut drop_error = std::ptr::null();
+            assert_eq!(
+                turso_statement_reprepare_if_needed(ins_stmt, &mut drop_error),
+                turso_status_code_t::TURSO_ERROR
+            );
+            assert!(!drop_error.is_null());
+            let err_msg = CStr::from_ptr(drop_error).to_str().unwrap().to_string();
+            turso_str_deinit(drop_error);
+            assert!(
+                err_msg.contains("no such table"),
+                "expected 'no such table' error, got: {err_msg}"
+            );
+
+            exec(c"CREATE TABLE items (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT)");
+            assert_eq!(
+                turso_statement_reprepare_if_needed(ins_stmt, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_OK
+            );
+            assert_eq!(turso_statement_column_count(ins_stmt), 2);
+
+            // Finalized statement returns TURSO_MISUSE.
+            assert_eq!(
+                turso_statement_finalize(ins_stmt, std::ptr::null_mut()),
+                turso_status_code_t::TURSO_DONE
+            );
+            let mut fin_error = std::ptr::null();
+            assert_eq!(
+                turso_statement_reprepare_if_needed(ins_stmt, &mut fin_error),
+                turso_status_code_t::TURSO_MISUSE
+            );
+            assert!(!fin_error.is_null());
+            turso_str_deinit(fin_error);
+
+            turso_statement_deinit(ins_stmt);
             turso_connection_deinit(connection);
             turso_database_deinit(db);
         }
