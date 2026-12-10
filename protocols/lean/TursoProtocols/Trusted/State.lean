@@ -183,6 +183,12 @@ structure Sys where
   slotR : List Nat
   /-- The reader connections. -/
   rdrs : List Rdr
+  /-- The frame cache (`frame_cache`): the pairs (page, frame) in the order
+  that `cache_frame` added them. The Rust cache keeps one ascending list of
+  frames for each page; this list in that order gives the same lists. -/
+  cache : List (Nat × Nat) := []
+  /-- The high-water mark of the frame cache (`frame_cache_high_water`). -/
+  cacheHw : Nat := 0
   deriving BEq, Hashable, Repr
 
 /-- Choices of the model. Every property in `Props.lean` uses `gateOpts`: the
@@ -241,7 +247,7 @@ def Sys.updConn (s : Sys) (i : Nat) (f : Conn → Conn) : Sys :=
 
 /-- The part of `Sys` that the checkpoint cores read and write. The cores run
 on this part only, so they cannot change the WAL file, the fsyncs or the
-database file. -/
+database file. The part has the frame cache, because `apply_restart` clears it. -/
 structure CkSh where
   maxFrame : Std.U64
   nbackfill : Nat
@@ -251,15 +257,18 @@ structure CkSh where
   marks : List Std.U32
   slotW : List Bool
   slotR : List Nat
+  cache : List (Nat × Nat)
+  cacheHw : Nat
 
 /-- The checkpoint part of `s`. -/
 def Sys.ck (s : Sys) : CkSh :=
-  ⟨s.maxFrame, s.nbackfill, s.writer, s.ckptLock, s.ckW, s.marks, s.slotW, s.slotR⟩
+  ⟨s.maxFrame, s.nbackfill, s.writer, s.ckptLock, s.ckW, s.marks, s.slotW, s.slotR, s.cache, s.cacheHw⟩
 
 /-- Writes back the checkpoint part. The cores only read `writer`. -/
 def Sys.setCk (s : Sys) (c : CkSh) : Sys :=
   { s with maxFrame := c.maxFrame, nbackfill := c.nbackfill, ckptLock := c.ckptLock,
-           ckW := c.ckW, marks := c.marks, slotW := c.slotW, slotR := c.slotR }
+           ckW := c.ckW, marks := c.marks, slotW := c.slotW, slotR := c.slotR,
+           cache := c.cache, cacheHw := c.cacheHw }
 
 /-- Reader connection `r`. -/
 def Sys.rdr (s : Sys) (r : Nat) : Rdr := s.rdrs.getD r ⟨0, .idle⟩

@@ -437,13 +437,33 @@ theorem updConn_mono (s : Sys) (i f) : Mono s (s.updConn i f) := Mono.refl s
 
 theorem ckptEnd_mono (s : Sys) (i ret ok) : Mono s (ckptEnd s i ret ok) := Mono.refl s
 
-theorem rollbackTx_mono (s : Sys) (i) : Mono s (rollbackTx s i).2 := by
-  unfold rollbackTx; split <;> exact Mono.refl s
+/-- `rollbackCache` changes only the frame cache. -/
+theorem rollbackCache_eq (s : Sys) (m : Nat) : rollbackCache s m =
+    { s with cache := (rollbackCache s m).cache, cacheHw := (rollbackCache s m).cacheHw } := by
+  unfold rollbackCache; split <;> rfl
 
-theorem rollbackTx_eq (s : Sys) (i : Nat) : rollbackTx s i =
-    (.core i "rollback", { s with writer := none }.updConn i fun k =>
+theorem rollbackTx_eq (s : Sys) (i : Nat) (msg : String) : rollbackTx s i msg =
+    (.core i msg,
+      { s with writer := none, cache := (rollbackCache s s.maxFrame.val).cache,
+               cacheHw := (rollbackCache s s.maxFrame.val).cacheHw }.updConn i fun k =>
       { k with job := .idle, script := k.script.drop 1, localMax := s.maxFrame }) := by
-  simp [rollbackTx, wal_rollback.plan]
+  have h : rollbackTx s i msg = (.core i msg, { rollbackCache s s.maxFrame.val with writer := none }.updConn i
+      fun k => { k with job := .idle, script := k.script.drop 1, localMax := s.maxFrame }) := by
+    simp [rollbackTx, wal_rollback.plan]
+  rw [h, rollbackCache_eq s s.maxFrame.val]
+
+/-- The frames that a `WriteFrames` effect adds to the cache change only the cache. -/
+theorem cacheFold_eq (pages : List Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    ∃ c h, l.foldl (fun s j => cacheFrame s (pages.getD j 0) (a + j)) s =
+      { s with cache := c, cacheHw := h } := by
+  induction l generalizing s with
+  | nil => exact ⟨s.cache, s.cacheHw, rfl⟩
+  | cons j l ih =>
+    obtain ⟨c, h, e⟩ := ih (cacheFrame s (pages.getD j 0) (a + j))
+    exact ⟨c, h, by rw [List.foldl_cons, e]; rfl⟩
+
+theorem rollbackTx_mono (s : Sys) (i msg) : Mono s (rollbackTx s i msg).2 := by
+  rw [rollbackTx_eq]; exact Mono.refl s
 
 theorem writeFrames_mono (s : Sys) (first pages v commit) :
     Mono s (writeFrames s first pages v commit) := by
@@ -553,6 +573,10 @@ theorem effect_mono (s : Sys) (i tx sp c e) : Mono s (effect s i tx sp c e) := b
   cases e with
   | WriteFrames r _ =>
     dsimp only
+    obtain ⟨c0, h0, e⟩ := cacheFold_eq (if sp then tx.spill else tx.pages) r.first.bv.toNat
+      (List.range (if sp then tx.spill else tx.pages).length)
+      (writeFrames s r.first.bv.toNat (if sp then tx.spill else tx.pages) tx.id (!sp))
+    rw [e]
     refine (writeFrames_mono s r.first.bv.toNat (if sp then tx.spill else tx.pages) tx.id (!sp)).trans ?_
     split <;> refine ⟨?_, ?_, ?_, ?_⟩ <;> simp_all [Lost, Sys.updConn]
   | SyncWal =>
@@ -573,10 +597,10 @@ theorem coreStep_mono (o : Opts) (s : Sys) (i tx sp c) : Mono s (coreStep o s i 
   · rename_i h
     split
     · split
-      · exact (hk (Result.match.isOk.1 h)).trans (rollbackTx_mono _ _)
+      · exact (hk (Result.match.isOk.1 h)).trans (rollbackTx_mono _ _ _)
       · exact (hk (Result.match.isOk.1 h)).trans (Mono.refl _)
     · exact (hk (Result.match.isOk.1 h)).trans ⟨by simp [Lost], rfl, id, by simp⟩
-  · rename_i h; exact (hk (Result.match.isOk.1 h)).trans ⟨by simp [Lost], rfl, id, by simp⟩
+  · rename_i h; exact (hk (Result.match.isOk.1 h)).trans (rollbackTx_mono _ _ _)
   · exact Mono.refl s
 
 theorem gate_of_sf {s : Sys} (h : s.syncFailed = true) : GateInv s := fun _ => Or.inl h

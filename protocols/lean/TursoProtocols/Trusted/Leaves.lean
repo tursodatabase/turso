@@ -129,10 +129,12 @@ leaf walCkInst (rust := "core/storage/wal.rs:437-474 WalCkptShared") : wal_check
 
 /-- `apply_restart` and `restart_wal_header`: a new WAL generation in memory.
 The frames of the WAL file stay. The next commit writes from position 1 and
-starts a new checksum chain. -/
-leaf applyRestart (rust := "core/storage/wal.rs:1470-1481 apply_restart" "core/storage/wal.rs:6293-6319 restart_wal_header")
+starts a new checksum chain. The restart clears the frame cache and sets its
+high-water mark to 0. -/
+leaf applyRestart (rust := "core/storage/wal.rs:1470-1481 apply_restart" "core/storage/wal.rs:6293-6319 restart_wal_header"
+    "core/storage/wal.rs:6309-6312 restart_wal_header" "core/storage/wal.rs:2152-2190 restart_snapshot_from_authority")
     (s : CkSh) : CkSh :=
-  { s with maxFrame := u64 0, nbackfill := 0, marks := restartMarks }
+  { s with maxFrame := u64 0, nbackfill := 0, marks := restartMarks, cache := [], cacheHw := 0 }
 
 /-- `RestartShared for RestartShell`. -/
 leaf restartInst (rust := "core/storage/wal.rs:482-498 RestartShared") : wal_checkpoint.RestartShared CkSh where
@@ -173,6 +175,28 @@ leaf writeFrames (rust := "core/storage/wal.rs:4831 prepare_frames")
     { s with wal, seq := s.seq + 1 }) s
 where
   default : Frame := ⟨0, 0, false, 0, 0, .lost⟩
+
+/-- `cache_frame`: adds frame `frame` of page `page` to the frame cache. When
+`frame` is not above the high-water mark, the frames from `frame` up are
+overwritten, so Rust pops them from the end of each list of a page. The lists
+are ascending (the spec `frame_cache_is_ordered`), so the pop removes exactly
+the frames `≥ frame`, which is the filter here. -/
+leaf cacheFrame (rust := "core/storage/wal.rs:1650-1688 cache_frame") (s : Sys) (page frame : Nat) : Sys :=
+  let c := if frame ≤ s.cacheHw then s.cache.filter (·.2 < frame) else s.cache
+  { s with cache := c ++ [(page, frame)], cacheHw := frame }
+
+/-- `rollback_cache`: drops the cached frames above `m` and sets the
+high-water mark to `m`. It does nothing when the mark is not above `m`. The
+filter is the pop of `rollback_cache` for the same reason as in `cacheFrame`. -/
+leaf rollbackCache (rust := "core/storage/wal.rs:1691-1716 rollback_cache") (s : Sys) (m : Nat) : Sys :=
+  if s.cacheHw ≤ m then s else { s with cache := s.cache.filter (·.2 ≤ m), cacheHw := m }
+
+/-- `find_frame`: the frame that the frame cache gives for page `p` in the
+range `lo..=hi`. `latest_frame_in_range` takes the last cached frame of the page
+that is not above `hi`, and gives it when it is not below `lo`. -/
+leaf cacheFind (rust := "core/storage/wal.rs:1331-1347 find_frame" "core/storage/wal.rs:3241-3253 latest_frame_in_range")
+    (s : Sys) (p lo hi : Nat) : Option Nat :=
+  (((s.cache.filter fun e => e.1 == p && e.2 ≤ hi).getLast?).map (·.2)).filter (lo ≤ ·)
 
 /-- A failed writeback: the kernel drops the dirty pages of the WAL file
 (Linux writeback error). This models the kernel, not Turso code. -/
