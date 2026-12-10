@@ -584,7 +584,11 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
         && args
             .iter()
             .any(|arg| registered_time_type(arg) == Some("timestamp"));
-    if let [OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed] = args {
+    if let [OperandType::StringLiteral(_)
+    | OperandType::Untyped
+    | OperandType::Unnamed
+    | OperandType::Null] = args
+    {
         return Err(sqlstate_error_with_hint(
             SQLSTATE_AMBIGUOUS_FUNCTION,
             "function age(unknown) is not unique",
@@ -601,7 +605,7 @@ fn choose_age(args: &[OperandType]) -> Result<FunctionChoice> {
                     "timestamptz"
                 }))
             }
-            OperandType::Unnamed => None,
+            OperandType::Unnamed | OperandType::Null => None,
             _ => match registered_time_type(arg) {
                 Some("timestamp" | "timestamptz") => None,
                 Some("date") => Some(type_named("timestamp")),
@@ -636,7 +640,10 @@ fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
         OperandType::StringLiteral(_) | OperandType::Untyped if args.len() == 3 => {
             Some(type_named("timestamptz"))
         }
-        OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+        OperandType::StringLiteral(_)
+        | OperandType::Untyped
+        | OperandType::Unnamed
+        | OperandType::Null
             if args.len() == 2 =>
         {
             let names = names();
@@ -649,7 +656,7 @@ fn choose_date_trunc(args: &[OperandType]) -> Result<FunctionChoice> {
                 "Could not choose a best candidate function. You might need to add explicit type casts.",
             ));
         }
-        OperandType::Unnamed => None,
+        OperandType::Unnamed | OperandType::Null => None,
         arg => match registered_time_type(arg) {
             Some("timestamp" | "timestamptz" | "interval") => None,
             Some("date") => Some(type_named("timestamptz")),
@@ -682,7 +689,10 @@ fn choose_row_to_json(args: &[OperandType]) -> Result<FunctionChoice> {
     let has_no_type = |arg: &OperandType| {
         matches!(
             arg,
-            OperandType::StringLiteral(_) | OperandType::Untyped | OperandType::Unnamed
+            OperandType::StringLiteral(_)
+                | OperandType::Untyped
+                | OperandType::Unnamed
+                | OperandType::Null
         )
     };
     let record = &args[0];

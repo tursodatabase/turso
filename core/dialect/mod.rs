@@ -1208,8 +1208,10 @@ pub enum OperandType {
     },
     /// A record, such as the row of a table.
     Record,
+    /// The literal NULL. Its type comes from where it is used.
+    Null,
     /// FIXME(registered-types): Every value has a registered type, so this variant goes away.
-    /// A value that nothing declares a type for: NULL, a subquery, or a value
+    /// A value that nothing declares a type for: a subquery, or a value
     /// read from a column of a table that is not STRICT.
     Unnamed,
 }

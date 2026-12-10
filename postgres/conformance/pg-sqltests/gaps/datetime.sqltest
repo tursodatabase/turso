@@ -553,15 +553,12 @@ expect {
     2026-08-19 13:45:56.5
 }
 
-@compat-gap "function:make_timestamp"
 test make-timestamp-bare-null-argument {
     SELECT make_timestamp(2026, NULL, 1, 0, 0, 0) IS NULL;
 }
 expect {
     t
 }
-@sqlstate 42P18
-expect @tursopg error {}
 
 @compat-gap "function:make_timestamptz"
 test make-timestamptz-with-a-time-zone-in-a-check {
@@ -940,35 +937,61 @@ test date-part-of-a-timestamptz-in-an-index {
 expect error {}
 expect @tursopg {}
 
-@compat-gap "function:date_part"
 test date-part-of-a-null-unit {
     SELECT date_part(NULL, date '2024-01-01') IS NULL;
 }
 expect {
     t
 }
-@sqlstate 42P18
-expect @tursopg error {}
 
-@compat-gap "function:extract"
 test extract-of-a-bare-null {
     SELECT extract(year FROM NULL);
 }
 @sqlstate 42725
 expect error {}
-@sqlstate 42P18
-expect @tursopg error {}
 
-@compat-gap "function:date_part"
 test date-part-of-a-bare-null {
     SELECT date_part('year', NULL);
 }
 @sqlstate 42725
 expect error {}
-@sqlstate 42P18
-expect @tursopg error {}
 
-@compat-gap "function:interval_pl"
+test date-part-of-a-parenthesized-null {
+    SELECT date_part('year', (NULL));
+}
+@sqlstate 42725
+expect error {}
+
+test extract-of-a-parenthesized-null {
+    SELECT extract(year FROM (NULL));
+}
+@sqlstate 42725
+expect error {}
+
+test date-part-of-coalesce-of-nulls {
+    SELECT date_part('year', coalesce(NULL, NULL));
+}
+@sqlstate 42883
+expect error {
+    function date_part\(unknown, text\) does not exist
+}
+
+test date-part-of-case-of-nulls {
+    SELECT date_part('year', CASE WHEN true THEN NULL END);
+}
+@sqlstate 42883
+expect error {
+    function date_part\(unknown, text\) does not exist
+}
+
+test date-part-of-nullif-of-nulls {
+    SELECT date_part('year', nullif(NULL, NULL));
+}
+@sqlstate 42883
+expect error {
+    function date_part\(unknown, text\) does not exist
+}
+
 test interval-pl-by-name-bare-null-argument {
     SELECT interval_pl(NULL, interval '1 day') IS NULL;
 }

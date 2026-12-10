@@ -1391,6 +1391,7 @@ impl Dialect for NoMinusForTextDialect {
                 OperandType::Untyped => "untyped".to_string(),
                 OperandType::Record => "record".to_string(),
                 OperandType::Unnamed => "unnamed".to_string(),
+                OperandType::Null => "null".to_string(),
             })
             .collect();
         if op == "=" && type_names.iter().any(|name| name.starts_with("enum ")) {

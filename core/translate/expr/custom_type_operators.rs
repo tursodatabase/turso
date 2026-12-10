@@ -5,6 +5,7 @@
 //! `type_of` calls it to know the type of the result, so the two always agree.
 //! Nothing is written into the expression tree.
 
+use super::binary::is_null_literal;
 use super::*;
 use crate::dialect::{
     ChosenOperator, Dialect, EngineType, FunctionChoice, OperandType, OperatorChoice,
@@ -231,7 +232,7 @@ fn choose_function_call(
         args.iter()
             .map(|arg| arg.as_ref())
             .chain(within_group.iter().map(|sorted| sorted.expr.as_ref()))
-            .map(|arg| operand_type(arg, &env, OperandType::Unnamed))
+            .map(|arg| operand_type(arg, &env, OperandType::Null))
             .collect()
     })?;
     let FunctionChoice::Chosen(chosen) = choice else {
@@ -358,7 +359,7 @@ fn operand_type(expr: &ast::Expr, env: &TypeEnv, null: OperandType) -> OperandTy
         return OperandType::Unnamed;
     }
     match type_of(expr, env) {
-        ExprType::Null => null,
+        ExprType::Null if is_null_literal(without_wrappers(expr)) => null,
         ty => dialect_operand_type(expr, ty, env),
     }
 }
