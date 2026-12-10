@@ -3306,13 +3306,19 @@ impl<'a> Parser<'a> {
                 Ok(ResultColumn::Star)
             }
             tt => {
-                // dot STAR case
-                if tt == TK_ID
-                    || tt == TK_STRING
-                    || tt == TK_INDEXED
-                    || tt == TK_JOIN_KW
-                    || tt == TK_LBRACKET
-                {
+                // dot STAR case. The attempt below can only succeed when a dot
+                // follows the name, so other columns skip it: a failed attempt
+                // allocates the name and its error. After a bracket-quoted name
+                // the next token is not known yet, and after a lexer error the
+                // attempt runs as before.
+                let may_be_table_star = match tt {
+                    TK_ID | TK_STRING | TK_INDEXED | TK_JOIN_KW => {
+                        self.peeked_token_is_followed_by(TK_DOT).unwrap_or(true)
+                    }
+                    TK_LBRACKET => true,
+                    _ => false,
+                };
+                if may_be_table_star {
                     if let Ok(res) = self.mark(|p| -> Result<ResultColumn> {
                         let name = p.parse_nm()?;
                         eat_expect!(p, TK_DOT);
@@ -5712,6 +5718,29 @@ mod tests {
         p.next_cmd().unwrap();
         let third = p.offset();
         assert_eq!(&s[second..third], "SELECT * FROM test;");
+    }
+
+    #[test]
+    fn test_select_columns_that_start_with_a_name() {
+        // A name is `table.*` only when a dot and a star follow it, also with
+        // whitespace or a comment before the dot.
+        let sql = r#"SELECT t.*, t /* c */ . *, "q".*, [b].*, t.a, a, count(*) FROM t"#;
+        let Cmd::Stmt(Stmt::Select(select)) =
+            Parser::new(sql.as_bytes()).next_cmd().unwrap().unwrap()
+        else {
+            panic!("expected a SELECT");
+        };
+        let OneSelect::Select { columns, .. } = select.body.select else {
+            panic!("expected a SELECT without compounds");
+        };
+        assert_eq!(columns.len(), 7);
+        assert!(matches!(&columns[0], ResultColumn::TableStar(name) if name.as_str() == "t"));
+        assert!(matches!(&columns[1], ResultColumn::TableStar(name) if name.as_str() == "t"));
+        assert!(matches!(&columns[2], ResultColumn::TableStar(_)));
+        assert!(matches!(&columns[3], ResultColumn::TableStar(_)));
+        for column in &columns[4..] {
+            assert!(matches!(column, ResultColumn::Expr(..)), "{column:?}");
+        }
     }
 
     #[test]
