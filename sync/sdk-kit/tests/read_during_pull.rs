@@ -906,3 +906,88 @@ fn query_text(conn: &TursoConnection, io: &MemoryYieldIO, sql: &str) -> String {
         }
     }
 }
+
+/// The app inserts a row at each stop of a checkpoint on an MVCC replica that pulls logical
+/// changes. Then a pull must keep every remote and local row, local rows must wait to be pushed,
+/// and integrity_check must pass. The checkpoint keeps the SDK's sync busy gate on MVCC
+/// databases, but this test also passes without it.
+#[test]
+fn mvcc_write_at_each_checkpoint_stop() {
+    mvcc_write_at_each_stop(|sync, _server, _io| sync.checkpoint());
+}
+
+/// Like `mvcc_write_at_each_checkpoint_stop`, for a pull. Without the sync busy gate, the pull
+/// replays the app's row a second time.
+#[test]
+fn mvcc_write_at_each_pull_stop() {
+    mvcc_write_at_each_stop(pull_changes);
+}
+
+fn mvcc_write_at_each_stop(
+    operation: impl Fn(
+        &TursoDatabaseSync<Vec<u8>>,
+        &InProcessServer,
+        &MemoryYieldIO,
+    ) -> Box<TursoDatabaseAsyncOperation>,
+) {
+    for stop in 0.. {
+        let remote =
+            Remote::new(&["CREATE TABLE t(x TEXT)", "INSERT INTO t VALUES ('first')"]).unwrap();
+        let server = InProcessServer::new(remote.clone());
+        let io = Arc::new(MemoryYieldIO::new());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("local.db").to_str().unwrap().to_string();
+        let sync = open(&path, io.clone(), Some(true));
+        run(&sync, &server, &io, &sync.create());
+        let conn = connect(&sync, &server, &io);
+        conn.set_busy_timeout(std::time::Duration::ZERO);
+        execute(&conn, &io, "INSERT INTO t VALUES ('pre')");
+        remote
+            .execute_transaction(&["INSERT INTO t VALUES ('second')"])
+            .unwrap();
+        let mut local_rows = vec!["pre".to_string()];
+
+        let operation = operation(&sync, &server, &io);
+        let mut stops = 0;
+        let result = loop {
+            match try_run_once(&sync, &server, &io, &operation) {
+                Ok(TursoStatusCode::Io) => {}
+                other => break other,
+            }
+            if stops == stop {
+                local_rows.extend(app_insert(&conn, &io, "app").rows);
+            }
+            stops += 1;
+        };
+        if stop >= stops {
+            assert!(stops > 0, "the operation never stopped for IO");
+            break;
+        }
+        if let Err(error) = result {
+            assert!(is_busy(&error), "stop {stop}: operation failed: {error}");
+        }
+
+        remote
+            .execute_transaction(&["INSERT INTO t VALUES ('third')"])
+            .unwrap();
+        run(&sync, &server, &io, &pull_changes(&sync, &server, &io));
+        run(&sync, &server, &io, &sync.checkpoint());
+        let mut expected: Vec<String> = ["first", "second", "third"]
+            .iter()
+            .map(|row| row.to_string())
+            .chain(local_rows.iter().cloned())
+            .collect();
+        expected.sort();
+        assert_eq!(read(&conn, &io), Ok(expected), "stop {stop}");
+        assert_eq!(
+            pending_cdc_operations(&sync, &server, &io),
+            local_rows.len() as i64,
+            "stop {stop}: local rows must be waiting to be pushed"
+        );
+        assert_eq!(
+            query_text(&conn, &io, "PRAGMA integrity_check"),
+            "ok",
+            "stop {stop}"
+        );
+    }
+}
