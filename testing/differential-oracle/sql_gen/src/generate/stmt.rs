@@ -1139,7 +1139,7 @@ pub fn generate_create_table<C: Capabilities>(
         None
     };
     let table_name = match (&recreated_parent, reused_name) {
-        (Some((name, _)), _) => name.clone(),
+        (Some(parent), _) => parent.name.clone(),
         (None, Some(name)) => name,
         (None, None) => ctx.gen_unique_name("tbl", &existing_names),
     };
@@ -1284,13 +1284,8 @@ pub fn generate_create_table<C: Capabilities>(
         constraints: Vec::new(),
         deferral: None,
     };
-    if let Some((_, keys)) = &recreated_parent {
-        add_recreated_parent_keys(
-            &mut table.columns,
-            &mut table.col_names,
-            &mut table.constraints,
-            keys,
-        );
+    if let Some(parent) = &recreated_parent {
+        add_recreated_parent_keys(ctx, &mut table, parent);
     }
     let fk_config = &generator.policy().foreign_key_config;
     if fk_config.composite_unique_probability > 0.0

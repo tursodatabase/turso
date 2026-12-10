@@ -27,17 +27,27 @@ use std::collections::HashSet;
 /// The columns of a key with their types, in key order.
 type TypedKey = Vec<(String, DataType)>;
 
+/// A table that is gone but that foreign keys still reference, with what
+/// those foreign keys need of it when it is created again.
+pub(super) struct DroppedParent {
+    pub name: String,
+    /// The keys that the foreign keys name, each as column names and types.
+    pub keys: Vec<TypedKey>,
+    /// The types of the child columns of the first foreign key that names
+    /// no parent columns and so references the primary key. Empty when no
+    /// foreign key does so.
+    pub primary_key: Vec<DataType>,
+}
+
 /// With `ForeignKeyConfig::recreate_parent_probability`, or always with
 /// `force`, pick a table that is gone from `target_db` but that a foreign
-/// key still references, and return its name with the parent keys that the
-/// foreign keys need, each as column names and types. An empty key is the
-/// primary key.
+/// key still references.
 pub(super) fn choose_dropped_parent<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     target_db: Option<&str>,
     force: bool,
-) -> Option<(String, Vec<TypedKey>)> {
+) -> Option<DroppedParent> {
     let probability = generator
         .policy()
         .foreign_key_config
@@ -62,9 +72,25 @@ pub(super) fn choose_dropped_parent<C: Capabilities>(
     }
     let name = (*ctx.choose(&dropped)?).to_string();
     let mut keys: Vec<TypedKey> = Vec::new();
+    let mut primary_key: Vec<DataType> = Vec::new();
     for child in &schema.tables {
+        let child_type = |column: &String| {
+            child
+                .columns
+                .iter()
+                .find(|c| &c.name == column)
+                .map_or(DataType::Integer, |c| c.data_type)
+        };
         for fk in &child.foreign_keys {
             if fk.parent_table != name || fk.parent_database.as_deref() != target_db {
+                continue;
+            }
+            if fk.parent_columns.is_empty() {
+                // One primary key cannot match foreign keys of different
+                // widths, so the first foreign key decides.
+                if primary_key.is_empty() {
+                    primary_key = fk.columns.iter().map(child_type).collect();
+                }
                 continue;
             }
             let key: TypedKey = fk
@@ -72,12 +98,7 @@ pub(super) fn choose_dropped_parent<C: Capabilities>(
                 .iter()
                 .zip(&fk.columns)
                 .map(|(parent_column, child_column)| {
-                    let data_type = child
-                        .columns
-                        .iter()
-                        .find(|c| &c.name == child_column)
-                        .map_or(DataType::Integer, |c| c.data_type);
-                    (parent_column.clone(), data_type)
+                    (parent_column.clone(), child_type(child_column))
                 })
                 .collect();
             if !keys.contains(&key) {
@@ -85,33 +106,35 @@ pub(super) fn choose_dropped_parent<C: Capabilities>(
             }
         }
     }
-    Some((name, keys))
+    Some(DroppedParent {
+        name,
+        keys,
+        primary_key,
+    })
 }
 
 /// Give a table that is created again the parent keys that the foreign keys
 /// to it reference: a missing column is added, a single-column key becomes
-/// UNIQUE, and a composite key becomes a UNIQUE constraint.
+/// UNIQUE, and a composite key becomes a UNIQUE constraint. When foreign
+/// keys reference the primary key with more than one column, the primary
+/// key becomes a PRIMARY KEY constraint of as many columns: the first
+/// column, which is the INTEGER PRIMARY KEY, and new columns of the types
+/// of the other child columns.
 pub(super) fn add_recreated_parent_keys(
-    columns: &mut Vec<ColumnDefStmt>,
-    col_names: &mut HashSet<String>,
-    constraints: &mut Vec<TableConstraint>,
-    keys: &[TypedKey],
+    ctx: &mut Context,
+    table: &mut NewTable,
+    parent: &DroppedParent,
 ) {
-    for key in keys {
+    let NewTable {
+        columns,
+        col_names,
+        constraints,
+        ..
+    } = table;
+    for key in &parent.keys {
         for (name, data_type) in key {
             if col_names.insert(name.clone()) {
-                columns.push(ColumnDefStmt {
-                    name: name.clone(),
-                    data_type: *data_type,
-                    type_name: None,
-                    primary_key: false,
-                    not_null: false,
-                    unique: false,
-                    default: None,
-                    check: None,
-                    generated: None,
-                    references: None,
-                });
+                columns.push(key_column(name.clone(), *data_type));
             }
         }
         match key.as_slice() {
@@ -135,6 +158,37 @@ pub(super) fn add_recreated_parent_keys(
                 }
             }
         }
+    }
+    if parent.primary_key.len() > 1 {
+        let first = columns
+            .iter()
+            .position(|c| c.primary_key)
+            .expect("CREATE TABLE starts a table with its INTEGER PRIMARY KEY column");
+        columns[first].primary_key = false;
+        let mut key = vec![columns[first].name.clone()];
+        for data_type in &parent.primary_key[1..] {
+            let name = ctx.gen_unique_name("col", col_names);
+            col_names.insert(name.clone());
+            columns.push(key_column(name.clone(), *data_type));
+            key.push(name);
+        }
+        constraints.push(TableConstraint::PrimaryKey(key));
+    }
+}
+
+/// A plain column that a key of a table that is created again needs.
+fn key_column(name: String, data_type: DataType) -> ColumnDefStmt {
+    ColumnDefStmt {
+        name,
+        data_type,
+        type_name: None,
+        primary_key: false,
+        not_null: false,
+        unique: false,
+        default: None,
+        check: None,
+        generated: None,
+        references: None,
     }
 }
 
@@ -1401,5 +1455,59 @@ mod tests {
                 assert!(insert.upsert.is_none(), "{insert}");
             }
         }
+    }
+
+    #[test]
+    fn a_recreated_parent_has_a_primary_key_as_wide_as_the_keys_to_it() {
+        // `c` references the primary key of the dropped table `gone` with
+        // two columns. It names no parent columns, as SQLite reports a
+        // foreign key written `REFERENCES gone`.
+        let schema = SchemaBuilder::new()
+            .table(
+                Table::new(
+                    "c",
+                    vec![
+                        ColumnDef::new("id", DataType::Integer).primary_key(),
+                        ColumnDef::new("x", DataType::Integer),
+                        ColumnDef::new("y", DataType::Text),
+                    ],
+                )
+                .with_foreign_key(ForeignKey {
+                    columns: vec!["x".to_string(), "y".to_string()],
+                    parent_database: None,
+                    parent_table: "gone".to_string(),
+                    parent_columns: Vec::new(),
+                    on_delete: FkAction::NoAction,
+                    on_update: FkAction::NoAction,
+                    deferred: false,
+                }),
+            )
+            .build();
+        let mut policy = Policy::default().with_foreign_keys();
+        policy.foreign_key_config.recreate_parent_probability = 1.0;
+        policy.foreign_key_config.build_missing_shapes = false;
+        let generator: SqlGen<Full> = SqlGen::new(schema, policy);
+        let mut recreated = 0;
+        for seed in 0..50 {
+            let mut ctx = Context::new_with_seed(seed);
+            let Ok(Stmt::CreateTable(stmt)) = generate_create_table(&generator, &mut ctx) else {
+                panic!("seed {seed}: expected CREATE TABLE");
+            };
+            // A table in another database is a new table.
+            if stmt.table != "gone" {
+                continue;
+            }
+            recreated += 1;
+            let width = stmt
+                .constraints
+                .iter()
+                .find_map(|constraint| match constraint {
+                    TableConstraint::PrimaryKey(key) => Some(key.len()),
+                    TableConstraint::Unique(_) | TableConstraint::ForeignKey { .. } => None,
+                })
+                .unwrap_or_else(|| stmt.columns.iter().filter(|c| c.primary_key).count());
+            assert_eq!(width, 2, "{stmt}");
+        }
+        assert!(recreated > 0, "no seed created `gone` again");
     }
 }
