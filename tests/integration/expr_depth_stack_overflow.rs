@@ -300,6 +300,34 @@ fn deep_statements_on_a_2_mib_stack_give_a_result_or_an_error() {
     }
 }
 
+/// Usual statements on threads whose whole stack is smaller than the reserve
+/// of the stack check. A host program can make such a thread, for example
+/// with the default stack of musl (128 KiB). The check must not refuse these
+/// statements, because they do not go near the end of the stack. A debug
+/// build overflows 128 KiB without the check, so the test starts at 160 KiB.
+#[test]
+fn usual_statements_run_on_a_stack_smaller_than_the_reserve() {
+    let statements = [
+        "SELECT 1+1",
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)",
+        "CREATE INDEX t_b ON t(b)",
+        "CREATE TABLE log(a INTEGER)",
+        "CREATE TRIGGER t_log AFTER INSERT ON t BEGIN INSERT INTO log VALUES (new.a); END",
+        "INSERT INTO t VALUES (1, 'x'), (2, 'y')",
+        "SELECT b FROM t WHERE a IN (SELECT a FROM t WHERE b > 'a') ORDER BY b",
+        "WITH c AS (SELECT a FROM t) SELECT count(*) FROM c",
+        "UPDATE t SET b = upper(b) WHERE a = 1",
+        "DELETE FROM t WHERE a = 2",
+    ]
+    .map(String::from)
+    .to_vec();
+    for kib in [160, 192, 240] {
+        if let Err(err) = run_with_stack(kib << 10, statements.clone()) {
+            panic!("{kib} KiB: {err:?}");
+        }
+    }
+}
+
 /// The planner uses little stack for each level of nested query. Thus 64
 /// nested scalar subqueries run on the 2 MiB stack of a server worker, also
 /// in a debug build.
