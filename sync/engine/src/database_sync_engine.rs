@@ -41,7 +41,7 @@ use crate::{
         PartialSyncOpts, RemotePullProtocol, SyncEngineIoResult, SyncEngineStats,
         DATABASE_METADATA_VERSION,
     },
-    wal_session::WalSession,
+    wal_session::{BusyWait, WalSession},
     Result,
 };
 use turso_core::SessionRole;
@@ -1858,18 +1858,29 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             verify = "test",
             id = "db_file_contains_exactly_synced_frames_before_revert_wal"
         );
-        let passive = self.checkpoint_passive(coro).await?;
+        // A reader whose snapshot ends before the watermark started before the last pull or
+        // checkpoint. New readers see the whole synced part, so wait for the old ones to end.
+        // Wait the same way while another connection holds a lock the PASSIVE checkpoint needs.
+        let mut busy_wait = BusyWait::new(self.io.clone(), busy_timeout);
+        let passive = loop {
+            match self.checkpoint_passive(coro).await {
+                Ok(passive) if passive.backfilled_to_watermark() => break passive,
+                Ok(_) => tracing::info!(
+                    "checkpoint(path={:?}): not all synced WAL frames are in the DB file because a connection reads an older snapshot",
+                    self.main_db_path,
+                ),
+                Err(Error::TursoError(LimboError::Busy)) => tracing::info!(
+                    "checkpoint(path={:?}): PASSIVE checkpoint is busy",
+                    self.main_db_path,
+                ),
+                Err(error) => return Err(error),
+            }
+            busy_wait.wait(coro).await?;
+        };
         tracing::info!(
             "checkpoint(path={:?}): passive checkpoint is done",
             self.main_db_path
         );
-        if !passive.backfilled_to_watermark() {
-            tracing::info!(
-                "checkpoint(path={:?}): not all synced WAL frames are in the DB file because a connection reads an older snapshot",
-                self.main_db_path,
-            );
-            return Err(LimboError::Busy.into());
-        }
         let revert_conn = self.open_revert_db_conn(coro).await?;
 
         let mut page = [0u8; PAGE_SIZE];
@@ -1976,14 +1987,25 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         })
         .await?;
 
-        let result = main_conn.checkpoint(turso_core::CheckpointMode::Truncate {
+        // The metadata above is valid whether or not this TRUNCATE runs: the revert WAL holds
+        // the synced pages of every frame up to the new watermark, and the next checkpoint
+        // copies these frames to the DB file. So on a WAL database the TRUNCATE is best effort:
+        // a reader that uses the WAL, or an app commit after the watermark, stops it, and new
+        // readers can keep the WAL in use, so waiting for them can take the whole busy timeout.
+        match main_conn.checkpoint(turso_core::CheckpointMode::Truncate {
             upper_bound_inclusive: Some(main_wal_state.max_frame),
-        })?;
-        tracing::info!(
-            "checkpoint(path={:?}): main DB TRUNCATE checkpoint result: {:?}",
-            self.main_db_path,
-            result
-        );
+        }) {
+            Ok(result) => tracing::info!(
+                "checkpoint(path={:?}): main DB TRUNCATE checkpoint result: {:?}",
+                self.main_db_path,
+                result
+            ),
+            Err(LimboError::Busy) if !self.checkpoint_needs_sync_busy_gate() => tracing::info!(
+                "checkpoint(path={:?}): other connections use the WAL, so it stays; the next checkpoint copies it",
+                self.main_db_path,
+            ),
+            Err(error) => return Err(error.into()),
+        }
         publish_schema_after_sync_checkpoint(&main_conn)?;
 
         Ok(())
