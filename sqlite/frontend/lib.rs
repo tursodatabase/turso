@@ -8,7 +8,7 @@ mod typing;
 
 use std::{ops::Range, sync::Arc};
 use turso_core::dialect::{CastSource, TypeRef};
-use turso_core::schema::{ForeignKeyTargetProblem, TypeDef};
+use turso_core::schema::{ForeignKeyTargetProblem, Schema, TypeDef};
 use turso_core::{ast, Dialect, DialectChecks, DialectTyping, Result};
 use turso_parser::{lexer::Lexer, parser::Parser, token::TokenType};
 
@@ -95,7 +95,12 @@ impl Dialect for SqliteDialect {
 }
 /// SQLite types expressions during code generation, with no dialect types.
 impl DialectTyping for SqliteDialect {
-    fn type_expr(&self, _expr: &mut ast::Expr, _context: &dyn ast::TypingContext) -> Result<()> {
+    fn type_expr(
+        &self,
+        _expr: &mut ast::Expr,
+        _context: &dyn ast::TypingContext,
+        _schema: &Schema,
+    ) -> Result<()> {
         Ok(())
     }
 
@@ -103,6 +108,7 @@ impl DialectTyping for SqliteDialect {
         &self,
         _expr: &ast::Expr,
         _context: &dyn ast::TypingContext,
+        _schema: &Schema,
     ) -> Option<ast::DialectType> {
         None
     }
@@ -116,11 +122,15 @@ impl DialectTyping for SqliteDialect {
         Ok(())
     }
 
-    fn declared_type(&self, _name: &str) -> Option<ast::DialectType> {
+    fn declared_type(&self, _name: &str, _schema: &Schema) -> Option<ast::DialectType> {
         None
     }
 
-    fn common_type(&self, _inputs: &[ast::DialectType]) -> Option<ast::DialectType> {
+    fn common_type(
+        &self,
+        _inputs: &[ast::DialectType],
+        _schema: &Schema,
+    ) -> Option<ast::DialectType> {
         unreachable!("SqliteDialect assigns no dialect types")
     }
 
@@ -131,6 +141,7 @@ impl DialectTyping for SqliteDialect {
         _to: ast::DialectType,
         _context: turso_core::dialect::CastContext,
         _engine: &dyn ast::TypingContext,
+        _schema: &Schema,
     ) -> Option<ast::Expr> {
         unreachable!("SqliteDialect assigns no dialect types")
     }

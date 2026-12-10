@@ -774,7 +774,7 @@ fn cast_compound_column_to_dialect_type(
     }
     let mut common = exprs[0].1;
     for index in 1..exprs.len() {
-        let Some(next) = dialect.common_type(&[common, exprs[index].1]) else {
+        let Some(next) = dialect.common_type(&[common, exprs[index].1], resolver.schema()) else {
             dialect.untyped(Untyped::CommonType(common, exprs[index].1))?;
             return Ok(false);
         };
@@ -790,8 +790,14 @@ fn cast_compound_column_to_dialect_type(
             .skip(*changed.start())
         {
             let engine = typing_context(Some(&arm.table_references), resolver);
-            let Some(converted) = dialect.coerce(expr, *ty, next, CastContext::Implicit, &engine)
-            else {
+            let Some(converted) = dialect.coerce(
+                expr,
+                *ty,
+                next,
+                CastContext::Implicit,
+                &engine,
+                resolver.schema(),
+            ) else {
                 dialect.untyped(Untyped::Conversion {
                     from: *ty,
                     to: next,
@@ -849,7 +855,7 @@ fn cast_values_column_to_dialect_type(
         };
         types.push(ty);
     }
-    let Some(common) = dialect.common_type(&types) else {
+    let Some(common) = dialect.common_type(&types, resolver.schema()) else {
         let other = types
             .iter()
             .find(|ty| **ty != types[0])
@@ -860,8 +866,14 @@ fn cast_values_column_to_dialect_type(
     let engine = typing_context(Some(table_references), resolver);
     let mut converted = Vec::with_capacity(values.len());
     for (row, ty) in values.iter().zip(&types) {
-        let Some(value) = dialect.coerce(&row[column], *ty, common, CastContext::Implicit, &engine)
-        else {
+        let Some(value) = dialect.coerce(
+            &row[column],
+            *ty,
+            common,
+            CastContext::Implicit,
+            &engine,
+            resolver.schema(),
+        ) else {
             dialect.untyped(Untyped::Conversion {
                 from: *ty,
                 to: common,

@@ -1,0 +1,186 @@
+# A column of a domain has the type of the domain. Where an expression needs
+# a value of another type, PostgreSQL uses the type that the domain is based
+# on (getBaseType). So NOT, AND, OR and the boolean tests take a domain over
+# boolean, and raise 42804 for a domain over another type, with the name of
+# the domain in the message (coerce_to_boolean in parse_coerce.c). Operators
+# and functions run on a domain over int4 as on int4.
+
+@database :memory:
+
+setup domains {
+    CREATE DOMAIN e AS int4;
+    CREATE DOMAIN ee AS e;
+    CREATE DOMAIN b AS boolean;
+    CREATE TABLE d (x e, z ee, y b);
+    INSERT INTO d VALUES (1, 2, true), (2147483647, -2147483648, false);
+}
+
+@setup domains
+test not-of-a-domain-over-int4 {
+    SELECT NOT x FROM d;
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type e}
+
+@setup domains
+test and-of-a-domain-over-int4 {
+    SELECT y AND x FROM d;
+}
+@sqlstate 42804
+expect error {argument of AND must be type boolean, not type e}
+
+# The message names the domain ee, not the domain e or the int4 under it.
+@setup domains
+test is-true-of-a-domain-over-a-domain {
+    SELECT z IS TRUE FROM d;
+}
+@sqlstate 42804
+expect error {argument of IS TRUE must be type boolean, not type ee}
+
+@setup domains
+test not-of-a-domain-over-int4-in-where {
+    SELECT 1 FROM d WHERE y OR NOT x;
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type e}
+
+@setup domains
+test domain-over-boolean-in-not-and-and-boolean-tests {
+    SELECT NOT y, y AND true, y OR false, y IS NOT FALSE FROM d ORDER BY x;
+}
+expect {
+    f|t|t|t
+    t|f|f|f
+}
+
+@setup domains
+test domain-over-boolean-in-where {
+    SELECT x FROM d WHERE y AND NOT (NOT y);
+}
+expect {
+    1
+}
+
+@setup domains
+test operators-on-a-domain-over-int4 {
+    SELECT x + 1, -x, x * z, x - z, x = 1, x < z, x IS NOT DISTINCT FROM 1 FROM d WHERE x = 1;
+}
+expect {
+    2|-1|2|-1|t|t|t
+}
+
+# int4pl raises the error, as for an int4 column.
+@setup domains
+test plus-on-a-domain-over-int4-raises-an-integer-error {
+    SELECT x + 1 FROM d WHERE x > 1;
+}
+@sqlstate 22003
+expect error {integer out of range}
+
+# int4um raises the error for the domain over a domain.
+@setup domains
+test minus-on-a-domain-over-a-domain-raises-an-integer-error {
+    SELECT -z FROM d WHERE z < 0;
+}
+@sqlstate 22003
+expect error {integer out of range}
+
+# COALESCE of a domain and an int4 has the type int4.
+@setup domains
+test coalesce-of-a-domain-over-int4 {
+    SELECT coalesce(x, 0) + 1 FROM d WHERE x > 1;
+}
+@sqlstate 22003
+expect error {integer out of range}
+
+# COALESCE of a domain and a bigint has the type bigint.
+@setup domains
+test coalesce-of-a-domain-over-int4-and-a-bigint {
+    SELECT coalesce(x, 0::int8) + 1 FROM d WHERE x > 1;
+}
+expect {
+    2147483648
+}
+
+@setup domains
+test coalesce-of-two-values-of-a-domain {
+    SELECT coalesce(x, x) + 1 FROM d WHERE x > 1;
+}
+@sqlstate 22003
+expect error {integer out of range}
+
+# A domain is in the category of the type that it is based on, also through
+# another domain, and is never preferred (DefineDomain in typecmds.c).
+@setup domains
+test pg-type-row-of-a-domain-over-a-domain {
+    SELECT typname, typtype, typcategory, typispreferred FROM pg_type WHERE typname IN ('e', 'ee', 'b') ORDER BY typname;
+}
+expect {
+    b|d|B|f
+    e|d|N|f
+    ee|d|N|f
+}
+
+# In the CHECK of CREATE DOMAIN, VALUE has the base type that CREATE DOMAIN
+# names. A column of the domain gets the CHECK, so CREATE DOMAIN refuses a
+# CHECK that is not boolean, as CREATE TABLE refuses it.
+test create-domain-with-not-of-value-over-int4 {
+    CREATE DOMAIN bad AS int4 CHECK (NOT VALUE);
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type integer}
+
+test create-domain-with-or-of-value-over-int4 {
+    CREATE DOMAIN bad AS int4 CHECK (VALUE > 0 OR VALUE);
+}
+@sqlstate 42804
+expect error {argument of OR must be type boolean, not type integer}
+
+test create-domain-with-check-of-value-over-text {
+    CREATE DOMAIN bad AS text CHECK (VALUE);
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
+# Over a domain, VALUE has the type of that domain, not of the type under it.
+@setup domains
+test create-domain-with-is-true-of-value-over-a-domain {
+    CREATE DOMAIN bad AS e CHECK (VALUE IS TRUE);
+}
+@sqlstate 42804
+expect error {argument of IS TRUE must be type boolean, not type e}
+
+@setup domains
+test create-domain-with-not-of-value-over-a-domain-over-boolean {
+    CREATE DOMAIN good AS b CHECK (NOT VALUE OR VALUE IS NOT NULL);
+    CREATE TABLE g (v good);
+    INSERT INTO g VALUES (true), (false);
+    SELECT v FROM g ORDER BY v;
+}
+expect {
+    f
+    t
+}
+
+# A domain over an enum takes the type of the enum where PostgreSQL uses the
+# base type, and the enum has no cast to boolean.
+test not-of-a-domain-over-an-enum {
+    CREATE TYPE color AS ENUM ('r', 'g');
+    CREATE DOMAIN cd AS color;
+    CREATE TABLE ce (a cd);
+    INSERT INTO ce VALUES ('r');
+    SELECT NOT a FROM ce;
+}
+@sqlstate 42804
+expect error {argument of NOT must be type boolean, not type cd}
+
+test pg-type-rows-of-an-enum-and-a-domain-over-it {
+    CREATE TYPE color AS ENUM ('r', 'g');
+    CREATE DOMAIN cd AS color;
+    SELECT typname, typtype, typcategory, typispreferred
+    FROM pg_type WHERE typname IN ('color', 'cd') ORDER BY typname;
+}
+expect {
+    cd|d|E|f
+    color|e|E|f
+}

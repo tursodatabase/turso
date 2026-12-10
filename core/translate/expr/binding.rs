@@ -604,7 +604,7 @@ fn bind_names(
         .catalog
         .dialect
         .typing()
-        .type_expr(top_level_expr, &context)?;
+        .type_expr(top_level_expr, &context, resolver.schema())?;
     read_literal_operands(top_level_expr, binding.tables.as_deref(), resolver)?;
     check_custom_types(top_level_expr, binding.tables.as_deref(), resolver)
 }
@@ -662,11 +662,11 @@ pub(crate) fn expr_dialect_type(
             is_rowid_alias: _is_rowid_alias,
         } => bound_column_dialect_type(*table, *column, tables, resolver),
         // The other nodes store no type, and the dialect decides it.
-        _ => resolver
-            .catalog
-            .dialect
-            .typing()
-            .expr_type(expr, &typing_context(tables, resolver)),
+        _ => resolver.catalog.dialect.typing().expr_type(
+            expr,
+            &typing_context(tables, resolver),
+            resolver.schema(),
+        ),
     }
 }
 
@@ -740,7 +740,7 @@ pub(crate) fn column_dialect_type(
         .catalog
         .dialect
         .typing()
-        .declared_type(&column.ty_str)
+        .declared_type(&column.ty_str, resolver.schema())
 }
 
 /// The state of one [bind_names] call. The function calls in the expression
@@ -990,6 +990,7 @@ fn bind_window_call(
             tables: binding.tables.as_deref(),
             resolver,
         },
+        resolver.schema(),
     )?;
     let mut linked = query.windows.borrow_mut();
     let (windows, named_windows) = &mut *linked;
@@ -1103,6 +1104,7 @@ fn bind_aggregate_call(
             tables: binding.tables.as_deref(),
             resolver,
         },
+        resolver.schema(),
     )?;
     // The aggregate is listed under the function the dialect chooses for it.
     choose_aggregate_function(expr, binding.tables.as_deref(), resolver)?;

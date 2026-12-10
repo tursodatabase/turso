@@ -1,6 +1,6 @@
 use turso_ast::{self as ast, DialectType, FunctionId, TypeId, TypeMod, TypingContext};
 
-use crate::catalog::Catalog;
+use crate::catalog::{CastRow, Catalog, OperatorRow};
 
 /// Why the typer gives no type to an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,9 +34,12 @@ pub enum Unsupported {
     ColumnType,
     /// A type name with no pg_type row, or with a modifier or array dimensions.
     TypeName,
-    /// No operator `name` matches the operand types `left` and `right` (pg_type
-    /// oids) exactly. PostgreSQL then picks among candidates
-    /// (oper_select_candidate); the typer doesn't yet.
+    /// A type that the catalog has no pg_type row for.
+    TypeRow,
+    /// No operator `name` matches exactly the operand types `left` and `right`
+    /// (pg_type oids), or the types that the domains among them are based on.
+    /// PostgreSQL then picks among candidates (oper_select_candidate); the
+    /// typer doesn't yet.
     NoExactOperator {
         name: &'static str,
         left: Option<u32>,
@@ -87,32 +90,39 @@ impl Coercion {
 
 /// The common type of inputs of types `inputs`, as PostgreSQL chooses it for a
 /// column of a UNION or a VALUES list (select_common_type in
-/// parse_coerce.c). None when PostgreSQL finds none; it then raises an error,
-/// which the typer leaves to the engine's rules.
-// FIXME(pg-catalog): an input of type unknown, a domain and a polymorphic
-// type are not handled. The typer gives no such types.
+/// parse_coerce.c). Inputs of one type give that type, also when it is a
+/// domain. Otherwise each domain counts as the type that it is based on. None
+/// when PostgreSQL finds none, which raises an error that the typer leaves to
+/// the engine's rules, or when the catalog has no row for an input type.
+// FIXME(pg-catalog): an input of type unknown and a polymorphic type are not
+// handled. The typer gives no such types.
 pub fn common_type(inputs: &[DialectType], catalog: &dyn Catalog) -> Option<DialectType> {
     let (first, rest) = inputs.split_first()?;
     if rest.iter().all(|ty| ty == first) {
         return Some(*first);
     }
-    let mut common = first.id;
-    let (mut category, mut preferred) = catalog.type_category(common.0)?;
+    // Inputs of different type modifiers give no modifier
+    // (select_common_typmod).
+    if rest.iter().all(|ty| ty.id == first.id) {
+        return Some(type_of_oid(first.id.0));
+    }
+    let mut common = base_type(first.id, catalog).ok()?;
+    let mut common_row = catalog.type_row(common.0)?;
     for ty in rest {
-        if ty.id == common {
+        let next = base_type(ty.id, catalog).ok()?;
+        if next == common {
             continue;
         }
-        let (next_category, next_preferred) = catalog.type_category(ty.id.0)?;
-        if next_category != category {
+        let next_row = catalog.type_row(next.0)?;
+        if next_row.category != common_row.category {
             return None;
         }
-        if !preferred
-            && can_coerce(common, ty.id, Coercion::Implicit, catalog)
-            && !can_coerce(ty.id, common, Coercion::Implicit, catalog)
+        if !common_row.preferred
+            && can_coerce(common, next, Coercion::Implicit, catalog).ok()?
+            && !can_coerce(next, common, Coercion::Implicit, catalog).ok()?
         {
-            common = ty.id;
-            category = next_category;
-            preferred = next_preferred;
+            common = next;
+            common_row = next_row;
         }
     }
     // Inputs of different types give no type modifier (select_common_typmod).
@@ -261,14 +271,7 @@ impl Typer<'_> {
             ast::Expr::Binary(left, op @ (ast::Operator::Is | ast::Operator::IsNot), right) => {
                 let (left, left_type) = self.typed(left)?;
                 let (right, right_type) = self.typed(right)?;
-                let equals = self
-                    .catalog
-                    .operator("=", Some(left_type.id.0), right_type.id.0)
-                    .ok_or(Unsupported::NoExactOperator {
-                        name: "=",
-                        left: Some(left_type.id.0),
-                        right: right_type.id.0,
-                    })?;
+                let equals = self.operator_row("=", Some(left_type.id), right_type.id)?;
                 // FIXME(pg-catalog): the engine's IS gives the result of
                 // DistinctExpr only when the `=` of the operand types is the
                 // engine's `=`, which holds for the integer types. Before
@@ -306,22 +309,16 @@ impl Typer<'_> {
         }
     }
 
-    /// The operator `name` whose operand types match exactly (binary_oper_exact
-    /// and left_oper in parse_oper.c), as a call of its function (make_op).
+    /// The operator `name` whose operand types match (see
+    /// [Typer::operator_row]), as a call of its function (make_op).
     fn operator(
         &self,
         name: &'static str,
         left: Option<(ast::Expr, DialectType)>,
         right: (ast::Expr, DialectType),
     ) -> Result<(ast::Expr, DialectType), Unsupported> {
-        let left_type = left.as_ref().map(|(_, ty)| ty.id.0);
-        let row = self.catalog.operator(name, left_type, right.1.id.0).ok_or(
-            Unsupported::NoExactOperator {
-                name,
-                left: left_type,
-                right: right.1.id.0,
-            },
-        )?;
+        let left_type = left.as_ref().map(|(_, ty)| ty.id);
+        let row = self.operator_row(name, left_type, right.1.id)?;
         let args = left.into_iter().chain([right]).map(|(expr, _)| expr);
         let call = call(
             row.function,
@@ -333,19 +330,65 @@ impl Typer<'_> {
         Ok((call, type_of_oid(row.result)))
     }
 
+    /// The pg_operator row of operator `name` for operands of types `left`
+    /// and `right`. `left` is None for a prefix operator.
+    ///
+    /// PostgreSQL first looks for the operator whose operand types match
+    /// exactly (binary_oper_exact and left_oper in parse_oper.c). If there is
+    /// none, it picks among the operators that take the operands with
+    /// implicit casts (oper_select_candidate). That choice counts each domain
+    /// as the type that it is based on (func_select_candidate). So an
+    /// operator whose operand types are exactly those base types has the
+    /// most exact matches, and no other operator has as many, and PostgreSQL
+    /// picks it. When there is no such operator, the typer doesn't choose.
+    fn operator_row(
+        &self,
+        name: &'static str,
+        left: Option<TypeId>,
+        right: TypeId,
+    ) -> Result<OperatorRow, Unsupported> {
+        let exact = |left: Option<TypeId>, right: TypeId| {
+            self.catalog.operator(name, left.map(|ty| ty.0), right.0)
+        };
+        if let Some(row) = exact(left, right) {
+            return Ok(row);
+        }
+        let base_left = left.map(|ty| base_type(ty, self.catalog)).transpose()?;
+        let base_right = base_type(right, self.catalog)?;
+        if (base_left, base_right) != (left, right) {
+            if let Some(row) = exact(base_left, base_right) {
+                return Ok(row);
+            }
+        }
+        Err(Unsupported::NoExactOperator {
+            name,
+            left: left.map(|ty| ty.0),
+            right: right.0,
+        })
+    }
+
     /// `expr` typed as an argument of a BoolExpr or a BooleanTest, which must
-    /// be boolean.
+    /// be boolean (coerce_to_boolean in parse_coerce.c).
     fn boolean(&self, expr: &ast::Expr, construct: &'static str) -> Result<ast::Expr, TypeError> {
         let (expr, ty) = self.typed(expr)?;
         let boolean = self.builtin("bool")?;
         if ty.id == boolean.id {
             return Ok(expr);
         }
-        if !can_coerce(ty.id, boolean.id, Coercion::Assignment, self.catalog) {
-            return Err(TypeError::NotBoolean {
-                construct,
-                found: ty,
-            });
+        match coercion_path(ty.id, boolean.id, Coercion::Assignment, self.catalog)? {
+            None => {
+                return Err(TypeError::NotBoolean {
+                    construct,
+                    found: ty,
+                })
+            }
+            // A domain over boolean holds boolean values, and PostgreSQL only
+            // relabels them (RelabelType). Nothing reads the type of the
+            // argument after this: a BoolExpr and a BooleanTest are boolean.
+            Some(CoercionPath::Relabel) if base_type(ty.id, self.catalog)? == boolean.id => {
+                return Ok(expr);
+            }
+            Some(_) => {}
         }
         Ok(coerce(
             expr,
@@ -498,24 +541,37 @@ fn type_named(name: &str, catalog: &dyn Catalog) -> Option<DialectType> {
 
 /// Whether PostgreSQL converts a value of type `from` to `to` in `context`
 /// (can_coerce_type).
-// FIXME(pg-catalog): for the base types that the typer gives, a pg_cast row
-// decides. Domains, arrays and polymorphic types need the other rules of
-// find_coercion_pathway.
-fn can_coerce(from: TypeId, to: TypeId, context: Coercion, catalog: &dyn Catalog) -> bool {
-    catalog
-        .cast(from.0, to.0)
-        .is_some_and(|row| context.allowed().contains(&row.context))
+// FIXME(pg-catalog): polymorphic types need the other rules of
+// can_coerce_type. The typer gives no such types.
+fn can_coerce(
+    from: TypeId,
+    to: TypeId,
+    context: Coercion,
+    catalog: &dyn Catalog,
+) -> Result<bool, Unsupported> {
+    if from == to {
+        return Ok(true);
+    }
+    Ok(coercion_path(from, to, context, catalog)?.is_some())
 }
 
 /// `expr`, of type `from`, converted to `to` as PostgreSQL does in `context`
 /// (coerce_type in parse_coerce.c). A conversion to the type of the value
-/// changes nothing. Other conversions run the function of their pg_cast row,
-/// when `context` allows the row and the function returns `to`.
-// FIXME(pg-catalog): a cast to a type with a modifier, a binary-compatible
-// cast (castmethod b), a cast through the input and output functions
-// (castmethod i), a function that also takes the type modifier
-// (build_coercion_expression), and a function whose result coerce_type
-// relabels as `to` (such as int4(int2) for int2 to oid) are not supported.
+/// changes nothing. Other conversions run the function of their pg_cast row
+/// (see [coercion_path]), when the function returns `to`.
+// FIXME(pg-catalog): these conversions are not supported:
+// - to a type with a modifier;
+// - to a domain, which also checks the constraints of the domain
+//   (CoerceToDomain);
+// - one that only relabels the value, such as from a domain to the type that
+//   it is based on, or a binary-compatible cast (castmethod b). The AST has no
+//   node that changes only the type of a value, as RelabelType does, and
+//   without one, the converted node would keep the type of `from`;
+// - through the input and output functions (castmethod i, CoerceViaIO);
+// - a function that also takes the type modifier
+//   (build_coercion_expression);
+// - a function whose result coerce_type relabels as `to` (such as int4(int2)
+//   for int2 to oid).
 pub fn coerce(
     expr: ast::Expr,
     from: DialectType,
@@ -533,17 +589,93 @@ pub fn coerce(
     if from.id == to.id {
         return Ok(expr);
     }
-    let row = catalog
-        .cast(from.id.0, to.id.0)
-        .filter(|row| context.allowed().contains(&row.context))
-        .filter(|row| row.method == 'f')
-        .filter(|row| {
-            catalog
-                .function(row.function)
-                .is_some_and(|f| f.arg_count == 1 && f.result == to.id.0)
-        })
-        .ok_or(Unsupported::Cast)?;
+    if catalog.type_row(to.id.0).ok_or(Unsupported::TypeRow)?.kind == 'd' {
+        return Err(Unsupported::Cast);
+    }
+    let Some(CoercionPath::Function(row)) = coercion_path(from.id, to.id, context, catalog)? else {
+        return Err(Unsupported::Cast);
+    };
+    let returns_to = catalog
+        .function(row.function)
+        .is_some_and(|f| f.arg_count == 1 && f.result == to.id.0);
+    if !returns_to {
+        return Err(Unsupported::Cast);
+    }
     call(row.function, vec![expr], to.id.0, None, engine)
+}
+
+/// How PostgreSQL converts a value of one type to another (CoercionPathType
+/// in parse_coerce.h).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoercionPath {
+    /// The value stays as it is, and only its type changes (RelabelType).
+    Relabel,
+    /// The function of the pg_cast row converts the value.
+    Function(CastRow),
+    /// The output function of one type and the input function of the other
+    /// convert the value (CoerceViaIO).
+    ViaIo,
+}
+
+/// How PostgreSQL converts a value of type `from` to `to` in `context`, or
+/// None when it can't (find_coercion_pathway in parse_coerce.c). A domain
+/// converts as the type that it is based on, and to and from that type with
+/// no change.
+// FIXME(pg-catalog): postgres/frontend/resolve/coerce.rs has a second port of
+// find_coercion_pathway and getBaseType, which the choice of a function reads.
+// Move that module into this crate, so that one copy reads the catalog.
+fn coercion_path(
+    from: TypeId,
+    to: TypeId,
+    context: Coercion,
+    catalog: &dyn Catalog,
+) -> Result<Option<CoercionPath>, Unsupported> {
+    let from = base_type(from, catalog)?;
+    let to = base_type(to, catalog)?;
+    if from == to {
+        return Ok(Some(CoercionPath::Relabel));
+    }
+    if let Some(row) = catalog.cast(from.0, to.0) {
+        if !context.allowed().contains(&row.context) {
+            return Ok(None);
+        }
+        return Ok(Some(match row.method {
+            'f' => CoercionPath::Function(row),
+            'b' => CoercionPath::Relabel,
+            'i' => CoercionPath::ViaIo,
+            other => unreachable!("pg_cast.castmethod is f, b or i, not {other}"),
+        }));
+    }
+    let from_row = catalog.type_row(from.0).ok_or(Unsupported::TypeRow)?;
+    let to_row = catalog.type_row(to.0).ok_or(Unsupported::TypeRow)?;
+    // FIXME(pg-catalog): PostgreSQL converts an array to another array type
+    // element by element (ArrayCoerceExpr), when it can convert the elements.
+    // The typer gives no array types.
+    if from_row.category == 'A' && to_row.category == 'A' {
+        return Err(Unsupported::Cast);
+    }
+    // With no pg_cast row, PostgreSQL converts any type to a string type on
+    // assignment, and a string type to any type in a written cast, with the
+    // output and input functions of the types.
+    let via_io = match context {
+        Coercion::Implicit => false,
+        Coercion::Assignment => to_row.category == 'S',
+        Coercion::Explicit => to_row.category == 'S' || from_row.category == 'S',
+    };
+    Ok(via_io.then_some(CoercionPath::ViaIo))
+}
+
+/// The type that `ty` is based on, through domains over domains, or `ty`
+/// when it is not a domain (getBaseType in lsyscache.c).
+fn base_type(ty: TypeId, catalog: &dyn Catalog) -> Result<TypeId, Unsupported> {
+    let mut ty = ty;
+    loop {
+        let row = catalog.type_row(ty.0).ok_or(Unsupported::TypeRow)?;
+        if row.kind != 'd' {
+            return Ok(ty);
+        }
+        ty = TypeId(row.base);
+    }
 }
 
 /// A call of pg_proc row `function`, when the engine runs it. `comparison`

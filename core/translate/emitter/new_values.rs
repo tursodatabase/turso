@@ -379,7 +379,14 @@ fn dialect_assignment_cast(
         return Ok(None);
     };
     let engine = crate::translate::expr::typing_context(None, resolver);
-    let converted = typing.coerce(value, from, to, CastContext::Assignment, &engine);
+    let converted = typing.coerce(
+        value,
+        from,
+        to,
+        CastContext::Assignment,
+        &engine,
+        resolver.schema(),
+    );
     if converted.is_none() {
         typing.untyped(Untyped::Conversion {
             from,

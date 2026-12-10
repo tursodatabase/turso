@@ -4,7 +4,10 @@
 use turso_ast::{
     self as ast, DialectType, FunctionId, TableInternalId, TypeId, TypeMod, TypingContext,
 };
-use turso_pg_typing::{type_expr, Builtins, TypeError, Unsupported};
+use turso_pg_typing::{
+    type_expr, Builtins, CastRow, Catalog, FunctionRow, OperatorRow, TypeError, TypeRow,
+    Unsupported,
+};
 
 const INT2: u32 = 21;
 const INT4: u32 = 23;
@@ -351,5 +354,124 @@ fn coalesce_of_two_varchar_lengths_is_varchar_without_a_length() {
             id: TypeId(VARCHAR),
             modifier: TypeMod::NONE,
         })
+    );
+}
+
+/// A domain over int4 and a domain over that domain, with the pg_type rows
+/// that CREATE DOMAIN makes. The oids are not in the built-in catalog.
+const DOMAIN: u32 = 90_001;
+const DOMAIN_OF_DOMAIN: u32 = 90_002;
+
+/// The PostgreSQL 18 catalog with the rows of [DOMAIN] and
+/// [DOMAIN_OF_DOMAIN].
+struct WithDomains;
+
+impl Catalog for WithDomains {
+    fn type_oid(&self, name: &str) -> Option<u32> {
+        Builtins.type_oid(name)
+    }
+
+    fn type_row(&self, oid: u32) -> Option<TypeRow> {
+        let base = match oid {
+            DOMAIN => INT4,
+            DOMAIN_OF_DOMAIN => DOMAIN,
+            _ => return Builtins.type_row(oid),
+        };
+        Some(TypeRow {
+            kind: 'd',
+            base,
+            category: 'N',
+            preferred: false,
+        })
+    }
+
+    fn operator(&self, name: &str, left: Option<u32>, right: u32) -> Option<OperatorRow> {
+        Builtins.operator(name, left, right)
+    }
+
+    fn cast(&self, source: u32, target: u32) -> Option<CastRow> {
+        Builtins.cast(source, target)
+    }
+
+    fn function(&self, oid: u32) -> Option<FunctionRow> {
+        Builtins.function(oid)
+    }
+
+    fn comparison(&self, operator: u32) -> Option<ast::Operator> {
+        Builtins.comparison(operator)
+    }
+}
+
+fn typed_with_domains(
+    expr: ast::Expr,
+    columns: &'static [u32],
+) -> Result<(ast::Expr, DialectType), TypeError> {
+    type_expr(&expr, &WithDomains, &Engine(columns))
+}
+
+/// No operator takes a domain, so PostgreSQL picks the operator of the base
+/// types (func_select_candidate), and the domain value is its argument.
+#[test]
+fn an_operator_on_a_domain_runs_the_operator_of_its_base_type() {
+    assert_eq!(
+        typed_with_domains(plus(column(0), column(1)), &[DOMAIN, DOMAIN_OF_DOMAIN]),
+        Ok((
+            call(
+                proc("int4pl", &[INT4, INT4]),
+                vec![column(0), column(1)],
+                INT4
+            ),
+            ty(INT4)
+        ))
+    );
+}
+
+/// coerce_to_boolean names the domain, not the type it is based on.
+#[test]
+fn a_bool_expr_of_a_domain_over_an_integer_is_not_boolean() {
+    assert_eq!(
+        typed_with_domains(not(column(0)), &[DOMAIN_OF_DOMAIN]),
+        Err(TypeError::NotBoolean {
+            construct: "NOT",
+            found: ty(DOMAIN_OF_DOMAIN),
+        })
+    );
+}
+
+/// Values of one domain have the domain as common type. Otherwise a domain
+/// counts as its base type (select_common_type).
+#[test]
+fn the_common_type_of_a_domain_is_its_base_type() {
+    let common = |inputs: &[u32]| {
+        let inputs: Vec<DialectType> = inputs.iter().map(|&id| ty(id)).collect();
+        turso_pg_typing::common_type(&inputs, &WithDomains)
+    };
+    assert_eq!(common(&[DOMAIN, DOMAIN]), Some(ty(DOMAIN)));
+    assert_eq!(common(&[DOMAIN, INT4]), Some(ty(INT4)));
+    assert_eq!(common(&[DOMAIN, DOMAIN_OF_DOMAIN]), Some(ty(INT4)));
+    assert_eq!(common(&[DOMAIN, INT8]), Some(ty(INT8)));
+}
+
+/// A conversion from a domain to its base type only relabels the value, and
+/// a conversion to a domain checks its constraints. The typer writes
+/// neither. A conversion from a domain to another type runs the pg_cast
+/// function of its base type.
+#[test]
+fn a_conversion_of_a_domain_runs_the_cast_of_its_base_type() {
+    let coerce = |from: u32, to: u32| {
+        turso_pg_typing::coerce(
+            column(0),
+            ty(from),
+            ty(to),
+            turso_pg_typing::Coercion::Implicit,
+            &WithDomains,
+            &Engine(&[]),
+        )
+    };
+    assert_eq!(coerce(DOMAIN, INT4), Err(Unsupported::Cast));
+    assert_eq!(coerce(INT4, DOMAIN), Err(Unsupported::Cast));
+    assert_eq!(
+        coerce(DOMAIN_OF_DOMAIN, INT8),
+        Ok(call(proc("int8", &[INT4]), vec![column(0)], INT8))
     );
 }

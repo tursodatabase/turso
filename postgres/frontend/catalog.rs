@@ -777,16 +777,18 @@ impl DialectTyping for PostgresDialect {
         &self,
         expr: &mut turso_core::ast::Expr,
         context: &dyn turso_core::ast::TypingContext,
+        schema: &Schema,
     ) -> Result<()> {
-        crate::typing_hook::type_expr(expr, context, self.typing)
+        crate::typing_hook::type_expr(expr, context, self.typing, schema)
     }
 
     fn expr_type(
         &self,
         expr: &turso_core::ast::Expr,
         context: &dyn turso_core::ast::TypingContext,
+        schema: &Schema,
     ) -> Option<turso_core::ast::DialectType> {
-        crate::typing_hook::expr_type(expr, context)
+        crate::typing_hook::expr_type(expr, context, schema)
     }
 
     fn function(&self, function: turso_core::ast::FunctionId) -> FunctionInfo {
@@ -818,15 +820,16 @@ impl DialectTyping for PostgresDialect {
     // FIXME(pg-catalog): finds the type by the name that the column stores,
     // because columns don't store an oid and a typmod (pg_attribute.atttypid,
     // atttypmod). Columns that store them replace this.
-    fn declared_type(&self, name: &str) -> Option<turso_core::ast::DialectType> {
-        crate::typing_hook::declared_type(name)
+    fn declared_type(&self, name: &str, schema: &Schema) -> Option<turso_core::ast::DialectType> {
+        crate::typing_hook::declared_type(name, schema)
     }
 
     fn common_type(
         &self,
         inputs: &[turso_core::ast::DialectType],
+        schema: &Schema,
     ) -> Option<turso_core::ast::DialectType> {
-        turso_pg_typing::common_type(inputs, &turso_pg_typing::Builtins)
+        turso_pg_typing::common_type(inputs, &crate::typing_hook::SchemaCatalog { schema })
     }
 
     fn coerce(
@@ -836,6 +839,7 @@ impl DialectTyping for PostgresDialect {
         to: turso_core::ast::DialectType,
         context: turso_core::dialect::CastContext,
         engine: &dyn turso_core::ast::TypingContext,
+        schema: &Schema,
     ) -> Option<turso_core::ast::Expr> {
         let context = match context {
             turso_core::dialect::CastContext::Implicit => turso_pg_typing::Coercion::Implicit,
@@ -847,7 +851,7 @@ impl DialectTyping for PostgresDialect {
             from,
             to,
             context,
-            &turso_pg_typing::Builtins,
+            &crate::typing_hook::SchemaCatalog { schema },
             engine,
         )
         .ok()
@@ -3187,11 +3191,8 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
     } else {
         (oid, "")
     };
-    let ty = schema.type_registry().values().find(|ty| {
-        !ty.is_builtin
-            && user_type_oid(ty.stored_name()) == element_oid
-            && (suffix.is_empty() || ty.enum_values().is_some())
-    })?;
+    let ty = user_type_by_oid(&schema, element_oid)
+        .filter(|ty| suffix.is_empty() || ty.enum_values().is_some())?;
     let name = quote_identifier(ty.display_name());
     Some(if type_is_visible(conn, ty) {
         format!("{name}{suffix}")
@@ -3202,6 +3203,19 @@ pub(crate) fn custom_type_name(conn: &Connection, oid: i64) -> Option<String> {
             quote_identifier(schema_name_of(&schema, namespace))
         )
     })
+}
+
+/// The type made by CREATE TYPE or CREATE DOMAIN whose pg_type row has `oid`.
+/// The oid of such a type comes from a hash of its name (see `user_type_oid`),
+/// so two types can have the same oid. Then no type is found, because the
+/// catalog can't tell them apart.
+pub(crate) fn user_type_by_oid(schema: &Schema, oid: i64) -> Option<&Arc<TypeDef>> {
+    let mut found = schema
+        .type_registry()
+        .values()
+        .filter(|ty| !ty.is_builtin && user_type_oid(ty.stored_name()) == oid);
+    let ty = found.next()?;
+    found.next().is_none().then_some(ty)
 }
 
 /// Whether the search path reaches `type_def` before any other type of its name.
@@ -3271,11 +3285,9 @@ impl SnapshotRows for PgTypeTable {
                 }
             };
             let (typtype, typcategory, typbasetype) = if td.is_domain {
-                let base_oid = match schema.get_type_def_unchecked(td.base()) {
-                    Some(base) if !base.is_builtin => user_type_oid(base.stored_name()),
-                    _ => sqlite_type_to_pg_oid(td.base()),
-                };
-                let base_category = built_in_type(base_oid).map_or("U", |ty| ty.category);
+                // FIXME(pg-catalog): a domain over a type that tursopg does
+                // not know gets text, which is not the type of its values.
+                let (base_oid, base_category) = domain_base_type(&schema, td).unwrap_or((25, "S"));
                 ("d", base_category, base_oid)
             } else if td.enum_values().is_some() {
                 ("e", "E", 0)
@@ -3385,6 +3397,30 @@ pub(crate) fn user_type_oid(name: &str) -> i64 {
             .iter()
             .fold(0u64, |acc, &b| acc.wrapping_mul(31).wrapping_add(b as u64))
             % 10000) as i64
+}
+
+/// The typbasetype and typcategory of the pg_type row of the domain
+/// `domain` of `schema`: the oid of the type that the domain is based on, a
+/// type that a user made or a built-in type, and the category of that type
+/// (DefineDomain in typecmds.c). None when tursopg does not know the type.
+/// The pg_type table and the catalog of the typer both read this row.
+pub(crate) fn domain_base_type(schema: &Schema, domain: &TypeDef) -> Option<(i64, &'static str)> {
+    match schema.get_type_def_unchecked(domain.base()) {
+        Some(base) if !base.is_builtin => {
+            let category = if base.is_domain {
+                domain_base_type(schema, base).map_or("U", |(_, category)| category)
+            } else if base.enum_values().is_some() {
+                "E"
+            } else {
+                "U"
+            };
+            Some((user_type_oid(base.stored_name()), category))
+        }
+        _ => {
+            let oid = pg_type_oid(domain.base())?;
+            Some((oid, built_in_type(oid).map_or("U", |ty| ty.category)))
+        }
+    }
 }
 
 /// The oid of the array type of the enum type whose oid is `element_oid`.
