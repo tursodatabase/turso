@@ -4,6 +4,8 @@
 
 mod arrays;
 
+pub(crate) use arrays::convert_array;
+
 use crate::casts::{
     convert, modifier_coercion_function, resolve, CastType, CastType::*, Resolution,
 };

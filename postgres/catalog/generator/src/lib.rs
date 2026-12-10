@@ -78,15 +78,17 @@
 //! | `bool`, `name`, `text`, `int2`, `int4`, `int8`, `float4`, `int2vector`, `oidvector` | the bki type |
 //! | `char`                                            | `"char"`    |
 //! | `oid`, `regproc`, `xid`                           | `INTEGER`   |
-//! | `pg_node_tree` and each array type                | `TEXT`      |
+//! | `_oid`, `_int2`, `_float4`, `_char`, `_text`      | the column type of the element and `[]`, such as `INTEGER[]` and `"char"[]` |
+//! | `pg_node_tree`, `_aclitem`                        | `TEXT`      |
 //! | `timestamptz`, `pg_lsn`, `anyarray`, `_pg_statistic`, `pg_ndistinct`, `pg_dependencies`, `pg_mcv_list` | `TEXT` |
 //! | `bytea`                                           | `BLOB`      |
 //!
 //! The table is STRICT, so a column has the type that it names, and holds
-//! the values that the type stores. An array is `TEXT` for now, and not an
-//! array type such as `oid[]`. An `oid` is `INTEGER` for now (see
-//! `column_type` of `sql.rs`). A `regproc` holds the oid of a function, as
-//! PostgreSQL stores it.
+//! the values that the type stores. An `oid` is `INTEGER` for now (see
+//! `column_type` of `sql.rs`), and so an array of oids is `INTEGER[]`. An
+//! array of `aclitem` is `TEXT`, because the frontend does not register
+//! `aclitem`. A `regproc` holds the oid of a function, as PostgreSQL stores
+//! it.
 
 //!
 //! # The built-in rows of a catalog

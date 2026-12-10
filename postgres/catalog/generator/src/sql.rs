@@ -83,10 +83,7 @@ impl TableSql {
 /// name in PostgreSQL. Any other type has a SQLite type that holds the
 /// value as the built-in rows write it.
 ///
-/// FIXME(registered-types): An array is TEXT, and holds the text of the
-/// array as PostgreSQL prints it. The table is STRICT, so it can have an
-/// array type such as `oid[]`. The built-in rows and the statements that
-/// write an array must then give the array that core stores.
+/// An array has the column type of its element and `[]`.
 fn column_type(bki_type: &str) -> Option<&'static str> {
     Some(match bki_type {
         // FIXME(registered-types): The frontend registers `oid`, but a
@@ -110,7 +107,14 @@ fn column_type(bki_type: &str) -> Option<&'static str> {
         // types. Each one gets its name here when the frontend has it.
         "regproc" | "xid" => "INTEGER",
         "pg_node_tree" => "TEXT",
-        "_oid" | "_int2" | "_float4" | "_char" | "_text" | "_aclitem" => "TEXT",
+        // An oid is an INTEGER, as above.
+        "_oid" => "INTEGER[]",
+        "_int2" => "int2[]",
+        "_float4" => "float4[]",
+        "_char" => "\"char\"[]",
+        "_text" => "text[]",
+        // An array of a type that the frontend does not register.
+        "_aclitem" => "TEXT",
         "timestamptz" | "pg_lsn" | "anyarray" | "_pg_statistic" | "pg_ndistinct"
         | "pg_dependencies" | "pg_mcv_list" => "TEXT",
         "bytea" => "BLOB",
@@ -189,7 +193,7 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
             sql.create_sql,
             "CREATE TABLE pg_proc(oid INTEGER NOT NULL, proname name NOT NULL, \
              procost float4 NOT NULL, prosecdef bool NOT NULL, proargtypes oidvector NOT NULL, \
-             proargnames TEXT, proargdefaults TEXT, probin text) STRICT"
+             proargnames text[], proargdefaults TEXT, probin text) STRICT"
         );
         assert!(sql.index_sql.is_empty());
     }
@@ -224,11 +228,11 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
             ("pg_node_tree", "TEXT"),
             ("oidvector", "oidvector"),
             ("int2vector", "int2vector"),
-            ("_oid", "TEXT"),
-            ("_int2", "TEXT"),
-            ("_float4", "TEXT"),
-            ("_char", "TEXT"),
-            ("_text", "TEXT"),
+            ("_oid", "INTEGER[]"),
+            ("_int2", "int2[]"),
+            ("_float4", "float4[]"),
+            ("_char", "\"char\"[]"),
+            ("_text", "text[]"),
             ("_aclitem", "TEXT"),
             ("timestamptz", "TEXT"),
             ("pg_lsn", "TEXT"),
