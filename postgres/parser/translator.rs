@@ -6059,7 +6059,7 @@ impl PostgreSQLTranslator {
             })),
             ..Default::default()
         };
-        let mut select = select.clone();
+        let mut select = crate::copy_parse_tree(select)?;
         select.target_list.push(pg_query::protobuf::Node {
             node: Some(Node::ResTarget(Box::new(target))),
         });
