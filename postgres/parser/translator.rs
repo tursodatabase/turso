@@ -6837,15 +6837,18 @@ fn validate_generated_columns<'a>(
     use pg_query::protobuf::node::Node;
     use pg_query::protobuf::ConstrType;
 
-    let constraints_of = |col: &'_ pg_query::protobuf::ColumnDef| {
+    // The constraints are borrowed, not cloned: Clone recurses one time for
+    // each level of an expression in a constraint, and it does not check the
+    // stack.
+    fn constraints_of(col: &pg_query::protobuf::ColumnDef) -> Vec<&pg_query::protobuf::Constraint> {
         col.constraints
             .iter()
             .filter_map(|c| match &c.node {
-                Some(Node::Constraint(c)) => Some(c.as_ref().clone()),
+                Some(Node::Constraint(c)) => Some(c.as_ref()),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-    };
+            .collect()
+    }
     let is_generated = |c: &pg_query::protobuf::Constraint| {
         ConstrType::try_from(c.contype) == Ok(ConstrType::ConstrGenerated)
     };
@@ -6875,7 +6878,7 @@ fn validate_generated_columns<'a>(
             }
             Some(Node::Constraint(c)) => {
                 if ConstrType::try_from(c.contype) == Ok(ConstrType::ConstrForeign) {
-                    table_foreign_keys.push(c.as_ref().clone());
+                    table_foreign_keys.push(c.as_ref());
                 }
             }
             _ => table.has_all_columns = false,
