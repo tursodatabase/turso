@@ -430,15 +430,11 @@ expect {
 
 # E-28: serial column default in pg_attrdef
 @setup t_id_serial
-@compat-gap "function:pg_get_expr"
 test serial-column-default-in-pg-attrdef {
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');
 }
 expect {
     nextval('t_id_seq'::regclass)
-}
-expect @tursopg {
-    nextval ('__turso_ns2200_t_id_seq')
 }
 
 # E-29: serial internal tables visible

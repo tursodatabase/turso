@@ -128,15 +128,13 @@ metadata records how the original SQL was generated; it does not filter replay.
 ### Frontend observations
 
 `serial` is disabled by default. A dump of a `SERIAL` or `BIGSERIAL` column
-loads and `pg_dump` succeeds, and every `setval` matches PostgreSQL. The dumps
-still differ in three places:
+loads, restores into PostgreSQL, and every `setval` matches PostgreSQL. The
+dumps still differ because the engine keeps no declared type for a sequence:
 
-- the column default is written as `nextval('__turso_ns2200_t_id_seq')`, which
-  names the internal sequence, instead of the separate
-  `ALTER COLUMN ... SET DEFAULT nextval('public.t_id_seq'::regclass)`;
-- the sequence has no `AS integer` or `AS smallint`;
-- the sequence of a `SERIAL` column has `MAXVALUE 2147483647` where PostgreSQL
-  writes `NO MAXVALUE`;
+- PostgreSQL writes `AS integer` or `AS smallint` for the sequence of a
+  `SERIAL` or `SMALLSERIAL` column, and tursopg writes nothing;
+- PostgreSQL writes `NO MAXVALUE` for that sequence, and tursopg writes
+  `MAXVALUE 2147483647`.
 
 Feature-isolated campaigns against PostgreSQL 18.4 and the current `tursopg`,
 with seed 42 and up to 30 cases each, found:

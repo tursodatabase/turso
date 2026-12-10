@@ -243,6 +243,49 @@ fn operands(lhs: &Printed, rhs: &Printed) -> Option<(String, String, PgType)> {
     None
 }
 
+/// The oids of the sequences that `expr` calls `nextval` on, in the order of
+/// the calls.
+pub(crate) fn sequences_called(conn: &Connection, expr: &ast::Expr) -> Vec<i64> {
+    let mut oids = Vec::new();
+    turso_core::walk_expr(expr, &mut |expr| {
+        if let ast::Expr::FunctionCall { name, args, .. } = expr {
+            if let ("nextval", [arg]) =
+                (name.as_str().to_ascii_lowercase().as_str(), args.as_slice())
+            {
+                if let ast::Expr::Literal(ast::Literal::String(quoted)) = arg.as_ref() {
+                    oids.extend(unquote(quoted).and_then(|text| sequence_oid(conn, &text)));
+                }
+            }
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("collecting sequences does not fail");
+    oids
+}
+
+/// The oid of the sequence that the stored text `name` names: a mangled name,
+/// or a name qualified with a schema.
+fn sequence_oid(conn: &Connection, name: &str) -> Option<i64> {
+    let (namespace, bare) = if turso_core::namespace::has_mangled_prefix(name) {
+        turso_core::namespace::demangle_name(true, name)
+    } else {
+        let (schema, bare) = name.split_once('.')?;
+        (conn.qualifier(&unquote_identifier(schema))?.target.id, bare)
+    };
+    let schema = conn.current_schema();
+    crate::catalog::stored_relation_oid(&schema, namespace, &unquote_identifier(bare))
+}
+
+fn unquote_identifier(text: &str) -> String {
+    match text
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    {
+        Some(inner) => inner.replace("\"\"", "\""),
+        None => text.to_string(),
+    }
+}
+
 /// The reg type that `type_name` names, when it is regclass or regtype.
 fn reg_kind(type_name: &str) -> Option<RegKind> {
     [RegKind::Class, RegKind::Type]
@@ -633,6 +676,9 @@ impl Printer<'_> {
     /// argument types this module knows. PostgreSQL casts the arguments of
     /// other functions to their parameter types, which are not known here.
     fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Option<Printed> {
+        if name.eq_ignore_ascii_case("nextval") {
+            return self.nextval(args);
+        }
         if let Some(function) = crate::sql_functions::printed_call(self.conn, name, args.len()) {
             return self.sql_function_call(&function, args);
         }
@@ -658,6 +704,26 @@ impl Printer<'_> {
             _ => return None,
         };
         Some(Printed::new(format!("{name}({arg_text})"), ty))
+    }
+
+    /// `nextval('schema.sequence'::regclass)`, as PostgreSQL prints a call
+    /// that names a sequence that exists. The stored text names the sequence
+    /// by the name the loader resolves, which may be a mangled name.
+    fn nextval(&self, args: &[Box<ast::Expr>]) -> Option<Printed> {
+        let [arg] = args else {
+            return None;
+        };
+        let ast::Expr::Literal(ast::Literal::String(quoted)) = arg.as_ref() else {
+            return None;
+        };
+        let oid = sequence_oid(self.conn, &unquote(quoted)?)?;
+        Some(Printed::new(
+            format!(
+                "nextval({}::regclass)",
+                quote_literal(&regclass_text(self.conn, oid))
+            ),
+            PgType::Bigint,
+        ))
     }
 
     /// A call of `function` when each argument has the type of its
