@@ -26,6 +26,7 @@ mod typing;
 pub use crate::functions::builtin::{
     call_builtin_scalar, resolve_builtin_function, SQLITE_VERSION, SQLITE_VERSION_NUMBER,
 };
+pub use crate::statement::SqlText;
 pub use crate::translate::schema::SqliteCatalog;
 pub use crate::vdbe::value::push_hex_upper;
 pub use catalog::{
@@ -248,15 +249,16 @@ pub trait Dialect: Send + Sync + 'static {
     /// fallback required by [`Dialect::parse_table_sql`].
     fn parse_table_sql_ast(&self, sql: &str) -> Result<Stmt>;
 
-    /// Recover SQL that can be prepared to recreate a persisted table.
+    /// Recover SQL that can be prepared to recreate a persisted table, and
+    /// the parser that reads that SQL.
     ///
     /// Dialects that wrap original frontend DDL in their stored representation
     /// must unwrap it here so replay preserves that DDL. The returned statement
     /// must create the table in the connection's main schema, even when the
     /// persisted statement originally qualified the source database. Unmarked
-    /// internal engine tables must retain the SQLite fallback used by the
-    /// schema parsing methods.
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String>;
+    /// internal engine tables are SQLite text, which [`SqlText::Engine`]
+    /// reads.
+    fn table_sql_for_replay(&self, sql: &str) -> Result<(String, SqlText)>;
 
     /// Produce the SQL text to store in `sqlite_schema` for a
     /// `CREATE TABLE`.
@@ -1259,12 +1261,16 @@ pub fn format_rewritten_table_sql(
     dialect.format_table_sql(&stmt.to_string(), tbl_name, body)
 }
 
-/// Recover persisted SQLite table SQL for schema replay.
+/// Recover persisted SQLite table SQL for schema replay. The result is SQLite
+/// text.
 ///
 /// SQLite text without a database qualifier can be replayed unchanged. A
 /// qualified name must be removed because the vacuum target only exposes its
 /// main schema.
-pub fn table_sql_for_replay(dialect: &(impl Dialect + ?Sized), sql: &str) -> Result<String> {
+pub fn table_sql_for_replay(
+    dialect: &(impl Dialect + ?Sized),
+    sql: &str,
+) -> Result<(String, SqlText)> {
     let stmt = parse_table_sql_ast(dialect, sql)?;
     let Stmt::CreateTable {
         mut tbl_name,
@@ -1277,16 +1283,17 @@ pub fn table_sql_for_replay(dialect: &(impl Dialect + ?Sized), sql: &str) -> Res
     };
 
     if tbl_name.namespace.take().is_none() {
-        return Ok(sql.to_string());
+        return Ok((sql.to_string(), SqlText::Engine));
     }
 
-    Ok(Stmt::CreateTable {
+    let sql = Stmt::CreateTable {
         tbl_name,
         temporary,
         if_not_exists,
         body,
     }
-    .to_string())
+    .to_string();
+    Ok((sql, SqlText::Engine))
 }
 
 /// Parse persisted SQLite table SQL into a `CREATE TABLE` statement.

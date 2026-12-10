@@ -1737,17 +1737,28 @@ impl Connection {
     #[instrument(skip_all, level = Level::DEBUG)]
     #[turso_macros::trace_stack]
     pub fn execute(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<()> {
+        self.execute_with_text(sql.as_ref(), SqlText::Dialect)
+    }
+
+    /// Executes `sql`, which is in SQLite syntax whatever the dialect of the
+    /// database is. The engine uses it for statements of its own.
+    pub(crate) fn execute_sqlite(self: &Arc<Connection>, sql: &str) -> Result<()> {
+        self.execute_with_text(sql, SqlText::Engine)
+    }
+
+    /// Executes the statements in `sql`, which `text` reads.
+    #[turso_macros::trace_stack]
+    fn execute_with_text(self: &Arc<Connection>, sql: &str, text: SqlText) -> Result<()> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
-        let sql = sql.as_ref();
         let mut remaining = sql;
-        while let (Some(cmd), byte_offset_end) = self.parse_sql(remaining)? {
+        while let (Some(cmd), byte_offset_end) = self.parse_sql_as(remaining, text)? {
             let input = str::from_utf8(&remaining.as_bytes()[..byte_offset_end])
                 .unwrap()
                 .trim();
             let (program, pager, mode) =
-                self.compile_cmd(cmd, input, StatementOrigin::Root, SqlText::Dialect)?;
+                self.compile_cmd(cmd, input, StatementOrigin::Root, text)?;
             {
                 crate::stack::trace_stack!("run");
                 Statement::new(program, self.clone(), pager.clone(), mode, 0)?.run_ignore_rows()?;

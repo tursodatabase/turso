@@ -377,6 +377,82 @@ mod multiprocess_wal {
     }
 }
 
+/// Opens `path` with the PostgreSQL dialect through the engine alone, with
+/// VACUUM on.
+fn connect_with_vacuum(path: &std::path::Path) -> std::sync::Arc<turso_core::Connection> {
+    let db = turso_core::Database::open_file_with_flags(
+        std::sync::Arc::new(turso_core::PlatformIO::new().unwrap()),
+        path.to_str().unwrap(),
+        turso_core::OpenFlags::default(),
+        turso_core::DatabaseOpts::new().with_vacuum(true),
+        None,
+        std::sync::Arc::new(turso_pg::PostgresDialect::default()),
+    )
+    .unwrap();
+    db.connect(turso_core::ConnectOpts::new(
+        turso_core::SessionRole::Superuser,
+    ))
+    .unwrap()
+}
+
+fn rows_of_t(conn: &std::sync::Arc<turso_core::Connection>) -> Vec<Vec<Value>> {
+    conn.prepare("SELECT a, b FROM t ORDER BY a")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+}
+
+/// VACUUM runs statements of the engine, in SQLite text, on the database and
+/// on the copy that it builds. The parser of SQLite reads them, also in a
+/// PostgreSQL database.
+#[test]
+fn vacuum_and_vacuum_into_work_with_the_postgres_dialect() {
+    let dir = tempfile::tempdir().unwrap();
+    let conn = connect_with_vacuum(&dir.path().join("source.db"));
+    conn.execute("CREATE TABLE t (a int PRIMARY KEY, b text)")
+        .unwrap();
+    conn.execute("CREATE INDEX t_b ON t (b)").unwrap();
+    conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+        .unwrap();
+    let expected = vec![
+        vec![Value::from_i64(1), Value::build_text("x")],
+        vec![Value::from_i64(2), Value::build_text("y")],
+    ];
+
+    let copy = dir.path().join("copy.db");
+    conn.prepare_sqlite(format!("VACUUM INTO '{}'", copy.display()))
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    let copy_conn = connect_with_vacuum(&copy);
+    assert_eq!(rows_of_t(&copy_conn), expected);
+    // The copy keeps the stored text of each object, also the PostgreSQL text
+    // of the table.
+    let schema_sql = |conn: &std::sync::Arc<turso_core::Connection>| {
+        conn.prepare_sqlite(
+            "SELECT name, sql FROM sqlite_schema WHERE tbl_name = 't' ORDER BY name",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+    };
+    assert_eq!(schema_sql(&copy_conn), schema_sql(&conn));
+    assert_eq!(
+        copy_conn
+            .prepare_sqlite("PRAGMA integrity_check")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap(),
+        vec![vec![Value::build_text("ok")]]
+    );
+
+    conn.prepare_sqlite("VACUUM")
+        .unwrap()
+        .run_ignore_rows()
+        .unwrap();
+    assert_eq!(rows_of_t(&conn), expected);
+}
+
 #[turso_macros::test(mvcc)]
 fn test_postgres_parser_integration(db: TempDatabase) {
     let conn = db.connect_postgres();

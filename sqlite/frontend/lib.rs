@@ -122,7 +122,7 @@ impl Dialect for SqliteDialect {
         parse_table_sql_ast(self, sql)
     }
 
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+    fn table_sql_for_replay(&self, sql: &str) -> Result<(String, turso_core::dialect::SqlText)> {
         reject_postgres_table_sql(sql)?;
         table_sql_for_replay(self, sql)
     }

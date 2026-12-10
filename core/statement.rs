@@ -41,7 +41,7 @@ type StepResult = vdbe::StepResult;
 
 /// Which parser reads the SQL text of a statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SqlText {
+pub enum SqlText {
     /// The parser of the dialect of the database.
     Dialect,
     /// The SQLite parser: the text is the engine's own, in SQLite syntax.

@@ -17,8 +17,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, Visibility, Volatility,
-        POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, SqlText, Visibility,
+        Volatility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -256,7 +256,7 @@ impl Dialect for PostgresDialect {
         }
     }
 
-    fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
+    fn table_sql_for_replay(&self, sql: &str) -> Result<(String, SqlText)> {
         let Some(raw_sql) = decode_stored_pg_schema_sql(sql) else {
             return turso_core::dialect::table_sql_for_replay(self, sql);
         };
@@ -275,19 +275,19 @@ impl Dialect for PostgresDialect {
         // Unqualified statements replay as the original PostgreSQL DDL. A
         // schema-qualified statement targets an attached database the replay
         // destination does not have, so re-render the translated AST without
-        // the qualifier; the canonical text round-trips through the SQLite
-        // fallback in `Dialect::parse`.
+        // the qualifier. The text of the AST is SQLite text.
         if tbl_name.namespace.take().is_none() {
-            return Ok(raw_sql.to_string());
+            return Ok((raw_sql.to_string(), SqlText::Dialect));
         }
 
-        Ok(turso_core::ast::Stmt::CreateTable {
+        let sql = turso_core::ast::Stmt::CreateTable {
             tbl_name,
             temporary,
             if_not_exists,
             body,
         }
-        .to_string())
+        .to_string();
+        Ok((sql, SqlText::Engine))
     }
 
     fn format_table_sql(

@@ -20108,9 +20108,9 @@ fn op_vacuum_into_inner(
                 // Pin source metadata before building the output database. The
                 // BEGIN and pragma helpers here are blocking convenience wrappers;
                 // async work starts with the schema scan in vacuum_target_build_step.
-                // Spelled BEGIN DEFERRED so a non-SQLite dialect (postgres maps
-                // plain BEGIN to BEGIN CONCURRENT) cannot reinterpret it.
-                connection.execute("BEGIN DEFERRED")?;
+                // The statement is SQLite text, which the SQLite parser reads in
+                // every dialect.
+                connection.execute_sqlite("BEGIN DEFERRED")?;
                 state.auto_txn_cleanup = TxnCleanup::RollbackTxn;
                 let page_size: u32 = extract_pragma_int(
                     &connection.pragma_query(&format!("\"{escaped_schema_name}\".page_size"))?,
@@ -20269,7 +20269,7 @@ fn op_vacuum_into_inner(
 
             VacuumIntoOpPhase::Done => {
                 // Commit the source transaction started in Init.
-                connection.execute("COMMIT")?;
+                connection.execute_sqlite("COMMIT")?;
                 state.auto_txn_cleanup = TxnCleanup::None;
 
                 state.pc += 1;
