@@ -1,0 +1,825 @@
+# The statements of PL/pgSQL in trigger functions: assignments to NEW, RAISE,
+# IF, CASE, variables, SELECT INTO, PERFORM, the TG_ variables, and SQL
+# statements that change other rows.
+#
+# tursopg has no PL/pgSQL yet. Each gap test has a `@compat-gap` label: its
+# default `expect` block is the answer of PostgreSQL 18, and its
+# `expect @tursopg` block is the current answer of tursopg. When tursopg gives
+# the PostgreSQL answer, the tursopg run fails with "gap fixed". Then delete
+# only `@compat-gap` and the `expect @tursopg` block, and keep the test.
+
+@database :memory:
+
+# Assignments to NEW
+
+@compat-gap "syntax:plpgsql-assignment"
+test assign-new-column-in-insert-trigger {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t VALUES (1, 2), (3, 4);
+    INSERT INTO t (a) VALUES (5);
+    SELECT a, b FROM t ORDER BY a;
+}
+expect {
+    1|10
+    3|30
+    5|50
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assign-new-column-in-update-trigger {
+    CREATE TABLE t (a int, changes int);
+    INSERT INTO t VALUES (1, 0);
+    CREATE FUNCTION count_changes() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.changes := OLD.changes + 1; RETURN NEW; END $$;
+    CREATE TRIGGER t_count BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION count_changes();
+    UPDATE t SET a = 2;
+    UPDATE t SET a = 3, changes = 100;
+    SELECT a, changes FROM t;
+}
+expect {
+    3|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test returning-shows-row-of-trigger {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t (a) VALUES (1), (2) RETURNING a, b;
+}
+expect {
+    1|10
+    2|20
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-converts-value-to-column-type {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION set_values() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := '12'; NEW.b := 3.5; RETURN NEW; END $$;
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_values();
+    INSERT INTO t VALUES (1, 'x');
+    SELECT a, b FROM t;
+}
+expect {
+    12|3.5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-invalid-value {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION set_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 'abc'; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_a();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer: "abc"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# PostgreSQL finds the missing column when the function runs.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-to-missing-column {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION set_nosuch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.nosuch := 1; RETURN NEW; END $$;
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_nosuch();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    record "new" has no field "nosuch"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# A statement that changes no row does not run the function.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-to-missing-column-and-no-rows {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION set_nosuch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.nosuch := 1; RETURN NEW; END $$;
+    CREATE TRIGGER t_set BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_nosuch();
+    INSERT INTO t SELECT 1 WHERE false;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# The constraints apply to the row that the trigger returns.
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-of-null-to-not-null-column {
+    CREATE TABLE t (a int NOT NULL);
+    CREATE FUNCTION clear_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := NULL; RETURN NEW; END $$;
+    CREATE TRIGGER t_clear BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION clear_a();
+    INSERT INTO t VALUES (1);
+}
+@sqlstate 23502
+expect error {
+    null value in column "a" of relation "t" violates not-null constraint
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# PostgreSQL runs the triggers of an event in the byte order of their names.
+@compat-gap "syntax:plpgsql-assignment"
+test triggers-run-in-name-order {
+    CREATE TABLE t (a int, log text DEFAULT '');
+    CREATE FUNCTION add_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.log := NEW.log || 'a'; RETURN NEW; END $$;
+    CREATE FUNCTION add_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.log := NEW.log || 'b'; RETURN NEW; END $$;
+    CREATE FUNCTION add_c() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.log := NEW.log || 'c'; RETURN NEW; END $$;
+    CREATE FUNCTION add_q() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.log := NEW.log || 'q'; RETURN NEW; END $$;
+    CREATE TRIGGER b_second BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION add_b();
+    CREATE TRIGGER a_first BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION add_a();
+    CREATE TRIGGER C_third BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION add_c();
+    CREATE TRIGGER "B_quoted" BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION add_q();
+    INSERT INTO t (a) VALUES (1);
+    SELECT log FROM t;
+}
+expect {
+    qabc
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# A rename does not change the text of a function.
+@compat-gap "syntax:plpgsql-assignment"
+test renamed-column-is-not-renamed-in-function {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := NEW.a * 10; RETURN NEW; END $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    ALTER TABLE t RENAME COLUMN a TO c;
+    INSERT INTO t (c) VALUES (1);
+}
+@sqlstate 42703
+expect error {
+    record "new" has no field "a"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test old-is-null-in-insert-trigger {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION read_old() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.b := (OLD IS NULL)::text; RETURN NEW; END $$;
+    CREATE TRIGGER t_read_old BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION read_old();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, b FROM t;
+}
+expect {
+    1|true
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-assignment"
+test assignment-to-new-in-delete-trigger {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1);
+    CREATE FUNCTION set_new() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.a := 2; RETURN OLD; END $$;
+    CREATE TRIGGER t_set_new BEFORE DELETE ON t FOR EACH ROW EXECUTE FUNCTION set_new();
+    DELETE FROM t;
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# RAISE
+
+@compat-gap "syntax:plpgsql-raise"
+test raise-exception-with-parameters {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'bad value % and %', NEW.a, NEW.a * 2; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (5);
+}
+@sqlstate P0001
+expect error {
+    bad value 5 and 10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-raise"
+test raise-exception-with-null-parameter {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'value %, 100%% sure', NEW.a; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (NULL);
+}
+@sqlstate P0001
+expect error {
+    value <NULL>, 100% sure
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-raise"
+test raise-exception-using-errcode {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'too small' USING ERRCODE = 'check_violation'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (5);
+}
+@sqlstate 23514
+expect error {
+    too small
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-raise"
+test raise-exception-using-message-and-sqlstate {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION USING MESSAGE = 'custom', ERRCODE = 'P1234'; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (5);
+}
+@sqlstate P1234
+expect error {
+    custom
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-raise"
+test raise-condition {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE unique_violation USING MESSAGE = 'duplicate ' || NEW.a; END $$;
+    CREATE TRIGGER t_refuse BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION refuse();
+    INSERT INTO t VALUES (5);
+}
+@sqlstate 23505
+expect error {
+    duplicate 5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# IF
+
+# A NULL condition is not true.
+@compat-gap "syntax:plpgsql-if"
+test if-elsif-else {
+    CREATE TABLE t (a int, sign text);
+    CREATE FUNCTION set_sign() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a > 0 THEN
+            NEW.sign := '+';
+        ELSIF NEW.a < 0 THEN
+            NEW.sign := '-';
+        ELSE
+            NEW.sign := '0';
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_sign BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_sign();
+    INSERT INTO t (a) VALUES (5), (-5), (0), (NULL);
+    SELECT a, sign FROM t ORDER BY a;
+}
+expect {
+    -5|-
+    0|0
+    5|+
+    |0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-if"
+test if-without-else {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION skip_negative() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF NEW.a < 0 THEN
+            RETURN NULL;
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_skip BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_negative();
+    INSERT INTO t VALUES (1), (-1), (2);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-if"
+test if-exists-subquery {
+    CREATE TABLE banned (email text);
+    INSERT INTO banned VALUES ('x@example.com');
+    CREATE TABLE users (email text);
+    CREATE FUNCTION refuse_banned() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF EXISTS (SELECT 1 FROM banned WHERE email = NEW.email) THEN
+            RAISE EXCEPTION 'email % is banned', NEW.email;
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER users_check BEFORE INSERT ON users FOR EACH ROW EXECUTE FUNCTION refuse_banned();
+    INSERT INTO users VALUES ('y@example.com');
+    INSERT INTO users VALUES ('x@example.com');
+}
+@sqlstate P0001
+expect error {
+    email x@example\.com is banned
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# The TG_ variables
+
+@compat-gap "syntax:plpgsql-trigger-variables"
+test tg-op {
+    CREATE TABLE t (a int, created text, updated text);
+    CREATE FUNCTION stamp() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        IF TG_OP = 'INSERT' THEN
+            NEW.created := 'insert';
+        ELSIF TG_OP = 'UPDATE' THEN
+            NEW.updated := 'update';
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_insert BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION stamp();
+    CREATE TRIGGER t_update BEFORE UPDATE ON t FOR EACH ROW EXECUTE FUNCTION stamp();
+    INSERT INTO t (a) VALUES (1);
+    UPDATE t SET a = 2;
+    SELECT a, created, updated FROM t;
+}
+expect {
+    2|insert|update
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-trigger-variables"
+test trigger-variables {
+    CREATE TABLE t (a int, info text);
+    CREATE FUNCTION describe() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        NEW.info := concat_ws(' ', TG_NAME, TG_WHEN, TG_LEVEL, TG_OP, TG_TABLE_NAME, TG_TABLE_SCHEMA, TG_RELNAME,
+            TG_NARGS, TG_ARGV[0], TG_ARGV[1], TG_ARGV[2] IS NULL, TG_RELID = 't'::regclass);
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_describe BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION describe('x', 42);
+    INSERT INTO t (a) VALUES (1);
+    SELECT info FROM t;
+}
+expect {
+    t_describe BEFORE ROW INSERT t public t 2 x 42 t t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# CASE
+
+@compat-gap "syntax:plpgsql-case"
+test case-statement {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION set_name() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        CASE NEW.a
+            WHEN 1 THEN NEW.name := 'one';
+            WHEN 2, 3 THEN NEW.name := 'two or three';
+            ELSE NEW.name := 'many';
+        END CASE;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_name BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_name();
+    INSERT INTO t (a) VALUES (1), (3), (7);
+    SELECT a, name FROM t ORDER BY a;
+}
+expect {
+    1|one
+    3|two or three
+    7|many
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-case"
+test searched-case-statement {
+    CREATE TABLE t (a int, size text);
+    CREATE FUNCTION set_size() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        CASE
+            WHEN NEW.a < 10 THEN NEW.size := 'small';
+            WHEN NEW.a < 100 THEN NEW.size := 'medium';
+            ELSE NEW.size := 'large';
+        END CASE;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_size BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_size();
+    INSERT INTO t (a) VALUES (5), (50), (500);
+    SELECT a, size FROM t ORDER BY a;
+}
+expect {
+    5|small
+    50|medium
+    500|large
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# A CASE without ELSE fails when no WHEN matches, when the function runs.
+@compat-gap "syntax:plpgsql-case"
+test case-not-found {
+    CREATE TABLE t (a int, name text);
+    CREATE FUNCTION set_name() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        CASE NEW.a WHEN 1 THEN NEW.name := 'one'; END CASE;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_name BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_name();
+    INSERT INTO t (a) VALUES (1);
+    INSERT INTO t (a) VALUES (2);
+}
+@sqlstate 20000
+expect error {
+    case not found
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# Variables and blocks
+
+@compat-gap "syntax:plpgsql-declare"
+test declared-variable {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION scale() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        factor int := 10;
+    BEGIN
+        NEW.a := NEW.a * factor;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_scale BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION scale();
+    INSERT INTO t VALUES (1), (2);
+    SELECT a FROM t ORDER BY a;
+}
+expect {
+    10
+    20
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test variable-of-column-type {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION copy_a() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        v t.a%TYPE;
+    BEGIN
+        v := NEW.a + 1;
+        NEW.b := v;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_copy BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION copy_a();
+    INSERT INTO t (a) VALUES (1);
+    SELECT a, b FROM t;
+}
+expect {
+    1|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test nested-block-hides-variable {
+    CREATE TABLE t (a int, b text);
+    CREATE FUNCTION set_b() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        x text := 'outer';
+    BEGIN
+        DECLARE
+            x text := 'inner';
+        BEGIN
+            NEW.b := x;
+        END;
+        NEW.b := NEW.b || ' ' || x;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_b();
+    INSERT INTO t (a) VALUES (1);
+    SELECT b FROM t;
+}
+expect {
+    inner outer
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-declare"
+test null-to-not-null-variable {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION check_a() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        x int NOT NULL := 1;
+    BEGIN
+        x := NEW.a;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_check BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION check_a();
+    INSERT INTO t VALUES (1);
+    INSERT INTO t VALUES (NULL);
+}
+@sqlstate 22004
+expect error {
+    null value cannot be assigned to variable "x" declared NOT NULL
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# SELECT INTO, PERFORM and FOUND
+
+# SELECT INTO without a row sets the target to NULL.
+@compat-gap "syntax:plpgsql-select-into"
+test select-into-variable {
+    CREATE TABLE rates (currency text, rate numeric);
+    INSERT INTO rates VALUES ('EUR', 2), ('USD', 1);
+    CREATE TABLE orders (amount numeric, currency text, amount_usd numeric);
+    CREATE FUNCTION convert_amount() RETURNS trigger LANGUAGE plpgsql AS $$
+    DECLARE
+        r numeric;
+    BEGIN
+        SELECT rate INTO r FROM rates WHERE currency = NEW.currency;
+        NEW.amount_usd := NEW.amount * r;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER orders_convert BEFORE INSERT ON orders FOR EACH ROW EXECUTE FUNCTION convert_amount();
+    INSERT INTO orders (amount, currency) VALUES (10, 'EUR'), (10, 'USD'), (10, 'GBP');
+    SELECT amount, currency, amount_usd FROM orders ORDER BY currency;
+}
+expect {
+    10|EUR|20
+    10|GBP|
+    10|USD|10
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-select-into"
+test select-into-new-column-and-found {
+    CREATE TABLE prices (item text, price int);
+    INSERT INTO prices VALUES ('a', 1);
+    CREATE TABLE t (item text, price int, known bool);
+    CREATE FUNCTION set_price() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        SELECT price INTO NEW.price FROM prices WHERE item = NEW.item;
+        NEW.known := FOUND;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_price BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_price();
+    INSERT INTO t (item, price) VALUES ('a', 9), ('b', 9);
+    SELECT item, price, known FROM t ORDER BY item;
+}
+expect {
+    a|1|t
+    b||f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-select-into"
+test select-into-strict-without-row {
+    CREATE TABLE prices (item text, price int);
+    INSERT INTO prices VALUES ('a', 1);
+    CREATE TABLE t (item text, price int);
+    CREATE FUNCTION set_price() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        SELECT price INTO STRICT NEW.price FROM prices WHERE item = NEW.item;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_price BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_price();
+    INSERT INTO t (item) VALUES ('a');
+    INSERT INTO t (item) VALUES ('c');
+}
+@sqlstate P0002
+expect error {
+    query returned no rows
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-select-into"
+test select-into-strict-with-two-rows {
+    CREATE TABLE prices (item text, price int);
+    INSERT INTO prices VALUES ('b', 2), ('b', 3);
+    CREATE TABLE t (item text, price int);
+    CREATE FUNCTION set_price() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        SELECT price INTO STRICT NEW.price FROM prices WHERE item = NEW.item;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_price BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION set_price();
+    INSERT INTO t (item) VALUES ('b');
+}
+@sqlstate P0003
+expect error {
+    query returned more than one row
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-perform"
+test perform-and-found {
+    CREATE TABLE allowed (item text);
+    INSERT INTO allowed VALUES ('a');
+    CREATE TABLE t (item text);
+    CREATE FUNCTION skip_unknown() RETURNS trigger LANGUAGE plpgsql AS $$
+    BEGIN
+        PERFORM 1 FROM allowed WHERE item = NEW.item;
+        IF NOT FOUND THEN
+            RETURN NULL;
+        END IF;
+        RETURN NEW;
+    END
+    $$;
+    CREATE TRIGGER t_check BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION skip_unknown();
+    INSERT INTO t VALUES ('a'), ('b');
+    SELECT item FROM t;
+}
+expect {
+    a
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# SQL statements
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test insert-in-before-trigger {
+    CREATE TABLE t (a int);
+    CREATE TABLE log (msg text);
+    CREATE FUNCTION log_row() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log VALUES ('before ' || NEW.a); RETURN NEW; END $$;
+    CREATE TRIGGER t_log BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION log_row();
+    INSERT INTO t VALUES (1), (2);
+    SELECT msg FROM log ORDER BY msg;
+}
+expect {
+    before 1
+    before 2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test before-trigger-sees-earlier-rows-of-the-statement {
+    CREATE TABLE t (a int);
+    CREATE TABLE seen (n bigint);
+    CREATE FUNCTION count_rows() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen SELECT count(*) FROM t; RETURN NEW; END $$;
+    CREATE TRIGGER t_count BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION count_rows();
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT n FROM seen ORDER BY n;
+}
+expect {
+    0
+    1
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test insert-in-after-trigger-runs-triggers-of-other-table {
+    CREATE TABLE a (x int);
+    CREATE TABLE b (x int);
+    CREATE TABLE c (x int);
+    CREATE FUNCTION a_to_b() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO b VALUES (NEW.x * 10); RETURN NULL; END $$;
+    CREATE FUNCTION b_to_c() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO c VALUES (NEW.x * 10); RETURN NULL; END $$;
+    CREATE TRIGGER a_after AFTER INSERT ON a FOR EACH ROW EXECUTE FUNCTION a_to_b();
+    CREATE TRIGGER b_after AFTER INSERT ON b FOR EACH ROW EXECUTE FUNCTION b_to_c();
+    INSERT INTO a VALUES (1);
+    SELECT (SELECT x FROM b), (SELECT x FROM c);
+}
+expect {
+    10|100
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:plpgsql-sql-statement"
+test before-trigger-updates-its-own-row {
+    CREATE TABLE t (id int, a int);
+    INSERT INTO t VALUES (1, 0);
+    CREATE FUNCTION bump() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN UPDATE t SET a = a + 100 WHERE id = NEW.id; RETURN NEW; END $$;
+    CREATE TRIGGER t_bump BEFORE UPDATE ON t FOR EACH ROW WHEN (pg_trigger_depth() = 0) EXECUTE FUNCTION bump();
+    UPDATE t SET a = 1;
+}
+@sqlstate 27000
+expect error {
+    tuple to be updated was already modified by an operation triggered by the current command
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}

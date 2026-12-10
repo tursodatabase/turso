@@ -1,0 +1,214 @@
+# Triggers in the catalog: pg_trigger, pg_get_triggerdef,
+# information_schema.triggers, and the queries of psql \d and pg_dump.
+#
+# tursopg has no PL/pgSQL yet, so it has no trigger to show. Each gap test has
+# a `@compat-gap` label: its default `expect` block is the answer of
+# PostgreSQL 18, and its `expect @tursopg` block is the current answer of
+# tursopg. When tursopg gives the PostgreSQL answer, the tursopg run fails
+# with "gap fixed". Then delete only `@compat-gap` and the `expect @tursopg`
+# block, and keep the test.
+
+@database :memory:
+
+@compat-gap "syntax:catalog"
+test pg-trigger-row {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON t FOR EACH ROW WHEN (NEW.b > 0) EXECUTE FUNCTION f('x', '1');
+    SELECT tgname, tgrelid::regclass, tgfoid::regproc, tgtype, tgenabled, tgnargs, tgattr
+    FROM pg_trigger WHERE NOT tgisinternal;
+}
+expect {
+    tr|t|f|19|O|2|2
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# tgtype has a bit for ROW, BEFORE and each event.
+@compat-gap "syntax:catalog"
+test pg-trigger-type {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER c AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    SELECT tgname, tgtype FROM pg_trigger WHERE NOT tgisinternal ORDER BY tgname;
+}
+expect {
+    a|7
+    b|7
+    c|5
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:catalog"
+test pg-trigger-after-drop-trigger {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    DROP TRIGGER tr ON t;
+    SELECT count(*) FROM pg_trigger WHERE NOT tgisinternal;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "function:pg_get_triggerdef"
+test pg-get-triggerdef {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON t FOR EACH ROW WHEN (NEW.b > 0) EXECUTE FUNCTION f('x', '1');
+    SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect {
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON public.t FOR EACH ROW WHEN ((new.b > 0)) EXECUTE FUNCTION f('x', '1')
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "function:pg_get_triggerdef"
+test pg-get-triggerdef-pretty {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON t FOR EACH ROW WHEN (NEW.b > 0) EXECUTE FUNCTION f('x', '1');
+    SELECT pg_get_triggerdef(oid, true) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect {
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON t FOR EACH ROW WHEN (new.b > 0) EXECUTE FUNCTION f('x', '1')
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "function:pg_get_triggerdef"
+test pg-get-triggerdef-in-other-schema {
+    CREATE SCHEMA app;
+    CREATE TABLE app.t (a int);
+    CREATE FUNCTION app.f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+    CREATE TRIGGER tr AFTER DELETE ON app.t FOR EACH ROW EXECUTE FUNCTION app.f();
+    SELECT pg_get_triggerdef(oid) FROM pg_trigger WHERE tgname = 'tr';
+}
+expect {
+    CREATE TRIGGER tr AFTER DELETE ON app.t FOR EACH ROW EXECUTE FUNCTION app.f()
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:catalog"
+test information-schema-triggers {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON t FOR EACH ROW WHEN (NEW.b > 0) EXECUTE FUNCTION f('x', '1');
+    SELECT trigger_schema, trigger_name, event_manipulation, event_object_schema, event_object_table,
+           action_order, action_condition, action_statement, action_orientation, action_timing
+    FROM information_schema.triggers;
+}
+expect {
+    public|tr|UPDATE|public|t|1|(new.b > 0)|EXECUTE FUNCTION f('x', '1')|ROW|BEFORE
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# action_order counts the triggers of the same event and timing, in name order.
+@compat-gap "syntax:catalog"
+test information-schema-triggers-action-order {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER a BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    CREATE TRIGGER c AFTER INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    SELECT trigger_name, action_timing, action_order FROM information_schema.triggers ORDER BY trigger_name;
+}
+expect {
+    a|BEFORE|1
+    b|BEFORE|2
+    c|AFTER|1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+@compat-gap "syntax:catalog"
+test information-schema-triggered-update-columns {
+    CREATE TABLE t (a int, b int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE UPDATE OF b ON t FOR EACH ROW WHEN (NEW.b > 0) EXECUTE FUNCTION f('x', '1');
+    SELECT event_object_table, event_object_column, trigger_name FROM information_schema.triggered_update_columns;
+}
+expect {
+    t|b|tr
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# The trigger query of psql \d, with the table name in place of its oid.
+@compat-gap "syntax:catalog"
+test psql-describe-table-triggers {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    SELECT t.tgname, pg_catalog.pg_get_triggerdef(t.oid, true), t.tgenabled, t.tgisinternal,
+      CASE WHEN t.tgparentid != 0 THEN
+        (SELECT u.tgrelid::pg_catalog.regclass
+         FROM pg_catalog.pg_trigger AS u,
+              pg_catalog.pg_partition_ancestors(t.tgrelid) WITH ORDINALITY AS a(relid, depth)
+         WHERE u.tgname = t.tgname AND u.tgrelid = a.relid
+               AND u.tgparentid = 0
+         ORDER BY a.depth LIMIT 1)
+      END AS parent
+    FROM pg_catalog.pg_trigger t
+    WHERE t.tgrelid = 't'::regclass AND (NOT t.tgisinternal OR (t.tgisinternal AND t.tgenabled = 'D')
+        OR EXISTS (SELECT 1 FROM pg_catalog.pg_depend WHERE objid = t.oid
+            AND refclassid = 'pg_catalog.pg_trigger'::pg_catalog.regclass))
+    ORDER BY 1;
+}
+expect {
+    tr|CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f()|O|f|
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
+
+# The trigger query of pg_dump, with names in place of oids.
+@compat-gap "syntax:catalog"
+test pg-dump-trigger-discovery {
+    CREATE TABLE t (a int);
+    CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+    SET search_path TO '';
+    SELECT t.tgrelid::pg_catalog.regclass, t.tgname, pg_catalog.pg_get_triggerdef(t.oid, false) AS tgdef,
+           t.tgenabled, t.tgparentid <> 0 AS tgispartition
+    FROM unnest(ARRAY['public.t'::pg_catalog.regclass::pg_catalog.oid]) AS src(tbloid)
+    JOIN pg_catalog.pg_trigger t ON src.tbloid = t.tgrelid
+    LEFT JOIN pg_catalog.pg_trigger u ON u.oid = t.tgparentid
+    WHERE (NOT t.tgisinternal AND t.tgparentid = 0)
+       OR t.tgenabled != u.tgenabled
+    ORDER BY t.tgrelid, t.tgname;
+}
+expect {
+    public.t|tr|CREATE TRIGGER tr BEFORE INSERT ON public.t FOR EACH ROW EXECUTE FUNCTION public.f()|O|f
+}
+@sqlstate 0A000
+expect @tursopg error {
+    LANGUAGE plpgsql is not supported
+}
