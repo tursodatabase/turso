@@ -85,6 +85,10 @@ impl Dialect for SqliteDialect {
         Ok(Parser::new_for_rename(sql.as_bytes()).next_cmd()?)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        false
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -93,6 +97,14 @@ impl Dialect for SqliteDialect {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         test.sqlite_error(object_type, name, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        Ok(sql.to_string())
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        false
     }
 
     fn parse_internal_column_definition(&self, sql: &str) -> Result<ast::ColumnDefinition> {

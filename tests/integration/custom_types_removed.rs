@@ -75,6 +75,10 @@ impl Dialect for CustomTypesDialect {
         SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -83,6 +87,14 @@ impl Dialect for CustomTypesDialect {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {

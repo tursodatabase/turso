@@ -1100,6 +1100,10 @@ fn test_errors_on_zero_divisor_dialect() {
             turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
         }
 
+        fn rename_keeps_view_column_names(&self) -> bool {
+            turso_sqlite::SqliteDialect.rename_keeps_view_column_names()
+        }
+
         fn schema_object_broken_by_alter(
             &self,
             object_type: &str,
@@ -1113,6 +1117,14 @@ fn test_errors_on_zero_divisor_dialect() {
                 test,
                 error,
             )
+        }
+
+        fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+            turso_sqlite::SqliteDialect.table_sql_as_sqlite(sql)
+        }
+
+        fn binds_frame_offsets(&self) -> bool {
+            turso_sqlite::SqliteDialect.binds_frame_offsets()
         }
 
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {

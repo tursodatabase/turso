@@ -223,9 +223,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// that a result column names is renamed. PostgreSQL fixes the names when
     /// it creates the view. SQLite names the result column from the text, so
     /// the name changes.
-    fn rename_keeps_view_column_names(&self) -> bool {
-        false
-    }
+    fn rename_keeps_view_column_names(&self) -> bool;
 
     /// The error of ALTER TABLE when the view or the trigger `name` does not
     /// bind at `test`. `object_type` is `view` or `trigger`, and `error` is
@@ -241,11 +239,8 @@ pub trait Dialect: Send + Sync + 'static {
 
     /// The SQLite text of the stored table row `sql`, which
     /// [`Dialect::parse_table_sql_ast`] reads too. ALTER TABLE RENAME edits
-    /// the names in this text. The default is for a dialect that stores
-    /// SQLite text.
-    fn table_sql_as_sqlite(&self, sql: &str) -> Result<String> {
-        Ok(sql.to_string())
-    }
+    /// the names in this text.
+    fn table_sql_as_sqlite(&self, sql: &str) -> Result<String>;
 
     /// Parse the column definition that core keeps for `ALTER TABLE`, such
     /// as `b INTEGER DEFAULT 0`. The text is SQLite syntax in every dialect.
@@ -825,9 +820,7 @@ pub trait Dialect: Send + Sync + 'static {
     /// - SQLite's parser makes an offset that is not a constant NULL, so its
     ///   names are not bound (window.c, sqlite3WindowOffsetExpr).
     /// - PostgreSQL binds the offset (parse_clause.c, transformFrameOffset).
-    fn binds_frame_offsets(&self) -> bool {
-        false
-    }
+    fn binds_frame_offsets(&self) -> bool;
 
     /// Whether the SET values of `UPDATE ... FROM` are an aggregate context:
     /// an aggregate there aggregates over all the joined rows.

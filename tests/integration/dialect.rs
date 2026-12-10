@@ -182,6 +182,10 @@ impl Dialect for TestDialect {
         turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        turso_sqlite::SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -190,6 +194,14 @@ impl Dialect for TestDialect {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        turso_sqlite::SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        turso_sqlite::SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -563,6 +575,10 @@ impl Dialect for StrictTestDialect {
         turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        turso_sqlite::SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -571,6 +587,10 @@ impl Dialect for StrictTestDialect {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        turso_sqlite::SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -1016,6 +1036,10 @@ impl Dialect for NoFunctionsDialect {
         turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        turso_sqlite::SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -1024,6 +1048,14 @@ impl Dialect for NoFunctionsDialect {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        turso_sqlite::SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        turso_sqlite::SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -1144,6 +1176,10 @@ impl Dialect for ShoutingUpperDialect {
         turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        turso_sqlite::SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -1152,6 +1188,14 @@ impl Dialect for ShoutingUpperDialect {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        turso_sqlite::SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        turso_sqlite::SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -1318,6 +1362,10 @@ impl Dialect for NoMinusForTextDialect {
         turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        turso_sqlite::SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -1326,6 +1374,14 @@ impl Dialect for NoMinusForTextDialect {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        turso_sqlite::SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        turso_sqlite::SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -2591,6 +2647,10 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        turso_sqlite::SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -2599,6 +2659,14 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        turso_sqlite::SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        turso_sqlite::SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -2835,6 +2903,10 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -2843,6 +2915,14 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -3368,6 +3448,10 @@ impl Dialect for DialectThatKeepsNan {
         SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -3376,6 +3460,14 @@ impl Dialect for DialectThatKeepsNan {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -3614,6 +3706,10 @@ impl Dialect for LabelledDialect {
         SqliteDialect.parse_internal_for_rename(sql)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        SqliteDialect.rename_keeps_view_column_names()
+    }
+
     fn schema_object_broken_by_alter(
         &self,
         object_type: &str,
@@ -3622,6 +3718,14 @@ impl Dialect for LabelledDialect {
         error: turso_core::LimboError,
     ) -> turso_core::LimboError {
         SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> turso_core::Result<String> {
+        SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        SqliteDialect.binds_frame_offsets()
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {

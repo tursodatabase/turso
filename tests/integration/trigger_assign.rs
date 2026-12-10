@@ -109,6 +109,18 @@ impl Dialect for AssignDialect {
         SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
     }
 
+    fn rename_keeps_view_column_names(&self) -> bool {
+        SqliteDialect.rename_keeps_view_column_names()
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> Result<String> {
+        SqliteDialect.table_sql_as_sqlite(sql)
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
+        SqliteDialect.binds_frame_offsets()
+    }
+
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
