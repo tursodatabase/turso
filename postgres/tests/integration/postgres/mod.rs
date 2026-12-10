@@ -9,6 +9,7 @@ mod domain;
 mod functions;
 mod gaps;
 mod namespace;
+mod nested_expressions;
 mod parse_edge_cases;
 mod role;
 mod row_security;
