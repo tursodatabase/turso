@@ -15,12 +15,13 @@ Status legend:
 
 ## PostgreSQL version
 
-The reference version is PostgreSQL 18. The PostgreSQL conformance tests, the
+The reference version is PostgreSQL 18.7. The PostgreSQL conformance tests, the
 SQLSTATE fuzzer and the `pg_dump` differential fuzzer compare Turso against a
-PostgreSQL 18 server, and CI uses PostgreSQL 18 clients. The version is set in
-`postgres/version`. Behavior that differs between PostgreSQL versions follows
-PostgreSQL 18, and a newer release is supported only after the version there
-is changed and the tests pass against it.
+PostgreSQL 18.7 server, and CI uses PostgreSQL 18 clients. The version is set in
+`postgres/version`. It names a minor release, because a minor release can change
+behavior that the tests check. Behavior that differs between PostgreSQL versions
+follows PostgreSQL 18.7, and a newer release is supported only after the version
+there is changed and the tests pass against it.
 
 ## Architecture
 
