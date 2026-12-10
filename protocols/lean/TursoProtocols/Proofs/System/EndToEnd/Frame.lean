@@ -84,6 +84,24 @@ theorem seq_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') {p : Nat �
     · rw [hf.prev, hf.seq]; exact hd _ (.inl rfl)
     · exact ih (fun g hg => hd g (.inr hg)) f hm
 
+theorem seqs_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') :
+    w'.map (·.seq) = w.map (·.seq) := by
+  induction h with
+  | nil => rfl
+  | cons hf _ ih => simp only [List.map_cons, hf.seq, ih]
+
+theorem stale_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') {g : Nat} {X : List Nat} :
+    (∀ f ∈ w, Stale g X f) → ∀ f ∈ w', Stale g X f := by
+  induction h with
+  | nil => simp
+  | cons hf _ ih =>
+    intro hd f hm
+    simp only [List.mem_cons] at hm hd
+    rcases hm with rfl | hm
+    · have hc : f.commit = _ := congrArg Frame.commit hf.1
+      unfold Stale; rw [hf.seq, hc]; exact hd _ (.inl rfl)
+    · exact ih (fun g hg => hd g (.inr hg)) f hm
+
 theorem Norm.congr {s s' : Sys} {B g P X W} (h : Norm s B g P X W)
     (hw : List.Forall₂ SameF s.wal s'.wal) (hwr : s'.written = s.written) : Norm s' B g P X W := by
   obtain ⟨A, J, he, hc, hk, hA, hJ, hwt⟩ := h
@@ -94,8 +112,13 @@ theorem Norm.congr {s s' : Sys} {B g P X W} (h : Norm s B g P X W)
   have e2 : (A ++ J).drop A.length = J := by simp
   rw [e1] at h1
   rw [e2] at h2
-  exact ⟨_, _, (List.take_append_drop _ _).symm, (cnt_sameF h1).trans hc, linked_sameF h1 hk,
-    seq_sameF h1 (p := fun _ q => g < q) hA, seq_sameF h2 (p := fun _ q => q ≤ g) hJ, hwr.trans hwt⟩
+  have e3 : ((s'.wal.take A.length).drop (flat P).length).map (·.seq) =
+      (A.drop (flat P).length).map (·.seq) := by
+    rw [List.map_drop, List.map_drop, seqs_sameF h1]
+  refine ⟨_, _, (List.take_append_drop _ _).symm, (cnt_sameF h1).trans hc, linked_sameF h1 hk,
+    seq_sameF h1 (p := fun _ q => g < q) hA, ?_, hwr.trans hwt⟩
+  rw [e3]
+  exact stale_sameF h2 hJ
 
 theorem NormIf.congr {s s' : Sys} {B g P X W} (h : NormIf s B g P X W)
     (hw : List.Forall₂ SameF s.wal s'.wal) (hwr : s'.written = s.written)

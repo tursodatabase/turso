@@ -312,13 +312,20 @@ theorem newCore_append : newCore appendCfg = ⟨.LoadPages, appendCfg, none, 0#u
 
 def allDur (s : Sys) : Prop := ∀ f ∈ s.wal, f.st = .durable
 
+/-- The frame `f` is after the frames of this generation in the WAL: a frame
+of an earlier WAL generation (sequence number up to `g`), or a frame that a
+rolled-back transaction of this generation left. Such a frame is not a commit
+frame, and its sequence number is below each number in `X`. -/
+def Stale (g : Nat) (X : List Nat) (f : Frame) : Prop :=
+  f.seq ≤ g ∨ (f.commit = false ∧ ∀ q ∈ X, f.seq < q)
+
 /-- The WAL holds frames `A` of this generation (sequence numbers above `g`)
-with the frames of `P` and then `X`, linked, and then frames `J` of earlier WAL
-generations (sequence numbers up to `g`).
+with the frames of `P` and then `X`, linked, and then frames `J` that are
+`Stale`: they are older than the frames of `X` in `A`.
 `written` holds the ids of `B ++ P` and then `W`. -/
 def Norm (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (X : List Cnt) (W : List Nat) : Prop :=
   ∃ A J, s.wal = A ++ J ∧ A.map cnt = flat P ++ X ∧ linked 0 A ∧ (∀ f ∈ A, g < f.seq) ∧
-    (∀ f ∈ J, f.seq ≤ g) ∧ s.written = ids (B ++ P) ++ W
+    (∀ f ∈ J, Stale g ((A.drop (flat P).length).map (·.seq)) f) ∧ s.written = ids (B ++ P) ++ W
 
 /-- `Norm` while no WAL fsync failed. -/
 def NormIf (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (X : List Cnt) (W : List Nat) : Prop :=

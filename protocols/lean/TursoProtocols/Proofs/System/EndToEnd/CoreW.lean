@@ -57,16 +57,28 @@ theorem norm_write {s U : Sys} {B g P X W W'} {nf : List Frame} {a : Nat} {sg : 
     (hN : Norm s B g P X W) (hla : (flat P ++ X).length = a)
     (hU : U.wal = s.wal.take a ++ nf ++ s.wal.drop (a + nf.length)) (hnc : nf.map cnt = sg)
     (hnk : linked 0 (s.wal.take a) → linked 0 (s.wal.take a ++ nf)) (hng : ∀ f ∈ nf, g < f.seq)
+    (hnew : ∀ f ∈ s.wal, ∀ x ∈ nf, f.seq < x.seq)
     (hwt : U.written = s.written ++ W') :
     Norm U B g P (X ++ sg) (W ++ W') := by
   obtain ⟨A, J, he, hc, hk, hA, hJ, hw⟩ := hN
   have hAl : A.length = a := by rw [← hla, ← hc, List.length_map]
   have eA : s.wal.take a = A := by rw [he, ← hAl]; simp
   have eD : s.wal.drop (a + nf.length) = J.drop nf.length := by rw [he, ← hAl]; simp
+  have hPA : (flat P).length ≤ A.length := by rw [hAl, ← hla, List.length_append]; omega
   refine ⟨A ++ nf, J.drop nf.length, by rw [hU, eA, eD, List.append_assoc],
     by rw [List.map_append, hc, hnc, List.append_assoc], by rw [← eA]; exact hnk (by rw [eA]; exact hk),
-    fun f hf => (List.mem_append.1 hf).elim (hA f) (hng f), fun f hf => hJ f (List.mem_of_mem_drop hf),
+    fun f hf => (List.mem_append.1 hf).elim (hA f) (hng f), fun f hf => ?_,
     by rw [hwt, hw, List.append_assoc]⟩
+  have hfJ := List.mem_of_mem_drop hf
+  have hfw : f ∈ s.wal := by rw [he]; exact List.mem_append_right _ hfJ
+  rcases hJ f hfJ with h1 | ⟨h1, h2⟩
+  · exact .inl h1
+  · refine .inr ⟨h1, fun q hq => ?_⟩
+    rw [List.drop_append_of_le_length hPA, List.map_append, List.mem_append] at hq
+    rcases hq with hq | hq
+    · exact h2 q hq
+    · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 hq
+      exact hnew f hfw x hx
 
 theorem G_s4 {sc z} {s : Sys} {B g P} {i tx} (hgd : GoodScripts sc) (hG : G sc z s B g P)
     (hw : s.writer = some i) (hown : ∀ op ∈ s.ops, op.owner ≠ i) (hin : InS sc tx)
@@ -102,7 +114,8 @@ theorem G_s4 {sc z} {s : Sys} {B g P} {i tx} (hgd : GoodScripts sc) (hG : G sc z
     · intro hsf
       exact norm_write (W' := []) (h3 hsf) (by rw [List.append_nil, hG.lenP, h2])
         (by show _ = _ ++ s.wal.drop (lmx s i + nf.length); rw [hnl]; rfl) hnc hnk
-        (fun f hf => lt_of_le_of_lt hG.seqs.2 (hns' f hf).2.1) (List.append_nil _).symm
+        (fun f hf => lt_of_le_of_lt hG.seqs.2 (hns' f hf).2.1)
+        (fun f hf x hx => lt_of_le_of_lt (hG.seqs.1 f hf).2 (hns' x hx).2.1) (List.append_nil _).symm
   · rw [coreStep_fail _ _ _ _ _ _ hf]; exact hG
 
 theorem G_c5 {sc z} {s : Sys} {B g P} {i tx} (hgd : GoodScripts sc) (hG : G sc z s B g P)
@@ -142,7 +155,8 @@ theorem G_c5 {sc z} {s : Sys} {B g P} {i tx} (hgd : GoodScripts sc) (hG : G sc z
       exact norm_write (W' := [tx.id]) (h3 hsf)
         (by rw [List.length_append, hG.lenP, h1]; simp [segS, seg_length])
         (by show _ = _ ++ s.wal.drop (lmx s i + nf.length); rw [hnl]; rfl) hnc hnk
-        (fun f hf => lt_of_le_of_lt hG.seqs.2 (hns' f hf).2.1) rfl
+        (fun f hf => lt_of_le_of_lt hG.seqs.2 (hns' f hf).2.1)
+        (fun f hf x hx => lt_of_le_of_lt (hG.seqs.1 f hf).2 (hns' x hx).2.1) rfl
   · rw [coreStep_fail _ _ _ _ _ _ hf]; exact hG
 
 end TursoProtocols.System.EndToEnd
