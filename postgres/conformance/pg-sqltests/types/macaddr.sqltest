@@ -378,7 +378,6 @@ expect @tursopg {
     NULL
 }
 
-@compat-gap "function:min"
 test macaddr-min-is-not-defined {
     CREATE TABLE t (m macaddr);
     INSERT INTO t VALUES ('08:00:2b:01:02:03'), ('00:00:00:00:00:01');
@@ -386,19 +385,12 @@ test macaddr-min-is-not-defined {
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    00:00:00:00:00:01
-}
 
-@compat-gap "function:length"
 test macaddr-length-is-not-defined {
     SELECT length('08:00:2b:01:02:03'::macaddr);
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    6
-}
 
 test macaddr-joins-text-through-its-output {
     SELECT '08-00-2b-01-02-03'::macaddr || 'x', 'x' || '08:00:2b:01:02:03'::macaddr, '0800.2b01.0203'::macaddr8 || ' !';
@@ -421,4 +413,11 @@ test macaddr-copy-out-writes-the-canonical-text {
 expect {
     1|08:00:2b:01:02:03|08:00:2b:01:02:03:04:05
     2|\N|\N
+}
+
+test macaddr-in-json-is-its-canonical-text {
+    SELECT to_json('08-00-2b-01-02-03'::macaddr), to_json('08002b0102030405'::macaddr8);
+}
+expect {
+    "08:00:2b:01:02:03"|"08:00:2b:01:02:03:04:05"
 }

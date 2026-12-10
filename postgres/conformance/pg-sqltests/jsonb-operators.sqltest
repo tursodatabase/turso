@@ -907,15 +907,11 @@ expect @tursopg {
     t
 }
 
-@compat-gap "operator:text @> text"
 test text-contains {
     SELECT '{"a":1}'::text @> '{"a":1}';
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    t
-}
 
 # PostgreSQL has @> for jsonb and for arrays, so it cannot choose one for two
 # string literals. tursopg compares them as jsonb.

@@ -183,34 +183,135 @@ fn comment_on_adds_a_stored_row_and_survives_a_reopen(db: TempDatabase) {
     assert_eq!(relation_comment(&conn, "items"), ["changed"]);
 }
 
-/// A statement does not change a built-in row: COMMENT ON a built-in
-/// object, such as the schema `public`, is refused, and its built-in
-/// comment stays.
-#[turso_macros::test]
-fn comment_on_a_builtin_object_is_refused(db: TempDatabase) {
+/// The tombstones of `pg_description`, as the key of the built-in row that
+/// each one deletes.
+fn tombstones(conn: &Connection) -> Vec<Vec<Value>> {
+    engine_rows(
+        conn.inner(),
+        "SELECT key1, key2, key3 FROM __turso_internal_pg_tombstones WHERE catalog = 2609",
+    )
+}
+
+/// The key of the built-in comment of `public`.
+fn public_comment_key() -> Vec<Value> {
+    vec![
+        Value::from_i64(PUBLIC),
+        Value::from_i64(2615),
+        Value::from_i64(0),
+    ]
+}
+
+/// `public` is not pinned, so COMMENT ON replaces its built-in comment: a
+/// tombstone hides the built-in row, and the new comment is a stored row.
+#[turso_macros::test(mvcc)]
+fn comment_on_public_replaces_its_builtin_comment(db: TempDatabase) {
     let conn = db.connect_postgres();
-    for sql in [
-        "COMMENT ON SCHEMA public IS 'mine'",
-        "COMMENT ON SCHEMA public IS NULL",
-    ] {
-        let error = conn.execute(sql).unwrap_err().to_string();
-        assert_eq!(
-            error, "COMMENT ON a built-in object is not supported",
-            "{sql}"
-        );
-    }
-    assert_eq!(schema_comment(&conn, PUBLIC), ["standard public schema"]);
+    assert!(tombstones(&conn).is_empty());
+    conn.execute("COMMENT ON SCHEMA public IS 'mine'").unwrap();
+
+    // A lookup by the key and a scan both return the new comment, and not
+    // the built-in one.
+    assert_eq!(schema_comment(&conn, PUBLIC), ["mine"]);
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT description FROM pg_description
+             WHERE description IN ('mine', 'standard public schema')"
+        ),
+        ["mine"]
+    );
     assert_eq!(
         rows(&conn, "SELECT obj_description(2200, 'pg_namespace')"),
-        [["standard public schema".to_string()]]
+        [["mine".to_string()]]
     );
     assert_eq!(comment_count(&conn), builtin_count());
+    assert_eq!(tombstones(&conn), [public_comment_key()]);
+    assert_eq!(stored_rows(&conn).len(), 1);
+    // The comment of another built-in schema is still the built-in one.
+    assert_eq!(schema_comment(&conn, PG_CATALOG), ["system catalog schema"]);
+
+    // The second statement finds the tombstone and replaces the stored row.
+    conn.execute("COMMENT ON SCHEMA public IS 'again'").unwrap();
+    assert_eq!(schema_comment(&conn, PUBLIC), ["again"]);
+    assert_eq!(tombstones(&conn), [public_comment_key()]);
+    assert_eq!(comment_count(&conn), builtin_count());
+    assert_eq!(integrity_check(&conn), ["ok"]);
+
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(schema_comment(&conn, PUBLIC), ["again"]);
+    assert_eq!(comment_count(&conn), builtin_count());
+}
+
+/// COMMENT ON ... IS NULL deletes the built-in comment of `public`. The
+/// tombstone is never removed, so the comment stays deleted, and a later
+/// COMMENT ON adds a stored row.
+#[turso_macros::test(mvcc)]
+fn comment_on_public_is_null_deletes_its_builtin_comment(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("COMMENT ON SCHEMA public IS NULL").unwrap();
+    assert_eq!(schema_comment(&conn, PUBLIC), Vec::<String>::new());
+    assert_eq!(
+        rows(&conn, "SELECT obj_description(2200, 'pg_namespace')"),
+        [["".to_string()]]
+    );
+    assert_eq!(comment_count(&conn), builtin_count() - 1);
+    assert_eq!(tombstones(&conn), [public_comment_key()]);
+    assert!(stored_rows(&conn).is_empty());
+
+    // A comment that is deleted already is deleted again without an error.
+    conn.execute("COMMENT ON SCHEMA public IS NULL").unwrap();
+    assert_eq!(tombstones(&conn), [public_comment_key()]);
+
+    drop(conn);
+    let db = db.reopen();
+    let conn = db.connect_postgres();
+    assert_eq!(schema_comment(&conn, PUBLIC), Vec::<String>::new());
+    assert_eq!(comment_count(&conn), builtin_count() - 1);
+
+    conn.execute("COMMENT ON SCHEMA public IS 'back'").unwrap();
+    assert_eq!(schema_comment(&conn, PUBLIC), ["back"]);
+    assert_eq!(comment_count(&conn), builtin_count());
+}
+
+/// A tombstone is written in the transaction of its statement, so a
+/// rollback gives the built-in row back.
+#[turso_macros::test(mvcc)]
+fn a_rollback_removes_the_tombstone_of_its_transaction(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("COMMENT ON SCHEMA public IS NULL").unwrap();
+    assert_eq!(schema_comment(&conn, PUBLIC), Vec::<String>::new());
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(schema_comment(&conn, PUBLIC), ["standard public schema"]);
+    assert_eq!(comment_count(&conn), builtin_count());
+    assert!(tombstones(&conn).is_empty());
+}
+
+/// A pinned schema keeps its built-in comment: no statement writes a row of
+/// a pinned object.
+#[turso_macros::test]
+fn comment_on_a_pinned_schema_is_refused(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "COMMENT ON SCHEMA pg_catalog IS 'mine'",
+        "COMMENT ON SCHEMA pg_catalog IS NULL",
+        "COMMENT ON SCHEMA information_schema IS NULL",
+    ] {
+        let error = conn.execute(sql).unwrap_err().to_string();
+        assert!(error.ends_with("is not supported"), "{sql}: {error}");
+    }
+    assert_eq!(schema_comment(&conn, PG_CATALOG), ["system catalog schema"]);
+    assert_eq!(comment_count(&conn), builtin_count());
+    assert!(tombstones(&conn).is_empty());
     assert!(stored_rows(&conn).is_empty());
 }
 
-/// DROP SCHEMA deletes the stored comment of the schema. The built-in
-/// comment of `public` stays, because a statement does not change a
-/// built-in row, so a new schema `public` has it too.
+/// DROP SCHEMA deletes the comment of the schema: the stored comment of a
+/// schema that a statement created, and the built-in comment of `public`,
+/// which gets a tombstone. A new schema `public` has no comment, as in
+/// PostgreSQL.
 #[turso_macros::test]
 fn drop_schema_deletes_its_comment(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -224,11 +325,15 @@ fn drop_schema_deletes_its_comment(db: TempDatabase) {
         Vec::<String>::new()
     );
     assert!(stored_rows(&conn).is_empty());
+    // The comment of a schema that a statement created is not built in,
+    // so its delete writes no tombstone.
+    assert!(tombstones(&conn).is_empty());
 
     conn.execute("DROP SCHEMA public").unwrap();
+    assert_eq!(tombstones(&conn), [public_comment_key()]);
     conn.execute("CREATE SCHEMA public").unwrap();
-    assert_eq!(schema_comment(&conn, PUBLIC), ["standard public schema"]);
-    assert_eq!(comment_count(&conn), builtin_count());
+    assert_eq!(schema_comment(&conn, PUBLIC), Vec::<String>::new());
+    assert_eq!(comment_count(&conn), builtin_count() - 1);
 }
 
 /// DROP COLUMN deletes the comment of the column and gives the comments of
@@ -614,7 +719,7 @@ fn open_with_io(io: &Arc<dyn turso_core::IO>, path: &str) -> Arc<turso_core::Dat
     let file = io
         .open_file(path, turso_core::OpenFlags::default(), true)
         .unwrap();
-    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+    let options = turso_core::OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
         .storage(Arc::new(turso_core::storage::database::DatabaseFile::new(
             file,
         )))

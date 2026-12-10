@@ -14,7 +14,7 @@ use turso_core::{ColumnTypeKind, Connection, Numeric, Value};
 /// How the values of a column are written as PostgreSQL text. turso_pg stores
 /// a boolean as an integer and a timestamptz as text without its offset, so
 /// for these columns the stored value is not the text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextType {
     /// The stored value as it is.
     Plain,
@@ -47,37 +47,68 @@ impl TextType {
         }
         std::iter::once(info.declared_name.as_str())
             .chain(info.base_type.as_deref())
-            .find_map(
-                |name| match (name.to_ascii_uppercase().as_str(), info.array_dimensions) {
-                    ("TIMESTAMPTZ", 0) => Some(TextType::TimestampTz),
-                    ("REGCLASS", 0) => Some(TextType::RegClass),
-                    ("REGTYPE", 0) => Some(TextType::RegType),
-                    ("INT2VECTOR" | "OIDVECTOR", 0) => Some(TextType::Vector),
-                    _ => None,
-                },
-            )
+            .find_map(|name| match info.array_dimensions {
+                0 => Self::of_special_name(name),
+                _ => None,
+            })
             .unwrap_or(TextType::Plain)
     }
+
+    fn of_special_name(name: &str) -> Option<Self> {
+        match name.to_ascii_uppercase().as_str() {
+            "TIMESTAMPTZ" => Some(TextType::TimestampTz),
+            "REGCLASS" => Some(TextType::RegClass),
+            "REGTYPE" => Some(TextType::RegType),
+            "INT2VECTOR" | "OIDVECTOR" => Some(TextType::Vector),
+            _ => None,
+        }
+    }
+}
+
+/// Writes `value`, a value of the type named `type_name` such as `float8` or
+/// `mood[]`, as the output function of that type does. None for NULL.
+pub(crate) fn output_function_call(
+    connection: &Arc<Connection>,
+    value: &Value,
+    type_name: &str,
+) -> turso_core::Result<Option<String>> {
+    if matches!(value, Value::Null) {
+        return Ok(None);
+    }
+    let element_type = type_name.trim_end_matches("[]");
+    let is_array = element_type.len() != type_name.len();
+    let output = connection.current_schema().type_output(element_type, true);
+    if is_array {
+        let written = turso_core::array_text(value, connection.dialect().as_ref(), output.clone());
+        if let Some(text) = written {
+            return text.map(Some);
+        }
+    }
+    let text_type = match output {
+        Some(output) => TextType::Output(output),
+        None => TextType::of_special_name(element_type).unwrap_or(TextType::Plain),
+    };
+    Ok(value_text(value, &text_type, connection).map(Cow::into_owned))
 }
 
 /// The PostgreSQL text of `value` in a column of type `text_type`, or `None`
 /// for NULL.
 pub fn value_text<'a>(
     value: &'a Value,
-    text_type: TextType,
+    text_type: &TextType,
     connection: &Arc<Connection>,
 ) -> Option<Cow<'a, str>> {
     if let (TextType::Output(output), false) = (text_type, matches!(value, Value::Null)) {
-        if let Ok(text) = output(value) {
+        if let Ok(text) = output.write(value) {
             return Some(Cow::Owned(text));
         }
     }
     let text = match value {
         Value::Null => return None,
-        Value::Numeric(Numeric::Integer(i)) if text_type == TextType::RegClass => {
+        Value::Numeric(Numeric::Integer(i)) if *text_type == TextType::RegClass => {
             Cow::Owned(regclass_text(connection, *i))
         }
-        Value::Numeric(Numeric::Integer(i)) if text_type == TextType::RegType => {
+        Value::Numeric(Numeric::Integer(i)) if *text_type == TextType::RegType => {
             Cow::Owned(regtype_text(connection, *i))
         }
         Value::Numeric(Numeric::Integer(i)) => Cow::Owned(pgwire_text::encode_integer(*i)),
@@ -88,7 +119,7 @@ pub fn value_text<'a>(
             let text = text.as_str();
             // A timestamptz stored without an offset is in UTC. The `+00`
             // makes clients read it as UTC, not as local time.
-            if text_type == TextType::TimestampTz
+            if *text_type == TextType::TimestampTz
                 && !text.contains('+')
                 && !text.contains('Z')
                 && !text.ends_with("-00")
@@ -98,7 +129,7 @@ pub fn value_text<'a>(
                 Cow::Borrowed(text)
             }
         }
-        Value::Blob(bytes) if text_type == TextType::Vector => match vector_text(bytes) {
+        Value::Blob(bytes) if *text_type == TextType::Vector => match vector_text(bytes) {
             Some(text) => Cow::Owned(text),
             None => Cow::Owned(pgwire_text::encode_bytea(bytes, false)),
         },

@@ -213,6 +213,54 @@ fn mv_store_skiplist_allocations_are_fallible() {
     assert!(store.rows.is_empty());
 }
 
+/// GC can unlink an empty version chain while a writer waits for the write lock of the chain.
+/// The writer must then put its version into a new chain that the map holds. A version in the
+/// unlinked chain is lost, because no search finds that chain again.
+#[test]
+fn insert_version_retries_when_gc_unlinks_the_chain_during_the_lock_wait() {
+    let store = MvStore::new_in(
+        MvccClock::new(),
+        test_mvcc_storage("mv-store-unlinked-chain.db-log"),
+        FailOnDemandAlloc::default(),
+        false,
+    )
+    .unwrap();
+    let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
+    let unlinked = store
+        .get_or_create_table_row_entry(row_id.clone())
+        .unwrap()
+        .value()
+        .clone();
+
+    let inserted_into = std::thread::scope(|scope| {
+        // GC locks an empty chain, and unlinks it while it holds the lock.
+        let gc_lock = unlinked.write();
+        let writer = scope.spawn(|| {
+            let row_version = RowVersion {
+                id: 1,
+                begin: PackedTs::pack(Some(TxTimestampOrID::TxID(1))),
+                end: PackedTs::pack(None),
+                data: Row::new_table_row(row_id.clone(), &[]).unwrap().data,
+                btree_resident: false,
+                materialized_at: crate::mvcc::database::WalPos::ORIGIN,
+            };
+            store.insert_version(row_id.clone(), row_version).unwrap().0
+        });
+        // The writer finds the chain and then waits for its lock. If the writer is slower and
+        // finds no chain, it creates a new one, and the assertions also hold.
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(store.rows.get(&row_id).unwrap().remove());
+        drop(gc_lock);
+        writer.join().unwrap()
+    });
+
+    assert!(!Arc::ptr_eq(&inserted_into, &unlinked));
+    assert!(unlinked.read().is_empty());
+    let mapped = store.rows.get(&row_id).unwrap();
+    assert!(Arc::ptr_eq(mapped.value(), &inserted_into));
+    assert_eq!(mapped.value().read().len(), 1);
+}
+
 #[cfg(nightly)]
 #[test]
 fn row_payload_allocation_uses_passed_allocator() {
@@ -299,7 +347,7 @@ fn index_key_payload_allocation_uses_passed_allocator() {
 /// `compare_immutable` on the decoded values, for integers of every serial
 /// type, for texts of one-byte and two-byte serial types, for values of
 /// different kinds, for both sort orders, for another collation and for
-/// keys of different lengths.
+/// keys of different lengths. An `IndexKeyProbe` gives the same order.
 #[test]
 fn index_key_order_matches_compare_immutable() {
     use crate::ast::SortOrder;
@@ -378,6 +426,22 @@ fn index_key_order_matches_compare_immutable() {
         )
     };
 
+    // A probe gives the order of its key. A key of an index map gives the reverse order
+    // relative to the probe, and is equivalent to the probe when the keys are equal.
+    let assert_probe_order = |lhs: &SortableIndexKey, rhs: &SortableIndexKey| {
+        let order = expected(lhs, rhs);
+        assert_eq!(IndexKeyProbe::new(lhs).cmp(rhs), order);
+        let map_key = Arc::new(rhs.clone());
+        assert_eq!(
+            Comparable::compare(&map_key, &IndexKeyProbe::new(lhs)),
+            order.reverse()
+        );
+        assert_eq!(
+            Equivalent::equivalent(&map_key, &IndexKeyProbe::new(lhs)),
+            order.is_eq()
+        );
+    };
+
     for (first_order, second_order, collation) in [
         (SortOrder::Asc, SortOrder::Asc, CollationSeq::BINARY),
         (SortOrder::Asc, SortOrder::Desc, CollationSeq::BINARY),
@@ -396,11 +460,14 @@ fn index_key_order_matches_compare_immutable() {
                     let rhs = key(&[b.clone(), Value::from_i64(b_second)], &full);
                     assert_eq!(lhs.cmp(&rhs), expected(&lhs, &rhs), "{a:?} {b:?}");
                     assert_eq!(lhs == rhs, expected(&lhs, &rhs).is_eq());
+                    assert_probe_order(&lhs, &rhs);
                 }
                 let lhs = key(&[a.clone()], &prefix);
                 let rhs = key(&[b.clone(), Value::build_text("x")], &full);
                 assert_eq!(lhs.cmp(&rhs), expected(&lhs, &rhs), "{a:?} {b:?}");
                 assert_eq!(rhs.cmp(&lhs), expected(&rhs, &lhs), "{a:?} {b:?}");
+                assert_probe_order(&lhs, &rhs);
+                assert_probe_order(&rhs, &lhs);
             }
         }
     }
@@ -467,8 +534,10 @@ fn seqcompact_tombstone_payload_uses_store_allocator() {
     .unwrap();
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
     let versions = store
-        .get_or_create_table_row_versions(row_id.clone())
-        .unwrap();
+        .get_or_create_table_row_entry(row_id.clone())
+        .unwrap()
+        .value()
+        .clone();
     versions.write().try_reserve(1).unwrap();
 
     alloc.fail_allocations(true);
@@ -1266,10 +1335,9 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
-        abort_now: AtomicBool::new(false),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        writes: Arc::new(crate::sync::atomic::AtomicU64::new(0)),
+        shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -1518,7 +1586,7 @@ fn test_commit_dependency_cascade_abort() {
     // Speculative read registers dependency
     assert!(rv.is_visible_to(&reader, &txs, &finalized_tx_states));
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 1);
-    assert!(!reader.abort_now.load(Ordering::Acquire));
+    assert!(!reader.shared.abort_now.load(Ordering::Acquire));
 
     // Simulate tx 1 aborting and cascading to dependents
     let tx1 = txs.get(&1).unwrap();
@@ -1531,14 +1599,14 @@ fn test_commit_dependency_cascade_abort() {
     for dep_tx_id in tx1.commit_dep_set.lock().drain() {
         if let Some(dep_tx_entry) = txs.get(&dep_tx_id) {
             let dep_tx = dep_tx_entry.value();
-            dep_tx.abort_now.store(true, Ordering::Release);
+            dep_tx.shared.abort_now.store(true, Ordering::Release);
             dep_tx.commit_dep_counter.fetch_sub(1, Ordering::AcqRel);
         }
     }
 
     let reader = txs.get(&2).unwrap();
     let reader = reader.value();
-    assert!(reader.abort_now.load(Ordering::Acquire));
+    assert!(reader.shared.abort_now.load(Ordering::Acquire));
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
 }
 
@@ -1553,7 +1621,7 @@ fn test_commit_dependency_already_committed() {
     register_commit_dependency(&txs, &reader, 1);
 
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
-    assert!(!reader.abort_now.load(Ordering::Acquire));
+    assert!(!reader.shared.abort_now.load(Ordering::Acquire));
 }
 
 /// Test that registering a dependency on an already-aborted tx sets AbortNow.
@@ -1567,7 +1635,7 @@ fn test_commit_dependency_already_aborted() {
     register_commit_dependency(&txs, &reader, 1);
 
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
-    assert!(reader.abort_now.load(Ordering::Acquire));
+    assert!(reader.shared.abort_now.load(Ordering::Acquire));
 }
 
 /// Test speculative ignore in is_end_visible registers dependency.
@@ -2091,7 +2159,7 @@ fn test_commit_dependency_terminated_tx_sets_abort() {
 
     // Terminated means the tx aborted — must set abort_now
     assert!(
-        reader.abort_now.load(Ordering::Acquire),
+        reader.shared.abort_now.load(Ordering::Acquire),
         "dependency on Terminated tx should set abort_now"
     );
     assert_eq!(
@@ -2113,7 +2181,7 @@ fn test_commit_dependency_missing_tx_assumes_committed() {
     register_commit_dependency(&txs, &reader, 99);
 
     assert!(
-        !reader.abort_now.load(Ordering::Acquire),
+        !reader.shared.abort_now.load(Ordering::Acquire),
         "missing tx (committed+removed) should not set abort_now"
     );
     assert_eq!(reader.commit_dep_counter.load(Ordering::Acquire), 0);
@@ -2432,10 +2500,9 @@ fn transaction_display() {
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
-        abort_now: AtomicBool::new(false),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        writes: Arc::new(crate::sync::atomic::AtomicU64::new(0)),
+        shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -2478,7 +2545,7 @@ fn test_checkpoint_index_writer_overwrites_existing_interior_key() {
     let db = MvccTestDb::new();
     let pager = db.conn.pager.load().clone();
     let index = crate::schema::Index {
-        name: Ident::new("testindex".to_string()),
+        name: Ident::internal("testindex".to_string()),
         table_name: "test".to_string(),
         root_page: 0,
         columns: IndexColumn::new_many(vec!["id"]),
@@ -2490,6 +2557,7 @@ fn test_checkpoint_index_writer_overwrites_existing_interior_key() {
         index_method: None,
         on_conflict: None,
         constraint_name: None,
+        bound: None,
     };
 
     pager.begin_read_tx().unwrap();

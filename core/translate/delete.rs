@@ -87,7 +87,7 @@ fn validate_delete(
 
 /// Plans and optimizes a DELETE, up to its emission with
 /// [crate::translate::emitter::emit_program].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn plan_delete(
     tbl_name: &QualifiedName,
@@ -99,6 +99,7 @@ pub fn plan_delete(
     truncate: bool,
     program: &mut ProgramBuilder,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> Result<Plan> {
     let (privilege, command) = if truncate {
         (ast::Privilege::Truncate, Command::Truncate)
@@ -107,7 +108,8 @@ pub fn plan_delete(
     };
     let namespace = resolver.resolve_queried_table(tbl_name)?;
     let database_id = namespace.database_id;
-    let normalized_table_name = normalize_ident(tbl_name.name.as_str());
+    let normalized_table_name =
+        normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
     let table = validate_delete(
         resolver,
         &normalized_table_name,
@@ -117,15 +119,14 @@ pub fn plan_delete(
         connection,
     )?;
 
-    let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
-    program.begin_write_on_database(database_id, schema_cookie)?;
+    program.begin_write_on_database(database_id, resolver)?;
 
     let cte_scope = with
         .map(|with| CteScope::new(with, None, &[], program))
         .transpose()?;
     let scope = BindScope {
         ctes: cte_scope.as_ref(),
-        ..BindScope::default()
+        ..*root
     };
     let mut delete_plan = prepare_delete_plan(
         program,
@@ -274,7 +275,7 @@ fn filter_deleted_rows(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub fn prepare_delete_plan(
     program: &mut ProgramBuilder,
@@ -405,9 +406,9 @@ pub fn prepare_delete_plan(
         !has_where_clause && result_columns.is_empty() && !has_delete_triggers && !has_foreign_keys;
     let joined_table = &mut table_references.joined_tables_mut()[0];
     if let Some(ast::Indexed::IndexedBy(name)) = &joined_table.indexed {
-        let names_partial_index = indexes.iter().any(|index| {
-            index.where_clause.is_some() && index.name.eq_ignore_ascii_case(name.as_str())
-        });
+        let names_partial_index = indexes
+            .iter()
+            .any(|index| index.where_clause.is_some() && index.name.is(name.as_str()));
         if sqlite_erases_table_without_scan && names_partial_index {
             joined_table.indexed = None;
         }
@@ -540,7 +541,7 @@ fn ensure_delete_uses_rowset(program: &mut ProgramBuilder, plan: &mut DeletePlan
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
         }],
         where_clause: std::mem::take(&mut plan.where_clause),
         group_by: None,

@@ -571,6 +571,7 @@ fn can_return_json_subtype(expr: &ast::Expr) -> bool {
                 order_by: _order_by,
                 within_group: _within_group,
                 filter_over: _filter_over,
+                schema_expr: _schema_expr,
             } => matches!(
                 crate::function::Func::resolve_function(name.as_str(), args.len()),
                 Ok(Some(crate::function::Func::Json(_)))
@@ -815,11 +816,9 @@ pub fn group_by_process_single_group(
             let cache_len = t_ctx.resolver.expr_to_reg_cache.len();
             let cache_was_enabled = t_ctx.resolver.expr_to_reg_cache_enabled;
             for (i, leaf_expr) in t_ctx.agg_leaf_columns.drain(..).enumerate() {
-                t_ctx.resolver.cache_expr_reg(
-                    std::borrow::Cow::Owned(leaf_expr),
-                    leaf_regs + i,
-                    false,
-                );
+                t_ctx
+                    .resolver
+                    .cache_expr_reg(std::borrow::Cow::Owned(leaf_expr), leaf_regs + i);
             }
             t_ctx.resolver.enable_expr_to_reg_cache();
 
@@ -964,11 +963,9 @@ pub fn group_by_process_single_group(
             {
                 if *expr_appears_in_result_columns {
                     program.emit_column_or_rowid(*pseudo_cursor, sorter_column_index, next_reg);
-                    t_ctx.resolver.cache_expr_reg(
-                        std::borrow::Cow::Borrowed(expr),
-                        next_reg,
-                        false,
-                    );
+                    t_ctx
+                        .resolver
+                        .cache_expr_reg(std::borrow::Cow::Borrowed(expr), next_reg);
                     next_reg += 1;
                 }
             }
@@ -993,7 +990,7 @@ pub fn group_by_process_single_group(
                 )?;
                 t_ctx
                     .resolver
-                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg, false);
+                    .cache_expr_reg(std::borrow::Cow::Borrowed(expr), dest_reg);
             }
         }
     }

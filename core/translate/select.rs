@@ -7,7 +7,7 @@ use super::plan::{
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
 use crate::ast::{self, CompoundSelect, Expr};
-use crate::dialect::{ClauseKind, ExistsQuery, ResultAliases, SortTermMatching};
+use crate::dialect::{ClauseKind, ExistsQuery, ResultAliases};
 use crate::schema::{Column, Table};
 use crate::stack::trace_stack;
 use crate::sync::Arc;
@@ -16,9 +16,9 @@ use crate::translate::emitter::{OperationMode, Resolver};
 use crate::translate::expand::{expand_select, CteScope};
 use crate::translate::expr::expr_type::select_column_type;
 use crate::translate::expr::{
-    bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name,
-    expr_contains_function_that_changes_within_statement, expr_vector_size,
-    skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope, QueryBindContext, WalkControl,
+    bind_and_rewrite_expr, bind_names_and_subqueries, column_reference_name, expr_is_volatile,
+    expr_vector_size, skip_parens_and_collate, walk_expr, walk_expr_mut, BindScope,
+    QueryBindContext, WalkControl,
 };
 use crate::translate::group_by::compute_group_by_sort_order;
 use crate::translate::insert::expr_contains_subquery;
@@ -48,6 +48,7 @@ pub fn translate_select(
     program: &mut ProgramBuilder,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
+    root: &BindScope,
 ) -> Result<usize> {
     let (num_result_cols, _) = translate_select_with_source(
         select,
@@ -56,6 +57,7 @@ pub fn translate_select(
         query_destination,
         connection,
         None,
+        root,
     )?;
     Ok(num_result_cols)
 }
@@ -64,6 +66,7 @@ pub fn translate_select(
 /// INSERT converts each row to its target column, so a bare VALUES source does
 /// not need one type for the rows of a column, whatever WITH clause it carries.
 /// `value_columns` has the column that each value of a row is written to.
+/// `scope` is the scope of the INSERT, which has its CTEs.
 pub fn translate_insert_source_select(
     select: ast::Select,
     resolver: &Resolver,
@@ -71,6 +74,7 @@ pub fn translate_insert_source_select(
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     value_columns: &[Option<&Column>],
+    scope: &BindScope,
 ) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
     translate_select_with_source(
         select,
@@ -79,6 +83,7 @@ pub fn translate_insert_source_select(
         query_destination,
         connection,
         Some(value_columns),
+        scope,
     )
 }
 
@@ -90,6 +95,7 @@ fn translate_select_with_source(
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     insert_value_columns: Option<&[Option<&Column>]>,
+    start: &BindScope,
 ) -> Result<(usize, Vec<crate::dialect::CastSource>)> {
     let mut plan = bind_select_plan_from_arms(
         select.body.select,
@@ -100,7 +106,7 @@ fn translate_select_with_source(
         resolver,
         program,
         &[],
-        None,
+        start,
         query_destination,
         connection,
         insert_value_columns.is_some(),
@@ -143,9 +149,18 @@ fn insert_value_sources(
         crate::translate::plan::OutputColumnNames::AsWritten,
         resolver,
     )?;
+    let dialect_types = crate::translate::plan::query_dialect_column_types(plan, resolver)?;
     Ok(types
         .into_iter()
-        .map(|ty| crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema()))
+        .zip(dialect_types)
+        .map(|(ty, dialect_type)| {
+            let mut source =
+                crate::translate::expr::expr_type::dialect_cast_source(ty, resolver.schema());
+            if let crate::dialect::CastSource::Typed(_, source_dialect_type) = &mut source {
+                *source_dialect_type = dialect_type;
+            }
+            source
+        })
         .collect())
 }
 
@@ -291,7 +306,7 @@ pub fn prepare_select_plan(
         resolver,
         program,
         &[],
-        None,
+        &BindScope::default(),
         query_destination,
         connection,
     )?;
@@ -299,9 +314,10 @@ pub fn prepare_select_plan(
     Ok(plan)
 }
 
-/// Binds `select`, which is in a query that plans it. `enclosing` is the
-/// scope of the clause that contains `select`, or `None` for a view, which
-/// cannot name anything outside itself. The subqueries in `select` are planned
+/// Binds `select`, which is in a query that plans it. `start` is the scope
+/// that the query starts from: [BindScope::nested] of the clause that
+/// contains `select`, or the root scope of a statement. A view starts from
+/// [BindScope::default], as it cannot name anything outside itself. The subqueries in `select` are planned
 /// when the query that contains it is planned, so that a subquery in a clause
 /// that the planner drops is not planned.
 pub(crate) fn bind_select_plan(
@@ -309,7 +325,7 @@ pub(crate) fn bind_select_plan(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     outer_query_refs: &[OuterQueryReference],
-    enclosing: Option<&BindScope>,
+    start: &BindScope,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
 ) -> Result<Plan> {
@@ -322,7 +338,7 @@ pub(crate) fn bind_select_plan(
         resolver,
         program,
         outer_query_refs,
-        enclosing,
+        start,
         query_destination,
         connection,
         false,
@@ -334,7 +350,7 @@ pub(crate) fn bind_select_plan(
 ///
 /// Accepting the arms directly lets recursive CTE planning divide a stored
 /// SELECT without allocating temporary compound-arm vectors.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 pub(crate) fn bind_select_plan_from_arms(
     first_arm: ast::OneSelect,
@@ -345,7 +361,7 @@ pub(crate) fn bind_select_plan_from_arms(
     resolver: &Resolver,
     program: &mut ProgramBuilder,
     outer_query_refs: &[OuterQueryReference],
-    enclosing: Option<&BindScope>,
+    start: &BindScope,
     query_destination: QueryDestination,
     connection: &Arc<crate::Connection>,
     is_insert_source: bool,
@@ -353,14 +369,13 @@ pub(crate) fn bind_select_plan_from_arms(
     let _nested_query = resolver.enter_nested_query()?;
     // Like SQLite's With.pOuter, the CTEs of `with` are found before the CTEs
     // of the enclosing queries.
-    let enclosing_ctes = enclosing.and_then(|scope| scope.ctes);
     let cte_scope = with
-        .map(|with| CteScope::new(with, enclosing_ctes, outer_query_refs, program))
+        .map(|with| CteScope::new(with, start.ctes, outer_query_refs, program))
         .transpose()?;
     let scope = BindScope {
-        parent: enclosing,
-        ctes: cte_scope.as_ref().or(enclosing_ctes),
-        ..BindScope::default()
+        parent: start.parent,
+        ctes: cte_scope.as_ref().or(start.ctes),
+        ..start.root()
     };
     // The length tells whether there are compound arms. A peek would keep a
     // copy of the next arm in this frame and in the frame of
@@ -438,7 +453,7 @@ fn prepare_first_compound_arm(
 ///
 /// This function is not inlined, so that the values of the compound plan are
 /// not in the stack frame of [bind_select_plan_from_arms].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn prepare_compound_select_plan(
     first: Box<SelectPlan>,
@@ -494,10 +509,10 @@ fn push_compound_arm(
 
 /// Makes the plan of a compound SELECT from its planned arms. Then plans its
 /// LIMIT, OFFSET and ORDER BY.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn finish_compound_select_plan(
-    left: Vec<(SelectPlan, ast::CompoundOperator)>,
+    mut left: Vec<(SelectPlan, ast::CompoundOperator)>,
     mut last: Box<SelectPlan>,
     order_by: Vec<ast::SortedColumn>,
     limit: Option<ast::Limit>,
@@ -515,6 +530,8 @@ fn finish_compound_select_plan(
             );
         }
     }
+    crate::translate::collate::cast_compound_columns(&mut left, &mut last, resolver)?;
+    let root = scope.root();
     // The rightmost arm evaluates the subqueries of the LIMIT and OFFSET of
     // the compound.
     let query = QueryBindContext::default();
@@ -534,7 +551,7 @@ fn finish_compound_select_plan(
         .map(|(plan, _)| plan)
         .chain(std::iter::once(&*last))
         .collect();
-    let order_by = resolve_compound_order_by(&order_by, &all_plans, resolver)?;
+    let order_by = resolve_compound_order_by(&order_by, &all_plans, &root, resolver)?;
 
     Ok(Plan::CompoundSelect {
         left,
@@ -545,7 +562,7 @@ fn finish_compound_select_plan(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
 fn prepare_one_select_plan(
     select: ast::OneSelect,
@@ -630,7 +647,7 @@ struct SelectHead {
 /// nested FROM subqueries. This function is not inlined, so that its values
 /// are not in that frame while the nested subqueries are planned. The head is
 /// in a [Box] for the same reason.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 #[inline(never)]
 fn prepare_select_head(
     columns: Vec<ResultColumn>,
@@ -765,7 +782,7 @@ fn finish_select_plan(
     {
         trace_stack!("bind_windows");
         for window_def in window_clause.iter() {
-            let name = normalize_ident(window_def.name.as_str());
+            let name = normalize_ident(resolver.schema().ident_rules(), window_def.name.as_str());
             let mut partition_by: Vec<_> = window_def
                 .window
                 .partition_by
@@ -793,7 +810,7 @@ fn finish_select_plan(
             //   not an error.
             if let Some(base) = &window_def.window.base {
                 if !named_windows.is_empty() {
-                    let base_name = normalize_ident(base.as_str());
+                    let base_name = normalize_ident(resolver.schema().ident_rules(), base.as_str());
                     let Some(base_def) = named_windows.iter().rfind(|d| d.name == base_name) else {
                         crate::bail_parse_error!("no such window: {}", base_name);
                     };
@@ -843,6 +860,7 @@ fn finish_select_plan(
         // is dropped: it reports no error and computes no aggregate. The
         // first call that uses a window binds it (bind_named_window).
         let mut used_names = used_window_names(
+            program.ident_rules(),
             columns
                 .iter()
                 .filter_map(|column| match column {
@@ -893,15 +911,15 @@ fn finish_select_plan(
                     )?;
                     let contains_aggregates =
                         first_aggregate_without_over_clause(&expr, resolver)?.is_some();
-                    let (alias, implicit_column_name, written_name) = match &maybe_alias {
+                    let (alias, implicit_column_name, written_name) = match maybe_alias {
                         Some(ast::As::As(name)) | Some(ast::As::Elided(name)) => {
-                            (Some(name.as_str().to_string()), None, None)
+                            (Some(name.into_string()), None, None)
                         }
                         Some(ast::As::ImplicitColumnName(name)) => {
-                            (None, Some(name.as_str().to_string()), written_name)
+                            (None, Some(name.into_string()), written_name)
                         }
                         Some(ast::As::ReplacedColumnName(name)) => {
-                            (None, None, Some(name.as_str().to_string()))
+                            (None, None, Some(name.into_string()))
                         }
                         None => (None, None, written_name),
                     };
@@ -911,7 +929,7 @@ fn finish_select_plan(
                         written_name,
                         expr: *expr,
                         contains_aggregates,
-                        values_condition_type: None,
+                        values_type: None,
                     });
                 }
             }
@@ -957,14 +975,10 @@ fn finish_select_plan(
             program,
             connection,
         )?;
-        let (where_aliases, enclosing_queries) =
-            clause_visibility(resolver, ClauseKind::Where, false, &plan.result_columns);
-        assert!(
-            enclosing_queries,
-            "WHERE is bound with the enclosing queries"
-        );
+        let names = clause_visibility(resolver, ClauseKind::Where, false, &plan.result_columns);
         let where_scope = BindScope {
-            aliases: where_aliases,
+            aliases: names.aliases,
+            hides_enclosing_queries: names.hides_enclosing_queries,
             ..where_scope
         };
         parse_where(
@@ -995,7 +1009,7 @@ fn finish_select_plan(
             let mut predicates = vec![];
             break_predicate_at_and_boundaries(*having, &mut predicates);
             for expr in predicates.iter_mut() {
-                let (aliases, enclosing_queries) = clause_visibility(
+                let names = clause_visibility(
                     resolver,
                     ClauseKind::Having,
                     bare_name(expr).is_some(),
@@ -1008,8 +1022,8 @@ fn finish_select_plan(
                         clause: SubqueryOrigin::SelectHaving,
                         allows_aggregates,
                         computes_aggregates: true,
-                        aliases,
-                        hides_enclosing_queries: !enclosing_queries,
+                        aliases: names.aliases,
+                        hides_enclosing_queries: names.hides_enclosing_queries,
                         ..*scope
                     },
                     resolver,
@@ -1057,7 +1071,7 @@ fn finish_select_plan(
                         );
                     }
                 } else {
-                    let (aliases, enclosing_queries) = clause_visibility(
+                    let names = clause_visibility(
                         resolver,
                         ClauseKind::GroupBy,
                         bare_name(expr).is_some(),
@@ -1068,8 +1082,8 @@ fn finish_select_plan(
                         Some(&mut plan.table_references),
                         &BindScope {
                             clause: SubqueryOrigin::SelectGroupBy,
-                            aliases,
-                            hides_enclosing_queries: !enclosing_queries,
+                            aliases: names.aliases,
+                            hides_enclosing_queries: names.hides_enclosing_queries,
                             ..*scope
                         },
                         resolver,
@@ -1336,22 +1350,30 @@ fn finish_select_plan(
     if let Some(error) = order_by_error {
         *codegen_error.borrow_mut() = Some(error);
     }
-    let read = crate::translate::optimizer::collect_subquery_ids_from_exprs(
-        plan.result_columns
-            .iter()
-            .map(|column| &column.expr)
-            .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
-            .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
-            .chain(windows.iter().flat_map(|window| {
-                window
-                    .partition_by
-                    .iter()
-                    .chain(window.order_by.iter().map(|(expr, _, _)| expr))
-            })),
-    )?;
-    plan.non_from_clause_subqueries.retain(|subquery| {
-        subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
-    });
+    // Only an ORDER BY subquery can be removed, so the walk is necessary only
+    // when there is one.
+    if plan
+        .non_from_clause_subqueries
+        .iter()
+        .any(|subquery| subquery.origin == SubqueryOrigin::SelectOrderBy)
+    {
+        let read = crate::translate::optimizer::collect_subquery_ids_from_exprs(
+            plan.result_columns
+                .iter()
+                .map(|column| &column.expr)
+                .chain(plan.order_by.iter().map(|(expr, _, _)| expr.as_ref()))
+                .chain(plan.aggregates.iter().flat_map(|agg| agg.input_exprs()))
+                .chain(windows.iter().flat_map(|window| {
+                    window
+                        .partition_by
+                        .iter()
+                        .chain(window.order_by.iter().map(|(expr, _, _)| expr))
+                })),
+        )?;
+        plan.non_from_clause_subqueries.retain(|subquery| {
+            subquery.origin != SubqueryOrigin::SelectOrderBy || read.get(subquery.internal_id)
+        });
+    }
     let distinct_on_key_count = distinct_on_expr_count.min(plan.order_by.len());
     if distinct_on_key_count > 0 {
         check_distinct_on_can_run_after_the_sort(&plan, distinct_on_key_count, resolver)?;
@@ -1477,7 +1499,12 @@ fn finish_select_plan(
 // as 0. Turso does not fold LIMIT, so only the literal 0 counts. Constant
 // folding in the planner would replace this check.
 fn limit_is_not_positive_constant(limit: &Expr, resolver: &Resolver<'_>) -> bool {
-    if let Expr::Literal(ast::Literal::Numeric(value)) = limit {
+    if let Expr::Literal(ast::Literal::Numeric(value))
+    | Expr::TypedConst {
+        value: ast::Literal::Numeric(value),
+        ..
+    } = limit
+    {
         return value.parse::<i64>().is_ok_and(|value| value <= 0);
     }
     !limit.is_constant(resolver)
@@ -1485,7 +1512,10 @@ fn limit_is_not_positive_constant(limit: &Expr, resolver: &Resolver<'_>) -> bool
 
 /// The names of the named windows that the window calls in `exprs` use,
 /// directly or as the base of an inline window.
-fn used_window_names<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Result<HashSet<String>> {
+fn used_window_names<'a>(
+    rules: &dyn crate::schema::ident::IdentRules,
+    exprs: impl Iterator<Item = &'a Expr>,
+) -> Result<HashSet<String>> {
     let mut names = HashSet::default();
     for expr in exprs {
         walk_expr(expr, &mut |expr: &Expr| -> Result<WalkControl> {
@@ -1499,7 +1529,7 @@ fn used_window_names<'a>(exprs: impl Iterator<Item = &'a Expr>) -> Result<HashSe
                 Some(ast::Over::Window(window)) => window.base.as_ref(),
                 None => None,
             };
-            names.extend(name.map(|name| normalize_ident(name.as_str())));
+            names.extend(name.map(|name| normalize_ident(rules, name.as_str())));
             Ok(WalkControl::Continue)
         })?;
     }
@@ -1544,7 +1574,8 @@ fn keep_only_window_calls(
 
 /// Plans a VALUES clause. This function is not inlined, so that its large
 /// values are not in the stack frame of [prepare_one_select_plan].
-#[allow(clippy::too_many_arguments, clippy::vec_box)]
+#[expect(clippy::too_many_arguments)]
+#[allow(clippy::vec_box)]
 #[inline(never)]
 fn prepare_values_plan(
     mut values: Vec<Vec<Box<ast::Expr>>>,
@@ -1577,7 +1608,7 @@ fn prepare_values_plan(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
         });
     }
 
@@ -1597,6 +1628,7 @@ fn prepare_values_plan(
     // The values of a column are one result, so they have one type.
     // An INSERT converts each row to its target column, so its rows may differ in type.
     if !is_insert_source {
+        crate::translate::collate::cast_values_columns(&mut values, &table_references, resolver)?;
         let context =
             crate::translate::expr_context::ExprContext::new(Some(&table_references), resolver);
         for column in 0..len {
@@ -1635,19 +1667,17 @@ fn prepare_values_plan(
 
     validate_expr_correct_column_counts(&plan)?;
     if !is_insert_source {
-        set_values_condition_types(&mut plan, resolver);
+        set_values_types(&mut plan, resolver);
     }
 
     Ok(Box::new(plan))
 }
 
-fn set_values_condition_types(plan: &mut SelectPlan, resolver: &Resolver) {
-    if resolver.schema().type_of_conditions().is_none() {
-        return;
-    }
+fn set_values_types(plan: &mut SelectPlan, resolver: &Resolver) {
     for column in 0..plan.result_columns.len() {
         let ty = select_column_type(plan, column, resolver);
-        plan.result_columns[column].values_condition_type = ty.is_condition().then_some(ty);
+        let is_condition = resolver.schema().type_of_conditions().is_some() && ty.is_condition();
+        plan.result_columns[column].values_type = (is_condition || ty.is_array()).then_some(ty);
     }
 }
 
@@ -1675,8 +1705,13 @@ pub(crate) fn aggregate_call_name<'a>(expr: &'a ast::Expr, resolver: &Resolver) 
             distinctness: _distinctness,
             order_by: _order_by,
             within_group,
+            schema_expr: _schema_expr,
         } => (name, args.len(), filter_over, within_group.as_slice()),
-        ast::Expr::FunctionCallStar { name, filter_over } => (name, 0, filter_over, &[][..]),
+        ast::Expr::FunctionCallStar {
+            name,
+            filter_over,
+            schema_expr: _schema_expr,
+        } => (name, 0, filter_over, &[][..]),
         _ => return None,
     };
     if filter_over.over_clause.is_some() {
@@ -1780,16 +1815,12 @@ fn bind_sort_term(
         return Ok(());
     }
     check_sort_name_is_one_output_column(expr, clause, plan, resolver)?;
-    let is_name = match resolver.catalog.dialect.sort_term_matching() {
-        SortTermMatching::Sqlite => bare_name(skip_parens_and_collate(expr)).is_some(),
-        SortTermMatching::Sql92 => bare_name(expr).is_some(),
-    };
-    let (aliases, enclosing_queries) =
-        clause_visibility(resolver, ClauseKind::OrderBy, is_name, &plan.result_columns);
+    let is_name = sort_term_is_name(expr, resolver);
+    let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &plan.result_columns);
     let scope = BindScope {
-        aliases,
+        aliases: names.aliases,
         aliases_before_columns: is_name,
-        hides_enclosing_queries: !enclosing_queries,
+        hides_enclosing_queries: names.hides_enclosing_queries,
         ..*scope
     };
     bind_names_and_subqueries(
@@ -1802,22 +1833,45 @@ fn bind_sort_term(
     )
 }
 
-/// Returns the result aliases that a term of `clause` can name, and whether
-/// the term can name the enclosing queries. `is_name` is true when the term
-/// is only a name.
+/// Whether an ORDER BY or DISTINCT ON term is only a name, so that it names a
+/// result alias before a column. See [ResultAliases] for COLLATE.
+pub(crate) fn sort_term_is_name(expr: &ast::Expr, resolver: &Resolver) -> bool {
+    let dialect = &resolver.catalog.dialect;
+    match dialect.clause_scope(ClauseKind::OrderBy).result_aliases {
+        ResultAliases::WholeTerm => bare_name(expr).is_some(),
+        ResultAliases::None | ResultAliases::AnyName => {
+            bare_name(skip_parens_and_collate(expr)).is_some()
+        }
+    }
+}
+
+/// The names that a term of a clause can read besides the FROM clause, as
+/// [BindScope] fields.
+pub(crate) struct ClauseNames<'a> {
+    /// The result columns whose aliases the term can name.
+    pub aliases: &'a [ResultSetColumn],
+    /// The term cannot name the enclosing queries.
+    pub hides_enclosing_queries: bool,
+}
+
+/// Returns the names that a term of `clause` can read besides the FROM
+/// clause. `is_name` is true when the term is only a name.
 pub(crate) fn clause_visibility<'a>(
     resolver: &Resolver,
     clause: ClauseKind,
     is_name: bool,
     result_columns: &'a [ResultSetColumn],
-) -> (&'a [ResultSetColumn], bool) {
+) -> ClauseNames<'a> {
     let visibility = resolver.catalog.dialect.clause_scope(clause);
     let aliases = match visibility.result_aliases {
         ResultAliases::None => &[][..],
         ResultAliases::WholeTerm if !is_name => &[],
         ResultAliases::WholeTerm | ResultAliases::AnyName => result_columns,
     };
-    (aliases, visibility.enclosing_queries)
+    ClauseNames {
+        aliases,
+        hides_enclosing_queries: !visibility.enclosing_queries,
+    }
 }
 
 /// Asserts that the clauses of a SELECT core have no name or subquery left to
@@ -1940,7 +1994,7 @@ fn check_distinct_on_can_run_after_the_sort(
     resolver: &Resolver,
 ) -> Result<()> {
     for result_column in plan.result_columns.iter() {
-        if expr_contains_function_that_changes_within_statement(&result_column.expr, resolver)? {
+        if expr_is_volatile(&result_column.expr, resolver)? {
             crate::bail_parse_error!(
                 "SELECT DISTINCT ON with a volatile function in the select list is not supported"
             );
@@ -1997,7 +2051,8 @@ fn check_order_by_of_distinct_is_in_select_list(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
-    if resolver.catalog.dialect.sort_term_matching() == SortTermMatching::Sqlite {
+    let dialect = &resolver.catalog.dialect;
+    if !dialect.distinct_order_by_must_be_result_column() {
         return Ok(());
     }
     let is_in_select_list = |expr: &ast::Expr| {
@@ -2019,13 +2074,15 @@ fn check_sort_name_is_one_output_column(
     plan: &SelectPlan,
     resolver: &Resolver,
 ) -> Result<()> {
-    if resolver.catalog.dialect.sort_term_matching() == SortTermMatching::Sqlite {
+    let dialect = &resolver.catalog.dialect;
+    let aliases = dialect.clause_scope(ClauseKind::OrderBy).result_aliases;
+    if aliases != ResultAliases::WholeTerm {
         return Ok(());
     }
     let Some(name) = bare_name(expr) else {
         return Ok(());
     };
-    let name = normalize_ident(name.as_str());
+    let name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
     let mut columns_with_name = plan
         .result_columns
         .iter()
@@ -2121,9 +2178,11 @@ fn replace_column_number_with_copy_of_column_expr(
 }
 
 /// Resolves a compound SELECT ORDER BY term to a 0-based result column index.
+/// `root` is the root scope of the query, which a term binds in.
 fn resolve_compound_order_by_expr(
     expr: &ast::Expr,
     all_plans: &[&SelectPlan],
+    root: &BindScope,
     resolver: &Resolver,
     term_number: usize,
 ) -> Result<(usize, Option<CollationSeq>)> {
@@ -2134,7 +2193,7 @@ fn resolve_compound_order_by_expr(
         // column's own collation when the compound result is sorted.
         ast::Expr::Collate(inner, collation_name) => {
             let (col_idx, _) =
-                resolve_compound_order_by_expr(inner, all_plans, resolver, term_number)?;
+                resolve_compound_order_by_expr(inner, all_plans, root, resolver, term_number)?;
             let collation = compound_order_by_collation(
                 all_plans,
                 col_idx,
@@ -2163,17 +2222,19 @@ fn resolve_compound_order_by_expr(
 
     for plan in all_plans {
         if let ast::Expr::Id(name) = expr {
-            let normalized_name = normalize_ident(name.as_str());
+            let normalized_name = normalize_ident(resolver.schema().ident_rules(), name.as_str());
             for (index, result_column) in plan.result_columns.iter().enumerate() {
                 if let Some(alias) = &result_column.alias {
-                    if normalize_ident(alias) == normalized_name {
+                    if normalize_ident(resolver.schema().ident_rules(), alias) == normalized_name {
                         return Ok((index, None));
                     }
                 }
             }
             for (index, result_column) in plan.result_columns.iter().enumerate() {
                 if let Some(column_name) = result_column.name(&plan.table_references) {
-                    if normalize_ident(column_name) == normalized_name {
+                    if normalize_ident(resolver.schema().ident_rules(), column_name)
+                        == normalized_name
+                    {
                         return Ok((index, None));
                     }
                 }
@@ -2191,13 +2252,8 @@ fn resolve_compound_order_by_expr(
         // term matches no column when no arm matches.
         let mut bound_expr = expr.clone();
         let mut table_references = plan.table_references.clone();
-        if bind_and_rewrite_expr(
-            &mut bound_expr,
-            Some(&mut table_references),
-            &BindScope::default(),
-            resolver,
-        )
-        .is_err()
+        if bind_and_rewrite_expr(&mut bound_expr, Some(&mut table_references), root, resolver)
+            .is_err()
         {
             continue;
         }
@@ -2219,6 +2275,7 @@ fn resolve_compound_order_by_expr(
 fn resolve_compound_order_by(
     order_by: &[ast::SortedColumn],
     plans: &[&SelectPlan],
+    root: &BindScope,
     resolver: &Resolver,
 ) -> Result<Option<Vec<super::plan::CompoundOrderByKey>>> {
     if order_by.is_empty() {
@@ -2229,7 +2286,7 @@ fn resolve_compound_order_by(
         .enumerate()
         .map(|(index, term)| {
             let (column, collation) =
-                resolve_compound_order_by_expr(&term.expr, plans, resolver, index + 1)?;
+                resolve_compound_order_by_expr(&term.expr, plans, root, resolver, index + 1)?;
             Ok((
                 column,
                 term.order.unwrap_or(ast::SortOrder::Asc),
@@ -2245,6 +2302,7 @@ pub(crate) fn resolve_recursive_cte_queue_order(
     order_by: &[ast::SortedColumn],
     initial_query: &Plan,
     recursive_query: &Plan,
+    root: &BindScope,
     resolver: &Resolver,
 ) -> Result<Option<Vec<super::plan::CompoundOrderByKey>>> {
     fn collect_selects<'a>(plan: &'a Plan, out: &mut Vec<&'a SelectPlan>) {
@@ -2265,7 +2323,7 @@ pub(crate) fn resolve_recursive_cte_queue_order(
     let mut plans = Vec::new();
     collect_selects(initial_query, &mut plans);
     collect_selects(recursive_query, &mut plans);
-    resolve_compound_order_by(order_by, &plans, resolver)
+    resolve_compound_order_by(order_by, &plans, root, resolver)
 }
 
 fn ordinal(n: usize) -> String {
@@ -2378,11 +2436,39 @@ fn estimate_num_instructions_for_simple_select(select: &SelectPlan) -> usize {
         })
         .sum();
 
-    let group_by_instructions = select.group_by.is_some() as usize * 10;
-    let order_by_instructions = !select.order_by.is_empty() as usize * 10;
+    let group_by_instructions = select
+        .group_by
+        .as_ref()
+        .map_or(0, |group_by| 10 + 3 * group_by.exprs.len());
+    let order_by_instructions = if select.order_by.is_empty() {
+        0
+    } else {
+        10 + 3 * select.order_by.len()
+    };
     let condition_instructions = select.where_clause.len() * 3;
+    // Each result column computes its value, and each aggregate has its
+    // arguments, its step and its final value.
+    let result_column_instructions = 3 * select.result_columns.len();
+    let aggregate_instructions = 5 * select.aggregates.len();
+    // The subqueries outside the FROM clause are coded in the same program.
+    let subquery_instructions: usize = select
+        .non_from_clause_subqueries
+        .iter()
+        .map(|subquery| match &subquery.state {
+            SubqueryState::Unevaluated { plan: Some(plan) } => {
+                10 + estimate_num_instructions_for_plan(plan)
+            }
+            _ => 0,
+        })
+        .sum();
 
-    20 + table_instructions + group_by_instructions + order_by_instructions + condition_instructions
+    20 + table_instructions
+        + group_by_instructions
+        + order_by_instructions
+        + condition_instructions
+        + result_column_instructions
+        + aggregate_instructions
+        + subquery_instructions
 }
 
 /// Estimates jump labels needed to emit a query plan.

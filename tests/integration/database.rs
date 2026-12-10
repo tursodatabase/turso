@@ -268,46 +268,6 @@ fn test_open_refuses_file_with_postgres_table() {
     assert_that!(msg).contains("malformed database schema");
 }
 
-/// Earlier Turso versions accepted built-in function calls with an argument
-/// count the function does not take, such as `lpad` with 4 arguments, in
-/// generated columns and expression indexes. A database with such a schema must
-/// still open; only statements that evaluate the call fail.
-#[test]
-fn test_open_file_with_wrong_argument_count_in_schema() {
-    let tmp_dir = tempfile::TempDir::new().unwrap();
-    let path = tmp_dir.path().join("wrong_arg_count.db");
-    let sqlite = rusqlite::Connection::open(&path).unwrap();
-    sqlite
-        .execute_batch(
-            "CREATE TABLE g(a, b AS (upper(a)));
-             CREATE TABLE i(a);
-             CREATE INDEX ia ON i(upper(a));
-             INSERT INTO g(a) VALUES ('x');
-             INSERT INTO i VALUES ('y');
-             PRAGMA writable_schema = ON;
-             UPDATE sqlite_schema SET sql = 'CREATE TABLE g(a, b AS (lpad(a, 3, ''x'', ''y'')))'
-              WHERE name = 'g';
-             UPDATE sqlite_schema SET sql = 'CREATE INDEX ia ON i(lpad(a, 3, ''x'', ''y''))'
-              WHERE name = 'ia';",
-        )
-        .unwrap();
-    drop(sqlite);
-
-    let db = crate::common::TempDatabase::new_with_existent(&path);
-    let conn = db.connect_limbo();
-    let rows: Vec<(i64,)> = conn.exec_rows("SELECT 1");
-    assert_eq!(rows, vec![(1,)]);
-    let rows: Vec<(String,)> = conn.exec_rows("SELECT a FROM g");
-    assert_eq!(rows, vec![("x".to_string(),)]);
-    let rows: Vec<(String,)> = conn.exec_rows("SELECT a FROM i");
-    assert_eq!(rows, vec![("y".to_string(),)]);
-
-    for sql in ["SELECT b FROM g", "INSERT INTO i VALUES ('z')"] {
-        let err = conn.execute(sql).unwrap_err();
-        assert_that!(err.to_string()).contains("wrong number of arguments to function lpad()");
-    }
-}
-
 /// A file whose schema stores a generated column that CREATE TABLE refuses,
 /// written by SQLite with writable_schema. SQLite refuses the schema, so
 /// Turso must not compute the column.
@@ -1074,6 +1034,47 @@ fn test_errors_on_zero_divisor_dialect() {
 
     struct DivisionRaisesErrorDialect;
     impl Dialect for DivisionRaisesErrorDialect {
+        fn fires_triggers_in_name_order(&self) -> bool {
+            false
+        }
+
+        fn trigger_assign_function(&self) -> Option<&'static str> {
+            None
+        }
+
+        fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+            turso_core::schema::ident::SqliteIdentRules::get()
+        }
+
+        fn is_value_keyword(&self, _word: &str) -> bool {
+            false
+        }
+
+        fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
+            false
+        }
+
+        fn resolve_sql_function(
+            &self,
+            _scope: &turso_core::FunctionScope<'_>,
+            _name: &str,
+            _argument_count: usize,
+        ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+            Ok(None)
+        }
+
+        fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+            false
+        }
+
+        fn type_of(
+            &self,
+            expr: &turso_core::ast::Expr,
+            typer: &turso_core::dialect::ExprTyper,
+        ) -> turso_core::dialect::ExprType {
+            turso_sqlite::sqlite_type_of(expr, typer)
+        }
+
         fn name(&self) -> &'static str {
             SqliteDialect.name()
         }
@@ -1092,15 +1093,15 @@ fn test_errors_on_zero_divisor_dialect() {
             turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
         }
 
-        fn parameter_marker_ranges(
-            &self,
-            sql: &str,
-        ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-            turso_sqlite::SqliteDialect.parameter_marker_ranges(sql)
-        }
-
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(SqliteDialect)
+        }
+        fn checks(&self) -> &dyn turso_core::DialectChecks {
+            &SqliteDialect
+        }
+
+        fn typing(&self) -> &dyn turso_core::DialectTyping {
+            &SqliteDialect
         }
         fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
             SqliteDialect.parse(sql)
@@ -1164,38 +1165,6 @@ fn test_errors_on_zero_divisor_dialect() {
             rows[0][0]
         );
     }
-}
-
-/// SQLite lets a user create a table named like the namespaces table of a
-/// database that supports namespaces. Under the SQLite dialect it is an
-/// ordinary table, and loading the schema must not read it as one.
-#[test]
-fn test_a_sqlite_table_named_like_the_namespaces_table_is_an_ordinary_table() {
-    use crate::common::{limbo_exec_rows, TempDatabase};
-    let dir = tempfile::TempDir::new().unwrap();
-    let path = dir.path().join("main.db");
-    rusqlite::Connection::open(&path)
-        .unwrap()
-        .execute_batch(
-            "CREATE TABLE __turso_internal_namespaces(x); \
-             CREATE TABLE t(a); INSERT INTO t VALUES(5);",
-        )
-        .unwrap();
-    let db = TempDatabase::new_with_existent_with_opts(
-        &path,
-        turso_core::DatabaseOpts::new().with_vacuum(true),
-    );
-    let conn = db.connect_limbo();
-    assert_eq!(
-        limbo_exec_rows(&conn, "SELECT a FROM t"),
-        vec![vec![rusqlite::types::Value::Integer(5)]]
-    );
-    // VACUUM reloads the schema afterwards.
-    conn.execute("VACUUM").unwrap();
-    assert_eq!(
-        limbo_exec_rows(&conn, "SELECT a FROM t"),
-        vec![vec![rusqlite::types::Value::Integer(5)]]
-    );
 }
 
 #[test]

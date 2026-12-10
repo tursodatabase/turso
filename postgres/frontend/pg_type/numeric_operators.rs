@@ -39,6 +39,14 @@ pub(crate) fn numeric_function_name(name: &str) -> Option<String> {
     (known || name == "mod").then(|| format!("pg_numeric_{name}"))
 }
 
+/// Whether the function of the frontend that runs `name` on a numeric takes
+/// `arg_count` arguments.
+pub(crate) fn numeric_function_takes(name: &str, arg_count: usize) -> bool {
+    ROUNDING_FUNCTIONS
+        .iter()
+        .any(|(known, function)| *known == name && rounding_arity(*function).accepts(arg_count))
+}
+
 pub(crate) const NUMERIC_SUM: &str = "pg_numeric_sum";
 pub(crate) const NUMERIC_AVG: &str = "pg_numeric_avg";
 
@@ -103,10 +111,7 @@ impl Aggregate for NumericTotal {
 
 pub(crate) fn register_numeric_operator_functions(options: OpenOptions) -> OpenOptions {
     let rounding = ROUNDING_FUNCTIONS.into_iter().map(|(name, function)| {
-        let arity = match function {
-            NumericFunction::Truncate | NumericFunction::Round => FunctionArity::OneOf(&[1, 2]),
-            _ => FunctionArity::Exact(1),
-        };
+        let arity = rounding_arity(function);
         let step: Step<Value> = Arc::new(move |args| match args {
             [value] => numeric_function(function, value.get_value(), None),
             [value, scale] => {
@@ -138,4 +143,11 @@ pub(crate) fn register_numeric_operator_functions(options: OpenOptions) -> OpenO
         options = options.extension_function(function);
     }
     options
+}
+
+fn rounding_arity(function: NumericFunction) -> FunctionArity {
+    match function {
+        NumericFunction::Truncate | NumericFunction::Round => FunctionArity::OneOf(&[1, 2]),
+        _ => FunctionArity::Exact(1),
+    }
 }

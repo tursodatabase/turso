@@ -4,7 +4,7 @@ use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use crate::functions::parse_pg_bool;
 use turso_core::ast;
-use turso_core::types::{Conversion, Representation, StorageClass, TextInput, TextOutput, Type};
+use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION};
 
@@ -39,37 +39,25 @@ impl Type for Boolean {
     }
 
     fn output(&self) -> Option<TextOutput> {
-        Some(bool_output)
+        Some(TextOutput::from_fn(bool_output))
     }
 
     fn encode(&self) -> Option<Conversion> {
         Some(Conversion::Function(bool_encode))
     }
 
-    fn representation(&self) -> Representation {
-        Representation::Encoded
-    }
-
     fn cast(&self) -> Option<Conversion> {
         Some(Conversion::Function(bool_cast))
-    }
-
-    /// `OPERATOR '<'`: false sorts before true, as 0 sorts before 1.
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Integer)
     }
 
     /// FIXME(pg-catalog): This hand-codes two things. One is `oprresult` of the comparison and pattern operators, which pg_operator now lists for some types only: the engine asks for the type of a condition with a schema in hand, not with the operator and its operand types, and a comparison of types without rows (arrays, jsonb, a subquery, a catalog column) would have no type. The other is the type of AND, OR, NOT, the IS tests, IN, BETWEEN and EXISTS, which are not operators: PostgreSQL's parser gives them the type boolean itself. A result type in the operator the dialect chooses, for every type, replaces the first.
     /// A comparison is a boolean in PostgreSQL.
     fn is_type_of_conditions(&self) -> bool {
         true
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -137,8 +125,6 @@ mod tests {
 
     #[test]
     fn boolean_computes_with_its_stored_value() {
-        assert_eq!(Boolean.representation(), Representation::Encoded);
-        assert!(Boolean.decode().is_none());
         assert!(Boolean.output().is_some());
     }
 }

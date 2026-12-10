@@ -1,5 +1,6 @@
 use crate::alloc::TursoVecExt;
 use crate::ast;
+use crate::translate::expr::expr_type::{type_of, TypeEnv};
 use crate::translate::expr_context::ExprContext;
 
 use crate::{
@@ -658,271 +659,137 @@ pub fn translate_aggregation_step(
 ) -> Result<usize> {
     let num_args = agg_arg_source.num_args();
     let func = agg_arg_source.agg_func();
-    let dest = match func {
-        AggFunc::Avg => {
-            if num_args != 1 {
-                crate::bail_parse_error!("avg bad number of arguments");
-            }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Avg),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+    let arg = |program: &mut ProgramBuilder, arg_idx: usize| {
+        agg_arg_source.translate(program, referenced_tables, resolver, arg_idx)
+    };
+    // The register of the one argument of the aggregate `name`, after the
+    // jump that skips a value a DISTINCT aggregate has already seen.
+    let distinct_single_arg = |program: &mut ProgramBuilder, name: &str| -> Result<usize> {
+        if num_args != 1 {
+            crate::bail_parse_error!("{name} bad number of arguments");
         }
+        let expr_reg = arg(program, 0)?;
+        handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
+        Ok(expr_reg)
+    };
+    // The step of `func` for the value in `col`. The arms below set the
+    // fields that are different for their aggregate.
+    let step = |col: usize| AggStepData {
+        acc_reg: target_register,
+        col,
+        delimiter: 0,
+        func: AccumulatorFunc::Agg(func.clone()),
+        collation: CollationSeq::BINARY,
+        minmax_keeps_best_reg: None,
+    };
+    let data = match func {
+        AggFunc::Avg => step(distinct_single_arg(program, "avg")?),
         AggFunc::Count0 => {
             let expr = ast::Expr::Literal(ast::Literal::Numeric("1".to_string()));
             let expr_reg = translate_const_arg(program, referenced_tables, resolver, &expr)?;
             handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Count0),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            step(expr_reg)
         }
-        AggFunc::Count => {
-            if num_args != 1 {
-                crate::bail_parse_error!("count bad number of arguments");
-            }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Count),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
-        }
+        AggFunc::Count => step(distinct_single_arg(program, "count")?),
         AggFunc::GroupConcat => {
             if num_args != 1 && num_args != 2 {
                 crate::bail_parse_error!("group_concat bad number of arguments");
             }
 
-            let delimiter_reg = if num_args == 2 {
-                agg_arg_source.translate(program, referenced_tables, resolver, 1)?
+            let delimiter = if num_args == 2 {
+                arg(program, 1)?
             } else {
                 let delimiter_expr =
                     ast::Expr::Literal(ast::Literal::String(String::from("\",\"")));
                 translate_const_arg(program, referenced_tables, resolver, &delimiter_expr)?
             };
 
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
+            let expr_reg = arg(program, 0)?;
             handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: delimiter_reg,
-                    func: AccumulatorFunc::Agg(AggFunc::GroupConcat),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-
-            target_register
-        }
-        AggFunc::Max => {
-            if num_args != 1 {
-                crate::bail_parse_error!("max bad number of arguments");
+            AggStepData {
+                delimiter,
+                ..step(expr_reg)
             }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            let expr = &agg_arg_source.arg_at(0);
-            let arg_collation =
-                ExprContext::new(Some(referenced_tables), resolver).expr_collation(expr)?;
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Max),
-                    collation: arg_collation,
-                    minmax_keeps_best_reg,
-                }),
-            });
-            target_register
         }
-        AggFunc::Min => {
-            if num_args != 1 {
-                crate::bail_parse_error!("min bad number of arguments");
+        AggFunc::Max | AggFunc::Min => {
+            let name = if matches!(func, AggFunc::Max) {
+                "max"
+            } else {
+                "min"
+            };
+            let expr_reg = distinct_single_arg(program, name)?;
+            let collation = ExprContext::new(Some(referenced_tables), resolver)
+                .expr_collation(agg_arg_source.arg_at(0))?;
+            AggStepData {
+                collation,
+                minmax_keeps_best_reg,
+                ..step(expr_reg)
             }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            let expr = &agg_arg_source.arg_at(0);
-            let arg_collation =
-                ExprContext::new(Some(referenced_tables), resolver).expr_collation(expr)?;
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Min),
-                    collation: arg_collation,
-                    minmax_keeps_best_reg,
-                }),
-            });
-            target_register
         }
         #[cfg(feature = "json")]
         AggFunc::JsonGroupObject | AggFunc::JsonbGroupObject => {
             if num_args != 2 {
                 crate::bail_parse_error!("max bad number of arguments");
             }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
+            let expr_reg = arg(program, 0)?;
             handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            let value_reg = agg_arg_source.translate(program, referenced_tables, resolver, 1)?;
-
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: value_reg,
-                    func: AccumulatorFunc::Agg(AggFunc::JsonGroupObject),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            let value_reg = arg(program, 1)?;
+            AggStepData {
+                delimiter: value_reg,
+                func: AccumulatorFunc::Agg(AggFunc::JsonGroupObject),
+                ..step(expr_reg)
+            }
         }
         #[cfg(feature = "json")]
-        AggFunc::JsonGroupArray | AggFunc::JsonbGroupArray => {
-            if num_args != 1 {
-                crate::bail_parse_error!("max bad number of arguments");
-            }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::JsonGroupArray),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
-        }
+        AggFunc::JsonGroupArray | AggFunc::JsonbGroupArray => AggStepData {
+            func: AccumulatorFunc::Agg(AggFunc::JsonGroupArray),
+            ..step(distinct_single_arg(program, "max")?)
+        },
         AggFunc::StringAgg => {
             if num_args != 2 {
                 crate::bail_parse_error!("string_agg bad number of arguments");
             }
-
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            let delimiter_reg =
-                agg_arg_source.translate(program, referenced_tables, resolver, 1)?;
-
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: delimiter_reg,
-                    func: AccumulatorFunc::Agg(AggFunc::StringAgg),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-
-            target_register
-        }
-        AggFunc::Sum => {
-            if num_args != 1 {
-                crate::bail_parse_error!("sum bad number of arguments");
+            let expr_reg = arg(program, 0)?;
+            let delimiter = arg(program, 1)?;
+            AggStepData {
+                delimiter,
+                ..step(expr_reg)
             }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Sum),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
         }
-        AggFunc::Total => {
-            if num_args != 1 {
-                crate::bail_parse_error!("total bad number of arguments");
-            }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Total),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
-        }
+        AggFunc::Sum => step(distinct_single_arg(program, "sum")?),
+        AggFunc::Total => step(distinct_single_arg(program, "total")?),
         AggFunc::ArrayAgg => {
             resolver.require_custom_types("Array features")?;
-            if num_args != 1 {
-                crate::bail_parse_error!("array_agg bad number of arguments");
+            let elements_are_arrays = type_of(
+                agg_arg_source.arg_at(0),
+                &TypeEnv::new(Some(referenced_tables), resolver),
+            )
+            .is_array();
+            let col = distinct_single_arg(program, "array_agg")?;
+            let flag = ast::Expr::Literal(ast::Literal::Numeric(
+                u8::from(elements_are_arrays).to_string(),
+            ));
+            AggStepData {
+                delimiter: translate_const_arg(program, referenced_tables, resolver, &flag)?,
+                ..step(col)
             }
-            let expr_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
-            handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::ArrayAgg),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
         }
         AggFunc::Mode => {
             // Planner rewrites `mode() WITHIN GROUP (ORDER BY x)` to a single arg `[x]`.
             if num_args != 1 {
                 crate::bail_parse_error!("mode bad number of arguments");
             }
-            let value_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
+            let value_reg = arg(program, 0)?;
             // Activate the value's collation so finalize can sort text correctly.
-            let expr = &agg_arg_source.arg_at(0);
-            let arg_collation = ordered_set_collation(
+            let collation = ordered_set_collation(
                 func,
-                expr,
+                agg_arg_source.arg_at(0),
                 &ExprContext::new(Some(referenced_tables), resolver),
             )?;
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: value_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::Mode),
-                    collation: arg_collation,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            AggStepData {
+                collation,
+                ..step(value_reg)
+            }
         }
         AggFunc::PercentileCont | AggFunc::PercentileDisc => {
             // Planner rewrites `percentile_*(fraction) WITHIN GROUP (ORDER BY x)` to
@@ -932,29 +799,22 @@ pub fn translate_aggregation_step(
             if num_args != 2 {
                 crate::bail_parse_error!("percentile bad number of arguments");
             }
-            let value_reg = agg_arg_source.translate(program, referenced_tables, resolver, 0)?;
+            let value_reg = arg(program, 0)?;
             let fraction_reg =
                 fraction_reg.expect("percentile fraction register must be set by InitLoop::emit");
-            let expr = &agg_arg_source.arg_at(0);
-            let arg_collation = ordered_set_collation(
+            let collation = ordered_set_collation(
                 func,
-                expr,
+                agg_arg_source.arg_at(0),
                 &ExprContext::new(Some(referenced_tables), resolver),
             )?;
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: value_reg,
-                    delimiter: fraction_reg,
-                    func: AccumulatorFunc::Agg(func.clone()),
-                    collation: arg_collation,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            AggStepData {
+                delimiter: fraction_reg,
+                collation,
+                ..step(value_reg)
+            }
         }
-        AggFunc::External(ref func) => {
-            let registered_argc = func.agg_args().map_err(|_| {
+        AggFunc::External(external) => {
+            let registered_argc = external.agg_args().map_err(|_| {
                 LimboError::ExtensionError(
                     "External aggregate function called with wrong number of arguments".to_string(),
                 )
@@ -989,24 +849,20 @@ pub fn translate_aggregation_step(
             if argc == 1 {
                 handle_distinct(program, agg_arg_source.distinctness(), expr_reg);
             }
-            program.emit_insn(Insn::AggStep {
-                data: Box::new(AggStepData {
-                    acc_reg: target_register,
-                    col: expr_reg,
-                    delimiter: 0,
-                    func: AccumulatorFunc::Agg(AggFunc::External(if registered_argc < 0 {
-                        Arc::new(func.with_aggregate_arg_count(num_args))
-                    } else {
-                        func.clone()
-                    })),
-                    collation: CollationSeq::BINARY,
-                    minmax_keeps_best_reg: None,
-                }),
-            });
-            target_register
+            AggStepData {
+                func: AccumulatorFunc::Agg(AggFunc::External(if registered_argc < 0 {
+                    Arc::new(external.with_aggregate_arg_count(num_args))
+                } else {
+                    external.clone()
+                })),
+                ..step(expr_reg)
+            }
         }
     };
-    Ok(dest)
+    program.emit_insn(Insn::AggStep {
+        data: Box::new(data),
+    });
+    Ok(target_register)
 }
 
 /// The collation an ordered-set aggregate (mode, percentile) sorts its values

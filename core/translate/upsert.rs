@@ -9,32 +9,32 @@ use crate::ast::{self, TriggerEvent, TriggerTime, Upsert};
 use super::emitter::gencol::{
     compute_generated_columns, emit_row_from_cursor, sets_custom_type_column,
 };
-use super::emitter::new_values::{emit_input_conversion, StatementValues};
+use super::emitter::new_values::{
+    emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
+};
 use super::insert::column_default_expr;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::error::{SQLITE_CONSTRAINT_PRIMARYKEY, SQLITE_ERROR};
 use crate::namespace::{NamespaceId, NamespaceRef};
-use crate::schema::{
-    BTreeTable, Column, ColumnLayout, IndexColumn, EXPR_INDEX_SENTINEL, ROWID_SENTINEL,
-};
+use crate::schema::{BTreeTable, Column, ColumnLayout, ROWID_SENTINEL};
 use crate::translate::emitter::{
     emit_check_constraints, emit_make_record, RegisterColumn, UpdateRowSource,
 };
-use crate::translate::expand::CteScope;
-use crate::translate::expr::{walk_expr, BindScope, QueryBindContext, WalkControl};
+use crate::translate::expr::{unwrap_parens, BindScope, QueryBindContext};
+use crate::translate::expression_index::expression_index_column_usage;
 use crate::translate::fkeys::{
-    affected_parent_fks_for_update, emit_fk_child_update_counters, emit_fk_update_parent_actions,
-    fire_fk_update_actions,
+    affected_parent_fks_for_update, emit_fk_update_checks, fire_fk_update_actions,
+    has_post_update_fk_steps,
 };
 use crate::translate::insert::{
     emit_insert_returning_row, emit_remember_written_rowid, format_unique_violation_desc,
     plan_returning, InsertEmitCtx,
 };
 use crate::translate::plan::ColumnMask;
-use crate::translate::planner::ROWID_STRS;
 use crate::translate::row_security::{emit_row_checks, UpsertRowChecks};
 use crate::translate::trigger_exec::{
-    fire_trigger, get_triggers_including_temp, has_triggers_including_temp, TriggerContext,
+    columns_modified_by_triggers, fire_trigger, get_triggers_including_temp,
+    has_triggers_including_temp, TriggerContext,
 };
 use crate::translate::update::{bind_set_expr, rowid_name_column_index, split_update_set_values};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, ConstraintInfo};
@@ -42,23 +42,23 @@ use crate::Connection;
 use crate::{
     bail_parse_error,
     error::SQLITE_CONSTRAINT_NOTNULL,
-    schema::{Index, Schema, Table},
+    schema::{Index, Table},
     translate::{
         emitter::{
             emit_cdc_full_record, emit_cdc_insns, emit_cdc_patch_record, OperationMode, Resolver,
         },
         expr::{
-            bind_names_and_subqueries, emit_constraint_values_decode, emit_table_column,
-            translate_expr, translate_expr_no_constant_opt, walk_expr_mut, NoConstantOptReason,
+            bind_names_and_subqueries, emit_constraint_values_output, emit_table_column,
+            translate_expr, translate_expr_no_constant_opt, NoConstantOptReason,
         },
         insert::Insertion,
         plan::{
-            ColumnUsedMask, EvalAt, NonFromClauseSubquery, OuterQueryReference, ResultSetColumn,
-            SubqueryOrigin, TableReferences,
+            ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
+            OuterQueryReference, ResultSetColumn, SubqueryOrigin, TableReferences,
         },
         subquery::{emit_non_from_clause_subquery, plan_bound_update_subqueries},
     },
-    util::{exprs_are_equivalent, normalize_ident},
+    util::{exprs_are_equivalent_as_written, normalize_ident},
     vdbe::{
         builder::{DmlColumnContext, DmlRowForm, ProgramBuilder},
         insn::{IdxInsertFlags, InsertFlags, Insn},
@@ -96,83 +96,6 @@ use crate::{
 ** in the list.  See sqlite3CreateIndex() for where that happens.
 */
 
-/// A ConflictTarget is extracted from each ON CONFLICT target,
-// e.g. INSERT INTO x(a) ON CONFLICT  *(a COLLATE nocase)*
-#[derive(Debug, Clone)]
-pub struct ConflictTarget {
-    /// The normalized column name in question
-    col_name: String,
-    /// Possible collation name, normalized to lowercase
-    collate: Option<String>,
-}
-
-// Extract `(column, optional_collate)` from an ON CONFLICT target Expr.
-// Accepts: Id, Qualified, DoublyQualified, Parenthesized, Collate
-fn extract_conflict_target(e: &ast::Expr) -> Option<ConflictTarget> {
-    match e {
-        ast::Expr::Collate(inner, collation) => {
-            let mut conflict_target = extract_conflict_target(inner.as_ref())?;
-            let collation_str = collation.as_str();
-            conflict_target.collate = Some(collation_str.to_ascii_lowercase());
-            Some(conflict_target)
-        }
-        ast::Expr::Parenthesized(v) if v.len() == 1 => extract_conflict_target(&v[0]),
-
-        ast::Expr::Id(name) => Some(ConflictTarget {
-            col_name: normalize_ident(name.as_str()),
-            collate: None,
-        }),
-        // t.a or db.t.a: accept ident or quoted in the column position
-        ast::Expr::Qualified(_, col) | ast::Expr::DoublyQualified(_, _, col) => {
-            let cname = col.as_str();
-            Some(ConflictTarget {
-                col_name: normalize_ident(cname),
-                collate: None,
-            })
-        }
-        _ => None,
-    }
-}
-
-/// For an ON CONFLICT target that is an expression (not a simple column),
-/// extract the inner expression and an optional COLLATE annotation.
-/// E.g. `lower(val) COLLATE nocase` -> (lower(val), Some("nocase"))
-fn extract_target_expr(e: &ast::Expr) -> (&ast::Expr, Option<String>) {
-    match e {
-        ast::Expr::Collate(inner, c) => {
-            let (expr, _) = extract_target_expr(inner.as_ref());
-            (expr, Some(c.as_str().to_ascii_lowercase()))
-        }
-        ast::Expr::Parenthesized(v) if v.len() == 1 => extract_target_expr(&v[0]),
-        _ => (e, None),
-    }
-}
-
-fn index_column_collation_name(idx_col: &IndexColumn) -> String {
-    idx_col.collation.to_string().to_ascii_lowercase()
-}
-
-/// Match ON CONFLICT target to the PRIMARY KEY/rowid alias.
-pub fn upsert_matches_rowid_alias(upsert: &Upsert, table: &Table) -> bool {
-    let Some(t) = upsert.index.as_ref() else {
-        // omitted target matches everything, CatchAll handled elsewhere
-        return false;
-    };
-    if t.targets.len() != 1 {
-        return false;
-    }
-    // Only treat as PK if the PK is the rowid alias (INTEGER PRIMARY KEY)
-    let pk = table.columns().iter().find(|c| c.is_rowid_alias());
-    if let Some(pkcol) = pk {
-        extract_conflict_target(&t.targets[0].expr).is_some_and(|tk| {
-            tk.col_name
-                .eq_ignore_ascii_case(pkcol.name.as_ref().unwrap_or(&String::new()))
-        })
-    } else {
-        false
-    }
-}
-
 /// Returns array of chaned column indicies and whether rowid was changed.
 fn collect_changed_cols(
     table: &Table,
@@ -194,9 +117,11 @@ fn collect_changed_cols(
     (cols_changed, rowid_changed)
 }
 
-#[inline]
+/// Whether a DO UPDATE that changes `directly_changed_cols` must update
+/// `idx`: it reads a changed column in a key column, a key expression or its
+/// WHERE clause.
 fn upsert_index_is_affected(
-    table: &Table,
+    target: &JoinedTable,
     idx: &Index,
     directly_changed_cols: &ColumnMask,
     rowid_changed: bool,
@@ -205,227 +130,23 @@ fn upsert_index_is_affected(
         return Ok(true);
     }
 
-    let changed_cols = match table.btree() {
+    let changed_cols = match target.table.btree() {
         Some(btree) => btree.columns_affected_by_update(directly_changed_cols.iter())?,
         None => directly_changed_cols.try_clone()?,
     };
-    for c in referenced_index_cols(idx, table)? {
-        if changed_cols.get(c) {
-            return Ok(true);
+    let mut referenced_cols = ColumnUsedMask::default();
+    for pos in 0..idx.columns.len() {
+        if let Some(expr) = idx.index_column_expr(pos, target.table.columns()) {
+            referenced_cols.union_with(&expression_index_column_usage(expr))?;
         }
     }
-    Ok(false)
-}
-
-/// Collect the set of columns referenced by the partial WHERE (empty if none), or
-/// by the expression of any IndexColumn on the index.
-fn referenced_index_cols(idx: &Index, table: &Table) -> crate::Result<ColumnMask> {
-    let mut referenced_cols = ColumnMask::default();
-
-    if let Some(expr) = &idx.where_clause {
-        index_expression_cols(table, &mut referenced_cols, expr);
+    if let Some(expr) = idx.bound_where_clause() {
+        referenced_cols.union_with(&expression_index_column_usage(expr))?;
     }
-    for ic in &idx.columns {
-        if let Some(expr) = &ic.expr {
-            index_expression_cols(table, &mut referenced_cols, expr);
-        } else {
-            referenced_cols.set(ic.pos_in_table)?;
-        }
+    for ic in idx.columns.iter().filter(|ic| ic.expr.is_none()) {
+        referenced_cols.set(ic.pos_in_table)?;
     }
-    Ok(referenced_cols)
-}
-
-/// Columns referenced by any expression index columns on the index.
-fn index_expression_cols(table: &Table, out: &mut ColumnMask, expr: &ast::Expr) {
-    use ast::Expr;
-    let _ = walk_expr(expr, &mut |e: &ast::Expr| -> crate::Result<WalkControl> {
-        match e {
-            Expr::Id(n) => {
-                if let Some((i, _)) = table.get_column_by_name(&normalize_ident(n.as_str())) {
-                    out.set(i)?;
-                } else if ROWID_STRS
-                    .iter()
-                    .any(|r| r.eq_ignore_ascii_case(n.as_str()))
-                {
-                    if let Some(rowid_pos) = table
-                        .btree()
-                        .and_then(|t| t.get_rowid_alias_column().map(|(p, _)| p))
-                    {
-                        out.set(rowid_pos)?;
-                    }
-                }
-            }
-            Expr::Qualified(ns, c) | Expr::DoublyQualified(_, ns, c) => {
-                let nsn = normalize_ident(ns.as_str());
-                if nsn.eq_ignore_ascii_case(table.name()) {
-                    if let Some((i, _)) = table.get_column_by_name(&normalize_ident(c.as_str())) {
-                        out.set(i)?;
-                    }
-                }
-            }
-            Expr::Column {
-                column,
-                database: _database,
-                table: _table,
-                is_rowid_alias: _is_rowid_alias,
-            } => out.set(*column)?,
-            _ => {}
-        }
-        Ok(WalkControl::Continue)
-    });
-}
-
-fn bind_partial_index_where_expr(expr: &mut ast::Expr, table: &Table) {
-    let table_name = normalize_ident(table.name());
-
-    let _ = walk_expr_mut(
-        expr,
-        &mut |e: &mut ast::Expr| -> crate::Result<WalkControl> {
-            match e {
-                ast::Expr::Id(name) => {
-                    if let Some((column, col)) =
-                        table.get_column_by_name(&normalize_ident(name.as_str()))
-                    {
-                        *e = ast::Expr::Column {
-                            database: None,
-                            table: ast::TableInternalId::SELF_TABLE,
-                            column,
-                            is_rowid_alias: col.is_rowid_alias(),
-                        };
-                    } else if ROWID_STRS
-                        .iter()
-                        .any(|rowid| rowid.eq_ignore_ascii_case(name.as_str()))
-                    {
-                        *e = ast::Expr::RowId {
-                            database: None,
-                            table: ast::TableInternalId::SELF_TABLE,
-                        };
-                    }
-                }
-                ast::Expr::Qualified(ns, col) | ast::Expr::DoublyQualified(_, ns, col)
-                    if normalize_ident(ns.as_str()).eq_ignore_ascii_case(&table_name) =>
-                {
-                    if let Some((column, table_col)) =
-                        table.get_column_by_name(&normalize_ident(col.as_str()))
-                    {
-                        *e = ast::Expr::Column {
-                            database: None,
-                            table: ast::TableInternalId::SELF_TABLE,
-                            column,
-                            is_rowid_alias: table_col.is_rowid_alias(),
-                        };
-                    } else if ROWID_STRS
-                        .iter()
-                        .any(|rowid| rowid.eq_ignore_ascii_case(col.as_str()))
-                    {
-                        *e = ast::Expr::RowId {
-                            database: None,
-                            table: ast::TableInternalId::SELF_TABLE,
-                        };
-                    }
-                }
-                _ => {}
-            }
-            Ok(WalkControl::Continue)
-        },
-    );
-}
-
-fn partial_index_where_clauses_match(
-    target_where: &ast::Expr,
-    index_where: &ast::Expr,
-    table: &Table,
-) -> bool {
-    let mut target_where = target_where.clone();
-    let mut index_where = index_where.clone();
-    // TODO: ideally we would have a binding step where we wouldn't need to do these ad-hoc bindings just to compare exprs
-    bind_partial_index_where_expr(&mut target_where, table);
-    bind_partial_index_where_expr(&mut index_where, table);
-    exprs_are_equivalent(&target_where, &index_where)
-}
-
-/// Match ON CONFLICT target to a UNIQUE index, *ignoring order* but requiring
-/// exact coverage (same column multiset). If the target specifies a COLLATED
-/// column, the collation must match the index column's effective collation.
-/// If the target omits collation, any index collation is accepted.
-/// Partial indexes require a matching conflict-target WHERE clause.
-pub fn upsert_matches_index(upsert: &Upsert, index: &Index, table: &Table) -> bool {
-    let Some(target) = upsert.index.as_ref() else {
-        return true;
-    };
-
-    let partial_index_predicate_matches = match (&index.where_clause, &target.where_clause) {
-        (Some(index_where), Some(target_where)) => {
-            partial_index_where_clauses_match(target_where.as_ref(), index_where.as_ref(), table)
-        }
-        (Some(_), None) => false,
-        (None, _) => true,
-    };
-
-    if !index.unique
-        || !partial_index_predicate_matches
-        || target.targets.len() != index.columns.len()
-    {
-        return false;
-    }
-
-    // Track which index columns have been matched (consumed).
-    let mut matched = ColumnMask::default();
-
-    for te in &target.targets {
-        let mut found = None;
-
-        if let Some(conflict_target) = extract_conflict_target(&te.expr) {
-            // Simple column reference target: match by name and collation.
-            let tname = &conflict_target.col_name;
-            for (i, ic) in index.columns.iter().enumerate() {
-                if matched.get(i) || ic.pos_in_table == EXPR_INDEX_SENTINEL {
-                    continue;
-                }
-                let iname = normalize_ident(&ic.name);
-                let icoll = index_column_collation_name(ic);
-                if tname.eq_ignore_ascii_case(&iname)
-                    && match conflict_target.collate.as_ref() {
-                        Some(c) => c.eq_ignore_ascii_case(&icoll),
-                        None => true, // unspecified collation -> accept any
-                    }
-                {
-                    found = Some(i);
-                    break;
-                }
-            }
-        } else {
-            // Expression target (e.g. lower(val)): match against expression index
-            // columns using semantic equivalence.
-            let (target_expr, target_collate) = extract_target_expr(&te.expr);
-            for (i, ic) in index.columns.iter().enumerate() {
-                if matched.get(i) || ic.pos_in_table != EXPR_INDEX_SENTINEL {
-                    continue;
-                }
-                if let Some(idx_expr) = &ic.expr {
-                    if exprs_are_equivalent(target_expr, idx_expr) {
-                        // If target specifies a collation, it must match the index column's.
-                        if let Some(ref tc) = target_collate {
-                            let icoll = index_column_collation_name(ic);
-                            if !tc.eq_ignore_ascii_case(&icoll) {
-                                continue;
-                            }
-                        }
-                        found = Some(i);
-                        break;
-                    }
-                }
-            }
-        }
-
-        if let Some(i) = found {
-            matched.set(i).expect("TODO: alloc error");
-        } else {
-            return false;
-        }
-    }
-    // All target columns matched exactly once, and all index columns consumed
-    matched.count() == index.columns.len()
+    Ok(referenced_cols.iter().any(|c| changed_cols.get(c)))
 }
 
 #[derive(Clone, Debug)]
@@ -438,34 +159,142 @@ pub enum ResolvedUpsertTarget {
     Index(Arc<Index>),
 }
 
+/// The constraint that the conflict target of `upsert` names, as SQLite's
+/// upsert.c sqlite3UpsertAnalyzeTarget. The target and its WHERE are bound
+/// like the other names of the INSERT, so they see the table by `alias` when
+/// the INSERT has one. The keys and the WHERE of each index are bound to the
+/// same table, so that the bound expressions can be compared.
+#[expect(clippy::too_many_arguments)]
 pub fn resolve_upsert_target(
-    schema: &Schema,
-    namespace: NamespaceId,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    resolver: &Resolver,
+    scope: &BindScope,
+    namespace: NamespaceRef,
     table: &Table,
+    alias: Option<&ast::Name>,
     upsert: &Upsert,
 ) -> crate::Result<ResolvedUpsertTarget> {
-    // Omitted target, catch-all
     let Some(target) = upsert.index.as_ref() else {
         return Ok(ResolvedUpsertTarget::CatchAll);
     };
     // SQLite rejects explicit NULLS FIRST/LAST in conflict targets
     // (sqlite3UpsertAnalyzeTarget -> sqlite3HasExplicitNulls).
     crate::translate::index::reject_explicit_nulls(&target.targets)?;
-
-    // Targeted: must match PK, only if PK is a rowid alias
-    if upsert_matches_rowid_alias(upsert, table) {
-        return Ok(ResolvedUpsertTarget::PrimaryKey);
+    let target_exprs = target
+        .targets
+        .iter()
+        .map(|t| t.expr.as_ref())
+        .chain(target.where_clause.as_deref());
+    let mut tables = TableReferences::new(
+        vec![JoinedTable {
+            op: Operation::default_scan_for(table),
+            table: table.clone(),
+            identifier: normalize_ident(
+                resolver.schema().ident_rules(),
+                alias.map_or(table.name(), |alias| alias.as_str()),
+            ),
+            has_alias: alias.is_some(),
+            internal_id: ast::TableInternalId::SELF_TABLE,
+            unmatched_right_rows_plan: None,
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+        }],
+        vec![],
+    );
+    // A subquery is bound only for its errors. No index key or index WHERE
+    // has one, so a target with a subquery matches no index.
+    let target_query = QueryBindContext::default();
+    let scope = BindScope {
+        query: Some(&target_query),
+        ..*scope
+    };
+    let mut bound = Vec::new();
+    for expr in target_exprs {
+        let mut expr = expr.clone();
+        bind_names_and_subqueries(
+            &mut expr,
+            Some(&mut tables),
+            &scope,
+            resolver,
+            program,
+            connection,
+        )?;
+        bound.push(expr);
     }
+    let target_where = target.where_clause.is_some().then(|| bound.pop()).flatten();
 
-    // Otherwise match a UNIQUE index, also covering non-rowid PRIMARY KEYs
-    for idx in schema.get_indices(namespace, table.name()) {
-        if idx.unique && upsert_matches_index(upsert, idx, table) {
-            return Ok(ResolvedUpsertTarget::Index(Arc::clone(idx)));
+    // Each target without its parentheses, and the collation it names.
+    let targets = bound
+        .iter()
+        .map(|target| -> crate::Result<_> {
+            Ok(match unwrap_parens(target)? {
+                ast::Expr::Collate(inner, collation) => {
+                    (unwrap_parens(inner)?, Some(collation.as_str()))
+                }
+                target => (target, None),
+            })
+        })
+        .collect::<crate::Result<Vec<_>>>()?;
+
+    // The rowid, by a name of the rowid or by its INTEGER PRIMARY KEY.
+    if let [(target, None)] = targets.as_slice() {
+        if matches!(
+            target,
+            ast::Expr::RowId { .. }
+                | ast::Expr::Column {
+                    is_rowid_alias: true,
+                    ..
+                }
+        ) {
+            return Ok(ResolvedUpsertTarget::PrimaryKey);
         }
     }
-    crate::bail_parse_error!(
-        "ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint"
-    );
+
+    // Otherwise a UNIQUE index, also covering non-rowid PRIMARY KEYs, whose
+    // every key is a target. A target with no COLLATE matches a key of any
+    // collation.
+    let indexes: Vec<_> = resolver.with_schema(namespace.database_id, |s| {
+        s.get_indices(namespace.id, table.name()).cloned().collect()
+    });
+    'indexes: for idx in indexes {
+        if !idx.unique || idx.columns.len() != targets.len() {
+            continue;
+        }
+        if let Some(index_where) = idx.bound_where_clause() {
+            if !target_where.as_ref().is_some_and(|target_where| {
+                exprs_are_equivalent_as_written(target_where, index_where)
+            }) {
+                continue;
+            }
+        }
+        for (pos, ic) in idx.columns.iter().enumerate() {
+            let key = idx.bound_key_expr(pos);
+            let key_collation = ic.collation.to_string();
+            let is_key = |(target, collation): &(&ast::Expr, Option<&str>)| {
+                collation.is_none_or(|c| {
+                    crate::schema::ident::same(table.ident_rules(), c, &key_collation)
+                }) && match &key {
+                    Some(key) => exprs_are_equivalent_as_written(target, key),
+                    None => matches!(
+                        target,
+                        ast::Expr::Column { column, .. } if *column == ic.pos_in_table
+                    ),
+                }
+            };
+            if !targets.iter().any(is_key) {
+                continue 'indexes;
+            }
+        }
+        return Ok(ResolvedUpsertTarget::Index(idx));
+    }
+    bail_parse_error!("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint");
 }
 
 /// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert
@@ -493,20 +322,20 @@ pub struct BoundDoUpdate {
 /// so an unqualified name looks in it too, but only after the target, which
 /// has the same columns. So, as in SQLite's resolve.c lookupName
 /// (NC_UUpsert), only a qualified name reads `excluded`, and an INSERT alias
-/// named `excluded` hides it. `ctes` are the CTEs of the INSERT.
+/// named `excluded` hides it. `scope` is the root scope of the INSERT.
 ///
 /// Then plans `returning`, the RETURNING clause as written, for this arm
 /// against `insert_tables`. SQLite codes the RETURNING clause again at each
 /// place that writes a row (trigger.c codeReturningTrigger, which
 /// sqlite3Update calls for each DO UPDATE arm), with new cursors each time.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn bind_do_update(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     insert_tables: &mut TableReferences,
     table_alias: Option<&str>,
-    ctes: Option<&CteScope>,
+    scope: &BindScope,
     sets: &mut [ast::Set],
     where_clause: Option<&mut ast::Expr>,
     mut returning: Vec<ast::ResultColumn>,
@@ -514,7 +343,7 @@ pub fn bind_do_update(
     let mut tables = insert_tables.clone();
     let target = &mut tables.joined_tables_mut()[0];
     if let Some(alias) = table_alias {
-        target.identifier = normalize_ident(alias);
+        target.identifier = normalize_ident(resolver.schema().ident_rules(), alias);
         target.has_alias = true;
     }
     let namespace = target.namespace;
@@ -552,9 +381,8 @@ pub fn bind_do_update(
     let set_scope = BindScope {
         clause: SubqueryOrigin::DmlSet,
         query: Some(&query),
-        ctes,
         pseudo_tables: &pseudo_tables,
-        ..BindScope::default()
+        ..*scope
     };
     let mut subqueries = vec![];
     for set in sets.iter_mut() {
@@ -603,7 +431,7 @@ pub fn bind_do_update(
         connection,
         insert_tables,
         &mut returning,
-        ctes,
+        scope,
     )?;
     Ok(BoundDoUpdate {
         tables,
@@ -637,7 +465,7 @@ pub fn bind_do_update(
 /// Semantics reference: https://sqlite.org/lang_upsert.html
 /// Column references in the DO UPDATE expressions refer to the original
 /// (unchanged) row. To refer to would-be inserted values, use `excluded.x`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_upsert(
     program: &mut ProgramBuilder,
     table: &Table,
@@ -714,71 +542,11 @@ pub fn emit_upsert(
         extra_amount: num_cols - 1,
     });
 
-    // For STRICT tables with custom types, values loaded from disk (current_start)
-    // are in encoded form. We need decoded copies so that:
-    // - WHERE clause expressions see user-facing values (Bug 13)
-    // - SET expressions referencing t1.column see user-facing values
-    // - excluded.column references also see decoded values (Bug 7)
-    // current_start itself stays encoded for trigger OLD registers and before_start.
-    // After SET evaluation, we encode ALL columns in new_start before writing to disk.
-    let (decoded_current_start, excluded_decoded_start) = if let Some(bt) = table.btree() {
-        if bt.is_strict {
-            // Create decoded copy of current_start for WHERE/SET expressions
-            let decoded_current = program.alloc_registers(num_cols);
-            program.emit_insn(Insn::Copy {
-                src_reg: current_start,
-                dst_reg: decoded_current,
-                extra_amount: num_cols - 1,
-            });
-            crate::translate::expr::emit_custom_type_decode_columns(
-                program,
-                resolver,
-                bt.columns(),
-                decoded_current,
-                None,
-                &layout,
-            )?;
-            // Decode new_start in-place (was copied from encoded current_start;
-            // after SET applies decoded values, we encode ALL columns)
-            crate::translate::expr::emit_custom_type_decode_columns(
-                program,
-                resolver,
-                bt.columns(),
-                new_start,
-                None,
-                &layout,
-            )?;
-            // Create decoded copies of excluded (insertion) registers so that
-            // excluded.column references see user-facing values
-            let decoded_excluded = program.alloc_registers(num_cols);
-            program.emit_insn(Insn::Copy {
-                src_reg: insertion.first_col_register(),
-                dst_reg: decoded_excluded,
-                extra_amount: num_cols - 1,
-            });
-            crate::translate::expr::emit_custom_type_decode_columns(
-                program,
-                resolver,
-                bt.columns(),
-                decoded_excluded,
-                None,
-                &layout,
-            )?;
-            (Some(decoded_current), Some(decoded_excluded))
-        } else {
-            (None, None)
-        }
-    } else {
-        (None, None)
-    };
-
-    // For WHERE and SET, use decoded_current_start if available (STRICT with custom types),
-    // otherwise fall back to current_start (already decoded or non-custom-type).
-    let expr_current_start = decoded_current_start.unwrap_or(current_start);
+    let expr_current_start = current_start;
 
     // The DO UPDATE expressions read the conflicting row and `excluded` from
     // registers.
-    let excluded_start = excluded_decoded_start.unwrap_or_else(|| insertion.first_col_register());
+    let excluded_start = insertion.first_col_register();
     let rows_in_registers = [
         RowInRegisters {
             table: do_update.tables.joined_tables()[0].internal_id,
@@ -795,6 +563,18 @@ pub fn emit_upsert(
             keeps_collation: false,
         },
     ];
+
+    // The conflicting row must be one the role may update, or the statement
+    // fails. The check comes before the WHERE below, as in PostgreSQL 18.7
+    // and later, so that the WHERE never reads a row the policies hide.
+    emit_row_checks(
+        program,
+        resolver,
+        &row_checks.conflicting_row,
+        table_references,
+        ctx.conflict_rowid_reg,
+        layout.row_registers(table.columns(), current_start, ctx.conflict_rowid_reg),
+    )?;
 
     // WHERE on target row
     if let Some(pred) = where_clause {
@@ -823,23 +603,6 @@ pub fn emit_upsert(
         )?;
     }
 
-    // The conflicting row must be one the role may update, or the statement
-    // fails, after the WHERE above, as in PostgreSQL.
-    emit_row_checks(
-        program,
-        resolver,
-        &row_checks.conflicting_row,
-        table_references,
-        ctx.conflict_rowid_reg,
-        table.columns().iter().enumerate().map(|(idx, col)| {
-            if col.is_rowid_alias() {
-                (col, ctx.conflict_rowid_reg)
-            } else {
-                (col, layout.to_register(current_start, idx))
-            }
-        }),
-    )?;
-
     // Apply SET; capture rowid change if any. As in UPDATE, the subqueries are
     // planned before the SET clauses are split, so that `SET (a, b) = (SELECT ...)`
     // knows how many values the subquery gives.
@@ -847,6 +610,26 @@ pub fn emit_upsert(
     let converts_values_before_not_null =
         resolver.catalog.dialect.converts_values_before_not_null();
     let key_may_be_generated = resolver.catalog.dialect.generates_integer_primary_keys();
+    let upsert_namespace: NamespaceRef = ctx.namespace;
+    let upsert_database_id = upsert_namespace.database_id;
+    let table_btree = table.btree();
+    let relevant_before_update_triggers = match table_btree.as_deref() {
+        Some(btree_table) => get_triggers_including_temp(
+            resolver,
+            upsert_namespace,
+            TriggerEvent::Update,
+            TriggerTime::Before,
+            Some(set_column_names),
+            btree_table,
+            connection,
+        ),
+        None => Vec::new(),
+    };
+    // As in SQLite and PostgreSQL, the BEFORE UPDATE triggers fire before the
+    // checks of the new row, so the NOT NULL checks of the SET values wait for
+    // them.
+    let defers_notnull_checks =
+        converts_values_before_not_null || !relevant_before_update_triggers.is_empty();
     let mut new_rowid_reg: Option<usize> = None;
     with_rows_in_registers(
         program,
@@ -879,30 +662,21 @@ pub fn emit_upsert(
                     new_rowid_reg = Some(r);
                     continue;
                 }
-                // Save/restore target_union_type so union_value() resolves tags
-                // against this column's union type. See ProgramBuilder::target_union_type.
                 let col = &table.columns()[*col_idx];
-                let union_td = resolver
-                    .schema()
-                    .get_type_def_unchecked(&col.ty_str)
-                    .filter(|td| td.is_union())
-                    .cloned();
-                let prev_union = program.target_union_type.take();
-                program.target_union_type = union_td;
                 let set_value_reg = layout.to_register(new_start, *col_idx);
-                let translate_result = translate_expr_no_constant_opt(
-                    program,
-                    Some(&do_update.tables),
-                    expr,
-                    set_value_reg,
-                    resolver,
-                    NoConstantOptReason::RegisterReuse,
-                );
-                program.target_union_type = prev_union;
-                translate_result?;
+                program.with_target_union_type(resolver.schema(), &col.ty_str, |program| {
+                    translate_expr_no_constant_opt(
+                        program,
+                        Some(&do_update.tables),
+                        expr,
+                        set_value_reg,
+                        resolver,
+                        NoConstantOptReason::RegisterReuse,
+                    )
+                })?;
                 // A key is checked here in every dialect: the rowid is read from this
                 // register right below, and a NULL must fail as a NULL.
-                if !converts_values_before_not_null || col.is_rowid_alias() {
+                if !defers_notnull_checks || col.is_rowid_alias() {
                     emit_set_value_notnull_check(
                         program,
                         table,
@@ -952,183 +726,57 @@ pub fn emit_upsert(
             &sources,
         )?;
     }
-    if converts_values_before_not_null {
-        for (col_idx, _) in set_pairs.iter().filter(|(idx, _)| *idx != ROWID_SENTINEL) {
-            let col = &table.columns()[*col_idx];
-            if col.is_rowid_alias() {
-                continue;
-            }
-            let set_value_reg = layout.to_register(new_start, *col_idx);
-            emit_set_value_notnull_check(
-                program,
-                table,
-                col,
-                set_value_reg,
-                key_may_be_generated,
-                constraint_on_error,
-            );
-        }
-    }
-
-    // Recompute generated columns for the new row after SET clauses have modified base columns.
-    // This must happen before CHECK constraints, triggers, and index updates.
-    compute_new_row_generated_columns(
-        program,
-        ctx,
-        new_start,
-        new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-        &layout,
-        DmlRowForm::UserFacing,
-        resolver,
-    )?;
     let updated_positions: ColumnMask = set_pairs
         .iter()
         .map(|(col_idx, _)| *col_idx)
         .try_collect()?;
-    // When a SET column has a custom type, the generated columns are computed again
-    // after ENCODE, below, and their NOT NULL checks wait for these values.
-    let computes_generated_columns_after_encode = table.btree().is_some_and(|bt| {
-        bt.is_strict && sets_custom_type_column(&bt, &updated_positions, resolver)
-    });
-    emit_generated_column_notnull_checks(
-        program,
-        ctx,
-        new_start,
-        &layout,
-        constraint_on_error,
-        |_| !computes_generated_columns_after_encode,
-    );
-
-    if let Some(bt) = table.btree() {
-        if bt.is_strict {
-            // Encode ALL columns. Both non-SET columns (decoded from disk above)
-            // and SET columns (user-facing values from expressions) need encoding
-            // before being written to disk.
-            crate::translate::expr::emit_custom_type_encode_columns(
-                program,
-                resolver,
-                bt.columns(),
-                new_start,
-                None,
-                &bt.name.to_ascii_lowercase(),
-                &layout,
-            )?;
-
-            // The generated columns were computed from the SET values. When a SET column
-            // has a custom type, a read of the row can give other values, so compute
-            // them again from the encoded row, as a read of the row gives them.
-            if computes_generated_columns_after_encode {
-                let dml_ctx = DmlColumnContext::layout(
-                    bt.columns(),
-                    new_start,
-                    new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-                    layout.clone(),
-                    DmlRowForm::Stored,
-                );
-                compute_generated_columns(
-                    program,
-                    &bt.columns_topo_sort()?,
-                    &dml_ctx,
-                    resolver,
-                    &bt,
-                )?;
-            }
-
-            // Post-encode TypeCheck: validate encoded values match storage type.
-            program.emit_insn(Insn::TypeCheck {
-                start_reg: new_start,
-                count: bt.columns().len(),
-                check_generated: true,
-                table_reference: BTreeTable::type_check_table_ref(&bt, resolver.schema()),
-            });
-
-            if computes_generated_columns_after_encode {
-                emit_generated_column_notnull_checks(
-                    program,
-                    ctx,
-                    new_start,
-                    &layout,
-                    constraint_on_error,
-                    Column::is_generated,
-                );
-            }
-        }
-
-        // Rows that row-level security does not let the role write fail
-        // before the CHECK constraints, as in PostgreSQL.
-        let rowid_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
-        emit_row_checks(
-            program,
-            resolver,
-            &row_checks.updated_row,
-            table_references,
-            rowid_reg,
-            bt.columns().iter().enumerate().map(|(idx, col)| {
-                if col.is_rowid_alias() {
-                    (col, rowid_reg)
-                } else {
-                    (col, layout.to_register(new_start, idx))
-                }
-            }),
-        )?;
-
-        // Evaluate CHECK constraints on the new values
-        emit_check_constraints(
-            program,
-            &bt.check_constraints,
-            resolver,
-            &bt,
-            new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-            bt.columns()
-                .iter()
-                .enumerate()
-                .map(|(idx, col)| (col, layout.to_register(new_start, idx))),
-            connection,
-            ast::ResolveType::Abort,
-            constraint_on_error,
-            ctx.loop_labels.row_done,
-            table_references,
-        )?;
-    }
-
-    let (directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
-
-    // Fire BEFORE UPDATE triggers
-    let upsert_namespace: NamespaceRef = ctx.namespace;
-    let upsert_database_id = upsert_namespace.database_id;
-    let table_btree = table.btree();
-    let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
-        (true, Some(table)) => {
-            affected_parent_fks_for_update(resolver, table, &updated_positions, upsert_namespace)?
-        }
-        _ => crate::alloc::vec![],
+    // The columns that the BEFORE triggers set in NEW. The row changes them as
+    // it changes the SET columns.
+    let modified_by_triggers = match table_btree.as_deref() {
+        Some(btree_table) => columns_modified_by_triggers(
+            &relevant_before_update_triggers,
+            btree_table,
+            resolver.catalog.dialect.as_ref(),
+        )?,
+        None => ColumnMask::default(),
     };
-    let has_parent_fk_checks = !affected_parent_fks.is_empty();
-    let has_parent_fk_actions = affected_parent_fks.iter().any(|fk| {
-        matches!(
-            fk.fk.on_update,
-            ast::RefAct::Cascade | ast::RefAct::SetNull | ast::RefAct::SetDefault
-        )
-    });
-    let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) = table_btree {
-        let relevant_before_update_triggers = get_triggers_including_temp(
-            resolver,
-            upsert_namespace,
-            TriggerEvent::Update,
-            TriggerTime::Before,
-            Some(set_column_names),
-            &btree_table,
-            connection,
-        );
+    let mut changed_positions = updated_positions.clone();
+    changed_positions.union_with(&modified_by_triggers)?;
+
+    // Fire BEFORE UPDATE triggers. They read and change the row before its
+    // checks, as in SQLite and PostgreSQL.
+    let preserved_old_registers: Option<Vec<usize>> = if let Some(btree_table) = &table_btree {
         // OLD row values are in current_start registers
         let old_registers: Vec<usize> = (0..num_cols)
             .map(|i| layout.to_register(current_start, i))
             .chain(std::iter::once(ctx.conflict_rowid_reg))
             .collect();
         if !relevant_before_update_triggers.is_empty() {
-            // NEW row values are in new_start registers. At this point they are
-            // encoded (post-encode for STRICT custom types), so fire_trigger's
-            // decode_trigger_registers decodes them.
+            // NEW row values are in new_start registers. As in UPDATE, the row
+            // holds stored values only: emit_stored_values runs the ENCODE of
+            // the SET values, and the other columns hold the values read from
+            // the table. So the generated columns are computed in the stored
+            // form too, and a trigger reads each column of NEW as a read of
+            // the row gives it. The ENCODE of the full row after the checks
+            // below keeps a stored value as it is.
+            emit_stored_values(
+                program,
+                resolver,
+                btree_table,
+                new_start,
+                &layout,
+                StatementValues::Only(&updated_positions),
+            )?;
+            compute_new_row_generated_columns(
+                program,
+                ctx,
+                new_start,
+                new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
+                &layout,
+                DmlRowForm::Stored,
+                resolver,
+            )?;
+            emit_generated_column_type_check(program, resolver, btree_table, new_start)?;
             let new_rowid_for_trigger = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
             let new_registers: Vec<usize> = (0..num_cols)
                 .map(|i| layout.to_register(new_start, i))
@@ -1140,7 +788,6 @@ pub fn emit_upsert(
             let trigger_ctx = TriggerContext::new(
                 btree_table.clone(),
                 Some(new_registers),
-                DmlRowForm::Stored,
                 Some(old_registers.clone()),
             )
             .with_override_conflict(ast::ResolveType::Abort);
@@ -1177,9 +824,10 @@ pub fn emit_upsert(
             // Same for the NEW image: like SQLite, columns not in the SET list
             // must keep the values the triggers wrote, while SET columns keep
             // their values computed from the pre-trigger row. Virtual columns
-            // are recomputed from the refreshed base columns.
+            // are recomputed from the refreshed base columns, below. A column
+            // that a trigger sets keeps the value that the trigger gave it.
             for (i, column) in table.columns().iter().enumerate() {
-                if updated_positions.get(i) || column.is_virtual_generated() {
+                if changed_positions.get(i) || column.is_virtual_generated() {
                     continue;
                 }
                 emit_table_column(
@@ -1193,30 +841,12 @@ pub fn emit_upsert(
                     resolver,
                 )?;
             }
-            compute_new_row_generated_columns(
-                program,
-                ctx,
-                new_start,
-                new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-                &layout,
-                DmlRowForm::Stored,
-                resolver,
-            )?;
-            emit_generated_column_notnull_checks(
-                program,
-                ctx,
-                new_start,
-                &layout,
-                constraint_on_error,
-                |_| true,
-            );
-
             let has_relevant_after_triggers = has_triggers_including_temp(
                 resolver,
                 upsert_namespace,
                 TriggerEvent::Update,
                 Some(set_column_names),
-                &btree_table,
+                btree_table,
                 connection,
             );
             if has_relevant_after_triggers {
@@ -1244,7 +874,7 @@ pub fn emit_upsert(
                 upsert_namespace,
                 TriggerEvent::Update,
                 Some(set_column_names),
-                &btree_table,
+                btree_table,
                 connection,
             );
             if has_relevant_after_triggers {
@@ -1256,75 +886,183 @@ pub fn emit_upsert(
     } else {
         None
     };
-    let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
-    let has_direct_rowid_update = set_pairs
-        .iter()
-        .any(|(idx, _)| *idx == rowid_alias_idx.unwrap_or(ROWID_SENTINEL));
-    let has_user_provided_rowid = if let Some(i) = rowid_alias_idx {
-        set_pairs.iter().any(|(idx, _)| *idx == i) || has_direct_rowid_update
-    } else {
-        has_direct_rowid_update
-    };
 
-    let rowid_set_clause_reg = if has_user_provided_rowid {
-        Some(new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg))
-    } else {
-        None
+    if defers_notnull_checks {
+        for (col_idx, _) in set_pairs.iter().filter(|(idx, _)| *idx != ROWID_SENTINEL) {
+            let col = &table.columns()[*col_idx];
+            if col.is_rowid_alias() {
+                continue;
+            }
+            let set_value_reg = layout.to_register(new_start, *col_idx);
+            emit_set_value_notnull_check(
+                program,
+                table,
+                col,
+                set_value_reg,
+                key_may_be_generated,
+                constraint_on_error,
+            );
+        }
+        // The values that the triggers set in the columns that SET does not
+        // change. A trigger cannot set the rowid.
+        for index in modified_by_triggers.iter() {
+            if !updated_positions.get(index) {
+                emit_set_value_notnull_check(
+                    program,
+                    table,
+                    &table.columns()[index],
+                    layout.to_register(new_start, index),
+                    key_may_be_generated,
+                    constraint_on_error,
+                );
+            }
+        }
+    }
+
+    // Compute the generated columns of the new row from the SET values and from the
+    // columns that the BEFORE triggers changed. This must happen before CHECK
+    // constraints and index updates.
+    compute_new_row_generated_columns(
+        program,
+        ctx,
+        new_start,
+        new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
+        &layout,
+        DmlRowForm::UserFacing,
+        resolver,
+    )?;
+    // When the row changes a column that has a custom type, the generated columns
+    // are computed again after ENCODE, below, and their NOT NULL checks wait for
+    // these values.
+    let computes_generated_columns_after_encode = table.btree().is_some_and(|bt| {
+        bt.is_strict && sets_custom_type_column(&bt, &changed_positions, resolver)
+    });
+    emit_generated_column_notnull_checks(
+        program,
+        ctx,
+        new_start,
+        &layout,
+        constraint_on_error,
+        |_| !computes_generated_columns_after_encode,
+    );
+
+    if let Some(bt) = table.btree() {
+        if bt.is_strict {
+            // Encode ALL columns. Both non-SET columns (decoded from disk above)
+            // and SET columns (user-facing values from expressions) need encoding
+            // before being written to disk.
+            crate::translate::expr::emit_custom_type_encode_columns(
+                program,
+                resolver,
+                bt.columns(),
+                new_start,
+                None,
+                &bt.name.key(),
+                &layout,
+            )?;
+
+            // The generated columns were computed from the SET values. When a SET column
+            // has a custom type, a read of the row can give other values, so compute
+            // them again from the encoded row, as a read of the row gives them.
+            if computes_generated_columns_after_encode {
+                let dml_ctx = DmlColumnContext::layout(
+                    bt.columns(),
+                    new_start,
+                    new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
+                    layout.clone(),
+                    DmlRowForm::Stored,
+                );
+                compute_generated_columns(
+                    program,
+                    &bt.columns_topo_sort()?,
+                    &dml_ctx,
+                    resolver,
+                    &bt,
+                )?;
+            }
+
+            // Post-encode TypeCheck: validate encoded values match storage type.
+            program.emit_insn(Insn::TypeCheck {
+                start_reg: new_start,
+                count: bt.columns().len(),
+                check_generated: true,
+                table_reference: BTreeTable::type_check_table_ref(&bt, resolver.schema(), None),
+            });
+
+            if computes_generated_columns_after_encode {
+                emit_generated_column_notnull_checks(
+                    program,
+                    ctx,
+                    new_start,
+                    &layout,
+                    constraint_on_error,
+                    Column::is_generated,
+                );
+            }
+        }
+
+        // Rows that row-level security does not let the role write fail
+        // before the CHECK constraints, as in PostgreSQL.
+        let rowid_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
+        emit_row_checks(
+            program,
+            resolver,
+            &row_checks.updated_row,
+            table_references,
+            rowid_reg,
+            layout.row_registers(bt.columns(), new_start, rowid_reg),
+        )?;
+
+        // Evaluate CHECK constraints on the new values
+        emit_check_constraints(
+            program,
+            &bt.check_constraints,
+            resolver,
+            &bt,
+            new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
+            bt.columns()
+                .iter()
+                .enumerate()
+                .map(|(idx, col)| (col, layout.to_register(new_start, idx))),
+            connection,
+            ast::ResolveType::Abort,
+            constraint_on_error,
+            ctx.loop_labels.row_done,
+            table_references,
+        )?;
+    }
+
+    let (mut directly_changed_cols, rowid_changed) = collect_changed_cols(table, set_pairs);
+    directly_changed_cols.union_with(&modified_by_triggers)?;
+
+    let affected_parent_fks = match (connection.foreign_keys_enabled(), table_btree.as_deref()) {
+        (true, Some(table)) => {
+            affected_parent_fks_for_update(resolver, table, &changed_positions, upsert_namespace)?
+        }
+        _ => crate::alloc::vec![],
     };
+    let has_parent_fk_actions = has_post_update_fk_steps(resolver, &affected_parent_fks);
+    let rowid_alias_idx = table.columns().iter().position(|c| c.is_rowid_alias());
     if let Some(bt) = table.btree() {
         if connection.foreign_keys_enabled() {
             let rowid_new_reg = new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg);
-
-            // Child-side checks
-            if resolver.with_schema(upsert_database_id, |s| {
-                s.has_child_fks(ctx.namespace.id, bt.name.as_str())
-            }) {
-                let rowid_alias_if_changed = rowid_alias_idx.filter(|_| rowid_changed);
-                let affected_cols = bt.columns_affected_by_update(
-                    directly_changed_cols.iter().chain(rowid_alias_if_changed),
-                )?;
-                emit_fk_child_update_counters(
-                    program,
-                    &bt,
-                    &table_name,
-                    ctx.cursor_id,
-                    new_start,
-                    rowid_new_reg,
-                    &affected_cols,
-                    !affected_parent_fks.is_empty(),
-                    upsert_namespace,
-                    resolver,
-                    &layout,
-                )?;
-            }
-            let upsert_indices: Vec<_> = resolver.with_schema(upsert_database_id, |s| {
-                s.get_indices(ctx.namespace.id, table.name())
-                    .cloned()
-                    .collect()
-            });
-            let affected_upsert_indices: Vec<_> = upsert_indices
-                .iter()
-                .filter_map(|idx| {
-                    upsert_index_is_affected(table, idx, &directly_changed_cols, rowid_changed)
-                        .map(|affected| affected.then_some(idx))
-                        .transpose()
-                })
-                .collect::<crate::Result<_>>()?;
-            if has_parent_fk_checks {
-                emit_fk_update_parent_actions(
-                    program,
-                    &bt,
-                    &affected_parent_fks,
-                    affected_upsert_indices.into_iter(),
-                    ctx.cursor_id,
-                    ctx.conflict_rowid_reg,
-                    new_start,
-                    new_rowid_reg.unwrap_or(ctx.conflict_rowid_reg),
-                    rowid_set_clause_reg,
-                    upsert_database_id,
-                    resolver,
-                )?;
-            }
+            let rowid_alias_if_changed = rowid_alias_idx.filter(|_| rowid_changed);
+            let affected_cols = bt.columns_affected_by_update(
+                directly_changed_cols.iter().chain(rowid_alias_if_changed),
+            )?;
+            emit_fk_update_checks(
+                program,
+                &bt,
+                &affected_parent_fks,
+                ctx.cursor_id,
+                ctx.conflict_rowid_reg,
+                new_start,
+                rowid_new_reg,
+                &affected_cols,
+                upsert_namespace,
+                resolver,
+                &layout,
+            )?;
         }
     }
 
@@ -1388,15 +1126,13 @@ pub fn emit_upsert(
 
         // Pass 1: compute the NEW key for every affected index and probe the
         // unique ones for conflicts, without modifying any index yet.
-        for (idx_name, _root, idx_cid) in &ctx.idx_cursors {
-            let idx_meta = resolver
-                .with_schema(ctx.namespace.database_id, |s| {
-                    s.get_index(ctx.namespace.id, table.name(), idx_name)
-                        .cloned()
-                })
-                .expect("index exists");
-
-            if !upsert_index_is_affected(table, &idx_meta, &directly_changed_cols, rowid_changed)? {
+        for (idx_meta, idx_cid) in &ctx.idx_cursors {
+            if !upsert_index_is_affected(
+                &table_references.joined_tables()[0],
+                idx_meta,
+                &directly_changed_cols,
+                rowid_changed,
+            )? {
                 continue; // skip untouched index completely
             }
             let k = idx_meta.columns.len();
@@ -1404,14 +1140,14 @@ pub fn emit_upsert(
             let before_pred_reg = eval_partial_pred_for_row_image(
                 program,
                 table,
-                &idx_meta,
+                idx_meta,
                 before,
                 ctx.conflict_rowid_reg,
                 resolver,
                 &layout,
             )?;
             let new_pred_reg = eval_partial_pred_for_row_image(
-                program, table, &idx_meta, new_start, new_rowid, resolver, &layout,
+                program, table, idx_meta, new_start, new_rowid, resolver, &layout,
             )?;
 
             // Skip key computation and probe if NEW predicate false/NULL:
@@ -1430,12 +1166,12 @@ pub fn emit_upsert(
             // NEW key (use NEW rowid if present)
             let ins = program.alloc_registers(k + 1);
             for (i, ic) in idx_meta.columns.iter().enumerate() {
-                if ic.expression().is_some() {
+                if let Some(expr) = idx_meta.bound_key_expr(i) {
                     emit_upsert_expr_index_value(
                         program,
                         resolver,
                         table,
-                        ic,
+                        expr,
                         new_start,
                         new_rowid,
                         ins + i,
@@ -1461,7 +1197,7 @@ pub fn emit_upsert(
                 start_reg: to_u32(ins),
                 count: to_u32(k + 1),
                 dest_reg: to_u32(rec),
-                index_name: Some((*idx_name).clone()),
+                index_name: Some(idx_meta.name.as_str().to_string()),
                 affinity_str: None,
             });
 
@@ -1510,10 +1246,10 @@ pub fn emit_upsert(
                     collation: CollationSeq::for_internal_values(),
                 });
                 let bt = table.require_btree()?;
-                let description = format_unique_violation_desc(&bt, &idx_meta);
+                let description = format_unique_violation_desc(&bt, idx_meta);
                 let regs: Vec<usize> = (0..k).map(|i| ins + i).collect();
-                let mut constraint_info = ConstraintInfo::unique_index(&bt, &idx_meta, regs);
-                emit_constraint_values_decode(program, resolver, &bt, &mut constraint_info)?;
+                let mut constraint_info = ConstraintInfo::unique_index(&bt, idx_meta, regs);
+                emit_constraint_values_output(program, resolver, &bt, &mut constraint_info)?;
                 let err_code = constraint_info.kind.sqlite_extended_result_code();
                 program.emit_insn(Insn::Halt {
                     constraint_info: Some(Box::new(constraint_info)),
@@ -1531,7 +1267,7 @@ pub fn emit_upsert(
 
             pending_rebuilds.push(PendingIndexRebuild {
                 idx_cid: *idx_cid,
-                idx_meta,
+                idx_meta: Arc::clone(idx_meta),
                 before_pred_reg,
                 new_pred_reg,
                 ins_start: ins,
@@ -1558,12 +1294,12 @@ pub fn emit_upsert(
             // DELETE old key
             let del = program.alloc_registers(k + 1);
             for (i, ic) in pending.idx_meta.columns.iter().enumerate() {
-                if ic.expression().is_some() {
+                if let Some(expr) = pending.idx_meta.bound_key_expr(i) {
                     emit_upsert_expr_index_value(
                         program,
                         resolver,
                         table,
-                        ic,
+                        expr,
                         before,
                         ctx.conflict_rowid_reg,
                         del + i,
@@ -1784,8 +1520,8 @@ pub fn emit_upsert(
         }
     }
 
-    // Fire FK actions (CASCADE, SET NULL, SET DEFAULT) for parent-side updates.
-    // This must be done after the update is complete but before AFTER triggers.
+    // Fire FK actions (CASCADE, SET NULL, SET DEFAULT) and per-turn RESTRICT checks
+    // for parent-side updates. This must be done after the update is complete but before AFTER triggers.
     if let Some(bt) = table.btree() {
         if has_parent_fk_actions {
             fire_fk_update_actions(
@@ -1842,14 +1578,9 @@ pub fn emit_upsert(
 
             // In UPSERT DO UPDATE context, trigger's INSERT/UPDATE OR IGNORE/REPLACE
             // clauses should not suppress errors. Override conflict resolution to Abort.
-            // NEW values are encoded at this point; fire_trigger will decode them.
-            let trigger_ctx_after = TriggerContext::new(
-                btree_table,
-                Some(new_registers_after),
-                DmlRowForm::Stored,
-                Some(old_regs),
-            )
-            .with_override_conflict(ast::ResolveType::Abort);
+            let trigger_ctx_after =
+                TriggerContext::new(btree_table, Some(new_registers_after), Some(old_regs))
+                    .with_override_conflict(ast::ResolveType::Abort);
 
             // RAISE(IGNORE) in an AFTER trigger should only abort the trigger body.
             let after_trigger_done = program.allocate_label();
@@ -1911,21 +1642,18 @@ fn with_rows_in_registers(
                 table: table_id,
             }),
             rowid_reg,
-            false,
         );
-        for (i, column) in table.columns().iter().enumerate() {
-            let reg = if column.is_rowid_alias() {
-                rowid_reg
-            } else {
-                layout.to_register(columns_start, i)
-            };
+        for (i, (column, reg)) in layout
+            .row_registers(table.columns(), columns_start, rowid_reg)
+            .enumerate()
+        {
             let expr = ast::Expr::Column {
                 database: None,
                 table: table_id,
                 column: i,
                 is_rowid_alias: column.is_rowid_alias(),
             };
-            resolver.cache_expr_reg(Cow::Owned(expr), reg, false);
+            resolver.cache_expr_reg(Cow::Owned(expr), reg);
             if !keeps_collation && !column.is_rowid_alias() {
                 let mut register_column =
                     RegisterColumn::table_column(column, is_strict, resolver.schema());
@@ -2057,11 +1785,12 @@ fn collect_set_clauses_for_upsert(
     set_items: &[ast::Set],
     resolver: &Resolver,
 ) -> crate::Result<Vec<(usize, Box<ast::Expr>)>> {
+    let rules = resolver.schema().ident_rules();
     let lookup: HashMap<String, usize> = table
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| c.name.as_ref().map(|n| (n.to_lowercase(), i)))
+        .filter_map(|(i, c)| c.name.as_ref().map(|n| (rules.key(n).into_owned(), i)))
         .collect();
 
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];
@@ -2070,14 +1799,14 @@ fn collect_set_clauses_for_upsert(
         let values = split_update_set_values(set.expr.as_ref().clone(), set.col_names.len())?;
         for (cn, e) in set.col_names.iter().zip(values) {
             let mut e = Box::new(e);
-            let ident = normalize_ident(cn.as_str());
+            let ident = normalize_ident(resolver.schema().ident_rules(), cn.as_str());
             let idx = match lookup.get(&ident) {
                 Some(idx) => {
                     let col = &table.columns()[*idx];
                     col.ensure_not_generated("UPDATE", cn.as_str())?;
                     col.ensure_update_value_allowed(&e, cn.as_str())?;
                     if matches!(e.as_ref(), ast::Expr::Default) {
-                        e = column_default_expr(col, table.is_strict(), resolver);
+                        e = column_default_expr(col, table.is_strict(), resolver)?;
                     }
                     *idx
                 }
@@ -2105,33 +1834,16 @@ fn eval_partial_pred_for_row_image(
     resolver: &Resolver,
     layout: &ColumnLayout,
 ) -> crate::Result<Option<usize>> {
-    let Some(where_expr) = &idx.where_clause else {
+    let Some(expr) = idx.bound_where_clause() else {
         return Ok(None);
     };
-    let expr = where_expr.as_ref().clone();
-    let columns = table.columns();
     let bt = table.require_btree()?;
-
-    let column_regs: Vec<usize> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| {
-            if col.is_rowid_alias() {
-                rowid_reg
-            } else {
-                layout.to_register(row_start, i)
-            }
-        })
-        .collect();
-
     let r = prg.alloc_register();
-    crate::translate::expr::emit_dml_expr_index_value(
+    crate::translate::expr::emit_dml_partial_index_where(
         prg,
         resolver,
         expr,
-        crate::translate::expr::SelfReference::PartialIndexWhere,
-        columns,
-        &column_regs,
+        layout.row_registers(table.columns(), row_start, rowid_reg),
         rowid_reg,
         &bt,
         r,
@@ -2139,40 +1851,23 @@ fn eval_partial_pred_for_row_image(
     Ok(Some(r))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_upsert_expr_index_value(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
     table: &Table,
-    idx_col: &IndexColumn,
+    expr: &ast::Expr,
     row_start: usize,
     rowid_reg: usize,
     dest_reg: usize,
     layout: &ColumnLayout,
 ) -> crate::Result<()> {
-    let expr = idx_col.expression().expect("caller checked is_some");
-    let expr = expr.clone();
-    let columns = table.columns();
     let bt = table.require_btree()?;
-
-    let column_regs: Vec<usize> = columns
-        .iter()
-        .enumerate()
-        .map(|(i, col)| {
-            if col.is_rowid_alias() {
-                rowid_reg
-            } else {
-                layout.to_register(row_start, i)
-            }
-        })
-        .collect();
     crate::translate::expr::emit_dml_expr_index_value(
         program,
         resolver,
         expr,
-        crate::translate::expr::SelfReference::IndexExpression,
-        columns,
-        &column_regs,
+        layout.row_registers(table.columns(), row_start, rowid_reg),
         rowid_reg,
         &bt,
         dest_reg,

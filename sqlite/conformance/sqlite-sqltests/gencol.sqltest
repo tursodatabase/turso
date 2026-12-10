@@ -4331,6 +4331,45 @@ expect error {
     the "." operator prohibited in generated columns
 }
 
+# A schema qualifier is the "." operator only when it names the database of
+# the table. Another schema name is a column that does not exist.
+test gencol_error_doubly_qualified_temp {
+    CREATE TEMP TABLE t1(a INTEGER, b AS (temp.t1.a));
+}
+expect error {
+    the "." operator prohibited in generated columns
+}
+
+test gencol_error_doubly_qualified_main_in_temp {
+    CREATE TEMP TABLE t1(a INTEGER, b AS (main.t1.a));
+}
+expect error {
+    no such column: main.t1.a
+}
+
+test gencol_error_doubly_qualified_temp_in_main {
+    CREATE TABLE t1(a INTEGER, b AS (temp.t1.a));
+}
+expect error {
+    no such column: temp.t1.a
+}
+
+test gencol_error_add_column_doubly_qualified_temp {
+    CREATE TEMP TABLE t1(a INTEGER);
+    ALTER TABLE temp.t1 ADD COLUMN b AS (temp.t1.a);
+}
+expect error {
+    the "." operator prohibited in generated columns
+}
+
+test gencol_error_add_column_doubly_qualified_main_in_temp {
+    CREATE TEMP TABLE t1(a INTEGER);
+    ALTER TABLE temp.t1 ADD COLUMN b AS (main.t1.a);
+}
+expect error {
+    no such column: main.t1.a
+}
+
 # --- Window functions prohibited ---
 
 test gencol_error_window_function {

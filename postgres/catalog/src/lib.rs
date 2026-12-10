@@ -28,16 +28,22 @@
 //! types and the value of each type.
 //!
 //! The tables are generated from `upstream/postgres.bki`, which
-//! PostgreSQL's own build script produced, so the rows and their oids are
-//! PostgreSQL's. `upstream/README.md` says where the file comes from and
-//! how to update it. A test fails when `src/generated.rs` is not what the
-//! generator writes from that file.
+//! PostgreSQL's own build script produced, and from `upstream/initdb.bki`,
+//! which has the rows of a cluster that PostgreSQL's `initdb` made, so the
+//! rows and their oids are PostgreSQL's. `upstream/README.md` says where
+//! the files come from and how to update them. A test fails when
+//! `src/generated.rs` is not what the generator writes from those files.
+//!
+//! PostgreSQL refuses to drop an object that the system needs, which it
+//! calls pinned. [`is_pinned_object`] says whether an object is pinned, and
+//! [`BuiltinRows::is_pinned`] whether a built-in row belongs to a pinned
+//! object. Both decide as `IsPinnedObject` of PostgreSQL does.
 //!
 //! These rows say what PostgreSQL has, not what Turso implements: `pg_proc`
 //! lists every built-in function of PostgreSQL.
 //!
-//! `PG_CLASS`, `PG_ATTRIBUTE` and `PG_DATABASE` are empty although
-//! PostgreSQL has rows in them. The documentation of each says why.
+//! `PG_STATISTIC` and `PG_REWRITE` are empty although PostgreSQL has rows
+//! in them. The documentation of each says why.
 
 /// The identifier of a row of a system catalog.
 pub type Oid = u32;
@@ -47,25 +53,258 @@ pub type Oid = u32;
 mod generated;
 mod builtin_catalog;
 mod builtin_rows;
+#[cfg(test)]
+mod cell;
 mod float_out;
+mod pinned;
 mod text_out;
 
-pub use builtin_catalog::{BuiltinCatalog, BuiltinRows, CatalogTable};
-pub use float_out::{float4_text, float8_text, float_numeric_text};
+pub use builtin_catalog::{
+    BuiltinCatalog, BuiltinRows, CatalogTable, ObjectCatalog, RowObject, RowSink,
+};
+pub use float_out::{float4_text, float8_text, float_numeric_text, printf_g};
 pub use generated::*;
+pub use pinned::PinRule;
+pub use text_out::push_array;
+
+/// The oid of the schema pg_catalog in `pg_namespace`.
+pub const PG_CATALOG_NAMESPACE: Oid = 11;
+
+/// Whether the object with the oid `oid` in the catalog with the oid
+/// `catalog` is pinned: PostgreSQL refuses to drop it, because the system
+/// needs it. This is `IsPinnedObject` of PostgreSQL.
+///
+/// ```
+/// use turso_pg_catalog::{is_pinned_object, CatalogTable, PgNamespace, PG_PUBLIC_NAMESPACE};
+///
+/// let pg_catalog = PgNamespace::by_oid(11).unwrap();
+/// assert!(is_pinned_object(PgNamespace::OID, pg_catalog.oid));
+/// assert!(!is_pinned_object(PgNamespace::OID, PG_PUBLIC_NAMESPACE));
+/// ```
+pub const fn is_pinned_object(catalog: Oid, oid: Oid) -> bool {
+    PIN_RULE.is_pinned(catalog, oid)
+}
+
+/// Whether a statement may write a row that belongs to the object with the
+/// oid `oid` in the catalog with the oid `catalog`: insert it, delete it or
+/// replace it.
+///
+/// A row of a pinned object is not written. A row of an object with an oid
+/// from [`FIRST_GENBKI_OBJECT_ID`] up to [`FIRST_NORMAL_OBJECT_ID`] is not
+/// written either: each release of PostgreSQL gives these oids again, so
+/// the oid can be that of another object in a later release, and a record
+/// that says the row is deleted would then hide that object. A smaller oid
+/// is written by hand in PostgreSQL and stays the oid of its object. A
+/// larger one is the oid of an object that a statement created.
+///
+/// ```
+/// use turso_pg_catalog::{is_writable_object, CatalogTable, PgNamespace, PG_PUBLIC_NAMESPACE};
+///
+/// assert!(is_writable_object(PgNamespace::OID, PG_PUBLIC_NAMESPACE));
+/// assert!(is_writable_object(PgNamespace::OID, 16384));
+/// // pg_catalog is pinned.
+/// assert!(!is_writable_object(PgNamespace::OID, 11));
+/// // information_schema is not pinned, and its oid is that of one release.
+/// assert!(!is_writable_object(PgNamespace::OID, 13293));
+/// ```
+pub const fn is_writable_object(catalog: Oid, oid: Oid) -> bool {
+    let oid_of_one_release = FIRST_GENBKI_OBJECT_ID <= oid && oid < FIRST_NORMAL_OBJECT_ID;
+    !is_pinned_object(catalog, oid) && !oid_of_one_release
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cell::Cell;
+
+    const UPSTREAM: turso_pg_catalog_gen::Upstream = turso_pg_catalog_gen::Upstream {
+        bki: include_str!("../upstream/postgres.bki"),
+        system_functions: include_str!("../upstream/system_functions.sql"),
+        initdb: include_str!("../upstream/initdb.bki"),
+        pin_oids: include_str!("../upstream/pin_oids.h"),
+    };
 
     #[test]
     fn the_generated_file_is_what_the_generator_writes() {
-        let expected =
-            turso_pg_catalog_gen::generate(include_str!("../upstream/postgres.bki")).unwrap();
+        let expected = turso_pg_catalog_gen::generate(&UPSTREAM).unwrap();
         assert!(
             expected == include_str!("generated.rs"),
             "src/generated.rs is out of date: run `cargo run -p turso_pg_catalog_gen`"
         );
+    }
+
+    /// The names of the rows of `catalog` that are not pinned. The name of
+    /// a row is the text of its column `column`.
+    fn unpinned(catalog: &BuiltinCatalog, column: usize) -> Vec<String> {
+        (0..catalog.rows.len())
+            .filter(|&index| !catalog.rows.is_pinned(index))
+            .map(|index| {
+                let mut cells = Vec::new();
+                catalog.rows.row(index, &mut cells);
+                match &cells[column] {
+                    Cell::Text(text) => text.clone(),
+                    other => panic!("the column {column} of {} is {other:?}", catalog.name),
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_row_is_pinned_as_postgresql_decides() {
+        // `DROP SCHEMA public` and `DROP SCHEMA information_schema CASCADE`
+        // work in PostgreSQL, and `DROP SCHEMA pg_catalog` fails with
+        // "cannot drop schema pg_catalog because it is required by the
+        // database system".
+        assert_eq!(
+            unpinned(&PG_NAMESPACE_CATALOG, 1),
+            ["public", "information_schema"]
+        );
+        // `DROP EXTENSION plpgsql` works, and so does the drop of the
+        // language after it. The other languages are pinned.
+        assert_eq!(unpinned(&PG_LANGUAGE_CATALOG, 1), ["plpgsql"]);
+        assert_eq!(unpinned(&PG_EXTENSION_CATALOG, 1), ["plpgsql"]);
+        // No database is pinned.
+        assert_eq!(
+            unpinned(&PG_DATABASE_CATALOG, 1),
+            ["template1", "template0", "postgres"]
+        );
+        // A type, a function and an operator of the bootstrap are pinned.
+        assert!(unpinned(&PG_OPERATOR_CATALOG, 1).is_empty());
+        assert!(unpinned(&PG_CAST_CATALOG, 5).is_empty());
+
+        assert!(is_pinned_object(PgType::OID, 16));
+        assert!(!is_pinned_object(PgType::OID, FIRST_UNPINNED_OBJECT_ID));
+        assert!(!is_pinned_object(PgClass::OID, FIRST_NORMAL_OBJECT_ID));
+    }
+
+    #[test]
+    fn a_catalog_names_the_columns_of_the_object_of_a_row() {
+        assert_eq!(
+            PgNamespace::OBJECT,
+            Some(RowObject {
+                catalog: ObjectCatalog::Fixed(PgNamespace::OID),
+                oid_column: 0
+            })
+        );
+        // objoid is the first column of pg_description, and classoid the
+        // second one.
+        assert_eq!(
+            PgDescription::OBJECT,
+            Some(RowObject {
+                catalog: ObjectCatalog::Column(1),
+                oid_column: 0
+            })
+        );
+        assert_eq!(
+            PgAttribute::OBJECT,
+            Some(RowObject {
+                catalog: ObjectCatalog::Fixed(PgClass::OID),
+                oid_column: 0
+            })
+        );
+        // A catalog without rows and without oid, which has no object yet.
+        assert_eq!(PgInherits::OBJECT, None);
+    }
+
+    /// The built-in rows that a statement may write are few, and each has
+    /// an oid that PostgreSQL writes by hand.
+    #[test]
+    fn the_writable_built_in_rows_are_those_of_public_and_of_the_databases() {
+        let writable = |catalog: &BuiltinCatalog, object: RowObject| {
+            catalog_rows(catalog)
+                .into_iter()
+                .filter(|row| {
+                    let oid =
+                        |position: usize| Oid::try_from(row[position].as_int().unwrap()).unwrap();
+                    let class = match object.catalog {
+                        ObjectCatalog::Fixed(class) => class,
+                        ObjectCatalog::Column(position) => oid(position),
+                    };
+                    is_writable_object(class, oid(object.oid_column))
+                })
+                .count()
+        };
+        assert_eq!(
+            writable(&PG_NAMESPACE_CATALOG, PgNamespace::OBJECT.unwrap()),
+            1
+        );
+        assert_eq!(
+            writable(&PG_DESCRIPTION_CATALOG, PgDescription::OBJECT.unwrap()),
+            1
+        );
+        assert_eq!(
+            writable(&PG_INIT_PRIVS_CATALOG, PgInitPrivs::OBJECT.unwrap()),
+            1
+        );
+        assert_eq!(
+            writable(&PG_DATABASE_CATALOG, PgDatabase::OBJECT.unwrap()),
+            3
+        );
+        assert_eq!(writable(&PG_CLASS_CATALOG, PgClass::OBJECT.unwrap()), 0);
+        assert_eq!(writable(&PG_PROC_CATALOG, PgProc::OBJECT.unwrap()), 0);
+    }
+
+    #[test]
+    fn a_row_without_an_oid_is_pinned_when_its_object_is() {
+        let description = |objoid, classoid| {
+            let position = PG_DESCRIPTION
+                .iter()
+                .position(|row| {
+                    row.objoid == objoid && row.classoid == classoid && row.objsubid == 0
+                })
+                .unwrap();
+            (
+                PG_DESCRIPTION[position].description,
+                PG_DESCRIPTION_CATALOG.rows.is_pinned(position),
+            )
+        };
+        assert_eq!(
+            description(PG_PUBLIC_NAMESPACE, PgNamespace::OID),
+            ("standard public schema", false)
+        );
+        assert_eq!(
+            description(11, PgNamespace::OID),
+            ("system catalog schema", true)
+        );
+        // The type with the oid of public is pinned: the rule names public
+        // by its catalog and its oid.
+        assert!(is_pinned_object(PgType::OID, PG_PUBLIC_NAMESPACE));
+
+        // A column is pinned when its relation is: pg_class is, and a view
+        // of information_schema is not.
+        let columns = |pinned| {
+            (0..PG_ATTRIBUTE.len())
+                .filter(|&index| PG_ATTRIBUTE_CATALOG.rows.is_pinned(index) == pinned)
+                .map(|index| PG_ATTRIBUTE[index].attrelid)
+                .collect::<std::collections::BTreeSet<Oid>>()
+        };
+        assert!(columns(true).contains(&PgClass::OID));
+        assert!(columns(true).iter().all(|relation| *relation < 12000));
+        assert!(columns(false).iter().all(|relation| *relation >= 12000));
+        assert!(!columns(false).is_empty());
+
+        // PostgreSQL records the dependencies of the objects that are not
+        // pinned, and no other.
+        assert_eq!(PG_DEPEND.len(), 1725);
+        assert!((0..PG_DEPEND.len()).all(|index| !PG_DEPEND_CATALOG.rows.is_pinned(index)));
+    }
+
+    /// Every built-in row has an object, so `is_pinned` answers for it.
+    #[test]
+    fn each_built_in_row_is_pinned_or_not() {
+        let unpinned: usize = BUILTIN_CATALOGS
+            .iter()
+            .map(|catalog| {
+                (0..catalog.rows.len())
+                    .filter(|&index| !catalog.rows.is_pinned(index))
+                    .count()
+            })
+            .sum();
+        let rows: usize = BUILTIN_CATALOGS
+            .iter()
+            .map(|catalog| catalog.rows.len())
+            .sum();
+        assert_eq!((rows, unpinned), (20164, 6287));
     }
 
     #[test]
@@ -138,20 +377,18 @@ mod tests {
     }
 
     /// The value of `value` in the form of the generator.
-    fn sql_value(value: &turso_core::Value) -> turso_pg_catalog_gen::SqlValue {
-        use turso_core::{Numeric, Value};
+    fn sql_value(value: &Cell) -> turso_pg_catalog_gen::SqlValue {
         use turso_pg_catalog_gen::SqlValue;
         match value {
-            Value::Null => SqlValue::Null,
-            Value::Numeric(Numeric::Integer(integer)) => SqlValue::Integer(*integer),
-            Value::Numeric(Numeric::Float(real)) => SqlValue::Real(f64::from(*real)),
-            Value::Text(text) => SqlValue::Text(text.as_str().to_string()),
-            Value::Blob(_) => panic!("a built-in row writes no blob"),
+            Cell::Null => SqlValue::Null,
+            Cell::Integer(integer) => SqlValue::Integer(*integer),
+            Cell::Real(real) => SqlValue::Real(*real),
+            Cell::Text(text) => SqlValue::Text(text.clone()),
         }
     }
 
     /// The built-in rows of `table`, as they write themselves.
-    fn catalog_rows(table: &BuiltinCatalog) -> Vec<Vec<turso_core::Value>> {
+    fn catalog_rows(table: &BuiltinCatalog) -> Vec<Vec<Cell>> {
         (0..table.rows.len())
             .map(|index| {
                 let mut row = Vec::new();
@@ -197,8 +434,7 @@ mod tests {
     /// from, for every row of every catalog.
     #[test]
     fn each_catalog_writes_the_values_of_the_generator() {
-        let expected =
-            turso_pg_catalog_gen::builtin_values(include_str!("../upstream/postgres.bki")).unwrap();
+        let expected = turso_pg_catalog_gen::builtin_values(&UPSTREAM).unwrap();
         assert_eq!(expected.len(), BUILTIN_CATALOGS.len());
         for ((name, expected_rows), table) in expected.iter().zip(&BUILTIN_CATALOGS) {
             assert_eq!(name, table.name);
@@ -295,7 +531,6 @@ mod tests {
 
     #[test]
     fn known_builtin_rows_have_their_values() {
-        use turso_core::Value;
         let table = |name: &str| BUILTIN_CATALOGS.iter().find(|t| t.name == name).unwrap();
         let row = |name: &str, rowid: i64| {
             let table = table(name);
@@ -303,8 +538,8 @@ mod tests {
             table.rows.row(table.rows.find(rowid).unwrap(), &mut row);
             row
         };
-        let text = |text: &str| Value::from_text(text.to_string());
-        let int = Value::from_i64;
+        let text = |text: &str| Cell::text(text);
+        let int = Cell::Integer;
 
         let bool_type = row("pg_type", 16);
         assert_eq!(bool_type[1], text("bool"));
@@ -318,7 +553,7 @@ mod tests {
         assert_eq!(bool_type[column("pg_type", "typbyval")], int(1));
         assert_eq!(bool_type[column("pg_type", "typcategory")], text("B"));
         assert_eq!(bool_type[column("pg_type", "typinput")], int(1242));
-        assert_eq!(bool_type[column("pg_type", "typacl")], Value::Null);
+        assert_eq!(bool_type[column("pg_type", "typacl")], Cell::Null);
 
         assert_eq!(
             row("pg_cast", 10000),
@@ -337,7 +572,7 @@ mod tests {
         );
         assert_eq!(
             regexp_replace[column("pg_proc", "procost")],
-            Value::from_f64(1.0)
+            Cell::Real(1.0)
         );
         // A function without arguments has an empty oidvector.
         let now = row("pg_proc", 1299);
@@ -349,6 +584,15 @@ mod tests {
         assert_eq!(int4_eq[column("pg_operator", "oprname")], text("="));
         assert_eq!(int4_eq[column("pg_operator", "oprleft")], int(23));
         assert_eq!(int4_eq[column("pg_operator", "oprcode")], int(65));
+    }
+
+    #[test]
+    fn a_function_with_defaults_has_them() {
+        let make_interval = PgProc::by_oid(3464).unwrap();
+        assert_eq!(make_interval.proname, "make_interval");
+        assert_eq!(make_interval.pronargdefaults, 7);
+        assert_eq!(make_interval.proargdefaults, Some("0, 0, 0, 0, 0, 0, 0.0"));
+        assert_eq!(PgProc::by_oid(1299).unwrap().proargdefaults, None);
     }
 
     #[test]
@@ -386,10 +630,27 @@ mod tests {
 
     #[test]
     fn a_catalog_whose_rows_are_left_out_is_empty() {
-        assert!(PG_CLASS.is_empty());
-        assert!(PG_ATTRIBUTE.is_empty());
-        assert!(PG_DATABASE.is_empty());
-        assert_eq!(PgClass::by_oid(1259), None);
+        assert!(PG_STATISTIC.is_empty());
+        assert!(PG_REWRITE.is_empty());
+    }
+
+    #[test]
+    fn the_rows_are_those_of_a_database_that_initdb_made() {
+        // The bootstrap has rows for only four catalogs in pg_class.
+        // `initdb` makes the rows of the other catalogs, of their indexes
+        // and of the system views.
+        assert_eq!(PgClass::by_oid(1259).unwrap().relname, "pg_class");
+        assert_eq!(PgClass::by_oid(2615).unwrap().relname, "pg_namespace");
+        assert!(PG_ATTRIBUTE
+            .iter()
+            .any(|column| column.attrelid == 2615 && column.attname == "nspname"));
+        // `initdb` grants the privileges on public and creates
+        // information_schema after the bootstrap.
+        assert!(PgNamespace::by_oid(2200).unwrap().nspacl.is_some());
+        assert!(PG_NAMESPACE
+            .iter()
+            .any(|schema| schema.nspname == "information_schema"));
+        assert_eq!(PG_DATABASE.len(), 3);
     }
 
     #[test]

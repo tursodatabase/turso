@@ -6,7 +6,7 @@ use crate::schema::ident::Ident;
 /// The outer loop reads one value from the `IN` list. The inner loop reads all
 /// table or index rows that match that value.
 /// The main loop and the unmatched-right read use this bytecode shape.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -150,7 +150,7 @@ pub(super) fn open_in_seek_source_cursor(
                 .and_then(|idx| idx.columns.first())
                 .map_or(CollationSeq::BINARY, |c| c.collation.clone());
             let ephemeral_index = Arc::new(Index {
-                name: Ident::new(String::new()),
+                name: Ident::internal(String::new()),
                 table_name: String::new(),
                 root_page: 0,
                 columns: crate::alloc::try_vec![IndexColumn {
@@ -171,6 +171,7 @@ pub(super) fn open_in_seek_source_cursor(
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             });
             let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
             program.emit_insn(Insn::OpenEphemeral {

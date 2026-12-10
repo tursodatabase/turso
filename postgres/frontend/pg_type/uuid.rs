@@ -3,15 +3,15 @@
 use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{Conversion, StorageClass, TextInput, Type};
+use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{Result, Value};
-use turso_pg_parser::sqlstate::SQLSTATE_INVALID_TEXT_REPRESENTATION;
+use turso_pg_parser::sqlstate::{SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION};
 
 const UUID_LEN: usize = 16;
 
-/// PostgreSQL's uuid. A value is stored as its 16 bytes and read as text in
-/// the canonical form. It differs from the uuid of core in the text that it
-/// reads.
+/// PostgreSQL's uuid. A value is stored as its 16 bytes and computes as those
+/// bytes. The OUTPUT writes the canonical text. It differs from the uuid of
+/// core in the text that it reads.
 #[derive(Debug)]
 pub(super) struct Uuid;
 
@@ -39,29 +39,18 @@ impl Type for Uuid {
         Some(Conversion::Function(uuid_encode))
     }
 
-    fn decode(&self) -> Option<Conversion> {
-        Some(Conversion::Function(uuid_decode))
+    fn output(&self) -> Option<TextOutput> {
+        Some(TextOutput::from_fn(uuid_output))
     }
 
-    /// `OPERATOR '<'`: the stored bytes sort as `uuid_cmp` orders the values.
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Text)
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
 /// The 16 bytes of the uuid that `text` is, as `uuid_in` reads it.
 fn uuid_input(text: &str) -> Result<Value> {
-    match string_to_uuid(text) {
-        Some(bytes) => Ok(Value::from_slice(&bytes)?),
-        None => Err(invalid_uuid(text)),
-    }
+    Ok(Value::from_slice(&uuid_bytes(text)?)?)
 }
 
 /// A blob of 16 bytes is stored as it is. Text is read with the INPUT.
@@ -73,34 +62,39 @@ fn uuid_encode(value: &Value, _params: &[Value]) -> Result<Value> {
     }
 }
 
-/// NULL for a stored value that is not 16 bytes.
-fn uuid_decode(value: &Value, _params: &[Value]) -> Result<Value> {
-    Ok(match value {
+/// The canonical text of a stored value of 16 bytes, as `uuid_out` writes it.
+pub(crate) fn uuid_output(value: &Value) -> Result<String> {
+    match value {
         Value::Blob(blob) => match <[u8; UUID_LEN]>::try_from(blob.as_slice()) {
-            Ok(bytes) => Value::build_text(uuid_to_string(&bytes)),
-            Err(_) => Value::Null,
+            Ok(bytes) => Ok(uuid_to_string(&bytes)),
+            Err(_) => Err(not_a_uuid(value)),
         },
-        _ => Value::Null,
-    })
+        other => Err(not_a_uuid(other)),
+    }
 }
 
-/// The canonical text of the uuid that `text` is, as `uuid_out` writes the
-/// value that `uuid_in` reads.
-pub(crate) fn canonical_uuid(text: &str) -> Result<String> {
-    string_to_uuid(text)
-        .map(|bytes| uuid_to_string(&bytes))
-        .ok_or_else(|| invalid_uuid(text))
+fn not_a_uuid(value: &Value) -> turso_core::LimboError {
+    sqlstate_error(
+        SQLSTATE_DATATYPE_MISMATCH,
+        format!("the value {value} is not of type uuid"),
+        None,
+    )
 }
 
-/// The text of a version 4 uuid made from random bits, as `gen_random_uuid`
-/// gives it.
-pub(crate) fn random_uuid_text(high: i64, low: i64) -> String {
+/// The 16 bytes of the uuid that `text` is, as `uuid_in` reads it.
+pub(crate) fn uuid_bytes(text: &str) -> Result<[u8; UUID_LEN]> {
+    string_to_uuid(text).ok_or_else(|| invalid_uuid(text))
+}
+
+/// The 16 bytes of a version 4 uuid made from random bits, as
+/// `gen_random_uuid` gives it.
+pub(crate) fn random_uuid(high: i64, low: i64) -> [u8; UUID_LEN] {
     let mut bytes = [0u8; UUID_LEN];
     bytes[..8].copy_from_slice(&high.to_be_bytes());
     bytes[8..].copy_from_slice(&low.to_be_bytes());
     bytes[6] = (bytes[6] & 0x0F) | 0x40;
     bytes[8] = (bytes[8] & 0x3F) | 0x80;
-    uuid_to_string(&bytes)
+    bytes
 }
 
 fn invalid_uuid(text: &str) -> turso_core::LimboError {
@@ -243,21 +237,21 @@ mod tests {
             (-1, -1),
             (0x0123_4567_89ab_cdef, 0x0fed_cba9_8765_4321),
         ] {
-            let text = random_uuid_text(high, low);
-            let bytes = string_to_uuid(&text).unwrap();
-            assert_eq!(bytes[6] >> 4, 4, "{text}");
-            assert_eq!(bytes[8] >> 6, 0b10, "{text}");
+            let bytes = random_uuid(high, low);
+            assert_eq!(bytes[6] >> 4, 4, "{bytes:?}");
+            assert_eq!(bytes[8] >> 6, 0b10, "{bytes:?}");
         }
     }
 
     #[test]
-    fn decode_reads_only_sixteen_bytes() {
+    fn uuid_computes_with_its_stored_bytes() {
+        let output = Uuid.output().unwrap();
         let stored = Value::from_slice(&BYTES).unwrap();
         assert_eq!(
-            uuid_decode(&stored, &[]).unwrap(),
-            Value::build_text("a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11")
+            output.write(&stored).unwrap(),
+            "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"
         );
         let short = Value::from_slice(&BYTES[..15]).unwrap();
-        assert_eq!(uuid_decode(&short, &[]).unwrap(), Value::Null);
+        assert!(output.write(&short).is_err());
     }
 }

@@ -12,11 +12,16 @@ use crate::catalog::regclass_text;
 use crate::error::sqlstate_error;
 use crate::functions::{float4_text, float8_text, float_numeric_text, format_type};
 use crate::pg_type::{
-    bytea_to_int, check_oid_range, convert_float, int_to_bytea, name_input, type_input,
-    IntegerType, NumericType,
+    bytea_to_int, char_from_int4, char_text, char_to_int4, check_oid_range, convert_float,
+    int_to_bytea, name_input, type_input, IntegerType, NumericType,
 };
-use crate::pg_type::{mac_address_text, regtype_text, vector_text};
-use crate::text::{encode_bytea, value_text, TextType};
+use crate::pg_type::{
+    date_out_of_range, date_text, date_to_timestamp, inet_to_cidr, interval_text, interval_to_time,
+    mac_address_text, network_text, regtype_text, time_out_of_range, time_text, time_to_interval,
+    timestamp_out_of_range, timestamp_text, timestamp_to_date, timestamp_to_time, timestamptz_text,
+    vector_text, Interval,
+};
+use crate::text::encode_bytea;
 use std::sync::Arc;
 use turso_core::dialect::CastContext;
 use turso_core::types::Type;
@@ -39,7 +44,10 @@ pub(crate) enum CastType {
     Float8,
     Numeric,
     Text,
+    Varchar,
+    BpChar,
     Name,
+    Char,
     Bool,
     Oid,
     RegClass,
@@ -48,19 +56,24 @@ pub(crate) enum CastType {
     Int2Vector,
     OidVector,
     Bytea,
+    Date,
+    Time,
     Timestamp,
     TimestampTz,
+    Interval,
     Json,
     Jsonb,
     MacAddr,
     MacAddr8,
+    Inet,
+    Cidr,
 }
 
 impl CastType {
     /// Whether the type is one of the string types, which a value of any type
     /// casts to through its text.
-    fn is_string(self) -> bool {
-        matches!(self, Self::Text | Self::Name)
+    pub(crate) fn is_string(self) -> bool {
+        matches!(self, Self::Text | Self::Varchar | Self::BpChar | Self::Name)
     }
 
     pub(crate) fn name(self) -> &'static str {
@@ -72,7 +85,10 @@ impl CastType {
             Self::Float8 => "float8",
             Self::Numeric => "numeric",
             Self::Text => "text",
+            Self::Varchar => "varchar",
+            Self::BpChar => "bpchar",
             Self::Name => "name",
+            Self::Char => "char",
             Self::Bool => "bool",
             Self::Oid => "oid",
             Self::RegClass => "regclass",
@@ -81,19 +97,24 @@ impl CastType {
             Self::Int2Vector => "int2vector",
             Self::OidVector => "oidvector",
             Self::Bytea => "bytea",
+            Self::Date => "date",
+            Self::Time => "time",
             Self::Timestamp => "timestamp",
             Self::TimestampTz => "timestamptz",
+            Self::Interval => "interval",
             Self::Json => "json",
             Self::Jsonb => "jsonb",
             Self::MacAddr => "macaddr",
             Self::MacAddr8 => "macaddr8",
+            Self::Inet => "inet",
+            Self::Cidr => "cidr",
         }
     }
 
     /// The name of the type as PostgreSQL's format_type() writes it in an
     /// error, such as `integer` for int4.
-    fn formatted_name(self) -> String {
-        format_type(self.oid(), -1)
+    pub(crate) fn formatted_name(self) -> String {
+        format_type(self.oid(), None)
     }
 
     pub(crate) fn oid(self) -> i64 {
@@ -110,7 +131,10 @@ impl CastType {
             "float8" => Self::Float8,
             "numeric" => Self::Numeric,
             "text" => Self::Text,
+            "varchar" => Self::Varchar,
+            "bpchar" => Self::BpChar,
             "name" => Self::Name,
+            "char" => Self::Char,
             "bool" => Self::Bool,
             "oid" => Self::Oid,
             "regclass" => Self::RegClass,
@@ -119,12 +143,17 @@ impl CastType {
             "int2vector" => Self::Int2Vector,
             "oidvector" => Self::OidVector,
             "bytea" => Self::Bytea,
+            "date" => Self::Date,
+            "time" => Self::Time,
             "timestamp" => Self::Timestamp,
             "timestamptz" => Self::TimestampTz,
+            "interval" => Self::Interval,
             "json" => Self::Json,
             "jsonb" => Self::Jsonb,
             "macaddr" => Self::MacAddr,
             "macaddr8" => Self::MacAddr8,
+            "inet" => Self::Inet,
+            "cidr" => Self::Cidr,
             _ => return None,
         })
     }
@@ -184,8 +213,30 @@ use CastContext::{Assignment as A, Explicit as E, Implicit as I};
 use CastType::*;
 
 const CASTS: &[Cast] = &[
-    cast(Name, Text, I),
+    cast_by(BpChar, BpChar, I, 668),
+    cast_by(Varchar, Varchar, I, 669),
+    cast_by(Numeric, Numeric, I, 1703),
+    cast_by(Name, Text, I, 406),
     cast(Text, Name, I),
+    cast(Name, BpChar, A),
+    cast(Name, Varchar, A),
+    cast(BpChar, Name, I),
+    cast(Varchar, Name, I),
+    cast(Text, BpChar, I),
+    cast(Text, Varchar, I),
+    cast_by(BpChar, Text, I, 401),
+    cast(BpChar, Varchar, I),
+    cast(Varchar, Text, I),
+    cast(Varchar, BpChar, I),
+    cast_by(Char, Text, I, 946),
+    cast_by(Char, Varchar, A, 946),
+    cast_by(Char, BpChar, A, 860),
+    cast_by(Text, Char, A, 944),
+    cast_by(Varchar, Char, A, 944),
+    cast_by(BpChar, Char, A, 944),
+    cast_by(Char, Int4, E, 77),
+    cast_by(Int4, Char, E, 78),
+    cast(Varchar, RegClass, I),
     cast(Int2, Int4, I),
     cast(Int2, Int8, I),
     cast(Int4, Int8, I),
@@ -245,8 +296,16 @@ const CASTS: &[Cast] = &[
     cast(Numeric, Int8, A),
     cast(Numeric, Float4, I),
     cast(Numeric, Float8, I),
+    cast(Date, Timestamp, I),
+    cast(Date, TimestampTz, I),
+    cast(Timestamp, Date, A),
+    cast(TimestampTz, Date, A),
     cast(Timestamp, TimestampTz, I),
     cast(TimestampTz, Timestamp, A),
+    cast(Timestamp, Time, A),
+    cast(Time, Interval, I),
+    cast(Interval, Time, A),
+    cast(TimestampTz, Time, A),
     cast(Json, Jsonb, A),
     cast(Jsonb, Json, A),
     cast(Jsonb, Bool, E),
@@ -256,7 +315,39 @@ const CASTS: &[Cast] = &[
     cast(Jsonb, Float4, E),
     cast(Jsonb, Float8, E),
     cast(Jsonb, Numeric, E),
+    cast(Cidr, Inet, I),
+    cast_by(Inet, Cidr, A, 1715),
 ];
+
+/// The row of `pg_proc` of the function that the row of `pg_cast` from `ty` to
+/// `ty` names, such as `varchar(varchar, int4, bool)` for varchar: the function
+/// that casts a value to the type with a type modifier. `None` for a type
+/// without such a row, or whose function pg_proc does not have.
+pub(crate) fn modifier_coercion_function(ty: CastType) -> Option<&'static crate::procs::Proc> {
+    let row = CASTS
+        .iter()
+        .find(|cast| cast.source == ty && cast.target == ty && cast.function != 0)?;
+    crate::procs::PROCS
+        .iter()
+        .find(|proc| proc.oid == row.function)
+}
+
+/// Whether the implicit cast of a value of the type `oid` to text has a
+/// conversion function in `pg_cast`, so that the text is not the value that the
+/// engine holds: a bpchar loses the spaces that pad it, and a `"char"`, which
+/// the engine holds as a number, is written as its character.
+pub(crate) fn converts_to_text(oid: i64) -> bool {
+    crate::catalog::pg_type_name(oid)
+        .and_then(CastType::from_name)
+        .is_some_and(|source| {
+            CASTS.iter().any(|cast| {
+                cast.source == source
+                    && cast.target == Text
+                    && cast.context == CastContext::Implicit
+                    && cast.function != 0
+            })
+        })
+}
 
 /// The `oid` of the first row of `pg_cast`.
 pub(crate) const FIRST_CAST_OID: i64 = 10_000;
@@ -271,8 +362,9 @@ pub(crate) struct CastRow {
 }
 
 /// The rows of `pg_cast`. A cast between json and jsonb goes through the
-/// output and input functions of the types, as in PostgreSQL, and every other
-/// cast in `CASTS` through a conversion function.
+/// output and input functions of the types, as in PostgreSQL, a cast of cidr to
+/// inet as binary coercible, and every other cast in `CASTS` through a
+/// conversion function.
 pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
     CASTS.iter().map(|cast| {
         let context = match cast.context {
@@ -282,6 +374,9 @@ pub(crate) fn cast_rows() -> impl Iterator<Item = CastRow> {
         };
         let method = match (cast.source, cast.target) {
             (Json, Jsonb) | (Jsonb, Json) => "i",
+            (Cidr, Inet) => "b",
+            (Varchar, Varchar) | (BpChar, BpChar) | (Numeric, Numeric) => "f",
+            (Text | Varchar, Text | Varchar | BpChar) => "b",
             _ => "f",
         };
         CastRow {
@@ -353,11 +448,15 @@ pub(crate) fn convert(
     source: CastType,
     target: CastType,
 ) -> Result<Value> {
-    let stored_numeric_text;
+    let converted_text;
     let value = match (source, value) {
         (CastType::Numeric, Value::Blob(stored)) => {
-            stored_numeric_text = Value::build_text(turso_core::stored_numeric_text(stored)?);
-            &stored_numeric_text
+            converted_text = Value::build_text(turso_core::stored_numeric_text(stored)?);
+            &converted_text
+        }
+        (CastType::BpChar, Value::Text(text)) if target.is_string() && target != BpChar => {
+            converted_text = Value::build_text(text.as_str().trim_end_matches(' ').to_string());
+            &converted_text
         }
         _ => value,
     };
@@ -365,6 +464,12 @@ pub(crate) fn convert(
         (value, source.is_string(), type_input(target.oid()))
     {
         return read(Some(connection), text.as_str());
+    }
+    if let (Value::Numeric(number), true, Date | Time | Timestamp | TimestampTz) =
+        (value, source.is_string(), target)
+    {
+        let read = type_input(target.oid()).expect("a date or time type has an INPUT");
+        return read(Some(connection), &Value::Numeric(*number).to_string());
     }
     if let (Bytea, Some(target)) = (source, target.integer_type()) {
         return from_bytea(value, target);
@@ -379,6 +484,21 @@ pub(crate) fn convert(
         let read = type_input(target.oid()).expect("jsonb has an INPUT");
         return read(Some(connection), text.as_str());
     }
+    if let Some(converted) = between_date_and_timestamps(value, source, target) {
+        return converted;
+    }
+    if let Some(converted) = between_time_and_interval(value, source, target) {
+        return converted;
+    }
+    if let (Inet, Cidr) = (source, target) {
+        return inet_to_cidr(value);
+    }
+    if let (Char, Int4) = (source, target) {
+        return char_to_int4(value);
+    }
+    if let (Value::Numeric(Numeric::Integer(number)), Int4, Char) = (value, source, target) {
+        return char_from_int4(*number);
+    }
     if target.is_integer() {
         return to_integer(value, source, target);
     }
@@ -389,11 +509,59 @@ pub(crate) fn convert(
         return to_oid(value, source);
     }
     match target {
-        Text => to_text(connection, value, source),
+        Text | Varchar | BpChar => to_text(connection, value, source),
         Name => to_name(connection, value, source),
         Bool => to_bool(value),
         Numeric => to_numeric(value, source),
         _ => Ok(value.clone()),
+    }
+}
+
+/// The cast between date, timestamp and timestamptz, for a value of the
+/// stored form. The session time zone is UTC, so a timestamp and a timestamptz
+/// store the same number.
+fn between_date_and_timestamps(
+    value: &Value,
+    source: CastType,
+    target: CastType,
+) -> Option<Result<Value>> {
+    let Value::Numeric(Numeric::Integer(stored)) = value else {
+        return None;
+    };
+    match (source, target) {
+        (Date, Timestamp | TimestampTz) => Some(
+            i32::try_from(*stored)
+                .map_err(|_| date_out_of_range())
+                .and_then(date_to_timestamp)
+                .map(Value::from_i64),
+        ),
+        (Timestamp | TimestampTz, Date) => {
+            Some(timestamp_to_date(*stored).map(|days| Value::from_i64(i64::from(days))))
+        }
+        (Timestamp | TimestampTz, Time) => {
+            Some(timestamp_to_time(*stored).map(|time| time.map_or(Value::Null, Value::from_i64)))
+        }
+        _ => None,
+    }
+}
+
+/// The cast between time and interval: a time is the interval since midnight,
+/// and an interval is the time of its fraction of a day.
+fn between_time_and_interval(
+    value: &Value,
+    source: CastType,
+    target: CastType,
+) -> Option<Result<Value>> {
+    match (source, target, value) {
+        (Time, Interval, Value::Numeric(Numeric::Integer(stored))) => {
+            Some(Ok(time_to_interval(*stored).to_value()))
+        }
+        (Interval, Time, Value::Blob(_)) => Some(
+            crate::pg_type::Interval::from_value(value)
+                .and_then(interval_to_time)
+                .map(Value::from_i64),
+        ),
+        _ => None,
     }
 }
 
@@ -627,20 +795,32 @@ fn to_text(connection: &Arc<Connection>, value: &Value, source: CastType) -> Res
         }
         (Value::Numeric(Numeric::Integer(n)), CastType::RegClass) => regclass_text(connection, *n),
         (Value::Numeric(Numeric::Integer(n)), CastType::RegType) => regtype_text(connection, *n),
+        (Value::Numeric(Numeric::Integer(stored)), CastType::Date) => i32::try_from(*stored)
+            .map(date_text)
+            .map_err(|_| date_out_of_range())?,
+        (Value::Numeric(Numeric::Integer(stored)), CastType::Time) => {
+            time_text(*stored).ok_or_else(time_out_of_range)?
+        }
+        (Value::Numeric(Numeric::Integer(stored)), CastType::Timestamp) => {
+            timestamp_text(*stored).ok_or_else(timestamp_out_of_range)?
+        }
+        (Value::Numeric(Numeric::Integer(stored)), CastType::TimestampTz) => {
+            timestamptz_text(*stored).ok_or_else(timestamp_out_of_range)?
+        }
+        (Value::Numeric(Numeric::Integer(n)), CastType::Char) if u8::try_from(*n).is_ok() => {
+            char_text(*n as u8)
+        }
         (Value::Numeric(Numeric::Integer(n)), _) => n.to_string(),
         (Value::Numeric(Numeric::Float(f)), CastType::Float4) => float4_text(f64::from(*f) as f32),
         (Value::Numeric(Numeric::Float(f)), CastType::Float8) => float8_text(f64::from(*f)),
         (Value::Blob(bytes), CastType::Bytea) => encode_bytea(bytes, false),
         (Value::Blob(bytes), CastType::MacAddr | CastType::MacAddr8) => mac_address_text(bytes),
+        (Value::Blob(_), CastType::Inet | CastType::Cidr) => network_text(value)?,
+        (Value::Blob(_), CastType::Uuid) => crate::pg_type::uuid_output(value)?,
+        (Value::Blob(_), CastType::Interval) => interval_text(Interval::from_value(value)?),
         (Value::Blob(bytes), CastType::Int2Vector | CastType::OidVector) => {
             match vector_text(bytes) {
                 Some(text) => text,
-                None => return Ok(value.clone()),
-            }
-        }
-        (Value::Text(_), CastType::TimestampTz) => {
-            match value_text(value, TextType::TimestampTz, connection) {
-                Some(text) => text.into_owned(),
                 None => return Ok(value.clone()),
             }
         }

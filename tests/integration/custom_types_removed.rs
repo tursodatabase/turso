@@ -1,6 +1,6 @@
 use std::sync::Arc;
 use tempfile::TempDir;
-use turso_core::dialect::Dialect;
+use turso_core::dialect::{Dialect, DialectChecks, DialectTyping};
 use turso_core::{
     ConnectOpts, Database, DatabaseOpts, MemoryIO, OpenFlags, PlatformIO, SessionRole, IO,
 };
@@ -9,6 +9,47 @@ use turso_sqlite::SqliteDialect;
 struct CustomTypesDialect;
 
 impl Dialect for CustomTypesDialect {
+    fn fires_triggers_in_name_order(&self) -> bool {
+        false
+    }
+
+    fn trigger_assign_function(&self) -> Option<&'static str> {
+        None
+    }
+
+    fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
+        turso_core::schema::ident::SqliteIdentRules::get()
+    }
+
+    fn is_value_keyword(&self, _word: &str) -> bool {
+        false
+    }
+
+    fn is_constant_that_cannot_fail(&self, _expr: &turso_core::ast::Expr) -> bool {
+        false
+    }
+
+    fn resolve_sql_function(
+        &self,
+        _scope: &turso_core::FunctionScope<'_>,
+        _name: &str,
+        _argument_count: usize,
+    ) -> turso_core::Result<Option<turso_core::SqlFunction>> {
+        Ok(None)
+    }
+
+    fn is_stable_function(&self, _func: &turso_core::Func) -> bool {
+        false
+    }
+
+    fn type_of(
+        &self,
+        expr: &turso_core::ast::Expr,
+        typer: &turso_core::dialect::ExprTyper,
+    ) -> turso_core::dialect::ExprType {
+        turso_sqlite::sqlite_type_of(expr, typer)
+    }
+
     fn name(&self) -> &'static str {
         "custom-types"
     }
@@ -27,15 +68,16 @@ impl Dialect for CustomTypesDialect {
         SqliteDialect.parse_internal_column_definition(sql)
     }
 
-    fn parameter_marker_ranges(
-        &self,
-        sql: &str,
-    ) -> turso_core::Result<Vec<std::ops::Range<usize>>> {
-        SqliteDialect.parameter_marker_ranges(sql)
-    }
-
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
+    }
+
+    fn checks(&self) -> &dyn DialectChecks {
+        &SqliteDialect
+    }
+
+    fn typing(&self) -> &dyn DialectTyping {
+        &SqliteDialect
     }
 
     fn parse(&self, sql: &str) -> turso_core::Result<(Option<turso_core::ast::Cmd>, usize)> {
@@ -81,12 +123,11 @@ fn custom_type_features_are_refused() {
         .connect(ConnectOpts::new(SessionRole::Superuser))
         .unwrap();
     for sql in [
-        "CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100",
         "CREATE TYPE mood AS ENUM ('sad', 'ok')",
         "CREATE TYPE point AS STRUCT(x INT, y INT)",
         "CREATE TYPE id AS UNION(a INT, b TEXT)",
         "CREATE DOMAIN positive AS integer CHECK (value > 0)",
-        "DROP TYPE cents",
+        "DROP TYPE mood",
         "DROP DOMAIN positive",
         "CREATE TABLE t(a INTEGER[]) STRICT",
         "SELECT ARRAY[1, 2]",
@@ -104,14 +145,19 @@ fn custom_type_features_are_refused() {
 }
 
 #[test]
+fn the_base_syntax_of_create_type_is_a_syntax_error() {
+    let db = open(":memory:", DatabaseOpts::new(), Arc::new(SqliteDialect)).unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    let error = error_of(conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100"));
+    assert!(error.contains("after the type name"), "{error}");
+}
+
+#[test]
 fn a_database_with_custom_types_is_refused() {
     let temp_dir = TempDir::new().unwrap();
     let cases = [
-        (
-            "builtin_type.db",
-            "CREATE TABLE t(id INTEGER PRIMARY KEY, n smallint) STRICT",
-            "column t.n has a custom type",
-        ),
         (
             "array.db",
             "CREATE TABLE t(id INTEGER PRIMARY KEY, a integer[]) STRICT",
@@ -119,7 +165,7 @@ fn a_database_with_custom_types_is_refused() {
         ),
         (
             "created_type.db",
-            "CREATE TYPE neg BASE integer ENCODE -value DECODE -value",
+            "CREATE TYPE mood AS ENUM ('sad', 'ok')",
             "the database has a table of custom types",
         ),
     ];
@@ -146,4 +192,62 @@ fn a_database_with_custom_types_is_refused() {
             "{file}: {error}"
         );
     }
+}
+
+/// `union_value()` takes its union type from the column that it writes. A
+/// nested `union_value()` takes the type of the variant, and after it the
+/// type of the column applies again.
+#[test]
+fn union_value_resolves_tags_against_the_written_column() {
+    let db = open(
+        ":memory:",
+        DatabaseOpts::new(),
+        Arc::new(CustomTypesDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    // In each COALESCE, the second union_value() comes after a nested
+    // union_value(). Its tag is a variant of outer_u and not of inner_u.
+    for sql in [
+        "CREATE TYPE inner_u AS UNION(i INT, t TEXT)",
+        "CREATE TYPE outer_u AS UNION(n inner_u, s TEXT)",
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, a outer_u, b inner_u) STRICT",
+        "INSERT INTO t VALUES \
+         (1, COALESCE(union_value('n', union_value('t', 'x')), union_value('s', 'y')), \
+         union_value('i', 7))",
+        "INSERT INTO t VALUES (2, union_value('s', 'y'), union_value('t', 'z'))",
+        "UPDATE t SET \
+         a = COALESCE(union_value('n', union_value('i', 8)), union_value('s', 'y')), \
+         b = union_value('t', 'w') \
+         WHERE id = 2",
+        "INSERT INTO t VALUES (1, NULL, NULL) ON CONFLICT(id) DO UPDATE SET \
+         a = COALESCE(union_value('n', union_value('i', 9)), union_value('s', 'y')), \
+         b = union_value('t', 'v')",
+    ] {
+        conn.execute(sql)
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
+    let rows = crate::common::limbo_exec_rows(
+        &conn,
+        "SELECT id, union_tag(a), union_tag(b), union_extract(b, 't') FROM t ORDER BY id",
+    );
+    assert_eq!(
+        rows,
+        vec![
+            vec![
+                rusqlite::types::Value::Integer(1),
+                rusqlite::types::Value::Text("n".into()),
+                rusqlite::types::Value::Text("t".into()),
+                rusqlite::types::Value::Text("v".into()),
+            ],
+            vec![
+                rusqlite::types::Value::Integer(2),
+                rusqlite::types::Value::Text("n".into()),
+                rusqlite::types::Value::Text("t".into()),
+                rusqlite::types::Value::Text("w".into()),
+            ],
+        ]
+    );
 }

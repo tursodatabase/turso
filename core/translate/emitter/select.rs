@@ -568,6 +568,7 @@ pub(crate) fn emit_materialized_build_inputs(
             } => build_materialized_input_columns(*num_keys, payload_columns)?,
         };
         let ephemeral_table = Arc::new(BTreeTable::new(
+            resolver.schema().ident_rules(),
             0,
             format!("hash_build_input_{internal_id}"),
             crate::alloc::vec![],
@@ -592,7 +593,6 @@ pub(crate) fn emit_materialized_build_inputs(
             &spec.key_exprs,
             &spec.payload_columns,
             &build_inputs,
-            resolver,
         )?;
 
         // Make the materialization plan show up as a subtree in EXPLAIN QUERY PLAN output.
@@ -934,7 +934,7 @@ fn build_materialized_input_columns(
 /// The join order is the original prefix up to (but excluding) the probe table, plus
 /// the build table itself. This filters build rows using only prior join constraints
 /// and then prunes any tables already captured by earlier key+payload materializations.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_materialized_build_input_plan(
     plan: &SelectPlan,
     build_table_idx: usize,
@@ -945,7 +945,6 @@ fn build_materialized_build_input_plan(
     key_exprs: &[Expr],
     payload_columns: &[MaterializedColumnRef],
     materialized_build_inputs: &HashMap<usize, MaterializedBuildInput>,
-    resolver: &Resolver,
 ) -> Result<SelectPlan> {
     // Build a materialization subplan that only includes the join prefix
     // (all tables prior to the probe + the build table). The resulting plan
@@ -1108,7 +1107,6 @@ fn build_materialized_build_input_plan(
                 joined_table,
                 &mut where_clause,
                 is_outer_join,
-                resolver,
             );
         }
     }
@@ -1124,7 +1122,7 @@ fn build_materialized_build_input_plan(
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
         }],
         MaterializedBuildInputMode::KeyPayload { num_keys, .. } => {
             turso_assert!(
@@ -1139,7 +1137,7 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
-                    values_condition_type: None,
+                    values_type: None,
                 });
             }
             for payload in payload_columns.iter() {
@@ -1165,7 +1163,7 @@ fn build_materialized_build_input_plan(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
-                    values_condition_type: None,
+                    values_type: None,
                 });
             }
             result_columns

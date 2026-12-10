@@ -182,3 +182,49 @@ test median-of-a-numeric-is-refused {
 expect error {
     not supported
 }
+
+# trunc(numeric, integer) has a row in pg_proc that the trunc() of SQLite,
+# which takes one argument, does not have.
+test trunc-of-a-numeric-to-a-number-of-digits {
+    SELECT trunc(1.55, 1), trunc(-1.55, 1), trunc(123.456, -1), trunc(1.55), round(1.55, 1);
+}
+expect {
+    1.5|-1.5|120|1|1.6
+}
+
+test cast-to-numeric-with-a-precision-and-a-scale-rounds {
+    SELECT '1.239'::numeric(5, 2), CAST(1.5 AS numeric(3)), 2.5::numeric(2, 0), (-1.239)::numeric(5, 2), 12.34::numeric(4, 1);
+}
+expect {
+    1.24|2|3|-1.24|12.3
+}
+
+test cast-to-numeric-with-a-precision-refuses-a-number-that-is-too-large {
+    SELECT 1234.5::numeric(5, 2);
+}
+@sqlstate 22003
+expect error {
+    numeric field overflow
+}
+
+test cast-to-numeric-with-a-negative-scale-rounds-to-tens {
+    SELECT 1234::numeric(4, -2), 'NaN'::numeric(3, 1);
+}
+expect {
+    1200|NaN
+}
+
+test numeric-function-of-pg-cast-rounds-to-the-type-modifier {
+    SELECT "numeric"(1.239, 327686), "numeric"(2.5, 262148), "numeric"(1.5, -1);
+}
+expect {
+    1.24|3|1.5
+}
+
+test numeric-function-of-pg-cast-refuses-a-number-that-is-too-large {
+    SELECT "numeric"(1234.5, 327686);
+}
+@sqlstate 22003
+expect error {
+    numeric field overflow
+}

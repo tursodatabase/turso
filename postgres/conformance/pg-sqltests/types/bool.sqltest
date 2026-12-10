@@ -313,3 +313,56 @@ test exists-subquery-output {
 expect {
     t
 }
+
+# A condition is a boolean wherever its result goes: a subquery, a VALUES
+# list, a common table expression, a UNION and a CASE all keep the type.
+test boolean-comparison-through-a-subquery {
+    SELECT x FROM (SELECT 1 < 2 AS x) s;
+}
+expect {
+    t
+}
+
+test boolean-condition-in-a-values-list {
+    VALUES (1 < 2), (NOT true);
+}
+expect {
+    t
+    f
+}
+
+test boolean-condition-in-a-values-subquery {
+    SELECT column1 FROM (VALUES (1 < 2)) s;
+}
+expect {
+    t
+}
+
+test boolean-condition-in-a-common-table-expression {
+    WITH c AS (VALUES (1 < 2)) SELECT * FROM c;
+}
+expect {
+    t
+}
+
+test boolean-condition-in-a-union {
+    SELECT 1 < 2 UNION ALL SELECT NOT true;
+}
+expect {
+    t
+    f
+}
+
+test boolean-condition-in-a-case {
+    SELECT CASE WHEN 1 < 2 THEN 2 < 3 ELSE 3 < 2 END;
+}
+expect {
+    t
+}
+
+test boolean-condition-in-coalesce {
+    SELECT coalesce(NULL, 1 < 2);
+}
+expect {
+    t
+}

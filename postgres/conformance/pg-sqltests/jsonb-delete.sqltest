@@ -355,17 +355,11 @@ expect {
 
 # Known differences of -
 
-# A cast to inet is a cast to text in tursopg, so the row of text takes it and
-# - deletes the key. PostgreSQL has no jsonb - inet.
-@compat-gap "operator:jsonb - inet"
 test jsonb-delete-of-inet {
     SELECT '{"10.0.0.1":1}'::jsonb - '10.0.0.1'::inet;
 }
 @sqlstate 42883
 expect error {}
-expect @tursopg {
-    {}
-}
 
 test jsonb-delete-in-check-constraint {
     CREATE TABLE checked_rest (data jsonb CHECK (data - 'a' <> '{}'));

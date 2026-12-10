@@ -5,7 +5,7 @@ use crate::error::sqlstate_error;
 use crate::functions::{float4_text, float8_text};
 use turso_core::ast;
 use turso_core::schema::{OperatorArg, OperatorSignature};
-use turso_core::types::{Conversion, TextInput, TextOutput, Type};
+use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{LimboError, Numeric, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -40,7 +40,9 @@ impl Type for Float8 {
     }
 
     fn output(&self) -> Option<TextOutput> {
-        Some(|value| float_output(value, float8_text))
+        Some(TextOutput::from_fn(|value| {
+            float_output(value, float8_text)
+        }))
     }
 
     fn coerce(&self) -> Option<Conversion> {
@@ -51,6 +53,10 @@ impl Type for Float8 {
 
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
         float_operators()
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -72,7 +78,9 @@ impl Type for Float4 {
     }
 
     fn output(&self) -> Option<TextOutput> {
-        Some(|value| float_output(value, |number| float4_text(number as f32)))
+        Some(TextOutput::from_fn(|value| {
+            float_output(value, |number| float4_text(number as f32))
+        }))
     }
 
     fn coerce(&self) -> Option<Conversion> {
@@ -83,6 +91,10 @@ impl Type for Float4 {
 
     fn operator_signatures(&self) -> Vec<OperatorSignature> {
         float_operators()
+    }
+
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 

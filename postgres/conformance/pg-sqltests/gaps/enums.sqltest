@@ -638,3 +638,152 @@ test enum-compared-with-a-text-that-is-not-a-label-in-an-empty-table {
 expect error {
     invalid input value for enum mood: "nope"
 }
+
+setup mood_arrays {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE t (id int PRIMARY KEY, ms mood[]);
+    INSERT INTO t VALUES (1, '{sad,happy}'), (2, '{ok}');
+}
+
+@setup mood_arrays
+@compat-gap "type:_mood"
+test enum-array-any-with-an-untyped-label {
+    SELECT id FROM t WHERE 'sad' = ANY(ms) ORDER BY id;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup mood_arrays
+@compat-gap "type:_mood"
+test enum-array-all-with-an-untyped-label {
+    SELECT id FROM t WHERE 'ok' <> ALL(ms) ORDER BY id;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup mood_arrays
+@compat-gap "type:_mood"
+test enum-array-position-of-an-untyped-label {
+    SELECT array_position(ms, 'happy') FROM t WHERE id = 1;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup mood_arrays
+@compat-gap "type:_mood"
+test enum-array-remove-of-an-untyped-label {
+    SELECT array_remove(ms, 'sad') FROM t ORDER BY id;
+}
+expect {
+    {happy}
+    {ok}
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup mood_arrays
+@compat-gap "type:_mood"
+test enum-array-append-of-an-untyped-label {
+    SELECT array_append(ms, 'ok') FROM t ORDER BY id;
+}
+expect {
+    {sad,happy,ok}
+    {ok,ok}
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+setup mood_values {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE t (id int PRIMARY KEY, m mood, ms mood[]);
+    INSERT INTO t VALUES (1, 'happy', '{happy,sad}'), (2, 'ok', '{ok}');
+}
+
+@setup mood_values
+@compat-gap "type:_mood"
+test enum-array-equals-an-untyped-array-literal {
+    SELECT id FROM t WHERE ms = '{ok}';
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup mood_values
+@compat-gap "type:_mood"
+test enum-array-differs-from-an-untyped-array-literal {
+    SELECT id FROM t WHERE ms <> '{ok}';
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup mood_values
+@compat-gap "type:_mood"
+test enum-array-in-a-list-of-untyped-array-literals {
+    SELECT id FROM t WHERE ms IN ('{ok}');
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup mood_values
+@compat-gap "type:_mood"
+test enum-any-an-untyped-array-literal {
+    SELECT id FROM t WHERE m = ANY('{sad,ok}') ORDER BY id;
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup mood_values
+@compat-gap "type:_mood"
+test enum-all-an-untyped-array-literal {
+    SELECT id FROM t WHERE m <> ALL('{sad,ok}') ORDER BY id;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@setup mood_values
+@compat-gap "type:_mood"
+test enum-array-concatenated-with-an-untyped-label {
+    SELECT ms || 'sad' FROM t WHERE id = 1;
+}
+@sqlstate 22P02
+expect error {
+    malformed array literal: "sad"
+}
+@sqlstate 0A000
+expect @tursopg error {
+    operator || of an enum array and a value of unknown type is not supported
+}
+
+@setup mood_values
+@compat-gap "type:_mood"
+test enum-array-concatenated-with-an-untyped-array-literal {
+    SELECT array_cat(ms, '{sad}') FROM t WHERE id = 1;
+}
+expect {
+    {happy,sad,sad}
+}
+@sqlstate 0A000
+expect @tursopg error {}

@@ -684,6 +684,62 @@ impl WriteSql for Stmt {
                 s.comma(roles, context)
             }
             Self::Grant(grant) => grant.write_sql(s, context),
+            // The frontend's text of the statement, `sql`, is in another
+            // syntax, so the function is written as the engine has it: the
+            // parameters by their numbers, and the body that reads them.
+            Self::CreateFunction {
+                or_replace,
+                name,
+                argument_count,
+                body,
+                sql: _,
+            } => {
+                s.keyword("CREATE")?;
+                if *or_replace {
+                    s.keyword("OR")?;
+                    s.keyword("REPLACE")?;
+                }
+                s.text("FUNCTION")?;
+                name.write_sql(s, context)?;
+                s.punct("(")?;
+                for position in 1..=*argument_count {
+                    if position > 1 {
+                        s.punct(",")?;
+                    }
+                    s.text(&format!("?{position}"))?;
+                }
+                s.punct(")")?;
+                s.text("RETURN")?;
+                body.write_sql(s, context)
+            }
+            Self::DropFunction {
+                if_exists,
+                functions,
+            } => {
+                s.keyword("DROP")?;
+                s.text("FUNCTION")?;
+                if *if_exists {
+                    s.keyword("IF")?;
+                    s.keyword("EXISTS")?;
+                }
+                for (i, function) in functions.iter().enumerate() {
+                    if i > 0 {
+                        s.punct(",")?;
+                    }
+                    function.name.write_sql(s, context)?;
+                    if let Some(types) = &function.argument_types {
+                        s.punct("(")?;
+                        for (j, type_name) in types.iter().enumerate() {
+                            if j > 0 {
+                                s.punct(",")?;
+                            }
+                            s.text(type_name)?;
+                        }
+                        s.punct(")")?;
+                    }
+                }
+                Ok(())
+            }
             Self::CreateType {
                 if_not_exists,
                 type_name,
@@ -726,61 +782,6 @@ impl WriteSql for Stmt {
                         if let Some(identity) = identity {
                             s.text("IDENTITY")?;
                             s.text(&identity.to_string())?;
-                        }
-                    }
-                    CreateTypeBody::CustomType {
-                        params,
-                        base,
-                        encode,
-                        coerce,
-                        decode,
-                        operators,
-                        default,
-                    } => {
-                        // Parameters
-                        if !params.is_empty() {
-                            s.punct("(")?;
-                            for (i, param) in params.iter().enumerate() {
-                                if i > 0 {
-                                    s.punct(",")?;
-                                }
-                                s.text(&param.name)?;
-                                if let Some(ref ty) = param.ty {
-                                    s.text(ty)?;
-                                }
-                            }
-                            s.punct(")")?;
-                        }
-                        // BASE
-                        s.text("BASE")?;
-                        s.text(base)?;
-                        // ENCODE
-                        if let Some(ref encode) = encode {
-                            s.text("ENCODE")?;
-                            encode.write_sql(s, context)?;
-                        }
-                        // COERCE
-                        if let Some(ref coerce) = coerce {
-                            s.text("COERCE")?;
-                            coerce.write_sql(s, context)?;
-                        }
-                        // DECODE
-                        if let Some(ref decode) = decode {
-                            s.text("DECODE")?;
-                            decode.write_sql(s, context)?;
-                        }
-                        // DEFAULT
-                        if let Some(ref default) = default {
-                            s.text("DEFAULT")?;
-                            default.write_sql(s, context)?;
-                        }
-                        // OPERATOR clauses
-                        for op in operators {
-                            s.text("OPERATOR")?;
-                            s.text(&format!("'{}'", op.op))?;
-                            if let Some(ref func_name) = op.func_name {
-                                s.text(func_name)?;
-                            }
                         }
                     }
                 }
@@ -1081,6 +1082,7 @@ impl WriteSql for Expr {
                 order_by,
                 within_group,
                 filter_over,
+                schema_expr: _,
             } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
@@ -1108,7 +1110,11 @@ impl WriteSql for Expr {
                 filter_over.write_sql(s, context)?;
                 Ok(())
             }
-            Self::FunctionCallStar { name, filter_over } => {
+            Self::FunctionCallStar {
+                name,
+                filter_over,
+                schema_expr: _,
+            } => {
                 name.write_sql(s, context)?;
                 s.punct("(")?;
                 s.punct("*")?;
@@ -1194,7 +1200,15 @@ impl WriteSql for Expr {
                 }
                 Ok(())
             }
-            Self::Literal(lit) => lit.write_sql(s, context),
+            Self::Literal(lit) | Self::TypedConst { value: lit, .. } => lit.write_sql(s, context),
+            // Written with the function id, since that is all the engine knows.
+            // Not valid SQL.
+            Self::TypedCall { function, args, .. } => {
+                s.text(&format!("f{}", function.0))?;
+                s.punct("(")?;
+                comma(args, s, context)?;
+                s.punct(")")
+            }
             Self::Name(name) => name.write_sql(s, context),
             Self::NotNull(sub_expr) => {
                 sub_expr.write_sql(s, context)?;
@@ -1235,14 +1249,15 @@ impl WriteSql for Expr {
                 op.write_sql(s, context)?;
                 sub_expr.write_sql(s, context)
             }
-            Self::Variable(var) => {
-                if let Some(name) = var.name.as_deref() {
-                    return s.text(name);
+            Self::Parameter(parameter) => match &parameter.kind {
+                ParameterKind::Named(name) => s.text(name),
+                ParameterKind::Anonymous
+                | ParameterKind::Numbered
+                | ParameterKind::CallerColumn { .. } => {
+                    let indexed = format!("?{}", parameter.index.get());
+                    s.text(indexed.as_str())
                 }
-
-                let indexed = format!("?{}", var.index.get());
-                s.text(indexed.as_str())
-            }
+            },
             Self::Default => s.keyword("DEFAULT"),
             Self::Array { elements } => {
                 s.text("ARRAY")?;
@@ -1714,6 +1729,10 @@ impl WriteSql for AlterTableBody {
                 s.keyword("DROP")?;
                 s.keyword("COLUMN")?;
                 name.write_sql(s, context)
+            }
+            Self::AddConstraint(constraint) => {
+                s.keyword("ADD")?;
+                constraint.write_sql(s, context)
             }
             Self::OwnerTo { role, .. } => {
                 s.text("OWNER")?;

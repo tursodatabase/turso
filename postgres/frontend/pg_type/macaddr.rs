@@ -1,9 +1,9 @@
 //! PostgreSQL's macaddr and macaddr8 types.
 
-use super::{FormatName, RegisteredType};
+use super::{is_c_space, FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{Conversion, Representation, StorageClass, TextInput, TextOutput, Type};
+use turso_core::types::{Conversion, Order, TextInput, TextOutput, Type};
 use turso_core::{Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -66,7 +66,7 @@ impl Type for MacAddress {
     }
 
     fn output(&self) -> Option<TextOutput> {
-        Some(mac_address_output)
+        Some(TextOutput::from_fn(mac_address_output))
     }
 
     fn encode(&self) -> Option<Conversion> {
@@ -76,23 +76,8 @@ impl Type for MacAddress {
         }))
     }
 
-    fn representation(&self) -> Representation {
-        Representation::Encoded
-    }
-
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        true
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Blob)
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -173,10 +158,6 @@ fn invalid_syntax(type_name: &str, text: &str) -> turso_core::LimboError {
         format!("invalid input syntax for type {type_name}: \"{text}\""),
         None,
     )
-}
-
-fn is_c_space(byte: u8) -> bool {
-    matches!(byte, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
 fn hex_digit(byte: Option<&u8>) -> Option<u8> {

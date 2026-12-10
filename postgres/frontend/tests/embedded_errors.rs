@@ -590,6 +590,721 @@ fn foreign_key_update_reports_structured_fields() {
 }
 
 #[test]
+fn foreign_key_removal_of_a_referenced_parent_key_reports_structured_fields() {
+    for sql in ["DELETE FROM parent", "UPDATE parent SET id = 2"] {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE parent (id INT PRIMARY KEY)")
+            .unwrap();
+        conn.execute("CREATE TABLE child (pid INT REFERENCES parent(id))")
+            .unwrap();
+        conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+        conn.execute("INSERT INTO child VALUES (1)").unwrap();
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{sql}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.table_name.as_deref(), Some("child"), "{sql}");
+        assert_eq!(
+            cv.constraint_name.as_deref(),
+            Some("child_pid_fkey"),
+            "{sql}"
+        );
+        assert_eq!(
+            e.message,
+            "update or delete on table \"parent\" violates foreign key constraint \"child_pid_fkey\" on table \"child\"",
+            "{sql}"
+        );
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is still referenced from table \"child\"."),
+            "{sql}"
+        );
+        let mut stmt = conn.prepare("SELECT id FROM parent").unwrap();
+        assert_eq!(
+            stmt.run_collect_rows().unwrap(),
+            vec![vec![Value::from_i64(1)]],
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn foreign_key_update_of_a_referenced_composite_key_reports_the_old_key() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE parent (a INT, b TEXT, PRIMARY KEY (a, b))")
+        .unwrap();
+    conn.execute("CREATE TABLE child (a INT, b TEXT, CONSTRAINT child_fk FOREIGN KEY (a, b) REFERENCES parent(a, b))").unwrap();
+    conn.execute("INSERT INTO parent VALUES (1, 'x')").unwrap();
+    conn.execute("INSERT INTO child VALUES (1, 'x')").unwrap();
+    let e = exec_err(&conn, "UPDATE parent SET a = 2");
+    assert_eq!(e.sqlstate, "23503");
+    let cv = constraint_violation(&e);
+    assert_eq!(cv.constraint_name.as_deref(), Some("child_fk"));
+    assert_eq!(
+        cv.detail.as_deref(),
+        Some("Key (a, b)=(1, x) is still referenced from table \"child\".")
+    );
+}
+
+#[test]
+fn foreign_key_restrict_reports_restrict_violation() {
+    for sql in ["DELETE FROM parent", "UPDATE parent SET id = 2"] {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE parent (id INT PRIMARY KEY)")
+            .unwrap();
+        conn.execute(
+            "CREATE TABLE child (pid INT REFERENCES parent(id) ON DELETE RESTRICT ON UPDATE RESTRICT)",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+        conn.execute("INSERT INTO child VALUES (1)").unwrap();
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23001", "{sql}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.table_name.as_deref(), Some("child"), "{sql}");
+        assert_eq!(
+            e.message,
+            "update or delete on table \"parent\" violates RESTRICT setting of foreign key constraint \"child_pid_fkey\" on table \"child\"",
+            "{sql}"
+        );
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is referenced from table \"child\"."),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn foreign_key_restrict_applies_only_to_its_own_action() {
+    for (actions, sql) in [
+        (
+            "ON DELETE RESTRICT ON UPDATE NO ACTION",
+            "UPDATE parent SET id = 2",
+        ),
+        (
+            "ON DELETE NO ACTION ON UPDATE RESTRICT",
+            "DELETE FROM parent",
+        ),
+    ] {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE parent (id INT PRIMARY KEY)")
+            .unwrap();
+        conn.execute(format!(
+            "CREATE TABLE child (pid INT REFERENCES parent(id) {actions})"
+        ))
+        .unwrap();
+        conn.execute("INSERT INTO parent VALUES (1)").unwrap();
+        conn.execute("INSERT INTO child VALUES (1)").unwrap();
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{actions}: {sql}");
+        assert_eq!(
+            constraint_violation(&e).detail.as_deref(),
+            Some("Key (id)=(1) is still referenced from table \"child\"."),
+            "{actions}: {sql}"
+        );
+    }
+}
+
+#[test]
+fn foreign_key_violation_of_several_rows_reports_the_first_row() {
+    let (_io, conn) = pg_connection_with_fk();
+    for sql in [
+        "CREATE TABLE parent (id INT PRIMARY KEY)",
+        "CREATE TABLE child (pid INT REFERENCES parent(id))",
+        "INSERT INTO parent VALUES (1), (2), (3)",
+        "INSERT INTO child VALUES (1), (3)",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, detail) in [
+        (
+            "DELETE FROM parent",
+            "Key (id)=(1) is still referenced from table \"child\".",
+        ),
+        (
+            "INSERT INTO child VALUES (98), (99)",
+            "Key (pid)=(98) is not present in table \"parent\".",
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{sql}");
+        assert_eq!(
+            constraint_violation(&e).detail.as_deref(),
+            Some(detail),
+            "{sql}"
+        );
+    }
+}
+
+/// PostgreSQL 18 names a table that was created with a quoted name as it was
+/// written, and so does the default name of its foreign key.
+#[test]
+fn foreign_key_violation_names_a_quoted_child_table_as_it_was_written() {
+    let (_io, conn) = pg_connection_with_fk();
+    for sql in [
+        r#"CREATE TABLE "Par" (id INT PRIMARY KEY)"#,
+        r#"CREATE TABLE "Chi" (pid INT REFERENCES "Par"(id))"#,
+        r#"INSERT INTO "Par" VALUES (1)"#,
+        r#"INSERT INTO "Chi" VALUES (1)"#,
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    for (sql, detail) in [
+        // One row fails at once.
+        (
+            r#"INSERT INTO "Chi" VALUES (5)"#,
+            r#"Key (pid)=(5) is not present in table "Par"."#,
+        ),
+        // The violation of one of several rows is counted.
+        (
+            r#"INSERT INTO "Chi" VALUES (5), (6)"#,
+            r#"Key (pid)=(5) is not present in table "Par"."#,
+        ),
+        (
+            r#"UPDATE "Chi" SET pid = 7"#,
+            r#"Key (pid)=(7) is not present in table "Par"."#,
+        ),
+    ] {
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{sql}");
+        assert_eq!(
+            e.message,
+            r#"insert or update on table "Chi" violates foreign key constraint "Chi_pid_fkey""#,
+            "{sql}"
+        );
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.table_name.as_deref(), Some("Chi"), "{sql}");
+        assert_eq!(cv.constraint_name.as_deref(), Some("Chi_pid_fkey"), "{sql}");
+        assert_eq!(cv.detail.as_deref(), Some(detail), "{sql}");
+    }
+}
+
+#[test]
+fn foreign_key_violation_does_not_name_a_key_that_a_later_row_repaired() {
+    let cases: [(&[&str], &str, &str); 2] = [
+        (
+            &["CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES t(id))"],
+            // Row 3 adds key 12, which row 2 references. Key 99 stays missing.
+            "INSERT INTO t VALUES (10, 99), (11, 12), (12, NULL)",
+            "Key (pid)=(12)",
+        ),
+        (
+            &[
+                "CREATE TABLE parent (id INT PRIMARY KEY)",
+                "CREATE TABLE child (pid INT REFERENCES parent(id))",
+                "INSERT INTO parent VALUES (1), (2), (3)",
+                "INSERT INTO child VALUES (1), (2)",
+            ],
+            // Row 3 puts back key 2, which row 2 removed. Key 1 stays removed.
+            "UPDATE parent SET id = CASE id WHEN 1 THEN 11 WHEN 2 THEN 12 ELSE 2 END",
+            "Key (id)=(2)",
+        ),
+    ];
+    for (setup, sql, repaired_key) in cases {
+        let (_io, conn) = pg_connection_with_fk();
+        for statement in setup {
+            conn.execute(*statement).unwrap();
+        }
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23503", "{sql}");
+        assert!(
+            !e.detail
+                .as_deref()
+                .is_some_and(|detail| detail.starts_with(repaired_key)),
+            "{sql}: {:?}",
+            e.detail
+        );
+    }
+}
+
+#[test]
+fn foreign_key_restrict_reports_a_row_that_references_its_own_old_key() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, par INT REFERENCES t(id) ON UPDATE RESTRICT)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO t VALUES (3, NULL), (4, 3)")
+        .unwrap();
+    let e = exec_err(&conn, "UPDATE t SET id = 5, par = 4 WHERE id = 4");
+    assert_eq!(e.sqlstate, "23001");
+    assert_eq!(
+        e.message,
+        "update or delete on table \"t\" violates RESTRICT setting of foreign key constraint \"t_par_fkey\" on table \"t\""
+    );
+    assert_eq!(
+        constraint_violation(&e).detail.as_deref(),
+        Some("Key (id)=(4) is referenced from table \"t\".")
+    );
+}
+
+/// On one updated row, PostgreSQL fires parent-side triggers
+/// (`RI_ConstraintTrigger_a_*`) before child-side triggers
+/// (`RI_ConstraintTrigger_c_*`), so a referenced OLD parent key is reported
+/// before a missing NEW parent key on the same row.
+#[test]
+fn foreign_key_update_reports_parent_violation_before_child_violation() {
+    // Self-referencing UPDATE: parent key 1 is referenced by row 2 while the
+    // same row also sets pid = 99 (missing parent).
+    for (action, sqlstate, detail) in [
+        (
+            "RESTRICT",
+            "23001",
+            "Key (id)=(1) is referenced from table \"t\".",
+        ),
+        (
+            "NO ACTION",
+            "23503",
+            "Key (id)=(1) is still referenced from table \"t\".",
+        ),
+    ] {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute(format!(
+            "CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES t(id) ON UPDATE {action})"
+        ))
+        .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, NULL), (2, 1)")
+            .unwrap();
+        let e = exec_err(&conn, "UPDATE t SET id = 10, pid = 99 WHERE id = 1");
+        assert_eq!(e.sqlstate, sqlstate, "self-ref {action}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("t_pid_fkey"));
+        assert_eq!(cv.detail.as_deref(), Some(detail));
+    }
+
+    // Separate tables q <- m <- c: even when m's child FK to q was created
+    // before c's parent FK to m, updating m reports c's parent violation first.
+    for (action, sqlstate, detail) in [
+        (
+            "RESTRICT",
+            "23001",
+            "Key (id)=(1) is referenced from table \"c\".",
+        ),
+        (
+            "NO ACTION",
+            "23503",
+            "Key (id)=(1) is still referenced from table \"c\".",
+        ),
+    ] {
+        let (_io, conn) = pg_connection_with_fk();
+        for sql in [
+            "CREATE TABLE q (id INT PRIMARY KEY)",
+            "CREATE TABLE m (id INT PRIMARY KEY, qid INT REFERENCES q(id))",
+            &format!("CREATE TABLE c (pid INT REFERENCES m(id) ON UPDATE {action})"),
+            "INSERT INTO q VALUES (1)",
+            "INSERT INTO m VALUES (1, 1)",
+            "INSERT INTO c VALUES (1)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let e = exec_err(&conn, "UPDATE m SET id = 10, qid = 99 WHERE id = 1");
+        assert_eq!(e.sqlstate, sqlstate, "q<-m<-c {action}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c_pid_fkey"));
+        assert_eq!(cv.detail.as_deref(), Some(detail));
+    }
+
+    // UPSERT DO UPDATE follows the same per-row parent-before-child order.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute(
+            "CREATE TABLE tu (id INT PRIMARY KEY, u INT UNIQUE, \
+             pid INT REFERENCES tu(id) ON UPDATE RESTRICT)",
+        )
+        .unwrap();
+        conn.execute("INSERT INTO tu VALUES (1, 100, NULL), (2, 200, 1)")
+            .unwrap();
+        let e = exec_err(
+            &conn,
+            "INSERT INTO tu VALUES (1, 100, 99) ON CONFLICT (u) DO UPDATE SET id = 10, pid = 99",
+        );
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("tu_pid_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is referenced from table \"tu\".")
+        );
+    }
+
+    // Self-referencing row pointing at its own OLD key while also breaking an
+    // earlier child FK on another table still reports the parent-side violation.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for sql in [
+            "CREATE TABLE q (id INT PRIMARY KEY)",
+            "CREATE TABLE t (id INT PRIMARY KEY, qid INT REFERENCES q(id), \
+             pid INT REFERENCES t(id) ON UPDATE RESTRICT)",
+            "INSERT INTO q VALUES (1)",
+            "INSERT INTO t VALUES (1, 1, NULL)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let e = exec_err(
+            &conn,
+            "UPDATE t SET id = 10, qid = 99, pid = 1 WHERE id = 1",
+        );
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("t_pid_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is referenced from table \"t\".")
+        );
+    }
+
+    // Self-referencing row pointing at its own OLD key under ON UPDATE NO ACTION
+    // reports the referenced parent key, not a missing parent.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE t (id INT PRIMARY KEY, pid INT REFERENCES t(id))")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, NULL)").unwrap();
+        let e = exec_err(&conn, "UPDATE t SET id = 2, pid = 1 WHERE id = 1");
+        assert_eq!(e.sqlstate, "23503");
+        assert_eq!(
+            e.message,
+            "update or delete on table \"t\" violates foreign key constraint \"t_pid_fkey\" on table \"t\""
+        );
+        let cv = constraint_violation(&e);
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is still referenced from table \"t\".")
+        );
+    }
+
+    // Two parent keys (UNIQUE created before PK) are checked in FK creation
+    // order rather than checking PK before UNIQUE.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for sql in [
+            "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)",
+            "CREATE TABLE c1 (pu INT REFERENCES p(u) ON UPDATE NO ACTION)",
+            "CREATE TABLE c2 (pid INT REFERENCES p(id) ON UPDATE NO ACTION)",
+            "INSERT INTO p VALUES (1, 10)",
+            "INSERT INTO c1 VALUES (10)",
+            "INSERT INTO c2 VALUES (1)",
+        ] {
+            conn.execute(sql).unwrap();
+        }
+        let e = exec_err(&conn, "UPDATE p SET id = 2, u = 20 WHERE id = 1");
+        assert_eq!(e.sqlstate, "23503");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c1_pu_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (u)=(10) is still referenced from table \"c1\".")
+        );
+    }
+}
+
+/// PostgreSQL checks both keys at the end of the statement, row by row and
+/// within a row in the order the keys were created, and reports the first
+/// violation. RESTRICT gives 23001 only when its violation comes first.
+#[test]
+fn foreign_key_restrict_is_reported_only_when_it_is_the_first_violation() {
+    const NO_ACTION_FIRST: &str = "CREATE TABLE c (a INT REFERENCES p(id), \
+        b INT REFERENCES p(id) ON DELETE RESTRICT ON UPDATE RESTRICT)";
+    const RESTRICT_FIRST: &str = "CREATE TABLE c (\
+        b INT REFERENCES p(id) ON DELETE RESTRICT ON UPDATE RESTRICT, \
+        a INT REFERENCES p(id))";
+    let cases = [
+        (
+            NO_ACTION_FIRST,
+            "(1, NULL), (NULL, 2)",
+            "DELETE FROM p",
+            "c_a_fkey",
+        ),
+        (
+            NO_ACTION_FIRST,
+            "(1, NULL), (NULL, 2)",
+            "UPDATE p SET id = id + 10",
+            "c_a_fkey",
+        ),
+        (NO_ACTION_FIRST, "(1, 1)", "DELETE FROM p", "c_a_fkey"),
+        (
+            NO_ACTION_FIRST,
+            "(NULL, 1), (2, NULL)",
+            "DELETE FROM p",
+            "c_b_fkey",
+        ),
+        (RESTRICT_FIRST, "(1, 1)", "DELETE FROM p", "c_b_fkey"),
+    ];
+    for (child, rows, sql, constraint) in cases {
+        let (_io, conn) = pg_connection_with_fk();
+        conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+        conn.execute(child).unwrap();
+        conn.execute("INSERT INTO p VALUES (1), (2)").unwrap();
+        conn.execute(format!("INSERT INTO c VALUES {rows}"))
+            .unwrap();
+        let e = exec_err(&conn, sql);
+        let case = format!("{child}; rows {rows}; {sql}");
+        let (sqlstate, detail) = if constraint == "c_b_fkey" {
+            ("23001", "Key (id)=(1) is referenced from table \"c\".")
+        } else {
+            (
+                "23503",
+                "Key (id)=(1) is still referenced from table \"c\".",
+            )
+        };
+        assert_eq!(e.sqlstate, sqlstate, "{case}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some(constraint), "{case}");
+        assert_eq!(cv.detail.as_deref(), Some(detail), "{case}");
+    }
+
+    // Older NO ACTION on a UNIQUE parent key comes before newer RESTRICT on PK.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY, u INT UNIQUE)",
+            "CREATE TABLE c1 (pu INT REFERENCES p(u) ON UPDATE NO ACTION)",
+            "CREATE TABLE c2 (pid INT REFERENCES p(id) ON UPDATE RESTRICT)",
+            "INSERT INTO p VALUES (1, 10)",
+            "INSERT INTO c1 VALUES (10)",
+            "INSERT INTO c2 VALUES (1)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(&conn, "UPDATE p SET id = 2, u = 20 WHERE id = 1");
+        assert_eq!(e.sqlstate, "23503");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c1_pu_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (u)=(10) is still referenced from table \"c1\".")
+        );
+    }
+}
+
+/// The action of a CASCADE or SET NULL key removes the reference of its child
+/// row, so that key does not come before the RESTRICT key of another table.
+/// PostgreSQL 18 reports the RESTRICT key, whichever table was created first.
+#[test]
+fn foreign_key_restrict_is_reported_when_another_key_has_an_action() {
+    const WITH_RESTRICT: &str =
+        "CREATE TABLE o (pid INT REFERENCES p(id) ON DELETE RESTRICT ON UPDATE RESTRICT)";
+    for action in ["CASCADE", "SET NULL"] {
+        let with_action = format!(
+            "CREATE TABLE s (pid INT REFERENCES p(id) ON DELETE {action} ON UPDATE {action})"
+        );
+        for children in [
+            [with_action.as_str(), WITH_RESTRICT],
+            [WITH_RESTRICT, with_action.as_str()],
+        ] {
+            for sql in ["DELETE FROM p", "UPDATE p SET id = 5"] {
+                let (_io, conn) = pg_connection_with_fk();
+                conn.execute("CREATE TABLE p (id INT PRIMARY KEY)").unwrap();
+                for child in children {
+                    conn.execute(child).unwrap();
+                }
+                for insert in [
+                    "INSERT INTO p VALUES (1)",
+                    "INSERT INTO s VALUES (1)",
+                    "INSERT INTO o VALUES (1)",
+                ] {
+                    conn.execute(insert).unwrap();
+                }
+                let e = exec_err(&conn, sql);
+                let case = format!("{children:?}; {sql}");
+                assert_eq!(e.sqlstate, "23001", "{case}");
+                let cv = constraint_violation(&e);
+                assert_eq!(cv.constraint_name.as_deref(), Some("o_pid_fkey"), "{case}");
+                assert_eq!(
+                    cv.detail.as_deref(),
+                    Some("Key (id)=(1) is referenced from table \"o\"."),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+/// When a RESTRICT key fires after an earlier counted violation that a later
+/// step of the same statement repairs, PostgreSQL reports the RESTRICT key.
+/// When an earlier row's child-side violation is not repaired, PostgreSQL
+/// reports that earlier row's violation instead of a later row's RESTRICT.
+#[test]
+fn foreign_key_restrict_respects_repairs_and_earlier_row_violations() {
+    // Row 1 breaks NO ACTION (1 -> 99); row 2 repairs it (2 -> 1) and breaks
+    // RESTRICT (2). Works both with and without RETURNING.
+    for sql in [
+        "UPDATE p SET id = CASE WHEN id = 1 THEN 99 ELSE 1 END",
+        "UPDATE p SET id = CASE WHEN id = 1 THEN 99 ELSE 1 END RETURNING id",
+    ] {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "CREATE TABLE c (b INT REFERENCES p(id) ON UPDATE RESTRICT, \
+             a INT REFERENCES p(id) ON UPDATE NO ACTION)",
+            "INSERT INTO p VALUES (1), (2)",
+            "INSERT INTO c VALUES (NULL, 1), (2, NULL)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(&conn, sql);
+        assert_eq!(e.sqlstate, "23001", "{sql}");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c_b_fkey"), "{sql}");
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(2) is referenced from table \"c\"."),
+            "{sql}"
+        );
+    }
+
+    // Row 1 breaks NO ACTION (1 -> 99), row 2 breaks RESTRICT (2 -> 20), and
+    // row 3 repairs row 1 (3 -> 1).
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "CREATE TABLE c (a INT REFERENCES p(id) ON UPDATE NO ACTION, \
+             b INT REFERENCES p(id) ON UPDATE RESTRICT)",
+            "INSERT INTO p VALUES (1), (2), (3)",
+            "INSERT INTO c VALUES (1, NULL), (NULL, 2)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(
+            &conn,
+            "UPDATE p SET id = CASE WHEN id = 1 THEN 99 WHEN id = 2 THEN 20 ELSE 1 END",
+        );
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c_b_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(2) is referenced from table \"c\".")
+        );
+    }
+
+    // Row 1 breaks NO ACTION (1 -> 99), row 2 breaks RESTRICT (2 -> 20),
+    // row 3 repairs row 1 (3 -> 1, returning the open count to zero), and
+    // row 4 introduces a later missing-parent violation (qid = 88). Row 2's
+    // RESTRICT still precedes row 4's violation.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE q (id INT PRIMARY KEY)",
+            "CREATE TABLE p (id INT PRIMARY KEY, qid INT REFERENCES q(id))",
+            "CREATE TABLE c (a INT REFERENCES p(id) ON UPDATE NO ACTION, \
+             b INT REFERENCES p(id) ON UPDATE RESTRICT)",
+            "INSERT INTO q VALUES (1)",
+            "INSERT INTO p VALUES (1, 1), (2, 1), (3, 1), (4, 1)",
+            "INSERT INTO c VALUES (1, NULL), (NULL, 2)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(
+            &conn,
+            "UPDATE p SET id = CASE WHEN id = 1 THEN 99 WHEN id = 2 THEN 20 WHEN id = 3 THEN 1 ELSE id END, \
+             qid = CASE WHEN id = 4 THEN 88 ELSE 1 END",
+        );
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("c_b_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(2) is referenced from table \"c\".")
+        );
+    }
+
+    // Row 1 breaks child-side FK (qid = 99), row 2 breaks parent RESTRICT.
+    // Row 1's violation comes first in PostgreSQL's trigger queue.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE q (id INT PRIMARY KEY)",
+            "CREATE TABLE m (id INT PRIMARY KEY, qid INT REFERENCES q(id))",
+            "CREATE TABLE c (pid INT REFERENCES m(id) ON UPDATE RESTRICT)",
+            "INSERT INTO q VALUES (1)",
+            "INSERT INTO m VALUES (1, 1), (2, 1)",
+            "INSERT INTO c VALUES (2)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(
+            &conn,
+            "UPDATE m SET id = id + 10, qid = CASE WHEN id = 1 THEN 99 ELSE 1 END",
+        );
+        assert_eq!(e.sqlstate, "23503");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("m_qid_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (qid)=(99) is not present in table \"q\".")
+        );
+    }
+
+    // CASCADE created 1st, RESTRICT created 2nd, NO ACTION created 3rd:
+    // RESTRICT runs before NO ACTION and gives 23001.
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "CREATE TABLE s (pid INT REFERENCES p(id) ON DELETE CASCADE)",
+            "CREATE TABLE o (pid INT REFERENCES p(id) ON DELETE RESTRICT)",
+            "CREATE TABLE n (pid INT REFERENCES p(id) ON DELETE NO ACTION)",
+            "INSERT INTO p VALUES (1)",
+            "INSERT INTO s VALUES (1)",
+            "INSERT INTO o VALUES (1)",
+            "INSERT INTO n VALUES (1)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(&conn, "DELETE FROM p");
+        assert_eq!(e.sqlstate, "23001");
+        let cv = constraint_violation(&e);
+        assert_eq!(cv.constraint_name.as_deref(), Some("o_pid_fkey"));
+        assert_eq!(
+            cv.detail.as_deref(),
+            Some("Key (id)=(1) is referenced from table \"o\".")
+        );
+    }
+
+    // CASCADE created 1st, NO ACTION created 2nd, RESTRICT created 3rd:
+    // NO ACTION precedes RESTRICT, so SQLSTATE stays 23503 (not 23001).
+    {
+        let (_io, conn) = pg_connection_with_fk();
+        for stmt in [
+            "CREATE TABLE p (id INT PRIMARY KEY)",
+            "CREATE TABLE s (pid INT REFERENCES p(id) ON DELETE CASCADE)",
+            "CREATE TABLE n (pid INT REFERENCES p(id) ON DELETE NO ACTION)",
+            "CREATE TABLE o (pid INT REFERENCES p(id) ON DELETE RESTRICT)",
+            "INSERT INTO p VALUES (1)",
+            "INSERT INTO s VALUES (1)",
+            "INSERT INTO n VALUES (1)",
+            "INSERT INTO o VALUES (1)",
+        ] {
+            conn.execute(stmt).unwrap();
+        }
+        let e = exec_err(&conn, "DELETE FROM p");
+        assert_eq!(e.sqlstate, "23503");
+    }
+}
+
+#[test]
+fn foreign_key_referenced_parent_key_shows_custom_type_values_as_the_user_wrote_them() {
+    let (_io, conn) = pg_connection_with_fk();
+    for sql in [
+        "CREATE TABLE parent (id uuid PRIMARY KEY)",
+        "CREATE TABLE child (pid uuid REFERENCES parent(id))",
+        "INSERT INTO parent VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+        "INSERT INTO child VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let e = exec_err(&conn, "DELETE FROM parent");
+    assert_eq!(
+        constraint_violation(&e).detail.as_deref(),
+        Some(
+            "Key (id)=(a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11) is still referenced from table \"child\"."
+        )
+    );
+}
+
+#[test]
 fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
     let (_io, conn) = pg_connection();
     for sql in [
@@ -599,7 +1314,7 @@ fn constraint_details_show_custom_type_values_as_the_user_wrote_them() {
         "INSERT INTO t_j VALUES ('{\"a\":1}')",
         "CREATE TABLE t_u (k INT PRIMARY KEY, id uuid UNIQUE)",
         "INSERT INTO t_u VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'), (2, 'b0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
-        // A column named `value` must not stand in for the value DECODE reads.
+        // A column named `value` is not the `value` of a type.
         "CREATE TABLE t_ck (value INT, id uuid, n INT CHECK (n > 0))",
         "CREATE TABLE t_nn (id uuid, n INT NOT NULL, b uuid NOT NULL)",
         "CREATE TABLE t_arr (a INT[] UNIQUE, ids uuid[], n INT CHECK (n > 0))",
@@ -2174,4 +2889,111 @@ fn command_result_kind_preserves_effects_errors_and_completion() {
     schema.reset().unwrap();
     assert_eq!(schema.result_kind(), Command);
     assert!(schema.run_ignore_rows().is_err());
+}
+
+#[test]
+fn create_table_if_not_exists_resolves_foreign_keys_when_it_runs() {
+    // PostgreSQL resolves the foreign keys of CREATE TABLE IF NOT EXISTS
+    // only when the statement runs and the table is missing. A statement
+    // prepared while the table exists must not keep a target from then.
+    for (columns, sqlstate, foreign_keys) in [
+        (
+            "x int REFERENCES nosuch_schema.p (id)",
+            Some("3F000"),
+            &[][..],
+        ),
+        (
+            "x text REFERENCES information_schema.tables (table_name)",
+            Some("42809"),
+            &[],
+        ),
+        (
+            "x int REFERENCES pg_catalog.nosuch (id)",
+            Some("42P01"),
+            &[],
+        ),
+        (
+            "id serial, x int REFERENCES nosuch_schema.p (id)",
+            Some("3F000"),
+            &[],
+        ),
+        ("x int REFERENCES p (id)", None, &["c|p"]),
+        ("id serial, x int REFERENCES p (id)", None, &["c|p"]),
+    ] {
+        for drop_on_other_connection in [false, true] {
+            let (_io, db) = turso_pg::open_database(
+                ":memory:",
+                None,
+                OpenFlags::default(),
+                DatabaseOpts::new(),
+            )
+            .unwrap();
+            let conn = Connection::connect(&db).unwrap();
+            let other = Connection::connect(&db).unwrap();
+            conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+            conn.execute("CREATE TABLE tables (table_name text PRIMARY KEY)")
+                .unwrap();
+            conn.execute("CREATE TABLE c (x int)").unwrap();
+            let sql = format!("CREATE TABLE IF NOT EXISTS c ({columns})");
+            let mut stmt = conn.prepare(&sql).unwrap();
+            stmt.run_ignore_rows().unwrap();
+            let dropper = if drop_on_other_connection {
+                &other
+            } else {
+                &conn
+            };
+            dropper.execute("DROP TABLE c").unwrap();
+            stmt.reset().unwrap();
+            let result = stmt.run_ignore_rows();
+            let context = format!("{sql}, DROP on other connection: {drop_on_other_connection}");
+            match sqlstate {
+                Some(code) => assert_eq!(result.unwrap_err().sqlstate, code, "{context}"),
+                None => result.unwrap(),
+            }
+            let rows = conn
+                .prepare(
+                    "SELECT conrelid::regclass::text || '|' || confrelid::regclass::text \
+                     FROM pg_constraint WHERE contype = 'f'",
+                )
+                .unwrap()
+                .run_collect_rows()
+                .unwrap();
+            let rows: Vec<String> = rows.iter().map(|row| row[0].to_string()).collect();
+            assert_eq!(rows, foreign_keys, "{context}");
+        }
+    }
+}
+
+#[test]
+fn create_table_if_not_exists_of_existing_table_refuses_read_only() {
+    // PostgreSQL refuses CREATE TABLE in a read-only transaction before it
+    // looks for the table, also for a statement prepared before the
+    // transaction started.
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE c (x int)").unwrap();
+    let mut stmt = conn
+        .prepare("CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id))")
+        .unwrap();
+    conn.execute("BEGIN READ ONLY").unwrap();
+    assert_eq!(stmt.run_ignore_rows().unwrap_err().sqlstate, "25006");
+    conn.execute("ROLLBACK").unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read_only.db");
+    let path = path.to_str().unwrap();
+    {
+        let (_io, db) =
+            turso_pg::open_database(path, None, OpenFlags::default(), DatabaseOpts::new()).unwrap();
+        let conn = Connection::connect(&db).unwrap();
+        conn.execute("CREATE TABLE c (x int)").unwrap();
+    }
+    let (_io, db) =
+        turso_pg::open_database(path, None, OpenFlags::ReadOnly, DatabaseOpts::new()).unwrap();
+    let conn = Connection::connect(&db).unwrap();
+    for sql in [
+        "CREATE TABLE IF NOT EXISTS c (x int)",
+        "CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id))",
+    ] {
+        assert_eq!(exec_err(&conn, sql).sqlstate, "25006", "{sql}");
+    }
 }

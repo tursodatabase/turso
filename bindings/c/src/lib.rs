@@ -1852,7 +1852,7 @@ pub unsafe extern "C" fn sqlite3_sql(stmt: *mut sqlite3_stmt) -> *const ffi::c_c
 }
 
 /// Returns the SQL text with bound parameters expanded into literals,
-/// rendered by Statement::expanded_sql in turso_core. The returned buffer is
+/// rendered by turso_sqlite::expanded_sql. The returned buffer is
 /// allocated with sqlite3_malloc and must be released by the caller with
 /// sqlite3_free.
 #[no_mangle]
@@ -1864,7 +1864,7 @@ pub unsafe extern "C" fn sqlite3_expanded_sql(stmt: *mut sqlite3_stmt) -> *mut f
     // SAFETY: stmt checked non-null just above; caller guarantees it points
     // to a live sqlite3_stmt for the duration of the call.
     let stmt: &sqlite3_stmt = unsafe { &*stmt };
-    let expanded = stmt.stmt.expanded_sql();
+    let expanded = turso_sqlite::expanded_sql(&stmt.stmt);
     let n = expanded.len();
     let buf = unsafe { libc::malloc(n + 1) } as *mut ffi::c_char;
     if buf.is_null() {

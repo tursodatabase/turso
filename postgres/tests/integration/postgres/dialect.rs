@@ -21,7 +21,7 @@ fn postgres_cannot_attach_a_sqlite_database() {
     let db = Database::open(
         Arc::new(turso_core::MemoryIO::new()),
         ":memory:",
-        OpenOptions::new(Arc::new(turso_pg::PostgresDialect))
+        OpenOptions::new(Arc::new(turso_pg::PostgresDialect::default()))
             .db_opts(DatabaseOpts::new().with_attach(true)),
     )
     .unwrap();
@@ -270,7 +270,6 @@ fn comment_on_a_kind_of_object_without_stored_comments_is_refused(db: TempDataba
         "COMMENT ON DOMAIN email IS 'x'",
         "COMMENT ON TYPE status IS 'x'",
         "COMMENT ON TRIGGER audit_changes ON comment_docs IS 'x'",
-        "COMMENT ON FUNCTION format_comment(integer) IS 'x'",
         "COMMENT ON OPERATOR CLASS int4_ops USING btree IS 'x'",
         "COMMENT ON POLICY access_policy ON comment_docs IS 'x'",
         "COMMENT ON RULE update_rule ON comment_docs IS 'x'",
@@ -836,6 +835,60 @@ fn foreign_key_references_table_of_schema(db: TempDatabase) {
     assert!(conn.execute("INSERT INTO app.children VALUES (2)").is_err());
 }
 
+#[turso_macros::test(mvcc)]
+fn foreign_key_to_a_uuid_key_of_another_schema_is_enforced(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.pragma_update("foreign_keys", "ON").unwrap();
+    conn.execute("CREATE SCHEMA auth").unwrap();
+    conn.execute("CREATE TABLE auth.users (id uuid PRIMARY KEY)")
+        .unwrap();
+    conn.execute("CREATE TABLE profiles (id uuid PRIMARY KEY REFERENCES auth.users (id))")
+        .unwrap();
+    conn.execute("INSERT INTO auth.users VALUES ('11111111-1111-1111-1111-111111111111')")
+        .unwrap();
+
+    conn.execute("INSERT INTO profiles VALUES ('11111111-1111-1111-1111-111111111111')")
+        .unwrap();
+    let no_parent = conn
+        .execute("INSERT INTO profiles VALUES ('22222222-2222-2222-2222-222222222222')")
+        .unwrap_err();
+    assert_eq!(no_parent.sqlstate, "23503");
+    let has_child = conn.execute("DELETE FROM auth.users").unwrap_err();
+    assert_eq!(has_child.sqlstate, "23503");
+}
+
+/// The foreign key check of CREATE TABLE runs before the check that each
+/// key names a column of the table. In PostgreSQL syntax a key can come
+/// before the columns, so it can name a column that the table does not have.
+#[turso_macros::test]
+fn foreign_key_to_a_table_with_a_key_on_a_missing_column_is_an_error(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    for sql in [
+        "CREATE TABLE t (a int, UNIQUE (nosuch), b int REFERENCES t (a))",
+        "CREATE TABLE t (a int, b int, PRIMARY KEY (nosuch), c int REFERENCES t)",
+    ] {
+        assert!(conn.execute(sql).is_err(), "{sql} was accepted");
+    }
+}
+
+#[turso_macros::test]
+fn create_table_with_one_invalid_foreign_key_creates_nothing(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE p (id int PRIMARY KEY)").unwrap();
+    // GIVEN a valid foreign key and an invalid one WHEN CREATE TABLE runs THEN it fails on the invalid one
+    let error = conn
+        .execute("CREATE TABLE c (a int REFERENCES p (id), b int REFERENCES nosuch (id))")
+        .unwrap_err();
+    assert_eq!(error.sqlstate, "42P01");
+    // THEN no table c exists, and the name is free
+    assert_eq!(
+        conn.execute("SELECT * FROM c").unwrap_err().sqlstate,
+        "42P01"
+    );
+    conn.execute("CREATE TABLE c (a int REFERENCES p (id))")
+        .unwrap();
+}
+
 #[turso_macros::test]
 fn renaming_a_column_updates_the_foreign_keys_of_that_table_only(db: TempDatabase) {
     let conn = db.connect_postgres();
@@ -940,17 +993,19 @@ fn a_schema_keeps_its_oid_and_id_while_others_come_and_go(db: TempDatabase) {
         };
         rows.row().unwrap().get_value(0).to_string()
     };
-    assert_eq!(oid_of("b"), "16386");
-    assert_eq!(oid_of("a"), "16387");
+    assert_eq!(oid_of("public"), "2200");
+    assert_eq!(oid_of("b"), "16384");
+    assert_eq!(oid_of("a"), "16385");
     conn.execute("DROP SCHEMA b").unwrap();
-    assert_eq!(oid_of("a"), "16387");
+    assert_eq!(oid_of("a"), "16385");
     conn.execute("CREATE SCHEMA c").unwrap();
-    assert_eq!(oid_of("c"), "16388");
+    assert_eq!(oid_of("c"), "16386");
+    // The id of the namespace is the oid of the schema.
     assert_eq!(
         conn.inner().qualifier("c"),
         Some(turso_core::Qualifier::in_main(
             "c",
-            turso_core::NamespaceId::new(4)
+            turso_core::NamespaceId::new(16386)
         ))
     );
 }
@@ -2152,15 +2207,15 @@ fn test_postgres_network_types(db: TempDatabase) {
     };
     let row = rows.row().unwrap();
 
-    let Value::Text(inet) = row.get_value(0) else {
-        panic!("expected text for inet");
+    let Value::Blob(inet) = row.get_value(0) else {
+        panic!("expected bytes for inet");
     };
-    assert_eq!(inet.as_str(), "127.0.0.1");
+    assert_eq!(inet.as_slice(), [2, 32, 127, 0, 0, 1]);
 
-    let Value::Text(cidr) = row.get_value(1) else {
-        panic!("expected text for cidr");
+    let Value::Blob(cidr) = row.get_value(1) else {
+        panic!("expected bytes for cidr");
     };
-    assert_eq!(cidr.as_str(), "192.168.100.128/25");
+    assert_eq!(cidr.as_slice(), [2, 25, 192, 168, 100, 128]);
 
     let Value::Blob(macaddr) = row.get_value(2) else {
         panic!("expected bytes for macaddr");
@@ -2470,7 +2525,7 @@ fn test_postgres_enum_create_and_use(db: TempDatabase) {
 
     // Select and verify
     let mut rows = conn
-        .query("SELECT name, current_mood FROM people ORDER BY name")
+        .query("SELECT name, current_mood::text FROM people ORDER BY name")
         .unwrap()
         .unwrap();
 
@@ -2533,6 +2588,26 @@ fn test_postgres_enum_if_not_exists(db: TempDatabase) {
 }
 
 #[turso_macros::test(mvcc)]
+fn test_postgres_enum_array_next_to_a_parameter_is_refused(db: TempDatabase) {
+    let conn = db.connect_postgres();
+
+    conn.execute("CREATE TYPE mood AS ENUM ('happy', 'sad')")
+        .unwrap();
+    conn.execute("CREATE TABLE t (id int, ms mood[])").unwrap();
+
+    for sql in [
+        "SELECT id FROM t WHERE ms = $1",
+        "SELECT id FROM t WHERE $1 = ANY(ms)",
+        "SELECT array_append(ms, $1) FROM t",
+    ] {
+        match conn.prepare(sql) {
+            Ok(_) => panic!("{sql} was accepted"),
+            Err(error) => assert_eq!(error.sqlstate, "0A000", "{sql}: {error}"),
+        }
+    }
+}
+
+#[turso_macros::test(mvcc)]
 fn test_postgres_enum_null(db: TempDatabase) {
     let conn = db.connect_postgres();
 
@@ -2549,7 +2624,7 @@ fn test_postgres_enum_null(db: TempDatabase) {
 
     // Verify NULL round-trips
     let mut rows = conn
-        .query("SELECT name, m FROM people ORDER BY name")
+        .query("SELECT name, m::text FROM people ORDER BY name")
         .unwrap()
         .unwrap();
 
@@ -2632,7 +2707,7 @@ fn test_postgres_enum_update(db: TempDatabase) {
     conn.execute("UPDATE jobs SET s = 'done' WHERE id = 1")
         .unwrap();
     let mut rows = conn
-        .query("SELECT s FROM jobs WHERE id = 1")
+        .query("SELECT s::text FROM jobs WHERE id = 1")
         .unwrap()
         .unwrap();
     let StepResult::Row = rows.step().unwrap() else {
@@ -2665,7 +2740,7 @@ fn test_postgres_enum_group_by(db: TempDatabase) {
         .unwrap();
 
     let mut rows = conn
-        .query("SELECT d, COUNT(*) FROM employees GROUP BY d ORDER BY d")
+        .query("SELECT d::text, COUNT(*) FROM employees GROUP BY d ORDER BY d")
         .unwrap()
         .unwrap();
 
@@ -2700,7 +2775,7 @@ fn test_postgres_enum_distinct(db: TempDatabase) {
         .unwrap();
 
     let mut rows = conn
-        .query("SELECT DISTINCT t FROM accounts ORDER BY t")
+        .query("SELECT DISTINCT t::text FROM accounts ORDER BY 1")
         .unwrap()
         .unwrap();
 
@@ -2783,7 +2858,7 @@ fn test_postgres_enum_label_with_spaces(db: TempDatabase) {
 
     conn.execute("INSERT INTO logs VALUES ('sign up')").unwrap();
 
-    let mut rows = conn.query("SELECT e FROM logs").unwrap().unwrap();
+    let mut rows = conn.query("SELECT e::text FROM logs").unwrap().unwrap();
     let StepResult::Row = rows.step().unwrap() else {
         panic!("expected row");
     };
@@ -3718,7 +3793,7 @@ fn test_postgres_select_now_and_uuid(db: TempDatabase) {
     let conn = db.connect_postgres();
 
     // SELECT now()
-    let mut stmt = conn.prepare("SELECT now()").unwrap();
+    let mut stmt = conn.prepare("SELECT now()::text").unwrap();
     let StepResult::Row = stmt.step().unwrap() else {
         panic!("expected row");
     };
@@ -3734,13 +3809,13 @@ fn test_postgres_select_now_and_uuid(db: TempDatabase) {
     drop(stmt);
 
     // SELECT gen_random_uuid()
-    let mut stmt = conn.prepare("SELECT gen_random_uuid()").unwrap();
+    let mut stmt = conn.prepare("SELECT gen_random_uuid()::text").unwrap();
     let StepResult::Row = stmt.step().unwrap() else {
         panic!("expected row");
     };
     let row = stmt.row().unwrap();
     let Value::Text(uuid) = row.get_value(0) else {
-        panic!("expected text from gen_random_uuid()");
+        panic!("expected text from gen_random_uuid()::text");
     };
     assert_eq!(
         uuid.value.split('-').count(),
@@ -4608,8 +4683,9 @@ fn test_postgres_unnamed_index_keeps_its_name_after_reprepare(db: TempDatabase) 
 fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabase) {
     let conn = db.connect_postgres();
     conn.execute("CREATE SCHEMA app").unwrap();
-    conn.execute("CREATE TABLE app.t1 (x int)").unwrap();
-    conn.execute("CREATE TABLE public.t2 (x int)").unwrap();
+    conn.execute("CREATE TABLE app.t1 (x int UNIQUE)").unwrap();
+    conn.execute("CREATE TABLE public.t2 (x int UNIQUE)")
+        .unwrap();
     // main names a database of the engine, not a schema.
     let error = conn
         .execute("CREATE TABLE main.t3 (x int)")
@@ -4623,7 +4699,7 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
 
     let mut rows = conn
         .inner()
-        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_class') ORDER BY name")
+        .prepare_internal("SELECT name, sql FROM sqlite_schema WHERE type = 'table' AND name NOT GLOB '__turso_internal_*' AND name NOT IN ('sqlite_sequence', 'pg_description', 'pg_enum', 'pg_init_privs', 'pg_class', 'pg_namespace') ORDER BY name")
         .unwrap();
     let mut stored = Vec::new();
     while let StepResult::Row = rows.step().unwrap() {
@@ -4634,16 +4710,16 @@ fn stored_create_table_text_names_the_table_without_its_database(db: TempDatabas
         stored,
         [
             (
-                "__turso_ns1_t2".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns1_t2 (x int)".to_string()
+                "__turso_ns16384_t1".to_string(),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t1 (x int UNIQUE)".to_string()
             ),
             (
-                "__turso_ns2_t1".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t1 (x int)".to_string()
+                "__turso_ns16384_t4".to_string(),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns16384_t4 (x int REFERENCES __turso_ns16384_t1 (x), y int REFERENCES __turso_ns2200_t2 (x))".to_string()
             ),
             (
-                "__turso_ns2_t4".to_string(),
-                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2_t4 (x int REFERENCES __turso_ns2_t1 (x), y int REFERENCES __turso_ns1_t2 (x))".to_string()
+                "__turso_ns2200_t2".to_string(),
+                "/* turso_frontend:postgres */ CREATE TABLE __turso_ns2200_t2 (x int UNIQUE)".to_string()
             ),
         ]
     );

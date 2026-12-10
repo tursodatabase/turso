@@ -63,7 +63,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {}
 
-@compat-gap "operator:timestamptz - timestamptz"
 @setup todo_schema
 test todos-average-completion-hours {
     SELECT round(avg(extract(epoch FROM completed_at - created_at) / 3600)::numeric, 2) FROM todos WHERE completed_at IS NOT NULL;
@@ -71,8 +70,6 @@ test todos-average-completion-hours {
 expect {
     39.25
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 @compat-gap "function:left"
 @setup todo_schema
@@ -97,7 +94,6 @@ expect {
     1
 }
 
-@compat-gap "type:timestamptz"
 @setup todo_schema
 test todos-insert-javascript-date-string {
     INSERT INTO todos (user_id, title, due_at) VALUES (1, 'js', 'Sun Mar 01 2026 09:00:00 GMT+0000') RETURNING due_at;
@@ -105,8 +101,6 @@ test todos-insert-javascript-date-string {
 expect {
     2026-03-01 09:00:00+00
 }
-@sqlstate 22007
-expect @tursopg error {}
 
 test todos-overdue-by-due-date {
     CREATE TABLE todos (id serial PRIMARY KEY, title text NOT NULL, completed boolean NOT NULL DEFAULT false, due_date date, created_at timestamptz NOT NULL DEFAULT now());

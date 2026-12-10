@@ -1,5 +1,8 @@
 use super::*;
-use crate::translate::main_loop::{conditions::LoopConditionEmitter, hash::HashProbeSetupEmitter};
+use crate::translate::main_loop::{
+    conditions::{place_terms, LoopConditionEmitter},
+    hash::HashProbeSetupEmitter,
+};
 use crate::translate::{
     main_loop::close::AutoIndexBuild,
     plan::{self, SubqueryEvalPhase},
@@ -51,7 +54,7 @@ fn emit_materialized_subquery_result_columns(
 pub struct OpenLoop;
 
 impl OpenLoop {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn emit(
         program: &mut ProgramBuilder,
         t_ctx: &mut TranslateCtx,
@@ -63,6 +66,15 @@ impl OpenLoop {
         subqueries: &mut [NonFromClauseSubquery],
     ) -> Result<()> {
         let live_table_ids: HashSet<_> = join_order.iter().map(|member| member.table_id).collect();
+        // Each loop emits the terms of its own place, so the place of each
+        // term is found once for all the loops.
+        let placements = place_terms(
+            predicates,
+            join_order,
+            subqueries,
+            table_references,
+            &t_ctx.resolver,
+        );
         for (join_index, join) in join_order.iter().enumerate() {
             let joined_table_index = join.original_idx;
             let table = &table_references.joined_tables()[joined_table_index];
@@ -177,9 +189,7 @@ impl OpenLoop {
             LoopConditionEmitter::new(
                 program,
                 t_ctx,
-                table_references,
-                join_order,
-                predicates,
+                &placements,
                 join_index,
                 condition_fail_target,
                 true,
@@ -247,9 +257,7 @@ impl OpenLoop {
             LoopConditionEmitter::new(
                 program,
                 t_ctx,
-                table_references,
-                join_order,
-                predicates,
+                &placements,
                 join_index,
                 condition_fail_target,
                 from_outer_join,
@@ -383,7 +391,7 @@ pub(super) struct TableReadCursors {
 /// The main loop and the unmatched-row pass of a RIGHT or FULL JOIN both use
 /// this, so the two reads of a table emit the same code. A hash join starts
 /// its reads in [HashProbeSetupEmitter] instead.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_table_read_start(
     program: &mut ProgramBuilder,
     t_ctx: &mut TranslateCtx,
@@ -811,7 +819,7 @@ pub(super) fn emit_right_join_key(
 ///
 /// The main loop and the unmatched-right read must use the argument order
 /// that `best_index` selected.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_virtual_table_scan_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,

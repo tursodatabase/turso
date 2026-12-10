@@ -185,7 +185,7 @@ set test_files {
   cursorhint2          fail
   dataversion1         fail
   date                 fail
-  date2                fail
+  date2                pass
   date3                pass
   date4                pass
   date5                pass

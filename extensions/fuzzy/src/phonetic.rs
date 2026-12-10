@@ -12,7 +12,7 @@ use crate::common::*;
 ///  Omits K in KN or G in GN at the beginning of a word
 ///
 /// Returns a Vec<u8> containing the phonetic hash, or None if input is invalid.
-pub fn phonetic_hash(z_in: &[u8]) -> Option<Vec<u8>> {
+fn phonetic_hash(z_in: &[u8]) -> Option<Vec<u8>> {
     if z_in.is_empty() {
         return Some(Vec::new());
     }
@@ -100,7 +100,7 @@ pub fn phonetic_hash(z_in: &[u8]) -> Option<Vec<u8>> {
     Some(z_out)
 }
 
-pub fn phonetic_hash_str(input: Option<&str>) -> Option<String> {
+pub(crate) fn phonetic_hash_str(input: Option<&str>) -> Option<String> {
     match input {
         None => None,
         Some(s) => {

@@ -1,0 +1,108 @@
+@database :memory:
+
+test a-column-cannot-have-the-void-type {
+    CREATE TABLE t (c void);
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type void
+}
+
+test a-column-cannot-have-a-polymorphic-type {
+    CREATE TABLE t (c anyelement);
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type anyelement
+}
+
+test a-column-cannot-be-added-with-a-pseudo-type {
+    CREATE TABLE t (id int);
+    ALTER TABLE t ADD COLUMN c anyarray;
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type anyarray
+}
+
+test a-domain-cannot-be-based-on-a-pseudo-type {
+    CREATE DOMAIN d AS void;
+}
+@sqlstate 42804
+expect error {
+    "void" is not a valid base type for a domain
+}
+
+test create-table-if-not-exists-skips-before-it-reads-the-column-types {
+    CREATE TABLE skipped (c int);
+    CREATE TABLE IF NOT EXISTS skipped (c void);
+    SELECT 'ok';
+}
+expect {
+    ok
+}
+
+test a-pseudo-type-with-a-modifier-is-refused-for-the-modifier {
+    CREATE TABLE t (c void(3));
+}
+@sqlstate 42601
+expect error {
+    type modifier is not allowed for type "void"
+}
+
+test add-column-reports-the-missing-table-before-the-pseudo-type {
+    ALTER TABLE no_such_table ADD COLUMN c void;
+}
+expect error {
+    no_such_table
+}
+
+test a-column-cannot-have-a-pseudo-type-that-tursopg-has-no-row-for {
+    CREATE TABLE t (c record);
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type record
+}
+
+test a-column-cannot-have-the-cstring-type {
+    CREATE TABLE t (c cstring);
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type cstring
+}
+
+test a-domain-cannot-be-based-on-the-cstring-type {
+    CREATE DOMAIN d AS cstring;
+}
+@sqlstate 42804
+expect error {
+    "cstring" is not a valid base type for a domain
+}
+
+test a-column-cannot-be-an-array-of-a-pseudo-type {
+    CREATE TABLE t (c record[]);
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type record\[\]
+}
+
+test a-column-cannot-have-the-trigger-type {
+    CREATE TABLE t (c trigger);
+}
+@sqlstate 42P16
+expect error {
+    column "c" has pseudo-type trigger
+}
+
+test a-pseudo-type-is-a-pg-type-row-of-type-p {
+    SELECT typname, typtype FROM pg_type WHERE typname IN ('record', 'cstring', 'void', 'anyelement') ORDER BY typname;
+}
+expect {
+    anyelement|p
+    cstring|p
+    record|p
+    void|p
+}

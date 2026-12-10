@@ -77,7 +77,7 @@ pub(crate) fn emit_recursive_cte(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: queue_cursor_id,
-                table_name: table.name.to_ascii_lowercase(),
+                table_name: table.name.key(),
                 is_part_of_update: false,
             });
             for result_column_index in 0..num_result_columns {
@@ -203,6 +203,7 @@ fn open_recursive_cte_cursors(
     let (queue_cursor_id, queue) = match &recursive_cte.queue_order {
         None => {
             let table = Arc::new(BTreeTable::new(
+                resolver.schema().ident_rules(),
                 0,
                 queue_name,
                 crate::alloc::vec![],
@@ -273,7 +274,7 @@ fn open_recursive_cte_cursors(
                 ))?;
             }
             let index = Arc::new(Index {
-                name: Ident::new(queue_name),
+                name: Ident::internal(queue_name),
                 table_name: String::new(),
                 root_page: 0,
                 columns: queue_index_columns,
@@ -285,6 +286,7 @@ fn open_recursive_cte_cursors(
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             });
             let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index.clone()));
             program.emit_insn(Insn::OpenEphemeral {
@@ -317,7 +319,7 @@ fn open_recursive_cte_cursors(
             })?;
         }
         let seen_row_index = Arc::new(Index {
-            name: Ident::new(format!("recursive-distinct-{}", recursive_cte.name)),
+            name: Ident::internal(format!("recursive-distinct-{}", recursive_cte.name)),
             table_name: String::new(),
             root_page: 0,
             columns: seen_row_index_columns,
@@ -329,6 +331,7 @@ fn open_recursive_cte_cursors(
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(seen_row_index.clone()));
         program.emit_insn(Insn::OpenEphemeral {

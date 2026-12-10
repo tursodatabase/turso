@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::sync::Arc;
+use turso_core::ast::FunctionId;
 use turso_core::dialect::ScalarFuncContext;
 use turso_core::native_ext::{FunctionArity, ScalarCall, ScalarFunction, ScalarReturn};
 use turso_core::types::IOResultOr;
@@ -55,15 +56,44 @@ pub(super) fn register_functions<O: ScalarReturn + 'static>(
     functions: impl IntoIterator<Item = (String, FunctionArity, Step<O>)>,
 ) -> OpenOptions {
     for (name, arity, step) in functions {
-        let function = OperatorFunction {
-            name: name.clone(),
-            step,
-        };
-        let function = ExternalFunc::new_native_scalar(name, arity, true, function)
-            .expect("an operator function takes one or two arguments");
-        options = options.extension_function(function);
+        options = options.extension_function(native_function(name, arity, true, step));
     }
     options
+}
+
+/// Registers a function under the pg_proc oid that each entry gives, for the
+/// typed calls of that oid. SQL can't call it by its name, which only EXPLAIN
+/// shows. The function is deterministic when its pg_proc row is IMMUTABLE
+/// (provolatile).
+pub(super) fn register_functions_by_oid<O: ScalarReturn + 'static>(
+    mut options: OpenOptions,
+    functions: impl IntoIterator<Item = (u32, String, FunctionArity, Step<O>)>,
+) -> OpenOptions {
+    for (oid, name, arity, step) in functions {
+        let immutable = turso_pg_catalog::PgProc::by_oid(oid)
+            .expect("a function registered by oid is a pg_proc row")
+            .provolatile
+            == 'i';
+        options = options.extension_function_by_id(
+            FunctionId(oid),
+            native_function(name, arity, immutable, step),
+        );
+    }
+    options
+}
+
+fn native_function<O: ScalarReturn + 'static>(
+    name: String,
+    arity: FunctionArity,
+    deterministic: bool,
+    step: Step<O>,
+) -> ExternalFunc {
+    let function = OperatorFunction {
+        name: name.clone(),
+        step,
+    };
+    ExternalFunc::new_native_scalar(name, arity, deterministic, function)
+        .expect("an operator function takes one or two arguments")
 }
 
 /// The arity of an operator that has a left operand or only a right one.
@@ -74,14 +104,14 @@ pub(super) fn operator_arity(has_left: bool) -> FunctionArity {
 /// Runs an operator on its operands, which `read` takes from the arguments
 /// (`None` for a value that is not of the type `expected`, such as "an
 /// integer"). A NULL operand gives NULL. `run` gets the left operand, which a
-/// prefix operator does not have, and the right one.
-pub(super) fn evaluate<T: Copy>(
+/// prefix operator does not have, and the right one, and gives the result.
+pub(super) fn evaluate<T: Copy, R>(
     name: &str,
     args: &[Register],
     expected: &str,
     read: impl Fn(&Value) -> Option<T>,
-    run: impl FnOnce(Option<T>, T) -> Result<T>,
-) -> Result<Option<T>> {
+    run: impl FnOnce(Option<T>, T) -> Result<R>,
+) -> Result<Option<R>> {
     let mut operands = Vec::with_capacity(args.len());
     for arg in args {
         match arg.get_value() {

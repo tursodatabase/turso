@@ -39,7 +39,7 @@ SHARED_TESTS := ../../testing/shared-sqltests
 # 2 * num_cpu (arbitrary multiplier)
 POSTGRES_JOBS ?= $(shell expr 2 \* $$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2))
 
-.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer test-pgdump fuzz-pgdump build-dump-fuzzer run-upstream clean
+.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump fuzz-pgdump build-dump-fuzzer run-upstream clean
 
 # Build everything
 all: build
@@ -47,9 +47,10 @@ all: build
 # Build both tursopg and the sqltest runner
 build: build-tursopg build-runner
 
-# Build the tursopg server binary
+# Build the tursopg server binary, with the test_assign trigger function that
+# the tests use
 build-tursopg:
-	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg
+	cd $(ROOT_DIR) && cargo build $(CARGO_PROFILE) --package tursopg --features test_assign
 
 # Build the sqltest runner
 build-runner:
@@ -112,6 +113,13 @@ check-gap-removals: build-runner
 # set GEN_CASES=<n> for more statements.
 run-sqlstate-fuzzer:
 	./with-postgres.sh cargo test -p turso_pg_server --test sqlstate_differential -- --nocapture
+
+# Differential identifier fuzzer: runs scripts that create, reference, rename
+# and drop objects whose names differ only in case or quoting, and compares
+# every outcome, the rows read back and the catalog with a real PostgreSQL
+# server. Rerun a failure with SEED=<n>, and set GEN_CASES=<n> for more scripts.
+run-identifier-fuzzer:
+	./with-postgres.sh cargo test -p turso_pg_server --test identifier_differential -- --nocapture
 
 build-dump-fuzzer:
 	cd $(ROOT_DIR) && cargo build $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer

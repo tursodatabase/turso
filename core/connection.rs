@@ -1,13 +1,14 @@
 #[cfg(feature = "conn_raw_api")]
 use crate::alloc::TryClone;
-use crate::connection_hooks::{ConnectionHooks, SavepointMemo};
+use crate::connection_hooks::{ConnectionContext, ConnectionHooks, SavepointMemo};
 use crate::error::io_error;
+use crate::incremental::view::TransactionChanges;
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_points::{FailureInjector, YieldInjector};
 use crate::namespace::{NamespaceId, NamespaceRef, Qualifier, Qualifiers};
 use crate::security::roles::RoleId;
 use crate::state_machine::StateMachine;
-use crate::statement::StatementOrigin;
+use crate::statement::{SqlText, StatementOrigin};
 use crate::storage::{checksum::CHECKSUM_REQUIRED_RESERVED_BYTES, pager::SavepointResult};
 use crate::sync::{
     atomic::{
@@ -20,6 +21,8 @@ use crate::types::IOResult;
 use crate::types::{WalFrameInfo, WalState};
 #[cfg(feature = "fs")]
 use crate::util::{OpenMode, OpenOptions};
+use crate::vdbe::builder::ProgramBuilder;
+use crate::vdbe::insn::Insn;
 use crate::vdbe::MvccCommitStateMachine;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::Page;
@@ -431,15 +434,52 @@ impl TriggerStack {
     }
 }
 
+/// A boolean setting of the connection that the compiler reads into prepared
+/// statements. Only `Connection::store_setting` changes it. After a change
+/// through the Rust API (`Connection::set_compiled_flag`), each prepared
+/// statement prepares again before it runs. A flag PRAGMA
+/// (`Connection::set_pragma_flag`) leaves that to its `Expire` instruction, as
+/// in SQLite.
+pub(crate) struct CompiledFlag(AtomicBool);
+
+impl CompiledFlag {
+    pub(crate) fn new(value: bool) -> Self {
+        Self(AtomicBool::new(value))
+    }
+
+    pub(crate) fn get(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// The name of each `CompiledFlag` of a connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CompiledSetting {
+    ForeignKeys,
+    DeferForeignKeys,
+    IgnoreCheckConstraints,
+    AutomaticIndex,
+    QueryOnly,
+    TxReadOnly,
+    RequireWhere,
+    CountChanges,
+    DqsDml,
+    FullColumnNames,
+    ShortColumnNames,
+    TriggersEnabled,
+    WritesStoredValues,
+}
+
 /// Database connection handle.
 ///
-/// If you add a setting that affects SQL compilation or execution, call
+/// If you add a setting that affects SQL compilation or execution, make it a
+/// `CompiledFlag` when it is a boolean. Otherwise call
 /// `bump_prepare_context_generation()` in its setter so cached prepared
 /// statements know they need to be reprepared.
 pub struct Connection {
     pub db: Arc<Database>,
-    pub(super) context: Option<Arc<dyn Any + Send + Sync>>,
-    pub(super) hooks: Option<Arc<dyn ConnectionHooks>>,
+    context: Option<Arc<dyn Any + Send + Sync>>,
+    hooks: Option<Arc<dyn ConnectionHooks>>,
     pub(crate) pager: ArcSwap<Pager>,
     pub(crate) schema: RwLock<Arc<Schema>>,
     /// Per-database schema cache (database_index -> schema)
@@ -449,22 +489,22 @@ pub struct Connection {
     pub(crate) auto_commit: AtomicBool,
     /// When the explicit transaction started. Valid only while autocommit is
     /// off; see `start_explicit_transaction`.
-    pub(super) explicit_transaction_start: RwLock<Option<WallClockInstant>>,
-    pub(super) explicit_transaction_generation: AtomicU64,
+    explicit_transaction_start: RwLock<Option<WallClockInstant>>,
+    explicit_transaction_generation: AtomicU64,
     /// The times of the client command being executed, set by a server that
     /// receives commands. See `Connection::set_command_times`.
-    pub(super) command_times: RwLock<Option<crate::dialect::StatementTimes>>,
+    command_times: RwLock<Option<crate::dialect::StatementTimes>>,
     pub(super) transaction_state: AtomicTransactionState,
     /// True when an unfinished write statement inside an explicit transaction
     /// was reset or dropped and there was no statement savepoint to undo only
     /// that statement. COMMIT must roll back the whole transaction.
-    pub(crate) poisoned_tx: AtomicBool,
-    pub(super) last_insert_rowid: AtomicI64,
+    poisoned_tx: AtomicBool,
+    last_insert_rowid: AtomicI64,
     pub(crate) changes: AtomicI64,
     pub(crate) total_changes: AtomicI64,
     pub syms: parking_lot::RwLock<SymbolTable>,
-    pub(super) _shared_cache: bool,
-    pub(super) cache_size: AtomicI32,
+    _shared_cache: bool,
+    cache_size: AtomicI32,
     /// Page size from the last `PRAGMA page_size` on any database of this connection, or 0.
     /// Like SQLite's `db->nextPagesize`, `VACUUM INTO` uses it for the output database.
     pub(super) next_page_size: AtomicU32,
@@ -475,22 +515,22 @@ pub struct Connection {
     /// restart — sync-engine consumers rely on the latter staying disabled
     /// because rotating the WAL header invalidates their published
     /// watermarks.
-    pub(super) wal_auto_actions: AtomicU8,
-    pub(super) wal_autocheckpoint: AtomicU32,
+    wal_auto_actions: AtomicU8,
+    wal_autocheckpoint: AtomicU32,
     /// Whether MVCC commits should include portable logical-change metadata in
     /// the logical log.
     ///
     /// This is off by default because the metadata is only useful for raw-log
     /// consumers such as sync clients.
     #[cfg(feature = "conn_raw_api")]
-    pub(super) portable_logical_changes_enabled: AtomicBool,
+    portable_logical_changes_enabled: AtomicBool,
     #[cfg(feature = "conn_raw_api")]
-    pub(super) mvcc_log_metadata: RwLock<HashMap<String, String>>,
-    pub(super) capture_data_changes: RwLock<Option<CaptureDataChangesInfo>>,
+    mvcc_log_metadata: RwLock<HashMap<String, String>>,
+    capture_data_changes: RwLock<Option<CaptureDataChangesInfo>>,
     /// CDC v2: transaction ID for grouping CDC records by transaction.
     /// -1 means unset (will be assigned on first CDC write in the transaction).
-    pub(crate) cdc_transaction_id: AtomicI64,
-    pub(super) closed: AtomicBool,
+    cdc_transaction_id: AtomicI64,
+    closed: AtomicBool,
     /// Per-connection state for the `TEMP` schema (pager, last-committed
     /// snapshot, dirty-schema flag). See `TempDbContext`.
     pub(crate) temp: TempDbContext,
@@ -501,39 +541,39 @@ pub struct Connection {
     pub(super) qualifiers: Qualifiers,
     /// The namespace names that a name without a namespace is looked up
     /// through, in order. None means main, then the other databases by id.
-    pub(super) search_path: RwLock<Option<Vec<String>>>,
+    search_path: RwLock<Option<Vec<String>>>,
     /// Set before the first temp or attached database is installed and
     /// never cleared, so the statement paths that visit the non-main pagers
     /// can skip the catalog locks while no such pager can exist.
     pub(super) has_non_main_pagers: AtomicBool,
-    pub(super) query_only: AtomicBool,
+    query_only: CompiledFlag,
     /// True while a READ ONLY transaction is active. Cleared when the
     /// transaction ends (COMMIT, ROLLBACK, or any implicit rollback).
     /// Unlike query_only, this is per-transaction: it resets automatically
     /// when the transaction ends, so it is safe to use for BEGIN READ ONLY.
-    pub(super) tx_read_only: AtomicBool,
-    pub(super) vdbe_trace: AtomicBool,
+    tx_read_only: CompiledFlag,
+    vdbe_trace: AtomicBool,
     /// If enabled, the UPDATE/DELETE statements must have a WHERE clause
-    pub(super) dml_require_where: AtomicBool,
+    dml_require_where: CompiledFlag,
     /// PRAGMA count_changes: when ON, each INSERT, UPDATE and DELETE returns
     /// one row with the number of rows it changed.
-    pub(super) count_changes: AtomicBool,
+    count_changes: CompiledFlag,
     /// PRAGMA fts_merge_threshold: number of visible FTS index segments a
     /// statement flush may leave behind before the write path merges them.
     /// 0 disables write-path merging.
-    pub(super) fts_merge_threshold: AtomicI64,
+    fts_merge_threshold: AtomicI64,
     /// SQLite DQS misfeature: when ON (default), unresolved double-quoted identifiers
     /// in DML statements fall back to string literals instead of raising an error.
-    pub(super) dqs_dml: AtomicBool,
+    dqs_dml: CompiledFlag,
     /// Deprecated pragma: when ON, column names include table prefix (TABLE.COLUMN)
-    pub(super) full_column_names: AtomicBool,
+    full_column_names: CompiledFlag,
     /// Deprecated pragma: when ON (default), column refs use just the column name
-    pub(super) short_column_names: AtomicBool,
+    short_column_names: CompiledFlag,
     /// Simulator-only planner control used by the differential fuzzer.
     #[cfg(feature = "simulator")]
-    pub(super) subquery_unnesting_mode: AtomicSubqueryUnnestingMode,
+    subquery_unnesting_mode: AtomicSubqueryUnnestingMode,
     /// Per-connection runtime extension loading flag.
-    pub(super) enable_load_extension: AtomicBool,
+    enable_load_extension: AtomicBool,
     /// Cumulative count of autonomous sequence inner-tx retries (each
     /// `WriteWriteConflict` / `BusySnapshot` / `Conflict` that
     /// `op_sequence_commit_inner_tx` absorbs via its retry budget bumps
@@ -548,17 +588,16 @@ pub struct Connection {
     /// Next value returned by the test-only `test_nondet_counter()` function.
     #[cfg(feature = "test_helper")]
     pub(crate) test_nondet_counter: AtomicI64,
-    pub(crate) mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
+    mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
     /// Per-attached-database MVCC transactions.
     /// Main DB uses `mv_tx` above for zero-cost hot path access.
-    pub(crate) attached_mv_txs:
-        RwLock<HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>>,
+    attached_mv_txs: RwLock<HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>>,
     #[cfg(any(test, injected_yields))]
-    pub(super) yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
+    yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
     #[cfg(any(test, injected_yields))]
-    pub(super) failure_injector: RwLock<Option<Arc<dyn FailureInjector>>>,
+    failure_injector: RwLock<Option<Arc<dyn FailureInjector>>>,
     #[cfg(any(test, injected_yields))]
-    pub(super) yield_instance_id_counter: AtomicU64,
+    yield_instance_id_counter: AtomicU64,
 
     /// Ordered row changes captured once per connection transaction, with
     /// consumer indexes for materialized-view maintenance.
@@ -574,42 +613,42 @@ pub struct Connection {
     ///
     /// The state is integer as we may want to spawn deep nested programs (e.g. Root -[run]-> S1 -[run]-> S2 -[run]-> ...)
     /// and we need to track current nestedness depth in order to properly understand when we will reach the root back again
-    pub(super) nestedness: AtomicI32,
+    nestedness: AtomicI32,
     /// Stack of currently compiling triggers to prevent recursive trigger subprogram compilation
     pub(super) compiling_triggers: TriggerStack,
     /// Stack of currently executing triggers to prevent recursive trigger execution
     /// Only prevents the same trigger from firing again, allowing different triggers on the same table to fire
     pub executing_triggers: TriggerStack,
     pub(crate) encryption_key: Option<EncryptionKey>,
-    pub(super) sync_mode: AtomicSyncMode,
-    pub(super) temp_store: AtomicTempStore,
-    pub(super) data_sync_retry: AtomicBool,
+    sync_mode: AtomicSyncMode,
+    temp_store: AtomicTempStore,
+    data_sync_retry: AtomicBool,
     /// Busy handler for lock contention
     /// Default is BusyHandler::None (return SQLITE_BUSY immediately)
-    pub(super) busy_handler: RwLock<BusyHandler>,
+    busy_handler: RwLock<BusyHandler>,
     /// Step-based progress callback for SQLite-compatible cancellation hooks.
-    pub(super) progress_handler: ProgressHandler,
+    progress_handler: ProgressHandler,
     /// Maximum execution time for a single statement on this connection.
     /// `Duration::ZERO` means disabled.
-    pub(super) query_timeout_ms: AtomicU64,
+    query_timeout_ms: AtomicU64,
     /// True when sqlite3_interrupt()-style cancellation is pending for active root statements.
-    pub(super) interrupt_requested: AtomicBool,
+    interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
-    pub(super) is_mvcc_bootstrap_connection: AtomicBool,
+    is_mvcc_bootstrap_connection: AtomicBool,
     /// A private bootstrap connection may run SQL while its caller holds the journal-mode lock.
-    pub(crate) private_mvcc_bootstrap: bool,
+    private_mvcc_bootstrap: bool,
     /// Last journal-mode generation applied to this connection's pager and prepared statements.
-    pub(super) journal_mode_generation: AtomicU64,
+    journal_mode_generation: AtomicU64,
     /// Pins the journal mode from raw WAL session start through its final schema refresh.
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
-    pub(super) wal_insert_session: Mutex<Option<WalInsertSession>>,
+    wal_insert_session: Mutex<Option<WalInsertSession>>,
     /// Whether pragma foreign_keys=ON for this connection
-    pub(super) fk_pragma: AtomicBool,
+    fk_pragma: CompiledFlag,
     /// The namespace whose objects this connection is dropping one statement
     /// at a time.
-    pub(super) namespace_being_dropped: RwLock<Option<NamespaceId>>,
+    namespace_being_dropped: RwLock<Option<NamespaceId>>,
     /// Whether pragma defer_foreign_keys=ON for this connection
-    pub(super) defer_fk_pragma: AtomicBool,
+    defer_fk_pragma: CompiledFlag,
     pub(crate) fk_deferred_violations: AtomicIsize,
     /// Whether non-TEMP triggers fire for statements prepared on this
     /// connection. TEMP triggers always fire, matching SQLite's
@@ -617,12 +656,12 @@ pub struct Connection {
     /// client must not be able to turn off triggers a database relies on
     /// for its own rules. Only a Rust API caller (the sync engine's row
     /// replay) can set it.
-    pub(super) triggers_enabled: AtomicBool,
+    triggers_enabled: CompiledFlag,
     /// Whether INSERT and UPDATE statements prepared on this connection write
     /// the values they are given to custom-type columns as stored values,
     /// without ENCODE. Set only on the connection VACUUM builds its copy of
     /// the database with, like SQLite's `DBFLAG_Vacuum`.
-    pub(super) writes_stored_values: AtomicBool,
+    writes_stored_values: CompiledFlag,
     /// Number of active top-level write statements on this connection.
     ///
     /// This is currently only 0 or 1. We return Busy instead of allowing a
@@ -653,42 +692,40 @@ pub struct Connection {
     /// only the statement stepping the commit may step (see `Statement::_step`).
     pub(crate) n_active_mvcc_commits: AtomicI32,
     /// Prevents root statements and explicit checkpoints from overlapping on this connection.
-    pub(crate) statement_activity: Arc<Mutex<StatementActivity>>,
+    statement_activity: Arc<Mutex<StatementActivity>>,
     /// Whether pragma ignore_check_constraints=ON for this connection
-    pub(super) check_constraints_pragma: AtomicBool,
-    pub(super) automatic_index_pragma: AtomicBool,
+    check_constraints_pragma: CompiledFlag,
+    automatic_index_pragma: CompiledFlag,
     /// Track when each virtual table instance is currently in transaction.
     pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
-    pub(crate) index_method_tx_cursors:
-        Mutex<Vec<crate::index_method::TransactionIndexMethodCursor>>,
+    index_method_tx_cursors: Mutex<Vec<crate::index_method::TransactionIndexMethodCursor>>,
     /// True while `index_method_tx_cursors` may be non-empty. Lets every
     /// commit/rollback skip the mutex and sort when no index method was ever
     /// touched — the overwhelmingly common case.
-    pub(crate) has_index_method_tx_cursors: crate::sync::atomic::AtomicBool,
+    has_index_method_tx_cursors: crate::sync::atomic::AtomicBool,
     /// Connection-level named savepoint stack used to mirror savepoint state
     /// onto temp/attached databases that start participating after SAVEPOINT.
-    pub(crate) named_savepoints: RwLock<Vec<NamedSavepointFrame>>,
+    named_savepoints: RwLock<Vec<NamedSavepointFrame>>,
     /// True while this connection is rebuilding its schema from sqlite_schema.
     /// Internal helper statements used during reload must not recursively
     /// trigger another schema reparse on the same connection.
-    pub(crate) schema_reparse_in_progress: AtomicBool,
+    schema_reparse_in_progress: AtomicBool,
     /// Generation counter bumped whenever any setting that affects PrepareContext
     /// changes. Allows prepared statements to cheaply detect when they need to be
     /// reprepared (single u64 comparison instead of rebuilding the full context).
-    /// IMPORTANT: this is a bit of a regression landmine because the generation
-    /// MUST be incremented whenever any setting that affects PrepareContext changes,
-    /// and this is not currently centralized; each setter bumps the generation individually.
+    /// A boolean setting is a `CompiledFlag`, whose only setter increments the
+    /// counter. The setter of a setting of another type must increment it.
     pub(crate) prepare_context_generation: AtomicU64,
     /// Per-connection last-returned value for each sequence (for currval()),
     /// by the database and normalized name of the sequence.
-    pub(crate) sequence_currvals: RwLock<HashMap<(usize, String), i64>>,
+    sequence_currvals: RwLock<HashMap<(usize, String), i64>>,
     /// The role the session logged in as. `SET ROLE` checks against it.
-    pub(crate) session_role: RoleId,
+    session_role: RoleId,
     /// The role whose privileges statements are checked against.
-    pub(crate) current_role: RwLock<RoleId>,
+    current_role: RwLock<RoleId>,
 }
 
 // SAFETY: This needs to be audited for thread safety.
@@ -752,10 +789,151 @@ impl Drop for Connection {
                 .n_connections
                 .fetch_sub(1, crate::sync::atomic::Ordering::SeqCst);
         }
+        // No cursor or statement reaches the injectors of this connection after
+        // the drop, so they no longer count as installed. This runs last, so
+        // that the rollback above still reaches the injection points.
+        #[cfg(any(test, injected_yields))]
+        for installed in [
+            self.yield_injector.read().is_some(),
+            self.failure_injector.read().is_some(),
+        ] {
+            if installed {
+                crate::mvcc::yield_hooks::count_installed_injector(false);
+            }
+        }
     }
 }
 
 impl Connection {
+    /// Builds a connection to `db` that uses `pager`, and counts it in the
+    /// connections of `db`. The connection starts in autocommit mode, with the
+    /// default settings, a copy of the schema of the database and the built-in
+    /// symbols of the database.
+    pub(crate) fn new(
+        db: &Arc<Database>,
+        role: RoleId,
+        is_mvcc_bootstrap_connection: bool,
+        pager: Arc<Pager>,
+        encryption_key: Option<EncryptionKey>,
+        default_cache_size: i32,
+        context: ConnectionContext,
+    ) -> Arc<Connection> {
+        // The connection shares the maps of the built-in symbols until it
+        // changes one of them.
+        let syms = db.builtin_syms.read().clone();
+        let conn = Arc::new(Connection {
+            db: db.clone(),
+            context: context.value,
+            hooks: context.hooks,
+            pager: ArcSwap::new(pager),
+            schema: RwLock::new(db.schema.lock().clone()),
+            database_schemas: RwLock::new(HashMap::default()),
+            auto_commit: AtomicBool::new(true),
+            explicit_transaction_start: RwLock::new(None),
+            explicit_transaction_generation: AtomicU64::new(0),
+            command_times: RwLock::new(None),
+            transaction_state: AtomicTransactionState::new(TransactionState::None),
+            poisoned_tx: AtomicBool::new(false),
+            last_insert_rowid: AtomicI64::new(0),
+            changes: AtomicI64::new(0),
+            total_changes: AtomicI64::new(0),
+            syms: parking_lot::RwLock::new(syms),
+            _shared_cache: false,
+            cache_size: AtomicI32::new(default_cache_size),
+            next_page_size: AtomicU32::new(0),
+            wal_auto_actions: AtomicU8::new(WalAutoActions::all_enabled().bits()),
+            wal_autocheckpoint: AtomicU32::new(1000),
+            #[cfg(feature = "conn_raw_api")]
+            portable_logical_changes_enabled: AtomicBool::new(false),
+            #[cfg(feature = "conn_raw_api")]
+            mvcc_log_metadata: RwLock::new(HashMap::default()),
+            capture_data_changes: RwLock::new(None),
+            cdc_transaction_id: AtomicI64::new(-1),
+            closed: AtomicBool::new(false),
+            temp: crate::connection::TempDbContext::new(),
+            attached_databases: RwLock::new(DatabaseCatalog::new()),
+            qualifiers: crate::Qualifiers::default(),
+            search_path: RwLock::new(None),
+            has_non_main_pagers: AtomicBool::new(false),
+            query_only: CompiledFlag::new(false),
+            tx_read_only: CompiledFlag::new(false),
+            vdbe_trace: AtomicBool::new(false),
+            dml_require_where: CompiledFlag::new(false),
+            count_changes: CompiledFlag::new(false),
+            fts_merge_threshold: AtomicI64::new(crate::index_method::DEFAULT_FTS_MERGE_THRESHOLD),
+            dqs_dml: CompiledFlag::new(true),
+            sequence_inner_retries: AtomicU64::new(0),
+            #[cfg(feature = "test_helper")]
+            test_nondet_counter: AtomicI64::new(0),
+            mv_tx: RwLock::new(None),
+            attached_mv_txs: RwLock::new(HashMap::default()),
+            #[cfg(any(test, injected_yields))]
+            yield_injector: RwLock::new(None),
+            #[cfg(any(test, injected_yields))]
+            failure_injector: RwLock::new(None),
+            #[cfg(any(test, injected_yields))]
+            yield_instance_id_counter: AtomicU64::new(1),
+            transaction_changes: TransactionChanges::with_io(db.io.clone()),
+            maintenance_program_cache:
+                crate::incremental::vdbe_maintenance::MaintenanceProgramCache::new(),
+            metrics: RwLock::new(ConnectionMetrics::new()),
+            nestedness: AtomicI32::new(0),
+            compiling_triggers: crate::connection::TriggerStack::new("compilation"),
+            executing_triggers: crate::connection::TriggerStack::new("execution"),
+            encryption_key,
+            sync_mode: AtomicSyncMode::new(SyncMode::Full),
+            temp_store: AtomicTempStore::new(crate::TempStore::Default),
+            data_sync_retry: AtomicBool::new(false),
+            busy_handler: RwLock::new(BusyHandler::None),
+            progress_handler: ProgressHandler::new(),
+            query_timeout_ms: AtomicU64::new(0),
+            interrupt_requested: AtomicBool::new(false),
+            is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
+            private_mvcc_bootstrap: is_mvcc_bootstrap_connection,
+            journal_mode_generation: AtomicU64::new(
+                db.journal_mode_generation.load(Ordering::Acquire),
+            ),
+            #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+            wal_insert_session: Mutex::new(None),
+            full_column_names: CompiledFlag::new(false),
+            short_column_names: CompiledFlag::new(true),
+            #[cfg(feature = "simulator")]
+            subquery_unnesting_mode: crate::connection::AtomicSubqueryUnnestingMode::new(
+                crate::connection::SubqueryUnnestingMode::Auto,
+            ),
+            enable_load_extension: AtomicBool::new(db.can_load_extensions()),
+            fk_pragma: CompiledFlag::new(false),
+            namespace_being_dropped: RwLock::new(None),
+            defer_fk_pragma: CompiledFlag::new(false),
+            fk_deferred_violations: AtomicIsize::new(0),
+            triggers_enabled: CompiledFlag::new(true),
+            writes_stored_values: CompiledFlag::new(false),
+            n_active_writes: AtomicI32::new(0),
+            n_active_root_statements: AtomicI32::new(0),
+            n_active_blob_statements: AtomicI32::new(0),
+            n_active_read_statements: AtomicI32::new(0),
+            n_active_destroy_statements: AtomicI32::new(0),
+            n_active_mvcc_commits: AtomicI32::new(0),
+            statement_activity: Arc::new(Mutex::new(
+                crate::connection::StatementActivity::default(),
+            )),
+            check_constraints_pragma: CompiledFlag::new(false),
+            automatic_index_pragma: CompiledFlag::new(true),
+            vtab_txn_states: RwLock::new(HashSet::default()),
+            index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
+            has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
+            named_savepoints: RwLock::new(Vec::new()),
+            schema_reparse_in_progress: AtomicBool::new(false),
+            prepare_context_generation: AtomicU64::new(0),
+            session_role: role,
+            current_role: RwLock::new(role),
+            sequence_currvals: RwLock::new(HashMap::default()),
+        });
+        // Close and drop of the connection lower this count.
+        db.n_connections.fetch_add(1, Ordering::SeqCst);
+        conn
+    }
+
     pub fn context<C: Any>(&self) -> Option<&C> {
         self.context.as_deref()?.downcast_ref()
     }
@@ -1135,8 +1313,16 @@ impl Connection {
         self._prepare(sql)
     }
 
+    /// The rules that say when two names are the same name in the databases
+    /// of this connection.
+    pub fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+        self.dialect().ident_rules()
+    }
+
+    /// Prepares `sql`, which is in SQLite syntax whatever the dialect of the
+    /// database is.
     pub fn prepare_sqlite(self: &Arc<Connection>, sql: impl AsRef<str>) -> Result<Statement> {
-        self.prepare_with_origin(sql, StatementOrigin::Root)
+        self.prepare_with_text(sql, StatementOrigin::Root, SqlText::Engine)
     }
 
     #[doc(hidden)]
@@ -1154,6 +1340,20 @@ impl Connection {
         self: &Arc<Connection>,
         sql: impl AsRef<str>,
         origin: StatementOrigin,
+    ) -> Result<Statement> {
+        let text = if origin.is_engine() {
+            SqlText::Engine
+        } else {
+            SqlText::Dialect
+        };
+        self.prepare_with_text(sql, origin, text)
+    }
+
+    pub(crate) fn prepare_with_text(
+        self: &Arc<Connection>,
+        sql: impl AsRef<str>,
+        origin: StatementOrigin,
+        text: SqlText,
     ) -> Result<Statement> {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
@@ -1174,13 +1374,7 @@ impl Connection {
 
             let (cmd, byte_offset_end) = {
                 crate::stack::trace_stack!("parse");
-                // An engine schema statement is the engine's own SQLite text,
-                // whatever the database's dialect parses.
-                if matches!(origin, StatementOrigin::EngineSchemaWrite) {
-                    self.dialect().parse_internal(sql)?
-                } else {
-                    self.parse_sql(sql)?
-                }
+                self.parse_sql_as(sql, text)?
             };
             let cmd = match cmd {
                 Some(cmd) => cmd,
@@ -1204,6 +1398,10 @@ impl Connection {
                 origin,
                 needs_nested_guard,
             )
+            .map(|mut statement| {
+                statement.read_sql_as(text);
+                statement
+            })
         })();
         if result.is_err() && needs_nested_guard {
             self.end_nested();
@@ -1636,6 +1834,13 @@ impl Connection {
         Ok(Some((stmt, byte_offset_end)))
     }
 
+    pub(crate) fn parse_sql_as(&self, sql: &str, text: SqlText) -> Result<(Option<Cmd>, usize)> {
+        match text {
+            SqlText::Dialect => self.parse_sql(sql),
+            SqlText::Engine => self.dialect().parse_internal(sql),
+        }
+    }
+
     pub(crate) fn parse_sql(&self, sql: &str) -> Result<(Option<Cmd>, usize)> {
         self.db.dialect().parse(sql)
     }
@@ -1731,12 +1936,11 @@ impl Connection {
     }
 
     pub fn set_foreign_keys_enabled(&self, enable: bool) {
-        self.fk_pragma.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::ForeignKeys, enable);
     }
 
     pub fn foreign_keys_enabled(&self) -> bool {
-        self.fk_pragma.load(Ordering::Acquire)
+        self.fk_pragma.get()
     }
 
     /// Names the namespace whose objects the statements prepared from now on
@@ -1756,55 +1960,41 @@ impl Connection {
     /// `SQLITE_DBCONFIG_ENABLE_TRIGGER` rule). Already-prepared statements are
     /// unaffected until they are reprepared.
     pub fn set_triggers_enabled(&self, enable: bool) {
-        self.triggers_enabled.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::TriggersEnabled, enable);
     }
 
     pub fn triggers_enabled(&self) -> bool {
-        self.triggers_enabled.load(Ordering::Acquire)
+        self.triggers_enabled.get()
     }
 
     pub(crate) fn set_writes_stored_values(&self, enable: bool) {
-        self.writes_stored_values.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::WritesStoredValues, enable);
     }
 
     pub(crate) fn writes_stored_values(&self) -> bool {
-        self.writes_stored_values.load(Ordering::Acquire)
+        self.writes_stored_values.get()
     }
 
     /// Like SQLite, turning the pragma off also drops every counted foreign
     /// key violation, including those of DEFERRABLE INITIALLY DEFERRED keys.
     pub fn set_defer_foreign_keys(&self, enable: bool) {
-        if self.defer_fk_pragma.swap(enable, Ordering::AcqRel) != enable {
-            self.bump_prepare_context_generation();
-        }
-        if !enable {
-            self.clear_deferred_foreign_key_violations();
-        }
+        self.set_compiled_flag(CompiledSetting::DeferForeignKeys, enable);
     }
 
     pub fn defer_foreign_keys(&self) -> bool {
-        self.defer_fk_pragma.load(Ordering::Acquire)
+        self.defer_fk_pragma.get()
     }
 
     pub fn set_check_constraints_ignored(&self, ignore: bool) {
-        self.check_constraints_pragma
-            .store(ignore, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::IgnoreCheckConstraints, ignore);
     }
 
     pub fn check_constraints_ignored(&self) -> bool {
-        self.check_constraints_pragma.load(Ordering::Acquire)
-    }
-
-    pub(crate) fn set_automatic_index(&self, enable: bool) {
-        self.automatic_index_pragma.store(enable, Ordering::Release);
-        self.bump_prepare_context_generation();
+        self.check_constraints_pragma.get()
     }
 
     pub(crate) fn automatic_index(&self) -> bool {
-        self.automatic_index_pragma.load(Ordering::Acquire)
+        self.automatic_index_pragma.get()
     }
 
     pub(crate) fn clear_deferred_foreign_key_violations(&self) -> isize {
@@ -2756,7 +2946,7 @@ impl Connection {
     }
 
     pub fn is_query_only(&self) -> bool {
-        self.query_only.load(Ordering::SeqCst)
+        self.query_only.get()
     }
 
     pub fn get_database_canonical_path(&self) -> String {
@@ -2922,7 +3112,7 @@ impl Connection {
     }
 
     /// Clear the poison marker after BEGIN, COMMIT, or ROLLBACK.
-    pub(crate) fn clear_tx_poison(&self) {
+    fn clear_tx_poison(&self) {
         self.poisoned_tx.store(false, Ordering::SeqCst);
     }
 
@@ -2966,7 +3156,7 @@ impl Connection {
 
             let attached_resolver = |name: &str| -> Option<usize> {
                 self.qualifiers
-                    .database_id(&crate::util::normalize_ident(name))
+                    .database_id(&crate::util::normalize_ident(self.ident_rules(), name))
             };
             for (ty, name, table_name, root_page, sql) in &rows_data {
                 match schema.handle_schema_row(
@@ -2991,7 +3181,7 @@ impl Connection {
 
             // The schema already holds every stored type.
             match schema.populate_types_views_then_indices(
-                self.dialect().as_ref(),
+                &self.dialect(),
                 &syms,
                 &[],
                 unbuilt,
@@ -3013,7 +3203,7 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pragma = format!("PRAGMA {pragma_name}");
-        let mut stmt = self.prepare(pragma)?;
+        let mut stmt = self.prepare_sqlite(pragma)?;
         stmt.run_collect_rows()
     }
 
@@ -3030,7 +3220,7 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pragma = format!("PRAGMA {pragma_name} = {pragma_value}");
-        let mut stmt = self.prepare(pragma)?;
+        let mut stmt = self.prepare_sqlite(pragma)?;
         stmt.run_collect_rows()
     }
 
@@ -3145,6 +3335,7 @@ impl Connection {
                     "yield injector should be empty before installing a new one"
                 );
                 *slot = Some(injector);
+                crate::mvcc::yield_hooks::count_installed_injector(true);
             }
             None => {
                 turso_assert!(
@@ -3152,6 +3343,7 @@ impl Connection {
                     "yield injector should be installed before it is cleared"
                 );
                 *slot = None;
+                crate::mvcc::yield_hooks::count_installed_injector(false);
             }
         }
     }
@@ -3171,6 +3363,7 @@ impl Connection {
                     "failure injector should be empty before installing a new one"
                 );
                 *slot = Some(injector);
+                crate::mvcc::yield_hooks::count_installed_injector(true);
             }
             None => {
                 turso_assert!(
@@ -3178,6 +3371,7 @@ impl Connection {
                     "failure injector should be installed before it is cleared"
                 );
                 *slot = None;
+                crate::mvcc::yield_hooks::count_installed_injector(false);
             }
         }
     }
@@ -3209,7 +3403,7 @@ impl Connection {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
         let pragma = format!("PRAGMA {pragma_name}({pragma_value})");
-        self.prepare(pragma)?.run_collect_rows()
+        self.prepare_sqlite(pragma)?.run_collect_rows()
     }
 
     #[inline]
@@ -3299,7 +3493,7 @@ impl Connection {
     /// Get the database id for a schema name ("main", "temp", or an attached db alias).
     pub fn get_database_id_by_name(&self, name: &str) -> Result<usize> {
         self.current_qualifiers()
-            .database_id(&crate::util::normalize_ident(name))
+            .database_id(&crate::util::normalize_ident(self.ident_rules(), name))
             .ok_or_else(|| LimboError::InvalidArgument(format!("no such database: {name}")))
     }
 
@@ -3591,6 +3785,19 @@ impl Connection {
         })
     }
 
+    /// Whether CREATE TABLE IF NOT EXISTS of `tbl_name`, a table that is not
+    /// temporary, does nothing because a relation already has the name, as
+    /// the statement decides it when it is prepared. An error is the error
+    /// that the statement gives first, such as a missing privilege. Outside
+    /// a transaction, this sees what other connections committed.
+    pub fn create_table_if_not_exists_is_noop(
+        self: &Arc<Self>,
+        tbl_name: &ast::QualifiedName,
+    ) -> Result<bool> {
+        self.maybe_update_schema();
+        translate::create_table_if_not_exists_is_noop(self, tbl_name)
+    }
+
     /// Whether the current role may read the value of `sequence` of
     /// `namespace`, which needs SELECT or USAGE on it, as in PostgreSQL.
     pub fn may_read_sequence(&self, namespace: NamespaceRef, sequence: &str) -> bool {
@@ -3627,30 +3834,6 @@ impl Connection {
                 f(&schema)
             }
         }
-    }
-
-    /// Each type of the main database as `(name, is built-in, kind of value
-    /// it is declared to read as, kind of value its DECODE gives)`, with the
-    /// kinds in their debug form.
-    #[cfg(feature = "test_helper")]
-    pub fn type_read_kinds(&self) -> std::vec::Vec<(String, bool, String, String)> {
-        let syms = self.syms.read();
-        self.with_schema(MAIN_DB_ID, |schema| {
-            schema
-                .type_registry
-                .iter()
-                .map(|(name, type_def)| {
-                    let decoded =
-                        crate::translate::expr::expr_type::value_type(type_def, schema, &syms);
-                    (
-                        name.clone(),
-                        type_def.is_builtin,
-                        format!("{:?}", Some(type_def.value_type())),
-                        format!("{decoded:?}"),
-                    )
-                })
-                .collect()
-        })
     }
 
     /// Clone the shared schema for `database_id`, bypassing the connection-local cache.
@@ -3725,18 +3908,15 @@ impl Connection {
     }
 
     pub fn set_query_only(&self, value: bool) {
-        self.query_only.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::QueryOnly, value);
     }
 
     pub fn is_tx_read_only(&self) -> bool {
-        self.tx_read_only.load(Ordering::Relaxed)
+        self.tx_read_only.get()
     }
 
     pub fn set_tx_read_only(&self, value: bool) {
-        if self.tx_read_only.swap(value, Ordering::Relaxed) != value {
-            self.bump_prepare_context_generation();
-        }
+        self.set_compiled_flag(CompiledSetting::TxReadOnly, value);
     }
 
     pub fn set_vdbe_trace(&self, value: bool) {
@@ -3748,7 +3928,7 @@ impl Connection {
     }
 
     pub fn get_dml_require_where(&self) -> bool {
-        self.dml_require_where.load(Ordering::SeqCst)
+        self.dml_require_where.get()
     }
 
     pub fn get_fts_merge_threshold(&self) -> i64 {
@@ -3760,42 +3940,94 @@ impl Connection {
     }
 
     pub fn set_dml_require_where(&self, value: bool) {
-        self.dml_require_where.store(value, Ordering::SeqCst);
+        self.set_compiled_flag(CompiledSetting::RequireWhere, value);
     }
 
     pub fn get_count_changes(&self) -> bool {
-        self.count_changes.load(Ordering::SeqCst)
+        self.count_changes.get()
     }
 
     pub fn set_count_changes(&self, value: bool) {
-        self.count_changes.store(value, Ordering::SeqCst);
+        self.set_compiled_flag(CompiledSetting::CountChanges, value);
     }
 
     pub fn get_dqs_dml(&self) -> bool {
-        self.dqs_dml.load(Ordering::SeqCst)
+        self.dqs_dml.get()
     }
 
     pub fn set_dqs_dml(&self, value: bool) {
-        self.dqs_dml.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::DqsDml, value);
     }
 
     pub fn get_full_column_names(&self) -> bool {
-        self.full_column_names.load(Ordering::SeqCst)
+        self.full_column_names.get()
     }
 
     pub fn set_full_column_names(&self, value: bool) {
-        self.full_column_names.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::FullColumnNames, value);
     }
 
     pub fn get_short_column_names(&self) -> bool {
-        self.short_column_names.load(Ordering::SeqCst)
+        self.short_column_names.get()
     }
 
     pub fn set_short_column_names(&self, value: bool) {
-        self.short_column_names.store(value, Ordering::SeqCst);
-        self.bump_prepare_context_generation();
+        self.set_compiled_flag(CompiledSetting::ShortColumnNames, value);
+    }
+
+    /// Set a setting that the compiler reads, through the Rust API. A change
+    /// increments the prepare generation, so that a statement prepared with
+    /// the old value is prepared again before it runs.
+    fn set_compiled_flag(&self, setting: CompiledSetting, value: bool) {
+        if self.store_setting(setting, value) {
+            self.bump_prepare_context_generation();
+        }
+    }
+
+    /// Set a flag while the PRAGMA that changes it is prepared, and add the
+    /// `Expire` instruction to the program of the PRAGMA. As in SQLite,
+    /// statements prepared from now on see the new value, but a statement
+    /// that is already prepared keeps its program until the PRAGMA runs
+    /// `Expire`. Thus a PRAGMA that is prepared and not run does not change
+    /// the statements that were prepared before it.
+    pub(crate) fn set_pragma_flag(
+        &self,
+        program: &mut ProgramBuilder,
+        setting: CompiledSetting,
+        value: bool,
+    ) {
+        self.store_setting(setting, value);
+        program.emit_insn(Insn::Expire);
+    }
+
+    /// Store a compiled flag and do the side effects of its new value.
+    /// Returns whether the value changed.
+    fn store_setting(&self, setting: CompiledSetting, value: bool) -> bool {
+        let changed = self.compiled_flag(setting).0.swap(value, Ordering::AcqRel) != value;
+        if setting == CompiledSetting::DeferForeignKeys && !value {
+            // Like SQLite, turning the pragma off also drops every counted
+            // foreign key violation.
+            self.clear_deferred_foreign_key_violations();
+        }
+        changed
+    }
+
+    fn compiled_flag(&self, setting: CompiledSetting) -> &CompiledFlag {
+        match setting {
+            CompiledSetting::ForeignKeys => &self.fk_pragma,
+            CompiledSetting::DeferForeignKeys => &self.defer_fk_pragma,
+            CompiledSetting::IgnoreCheckConstraints => &self.check_constraints_pragma,
+            CompiledSetting::AutomaticIndex => &self.automatic_index_pragma,
+            CompiledSetting::QueryOnly => &self.query_only,
+            CompiledSetting::TxReadOnly => &self.tx_read_only,
+            CompiledSetting::RequireWhere => &self.dml_require_where,
+            CompiledSetting::CountChanges => &self.count_changes,
+            CompiledSetting::DqsDml => &self.dqs_dml,
+            CompiledSetting::FullColumnNames => &self.full_column_names,
+            CompiledSetting::ShortColumnNames => &self.short_column_names,
+            CompiledSetting::TriggersEnabled => &self.triggers_enabled,
+            CompiledSetting::WritesStoredValues => &self.writes_stored_values,
+        }
     }
 
     pub fn get_sync_mode(&self) -> SyncMode {
@@ -3882,15 +4114,22 @@ impl Connection {
             })
             .map(|sequence| (namespace, sequence))
         };
-        if let Some((namespace, seq)) = name.split_once('.') {
+        let names = self
+            .ident_rules()
+            .names_in_text(name)
+            .ok_or_else(|| not_found(name))?;
+        if let [namespace, seq] = names.as_slice() {
             let namespace = self
                 .current_qualifiers()
-                .get(&crate::util::normalize_ident(namespace))
+                .get(&crate::util::normalize_ident(self.ident_rules(), namespace))
                 .ok_or_else(|| not_found(name))?;
-            let seq_name = crate::util::normalize_ident(seq);
+            let seq_name = crate::util::normalize_ident(self.ident_rules(), seq);
             return get(namespace.target, &seq_name).ok_or_else(|| not_found(&seq_name));
         }
-        let seq_name = crate::util::normalize_ident(name);
+        let [bare_name] = names.as_slice() else {
+            return Err(not_found(name));
+        };
+        let seq_name = crate::util::normalize_ident(self.ident_rules(), bare_name);
         let mut namespaces = Vec::new();
         if self.temp.database.read().is_some() {
             namespaces.push(NamespaceRef::root_of(TEMP_DB_ID));
@@ -3908,7 +4147,7 @@ impl Connection {
 
     /// Record that this connection has seen a value from the named sequence (for currval).
     pub fn set_sequence_currval(&self, database_id: usize, name: &str, value: i64) {
-        let normalized = crate::util::normalize_ident(name);
+        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .write()
             .insert((database_id, normalized), value);
@@ -3916,7 +4155,7 @@ impl Connection {
 
     /// Get the last value returned by nextval/setval for the named sequence on this connection.
     pub fn get_sequence_currval(&self, database_id: usize, name: &str) -> Option<i64> {
-        let normalized = crate::util::normalize_ident(name);
+        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .read()
             .get(&(database_id, normalized))
@@ -3930,7 +4169,7 @@ impl Connection {
     /// on the fresh sequence must error with "not yet defined in this
     /// session" until a nextval/setval establishes it.
     pub fn clear_sequence_currval(&self, database_id: usize, name: &str) {
-        let normalized = crate::util::normalize_ident(name);
+        let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .write()
             .remove(&(database_id, normalized));
@@ -4021,7 +4260,7 @@ impl Connection {
                         pending[*idx].clone()
                     };
                     let (backing_table_name, seq_name) = entry;
-                    let normalized = crate::util::normalize_ident(&seq_name);
+                    let normalized = crate::util::normalize_ident(self.ident_rules(), &seq_name);
                     let (namespace, sequence_name) = crate::namespace::demangle_name(
                         self.dialect().supports_namespaces(),
                         &normalized,
@@ -4065,7 +4304,7 @@ impl Connection {
                         *watermark_row,
                     )?;
                     if let Some(mv_store) = self.db.get_mv_store().as_ref() {
-                        mv_store.set_sequence_watermark(&normalized, watermark);
+                        mv_store.set_sequence_watermark(self.ident_rules(), &normalized, watermark);
                     }
                     let sequence = seq.take().expect("sequence set above");
                     self.with_database_schema_mut(MAIN_DB_ID, |schema| {
@@ -4388,7 +4627,8 @@ impl Connection {
                             // the normalized name. A row with another
                             // spelling names no table, as in SQLite.
                             let row_name = &rows[*idx].0;
-                            let normalized_name = crate::util::normalize_ident(row_name);
+                            let normalized_name =
+                                crate::util::normalize_ident(self.ident_rules(), row_name);
                             let names_table = *row_name == normalized_name
                                 || self.with_schema(MAIN_DB_ID, |s| {
                                     s.written_table_row_name(&normalized_name).as_ref()
@@ -4476,6 +4716,7 @@ impl Connection {
                                 let first_unsafe =
                                     last_used_id.checked_add(1).unwrap_or(last_used_id);
                                 mv_store.set_sequence_watermark(
+                                    self.ident_rules(),
                                     &autoincrement_sequence_name(&rows[*idx].0),
                                     first_unsafe,
                                 );
@@ -4587,8 +4828,8 @@ impl Connection {
         callback: crate::ContextCollationFunction,
         context_destructor: Option<crate::ContextDestructor>,
     ) {
-        let normalized_name = crate::util::normalize_ident(&name);
-        self.syms.write().collations.insert(
+        let normalized_name = crate::util::fold_ascii_case(&name);
+        Arc::make_mut(&mut self.syms.write().collations).insert(
             normalized_name.clone(),
             function::ExternalCollation::new(
                 normalized_name,
@@ -4601,11 +4842,8 @@ impl Connection {
     }
 
     pub fn unregister_external_collation(&self, name: &str) {
-        if self
-            .syms
-            .write()
-            .collations
-            .remove(&crate::util::normalize_ident(name))
+        if Arc::make_mut(&mut self.syms.write().collations)
+            .remove(&crate::util::fold_ascii_case(name))
             .is_some()
         {
             self.bump_prepare_context_generation();
@@ -5023,7 +5261,7 @@ impl Connection {
         Some(info)
     }
 
-    pub(crate) fn clear_named_savepoints(&self) {
+    fn clear_named_savepoints(&self) {
         self.named_savepoints.write().clear();
     }
 
@@ -5040,7 +5278,7 @@ impl Connection {
     /// attached pagers. The non-main pagers accumulate savepoints from the
     /// mirror path, and the main pager's commit or rollback does not clear
     /// them.
-    pub(crate) fn clear_pager_savepoints(&self, main_pager: &Pager) -> Result<()> {
+    fn clear_pager_savepoints(&self, main_pager: &Pager) -> Result<()> {
         main_pager.clear_savepoints()?;
         self.with_all_attached_pagers_with_index(|pagers| -> Result<()> {
             for (_, attached_pager) in pagers {
@@ -5227,10 +5465,43 @@ impl Connection {
             self.set_defer_foreign_keys(false);
         }
 
-        self.clear_tx_poison();
-        self.set_cdc_transaction_id(-1);
-        self.clear_named_savepoints();
+        self.finish_transaction(pager, true)
+            .expect("clear_savepoints uses memory IO, which completes immediately");
+    }
+
+    /// Clear the state of the transaction that a COMMIT or a ROLLBACK ended:
+    /// the savepoints of the pagers and of the connection, the deferred
+    /// foreign key violations, the CDC transaction id and the rollback-only
+    /// marker. Then give the outcome of the transaction to the index methods.
+    ///
+    /// The end of a transaction can wait for IO and resume in a second run of
+    /// the instruction that ends it. Both runs call this method, so that both
+    /// clear the same state.
+    #[turso_macros::spec(ensures: |out| out.is_err()
+        || (self.named_savepoints.read().is_empty()
+            && self.get_deferred_foreign_key_violations() == 0
+            && self.get_cdc_transaction_id() == -1
+            && !self.tx_is_poisoned()))]
+    pub(crate) fn finish_transaction(&self, pager: &Pager, rolled_back: bool) -> Result<()> {
+        // A pager that did not write in the transaction keeps its savepoints
+        // after the commit. A stale savepoint makes the next SAVEPOINT that
+        // starts a transaction a nested one, and a later ROLLBACK TO can
+        // match it and undo pages of another transaction (see the fuzz test
+        // `named_savepoint_differential_fuzz`). In MVCC mode the savepoints
+        // are in the MvStore and end with its transaction.
+        if self.mv_store().is_none() {
+            self.clear_pager_savepoints(pager)?;
+        }
         self.clear_deferred_foreign_key_violations();
+        self.set_cdc_transaction_id(-1);
+        if rolled_back {
+            self.index_methods_on_transaction_rolled_back();
+        } else {
+            self.index_methods_on_transaction_committed();
+        }
+        self.clear_tx_poison();
+        self.clear_named_savepoints();
+        Ok(())
     }
 
     /// Iterate over all attached MVCC transactions, calling `f(db_id, tx_id)` for each.
@@ -5346,24 +5617,33 @@ pub type Row = vdbe::Row;
 
 pub type StepResult = vdbe::StepResult;
 
-#[derive(Default)]
+/// The functions, collations and modules of a connection or of a database.
+///
+/// Each map is in an [Arc], so that a connection shares the maps of the
+/// built-in symbols of its database. A change to a map copies it first, with
+/// [Arc::make_mut], so that the change is visible only to its owner.
+#[derive(Default, Clone)]
 pub struct SymbolTable {
-    pub functions: HashMap<String, Arc<function::ExternalFunc>>,
+    pub functions: Arc<HashMap<String, Arc<function::ExternalFunc>>>,
+    /// The functions that typed calls run, by the id the dialect registered
+    /// them with. A call by name does not find them.
+    pub functions_by_id: Arc<HashMap<ast::FunctionId, Arc<function::ExternalFunc>>>,
     /// Custom collations by normalized name.
-    pub collations: HashMap<String, Arc<function::ExternalCollation>>,
-    pub vtabs: HashMap<String, Arc<VirtualTable>>,
-    pub vtab_modules: HashMap<String, Arc<crate::ext::VTabImpl>>,
-    pub index_methods: HashMap<String, Arc<dyn IndexMethod>>,
+    pub collations: Arc<HashMap<String, Arc<function::ExternalCollation>>>,
+    pub vtabs: Arc<HashMap<String, Arc<VirtualTable>>>,
+    pub vtab_modules: Arc<HashMap<String, Arc<crate::ext::VTabImpl>>>,
+    pub index_methods: Arc<HashMap<String, Arc<dyn IndexMethod>>>,
     /// The overlay of each stored table of the root namespace of the main
     /// database that has one, by the normalized name of the table. See
     /// [`crate::OpenOptions::table_overlay`].
-    pub table_overlays: HashMap<String, Arc<VirtualTable>>,
+    pub table_overlays: Arc<HashMap<String, Arc<VirtualTable>>>,
 }
 
 impl std::fmt::Debug for SymbolTable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SymbolTable")
             .field("functions", &self.functions)
+            .field("functions_by_id", &self.functions_by_id)
             .field("collations", &self.collations)
             .finish()
     }
@@ -5393,56 +5673,71 @@ pub fn resolve_ext_path(extpath: &str) -> Result<std::path::PathBuf> {
 
 impl SymbolTable {
     pub fn new() -> Self {
-        Self {
-            functions: HashMap::default(),
-            collations: HashMap::default(),
-            vtabs: HashMap::default(),
-            vtab_modules: HashMap::default(),
-            index_methods: HashMap::default(),
-            table_overlays: HashMap::default(),
-        }
+        Self::default()
     }
     pub fn resolve_function(
         &self,
         name: &str,
         arg_count: usize,
     ) -> Option<Arc<function::ExternalFunc>> {
+        self.function_named(name)
+            .filter(|func| func.func.matches_arg_count(arg_count))
+            .cloned()
+    }
+
+    /// The function registered under `id` that takes `arg_count` arguments.
+    pub fn resolve_function_id(
+        &self,
+        id: ast::FunctionId,
+        arg_count: usize,
+    ) -> Option<Arc<function::ExternalFunc>> {
+        self.functions_by_id
+            .get(&id)
+            .filter(|func| func.func.matches_arg_count(arg_count))
+            .cloned()
+    }
+
+    /// The function with the name `name`, whatever number of arguments it
+    /// takes.
+    pub(crate) fn function_named(&self, name: &str) -> Option<&Arc<function::ExternalFunc>> {
         self.functions
             .get(name)
-            .cloned()
-            .or_else(|| {
-                self.functions
-                    .get(&crate::util::normalize_ident(name))
-                    .cloned()
-            })
-            .filter(|func| func.func.matches_arg_count(arg_count))
+            .or_else(|| self.functions.get(&crate::util::fold_ascii_case(name)))
     }
 
     pub fn resolve_collation(&self, name: &str) -> Option<TextCollation> {
         self.collations
-            .get(&crate::util::normalize_ident(name))
+            .get(&crate::util::fold_ascii_case(name))
             .map(|external| external.collation)
     }
 
     pub fn extend(&mut self, other: &SymbolTable) {
-        for (name, func) in &other.functions {
-            self.functions.insert(name.clone(), func.clone());
-        }
-        for (name, collation) in &other.collations {
-            self.collations.insert(name.clone(), collation.clone());
-        }
-        for (name, vtab) in &other.vtabs {
-            self.vtabs.insert(name.clone(), vtab.clone());
-        }
-        for (name, module) in &other.vtab_modules {
-            self.vtab_modules.insert(name.clone(), module.clone());
-        }
-        for (name, module) in &other.index_methods {
-            self.index_methods.insert(name.clone(), module.clone());
-        }
-        for (name, overlay) in &other.table_overlays {
-            self.table_overlays.insert(name.clone(), overlay.clone());
-        }
+        extend_symbol_map(&mut self.functions, &other.functions);
+        extend_symbol_map(&mut self.functions_by_id, &other.functions_by_id);
+        extend_symbol_map(&mut self.collations, &other.collations);
+        extend_symbol_map(&mut self.vtabs, &other.vtabs);
+        extend_symbol_map(&mut self.vtab_modules, &other.vtab_modules);
+        extend_symbol_map(&mut self.index_methods, &other.index_methods);
+        extend_symbol_map(&mut self.table_overlays, &other.table_overlays);
+    }
+}
+
+/// Adds the entries of `source` to `target`. An empty `target` shares the map
+/// of `source` instead of a copy of it.
+pub(crate) fn extend_symbol_map<K: Clone + Eq + std::hash::Hash, V: Clone>(
+    target: &mut Arc<HashMap<K, V>>,
+    source: &Arc<HashMap<K, V>>,
+) {
+    if source.is_empty() {
+        return;
+    }
+    if target.is_empty() {
+        *target = Arc::clone(source);
+        return;
+    }
+    let target = Arc::make_mut(target);
+    for (key, value) in source.iter() {
+        target.insert(key.clone(), value.clone());
     }
 }
 
