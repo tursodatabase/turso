@@ -79,8 +79,7 @@ pub fn try_extract_prepare(
         .collect::<Result<Vec<_>, _>>()?;
     let query = stmt
         .query
-        .as_ref()
-        .and_then(|node| node.node.as_ref())
+        .as_deref()
         .ok_or_else(|| ParseError::internal_error("PREPARE has no query"))?;
     let query = query
         .deparse(pg_query::DeparseOptions::default())
