@@ -392,7 +392,33 @@ impl AccessMethodSearch<'_, '_> {
                 else {
                     continue;
                 };
-                usable_constraint_refs.truncate(cut_pos);
+                // The IN of the column at `cut_pos` becomes a filter. A range
+                // on that column can still end the key, as in SQLite.
+                let cut_col_pos = usable_constraint_refs[cut_pos].index_col_pos;
+                let refs_without_in: Vec<_> = candidate
+                    .refs
+                    .iter()
+                    .filter(|cref| {
+                        cref.index_col_pos != cut_col_pos
+                            || !matches!(
+                                rhs_constraints.constraints[cref.constraint_vec_pos].operator,
+                                ConstraintOperator::In { .. }
+                            )
+                    })
+                    .cloned()
+                    .collect();
+                usable_constraint_refs.clear();
+                fill_usable_constraints_for_lhs_mask(
+                    &rhs_constraints.constraints,
+                    &refs_without_in,
+                    lhs_mask,
+                    rhs_table_idx,
+                    &mut usable_constraint_refs,
+                );
+                let range_on_cut_column = usable_constraint_refs
+                    .get(cut_pos)
+                    .is_some_and(|cref| cref.index_col_pos == cut_col_pos && cref.eq.is_none());
+                usable_constraint_refs.truncate(cut_pos + usize::from(range_on_cut_column));
             }
             // The unmatched-row pass reads expressions from the table cursor after
             // a full index scan ends. An expression-index cursor cannot supply
