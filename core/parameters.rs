@@ -34,6 +34,14 @@ pub struct Parameters {
     /// makes preparing a statement with N parameters O(N^2) (e.g. a large
     /// multi-row `INSERT ... VALUES` with bound parameters).
     present: HashMap<NonZero<usize>, bool>,
+    /// The names of the named parameters. Boxed, because most statements
+    /// have none, and each prepared program keeps its parameters.
+    named: Option<Box<NamedParameters>>,
+}
+
+/// The names of the named parameters of a statement.
+#[derive(Debug, Clone, Default)]
+struct NamedParameters {
     /// Named-parameter name -> index, for O(1) name dedup/lookup.
     name_to_index: HashMap<String, NonZero<usize>>,
     /// Index -> name for indices whose slot is a `Named` parameter. Lets us
@@ -53,8 +61,7 @@ impl Parameters {
             next_index: 1.try_into().unwrap(),
             list: vec![],
             present: HashMap::default(),
-            name_to_index: HashMap::default(),
-            index_to_name: HashMap::default(),
+            named: None,
         }
     }
 
@@ -71,14 +78,14 @@ impl Parameters {
     }
 
     pub fn is_indexed(&self, index: NonZero<usize>) -> bool {
-        self.present.contains_key(&index) && !self.index_to_name.contains_key(&index)
+        self.present.contains_key(&index) && self.name_at(index).is_none()
     }
 
     /// The name of the parameter at `index`: the ":name"/"@name"/"$name"
     /// text for named parameters, "?N" for explicit numbered ones, and None
     /// for anonymous `?` slots, matching sqlite3_bind_parameter_name.
     pub fn name(&self, index: NonZero<usize>) -> Option<String> {
-        if let Some(name) = self.index_to_name.get(&index) {
+        if let Some(name) = self.name_at(index) {
             Some(name.clone())
         } else if self.present.get(&index).copied().unwrap_or(false) {
             Some(format!("?{index}"))
@@ -89,8 +96,8 @@ impl Parameters {
 
     pub fn index(&self, name: impl AsRef<str>) -> Option<NonZero<usize>> {
         let name = name.as_ref();
-        if let Some(index) = self.name_to_index.get(name) {
-            return Some(*index);
+        if let Some(index) = self.index_of_name(name) {
+            return Some(index);
         }
         // "?N" resolves to N when that numbered marker exists, as
         // sqlite3_bind_parameter_index does.
@@ -131,7 +138,7 @@ impl Parameters {
         // slot keeps its name — a later ?N spelling of the same index
         // neither renames it nor makes "?N" resolvable — and a numbered
         // slot keeps "?N" across later bare-? occurrences.
-        let numbered = numbered && !self.index_to_name.contains_key(&index);
+        let numbered = numbered && self.name_at(index).is_none();
         // An index can be registered again. Its entry is updated in place:
         // an insert reserves room before it looks up the key, so an insert
         // of a present index into a full map makes the map grow.
@@ -158,7 +165,7 @@ impl Parameters {
 
         // A `Named` slot already exists at this index: keep it (matching the
         // first name encountered), as the original list-scan did.
-        if let Some(existing_name) = self.index_to_name.get(&index) {
+        if let Some(existing_name) = self.name_at(index) {
             if existing_name != &name {
                 tracing::trace!(
                     "named parameter alias at {index} as {name}; keeping existing name {existing_name}"
@@ -174,17 +181,17 @@ impl Parameters {
 
         tracing::trace!("named parameter at {index} as {name}");
         self.present.insert(index, false);
-        self.name_to_index.entry(name.clone()).or_insert(index);
-        self.index_to_name.insert(index, name.clone());
+        let named = self.named.get_or_insert_default();
+        named.name_to_index.entry(name.clone()).or_insert(index);
+        named.index_to_name.insert(index, name.clone());
         self.list.push(Parameter::Named(name, index));
         index
     }
 
     pub fn push(&mut self, name: impl AsRef<str>) -> NonZero<usize> {
         match name.as_ref() {
-            name if name.starts_with(['$', ':', '@', '#']) => match self.name_to_index.get(name) {
+            name if name.starts_with(['$', ':', '@', '#']) => match self.index_of_name(name) {
                 Some(index) => {
-                    let index = *index;
                     tracing::trace!("named parameter at {index} as {name}");
                     index
                 }
@@ -199,6 +206,16 @@ impl Parameters {
                 self.push_index(index)
             }
         }
+    }
+
+    /// The name of the named parameter at `index`, if there is one.
+    fn name_at(&self, index: NonZero<usize>) -> Option<&String> {
+        self.named.as_ref()?.index_to_name.get(&index)
+    }
+
+    /// The index of the named parameter `name`, if there is one.
+    fn index_of_name(&self, name: &str) -> Option<NonZero<usize>> {
+        self.named.as_ref()?.name_to_index.get(name).copied()
     }
 }
 
