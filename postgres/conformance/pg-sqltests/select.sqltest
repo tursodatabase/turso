@@ -1310,6 +1310,92 @@ expect {
     {2,9,9,17,NULL}
 }
 
+# PostgreSQL fixes the names of the result columns of a view when it creates
+# the view. A column that a rename changes keeps its old name in the view.
+test view-keeps-its-column-name-after-column-rename {
+    CREATE TABLE renamed_items (a int, c int);
+    INSERT INTO renamed_items VALUES (1, 10);
+    CREATE VIEW renamed_items_view AS SELECT c FROM renamed_items;
+    ALTER TABLE renamed_items RENAME COLUMN c TO m;
+    SELECT c FROM renamed_items_view;
+}
+expect {
+    10
+}
+
+# PostgreSQL binds a view when it creates it, so after the rename the star
+# view still gives the column `a` (`SELECT z AS a, b`), and a view that reads
+# `a` from it still works. Turso binds the text of each view again after the
+# rename, finds no column `a`, and refuses the rename with 0A000.
+@compat-gap "syntax:create-view"
+test view-of-a-star-view-reads-the-old-column-name-after-column-rename {
+    CREATE TABLE star_source (a int, b int);
+    INSERT INTO star_source VALUES (1, 10);
+    CREATE VIEW star_source_view AS SELECT * FROM star_source;
+    CREATE VIEW star_source_reader AS SELECT a FROM star_source_view;
+    ALTER TABLE star_source RENAME COLUMN a TO z;
+    SELECT a FROM star_source_reader;
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a rename that changes what view "star_source_reader" reads is not supported
+}
+
+# A rename of a column that a `SELECT *` or `SELECT t.*` view reads succeeds,
+# and the view continues to give the row.
+test star-view-reads-the-row-after-column-rename {
+    CREATE TABLE star_items (a int, b int);
+    INSERT INTO star_items VALUES (1, 10);
+    CREATE VIEW star_items_view AS SELECT * FROM star_items;
+    CREATE VIEW star_items_qualified_view AS SELECT star_items.* FROM star_items;
+    ALTER TABLE star_items RENAME COLUMN b TO c;
+    SELECT * FROM star_items_view;
+    SELECT * FROM star_items_qualified_view;
+}
+expect {
+    1|10
+    1|10
+}
+
+# PostgreSQL expands `*` when it creates the view, so the view keeps the old
+# column name: it stores `SELECT a, c AS b`. Turso keeps `*` in the view, so
+# the view gives the new column name.
+@compat-gap "syntax:create-view"
+test star-view-keeps-its-column-name-after-column-rename {
+    CREATE TABLE star_names (a int, b int);
+    INSERT INTO star_names VALUES (1, 10);
+    CREATE VIEW star_names_view AS SELECT * FROM star_names;
+    ALTER TABLE star_names RENAME COLUMN b TO c;
+    SELECT c FROM star_names_view;
+}
+@sqlstate 42703
+expect error {
+    column "c" does not exist
+}
+expect @tursopg {
+    10
+}
+
+@compat-gap "syntax:create-view"
+test qualified-star-view-keeps-its-column-name-after-column-rename {
+    CREATE TABLE qualified_star_names (a int, b int);
+    INSERT INTO qualified_star_names VALUES (1, 10);
+    CREATE VIEW qualified_star_names_view AS
+        SELECT qualified_star_names.* FROM qualified_star_names;
+    ALTER TABLE qualified_star_names RENAME COLUMN b TO c;
+    SELECT c FROM qualified_star_names_view;
+}
+@sqlstate 42703
+expect error {
+    column "c" does not exist
+}
+expect @tursopg {
+    10
+}
+
 @setup array_items
 test array-subquery-as-a-group-key {
     SELECT ARRAY(SELECT v FROM array_items i WHERE i.group_id = g.group_id

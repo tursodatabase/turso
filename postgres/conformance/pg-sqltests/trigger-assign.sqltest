@@ -764,10 +764,8 @@ expect {
 expect @tursopg error {
 }
 
-# RENAME COLUMN looks for the table of a trigger by a name that has the
-# prefix of its schema, and does not find it.
+# The trigger of a table still runs after RENAME COLUMN.
 @setup test_assign
-@compat-gap "syntax:alter-table"
 test rename-column-of-table-with-trigger {
     CREATE TABLE t (a int, b int, z int);
     CREATE TRIGGER t_set_b BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('b', '1');
@@ -777,9 +775,6 @@ test rename-column-of-table-with-trigger {
 }
 expect {
     0|1|
-}
-@sqlstate 42P01
-expect @tursopg error {
 }
 
 # PostgreSQL applies the type modifier of the elements of an array column

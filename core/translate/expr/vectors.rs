@@ -172,3 +172,32 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
         }
     })
 }
+
+/// Refuses a comparison or a BETWEEN whose sides are row values of different
+/// sizes. This is the only check of row values that SQLite makes when it
+/// binds (resolveExprStep, resolve.c:1444). It makes the others in code
+/// generation, which a rename does not run.
+pub fn check_compared_row_value_sizes(expr: &Expr) -> Result<()> {
+    walk_expr(expr, &mut |e: &Expr| -> Result<WalkControl> {
+        let sizes_differ = match e {
+            Expr::Binary(lhs, op, rhs) if supports_row_value_binary_comparison(op) => {
+                row_value_len(lhs)? != row_value_len(rhs)?
+            }
+            Expr::Between {
+                lhs,
+                not: _not,
+                start,
+                end,
+            } => {
+                let size = row_value_len(lhs)?;
+                row_value_len(start)? != size || row_value_len(end)? != size
+            }
+            _ => false,
+        };
+        if sizes_differ {
+            crate::bail_parse_error!("row value misused");
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
+}

@@ -265,7 +265,7 @@ test rename-self-1 {
     INSERT INTO s1 VALUES (1,NULL);
     INSERT INTO s1 VALUES (2,1);
     ALTER TABLE s1 RENAME TO s1_new;
-    SELECT name, tbl_name, sql LIKE '%REFERENCES s1_new%' FROM sqlite_schema WHERE type='table' AND name='s1_new';
+    SELECT name, tbl_name, sql LIKE '%REFERENCES "s1_new"%' FROM sqlite_schema WHERE type='table' AND name='s1_new';
 }
 expect {
     s1_new|s1_new|1
@@ -284,7 +284,7 @@ test rename-self-2-composite {
     SELECT sql FROM sqlite_schema WHERE type='table' AND name='sc_new';
 }
 expect {
-    CREATE TABLE sc_new (id INTEGER, vr INTEGER, parent_id INTEGER, parent_vr INTEGER, PRIMARY KEY (id, vr), FOREIGN KEY (parent_id, parent_vr) REFERENCES sc_new (id, vr))
+    CREATE TABLE "sc_new" (id INTEGER, vr INTEGER, parent_id INTEGER, parent_vr INTEGER, PRIMARY KEY (id, vr), FOREIGN KEY (parent_id, parent_vr) REFERENCES "sc_new" (id, vr))
 }
 
 test rename-parent-1 {
@@ -314,7 +314,7 @@ test rename-parent-2-inline {
     SELECT sql FROM sqlite_schema WHERE type='table' AND name='c2';
 }
 expect {
-    CREATE TABLE c2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p2_new (id))
+    CREATE TABLE c2 (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES "p2_new" (id))
 }
 
 test rename-parent-3-composite {
@@ -329,7 +329,7 @@ test rename-parent-3-composite {
     SELECT sql  FROM sqlite_schema WHERE type='table' AND name='c3';
 }
 expect {
-    CREATE TABLE c3 (x INTEGER PRIMARY KEY, fa INTEGER, fb INTEGER, FOREIGN KEY (fa, fb) REFERENCES p3_new (a, b))
+    CREATE TABLE c3 (x INTEGER PRIMARY KEY, fa INTEGER, fb INTEGER, FOREIGN KEY (fa, fb) REFERENCES "p3_new" (a, b))
 }
 
 # Adding a stored generated column via ALTER TABLE should error
@@ -1204,4 +1204,35 @@ test fail-alter-column-makes-table-level-integer-primary-key-generated {
 }
 expect error {
     generated column "a2" cannot be part of the PRIMARY KEY
+}
+
+# An ALTER COLUMN that changes the name of a column tests the views, as
+# RENAME COLUMN does. The view w reads the old name through the star of v1,
+# so the change fails and the schema does not change.
+@skip-if mvcc "views not supported in MVCC mode"
+test fail-alter-column-rename-breaks-view {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v1 AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT a FROM v1;
+    ALTER TABLE t ALTER COLUMN a TO z INTEGER;
+}
+expect error {
+    error in view w after rename: no such column: a
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test alter-column-rename-breaks-no-view {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v1 AS SELECT * FROM t;
+    CREATE VIEW w AS SELECT a FROM v1;
+    CREATE TABLE other (x);
+    ALTER TABLE t ALTER COLUMN b TO b INTEGER;
+    ALTER TABLE other RENAME COLUMN x TO y;
+    SELECT sql FROM sqlite_schema;
+}
+expect {
+    CREATE TABLE t (a, b INTEGER)
+    CREATE VIEW v1 AS SELECT * FROM t
+    CREATE VIEW w AS SELECT a FROM v1
+    CREATE TABLE other (y)
 }

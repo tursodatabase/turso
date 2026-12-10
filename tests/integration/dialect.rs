@@ -175,6 +175,23 @@ impl Dialect for TestDialect {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
     }
 
+    fn parse_internal_for_rename(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Option<turso_core::ast::Cmd>> {
+        turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -539,6 +556,23 @@ impl Dialect for StrictTestDialect {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
     }
 
+    fn parse_internal_for_rename(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Option<turso_core::ast::Cmd>> {
+        turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -568,6 +602,10 @@ impl Dialect for StrictTestDialect {
     fn table_sql_for_replay(&self, sql: &str) -> Result<String> {
         let sql = sql.strip_prefix(Self::PREFIX).unwrap_or(sql);
         turso_core::dialect::table_sql_for_replay(self, sql)
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> Result<String> {
+        Ok(sql.strip_prefix(Self::PREFIX).unwrap_or(sql).to_string())
     }
 
     fn format_table_sql(
@@ -971,6 +1009,23 @@ impl Dialect for NoFunctionsDialect {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
     }
 
+    fn parse_internal_for_rename(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Option<turso_core::ast::Cmd>> {
+        turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -1080,6 +1135,23 @@ impl Dialect for ShoutingUpperDialect {
         sql: &str,
     ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parse_internal_for_rename(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Option<turso_core::ast::Cmd>> {
+        turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -1237,6 +1309,23 @@ impl Dialect for NoMinusForTextDialect {
         sql: &str,
     ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parse_internal_for_rename(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Option<turso_core::ast::Cmd>> {
+        turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -2148,7 +2237,8 @@ fn alter_table_rewrites_dialect_formatted_sql() {
     assert_eq!(rows.len(), 1);
     assert_eq!(
         rows[0][0].to_string().trim_matches('\''),
-        "strict: CREATE TABLE u (x INTEGER)"
+        // As in SQLite, RENAME TO writes the new name in double quotes.
+        "strict: CREATE TABLE \"u\" (x INTEGER)"
     );
     conn.execute("INSERT INTO u VALUES (1)").unwrap();
     conn.close().unwrap();
@@ -2494,6 +2584,23 @@ impl Dialect for NamespacesAndOwnBuilderDialect {
         turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
     }
 
+    fn parse_internal_for_rename(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Option<turso_core::ast::Cmd>> {
+        turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        turso_sqlite::SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -2722,6 +2829,20 @@ impl<C: turso_core::Catalog + 'static> Dialect for DialectWithCatalog<C> {
         sql: &str,
     ) -> Result<turso_core::ast::ColumnDefinition> {
         SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parse_internal_for_rename(&self, sql: &str) -> Result<Option<turso_core::ast::Cmd>> {
+        SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
@@ -3243,6 +3364,20 @@ impl Dialect for DialectThatKeepsNan {
         SqliteDialect.parse_internal_column_definition(sql)
     }
 
+    fn parse_internal_for_rename(&self, sql: &str) -> Result<Option<turso_core::ast::Cmd>> {
+        SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -3470,6 +3605,23 @@ impl Dialect for LabelledDialect {
         sql: &str,
     ) -> turso_core::Result<turso_core::ast::ColumnDefinition> {
         SqliteDialect.parse_internal_column_definition(sql)
+    }
+
+    fn parse_internal_for_rename(
+        &self,
+        sql: &str,
+    ) -> turso_core::Result<Option<turso_core::ast::Cmd>> {
+        SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
     }
 
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {

@@ -524,8 +524,7 @@ fn parse_error_sqlstate(msg: &str) -> &'static str {
         || is_refused_trigger_assignment(msg)
     {
         SQLSTATE_FEATURE_NOT_SUPPORTED
-    } else if (msg.starts_with("cannot drop column") && msg.contains(": referenced in VIEW "))
-        || msg.starts_with("cannot drop type")
+    } else if msg.starts_with("cannot drop type")
         || msg.starts_with("cannot drop built-in type: ")
         || (msg.starts_with("cannot change column \"") && msg.contains("\" because policy \""))
         || (msg.starts_with("error in table ")

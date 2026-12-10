@@ -36,7 +36,7 @@ use crate::ast::{
 };
 use crate::security::permission::Object;
 use crate::translate::collate::check_comparable_results;
-use crate::translate::emitter::Resolver;
+use crate::translate::emitter::{Resolver, UnusedCtes};
 use crate::translate::expr::expr_type::ExprType;
 use crate::translate::expr_context::ExprContext;
 use crate::translate::insert::expr_contains_subquery;
@@ -350,17 +350,23 @@ impl<'a> CteScope<'a> {
     ) {
         // Planning one body can plan another CTE that it reads.
         for definition in self.definitions.iter().filter(|d| !d.planned.get()) {
-            let cte_failed = resolver.name_uses.borrow().as_ref().map(|u| u.cte_failed);
-            match cte_failed {
-                None => return,
-                Some(true) => note_tables_after_error(&definition.select, resolver),
-                Some(false) => {
+            let unused_ctes = resolver
+                .rename_binding
+                .borrow()
+                .as_ref()
+                .map(|r| r.unused_ctes);
+            match unused_ctes {
+                None | Some(UnusedCtes::Skip) => return,
+                Some(UnusedCtes::LookUpTables) => {
+                    note_tables_after_error(&definition.select, resolver)
+                }
+                Some(UnusedCtes::Bind) => {
                     let empty = BindScope::default();
                     if plan_cte(definition, self, &empty, &[], resolver, program, connection)
                         .is_err()
                     {
-                        if let Some(uses) = resolver.name_uses.borrow_mut().as_mut() {
-                            uses.cte_failed = true;
+                        if let Some(rename) = resolver.rename_binding.borrow_mut().as_mut() {
+                            rename.unused_ctes = UnusedCtes::LookUpTables;
                         }
                     }
                 }

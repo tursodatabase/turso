@@ -2628,14 +2628,14 @@ pub fn insn_to_row(
                 0,
                 format!("drop_column({}, {})", data.table, data.column_name),
             ),
-            Insn::AlterColumn { data } => (
-                "AlterColumn",
+            Insn::TestSchema { db, test } => (
+                "TestSchema",
+                *db as i64,
                 0,
                 0,
+                Value::build_text(test.when().trim_start()),
                 0,
-                Value::build_text(""),
-                0,
-                format!("alter_column({}, {})", data.db, data.old_column_name),
+                format!("test_schema({db})"),
             ),
             Insn::MaxPgcnt { db, dest, new_max } => (
                 "MaxPgcnt",

@@ -513,7 +513,10 @@ fn failed_drop_column_in_transaction_reloads_temp_and_attached_schema() -> anyho
         let err = conn
             .execute(format!("ALTER TABLE {name}.t DROP COLUMN b"))
             .unwrap_err();
-        assert!(err.to_string().contains("cannot drop column"), "{err}");
+        assert_eq!(
+            err.to_string(),
+            "error in view v after drop column: no such column: b"
+        );
         conn.execute(format!("CREATE TABLE {name}.u(x)"))
             .context(format!("{name} create"))?;
         conn.execute("COMMIT").context(format!("{name} commit"))?;

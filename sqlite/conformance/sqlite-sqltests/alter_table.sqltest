@@ -164,20 +164,17 @@ expect {
     1|c|TEXT|0||0
 }
 
-# SQLite does not rewrite dependent views (view-on-view) on RENAME COLUMN.
+# SQLite renames the column in v1, so v1 has a column c and no column b.
+# Then v2 does not compile, and the rename fails.
 @skip-if mvcc "views not supported in MVCC mode"
-@skip-if sqlite "sqlite does not rewrite dependent views on RENAME COLUMN"
 test alter-table-rename-column-view-on-view {
     CREATE TABLE t (a, b);
     CREATE VIEW v1 AS SELECT a, b FROM t;
     CREATE VIEW v2 AS SELECT b FROM v1;
     ALTER TABLE t RENAME COLUMN b TO c;
-    SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = 'v1';
-    SELECT sql FROM sqlite_schema WHERE type = 'view' AND name = 'v2';
 }
-expect {
-    CREATE VIEW v1 AS SELECT a, c FROM t
-    CREATE VIEW v2 AS SELECT c FROM v1
+expect error {
+    error in view v2 after rename: no such column: b
 }
 
 @skip-if mvcc "views not supported in MVCC mode"

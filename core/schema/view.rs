@@ -615,22 +615,6 @@ pub(crate) fn extract_cte_columns(
     Ok(ctes)
 }
 
-pub(crate) fn select_table_column_names(
-    namespace: NamespaceId,
-    select_table: &ast::SelectTable,
-    schema: &Schema,
-    ctes: &HashMap<String, ViewColumnSchema>,
-) -> Result<Vec<String>> {
-    let source =
-        view_source_from_select_table(namespace, select_table, schema, ctes, &mut Vec::new())?;
-    Ok(source
-        .columns
-        .iter()
-        .filter_map(view_column_name)
-        .map(|name| normalize_ident(schema.ident_rules(), name))
-        .collect())
-}
-
 /// The name of `expr` if it is a column reference, which
 /// [extract_column_name_from_expr] gives. A bare name that no source has is
 /// not a column reference but a double-quoted string, as in SQLite, and the

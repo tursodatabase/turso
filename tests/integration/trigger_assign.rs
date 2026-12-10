@@ -95,6 +95,20 @@ impl Dialect for AssignDialect {
         SqliteDialect.parse_internal_column_definition(sql)
     }
 
+    fn parse_internal_for_rename(&self, sql: &str) -> Result<Option<Cmd>> {
+        SqliteDialect.parse_internal_for_rename(sql)
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: turso_core::SchemaTest,
+        error: turso_core::LimboError,
+    ) -> turso_core::LimboError {
+        SqliteDialect.schema_object_broken_by_alter(object_type, name, test, error)
+    }
+
     fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
         Arc::new(SqliteDialect)
     }
@@ -655,7 +669,7 @@ fn alter_table_updates_assigned_values() {
     .unwrap();
     assert_eq!(
         rows(&conn, "SELECT sql FROM sqlite_schema WHERE name = 'tr'"),
-        ["'CREATE TRIGGER tr BEFORE INSERT ON u BEGIN\nSELECT test_assign ('b', (SELECT count (*) FROM u) + NEW.c);\nEND'"]
+        ["'CREATE TRIGGER tr BEFORE INSERT ON \"u\" BEGIN SELECT test_assign ('b', (SELECT count (*) FROM \"u\") + NEW.c); END'"]
     );
     assert_eq!(
         rows(&conn, "SELECT c, b FROM u ORDER BY c"),

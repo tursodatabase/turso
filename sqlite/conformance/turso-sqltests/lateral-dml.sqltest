@@ -219,3 +219,16 @@ expect {
     3|-1
     4|-1
 }
+
+# SQLite names the result column of a subquery from its text, so after the
+# rename the column of s is m and the view cannot read s.c. SQLite gives the
+# same error for the same view with a plain subquery in place of LATERAL.
+@setup data
+test rename-inner-column-read-by-a-view-with-lateral-fails {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    ALTER TABLE t2 RENAME COLUMN c TO m;
+    SELECT * FROM v1 ORDER BY 1, 2;
+}
+expect error {
+    error in view v1 after rename: no such column: s\.c
+}

@@ -22,9 +22,9 @@ use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{to_u32, CmpInsFlags, InsertFlags, Insn, RegisterOrLiteral};
 use crate::{LimboError, Result, TEMP_DB_ID};
 
-/// Renames a table in every row of `sqlite_schema` of its database, in its
-/// row of `sqlite_sequence`, in the row of its AUTOINCREMENT backing table,
-/// and in the triggers of the temp database.
+/// Renames a table in every row of `sqlite_schema` of its database and in
+/// the views and triggers of the temp database, in its row of
+/// `sqlite_sequence`, and in the row of its AUTOINCREMENT backing table.
 pub(super) fn emit_rename_table_rows(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -97,27 +97,11 @@ pub(super) fn emit_rename_table_rows(
         );
     }
 
-    for trigger in table.temp_triggers {
-        emit_update_of_stored_sql(
-            program,
-            ctx,
-            &StoredSqlUpdate {
-                database_id: TEMP_DB_ID,
-                object_type: "trigger",
-                name_for_errors: &trigger.name,
-                name: &trigger.name,
-                sql: &trigger.sql,
-                new_tbl_name: trigger.is_on_the_table.then_some(table.written_new_name),
-                statement: table.statement,
-            },
-        )?;
-    }
     Ok(())
 }
 
 /// Renames a column in every row of `sqlite_schema` of the table's
-/// database, and stores the new text of the triggers and views that name
-/// the column.
+/// database and in the views and triggers of the temp database.
 pub(super) fn emit_rename_column_rows(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -128,6 +112,8 @@ pub(super) fn emit_rename_column_rows(
         database_id: ctx.database_id,
         id: column.namespace,
     };
+    // The definition keeps the quotes of the new name, which say how the
+    // rows write it.
     let new_definition = ast::ColumnDefinition {
         col_name: column.new_name.clone(),
         col_type: None,
@@ -145,38 +131,6 @@ pub(super) fn emit_rename_column_rows(
         column.written_table_name,
     );
 
-    for trigger in column.triggers {
-        let stored_name = resolver.mangle_name(trigger.namespace, &trigger.name);
-        emit_update_of_stored_sql(
-            program,
-            ctx,
-            &StoredSqlUpdate {
-                database_id: trigger.namespace.database_id,
-                object_type: "trigger",
-                name_for_errors: &trigger.name,
-                name: &stored_name,
-                sql: &trigger.sql,
-                new_tbl_name: None,
-                statement: column.statement,
-            },
-        )?;
-    }
-    for view in column.views {
-        let stored_name = resolver.mangle_name(view.namespace, &view.name);
-        emit_update_of_stored_sql(
-            program,
-            ctx,
-            &StoredSqlUpdate {
-                database_id: view.namespace.database_id,
-                object_type: "view",
-                name_for_errors: &stored_name,
-                name: &stored_name,
-                sql: &view.sql,
-                new_tbl_name: None,
-                statement: column.statement,
-            },
-        )?;
-    }
     Ok(())
 }
 
@@ -274,10 +228,12 @@ pub(super) fn emit_add_constraint_rows(
 }
 
 /// Emits a loop over every row of `sqlite_schema` of the database the
-/// statement changes. `func` gets the five columns of a row and then
-/// `arguments`, and gives the five columns to store in place of the row.
-/// `written_table_name` is the table the statement alters, as the statement
-/// spells it.
+/// statement changes, and a loop over the views and the triggers of the temp
+/// database when it has some, because they can name a table of another
+/// database. `func` gets the five columns of a row, the database of the row
+/// and of the altered table, and then `arguments`. It gives the five columns
+/// to store in place of the row. `written_table_name` is the table the
+/// statement alters, as the statement spells it.
 fn emit_rewrite_of_every_row(
     program: &mut ProgramBuilder,
     ctx: &CmdContext<'_>,
@@ -286,10 +242,115 @@ fn emit_rewrite_of_every_row(
     written_table_name: &str,
 ) {
     let cursor_id = ctx.sqlite_schema_cursor(program);
+    emit_rewrite_of_rows(
+        program,
+        ctx,
+        (cursor_id, ctx.database_id),
+        RowsToRewrite::All,
+        &func,
+        arguments,
+        written_table_name,
+    );
+    // SQLite's sqlite3AlterRenameColumn rewrites the views and the triggers
+    // of the temp database also when the table is in the temp database, so
+    // that it rewrites them a second time. Before the schema is loaded again,
+    // the second pass finds the new name of the column in them but not in the
+    // table, so the rename fails when a temp view or trigger names the
+    // column. sqlite3AlterRenameTable does not rewrite them a second time.
+    let temp_pass = if ctx.database_id == TEMP_DB_ID {
+        matches!(func, AlterTableFunc::RenameColumn) && temp_has_views_or_triggers(ctx.resolver)
+    } else {
+        temp_database_names_other_tables(ctx.resolver, ctx.database_id)
+    };
+    if temp_pass {
+        let cursor_id = open_sqlite_schema_for_write(program, ctx.resolver, TEMP_DB_ID);
+        emit_rewrite_of_rows(
+            program,
+            ctx,
+            (cursor_id, TEMP_DB_ID),
+            RowsToRewrite::ViewsAndTriggers,
+            &func,
+            arguments,
+            written_table_name,
+        );
+    }
+}
+
+/// Whether ALTER TABLE on a table of database `database_id` also rewrites
+/// the rows of the temp database: it does when the temp database has a view
+/// or a trigger, which can name a table of another database. SQLite's
+/// renameColumnFunc and renameTableFunc rewrite them too.
+pub(crate) fn temp_database_names_other_tables(resolver: &Resolver, database_id: usize) -> bool {
+    database_id != TEMP_DB_ID && temp_has_views_or_triggers(resolver)
+}
+
+fn temp_has_views_or_triggers(resolver: &Resolver) -> bool {
+    resolver.with_schema(TEMP_DB_ID, |s| {
+        s.views(NamespaceId::ROOT).next().is_some()
+            || s.triggers(NamespaceId::ROOT).next().is_some()
+    })
+}
+
+/// The rows of `sqlite_schema` that [emit_rewrite_of_rows] rewrites.
+#[derive(Clone, Copy)]
+enum RowsToRewrite {
+    All,
+    /// The rows of type `view` or `trigger`, as SQLite's
+    /// `WHERE type IN ('view', 'trigger')` on `sqlite_temp_schema`.
+    ViewsAndTriggers,
+}
+
+/// Emits the loop of [emit_rewrite_of_every_row] over the rows of database
+/// `row_db`, open on `cursor_id`.
+fn emit_rewrite_of_rows(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    (cursor_id, row_db): (usize, usize),
+    rows: RowsToRewrite,
+    func: &AlterTableFunc,
+    arguments: &[String],
+    written_table_name: &str,
+) {
+    // The registers of the function arguments follow each other, so the
+    // type names get their registers before the loop.
+    let type_names = match rows {
+        RowsToRewrite::All => None,
+        RowsToRewrite::ViewsAndTriggers => {
+            let view = program.emit_string8_new_reg("view".to_string());
+            program.mark_last_insn_constant();
+            let trigger = program.emit_string8_new_reg("trigger".to_string());
+            program.mark_last_insn_constant();
+            Some((view, trigger))
+        }
+    };
     program.cursor_loop(cursor_id, |program, rowid| {
         let first_column = program.alloc_registers(SQLITE_SCHEMA_COLUMN_COUNT);
         for i in 0..SQLITE_SCHEMA_COLUMN_COUNT {
             program.emit_column_or_rowid(cursor_id, i, first_column + i);
+        }
+        let next_row = program.allocate_label();
+        if let Some((view, trigger)) = type_names {
+            // The type is the first column.
+            let rewrite = program.allocate_label();
+            program.emit_insn(Insn::Eq {
+                lhs: first_column,
+                rhs: view,
+                target_pc: rewrite,
+                flags: CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            });
+            program.emit_insn(Insn::Ne {
+                lhs: first_column,
+                rhs: trigger,
+                target_pc: next_row,
+                flags: CmpInsFlags::default(),
+                collation: CollationSeq::for_internal_values(),
+            });
+            program.preassign_label_to_next_insn(rewrite);
+        }
+        for database_id in [row_db, ctx.database_id] {
+            let reg = program.alloc_register();
+            program.emit_int(database_id as i64, reg);
         }
         for argument in arguments {
             program.emit_string8_new_reg(argument.clone());
@@ -302,8 +363,8 @@ fn emit_rewrite_of_every_row(
             start_reg: crate::vdbe::insn::to_u32(first_column),
             dest: crate::vdbe::insn::to_u32(out),
             func: FuncCtx::new(
-                Func::AlterTable(func),
-                SQLITE_SCHEMA_COLUMN_COUNT + arguments.len(),
+                Func::AlterTable(func.clone()),
+                SQLITE_SCHEMA_COLUMN_COUNT + 2 + arguments.len(),
             ),
         });
 
@@ -318,7 +379,7 @@ fn emit_rewrite_of_every_row(
 
         // In MVCC mode, we need to delete before insert to properly
         // end the old version (Hekaton-style UPDATE = DELETE + INSERT)
-        if database_uses_mvcc(ctx.connection, ctx.database_id) {
+        if database_uses_mvcc(ctx.connection, row_db) {
             program.emit_insn(Insn::Delete {
                 cursor_id,
                 table_name: SQLITE_TABLEID.to_string(),
@@ -333,6 +394,7 @@ fn emit_rewrite_of_every_row(
             flag: InsertFlags(0),
             table_name: written_table_name.to_string(),
         });
+        program.preassign_label_to_next_insn(next_row);
     });
 }
 

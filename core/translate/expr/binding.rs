@@ -927,12 +927,15 @@ fn bind_call(
         Expr::FunctionCall { filter_over, .. } | Expr::FunctionCallStar { filter_over, .. }
             if filter_over.over_clause.is_some()
     );
-    if window && (!has_over_clause || !scope.allows_windows) {
+    // SQLite makes these checks only when it does not bind for a rename
+    // (IN_RENAME_OBJECT, resolve.c:1231).
+    let checks = !resolver.binds_for_rename();
+    if checks && window && (!has_over_clause || !scope.allows_windows) {
         error = Some(LimboError::ParseError(format!(
             "misuse of window function {}()",
             name.as_str()
         )));
-    } else if aggregate.is_some() && !scope.allows_aggregates {
+    } else if checks && aggregate.is_some() && !scope.allows_aggregates {
         error = Some(LimboError::ParseError(format!(
             "misuse of aggregate function {}()",
             name.as_str()
@@ -1035,7 +1038,9 @@ fn bind_window_call(
         }
         resolver.forget_name_uses_since(mark);
     }
-    if binding.error.is_some() {
+    // A rename does not look up the window of the call (sqlite3WindowUpdate,
+    // resolve.c:1314).
+    if binding.error.is_some() || resolver.binds_for_rename() {
         return Ok(());
     }
     settle_call_before_listing(binding, expr, resolver)?;
@@ -1942,6 +1947,23 @@ fn function_call_error(
         } => (name, &[][..], filter_over, false, false),
         _ => return None,
     };
+    // A rename skips the other checks (IN_RENAME_OBJECT, resolve.c:1231).
+    if resolver.binds_for_rename() {
+        if let Some(clause) =
+            clause_refused_by_parser(filter_over.over_clause.is_some(), has_order_by)
+        {
+            return Some(LimboError::InvalidFunctionType {
+                name: name.as_str().to_string(),
+                clause,
+            });
+        }
+        return match resolver.resolve_function(name.as_str(), args.len()) {
+            Ok(Some(Func::Scalar(ScalarFunc::Likelihood))) => {
+                likelihood_probability_error(&args[1])
+            }
+            _ => None,
+        };
+    }
     if let Err(error) = validate_function_tail(
         name.as_str(),
         args.len(),

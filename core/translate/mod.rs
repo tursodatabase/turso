@@ -9,6 +9,7 @@
 
 pub(crate) mod aggregation;
 pub(crate) mod alter;
+pub(crate) mod alter_rename;
 pub(crate) mod analyze;
 pub(crate) mod catalog;
 pub(crate) mod collate;
@@ -55,6 +56,9 @@ pub(crate) mod vacuum;
 mod values;
 pub(crate) mod view;
 mod window;
+
+#[cfg(test)]
+mod name_use_tests;
 
 use crate::alloc::{DynBox, StatementAllocationSite, TursoBoxExt};
 use crate::ast;

@@ -1,0 +1,317 @@
+@database :memory:
+
+# ALTER TABLE RENAME binds each row of sqlite_schema against the schema
+# before the rename, and writes the new name in place of each name that
+# binds to the renamed table or column, as SQLite's renameColumnFunc and
+# renameTableFunc do. A new name is bare only when the old name was bare
+# and the statement wrote the new name bare. RENAME TO always quotes it.
+
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-quotes-names-as-sqlite-does {
+    CREATE TABLE t (a, b, CHECK (t.a > 0));
+    CREATE INDEX ti ON t (a) WHERE a > 1;
+    CREATE VIEW v AS SELECT a AS "x" FROM t;
+    CREATE VIEW v2 AS SELECT "a" FROM t;
+    CREATE VIEW v3 AS SELECT [a] FROM t;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema ORDER BY name;
+    ALTER TABLE t RENAME COLUMN c TO "d";
+    ALTER TABLE t RENAME TO u;
+    SELECT sql FROM sqlite_schema ORDER BY name;
+}
+expect {
+    CREATE TABLE t (c, b, CHECK (t.c > 0))
+    CREATE INDEX ti ON t (c) WHERE c > 1
+    CREATE VIEW v AS SELECT c AS "x" FROM t
+    CREATE VIEW v2 AS SELECT "c" FROM t
+    CREATE VIEW v3 AS SELECT "c" FROM t
+    CREATE INDEX ti ON "u" ("d") WHERE "d" > 1
+    CREATE TABLE "u" ("d", b, CHECK ("u"."d" > 0))
+    CREATE VIEW v AS SELECT "d" AS "x" FROM "u"
+    CREATE VIEW v2 AS SELECT "d" FROM "u"
+    CREATE VIEW v3 AS SELECT "d" FROM "u"
+}
+
+# A temp view can read a table of another database, so the rename edits
+# the rows of the temp database too.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-edits-temp-views {
+    CREATE TABLE t (a, b);
+    CREATE TEMP VIEW tv AS SELECT a, b FROM main.t;
+    CREATE TEMP VIEW tv2 AS SELECT a FROM t;
+    ALTER TABLE t RENAME COLUMN a TO z;
+    ALTER TABLE t RENAME TO u;
+    SELECT sql FROM temp.sqlite_schema ORDER BY name;
+}
+expect {
+    CREATE VIEW tv AS SELECT z, b FROM main."u"
+    CREATE VIEW tv2 AS SELECT z FROM "u"
+}
+
+# A view of database aux names a table of aux. The view mv of main names
+# main.t, which has the same name, and does not change.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-in-attached-database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t (a, b);
+    CREATE VIEW aux.v AS SELECT a FROM t;
+    CREATE TEMP VIEW tv AS SELECT a, b FROM aux.t;
+    CREATE TABLE main.t (a);
+    CREATE VIEW main.mv AS SELECT a FROM t;
+    ALTER TABLE aux.t RENAME COLUMN a TO x;
+    ALTER TABLE aux.t RENAME TO t2;
+    SELECT sql FROM aux.sqlite_schema ORDER BY name;
+    SELECT sql FROM temp.sqlite_schema ORDER BY name;
+    SELECT sql FROM main.sqlite_schema ORDER BY name;
+}
+expect {
+    CREATE TABLE "t2" (x, b)
+    CREATE VIEW v AS SELECT x FROM "t2"
+    CREATE VIEW tv AS SELECT x, b FROM aux."t2"
+    CREATE VIEW mv AS SELECT a FROM t
+    CREATE TABLE t (a)
+}
+
+# The rename changes the name of the result column of the subquery. The
+# outer query reads the old name, so the view does not compile after the
+# rename, and the rename fails.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-column-read-through-a-subquery-fails {
+    CREATE TABLE t2 (a, c);
+    CREATE VIEW v1 AS SELECT s.c FROM (SELECT c FROM t2) AS s;
+    ALTER TABLE t2 RENAME COLUMN c TO m;
+}
+expect error {
+    error in view v1 after rename: no such column: s.c
+}
+
+# SQLite tests every view before the change too. A view that is already
+# broken gives the error, with the name of the database of the view.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-fails-on-a-view-that-is-already-broken {
+    CREATE TABLE w (x);
+    CREATE VIEW bad AS SELECT x FROM w;
+    DROP TABLE w;
+    CREATE TABLE u (a, b);
+    ALTER TABLE u RENAME COLUMN a TO c;
+}
+expect error {
+    error in view bad: no such table: main.w
+}
+
+# SQLite checks the width of an IN subquery only when it generates code
+# (sqlite3ExprCheckIN). The rename binds the views as sqlite3SelectPrep
+# does, so a view that reads `a IN t` from a table of two columns does
+# not stop the rename. Reading the view still fails.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-keeps-a-view-with-a-wide-in-table {
+    CREATE TABLE t (a, b);
+    CREATE TABLE w (a, b);
+    CREATE VIEW v AS SELECT * FROM w WHERE a IN t;
+    ALTER TABLE w RENAME TO q;
+    ALTER TABLE q RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+}
+expect {
+    CREATE VIEW v AS SELECT * FROM "q" WHERE c IN t
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test select-from-a-view-with-a-wide-in-table-fails {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v AS SELECT * FROM t WHERE a IN t;
+    SELECT * FROM v;
+}
+expect error {
+    sub-select returns 2 columns - expected 1
+}
+
+# SQLite's parser makes a frame offset that names a column NULL, and the
+# rename does not change its names (sqlite3WindowOffsetExpr). The view
+# still works after the rename: the frame check fails only when the window
+# has rows.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-column-keeps-a-column-frame-offset {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v AS SELECT a, sum (b) OVER (ORDER BY a ROWS BETWEEN a PRECEDING AND CURRENT ROW) FROM t;
+    ALTER TABLE t RENAME COLUMN a TO x;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+}
+expect {
+    CREATE VIEW v AS SELECT x, sum (b) OVER (ORDER BY x ROWS BETWEEN a PRECEDING AND CURRENT ROW) FROM t
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-column-named-only-in-a-frame-offset {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v AS SELECT sum (a) OVER (ORDER BY a ROWS b PRECEDING) FROM t;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+    SELECT count(*) FROM v;
+}
+expect {
+    CREATE VIEW v AS SELECT sum (a) OVER (ORDER BY a ROWS b PRECEDING) FROM t
+    0
+}
+
+# An unused CTE that does not bind does not stop the rename. SQLite still
+# renames the tables in the FROM clauses of the later unused CTEs, but no
+# column there.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-after-an-unused-cte-that-does-not-bind {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v AS WITH c1 AS (SELECT nosuch FROM t), c2 AS (SELECT a FROM t) SELECT b FROM t;
+    ALTER TABLE t RENAME a TO z;
+    ALTER TABLE t RENAME TO u;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+}
+expect {
+    CREATE VIEW v AS WITH c1 AS (SELECT nosuch FROM "u"), c2 AS (SELECT a FROM "u") SELECT b FROM "u"
+}
+
+# The rename changes the column of the CTE. The outer query reads the old
+# name of the CTE column, so the view does not compile after the rename.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-column-read-through-a-cte-fails {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v AS WITH c AS (SELECT b FROM t) SELECT b FROM c;
+    ALTER TABLE t RENAME COLUMN b TO z;
+}
+expect error {
+    error in view v after rename: no such column: b
+}
+
+# A temp view that reads a temp view also gets the test after the rename.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-column-read-through-a-temp-view-fails {
+    CREATE TABLE t (a, b);
+    CREATE TEMP VIEW v1 AS SELECT a, b FROM t;
+    CREATE TEMP VIEW v2 AS SELECT b FROM v1;
+    ALTER TABLE t RENAME COLUMN b TO z;
+}
+expect error {
+    error in view v2 after rename: no such column: b
+}
+
+# RENAME TO tests the views before the change too.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-table-fails-on-a-view-that-is-already-broken {
+    CREATE TABLE w (x);
+    CREATE VIEW bad AS SELECT x FROM w;
+    DROP TABLE w;
+    CREATE TABLE u (a, b);
+    ALTER TABLE u RENAME TO u2;
+}
+expect error {
+    error in view bad: no such table: main.w
+}
+
+# For a view of the temp database, the error does not name the database.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-table-fails-on-a-temp-view-that-is-already-broken {
+    CREATE TABLE w (x);
+    CREATE TEMP VIEW bad AS SELECT x FROM w;
+    DROP TABLE w;
+    CREATE TABLE u (a, b);
+    ALTER TABLE u RENAME TO u2;
+}
+expect error {
+    (?-i)error in view bad: no such table: w$
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-column-fails-on-a-temp-view-that-is-already-broken {
+    CREATE TABLE w (x);
+    CREATE TEMP VIEW bad AS SELECT x FROM w;
+    DROP TABLE w;
+    CREATE TABLE u (a, b);
+    ALTER TABLE u RENAME COLUMN a TO c;
+}
+expect error {
+    (?-i)error in view bad: no such table: w$
+}
+
+# SQLite's parser keeps no rename token for the table of `x IN t`, so RENAME
+# TO does not change that name, and the test of the views after the rename
+# fails.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-table-keeps-the-name-of-an-in-table {
+    CREATE TABLE t (a);
+    CREATE VIEW v AS SELECT 1 AS x WHERE 1 IN t;
+    ALTER TABLE t RENAME TO u;
+}
+expect error {
+    error in view v after rename: no such table: main.t
+}
+
+# With a temp view, ALTER TABLE on a main table reads the rows of the temp
+# database too. Only a view can name a table of another database, so the
+# other temp rows stay as they are. Turso writes the text of a trigger in
+# its own form, so the test checks only the body of the trigger.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-keeps-the-temp-rows-that-are-not-views {
+    CREATE TABLE t (a);
+    CREATE TEMP TABLE t2 (a CHECK (a > 0), c AS (a + 1));
+    CREATE INDEX temp.i2 ON t2 (a);
+    CREATE TEMP VIEW v AS SELECT a FROM main.t;
+    CREATE TEMP TRIGGER tr AFTER INSERT ON t2 BEGIN SELECT a FROM t2; END;
+    ALTER TABLE main.t RENAME COLUMN a TO b;
+    ALTER TABLE main.t RENAME TO u;
+    SELECT type, name, sql FROM temp.sqlite_schema WHERE type <> 'trigger';
+    SELECT name, sql LIKE '%SELECT a FROM t2;%' FROM temp.sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    table|t2|CREATE TABLE t2 (a CHECK (a > 0), c AS (a + 1))
+    index|i2|CREATE INDEX i2 ON t2 (a)
+    view|v|CREATE VIEW v AS SELECT b FROM main."u"
+    tr|1
+}
+
+# A USING or NATURAL join of a view can break when the schema is loaded
+# again after the rename, before the views are tested. Then the load fails
+# with the error of the view. SQLite gives the same error after the text
+# "error in view v after rename: ", which Turso does not add.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-column-breaks-a-using-join-of-a-view {
+    CREATE TABLE t (a, b);
+    CREATE TABLE u (a, c);
+    CREATE VIEW v AS SELECT t.a, u.a FROM t JOIN u USING (a);
+    ALTER TABLE t RENAME COLUMN a TO z;
+}
+expect error {
+    cannot join using column a - column not present in both tables
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-column-breaks-a-using-join-inside-begin {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v AS SELECT 1 FROM t JOIN t AS t2 USING (a);
+    BEGIN;
+    ALTER TABLE t RENAME COLUMN a TO z;
+}
+expect error {
+    cannot join using column a - column not present in both tables
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-column-breaks-a-using-join-of-a-temp-view {
+    CREATE TEMP TABLE t (a, b);
+    CREATE TEMP VIEW v AS SELECT 1 FROM t JOIN t AS t2 USING (a);
+    ALTER TABLE t RENAME COLUMN a TO z;
+}
+expect error {
+    cannot join using column a - column not present in both tables
+}
+
+# After RENAME TO, the new name of t is the name of a CTE of the view, so
+# the join reads the CTE, which has no column a.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-table-breaks-a-using-join-of-a-view {
+    CREATE TABLE t (a, b);
+    CREATE TABLE u (a, c);
+    CREATE VIEW v AS WITH x AS (SELECT 1 AS c) SELECT * FROM x, t JOIN u USING (a);
+    ALTER TABLE t RENAME TO x;
+}
+expect error {
+    cannot join using column a - column not present in both tables
+}

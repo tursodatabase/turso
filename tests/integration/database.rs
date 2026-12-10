@@ -1093,6 +1093,28 @@ fn test_errors_on_zero_divisor_dialect() {
             turso_sqlite::SqliteDialect.parse_internal_column_definition(sql)
         }
 
+        fn parse_internal_for_rename(
+            &self,
+            sql: &str,
+        ) -> turso_core::Result<Option<turso_core::ast::Cmd>> {
+            turso_sqlite::SqliteDialect.parse_internal_for_rename(sql)
+        }
+
+        fn schema_object_broken_by_alter(
+            &self,
+            object_type: &str,
+            name: &str,
+            test: turso_core::SchemaTest,
+            error: turso_core::LimboError,
+        ) -> turso_core::LimboError {
+            turso_sqlite::SqliteDialect.schema_object_broken_by_alter(
+                object_type,
+                name,
+                test,
+                error,
+            )
+        }
+
         fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
             Arc::new(SqliteDialect)
         }

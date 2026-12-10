@@ -7378,6 +7378,7 @@ dependencies = [
  "turso_ast",
  "turso_ext",
  "turso_macros",
+ "turso_parser",
  "twox-hash",
  "uncased",
  "uuid",

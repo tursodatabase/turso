@@ -1030,6 +1030,20 @@ mod tests {
             DialectThatCannotParse.parse_internal(sql)
         }
 
+        fn parse_internal_for_rename(&self, sql: &str) -> crate::Result<Option<ast::Cmd>> {
+            DialectThatCannotParse.parse_internal_for_rename(sql)
+        }
+
+        fn schema_object_broken_by_alter(
+            &self,
+            object_type: &str,
+            name: &str,
+            test: crate::dialect::SchemaTest,
+            error: crate::LimboError,
+        ) -> crate::LimboError {
+            DialectThatCannotParse.schema_object_broken_by_alter(object_type, name, test, error)
+        }
+
         fn parse_internal_column_definition(
             &self,
             sql: &str,

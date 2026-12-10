@@ -193,6 +193,17 @@ impl<'a> CatalogContext<'a> {
         self.with_database_scope(namespace, "view", view_name, f)
     }
 
+    /// Binds the table names of the trigger `trigger_name` of `namespace` to
+    /// its database while `f` runs, as when the trigger runs.
+    pub(crate) fn with_trigger_scope<T>(
+        &self,
+        namespace: NamespaceRef,
+        trigger_name: String,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.with_database_scope(namespace, "trigger", trigger_name, f)
+    }
+
     /// The view whose query is being planned, innermost first, or None
     /// outside any view.
     pub(crate) fn enclosing_view(&self) -> Option<(NamespaceRef, String)> {
