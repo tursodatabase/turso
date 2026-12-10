@@ -298,6 +298,8 @@ pub trait SqlGenerator {
 pub struct SqlGenBackend {
     ctx: sql_gen::Context,
     policy: Policy,
+    /// The engines enforce foreign keys, so DROP TABLE changes data too.
+    foreign_keys: bool,
 }
 
 /// How [`SqlGenBackend`] generates statements.
@@ -457,7 +459,11 @@ impl SqlGenBackend {
         policy.update_config.from_set_reference_probability = 0.5;
         // The profile comes last, so that it can change any setting above.
         profile.configure_policy(&mut policy);
-        Self { ctx, policy }
+        Self {
+            ctx,
+            policy,
+            foreign_keys,
+        }
     }
 }
 
@@ -497,11 +503,15 @@ impl SqlGenerator for SqlGenBackend {
         // the tables are compared and the schema is read again after them.
         let undoes_changes = stmt_kind == StmtKind::Rollback;
         let is_ddl = stmt_kind.is_ddl() || undoes_changes;
+        // With foreign keys on, DROP TABLE first deletes the rows of the
+        // table, which runs the ON DELETE actions of the foreign keys that
+        // reference it.
         let mutates_data = undoes_changes
             || matches!(
                 stmt_kind,
                 StmtKind::Insert | StmtKind::Update | StmtKind::Delete
-            );
+            )
+            || (self.foreign_keys && stmt_kind == StmtKind::DropTable);
         let has_unordered_limit =
             stmt.has_unordered_limit() || stmt.non_unique_order_by_reason(schema).is_some();
         let unordered_limit_reason = stmt
@@ -904,6 +914,37 @@ mod tests {
             };
             assert!(insert_conflict_clauses(options).is_empty(), "{profile:?}");
         }
+    }
+
+    #[test]
+    fn drop_table_changes_data_only_with_foreign_keys_on() {
+        use sql_gen::{ColumnDef, DataType, Schema, Table};
+        let schema = Schema {
+            tables: vec![Table::new(
+                "t",
+                vec![ColumnDef::new("id", DataType::Integer).primary_key()],
+            )],
+            ..Default::default()
+        };
+        let drop_table = |foreign_keys| {
+            let options = SqlGenOptions {
+                foreign_keys,
+                ..SqlGenOptions::default()
+            };
+            let mut generator = SqlGenBackend::new_with_options(1, options);
+            let weights = &mut generator.policy.stmt_weights;
+            *weights = sql_gen::StmtWeights::select_only();
+            weights.select = 0;
+            weights.drop_table = 1;
+            let stmt = generator.generate(&schema).unwrap();
+            assert!(stmt.sql.starts_with("DROP TABLE"), "{}", stmt.sql);
+            stmt
+        };
+        // With foreign keys on, DROP TABLE runs the ON DELETE actions of the
+        // foreign keys that reference the table, so the oracle must compare
+        // the tables after it.
+        assert!(drop_table(true).mutates_data);
+        assert!(!drop_table(false).mutates_data);
     }
 
     #[test]

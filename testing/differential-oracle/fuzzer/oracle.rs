@@ -725,13 +725,14 @@ fn check_differential_inner(
         return direct_result;
     }
 
-    // A rollback inside a transaction can undo CREATE TABLE and DROP TABLE.
-    // That is a generated ROLLBACK or ROLLBACK TO (marked as DDL), or a
-    // statement that ended the transaction. Then the tables to compare are
-    // those of the current schema, not those of the schema the statement was
-    // generated for.
-    let schema_may_have_changed = (transaction_was_open && stmt.is_ddl)
-        || transaction_ended(turso_conn, transaction_was_open);
+    // A DDL statement that changes data can change the schema too: a
+    // generated ROLLBACK or ROLLBACK TO, which can undo CREATE TABLE and DROP
+    // TABLE, and DROP TABLE in foreign key mode, whose ON DELETE actions
+    // change other tables. So can a statement that ended the transaction.
+    // Then the tables to compare are those of the current schema, not those
+    // of the schema the statement was generated for.
+    let schema_may_have_changed =
+        stmt.is_ddl || transaction_ended(turso_conn, transaction_was_open);
     if schema_may_have_changed {
         return match SchemaIntrospector::from_turso_with_attached(turso_conn, Keys::Skip) {
             Ok(current_schema) => DifferentialOracle::verify_table_snapshots(
@@ -742,7 +743,7 @@ fn check_differential_inner(
                 rowids,
             ),
             Err(error) => OracleResult::Fail(format!(
-                "Reading the Turso schema after a rollback failed:\n  SQL: {stmt}\n  Error: {error:#}"
+                "Reading the Turso schema after a schema change failed:\n  SQL: {stmt}\n  Error: {error:#}"
             )),
         };
     }
@@ -2033,6 +2034,56 @@ mod tests {
                 .is_some_and(|diff| diff.contains("foreign_key_check(\"d\")")),
             "{diff:?}"
         );
+    }
+
+    #[test]
+    fn the_tables_that_drop_table_changes_are_compared() {
+        let (turso_conn, sqlite_conn) = engine_pair("oracle-drop-table-actions.db");
+        // The child's ON DELETE action differs, so DROP TABLE p, which first
+        // deletes the rows of `p`, changes `q` differently in each engine.
+        // `p` comes first in the schema, so a comparison that used the
+        // schema from before the statement would stop at the missing `p`.
+        let setup = |action: &str| {
+            [
+                "PRAGMA foreign_keys = ON".to_string(),
+                "CREATE TABLE p(id INTEGER PRIMARY KEY)".to_string(),
+                format!(
+                    "CREATE TABLE q(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES p(id) ON DELETE {action})"
+                ),
+                "INSERT INTO p VALUES (1)".to_string(),
+                "INSERT INTO q VALUES (1, 1)".to_string(),
+            ]
+        };
+        for sql in setup("CASCADE") {
+            assert!(!DifferentialOracle::execute_turso(&turso_conn, &sql).is_error());
+        }
+        for sql in setup("SET NULL") {
+            assert!(!DifferentialOracle::execute_sqlite(&sqlite_conn, &sql).is_error());
+        }
+        let schema =
+            SchemaIntrospector::from_sqlite_with_attached(&sqlite_conn, Keys::Read).unwrap();
+        // What the generator makes of a DROP TABLE in foreign key mode.
+        let drop_table = GeneratedStatement {
+            is_ddl: true,
+            mutates_data: true,
+            ..select_stmt("DROP TABLE p")
+        };
+
+        let result = check_differential(
+            &turso_conn,
+            &sqlite_conn,
+            &schema,
+            &drop_table,
+            false,
+            HiddenRowids::Compare,
+        );
+        match result {
+            OracleResult::Fail(msg) => assert!(
+                msg.contains("Post-DML table snapshot mismatch for q"),
+                "{msg}"
+            ),
+            other => panic!("expected a snapshot mismatch for q, got {other:?}"),
+        }
     }
 
     /// SQLite returns the bytes of a surrogate code point. Turso returns
