@@ -307,6 +307,24 @@ property NoPanic
     ∀ i, l ≠ .panic i
     ∀ r, l ≠ .rpanic r
 
+/-- The savepoint of a writer in its append run fits its WAL position:
+`rollbackSavepoint` (Model.lean) does not take its panic branch, and the
+extracted `wal_rollback.plan` gives neither `StaleGeneration` nor
+`BehindCommitted`. The plan rolls back to the frame of the savepoint. -/
+property SavepointPlanOk
+    (scripts : List (List Tx)) (pages errs ckpts : Nat) (reads : List Nat)
+    (s : Sys) (i : Nat) (tx : Tx) (c : wal_commit.CommitCore) (sv : Std.U64 × Std.U32)
+  requires
+    GoodScripts scripts
+    ((scripts.flatMap id).map fun t => t.pages.length + t.spill.length).sum < 2 ^ 32
+    Reach scripts pages errs ckpts reads s
+    (s.conn i).job = .core tx true c false
+    (s.conn i).svp = some sv
+  ensures
+    sv.1.val ≤ (s.conn i).localMax.val
+    wal_rollback.plan ⟨s.maxFrame, (0#u32, 0#u32), u32 s.gen⟩ (some ⟨sv.1, (0#u32, 0#u32), sv.2⟩) =
+      .ok (.Ok ⟨sv.1, (0#u32, 0#u32), false⟩)
+
 /-! ## No silent `complete` failure and more witnesses -/
 
 /-- `complete`, `completeW`, `completeP` and `ckptEnd` (Model.lean) map a
