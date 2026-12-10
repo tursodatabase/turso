@@ -3406,17 +3406,8 @@ fn translate_typed_call(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    // The typer types all nodes of an expression or none, so each argument
-    // has a dialect type. An argument without one means a rewrite broke
-    // that. The typer keeps some nodes of the engine, such as IS NULL and
-    // AND, and their type comes from their kind. A register holds a value
-    // that a statement assigns to a column. Its type is the dialect type of
-    // the expression that computed the value (dialect_assignment_cast).
     turso_assert!(
-        args.iter().all(|arg| match arg.as_ref() {
-            ast::Expr::Column { .. } | ast::Expr::Register { .. } => true,
-            other => expr_dialect_type(other, referenced_tables, resolver).is_some(),
-        }),
+        all_typed(args, referenced_tables, resolver)?,
         "a typed call has an untyped argument"
     );
     let func = resolver.resolve_function_id(function, args.len())?;
@@ -3452,6 +3443,10 @@ fn translate_coalesce(
     resolver: &Resolver,
 ) -> Result<usize> {
     let values_type = if typed {
+        turso_assert!(
+            all_typed(args, referenced_tables, resolver)?,
+            "a typed COALESCE has an untyped argument"
+        );
         None
     } else {
         untyped_values_type(
@@ -3479,4 +3474,35 @@ fn translate_coalesce(
     }
     program.preassign_label_to_next_insn(label_end);
     Ok(target_register)
+}
+
+/// Whether each node in `args`, the arguments of a typed node, has a dialect
+/// type. The typer types all nodes of an expression or none, so a node
+/// without a type means a rewrite broke that. The typer keeps some nodes of
+/// the engine, such as IS NULL and AND, and their type comes from their
+/// kind, so their arguments are checked too. A typed call or COALESCE checks
+/// its own arguments when it is translated. A register holds a value that a
+/// statement assigns to a column. Its type is the dialect type of the
+/// expression that computed the value (dialect_assignment_cast).
+fn all_typed(
+    args: &[Box<ast::Expr>],
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<bool> {
+    let mut typed = true;
+    for arg in args {
+        walk_expr(arg, &mut |node: &ast::Expr| -> Result<WalkControl> {
+            Ok(match node {
+                ast::Expr::Column { .. }
+                | ast::Expr::Register { .. }
+                | ast::Expr::TypedCall { .. }
+                | ast::Expr::Coalesce { ty: Some(_), .. } => WalkControl::SkipChildren,
+                other => {
+                    typed &= expr_dialect_type(other, referenced_tables, resolver).is_some();
+                    WalkControl::Continue
+                }
+            })
+        })?;
+    }
+    Ok(typed)
 }
