@@ -59,7 +59,7 @@ theorem fsync_fail_reachable_holds : TursoProtocols.Props.FsyncFailReachable := 
   refine ⟨[[tx1]], 1, 1, 0, [], ?s, ?g, ?h, ?p⟩
   case g => refine ⟨?_, ?_, ?_⟩ <;> simp [ids, tx1]
   case h =>
-    refine .head (step0 _ (e_begin _ 0 tx1 rfl) rfl) ?_
+    refine .head (step0 _ (e_begin _ 0 tx1 rfl rfl) rfl) ?_
     refine .head (step0 _ (e_c1 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c2 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c3 _ 0 tx1) rfl) ?_

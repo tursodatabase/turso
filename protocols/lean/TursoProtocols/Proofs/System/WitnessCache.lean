@@ -21,14 +21,14 @@ theorem cache_find_reachable_holds : TursoProtocols.Props.CacheFindReachable := 
     refine .head (step_rload (i := 1) (r := 0) rfl) ?_
     refine .head (step_of (i := 1) _ (congrArg Prod.snd (e_rb0 _ 0 rfl rfl rfl rfl)) rfl) ?_
     refine .head (step0 _ (e_sb _ 0 tS rfl) rfl) ?_
-    refine .head (step0 _ (e_s1 _ 0 tS) rfl) ?_
+    refine .head (step0 _ (e_s1 _ 0 tS (Q := tS.spill) (by rfl)) rfl) ?_
     refine .head (step0 _ (e_s2 _ 0 tS (u32_ne0 (by decide) (by decide))) rfl) ?_
-    refine .head (step0 _ (e_s3 _ 0 tS) rfl) ?_
-    refine .head (step0 _ (e_s4 _ 0 tS rfl rfl) rfl) ?_
-    refine .head (step0 _ (e_s5 _ 0 tS r1) rfl) ?_
-    refine .head (step0 _ (e_s6 _ 0 tS r1) rfl) ?_
-    refine .head (step0 _ (e_s7 _ 0 tS r1) rfl) ?_
-    refine .head (step0 _ (e_s8 _ 0 tS r1 rfl) rfl) ?_
+    refine .head (step0 _ (e_s3 _ 0 tS _) rfl) ?_
+    refine .head (step0 _ (e_s4 _ 0 tS rfl rfl rfl) rfl) ?_
+    refine .head (step0 _ (e_s5 _ 0 tS r1 _) rfl) ?_
+    refine .head (step0 _ (e_s6 _ 0 tS r1 _) rfl) ?_
+    refine .head (step0 _ (e_s7 _ 0 tS r1 _) rfl) ?_
+    refine .head (step0 _ (e_s8 _ 0 tS r1 _ rfl rfl rfl) rfl) ?_
     refine .head (step0 _ (e_c1 _ 0 tS) rfl) ?_
     refine .head (step0 _ (e_c2 _ 0 tS) rfl) ?_
     refine .head (step0 _ (e_c3 _ 0 tS) rfl) ?_

@@ -85,7 +85,7 @@ theorem e_d1' (s : Sys) (i : Nat) (tx : Tx) rg pg
 theorem wit_a : ∃ s, Reach [[tx1]] 1 0 0 [] s ∧ s.acked ≠ [] := by
   refine ⟨?s, ?h, ?p⟩
   case h =>
-    refine .head (step0 _ (e_begin _ 0 tx1 rfl) rfl) ?_
+    refine .head (step0 _ (e_begin _ 0 tx1 rfl rfl) rfl) ?_
     refine .head (step0 _ (e_c1 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c2 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c3 _ 0 tx1) rfl) ?_
@@ -142,7 +142,7 @@ theorem wit_c : ∃ s s', Reach [[tx1]] 1 0 0 [1] s ∧ s.readerState 0 = .activ
     exact .refl
   case a => rfl
   case r =>
-    refine .head (stepA_of (step0 _ (e_begin _ 0 tx1 rfl) rfl) rfl) ?_
+    refine .head (stepA_of (step0 _ (e_begin _ 0 tx1 rfl rfl) rfl) rfl) ?_
     refine .head (stepA_of (step0 _ (e_c1 _ 0 tx1) rfl) rfl) ?_
     refine .head (stepA_of (step0 _ (e_c2 _ 0 tx1) rfl) rfl) ?_
     refine .head (stepA_of (step0 _ (e_c3 _ 0 tx1) rfl) rfl) ?_
@@ -358,7 +358,7 @@ theorem wit_d : ∃ s s', Reach [[tx1, tx2]] 1 0 0 [1] s ∧ s.readerState 0 = .
     ActiveRun 0 1 1 s s' ∧ s.written.length < s'.written.length ∧ s.nbackfill < s'.nbackfill := by
   refine ⟨?s, ?s', ?h, ?a, ?r, ?p⟩
   case h =>
-    refine .head (step0 _ (e_begin _ 0 tx1 rfl) rfl) ?_
+    refine .head (step0 _ (e_begin _ 0 tx1 rfl rfl) rfl) ?_
     refine .head (step0 _ (e_c1 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c2 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c3 _ 0 tx1) rfl) ?_
@@ -379,7 +379,7 @@ theorem wit_d : ∃ s s', Reach [[tx1, tx2]] 1 0 0 [1] s ∧ s.readerState 0 = .
     exact .refl
   case a => rfl
   case r =>
-    refine .head (stepA_of (step0 _ (e_begin _ 0 tx2 rfl) rfl) rfl) ?_
+    refine .head (stepA_of (step0 _ (e_begin _ 0 tx2 rfl rfl) rfl) rfl) ?_
     refine .head (stepA_of (step0 _ (e_c1 _ 0 tx2) rfl) rfl) ?_
     refine .head (stepA_of (step0 _ (e_c2 _ 0 tx2) rfl) rfl) ?_
     refine .head (stepA_of (step0 _ (e_c3 _ 0 tx2) rfl) rfl) ?_

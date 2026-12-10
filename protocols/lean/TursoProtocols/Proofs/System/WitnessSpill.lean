@@ -30,10 +30,11 @@ def tS : Tx := ⟨1, [0], [0], false, []⟩
 
 theorem e_sb (s : Sys) (i : Nat) (tx : Tx) (h : tx.spill.isEmpty = false) :
     (Label.begin i, beginTx s i tx).2 =
-      { (s.updConn i fun k => { k with localMax := s.maxFrame, job := .core tx true ⟨.LoadPages, appendCfg, none, 0#u32, none⟩ false }) with writer := some i } := by
+      { (s.updConn i fun k => { k with localMax := s.maxFrame, job := .core tx true ⟨.LoadPages, appendCfg, none, 0#u32, none⟩ false, svp := none }) with writer := some i } := by
   simp [beginTx, h, newCore_append]
 
-theorem e_s4 (s : Sys) (i : Nat) (tx : Tx) (h : (s.conn i).localMax = 0#u64) (hl : tx.spill.length = 1) :
+theorem e_s4 (s : Sys) (i : Nat) (tx : Tx) (h : (s.conn i).localMax = 0#u64) (hl : tx.spill.length = 1)
+    (hv : (s.conn i).svp = none) :
     (coreStep gateOpts s i tx true ⟨.ReserveRange 0#u32 (u32 tx.spill.length), appendCfg, none, u32 tx.spill.length, none⟩).2 =
       setJ (({ writeFrames { s with cur := i } 1 tx.spill tx.id false with
           cache := (cacheFrames (writeFrames { s with cur := i } 1 tx.spill tx.id false) 1 tx.spill).cache,
@@ -44,7 +45,9 @@ theorem e_s4 (s : Sys) (i : Nat) (tx : Tx) (h : (s.conn i).localMax = 0#u64) (hl
   rw [hl]
   rw [coreStep_emit gateOpts s i tx true _ ⟨.AwaitWrites, appendCfg, some r1, u32 1, none⟩ { s with cur := i }
     (.WriteFrames r1 0#u32) (by simp [hl', add01, add01', r1])]
-  rw [e_ws _ _ _ _ _ _ rfl]; rfl
+  rw [e_ws { s with cur := i } _ _ _ _ _ rfl
+    (show runQ { s with cur := i } i tx = tx.spill from by
+      show (if (s.conn i).svp.isSome then tx.undone else tx.spill) = tx.spill; simp [hv])]; rfl
 
 /-- The first `step_once` of a PASSIVE checkpoint fails when a reader holds
 read slot 0 and the WAL has frames to copy. -/
@@ -74,14 +77,14 @@ theorem spill_ack_reachable_holds : TursoProtocols.Props.SpillAckReachable := by
     refine .head (step_rload (i := 1) (r := 0) rfl) ?_
     refine .head (step_of (i := 1) _ (congrArg Prod.snd (e_rb0 _ 0 rfl rfl rfl rfl)) rfl) ?_
     refine .head (step0 _ (e_sb _ 0 tS rfl) rfl) ?_
-    refine .head (step0 _ (e_s1 _ 0 tS) rfl) ?_
+    refine .head (step0 _ (e_s1 _ 0 tS (Q := tS.spill) (by rfl)) rfl) ?_
     refine .head (step0 _ (e_s2 _ 0 tS (u32_ne0 (by decide) (by decide))) rfl) ?_
-    refine .head (step0 _ (e_s3 _ 0 tS) rfl) ?_
-    refine .head (step0 _ (e_s4 _ 0 tS rfl rfl) rfl) ?_
-    refine .head (step0 _ (e_s5 _ 0 tS r1) rfl) ?_
-    refine .head (step0 _ (e_s6 _ 0 tS r1) rfl) ?_
-    refine .head (step0 _ (e_s7 _ 0 tS r1) rfl) ?_
-    refine .head (step0 _ (e_s8 _ 0 tS r1 rfl) rfl) ?_
+    refine .head (step0 _ (e_s3 _ 0 tS _) rfl) ?_
+    refine .head (step0 _ (e_s4 _ 0 tS rfl rfl rfl) rfl) ?_
+    refine .head (step0 _ (e_s5 _ 0 tS r1 _) rfl) ?_
+    refine .head (step0 _ (e_s6 _ 0 tS r1 _) rfl) ?_
+    refine .head (step0 _ (e_s7 _ 0 tS r1 _) rfl) ?_
+    refine .head (step0 _ (e_s8 _ 0 tS r1 _ rfl rfl rfl) rfl) ?_
     refine .head (step0 _ (e_c1 _ 0 tS) rfl) ?_
     refine .head (step0 _ (e_c2 _ 0 tS) rfl) ?_
     refine .head (step0 _ (e_c3 _ 0 tS) rfl) ?_

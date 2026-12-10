@@ -654,7 +654,7 @@ def CrsPost (u : Bool) (s : CkSh) (mf nb : Std.U64) (res : Option wal_read.ReadS
        (s'.marks.getD i.val wal_read.READMARK_NOT_USED).val ≤ mf.val ∧
        ((s'.marks.getD i.val wal_read.READMARK_NOT_USED).val = mf.val ∨ s.slotR.getD i.val 0 ≠ 0) ∧
        u = true) ∧
-  s'.cache = s.cache ∧ s'.cacheHw = s.cacheHw
+  s'.cache = s.cache ∧ s'.cacheHw = s.cacheHw ∧ s'.gen = s.gen
 
 /-- The state and candidate before the last part of `claim_read_slot`. -/
 def TPre (s : CkSh) (mx : Std.U32) (sh : CkSh) (f : Bool) (bi : Usize) (bm : Std.U32) : Prop :=
@@ -694,8 +694,8 @@ theorem crs_tail (u : Bool) (s : CkSh) (mf nb : Std.U64) (hmx : (UScalar.cast .U
   have base : s' = sh → res = none → CrsPost u s mf nb res s' := by
     rintro rfl rfl
     rcases hsh with rfl | ⟨i, h1, h5, hw, hr, rfl⟩
-    · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inl rfl, rfl, rfl, rfl⟩
-    · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inr ⟨i, h1, h5, hw, hr, rfl⟩, rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inl rfl, rfl, rfl, rfl, rfl⟩
+    · exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inr ⟨i, h1, h5, hw, hr, rfl⟩, rfl, rfl, rfl, rfl⟩
   cases f
   · simp at h; exact base h.2.symm h.1.symm
   obtain ⟨hb1, hb5, hbm, hle, hmk⟩ := hf rfl
@@ -725,10 +725,10 @@ theorem crs_tail (u : Bool) (s : CkSh) (mf nb : Std.U64) (hmx : (UScalar.cast .U
       · exact .inr e
       · rw [← hwS.1] at e; exact absurd e hw
     rcases hsh with rfl | ⟨i, h1, h5, hwi, hri, rfl⟩
-    · refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inl rfl, ⟨hb1, hb5, by simpa using hw, rfl, ?_, h6, rfl⟩, rfl, rfl⟩
+    · refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inl rfl, ⟨hb1, hb5, by simpa using hw, rfl, ?_, h6, rfl⟩, rfl, rfl, rfl⟩
       simp only at hbm ⊢; rw [hbm]; omega
     · refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inr ⟨i, h1, h5, hwi, hri, rfl⟩, ⟨hb1, hb5,
-        by simpa using hw, rfl, ?_, h6, rfl⟩, rfl, rfl⟩
+        by simpa using hw, rfl, ?_, h6, rfl⟩, rfl, rfl, rfl⟩
       simp only at hbm ⊢; rw [hbm]; omega
 
 theorem scan_loop0 (sh : CkSh) (mx : Std.U32) :
@@ -868,11 +868,11 @@ theorem crs_spec_eq (u : Bool) (s s' : CkSh) (mf nb : Std.U64) (res : Option wal
     cases u
     · simp [readSlotsInst, slotsInst, hc.1] at h
       obtain ⟨rfl, rfl⟩ := h
-      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inl rfl, modify_add_sub _ _, rfl, rfl⟩
+      exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inl rfl, modify_add_sub _ _, rfl, rfl, rfl⟩
     · simp [readSlotsInst, slotsInst] at h
       obtain ⟨rfl, rfl⟩ := h
       exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, Or.inl rfl, ⟨rfl, by simpa using hc.2,
-        by simpa [List.getD_eq_getElem?_getD] using hc.1, rfl, rfl⟩, rfl, rfl⟩
+        by simpa [List.getD_eq_getElem?_getD] using hc.1, rfl, rfl⟩, rfl, rfl, rfl⟩
 
 theorem crs_spec_ne (u : Bool) (s s' : CkSh) (mf nb : Std.U64) (res : Option wal_read.ReadSlot)
     (hWL : s.slotW.length = 5) (hML : s.marks.length = 5)

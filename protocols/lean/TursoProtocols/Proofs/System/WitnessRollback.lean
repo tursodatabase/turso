@@ -26,14 +26,14 @@ theorem rollback_reachable_holds : TursoProtocols.Props.RollbackReachable := by
     refine .head (step_rload (i := 1) (r := 0) rfl) ?_
     refine .head (step_of (i := 1) _ (congrArg Prod.snd (e_rb0 _ 0 rfl rfl rfl rfl)) rfl) ?_
     refine .head (step0 _ (e_sb _ 0 tU rfl) rfl) ?_
-    refine .head (step0 _ (e_s1 _ 0 tU) rfl) ?_
+    refine .head (step0 _ (e_s1 _ 0 tU (Q := tU.spill) (by rfl)) rfl) ?_
     refine .head (step0 _ (e_s2 _ 0 tU (u32_ne0 (by decide) (by decide))) rfl) ?_
-    refine .head (step0 _ (e_s3 _ 0 tU) rfl) ?_
-    refine .head (step0 _ (e_s4 _ 0 tU rfl rfl) rfl) ?_
-    refine .head (step0 _ (e_s5 _ 0 tU r1) rfl) ?_
-    refine .head (step0 _ (e_s6 _ 0 tU r1) rfl) ?_
-    refine .head (step0 _ (e_s7 _ 0 tU r1) rfl) ?_
-    refine .head (step0 _ (e_s8u _ 0 tU r1 rfl) rfl) ?_
+    refine .head (step0 _ (e_s3 _ 0 tU _) rfl) ?_
+    refine .head (step0 _ (e_s4 _ 0 tU rfl rfl rfl) rfl) ?_
+    refine .head (step0 _ (e_s5 _ 0 tU r1 _) rfl) ?_
+    refine .head (step0 _ (e_s6 _ 0 tU r1 _) rfl) ?_
+    refine .head (step0 _ (e_s7 _ 0 tU r1 _) rfl) ?_
+    refine .head (step0 _ (e_s8u _ 0 tU r1 _ rfl rfl) rfl) ?_
     exact .refl
   case w => rfl
   case p => exact ⟨0, by decide, rfl⟩

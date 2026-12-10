@@ -68,17 +68,26 @@ theorem so_rr_ok (cfg : CommitCfg) (d : DbSize) (p pg : U32) (sh : Sys)
     (by rw [core.convert.num.FromU64U32.from_val_eq]; have := p.hBounds; simp at this ⊢; omega)
   exact hn _ (by simp [ha, hb]; rfl)
 
+theorem Run.bnd {s : Sys} {i tx Q L X0} (h : Run s i tx Q L X0)
+    (ht : tx.spill.length < 2 ^ 32 ∧ tx.undone.length < 2 ^ 32) :
+    Q.length < 2 ^ 32 ∧ L ≤ mf s + tx.spill.length := by
+  rcases h with ⟨-, rfl, rfl, -⟩ | ⟨-, -, -, rfl, -, rfl, -, -⟩
+  · exact ⟨ht.1, Nat.le_add_right _ _⟩
+  · exact ⟨ht.2, le_refl _⟩
+
 /-- The core of the writer gives `ok`. -/
 theorem wst_ok {s : Sys} {B g P} {i tx sp c} (hst : WSt s B g P i tx sp c false)
-    (htx : tx.pages ≠ [] ∧ tx.spill.length < 2 ^ 32 ∧ tx.pages.length < 2 ^ 32)
+    (htx : tx.pages ≠ [] ∧ tx.spill.length < 2 ^ 32 ∧ tx.pages.length < 2 ^ 32 ∧ tx.undone.length < 2 ^ 32)
     (hmf : mf s < 2 ^ 32) :
     ∃ v, CommitCore.step_once inst c { s with cur := i } = ok v := by
   cases hst
-  case s2 h1 h2 h3 =>
-    exact ⟨_, so_s2 _ _ (u32_ne0 (fun e => h1 (List.length_eq_zero_iff.1 e)) htx.2.1)⟩
+  case s2 h1 h2 h3 h4 =>
+    exact ⟨_, so_s2 _ _ (u32_ne0 (fun e => h1 (List.length_eq_zero_iff.1 e)) (h4.bnd ⟨htx.2.1, htx.2.2.2⟩).1)⟩
   case c4 h1 h2 h3 =>
-    exact ⟨_, so_c4 _ _ (u32_ne0 (fun e => htx.1 (List.length_eq_zero_iff.1 e)) htx.2.2)⟩
-  case s4 h1 h2 h3 => exact so_rr_ok _ _ _ _ _ (by show lmx s i < _; omega)
+    exact ⟨_, so_c4 _ _ (u32_ne0 (fun e => htx.1 (List.length_eq_zero_iff.1 e)) htx.2.2.1)⟩
+  case s4 h1 h2 h3 h4 =>
+    have := (h4.bnd ⟨htx.2.1, htx.2.2.2⟩).2
+    exact so_rr_ok _ _ _ _ _ (by show lmx s i < _; omega)
   case c5 h1 h2 h3 => exact so_rr_ok _ _ _ _ _ (by show lmx s i < _; omega)
   case c7 => cases s.syncFailed <;> simp [commitCfg]
   all_goals simp [commitCfg, appendCfg]

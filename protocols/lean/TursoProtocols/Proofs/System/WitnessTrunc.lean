@@ -180,7 +180,7 @@ theorem wit_t : ∃ s, Reach [[tx1]] 1 0 1 [] s ∧ (s.conn 0).job = .pck (pt .T
     s.ck = KR ∧ s.wal ≠ [] ∧ s.maxFrame = 1#u64 ∧ s.syncFailed = false := by
   refine ⟨?s, ?h, ?j, ?k, ?w, ?m, ?f⟩
   case h =>
-    refine .head (step0 _ (e_begin _ 0 tx1 rfl) rfl) ?_
+    refine .head (step0 _ (e_begin _ 0 tx1 rfl rfl) rfl) ?_
     refine .head (step0 _ (e_c1 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c2 _ 0 tx1) rfl) ?_
     refine .head (step0 _ (e_c3 _ 0 tx1) rfl) ?_
