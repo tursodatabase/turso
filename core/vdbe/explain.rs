@@ -1,5 +1,6 @@
 use crate::ast::SortOrder;
 use crate::translate::collate::CollationSeq;
+use crate::types::SeekOp;
 use crate::vdbe::{
     builder::CursorType,
     insn::{ClearBtreeCount, IntegrityCkData, RegisterOrLiteral, SorterOpenData, TypeText},
@@ -1369,6 +1370,30 @@ pub fn insn_to_row(
                 Value::build_text(""),
                 0,
                 "".to_string(),
+            ),
+            Insn::CursorHint {
+                cursor_id,
+                start_reg,
+                num_regs,
+                end_op,
+            } => (
+                "CursorHint",
+                *cursor_id as i64,
+                *start_reg as i64,
+                *num_regs as i64,
+                Value::build_text(""),
+                0,
+                format!(
+                    "end at key{}[{}..{}]",
+                    match end_op {
+                        SeekOp::GT => ">",
+                        SeekOp::GE { .. } => ">=",
+                        SeekOp::LT => "<",
+                        SeekOp::LE { .. } => "<=",
+                    },
+                    start_reg,
+                    start_reg + num_regs - 1
+                ),
             ),
             Insn::IdxInsert {
                 cursor_id,

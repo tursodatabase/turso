@@ -223,52 +223,16 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         }
     }
 
-    /// Emit the start bound and position the cursor at the first candidate row.
-    fn emit_start_bound(&mut self, use_bloom_filter: bool) -> Result<()> {
+    /// Emits the computation of the start key. Returns the number of registers of the key
+    /// and the mask of its NULL-matching components, or None when the loop has no start key.
+    fn emit_start_key(
+        &mut self,
+        use_bloom_filter: bool,
+    ) -> Result<Option<(usize, NullMatchingMask)>> {
         if self.seek_def.prefix.is_empty()
             && matches!(self.seek_def.start.last_component, SeekKeyComponent::None)
         {
-            match self.seek_def.iter_dir {
-                IterationDirection::Forwards => {
-                    if self.seek_index.is_some_and(|index| {
-                        index.columns[0].effective_nulls_order() == NullsOrder::First
-                    }) {
-                        self.program.emit_null(self.start_reg, None);
-                        self.program.emit_insn(Insn::SeekGT {
-                            is_index: self.is_index,
-                            cursor_id: self.seek_cursor_id,
-                            start_reg: self.start_reg,
-                            num_regs: 1,
-                            target_pc: self.loop_end,
-                        });
-                    } else {
-                        self.program.emit_insn(Insn::Rewind {
-                            cursor_id: self.seek_cursor_id,
-                            pc_if_empty: self.loop_end,
-                        });
-                    }
-                }
-                IterationDirection::Backwards => {
-                    if self.seek_index.is_some_and(|index| {
-                        index.columns[0].effective_nulls_order() == NullsOrder::Last
-                    }) {
-                        self.program.emit_null(self.start_reg, None);
-                        self.program.emit_insn(Insn::SeekLT {
-                            is_index: self.is_index,
-                            cursor_id: self.seek_cursor_id,
-                            start_reg: self.start_reg,
-                            num_regs: 1,
-                            target_pc: self.loop_end,
-                        });
-                    } else {
-                        self.program.emit_insn(Insn::Last {
-                            cursor_id: self.seek_cursor_id,
-                            pc_if_empty: self.loop_end,
-                        });
-                    }
-                }
-            }
-            return Ok(());
+            return Ok(None);
         }
 
         for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
@@ -366,6 +330,55 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 });
             }
         }
+        Ok(Some((num_regs, null_matching_mask)))
+    }
+
+    /// Position the cursor at the first candidate row with the start key that
+    /// [`Self::emit_start_key`] computed.
+    fn emit_start_seek(&mut self, start_key: Option<(usize, NullMatchingMask)>) {
+        let Some((num_regs, null_matching_mask)) = start_key else {
+            match self.seek_def.iter_dir {
+                IterationDirection::Forwards => {
+                    if self.seek_index.is_some_and(|index| {
+                        index.columns[0].effective_nulls_order() == NullsOrder::First
+                    }) {
+                        self.program.emit_null(self.start_reg, None);
+                        self.program.emit_insn(Insn::SeekGT {
+                            is_index: self.is_index,
+                            cursor_id: self.seek_cursor_id,
+                            start_reg: self.start_reg,
+                            num_regs: 1,
+                            target_pc: self.loop_end,
+                        });
+                    } else {
+                        self.program.emit_insn(Insn::Rewind {
+                            cursor_id: self.seek_cursor_id,
+                            pc_if_empty: self.loop_end,
+                        });
+                    }
+                }
+                IterationDirection::Backwards => {
+                    if self.seek_index.is_some_and(|index| {
+                        index.columns[0].effective_nulls_order() == NullsOrder::Last
+                    }) {
+                        self.program.emit_null(self.start_reg, None);
+                        self.program.emit_insn(Insn::SeekLT {
+                            is_index: self.is_index,
+                            cursor_id: self.seek_cursor_id,
+                            start_reg: self.start_reg,
+                            num_regs: 1,
+                            target_pc: self.loop_end,
+                        });
+                    } else {
+                        self.program.emit_insn(Insn::Last {
+                            cursor_id: self.seek_cursor_id,
+                            pc_if_empty: self.loop_end,
+                        });
+                    }
+                }
+            }
+            return;
+        };
 
         match self.seek_def.start.op {
             SeekOp::GE { eq_only } => self.program.emit_insn(Insn::SeekGE {
@@ -401,15 +414,113 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 target_pc: self.loop_end,
             }),
         };
+    }
 
+    /// Whether the loop has an end key: an equality prefix or an end bound.
+    fn has_end_key(&self) -> bool {
+        !self.seek_def.prefix.is_empty()
+            || !matches!(self.seek_def.end.last_component, SeekKeyComponent::None)
+    }
+
+    /// Whether the loop gives the cursor its end key with [`Insn::CursorHint`] before the
+    /// seek. Only an MVCC cursor uses the hint, so the other programs do not compute the end
+    /// key early. An equality seek keeps its own bound for the loop, so it needs no hint.
+    /// An ephemeral index is never an MVCC cursor.
+    fn hints_range_end(&self) -> bool {
+        self.program.is_mvcc_enabled()
+            && self.has_end_key()
+            && !self.seek_def.start.op.eq_only()
+            && !self.seek_index.is_some_and(|index| index.ephemeral)
+    }
+
+    /// Emits the computation of the end key into `end_reg..`. The prefix of the end key is
+    /// the prefix of the start key, so the caller has it in `end_reg..` already.
+    fn emit_end_key(&mut self, end_reg: usize) -> Result<()> {
+        let num_regs = self.seek_def.size(&self.seek_def.end);
+        let last_reg = end_reg + self.seek_def.prefix.len();
+        match &self.seek_def.end.last_component {
+            SeekKeyComponent::Expr(expr) => {
+                translate_expr_no_constant_opt(
+                    self.program,
+                    Some(self.tables),
+                    expr,
+                    last_reg,
+                    &self.t_ctx.resolver,
+                    NoConstantOptReason::RegisterReuse,
+                )?;
+                if let Some(idx) = self.seek_index {
+                    encode_seek_keys_for_custom_types(
+                        self.program,
+                        self.tables,
+                        idx,
+                        last_reg,
+                        [Some(expr)],
+                        self.seek_def.prefix.len(),
+                        None,
+                        &self.t_ctx.resolver,
+                    )?;
+                    let affinities = index_seek_affinities(self.seek_def, &self.seek_def.end);
+                    if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
+                        self.program.emit_insn(Insn::Affinity {
+                            start_reg: end_reg,
+                            count: std::num::NonZeroUsize::new(num_regs).unwrap(),
+                            affinities,
+                        });
+                    }
+                }
+                if !expr.is_nonnull(
+                    &TableMetadata::new(Some(self.tables)),
+                    &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
+                ) {
+                    self.program.emit_insn(Insn::IsNull {
+                        reg: last_reg,
+                        target_pc: self.loop_end,
+                    });
+                }
+            }
+            SeekKeyComponent::Null => self.program.emit_null(last_reg, None),
+            SeekKeyComponent::None => {}
+        }
         Ok(())
     }
 
-    /// Emit the end bound check and anchor the loop-start label.
-    fn emit_termination(&mut self, loop_start: BranchOffset) -> Result<()> {
-        if self.seek_def.prefix.is_empty()
-            && matches!(self.seek_def.end.last_component, SeekKeyComponent::None)
-        {
+    /// Emits the end key before the seek, into registers that the seek does not use, and
+    /// gives it to the cursor. Returns the first register of the end key.
+    ///
+    /// The termination check uses the same registers, so the hint and the check compare
+    /// with the same values: the hint is exact.
+    fn emit_end_key_hint(&mut self) -> Result<usize> {
+        let num_regs = self.seek_def.size(&self.seek_def.end);
+        let prefix_len = self.seek_def.prefix.len();
+        let end_reg = if num_regs == prefix_len {
+            // The end key is the prefix only. The seek does not change the prefix registers.
+            self.start_reg
+        } else {
+            // The start key can use the register of the last end component.
+            let end_reg = self.program.alloc_registers(num_regs);
+            if prefix_len > 0 {
+                self.program.emit_insn(Insn::Copy {
+                    src_reg: self.start_reg,
+                    dst_reg: end_reg,
+                    extra_amount: prefix_len - 1,
+                });
+            }
+            end_reg
+        };
+        self.emit_end_key(end_reg)?;
+        self.program.emit_insn(Insn::CursorHint {
+            cursor_id: self.seek_cursor_id,
+            start_reg: end_reg,
+            num_regs,
+            end_op: self.seek_def.end.op,
+        });
+        Ok(end_reg)
+    }
+
+    /// Emit the end bound check on the end key in `end_reg..` and anchor the loop-start
+    /// label.
+    fn emit_termination(&mut self, end_reg: usize, loop_start: BranchOffset) {
+        if !self.has_end_key() {
             self.program.preassign_label_to_next_insn(loop_start);
             match self.seek_def.iter_dir {
                 IterationDirection::Forwards => {
@@ -439,55 +550,10 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                     }
                 }
             }
-            return Ok(());
+            return;
         }
 
         let num_regs = self.seek_def.size(&self.seek_def.end);
-        let last_reg = self.start_reg + self.seek_def.prefix.len();
-        match &self.seek_def.end.last_component {
-            SeekKeyComponent::Expr(expr) => {
-                translate_expr_no_constant_opt(
-                    self.program,
-                    Some(self.tables),
-                    expr,
-                    last_reg,
-                    &self.t_ctx.resolver,
-                    NoConstantOptReason::RegisterReuse,
-                )?;
-                if let Some(idx) = self.seek_index {
-                    encode_seek_keys_for_custom_types(
-                        self.program,
-                        self.tables,
-                        idx,
-                        last_reg,
-                        [Some(expr)],
-                        self.seek_def.prefix.len(),
-                        None,
-                        &self.t_ctx.resolver,
-                    )?;
-                    let affinities = index_seek_affinities(self.seek_def, &self.seek_def.end);
-                    if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
-                        self.program.emit_insn(Insn::Affinity {
-                            start_reg: self.start_reg,
-                            count: std::num::NonZeroUsize::new(num_regs).unwrap(),
-                            affinities,
-                        });
-                    }
-                }
-                if !expr.is_nonnull(
-                    &TableMetadata::new(Some(self.tables)),
-                    &TypeEnv::new(Some(self.tables), &self.t_ctx.resolver),
-                ) {
-                    self.program.emit_insn(Insn::IsNull {
-                        reg: last_reg,
-                        target_pc: self.loop_end,
-                    });
-                }
-            }
-            SeekKeyComponent::Null => self.program.emit_null(last_reg, None),
-            SeekKeyComponent::None => {}
-        }
-
         self.program.preassign_label_to_next_insn(loop_start);
         let mut rowid_reg = None;
         let mut affinity = None;
@@ -519,31 +585,31 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         match (self.is_index, self.seek_def.end.op) {
             (true, SeekOp::GE { .. }) => self.program.emit_insn(Insn::IdxGE {
                 cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
+                start_reg: end_reg,
                 num_regs,
                 target_pc: self.loop_end,
             }),
             (true, SeekOp::GT) => self.program.emit_insn(Insn::IdxGT {
                 cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
+                start_reg: end_reg,
                 num_regs,
                 target_pc: self.loop_end,
             }),
             (true, SeekOp::LE { .. }) => self.program.emit_insn(Insn::IdxLE {
                 cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
+                start_reg: end_reg,
                 num_regs,
                 target_pc: self.loop_end,
             }),
             (true, SeekOp::LT) => self.program.emit_insn(Insn::IdxLT {
                 cursor_id: self.seek_cursor_id,
-                start_reg: self.start_reg,
+                start_reg: end_reg,
                 num_regs,
                 target_pc: self.loop_end,
             }),
             (false, SeekOp::GE { .. }) => self.program.emit_insn(Insn::Ge {
                 lhs: rowid_reg.unwrap(),
-                rhs: self.start_reg,
+                rhs: end_reg,
                 target_pc: self.loop_end,
                 flags: CmpInsFlags::default()
                     .jump_if_null()
@@ -552,7 +618,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             }),
             (false, SeekOp::GT) => self.program.emit_insn(Insn::Gt {
                 lhs: rowid_reg.unwrap(),
-                rhs: self.start_reg,
+                rhs: end_reg,
                 target_pc: self.loop_end,
                 flags: CmpInsFlags::default()
                     .jump_if_null()
@@ -561,7 +627,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             }),
             (false, SeekOp::LE { .. }) => self.program.emit_insn(Insn::Le {
                 lhs: rowid_reg.unwrap(),
-                rhs: self.start_reg,
+                rhs: end_reg,
                 target_pc: self.loop_end,
                 flags: CmpInsFlags::default()
                     .jump_if_null()
@@ -570,7 +636,7 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             }),
             (false, SeekOp::LT) => self.program.emit_insn(Insn::Lt {
                 lhs: rowid_reg.unwrap(),
-                rhs: self.start_reg,
+                rhs: end_reg,
                 target_pc: self.loop_end,
                 flags: CmpInsFlags::default()
                     .jump_if_null()
@@ -578,11 +644,21 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 collation: CollationSeq::for_internal_values(),
             }),
         }
-        Ok(())
     }
 
     pub(super) fn emit(mut self, loop_start: BranchOffset, use_bloom_filter: bool) -> Result<()> {
-        self.emit_start_bound(use_bloom_filter)?;
-        self.emit_termination(loop_start)
+        let start_key = self.emit_start_key(use_bloom_filter)?;
+        if self.hints_range_end() {
+            // The cursor needs the end key during the seek, so the end key comes first.
+            let end_reg = self.emit_end_key_hint()?;
+            self.emit_start_seek(start_key);
+            self.emit_termination(end_reg, loop_start);
+        } else {
+            // The end key reuses the registers of the start key after the seek.
+            self.emit_start_seek(start_key);
+            self.emit_end_key(self.start_reg)?;
+            self.emit_termination(self.start_reg, loop_start);
+        }
+        Ok(())
     }
 }

@@ -17,8 +17,8 @@ use crate::sync::atomic::Ordering as AtomicOrdering;
 use crate::sync::Arc;
 use crate::translate::plan::IterationDirection;
 use crate::types::{
-    compare_immutable, IOCompletions, IOResult, ImmutableRecord, IndexInfo, SeekKey, SeekOp,
-    SeekResult, Value, ValueRef,
+    compare_immutable, IOCompletions, IOResult, ImmutableRecord, IndexInfo, RangeEndHint, SeekKey,
+    SeekOp, SeekResult, Value, ValueRef,
 };
 use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, CursorWorkRef};
 use crate::vdbe::Register;
@@ -227,6 +227,41 @@ struct EqBound {
     kept: bool,
 }
 
+/// The end of the range that the scan after a seek, rewind or last reads. The VDBE gives it
+/// with [`CursorTrait::set_range_end_hint`]. The VDBE stops the scan at the first row past
+/// the end, so the walk stops at the first entry past the end in each source and does not
+/// examine the entries after it.
+#[derive(Debug, Clone)]
+struct RangeEnd {
+    /// The key at the end. An index key can have fewer columns than the index. The
+    /// comparison of SortableIndexKey compares only the columns that both keys have, as
+    /// `IdxGT` and the other `Idx*` instructions do.
+    key: RowKey,
+    /// Whether the rows with the key `key` are in the range.
+    inclusive: bool,
+    /// The direction of the scan. A walk in the other direction does not use the end.
+    dir: IterationDirection,
+}
+
+impl RangeEnd {
+    /// Whether a key is past the end. `order` is the order of the key relative to the end
+    /// key.
+    #[inline(always)]
+    fn is_past(&self, order: Ordering) -> bool {
+        match (self.dir, self.inclusive) {
+            (IterationDirection::Forwards, true) => order.is_gt(),
+            (IterationDirection::Forwards, false) => order.is_ge(),
+            (IterationDirection::Backwards, true) => order.is_lt(),
+            (IterationDirection::Backwards, false) => order.is_le(),
+        }
+    }
+
+    /// Whether `key` is past the end.
+    fn key_is_past(&self, key: &RowKey) -> bool {
+        self.is_past(key.cmp(&self.key))
+    }
+}
+
 /// The key of an MvStore entry, borrowed from the entry. The walk compares it with the keys
 /// of its heads without a copy of the key.
 #[derive(Clone, Copy)]
@@ -430,6 +465,12 @@ enum IndexShadowScanState<A: ConcurrentAllocator = TursoAllocator> {
 }
 
 impl<A: ConcurrentAllocator> IndexShadowScan<A> {
+    /// Whether the scan has a position. The next check without a position seeks the
+    /// MvStore.
+    fn is_positioned(&self) -> bool {
+        !matches!(self.state, IndexShadowScanState::Uninitialized)
+    }
+
     /// Drop the current position so the next shadow check reseeds. Required on
     /// any B-tree reposition (seek/rewind). A scan left ahead of the new
     /// position would report a shadowed row as valid.
@@ -456,6 +497,7 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
     /// Whether the B-tree row `key` is visible (not shadowed by an MVCC version),
     /// served from this co-positioned scan. Forward equivalent of
     /// [`MvStore::query_btree_version_is_valid`] for index keys.
+    #[cfg(test)]
     pub(crate) fn btree_row_is_valid<Clock: LogicalClock>(
         &mut self,
         db: &MvStore<Clock, A>,
@@ -464,6 +506,23 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
         key: &Arc<SortableIndexKey>,
         work: CursorWorkRef<'_>,
     ) -> Result<bool> {
+        let valid = self.btree_row_is_valid_before_end(db, table_id, tx_id, key, None, work)?;
+        Ok(valid.expect("a check with no end always has a result"))
+    }
+
+    /// [`Self::btree_row_is_valid`] for a row of a scan that ends at `end`, a forward end.
+    /// Returns None, with no check, when the scan finds an entry past `end` before it
+    /// reaches `key`: `key` is then past `end` too. So the scan does not step over the
+    /// entries past the end of a range when the B-tree row after the range is far away.
+    fn btree_row_is_valid_before_end<Clock: LogicalClock>(
+        &mut self,
+        db: &MvStore<Clock, A>,
+        table_id: MVTableId,
+        tx_id: u64,
+        key: &Arc<SortableIndexKey>,
+        end: Option<&RangeEnd>,
+        work: CursorWorkRef<'_>,
+    ) -> Result<Option<bool>> {
         // Read the epoch before (re)seeding. If a key insert races past this
         // load, the next shadow check observes the mismatch and reseeds.
         let epoch = db.index_rows_epoch();
@@ -500,7 +559,7 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
         loop {
             match &self.state {
                 // No version at or after this key -> B-tree row is visible.
-                IndexShadowScanState::Exhausted => return Ok(true),
+                IndexShadowScanState::Exhausted => return Ok(Some(true)),
                 IndexShadowScanState::Uninitialized => unreachable!("created just above"),
                 IndexShadowScanState::Peeked {
                     key: scan_key,
@@ -508,14 +567,26 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
                     ..
                 } => match scan_key.as_ref().cmp(key.as_ref()) {
                     // No version exactly at this key -> visible.
-                    std::cmp::Ordering::Greater => return Ok(true),
+                    std::cmp::Ordering::Greater => return Ok(Some(true)),
                     // Version present at this key -> resolve the shadow bit now,
                     // on the one key that actually matches a B-tree row.
                     std::cmp::Ordering::Equal => {
-                        return Ok(!db.index_chain_invalidates_btree(versions, table_id, tx_id)?);
+                        return Ok(Some(
+                            !db.index_chain_invalidates_btree(versions, table_id, tx_id)?,
+                        ));
                     }
-                    // Scan is behind the B-tree (a version-only key). Catch up below.
-                    std::cmp::Ordering::Less => {}
+                    // Scan is behind the B-tree (a version-only key). Catch up below,
+                    // unless the version is past the end: `key` comes after it.
+                    std::cmp::Ordering::Less => {
+                        if let Some(end) = end {
+                            let RowKey::Record(end_key) = &end.key else {
+                                unreachable!("index keys are records");
+                            };
+                            if end.is_past(scan_key.as_ref().cmp(end_key.as_ref())) {
+                                return Ok(None);
+                            }
+                        }
+                    }
                 },
             }
             // Step the scan forward. Only the `Less` arm above falls through here.
@@ -573,6 +644,16 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// The MvStore head is `SeekPast` this key when the range ends. The range can last
     /// longer than `eq_bound`.
     mvcc_range_end: Option<RowKey>,
+    /// The end of the range that the scan after the last seek, rewind or last reads. See
+    /// [`RangeEnd`].
+    range_end: Option<RangeEnd>,
+    /// The end that the VDBE gave for the next seek, rewind or last.
+    /// See [`CursorTrait::set_range_end_hint`].
+    pending_range_end: Option<RangeEnd>,
+    /// `range_end`, when the MvStore iterator walks in its direction and the bound of an
+    /// equality seek does not end the iterator first. The MvStore head is then never an
+    /// entry past this end: an entry past it ends the MvStore source.
+    mvcc_head_end: Option<RangeEnd>,
     /// Forward scan over `index_rows`; see [`IndexShadowScan`].
     index_shadow_scan: IndexShadowScan<A>,
     /// [`MvStore::table_rows_epoch`] or [`MvStore::index_rows_epoch`], by cursor
@@ -657,6 +738,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             heads_dir: None,
             eq_bound: None,
             mvcc_range_end: None,
+            range_end: None,
+            pending_range_end: None,
+            mvcc_head_end: None,
             index_shadow_scan: IndexShadowScan::default(),
             mvcc_peek_epoch: 0,
             tx_shared,
@@ -672,31 +756,39 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     }
 
     /// Forward-direction shadow check: `IndexShadowScan` fast-path for index
-    /// cursors, the authoritative per-row lookup for table cursors.
-    fn btree_row_is_valid_forward(&mut self, key: &RowKey) -> Result<bool> {
+    /// cursors, the authoritative per-row lookup for table cursors. With `end`, the
+    /// index check can return None: see [`IndexShadowScan::btree_row_is_valid_before_end`].
+    fn btree_row_is_valid_forward(
+        &mut self,
+        key: &RowKey,
+        end: Option<&RangeEnd>,
+    ) -> Result<Option<bool>> {
         let RowKey::Record(rec) = key else {
-            return self.query_btree_version_is_valid(key);
+            return self.query_btree_version_is_valid(key).map(Some);
         };
         cursor_work(&self.work).visibility_check();
-        let valid = self.index_shadow_scan.btree_row_is_valid(
+        let valid = self.index_shadow_scan.btree_row_is_valid_before_end(
             &self.db,
             self.table_id,
             self.tx_id,
             rec,
+            end,
             cursor_work(&self.work),
         )?;
         // Debug-only cross-check: any scan divergence (e.g. a missed reset)
         // fails the test suite instead of shipping.
         #[cfg(debug_assertions)]
-        debug_assert_eq!(
-            valid,
-            self.db.query_btree_version_is_valid(
-                self.table_id,
-                &RowKey::Record(rec.clone()),
-                self.tx_id
-            )?,
-            "index shadow scan diverged from query_btree_version_is_valid"
-        );
+        if let Some(valid) = valid {
+            debug_assert_eq!(
+                valid,
+                self.db.query_btree_version_is_valid(
+                    self.table_id,
+                    &RowKey::Record(rec.clone()),
+                    self.tx_id
+                )?,
+                "index shadow scan diverged from query_btree_version_is_valid"
+            );
+        }
         Ok(valid)
     }
 
@@ -1052,10 +1144,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             IterationDirection::Backwards => SeekOp::LT,
         };
         return_if_io!(match &key {
-            RowKey::Int(rowid) => CursorTrait::seek(self, SeekKey::TableRowId(*rowid), op),
-            RowKey::Record(record) => {
-                CursorTrait::seek(self, SeekKey::IndexKey(record.key.clone()), op)
-            }
+            RowKey::Int(rowid) => self.seek_in_range(SeekKey::TableRowId(*rowid), op),
+            RowKey::Record(record) => self.seek_in_range(SeekKey::IndexKey(record.key.clone()), op),
         });
         self.invalidate_record();
         Ok(IOResult::Done(()))
@@ -1063,10 +1153,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// Moves the cursor to the first row in `dir`. This is the body of `rewind` and `last`.
     fn move_to_edge(&mut self, dir: IterationDirection) -> IOResultOr<()> {
+        let range_end = self.pending_range_end.take();
         if self.state.is_none() {
             // A cursor may be NullRow'd during outer-join unmatched emission.
             // Repositioning to a real row must clear that synthetic NULL state.
             self.set_null_flag(false);
+            self.range_end = range_end;
             self.start_at_edge(dir)?;
             self.state = Some(MvccLazyCursorState::Walk(dir));
         } else if self.mvcc_head_is_stale() {
@@ -1130,11 +1222,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 }
             };
             let Some(order) = order else {
-                self.current_pos = match dir {
-                    IterationDirection::Forwards => CursorPosition::End,
-                    IterationDirection::Backwards => CursorPosition::BeforeFirst,
-                };
-                self.heads_dir = Some(dir);
+                self.end_walk(dir);
                 return Ok(IOResult::Done(()));
             };
             // A tie checks a B-tree row that has an MvStore chain. That needs the
@@ -1168,12 +1256,25 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 _ => {
                     let key = self.btree_head_key();
                     let valid = if order.is_eq() {
-                        self.tied_btree_head_is_valid()?
+                        Some(self.tied_btree_head_is_valid()?)
                     } else {
                         self.btree_head_is_valid(&key, dir)?
                     };
-                    if valid {
+                    if valid == Some(true) {
                         self.land(key, true, None, dir);
+                        return Ok(IOResult::Done(()));
+                    }
+                    // A hidden B-tree row past the end of the range ends the walk. The
+                    // B-tree head comes first, so the MvStore has no row before it either.
+                    // A visible row past the end does not need this check: the walk
+                    // returns it, and the VDBE stops there.
+                    let past_end = valid.is_none()
+                        || (self.btree_head_can_be_past_end()
+                            && self
+                                .range_end_for(dir)
+                                .is_some_and(|end| end.key_is_past(&key)));
+                    if past_end {
+                        self.end_walk(dir);
                         return Ok(IOResult::Done(()));
                     }
                     // The B-tree has no other entry with a key that names one row.
@@ -1187,6 +1288,20 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 }
             }
         }
+    }
+
+    /// Ends the walk with no row: the cursor is past the last row in `dir`.
+    fn end_walk(&mut self, dir: IterationDirection) {
+        self.current_pos = match dir {
+            IterationDirection::Forwards => CursorPosition::End,
+            IterationDirection::Backwards => CursorPosition::BeforeFirst,
+        };
+        self.heads_dir = Some(dir);
+    }
+
+    /// The end of the range for a walk in `dir`.
+    fn range_end_for(&self, dir: IterationDirection) -> Option<&RangeEnd> {
+        self.range_end.as_ref().filter(|end| end.dir == dir)
     }
 
     /// Steps the MvStore head past the hidden entries that come before the B-tree head, in
@@ -1213,6 +1328,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             index_iterator,
             mv_cursor_type,
             mvcc_range_end,
+            mvcc_head_end,
             work,
             snapshot,
             table_id,
@@ -1220,7 +1336,20 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         } = self;
         let (snapshot, table_id, work) = (*snapshot, *table_id, cursor_work(work));
         let eq_bound = eq_bound.as_ref();
-        let btree_key = Self::key_under_bound(&dual_peek.btree_peek, eq_bound);
+        let head_end = mvcc_head_end.as_ref();
+        let mut btree_key = Self::key_under_bound(&dual_peek.btree_peek, eq_bound);
+        // The end of the range comes before a B-tree head past it. The loop then compares
+        // each entry with the end and not with the B-tree head, so that it stops at the
+        // first entry past the end.
+        if let (Some(end), Some(key)) = (head_end, btree_key) {
+            if end.key_is_past(key) {
+                btree_key = None;
+            }
+        }
+        let loop_end = match (eq_bound, btree_key) {
+            (None, None) => head_end,
+            _ => None,
+        };
         let btree_probe = match btree_key {
             Some(RowKey::Record(key)) => Some(IndexKeyProbe::new(&**key)),
             _ => None,
@@ -1252,11 +1381,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 let iter = table_iterator
                     .as_mut()
                     .expect("the MvStore iterator is positioned");
-                match (eq_bound, btree_key) {
+                match (eq_bound, btree_key, loop_end) {
                     // A table scan has no bound and a B-tree head with a rowid. The loop
                     // compares each rowid with the rowid of the B-tree head as integers,
                     // because the comparison of two `RowKey` values costs more.
-                    (None, Some(RowKey::Int(btree_rowid))) => {
+                    (None, Some(RowKey::Int(btree_rowid)), _) => {
                         let btree_rowid = *btree_rowid;
                         Self::skip_hidden_table_entries(
                             db,
@@ -1276,6 +1405,25 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                             },
                         )?
                     }
+                    // No B-tree head comes before the end of the range. The loop compares
+                    // each rowid with the rowid of the end as integers.
+                    (None, None, Some(end)) => {
+                        let RowKey::Int(end_rowid) = end.key else {
+                            unreachable!("table keys are rowids");
+                        };
+                        Self::skip_hidden_table_entries(
+                            db,
+                            iter,
+                            snapshot,
+                            table_id,
+                            take_payload,
+                            work,
+                            |key| match key {
+                                RowKey::Int(key) => !end.is_past(key.cmp(&end_rowid)),
+                                RowKey::Record(_) => unreachable!("table keys are rowids"),
+                            },
+                        )?
+                    }
                     _ => Self::skip_hidden_table_entries(
                         db,
                         iter,
@@ -1292,13 +1440,24 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 let iter = index_iterator
                     .as_mut()
                     .expect("the MvStore iterator is positioned");
-                match (eq_bound, &btree_probe) {
+                match (eq_bound, &btree_probe, loop_end) {
                     // An index scan has no bound and a B-tree head. The loop compares each
                     // key with the probe of the B-tree key only, so that it does not check
                     // the bound and the B-tree key of the other cases for each entry.
-                    (None, Some(probe)) => {
+                    (None, Some(probe), _) => {
                         Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
                             probe.cmp(key) == btree_after
+                        })?
+                    }
+                    // No B-tree head comes before the end of the range. The loop compares
+                    // each key with the probe of the end key only.
+                    (None, None, Some(end)) => {
+                        let RowKey::Record(end_key) = &end.key else {
+                            unreachable!("index keys are records");
+                        };
+                        let probe = IndexKeyProbe::new(end_key);
+                        Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
+                            !end.is_past(probe.cmp(key).reverse())
                         })?
                     }
                     _ => Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
@@ -1314,7 +1473,20 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             };
             return Ok(None);
         };
-        dual_peek.mvcc_peek = CursorPeek::Raw { key, versions };
+        // An entry that does not come first can be past the end of the range. Such an entry
+        // ends the MvStore source, so that the walk does not compare it with each B-tree
+        // head that comes before it. With `loop_end`, the loop stops only at such an entry.
+        let past_end = row.is_none()
+            && match (loop_end, head_end) {
+                (Some(_), _) => true,
+                (None, Some(end)) => end.key_is_past(&key),
+                (None, None) => false,
+            };
+        dual_peek.mvcc_peek = if past_end {
+            CursorPeek::Exhausted
+        } else {
+            CursorPeek::Raw { key, versions }
+        };
         Ok(row)
     }
 
@@ -1480,14 +1652,61 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             .chain_leaves_btree_row_valid(self.tx_id, self.table_id, &versions.read())
     }
 
-    /// Whether the B-tree row `key` is visible: no MvStore version hides it.
-    fn btree_head_is_valid(&mut self, key: &RowKey, dir: IterationDirection) -> Result<bool> {
+    /// Whether the B-tree row `key` is visible: no MvStore version hides it. None when the
+    /// check finds that the row is past the end of the range, before it checks the row.
+    fn btree_head_is_valid(
+        &mut self,
+        key: &RowKey,
+        dir: IterationDirection,
+    ) -> Result<Option<bool>> {
+        let can_be_past_end = self.btree_head_can_be_past_end();
+        // The end moves out of the cursor for the check, so that the check borrows it
+        // without a copy for each row.
+        let range_end = self.range_end.take();
+        let end = range_end
+            .as_ref()
+            .filter(|end| can_be_past_end && end.dir == dir);
+        let valid = self.btree_head_is_valid_before_end(key, dir, end);
+        self.range_end = range_end;
+        valid
+    }
+
+    /// Whether a B-tree head that comes first, or ties with the MvStore head, can be past the
+    /// end of the range. When the end of the range ends the MvStore source, the MvStore head
+    /// is never an entry past the end. So while the MvStore head is on an entry, a B-tree
+    /// head that does not come after it is not past the end either, and the walk does not
+    /// compare it with the end.
+    fn btree_head_can_be_past_end(&self) -> bool {
+        !(self.mvcc_head_end.is_some()
+            && matches!(self.dual_peek.mvcc_peek, CursorPeek::Raw { .. }))
+    }
+
+    /// [`Self::btree_head_is_valid`] with `end`, the end of the range when the B-tree head can
+    /// be past it.
+    fn btree_head_is_valid_before_end(
+        &mut self,
+        key: &RowKey,
+        dir: IterationDirection,
+        end: Option<&RangeEnd>,
+    ) -> Result<Option<bool>> {
         // A seek usually checks one or two B-tree rows. A point lookup is cheaper for them
         // than a new forward scan, which seeks the MvStore again.
         let seeking = matches!(self.state, Some(MvccLazyCursorState::Seek(..)));
-        match dir {
-            IterationDirection::Forwards if !seeking => self.btree_row_is_valid_forward(key),
-            _ => self.query_btree_version_is_valid(key),
+        let forward_scan =
+            dir == IterationDirection::Forwards && !seeking && matches!(key, RowKey::Record(_));
+        if let Some(end) = end {
+            // A point lookup, and the first check of a forward scan, which seeks the MvStore,
+            // cost more than a comparison with the end. Each later check of a forward scan
+            // compares with the end only the entries that the scan steps over.
+            let costly_check = !forward_scan || !self.index_shadow_scan.is_positioned();
+            if costly_check && end.key_is_past(key) {
+                return Ok(None);
+            }
+        }
+        if forward_scan {
+            self.btree_row_is_valid_forward(key, end)
+        } else {
+            self.query_btree_version_is_valid(key).map(Some)
         }
     }
 
@@ -1511,7 +1730,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// Positions the MvStore iterator at the first entry from `start` in `dir`, and sets the
     /// MvStore head to that entry. It does not check the visibility of the entry. With `end`,
-    /// the iterator stops after the entries that are equal to `end`.
+    /// the iterator stops after the entries that are equal to `end`. Without `end`, the end
+    /// of the range of the scan in `dir` ends the MvStore source: the head is never an entry
+    /// past it.
+    ///
+    /// The iterator itself has no end at the end of the range. An iterator with an end
+    /// compares each entry with the end, and the walk compares each entry with the B-tree
+    /// head too. The walk instead compares an entry with the end only where it can pass the
+    /// end: see [`Self::skip_hidden_mvcc_entries`] and [`Self::step_mvcc_head`].
     fn position_mvcc_head(
         &mut self,
         start: Bound<RowKey>,
@@ -1521,6 +1747,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         self.note_mvcc_head_positioned();
         self.table_iterator = None;
         self.index_iterator = None;
+        self.mvcc_head_end = match end {
+            Some(_) => None,
+            None => self.range_end_for(dir).cloned(),
+        };
         self.mvcc_range_end.clone_from(&end);
         fn range<K>(
             start: Bound<K>,
@@ -1604,7 +1834,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         Ok(())
     }
 
-    /// Sets the MvStore head to the next entry of the MvStore iterator.
+    /// Sets the MvStore head to the next entry of the MvStore iterator. An entry past the end
+    /// of the range ends the MvStore source.
     fn step_mvcc_head(&mut self) {
         let table_id = self.table_id;
         let end = match &self.mvcc_range_end {
@@ -1640,6 +1871,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 }
             }
         };
+        if let (CursorPeek::Raw { key, .. }, Some(end)) =
+            (&self.dual_peek.mvcc_peek, &self.mvcc_head_end)
+        {
+            if end.key_is_past(key) {
+                self.dual_peek.mvcc_peek = CursorPeek::Exhausted;
+            }
+        }
     }
 
     /// Moves the B-tree one entry in `dir` if its head is stale, or to its first entry in
@@ -1865,91 +2103,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         self.position_mvcc_head(start, op.iteration_direction(), end)
     }
 
-    /// Reset dual peek state (called on rewind/last/seek)
-    fn reset_dual_peek(&mut self) {
-        self.dual_peek = DualCursorPeek::default();
-        self.table_iterator = None;
-        self.index_iterator = None;
-        self.heads_dir = None;
-        self.eq_bound = None;
-        self.eq_seek_row = None;
-        // The forward scan is monotonic; a reposition invalidates it.
-        self.index_shadow_scan.reset();
-    }
-}
-
-impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> Drop for MvccLazyCursor<Clock, A> {
-    fn drop(&mut self) {
-        // Release the per-table RowidAllocator lock if a Statement was dropped
-        // while paused at an op_new_rowid IO yield. end_new_rowid is a no-op
-        // when creating_new_rowid is false, so this is safe in every case.
-        self.end_new_rowid();
-    }
-}
-
-impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
-    for MvccLazyCursor<Clock, A>
-{
-    fn last(&mut self) -> IOResultOr<()> {
-        self.move_to_edge(IterationDirection::Backwards)
-    }
-
-    /// Move the cursor to the next row. Returns true if the cursor moved to the next row, false if the cursor is at the end of the table.
-    fn next(&mut self) -> IOResultOr<()> {
-        self.step(IterationDirection::Forwards)
-    }
-
-    /// Move the cursor to the previous row. Returns true if the cursor moved, false if at the beginning.
-    fn prev(&mut self) -> IOResultOr<()> {
-        self.step(IterationDirection::Backwards)
-    }
-
-    fn rowid(&mut self) -> IOResultOr<Option<i64>> {
-        if self.get_null_flag() {
-            return Ok(IOResult::Done(None));
-        }
-        let rowid = match &self.current_pos {
-            CursorPosition::Loaded {
-                row_id,
-                in_btree: _,
-                ..
-            } => match &row_id.row_id {
-                RowKey::Int(id) => Some(*id),
-                RowKey::Record(sortable_key) => {
-                    // For index cursors, the rowid is stored in the last column of the index record
-                    let MvccCursorType::Index(index_info) = &self.mv_cursor_type else {
-                        panic!("RowKey::Record requires Index cursor type");
-                    };
-                    if index_info.has_rowid {
-                        match sortable_key.key.last_value() {
-                            Some(Ok(crate::types::ValueRef::Numeric(
-                                crate::numeric::Numeric::Integer(rowid),
-                            ))) => Some(rowid),
-                            _ => {
-                                crate::bail_parse_error!("Failed to parse rowid from index record")
-                            }
-                        }
-                    } else {
-                        crate::bail_parse_error!("Indexes without rowid are not supported in MVCC");
-                    }
-                }
-            },
-            CursorPosition::BeforeFirst => None,
-            CursorPosition::End => None,
-        };
-        Ok(IOResult::Done(rowid))
-    }
-
-    fn record(&mut self) -> IOResultOr<Option<&crate::types::ImmutableRecord>> {
-        self.current_row()
-    }
-
-    fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult> {
-        let record = ImmutableRecord::from_registers(registers, registers.len())?;
-        self.seek(SeekKey::IndexKey(record.as_record_ref()), op)
-    }
-
-    fn seek(&mut self, seek_key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
+    /// The body of [`CursorTrait::seek`] after it took the end of the range. A seek that the
+    /// cursor does for itself, as in [`Self::seek_past_current_row`], keeps the end.
+    fn seek_in_range(&mut self, seek_key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
         if self.state.is_none() {
             self.drop_eq_bound_unless_kept();
         }
@@ -2092,6 +2248,104 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 }
             }
         }
+    }
+
+    /// Reset dual peek state (called on rewind/last/seek)
+    fn reset_dual_peek(&mut self) {
+        self.dual_peek = DualCursorPeek::default();
+        self.table_iterator = None;
+        self.index_iterator = None;
+        self.heads_dir = None;
+        self.eq_bound = None;
+        self.mvcc_head_end = None;
+        self.eq_seek_row = None;
+        // The forward scan is monotonic; a reposition invalidates it.
+        self.index_shadow_scan.reset();
+    }
+}
+
+impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> Drop for MvccLazyCursor<Clock, A> {
+    fn drop(&mut self) {
+        // Release the per-table RowidAllocator lock if a Statement was dropped
+        // while paused at an op_new_rowid IO yield. end_new_rowid is a no-op
+        // when creating_new_rowid is false, so this is safe in every case.
+        self.end_new_rowid();
+    }
+}
+
+impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
+    for MvccLazyCursor<Clock, A>
+{
+    fn last(&mut self) -> IOResultOr<()> {
+        self.move_to_edge(IterationDirection::Backwards)
+    }
+
+    /// Move the cursor to the next row. Returns true if the cursor moved to the next row, false if the cursor is at the end of the table.
+    fn next(&mut self) -> IOResultOr<()> {
+        self.step(IterationDirection::Forwards)
+    }
+
+    /// Move the cursor to the previous row. Returns true if the cursor moved, false if at the beginning.
+    fn prev(&mut self) -> IOResultOr<()> {
+        self.step(IterationDirection::Backwards)
+    }
+
+    fn rowid(&mut self) -> IOResultOr<Option<i64>> {
+        if self.get_null_flag() {
+            return Ok(IOResult::Done(None));
+        }
+        let rowid = match &self.current_pos {
+            CursorPosition::Loaded {
+                row_id,
+                in_btree: _,
+                ..
+            } => match &row_id.row_id {
+                RowKey::Int(id) => Some(*id),
+                RowKey::Record(sortable_key) => {
+                    // For index cursors, the rowid is stored in the last column of the index record
+                    let MvccCursorType::Index(index_info) = &self.mv_cursor_type else {
+                        panic!("RowKey::Record requires Index cursor type");
+                    };
+                    if index_info.has_rowid {
+                        match sortable_key.key.last_value() {
+                            Some(Ok(crate::types::ValueRef::Numeric(
+                                crate::numeric::Numeric::Integer(rowid),
+                            ))) => Some(rowid),
+                            _ => {
+                                crate::bail_parse_error!("Failed to parse rowid from index record")
+                            }
+                        }
+                    } else {
+                        crate::bail_parse_error!("Indexes without rowid are not supported in MVCC");
+                    }
+                }
+            },
+            CursorPosition::BeforeFirst => None,
+            CursorPosition::End => None,
+        };
+        Ok(IOResult::Done(rowid))
+    }
+
+    fn record(&mut self) -> IOResultOr<Option<&crate::types::ImmutableRecord>> {
+        self.current_row()
+    }
+
+    fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult> {
+        let record = ImmutableRecord::from_registers(registers, registers.len())?;
+        self.seek(SeekKey::IndexKey(record.as_record_ref()), op)
+    }
+
+    fn seek(&mut self, seek_key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
+        let range_end = self.pending_range_end.take();
+        if self.state.is_none() {
+            if self.range_end.is_some() || range_end.is_some() {
+                // The heads can be positioned for the old end. The shortcuts below for an
+                // equality seek keep the heads, so the next step must position them again.
+                self.heads_dir = None;
+            }
+            self.range_end = range_end;
+        }
+        self.seek_in_range(seek_key, op)
     }
 
     /// Insert a row into the table or index.
@@ -2253,6 +2507,10 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
 
     fn exists(&mut self, key: &Value) -> IOResultOr<bool> {
         if self.state.is_none() {
+            // A probe does not continue the scan of the end, and a step after it starts a
+            // new walk from the probed row.
+            self.range_end = None;
+            self.pending_range_end = None;
             self.reset_dual_peek();
             self.invalidate_record();
             self.set_null_flag(false);
@@ -2512,6 +2770,18 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     /// Returns true if this cursor operates in MVCC mode.
     fn is_mvcc(&self) -> bool {
         true
+    }
+
+    fn set_range_end_hint(&mut self, hint: Option<RangeEndHint<'_>>) -> Result<()> {
+        self.pending_range_end = match hint {
+            Some(hint) => Some(RangeEnd {
+                key: self.seek_row_key(&hint.key)?,
+                inclusive: hint.inclusive,
+                dir: hint.direction,
+            }),
+            None => None,
+        };
+        Ok(())
     }
 }
 
