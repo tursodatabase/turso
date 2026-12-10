@@ -462,6 +462,81 @@ theorem cacheFold_eq (pages : List Nat) (a : Nat) (l : List Nat) (s : Sys) :
     obtain ⟨c, h, e⟩ := ih (cacheFrame s (pages.getD j 0) (a + j))
     exact ⟨c, h, by rw [List.foldl_cons, e]; rfl⟩
 
+/-- A fold of `cacheFrame` leaves every field but the cache as it was. -/
+theorem cacheFold_proj {α : Type} (f : Sys → α) (hf : ∀ s c h, f { s with cache := c, cacheHw := h } = f s)
+    (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    f (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s) = f s := by
+  induction l generalizing s with
+  | nil => rfl
+  | cons j l ih => rw [List.foldl_cons, ih]; exact hf s _ _
+
+@[simp] theorem cacheFold_conns (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).conns = s.conns :=
+  cacheFold_proj Sys.conns (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_wal (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).wal = s.wal :=
+  cacheFold_proj Sys.wal (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_seq (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).seq = s.seq :=
+  cacheFold_proj Sys.seq (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_ops (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).ops = s.ops :=
+  cacheFold_proj Sys.ops (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_errPending (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).errPending = s.errPending :=
+  cacheFold_proj Sys.errPending (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_errs (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).errs = s.errs :=
+  cacheFold_proj Sys.errs (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_dbDur (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).dbDur = s.dbDur :=
+  cacheFold_proj Sys.dbDur (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_dbVol (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).dbVol = s.dbVol :=
+  cacheFold_proj Sys.dbVol (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_maxFrame (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).maxFrame = s.maxFrame :=
+  cacheFold_proj Sys.maxFrame (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_nbackfill (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).nbackfill = s.nbackfill :=
+  cacheFold_proj Sys.nbackfill (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_syncFailed (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).syncFailed = s.syncFailed :=
+  cacheFold_proj Sys.syncFailed (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_writer (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).writer = s.writer :=
+  cacheFold_proj Sys.writer (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_ckptLock (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).ckptLock = s.ckptLock :=
+  cacheFold_proj Sys.ckptLock (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_ckW (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).ckW = s.ckW :=
+  cacheFold_proj Sys.ckW (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_marks (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).marks = s.marks :=
+  cacheFold_proj Sys.marks (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_slotW (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).slotW = s.slotW :=
+  cacheFold_proj Sys.slotW (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_ckpts (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).ckpts = s.ckpts :=
+  cacheFold_proj Sys.ckpts (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_cur (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).cur = s.cur :=
+  cacheFold_proj Sys.cur (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_written (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).written = s.written :=
+  cacheFold_proj Sys.written (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_acked (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).acked = s.acked :=
+  cacheFold_proj Sys.acked (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_slotR (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).slotR = s.slotR :=
+  cacheFold_proj Sys.slotR (fun _ _ _ => rfl) pg a l s
+@[simp] theorem cacheFold_rdrs (pg : Nat → Nat) (a : Nat) (l : List Nat) (s : Sys) :
+    (l.foldl (fun s j => cacheFrame s (pg j) (a + j)) s).rdrs = s.rdrs :=
+  cacheFold_proj Sys.rdrs (fun _ _ _ => rfl) pg a l s
+
 @[simp] theorem rollbackCache_cache (s : Sys) (m : Nat) :
     (rollbackCache s m).cache = if s.cacheHw ≤ m then s.cache else s.cache.filter (·.2 ≤ m) := by
   unfold rollbackCache; split <;> simp_all

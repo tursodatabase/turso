@@ -43,7 +43,7 @@ theorem effect_rdrs (s : Sys) (i tx sp c e) : (effect s i tx sp c e).rdrs = s.rd
   split <;> (repeat' split) <;> first
     | rfl
     | (simp only [Sys.updConn]; done)
-    | (simp only [Sys.updConn, writeFrames_rdrs]; done)
+    | (simp only [Sys.updConn, writeFrames_rdrs, cacheFold_rdrs]; done)
     | (rename_i h; unfold submitSync at h; split at h <;> cases h; rfl)
 
 theorem coreStep_rdrs (o : Opts) (s : Sys) (i tx sp c) : (coreStep o s i tx sp c).2.rdrs = s.rdrs := by
@@ -303,7 +303,7 @@ theorem effect_db (s : Sys) (i tx sp c e) :
   split <;> (repeat' split) <;> first
     | rfl
     | (simp only [Sys.updConn]; done)
-    | (simp only [Sys.updConn, writeFrames_db]; done)
+    | (simp only [Sys.updConn, writeFrames_db, cacheFold_dbDur, cacheFold_dbVol]; done)
     | (rename_i h; unfold submitSync at h; split at h <;> cases h; rfl)
 
 theorem coreStep_db (o : Opts) (s : Sys) (i tx sp c) :

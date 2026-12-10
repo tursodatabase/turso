@@ -45,15 +45,14 @@ theorem step_deliverE {s : Sys} {tx : Tx} {c c' : CommitCore} (hc : complete c (
   step_of _ (by rw [hc]) h
 
 /-- When the only writer connection ends its job, every writer connection is idle. -/
-theorem idle_all (s : Sys) (hl : s.conns.length = 1) :
-    ∀ i < (s.updConn 0 fun k => { k with job := .idle, script := k.script.drop 1 }).conns.length,
-      ((s.updConn 0 fun k => { k with job := .idle, script := k.script.drop 1 }).conn i).job = .idle := by
+theorem idle_all (s : Sys) (f : Conn → Conn) (hf : ∀ k, (f k).job = .idle) (hl : s.conns.length = 1) :
+    ∀ i < (s.updConn 0 f).conns.length, ((s.updConn 0 f).conn i).job = .idle := by
   intro i hi
   have hi0 : i = 0 := by simp [Sys.updConn, setAt, hl] at hi; omega
   subst hi0
   rcases hc : s.conns with _ | ⟨c, _ | ⟨d, t⟩⟩ <;> rw [hc] at hl
   · simp at hl
-  · simp [Sys.updConn, Sys.conn, setAt, hc]
+  · simp [Sys.updConn, Sys.conn, setAt, hc, hf]
   · simp at hl
 
 theorem fsync_fail_reachable_holds : TursoProtocols.Props.FsyncFailReachable := by
@@ -75,7 +74,7 @@ theorem fsync_fail_reachable_holds : TursoProtocols.Props.FsyncFailReachable := 
     refine .head (step0 _ (e_c13 _ 0 tx1 r1 _) rfl) ?_
     exact .refl
   case p =>
-    refine ⟨rfl, ?_, rfl, idle_all _ rfl⟩
+    refine ⟨rfl, ?_, rfl, idle_all _ _ (fun _ => rfl) rfl⟩
     show [1] ≠ []
     exact List.cons_ne_nil _ _
 

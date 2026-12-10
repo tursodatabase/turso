@@ -36,9 +36,9 @@ local macro "ck_eval" : tactic => `(tactic| (
       add_1_1, add_2_1, add_3_1, add_4_1, add01]))
 
 /-- The checkpoint part after the commit of `tx1`. -/
-def J0 : CkSh := ⟨1#u64, 0, none, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0⟩
+def J0 : CkSh := ⟨1#u64, 0, none, false, false, restartMarks, List.replicate 5 false, List.replicate 5 0, [(0, 1)], 1⟩
 /-- The checkpoint part under the checkpoint guard. -/
-def J0L : CkSh := ⟨1#u64, 0, none, true, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, List.replicate 5 0⟩
+def J0L : CkSh := ⟨1#u64, 0, none, true, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, List.replicate 5 0, [(0, 1)], 1⟩
 def rr0 : wal_checkpoint.CkptResult :=
   { wal_max := 1#u64, total := 1#u64, backfilled := 1#u64, restart_held := false, guard_held := true }
 def pc0 (ph : wal_checkpoint.PagerCkptPhase) (r : Option wal_checkpoint.PagerCkptEffectResult) :
@@ -74,7 +74,7 @@ theorem q3 : PagerCkptCore.step_once pagerCkInst (pc0 .AwaitProof (some .Ok)) J0
     ok (none, pc0 .Finalize none, { J0L with nbackfill := 1 }) := by
   simp [pc0, cfgPP, rr0, J0L]; ck_eval
 /-- The checkpoint part after the checkpoint ends. -/
-def J1 : CkSh := ⟨1#u64, 1, none, false, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, List.replicate 5 0⟩
+def J1 : CkSh := ⟨1#u64, 1, none, false, false, [u32 0, u32 1, NU, NU, NU], List.replicate 5 false, List.replicate 5 0, [(0, 1)], 1⟩
 
 theorem q4 : ∃ c', PagerCkptCore.step_once pagerCkInst (pc0 .Finalize none) { J0L with nbackfill := 1 } =
     ok (some .Done, c', J1) := by

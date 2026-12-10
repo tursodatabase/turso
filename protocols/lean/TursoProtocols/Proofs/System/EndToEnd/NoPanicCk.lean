@@ -445,11 +445,11 @@ theorem flatMap_modify_perm {α β} (g : α → List β) (f : α → α) (a : β
 /-- `NP` after the step that writes the frames of `tx` and adds its id to
 `written`: the id leaves the pending ids of `i`. -/
 theorem NP_wrt {s T0 : Sys} {i a : Nat} {F : Conn → Conn} {tx : Tx} {sp' : Bool}
-    {c' : CommitCore} {b' : Bool} (hN : NP s) (hi : i < s.conns.length)
-    (hT : NP (setJ (T0.updConn i F) i tx sp' c' b')) (hc : T0.conns = s.conns)
-    (hw : T0.written = s.written)
+    {c' : CommitCore} {b' : Bool} {ca : List (Nat × Nat)} {ch : Nat} (hN : NP s) (hi : i < s.conns.length)
+    (hT : NP (setJ ({ T0 with cache := ca, cacheHw := ch }.updConn i F) i tx sp' c' b'))
+    (hc : T0.conns = s.conns) (hw : T0.written = s.written)
     (hp : pend (s.conn i) = a :: pend { F (s.conn i) with job := .core tx sp' c' b' }) :
-    NP (setJ ({ T0 with written := T0.written ++ [a] }.updConn i F) i tx sp' c' b') := by
+    NP (setJ ({ T0 with written := T0.written ++ [a], cache := ca, cacheHw := ch }.updConn i F) i tx sp' c' b') := by
   have hperm := flatMap_modify_perm pend (fun k => { F k with job := .core tx sp' c' b' }) a
     s.conns i hi (by rw [← conn_getElem hi]; exact hp)
   refine ⟨?_, hT.d2, hT.wres, hT.pres, hT.rd, hT.hd⟩
