@@ -456,10 +456,14 @@ fn default_rows_for_first_column_of_unique_key(
             selectivity
         })
         .product();
+    // The estimate is for one key. An IN on the first column gives one key
+    // for each IN value.
     Some(
-        (DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX * range_selectivity)
-            .min(*base_row_count)
-            .max(1.0),
+        (DEFAULT_ROWS_PER_FIRST_COLUMN_OF_INDEX
+            * range_selectivity
+            * in_seeks_per_search(usable_constraint_refs))
+        .min(*base_row_count)
+        .max(1.0),
     )
 }
 
