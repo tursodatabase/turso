@@ -192,3 +192,4 @@ rand_chacha = { workspace = true }
 env_logger = { workspace = true }
 test-log = { version = "0.2.17", features = ["trace"] }
 sorted-vec = "0.8.6"
+turso_parser = { workspace = true }

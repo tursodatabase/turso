@@ -79,3 +79,18 @@ expect {
     3|4
     4|4
 }
+
+# PostgreSQL fixes the column names of a view when it creates the view, so
+# the column of s keeps the name c after the rename.
+@setup data
+test rename-inner-column-read-by-a-view-with-lateral {
+    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
+    ALTER TABLE t2 RENAME COLUMN c TO m;
+    SELECT * FROM v1 ORDER BY 1, 2;
+}
+expect {
+    1|10
+    2|20
+    2|30
+    3|40
+}

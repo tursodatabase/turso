@@ -416,7 +416,6 @@ pub struct RenameTable<'a> {
     pub(crate) indexes: &'a [Arc<Index>],
     pub(crate) stored_old_name: &'a str,
     pub(crate) stored_new_name: &'a str,
-    pub temp_triggers: &'a [TempTriggerOfRenamedTable],
     pub statement: &'a str,
 }
 
@@ -434,13 +433,36 @@ impl<'a> RenameTable<'a> {
     }
 }
 
-/// A trigger of the temp database whose text names a renamed table, with
-/// its new text.
-#[derive(Debug, Clone)]
-pub struct TempTriggerOfRenamedTable {
-    pub name: String,
-    pub sql: String,
-    pub is_on_the_table: bool,
+/// When ALTER TABLE binds the views and the triggers again, as the `zWhen`
+/// of SQLite's renameTestSchema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SchemaTest {
+    /// Before DROP COLUMN changes the table.
+    BeforeDropColumn,
+    /// After DROP COLUMN loaded the schema again.
+    AfterDropColumn,
+    /// After a rename loaded the schema again.
+    AfterRename,
+}
+
+impl SchemaTest {
+    /// The words that SQLite puts after the name of the object in the error.
+    pub fn when(self) -> &'static str {
+        match self {
+            Self::BeforeDropColumn => "",
+            Self::AfterDropColumn => " after drop column",
+            Self::AfterRename => " after rename",
+        }
+    }
+
+    /// The error that SQLite's renameColumnParseError gives when the
+    /// `object_type` `name` does not bind at this test.
+    pub fn sqlite_error(self, object_type: &str, name: &str, error: LimboError) -> LimboError {
+        LimboError::ParseError(format!(
+            "error in {object_type} {name}{}: {error}",
+            self.when()
+        ))
+    }
 }
 
 /// A column that gets a new name.
@@ -452,25 +474,7 @@ pub struct RenameColumn<'a> {
     pub old_name: &'a str,
     pub written_old_name: &'a str,
     pub new_name: &'a ast::Name,
-    pub triggers: &'a [RewrittenTrigger],
-    pub views: &'a [RewrittenView],
     pub statement: &'a str,
-}
-
-/// A trigger whose text names a renamed column, with its new text.
-#[derive(Debug, Clone)]
-pub struct RewrittenTrigger {
-    pub namespace: NamespaceRef,
-    pub name: String,
-    pub sql: String,
-}
-
-/// A view whose text names a renamed column, with its new text.
-#[derive(Debug, Clone)]
-pub struct RewrittenView {
-    pub namespace: NamespaceRef,
-    pub name: String,
-    pub sql: String,
 }
 
 /// A column that gets a new definition, and with it possibly a new name.

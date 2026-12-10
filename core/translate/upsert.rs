@@ -181,54 +181,9 @@ pub fn resolve_upsert_target(
     // SQLite rejects explicit NULLS FIRST/LAST in conflict targets
     // (sqlite3UpsertAnalyzeTarget -> sqlite3HasExplicitNulls).
     crate::translate::index::reject_explicit_nulls(&target.targets)?;
-    let target_exprs = target
-        .targets
-        .iter()
-        .map(|t| t.expr.as_ref())
-        .chain(target.where_clause.as_deref());
-    let mut tables = TableReferences::new(
-        vec![JoinedTable {
-            op: Operation::default_scan_for(table),
-            table: table.clone(),
-            identifier: normalize_ident(
-                resolver.schema().ident_rules(),
-                alias.map_or(table.name(), |alias| alias.as_str()),
-            ),
-            has_alias: alias.is_some(),
-            internal_id: ast::TableInternalId::SELF_TABLE,
-            unmatched_right_rows_plan: None,
-            join_info: None,
-            col_used_mask: ColumnUsedMask::default(),
-            column_use_counts: Vec::new(),
-            expression_index_usages: Vec::new(),
-            namespace,
-            indexed: None,
-            plan_estimate: None,
-            row_filter: None,
-        }],
-        vec![],
-    );
-    // A subquery is bound only for its errors. No index key or index WHERE
-    // has one, so a target with a subquery matches no index.
-    let target_query = QueryBindContext::default();
-    let scope = BindScope {
-        query: Some(&target_query),
-        ..*scope
-    };
-    let mut bound = Vec::new();
-    for expr in target_exprs {
-        let mut expr = expr.clone();
-        bind_names_and_subqueries(
-            &mut expr,
-            Some(&mut tables),
-            &scope,
-            resolver,
-            program,
-            connection,
-        )?;
-        bound.push(expr);
-    }
-    let target_where = target.where_clause.is_some().then(|| bound.pop()).flatten();
+    let mut tables = upsert_target_tables(namespace, table, alias);
+    let (bound, target_where) =
+        bind_upsert_target(program, connection, resolver, scope, &mut tables, target)?;
 
     // Each target without its parentheses, and the collation it names.
     let targets = bound
@@ -297,53 +252,92 @@ pub fn resolve_upsert_target(
     bail_parse_error!("ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint");
 }
 
-/// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert
-/// with its pUpsertSrc.
-pub struct BoundDoUpdate {
-    /// The target, named by the INSERT's alias when it has one, and the
-    /// `excluded` row.
-    tables: TableReferences,
-    /// The `excluded` row in `tables`.
-    excluded: ast::TableInternalId,
-    /// The planned subqueries of the SET values and of the WHERE.
-    subqueries: Vec<NonFromClauseSubquery>,
-    /// The result columns of the RETURNING clause, as this arm emits them.
-    returning: Vec<ResultSetColumn>,
-    /// The planned subqueries of `returning`. They are not shared with the
-    /// insert path or with another arm, as the plan of a subquery owns its
-    /// cursors, registers and hash tables, and the code that builds a hash
-    /// table is emitted only with the first copy of a plan.
-    returning_subqueries: Vec<NonFromClauseSubquery>,
+/// The table that the conflict target of an upsert on `table` names, by
+/// `alias` when the INSERT has one.
+pub(crate) fn upsert_target_tables(
+    namespace: NamespaceRef,
+    table: &Table,
+    alias: Option<&ast::Name>,
+) -> TableReferences {
+    TableReferences::new(
+        vec![JoinedTable {
+            op: Operation::default_scan_for(table),
+            table: table.clone(),
+            identifier: normalize_ident(
+                table.ident_rules(),
+                alias.map_or(table.name(), |alias| alias.as_str()),
+            ),
+            has_alias: alias.is_some(),
+            internal_id: ast::TableInternalId::SELF_TABLE,
+            unmatched_right_rows_plan: None,
+            join_info: None,
+            col_used_mask: ColumnUsedMask::default(),
+            column_use_counts: Vec::new(),
+            expression_index_usages: Vec::new(),
+            namespace,
+            indexed: None,
+            plan_estimate: None,
+            row_filter: None,
+        }],
+        vec![],
+    )
 }
 
-/// Binds the SET values and the WHERE of a DO UPDATE arm in one frame: the
-/// target of `insert_tables`, named by `table_alias` when the INSERT has one,
-/// and the `excluded` row. `excluded` is an outer query reference at depth 0,
-/// so an unqualified name looks in it too, but only after the target, which
-/// has the same columns. So, as in SQLite's resolve.c lookupName
-/// (NC_UUpsert), only a qualified name reads `excluded`, and an INSERT alias
-/// named `excluded` hides it. `scope` is the root scope of the INSERT.
-///
-/// Then plans `returning`, the RETURNING clause as written, for this arm
-/// against `insert_tables`. SQLite codes the RETURNING clause again at each
-/// place that writes a row (trigger.c codeReturningTrigger, which
-/// sqlite3Update calls for each DO UPDATE arm), with new cursors each time.
-#[expect(clippy::too_many_arguments)]
-pub fn bind_do_update(
+/// Binds the conflict target `target` and its WHERE to `tables`, the table
+/// of [upsert_target_tables]. Gives the bound targets and the bound WHERE.
+pub(crate) fn bind_upsert_target(
     program: &mut ProgramBuilder,
-    resolver: &Resolver,
     connection: &Arc<Connection>,
-    insert_tables: &mut TableReferences,
-    table_alias: Option<&str>,
+    resolver: &Resolver,
     scope: &BindScope,
-    sets: &mut [ast::Set],
-    where_clause: Option<&mut ast::Expr>,
-    mut returning: Vec<ast::ResultColumn>,
-) -> crate::Result<BoundDoUpdate> {
+    tables: &mut TableReferences,
+    target: &ast::UpsertIndex,
+) -> crate::Result<(Vec<ast::Expr>, Option<ast::Expr>)> {
+    let target_exprs = target
+        .targets
+        .iter()
+        .map(|t| t.expr.as_ref())
+        .chain(target.where_clause.as_deref());
+    // A subquery is bound only for its errors. No index key or index WHERE
+    // has one, so a target with a subquery matches no index.
+    let target_query = QueryBindContext::default();
+    let scope = BindScope {
+        query: Some(&target_query),
+        ..*scope
+    };
+    let mut bound = Vec::new();
+    for expr in target_exprs {
+        let mut expr = expr.clone();
+        bind_names_and_subqueries(
+            &mut expr,
+            Some(tables),
+            &scope,
+            resolver,
+            program,
+            connection,
+        )?;
+        bound.push(expr);
+    }
+    let target_where = target.where_clause.is_some().then(|| bound.pop()).flatten();
+    Ok((bound, target_where))
+}
+
+/// The tables of a DO UPDATE arm: the target of `insert_tables`, named by
+/// `table_alias` when the INSERT has one, and the `excluded` row, whose id
+/// it gives too. `excluded` is an outer query reference at depth 0, so an
+/// unqualified name looks in it too, but only after the target, which has
+/// the same columns. So, as in SQLite's resolve.c lookupName (NC_UUpsert),
+/// only a qualified name reads `excluded`, and an INSERT alias named
+/// `excluded` hides it.
+pub(crate) fn do_update_tables(
+    program: &mut ProgramBuilder,
+    insert_tables: &TableReferences,
+    table_alias: Option<&str>,
+) -> (TableReferences, ast::TableInternalId) {
     let mut tables = insert_tables.clone();
     let target = &mut tables.joined_tables_mut()[0];
     if let Some(alias) = table_alias {
-        target.identifier = normalize_ident(resolver.schema().ident_rules(), alias);
+        target.identifier = normalize_ident(insert_tables.ident_rules(), alias);
         target.has_alias = true;
     }
     let namespace = target.namespace;
@@ -376,14 +370,67 @@ pub fn bind_do_update(
         outer_join_may_null_extend: false,
         scope_depth: 0,
     });
+    (tables, excluded)
+}
+
+/// The scope of the SET values of a DO UPDATE arm whose `excluded` row is
+/// the only table of `pseudo_tables`. `scope` is the root scope of the
+/// INSERT.
+pub(crate) fn do_update_set_scope<'a>(
+    scope: &BindScope<'a>,
+    query: &'a QueryBindContext,
+    pseudo_tables: &'a [ast::TableInternalId],
+) -> BindScope<'a> {
+    BindScope {
+        clause: SubqueryOrigin::DmlSet,
+        query: Some(query),
+        pseudo_tables,
+        ..*scope
+    }
+}
+
+/// A DO UPDATE arm whose SET values and WHERE are bound, as SQLite's Upsert
+/// with its pUpsertSrc.
+pub struct BoundDoUpdate {
+    /// The target, named by the INSERT's alias when it has one, and the
+    /// `excluded` row.
+    tables: TableReferences,
+    /// The `excluded` row in `tables`.
+    excluded: ast::TableInternalId,
+    /// The planned subqueries of the SET values and of the WHERE.
+    subqueries: Vec<NonFromClauseSubquery>,
+    /// The result columns of the RETURNING clause, as this arm emits them.
+    returning: Vec<ResultSetColumn>,
+    /// The planned subqueries of `returning`. They are not shared with the
+    /// insert path or with another arm, as the plan of a subquery owns its
+    /// cursors, registers and hash tables, and the code that builds a hash
+    /// table is emitted only with the first copy of a plan.
+    returning_subqueries: Vec<NonFromClauseSubquery>,
+}
+
+/// Binds the SET values and the WHERE of a DO UPDATE arm in one frame, the
+/// tables of [do_update_tables]. `scope` is the root scope of the INSERT.
+///
+/// Then plans `returning`, the RETURNING clause as written, for this arm
+/// against `insert_tables`. SQLite codes the RETURNING clause again at each
+/// place that writes a row (trigger.c codeReturningTrigger, which
+/// sqlite3Update calls for each DO UPDATE arm), with new cursors each time.
+#[expect(clippy::too_many_arguments)]
+pub fn bind_do_update(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+    insert_tables: &mut TableReferences,
+    table_alias: Option<&str>,
+    scope: &BindScope,
+    sets: &mut [ast::Set],
+    where_clause: Option<&mut ast::Expr>,
+    mut returning: Vec<ast::ResultColumn>,
+) -> crate::Result<BoundDoUpdate> {
+    let (mut tables, excluded) = do_update_tables(program, insert_tables, table_alias);
     let pseudo_tables = [excluded];
     let query = QueryBindContext::default();
-    let set_scope = BindScope {
-        clause: SubqueryOrigin::DmlSet,
-        query: Some(&query),
-        pseudo_tables: &pseudo_tables,
-        ..*scope
-    };
+    let set_scope = do_update_set_scope(scope, &query, &pseudo_tables);
     let mut subqueries = vec![];
     for set in sets.iter_mut() {
         bind_set_expr(&mut set.expr, &mut |expr| {

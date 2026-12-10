@@ -1,0 +1,118 @@
+@database :memory:
+
+# DROP COLUMN binds each view and trigger before it changes the table and
+# again after, as SQLite's sqlite3AlterDropColumn does with
+# renameTestSchema. An object that does not bind stops the drop.
+
+test drop-column-read-by-a-trigger-fails {
+    CREATE TABLE t (a, b);
+    CREATE TABLE s (x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN SELECT a FROM t; END;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in trigger tr after drop column: no such column: a
+}
+
+# The subquery hides the column from the outer query, but the trigger still
+# does not bind after the drop.
+test drop-column-read-through-a-subquery-of-a-trigger-fails {
+    CREATE TABLE t (a, b);
+    CREATE TABLE s (x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN SELECT * FROM (SELECT a FROM t); END;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in trigger tr after drop column: no such column: a
+}
+
+test drop-column-read-by-a-temp-trigger-fails {
+    CREATE TABLE t (a, b);
+    CREATE TRIGGER temp.tr AFTER INSERT ON main.t BEGIN SELECT new.b; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger tr after drop column: no such column: new\.b
+}
+
+test drop-column-keeps-a-temp-trigger-that-does-not-read-it {
+    CREATE TABLE t (a, b);
+    CREATE TRIGGER temp.tr AFTER INSERT ON main.t BEGIN SELECT new.a; END;
+    ALTER TABLE t DROP COLUMN b;
+    SELECT sql FROM temp.sqlite_schema;
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON main.t BEGIN SELECT new.a; END
+}
+
+# A trigger that does not bind before the drop stops it, though it does not
+# read the table.
+test drop-column-fails-on-a-trigger-that-is-already-broken {
+    CREATE TABLE t (a, b);
+    CREATE TABLE s (x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN SELECT nope FROM t; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in trigger tr: no such column: nope
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test drop-column-read-by-a-view-fails {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v AS SELECT a FROM t;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in view v after drop column: no such column: a
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test drop-column-read-by-a-temp-view-fails {
+    CREATE TABLE t (a, b);
+    CREATE TEMP VIEW v AS SELECT a FROM main.t;
+    ALTER TABLE t DROP COLUMN a;
+}
+expect error {
+    error in view v after drop column: no such column: a
+}
+
+# The views and the triggers are tested in the order of their rows. The row
+# of the view comes first.
+@skip-if mvcc "views not supported in MVCC mode"
+test drop-column-names-a-view-before-a-trigger {
+    CREATE TABLE t (a, b);
+    CREATE VIEW v1 AS SELECT b FROM t;
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN SELECT new.b; END;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    error in view v1 after drop column: no such column: b
+}
+
+# `value` is a column of the table-valued function json_each.
+test drop-column-keeps-a-trigger-that-reads-json-each {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b, c, d);
+    CREATE TRIGGER tr0 AFTER INSERT ON t BEGIN SELECT (SELECT value FROM json_each (new.b)); END;
+    ALTER TABLE t DROP COLUMN d;
+    SELECT sql FROM sqlite_schema WHERE type = 'table';
+}
+expect {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b, c)
+}
+
+# `cte_0.missing` names a column of the CTE, which has no such column, and
+# not a column of the table of the same name.
+test drop-column-fails-on-a-trigger-that-reads-a-missing-cte-column {
+    CREATE TABLE a (x);
+    CREATE TABLE b (y);
+    CREATE TABLE c (z, keep);
+    CREATE TABLE cte_0 (missing);
+    CREATE TRIGGER trg AFTER INSERT ON a BEGIN
+        INSERT INTO b WITH cte_0 AS (SELECT 1 AS y) SELECT cte_0.missing FROM cte_0;
+    END;
+    ALTER TABLE c DROP COLUMN z;
+}
+expect error {
+    error in trigger trg: no such column: cte_0\.missing
+}

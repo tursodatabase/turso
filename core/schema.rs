@@ -10081,6 +10081,32 @@ mod tests {
             }
         }
 
+        fn parse_internal_for_rename(&self, sql: &str) -> Result<Option<Cmd>> {
+            DialectThatCannotParse.parse_internal_for_rename(sql)
+        }
+
+        fn rename_keeps_view_column_names(&self) -> bool {
+            DialectThatCannotParse.rename_keeps_view_column_names()
+        }
+
+        fn schema_object_broken_by_alter(
+            &self,
+            object_type: &str,
+            name: &str,
+            test: crate::dialect::SchemaTest,
+            error: crate::LimboError,
+        ) -> crate::LimboError {
+            DialectThatCannotParse.schema_object_broken_by_alter(object_type, name, test, error)
+        }
+
+        fn table_sql_as_sqlite(&self, sql: &str) -> crate::Result<String> {
+            DialectThatCannotParse.table_sql_as_sqlite(sql)
+        }
+
+        fn binds_frame_offsets(&self) -> bool {
+            DialectThatCannotParse.binds_frame_offsets()
+        }
+
         fn parse_internal_column_definition(&self, sql: &str) -> Result<ColumnDefinition> {
             DialectThatCannotParse.parse_internal_column_definition(sql)
         }

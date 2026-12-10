@@ -32,15 +32,16 @@ use turso_core::{
     DialectTyping, Func, IOResult, LimboError, NamespaceId, NamespaceRef, OpenOptions, Register,
     Result, ScalarFunc, Statement, Value, WalkControl, MAIN_DB_ID,
 };
-use turso_core::{Dependent, DependentObject};
+use turso_core::{Dependent, DependentObject, SchemaTest};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
 use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
-    SQLSTATE_INVALID_FOREIGN_KEY, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_FEATURE_NOT_SUPPORTED,
+    SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_FOREIGN_KEY,
+    SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 
 use crate::error::{not_supported, sql_parse_error, sqlstate_error};
@@ -163,6 +164,72 @@ impl Dialect for PostgresDialect {
     #[cfg(not(feature = "test_assign"))]
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
+    }
+
+    fn parse_internal_for_rename(&self, sql: &str) -> Result<Option<turso_core::ast::Cmd>> {
+        let mut cmd = turso_parser::parser::Parser::new_for_rename(sql.as_bytes()).next_cmd()?;
+        // As in parse_internal, a name in backquotes is a role keyword.
+        if let Some(turso_core::ast::Cmd::Stmt(stmt)) = &mut cmd {
+            crate::role_keywords::restore_in_stmt(stmt)?;
+        }
+        Ok(cmd)
+    }
+
+    fn rename_keeps_view_column_names(&self) -> bool {
+        // FIXME(pg-catalog): PostgreSQL stores a view as a query tree with the
+        // result column names fixed at CREATE VIEW. After a rename,
+        // pg_get_viewdef shows `SELECT m AS c`. A stored query tree would
+        // replace the `AS c` that the rename adds to the view text.
+        true
+    }
+
+    fn schema_object_broken_by_alter(
+        &self,
+        object_type: &str,
+        name: &str,
+        test: SchemaTest,
+        error: LimboError,
+    ) -> LimboError {
+        match test {
+            // FIXME(pg-catalog): PostgreSQL binds a view when it creates it
+            // and stores the bound query, so a rename never breaks a view
+            // there: after RENAME COLUMN a TO z, pg_get_viewdef of
+            // `SELECT * FROM t` is `SELECT z AS a, b FROM t`, and a view that
+            // reads `a` from it still works. Turso binds the text of each view
+            // and trigger again after the rename, so the rename fails where
+            // PostgreSQL succeeds. To bind the object at CREATE and store the
+            // bound object would replace this error.
+            SchemaTest::AfterRename => sqlstate_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!(
+                    "a rename that changes what {object_type} \"{name}\" reads is not supported"
+                ),
+                Some(error.to_string()),
+            ),
+            // FIXME(pg-catalog): PostgreSQL refuses DROP COLUMN when pg_depend
+            // has an object that depends on the column. Here an object depends
+            // on the column when it does not bind after the drop. To record
+            // the dependencies in pg_depend would replace this rule.
+            SchemaTest::AfterDropColumn => sqlstate_error(
+                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!("cannot drop the column because {object_type} \"{name}\" depends on it"),
+                Some(error.to_string()),
+            ),
+            // The object did not bind before the change, which PostgreSQL
+            // cannot store.
+            SchemaTest::BeforeDropColumn => test.sqlite_error(object_type, name, error),
+        }
+    }
+
+    fn table_sql_as_sqlite(&self, sql: &str) -> Result<String> {
+        // FIXME(pg-catalog): PostgreSQL keeps CHECK constraints and defaults
+        // as expression trees in pg_constraint and pg_attrdef, so a rename
+        // changes no text. The row keeps the PostgreSQL text, which has no
+        // name positions, so a rename edits the SQLite text of the table.
+        if decode_stored_pg_schema_sql(sql).is_none() {
+            return Ok(sql.to_string());
+        }
+        self.format_rewritten_table_sql(&self.parse_table_sql_ast(sql)?)
     }
 
     fn parse_internal_column_definition(
@@ -545,6 +612,10 @@ impl Dialect for PostgresDialect {
     }
 
     fn sort_term_allows_aggregate(&self) -> bool {
+        true
+    }
+
+    fn binds_frame_offsets(&self) -> bool {
         true
     }
 

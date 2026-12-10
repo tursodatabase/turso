@@ -85,7 +85,7 @@ impl TriggerContext {
 
 /// The NEW or OLD row of a trigger.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum TriggerRow {
+pub(crate) enum TriggerRow {
     New,
     Old,
 }
@@ -102,6 +102,14 @@ impl TriggerRow {
         }
     }
 
+    /// The qualifier of the row, as an error message writes it.
+    fn qualifier(self) -> &'static str {
+        match self {
+            Self::New => "new",
+            Self::Old => "old",
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::New => "NEW",
@@ -109,8 +117,16 @@ impl TriggerRow {
         }
     }
 
+    /// Whether a trigger on `event` has this row.
+    pub(crate) fn exists_for(self, event: &TriggerEvent) -> bool {
+        match self {
+            Self::New => !matches!(event, TriggerEvent::Delete),
+            Self::Old => !matches!(event, TriggerEvent::Insert),
+        }
+    }
+
     /// The error for a reference to this row in a trigger that does not have it.
-    fn not_available_error(self) -> crate::LimboError {
+    pub(crate) fn not_available_error(self) -> crate::LimboError {
         crate::LimboError::ParseError(
             match self {
                 Self::New => "NEW references are only valid in INSERT and UPDATE triggers",
@@ -119,6 +135,59 @@ impl TriggerRow {
             .to_string(),
         )
     }
+}
+
+/// What the `x` of a `NEW.x` or `OLD.x` names in the table of the trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TriggerRowColumn {
+    /// The column with this index.
+    Column(usize),
+    /// The rowid, by one of its names, of a table that has a rowid.
+    RowId,
+    /// No column of the table and no name of the rowid.
+    Missing,
+}
+
+/// The row and the column that `expr` names when it is `NEW.x` or `OLD.x`,
+/// with or without a database name before it, and the name token of `x`.
+/// None for every other expression.
+pub(crate) fn trigger_row_name<'e>(
+    expr: &'e Expr,
+    table: &BTreeTable,
+) -> Option<(TriggerRow, TriggerRowColumn, &'e ast::Name)> {
+    let (Expr::Qualified(qualifier, column) | Expr::DoublyQualified(_, qualifier, column)) = expr
+    else {
+        return None;
+    };
+    let rules = table.name.rules();
+    let row = TriggerRow::from_qualifier(&normalize_ident(rules, qualifier.as_str()))?;
+    let name = normalize_ident(rules, column.as_str());
+    let resolved = match table.get_column(&name) {
+        Some((index, _)) => TriggerRowColumn::Column(index),
+        // A WITHOUT ROWID table has no rowid, so SQLite finds no column.
+        None if table.has_rowid
+            && ROWID_STRS
+                .iter()
+                .any(|s| crate::schema::ident::same(rules, s, &name)) =>
+        {
+            TriggerRowColumn::RowId
+        }
+        None => TriggerRowColumn::Missing,
+    };
+    Some((row, resolved, column))
+}
+
+/// The function that gives the expression in place of a `NEW.x` or `OLD.x`
+/// of a trigger body, or None to keep the name.
+pub(crate) type ReplaceTriggerRowName<'f> =
+    dyn FnMut(TriggerRow, TriggerRowColumn, &ast::Name) -> Result<Option<Expr>> + 'f;
+
+/// Replaces each `NEW.x` and `OLD.x` of a trigger body, also in its
+/// subqueries, with what `replace` gives.
+pub(crate) struct TriggerRowNames<'t, 'f> {
+    /// The table of the trigger.
+    pub(crate) table: &'t BTreeTable,
+    pub(crate) replace: &'f mut ReplaceTriggerRowName<'f>,
 }
 
 /// The parameters of one NEW or OLD row.
@@ -198,7 +267,7 @@ struct TriggerSubprogramContext<'a> {
 /// The parameter that stands for NEW.x or OLD.x. It carries the custom type
 /// and the collation of column x, and marks the rowid and its INTEGER PRIMARY
 /// KEY alias, which have INTEGER affinity as in SQLite. None for the rowid.
-fn parameter_from_index(
+pub(crate) fn parameter_from_index(
     index: NonZero<usize>,
     column: Option<(&Column, Option<&ast::Type>)>,
 ) -> Expr {
@@ -220,236 +289,225 @@ fn parameter_from_index(
     }
 }
 
-/// Rewrite NEW and OLD references in trigger expressions to use parameters
-fn rewrite_trigger_expr_for_subprogram(
-    expr: &mut ast::Expr,
-    ctx: &TriggerSubprogramContext,
-) -> Result<()> {
-    walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
-        rewrite_trigger_expr_single_for_subprogram(e, ctx)?;
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(())
-}
-
-/// Rewrite NEW/OLD references in all expressions within an Upsert clause for subprogram
-fn rewrite_upsert_exprs_for_subprogram(
-    upsert: &mut Option<Box<ast::Upsert>>,
-    ctx: &TriggerSubprogramContext,
-) -> Result<()> {
-    let mut current = upsert.as_mut();
-    while let Some(u) = current {
-        if let ast::UpsertDo::Set {
-            ref mut sets,
-            ref mut where_clause,
-        } = u.do_clause
-        {
-            for set in sets.iter_mut() {
-                rewrite_trigger_expr_for_subprogram(&mut set.expr, ctx)?;
-            }
-            if let Some(ref mut wc) = where_clause {
-                rewrite_trigger_expr_for_subprogram(wc, ctx)?;
-            }
-        }
-        if let Some(ref mut idx) = u.index {
-            if let Some(ref mut wc) = idx.where_clause {
-                rewrite_trigger_expr_for_subprogram(wc, ctx)?;
-            }
-        }
-        current = u.next.as_mut();
+impl TriggerRowNames<'_, '_> {
+    /// Replaces the names in `expr`.
+    pub(crate) fn expr(&mut self, expr: &mut ast::Expr) -> Result<()> {
+        walk_expr_mut(expr, &mut |e: &mut ast::Expr| -> Result<WalkControl> {
+            self.node(e)?;
+            Ok(WalkControl::Continue)
+        })?;
+        Ok(())
     }
-    Ok(())
-}
 
-/// Convert TriggerCmd to Stmt, rewriting NEW/OLD to parameters (for subprogram compilation)
-///
-/// It returns the statement in a [Box] and it is not inlined, so that the frames
-/// on the recursive path of nested programs keep only the [Box] (see
-/// [crate::translate::translate_inner]).
-#[turso_macros::trace_stack(detail = trigger_command_kind(cmd))]
-#[inline(never)]
-fn trigger_cmd_to_stmt_for_subprogram(
-    cmd: &ast::TriggerCmd,
-    subprogram_ctx: &TriggerSubprogramContext,
-) -> Result<Box<ast::Stmt>> {
-    use ast::{InsertBody, QualifiedName};
-
-    match cmd {
-        ast::TriggerCmd::Insert {
-            or_conflict,
-            tbl_name,
-            col_names,
-            select,
-            upsert,
-            returning,
-        } => {
-            // Rewrite NEW/OLD references in the SELECT
-            let mut select_clone = select.clone();
-            rewrite_expressions_in_select_for_subprogram(&mut select_clone, subprogram_ctx)?;
-
-            // Rewrite NEW/OLD references in the UPSERT clause (if present)
-            let mut upsert_clone = upsert.clone();
-            rewrite_upsert_exprs_for_subprogram(&mut upsert_clone, subprogram_ctx)?;
-
-            let body = InsertBody::Select(select_clone, upsert_clone);
-            // If override_conflict is set (e.g., in UPSERT DO UPDATE context),
-            // use it instead of the command's or_conflict to ensure errors propagate.
-            let effective_or_conflict = subprogram_ctx.override_conflict.or(*or_conflict);
-            Ok(Box::new(ast::Stmt::Insert {
-                overriding_system_value: false,
-                with: None,
-                or_conflict: effective_or_conflict,
-                tbl_name: QualifiedName {
-                    namespace: subprogram_ctx.db_name.clone(),
-                    name: tbl_name.clone(),
-                    alias: None,
-                },
-                columns: col_names.clone(),
-                body,
-                returning: returning.clone(),
-            }))
+    /// Replaces the names in the expressions of an Upsert clause.
+    fn upsert(&mut self, upsert: &mut Option<Box<ast::Upsert>>) -> Result<()> {
+        let mut current = upsert.as_mut();
+        while let Some(u) = current {
+            if let ast::UpsertDo::Set {
+                ref mut sets,
+                ref mut where_clause,
+            } = u.do_clause
+            {
+                for set in sets.iter_mut() {
+                    self.expr(&mut set.expr)?;
+                }
+                if let Some(ref mut wc) = where_clause {
+                    self.expr(wc)?;
+                }
+            }
+            if let Some(ref mut idx) = u.index {
+                if let Some(ref mut wc) = idx.where_clause {
+                    self.expr(wc)?;
+                }
+            }
+            current = u.next.as_mut();
         }
-        ast::TriggerCmd::Update {
-            or_conflict,
-            tbl_name,
-            sets,
-            from,
-            where_clause,
-        } => {
-            // Rewrite NEW/OLD references anywhere an UPDATE trigger body can
-            // legally read them: SET, FROM-derived sources, and WHERE.
-            let mut sets_clone = sets.clone();
-            for set in &mut sets_clone {
-                rewrite_trigger_expr_for_subprogram(&mut set.expr, subprogram_ctx)?;
-            }
+        Ok(())
+    }
 
-            let mut from_clone = from.clone();
-            if let Some(ref mut from_clause) = from_clone {
-                rewrite_from_clause_expressions(from_clause, &mut |e: &mut ast::Expr| {
-                    rewrite_trigger_expr_single_for_subprogram(e, subprogram_ctx)
-                })?;
-            }
+    /// Replaces the names in every expression of a SELECT.
+    fn select(&mut self, select: &mut ast::Select) -> Result<()> {
+        rewrite_select_expressions(select, &mut |e: &mut ast::Expr| self.node(e))
+    }
 
-            let mut where_clause_clone = where_clause.clone();
-            if let Some(ref mut where_expr) = where_clause_clone {
-                rewrite_trigger_expr_for_subprogram(where_expr, subprogram_ctx)?;
+    /// Replaces `e` when it is a name of the row, and the names in the
+    /// subquery of `e`. [walk_expr_mut] gives the other subexpressions.
+    fn node(&mut self, e: &mut ast::Expr) -> Result<()> {
+        match e {
+            Expr::Exists(select) | Expr::Subquery(select) => self.select(select),
+            Expr::InSelect {
+                rhs,
+                lhs: _lhs,
+                not: _not,
+            } => self.select(rhs),
+            _ => {
+                let Some((row, column, name)) = trigger_row_name(e, self.table) else {
+                    return Ok(());
+                };
+                if let Some(replacement) = (self.replace)(row, column, name)? {
+                    *e = replacement;
+                }
+                Ok(())
             }
-
-            // If override_conflict is set (e.g., in UPSERT DO UPDATE context),
-            // use it instead of the command's or_conflict to ensure errors propagate.
-            let effective_or_conflict = subprogram_ctx.override_conflict.or(*or_conflict);
-            Ok(Box::new(ast::Stmt::Update(ast::Update {
-                with: None,
-                or_conflict: effective_or_conflict,
-                tbl_name: QualifiedName {
-                    namespace: subprogram_ctx.db_name.clone(),
-                    name: tbl_name.clone(),
-                    alias: None,
-                },
-                indexed: None,
-                sets: sets_clone,
-                from: from_clone,
-                where_clause: where_clause_clone,
-                returning: vec![],
-            })))
-        }
-        ast::TriggerCmd::Delete {
-            tbl_name,
-            where_clause,
-        } => {
-            // Rewrite NEW/OLD references in WHERE clause
-            let mut where_clause_clone = where_clause.clone();
-            if let Some(ref mut where_expr) = where_clause_clone {
-                rewrite_trigger_expr_for_subprogram(where_expr, subprogram_ctx)?;
-            }
-
-            Ok(Box::new(ast::Stmt::Delete {
-                tbl_name: QualifiedName {
-                    namespace: subprogram_ctx.db_name.clone(),
-                    name: tbl_name.clone(),
-                    alias: None,
-                },
-                where_clause: where_clause_clone,
-                returning: vec![],
-                indexed: None,
-                with: None,
-                truncate: false,
-            }))
-        }
-        ast::TriggerCmd::Select(select) => {
-            // Rewrite NEW/OLD references in the SELECT
-            let mut select_clone = select.clone();
-            rewrite_expressions_in_select_for_subprogram(&mut select_clone, subprogram_ctx)?;
-            Ok(Box::new(ast::Stmt::Select(select_clone)))
         }
     }
+
+    /// The statement that runs `cmd`, with its names replaced. A non-main
+    /// trigger qualifies the target table with `db_name`, and
+    /// `override_conflict` replaces the OR clause of an INSERT or UPDATE.
+    ///
+    /// It returns the statement in a [Box] and it is not inlined, so that the
+    /// frames on the recursive path of nested programs keep only the [Box]
+    /// (see [crate::translate::translate_inner]).
+    #[turso_macros::trace_stack(detail = trigger_command_kind(cmd))]
+    #[inline(never)]
+    pub(crate) fn command_to_stmt(
+        &mut self,
+        cmd: &ast::TriggerCmd,
+        override_conflict: Option<ast::ResolveType>,
+        db_name: Option<&ast::Name>,
+    ) -> Result<Box<ast::Stmt>> {
+        use ast::{InsertBody, QualifiedName};
+        let target = |tbl_name: &ast::Name| QualifiedName {
+            namespace: db_name.cloned(),
+            name: tbl_name.clone(),
+            alias: None,
+        };
+
+        match cmd {
+            ast::TriggerCmd::Insert {
+                or_conflict,
+                tbl_name,
+                col_names,
+                select,
+                upsert,
+                returning,
+            } => {
+                let mut select_clone = select.clone();
+                self.select(&mut select_clone)?;
+                let mut upsert_clone = upsert.clone();
+                self.upsert(&mut upsert_clone)?;
+                // In UPSERT DO UPDATE context, the override makes errors propagate.
+                Ok(Box::new(ast::Stmt::Insert {
+                    overriding_system_value: false,
+                    with: None,
+                    or_conflict: override_conflict.or(*or_conflict),
+                    tbl_name: target(tbl_name),
+                    columns: col_names.clone(),
+                    body: InsertBody::Select(select_clone, upsert_clone),
+                    returning: returning.clone(),
+                }))
+            }
+            ast::TriggerCmd::Update {
+                or_conflict,
+                tbl_name,
+                sets,
+                from,
+                where_clause,
+            } => {
+                // An UPDATE trigger body can read NEW and OLD in SET, in the
+                // sources of FROM and in WHERE.
+                let mut sets_clone = sets.clone();
+                for set in &mut sets_clone {
+                    self.expr(&mut set.expr)?;
+                }
+                let mut from_clone = from.clone();
+                if let Some(ref mut from_clause) = from_clone {
+                    rewrite_from_clause_expressions(from_clause, &mut |e: &mut ast::Expr| {
+                        self.node(e)
+                    })?;
+                }
+                let mut where_clause_clone = where_clause.clone();
+                if let Some(ref mut where_expr) = where_clause_clone {
+                    self.expr(where_expr)?;
+                }
+                Ok(Box::new(ast::Stmt::Update(ast::Update {
+                    with: None,
+                    or_conflict: override_conflict.or(*or_conflict),
+                    tbl_name: target(tbl_name),
+                    indexed: None,
+                    sets: sets_clone,
+                    from: from_clone,
+                    where_clause: where_clause_clone,
+                    returning: vec![],
+                })))
+            }
+            ast::TriggerCmd::Delete {
+                tbl_name,
+                where_clause,
+            } => {
+                let mut where_clause_clone = where_clause.clone();
+                if let Some(ref mut where_expr) = where_clause_clone {
+                    self.expr(where_expr)?;
+                }
+                Ok(Box::new(ast::Stmt::Delete {
+                    tbl_name: target(tbl_name),
+                    where_clause: where_clause_clone,
+                    returning: vec![],
+                    indexed: None,
+                    with: None,
+                    truncate: false,
+                }))
+            }
+            ast::TriggerCmd::Select(select) => {
+                let mut select_clone = select.clone();
+                self.select(&mut select_clone)?;
+                Ok(Box::new(ast::Stmt::Select(select_clone)))
+            }
+        }
+    }
 }
 
-/// Rewrite NEW/OLD references in all expressions within a SELECT statement for subprogram
-fn rewrite_expressions_in_select_for_subprogram(
-    select: &mut ast::Select,
-    ctx: &TriggerSubprogramContext,
-) -> Result<()> {
-    rewrite_select_expressions(select, &mut |e: &mut ast::Expr| {
-        rewrite_trigger_expr_single_for_subprogram(e, ctx)
+impl TriggerSubprogramContext<'_> {
+    /// The parameter in place of `row.name` in the subprogram, where `name`
+    /// names `column`.
+    fn parameter(
+        &self,
+        row: TriggerRow,
+        column: TriggerRowColumn,
+        name: &ast::Name,
+    ) -> Result<Expr> {
+        let mut param_alloc = self.param_alloc.borrow_mut();
+        if !param_alloc.has_row(row) {
+            return Err(row.not_available_error());
+        }
+        trigger_row_parameter(
+            &self.table,
+            &self.column_types,
+            column,
+            name,
+            row,
+            |column| param_alloc.param(row, column),
+        )
+    }
+}
+
+/// The parameter that stands for `row.name` in a trigger on `table`, where
+/// `name` names `column`. `column_types` has the custom type of each column.
+/// `index` gives the index of the parameter of a column, or of the rowid for
+/// None.
+pub(crate) fn trigger_row_parameter(
+    table: &BTreeTable,
+    column_types: &[Option<Box<ast::Type>>],
+    column: TriggerRowColumn,
+    name: &ast::Name,
+    row: TriggerRow,
+    index: impl FnOnce(Option<usize>) -> NonZero<usize>,
+) -> Result<Expr> {
+    Ok(match column {
+        TriggerRowColumn::Column(idx) => {
+            let col_def = &table.columns()[idx];
+            // A rowid alias column reads the rowid parameter.
+            let column = (!col_def.is_rowid_alias()).then_some(idx);
+            parameter_from_index(index(column), Some((col_def, column_types[idx].as_deref())))
+        }
+        TriggerRowColumn::RowId => parameter_from_index(index(None), None),
+        TriggerRowColumn::Missing => bail_parse_error!(
+            "no such column: {}.{}",
+            row.qualifier(),
+            normalize_ident(table.name.rules(), name.as_str())
+        ),
     })
-}
-
-/// Rewrite a single NEW/OLD reference for subprogram (called from walk_expr_mut)
-fn rewrite_trigger_expr_single_for_subprogram(
-    e: &mut ast::Expr,
-    ctx: &TriggerSubprogramContext,
-) -> Result<()> {
-    match e {
-        Expr::Exists(select) | Expr::Subquery(select) => {
-            rewrite_expressions_in_select_for_subprogram(select, ctx)?;
-            return Ok(());
-        }
-        Expr::InSelect {
-            rhs,
-            lhs: _lhs,
-            not: _not,
-        } => {
-            rewrite_expressions_in_select_for_subprogram(rhs, ctx)?;
-            return Ok(());
-        }
-        Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-            let ns = normalize_ident(ctx.table.name.rules(), ns.as_str());
-            let col = normalize_ident(ctx.table.name.rules(), col.as_str());
-
-            if let Some(row) = TriggerRow::from_qualifier(&ns) {
-                let mut param_alloc = ctx.param_alloc.borrow_mut();
-                if !param_alloc.has_row(row) {
-                    return Err(row.not_available_error());
-                }
-                if let Some((idx, col_def)) = ctx.table.get_column(&col) {
-                    // A rowid alias column reads the rowid parameter.
-                    let column = (!col_def.is_rowid_alias()).then_some(idx);
-                    *e = parameter_from_index(
-                        param_alloc.param(row, column),
-                        Some((col_def, ctx.column_types[idx].as_deref())),
-                    );
-                    return Ok(());
-                }
-                if ROWID_STRS
-                    .iter()
-                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &col))
-                {
-                    *e = parameter_from_index(param_alloc.param(row, None), None);
-                    return Ok(());
-                }
-                bail_parse_error!("no such column: {}.{}", ns, col);
-            }
-
-            // If the namespace is neither NEW nor OLD, this can be a regular
-            // table-qualified reference inside the SELECT statement of the
-            // trigger subprogram. Leave it untouched so the normal SELECT
-            // binding/resolution phase can handle it.
-            return Ok(());
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 /// Execute trigger commands by compiling them as a subprogram and emitting Program instruction
@@ -571,7 +629,18 @@ fn execute_trigger_commands(
                 body_may_abort |= subprogram_builder.may_abort();
                 continue;
             }
-            let stmt = trigger_cmd_to_stmt_for_subprogram(command, &subprogram_ctx)?;
+            let mut replace = |row, column, name: &ast::Name| {
+                subprogram_ctx.parameter(row, column, name).map(Some)
+            };
+            let stmt = TriggerRowNames {
+                table: &subprogram_ctx.table,
+                replace: &mut replace,
+            }
+            .command_to_stmt(
+                command,
+                subprogram_ctx.override_conflict,
+                subprogram_ctx.db_name.as_ref(),
+            )?;
             // The translation of an INSERT, UPDATE or DELETE sets the flag from
             // its own analysis, or keeps this conservative value. A SELECT
             // does not set it: it may abort only through the function calls
@@ -709,7 +778,12 @@ fn emit_trigger_assignment(
         order_by: vec![],
         limit: None,
     };
-    rewrite_expressions_in_select_for_subprogram(&mut select, ctx)?;
+    let mut replace = |row, column, name: &ast::Name| ctx.parameter(row, column, name).map(Some);
+    TriggerRowNames {
+        table: &ctx.table,
+        replace: &mut replace,
+    }
+    .select(&mut select)?;
     // The statement converts the row that NEW reads to the column types
     // before the triggers run. PostgreSQL converts an assigned value at the
     // assignment, so NEW keeps values of the column types.
@@ -1217,6 +1291,30 @@ fn rewrite_trigger_expr_single_for_when_clause(
         register,
         custom_type: column_types[column].clone(),
     };
+    if let Some((row, column, name)) = trigger_row_name(expr, table) {
+        let Some(registers) = ctx.row_registers(row) else {
+            return Err(row.not_available_error());
+        };
+        let rowid_register = *registers
+            .last()
+            .expect("a trigger row has a rowid register");
+        *expr = match column {
+            // NEW of a rowid alias column reads the rowid register.
+            TriggerRowColumn::Column(idx)
+                if row == TriggerRow::New && table.columns()[idx].is_rowid_alias() =>
+            {
+                Expr::register(rowid_register)
+            }
+            TriggerRowColumn::Column(idx) => decoded_column(registers[idx], idx),
+            TriggerRowColumn::RowId => Expr::register(rowid_register),
+            TriggerRowColumn::Missing => bail_parse_error!(
+                "no such column in {}: {}",
+                row.name(),
+                normalize_ident(table.name.rules(), name.as_str())
+            ),
+        };
+        return Ok(());
+    }
     match expr {
         // Bare column references are not valid in trigger WHEN clauses.
         // Per SQLite docs, columns must be qualified with NEW or OLD.
@@ -1244,37 +1342,12 @@ fn rewrite_trigger_expr_single_for_when_clause(
             return Ok(());
         }
         Expr::Qualified(ns, col) | Expr::DoublyQualified(_, ns, col) => {
-            let ns = normalize_ident(ctx.table.name.rules(), ns.as_str());
-            let col = normalize_ident(ctx.table.name.rules(), col.as_str());
-
-            if let Some(row) = TriggerRow::from_qualifier(&ns) {
-                let Some(registers) = ctx.row_registers(row) else {
-                    return Err(row.not_available_error());
-                };
-                let rowid_register = *registers
-                    .last()
-                    .expect("a trigger row has a rowid register");
-                if let Some((idx, col_def)) = table.get_column(&col) {
-                    // NEW of a rowid alias column reads the rowid register.
-                    *expr = if row == TriggerRow::New && col_def.is_rowid_alias() {
-                        Expr::register(rowid_register)
-                    } else {
-                        decoded_column(registers[idx], idx)
-                    };
-                    return Ok(());
-                }
-                if ROWID_STRS
-                    .iter()
-                    .any(|s| crate::schema::ident::same(ctx.table.name.rules(), s, &col))
-                {
-                    *expr = Expr::register(rowid_register);
-                    return Ok(());
-                }
-                bail_parse_error!("no such column in {}: {}", row.name(), col);
-            }
-
             if !allow_non_trigger_qualified {
-                bail_parse_error!("no such column: {ns}.{col}");
+                bail_parse_error!(
+                    "no such column: {}.{}",
+                    normalize_ident(ctx.table.name.rules(), ns.as_str()),
+                    normalize_ident(ctx.table.name.rules(), col.as_str())
+                );
             }
         }
         _ => {}

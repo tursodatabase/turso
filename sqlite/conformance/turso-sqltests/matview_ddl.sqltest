@@ -136,6 +136,23 @@ expect error {
     view v may not be altered
 }
 
+# ALTER TABLE on a table that a materialized view does not read keeps the row
+# of the view, and the view still works.
+test matview-row-kept-by-alter-of-another-table {
+    CREATE TABLE t(a);
+    CREATE TABLE w(a);
+    CREATE MATERIALIZED VIEW v AS SELECT a FROM t;
+    ALTER TABLE w RENAME COLUMN a TO c;
+    ALTER TABLE w RENAME TO q;
+    INSERT INTO t VALUES (1);
+    SELECT a FROM v;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+}
+expect {
+    1
+    CREATE MATERIALIZED VIEW v AS SELECT a FROM t
+}
+
 # BEFORE and AFTER triggers on a view are rejected like in SQLite. A trigger
 # on a materialized view used to be created, but it never fired, because the
 # view's rows are written by view maintenance and not by INSERT, UPDATE or

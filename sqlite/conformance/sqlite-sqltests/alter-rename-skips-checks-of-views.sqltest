@@ -1,0 +1,163 @@
+@database :memory:
+
+# ALTER TABLE binds each view before and after RENAME COLUMN and RENAME TO.
+# SQLite binds them in PARSE_MODE_RENAME. In that mode it does
+# not check function calls, windows, ORDER BY and GROUP BY column numbers,
+# or the width of a scalar subquery, so these views do not stop the ALTER.
+# A name that does not resolve still stops it.
+
+@skip-if mvcc "views not supported in MVCC mode"
+test alter-keeps-a-view-that-calls-a-missing-function {
+    CREATE TABLE t (a, b);
+    CREATE TABLE o (x);
+    CREATE VIEW vo AS SELECT myext_fn (x) FROM o;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    ALTER TABLE t RENAME TO u;
+    SELECT name FROM sqlite_schema ORDER BY name;
+}
+expect {
+    o
+    u
+    vo
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test alter-keeps-a-view-with-a-wrong-number-of-arguments {
+    CREATE TABLE t (a, b);
+    CREATE TABLE o (x);
+    CREATE VIEW vo AS SELECT abs (x, x), count (DISTINCT x, x) FROM o;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    ALTER TABLE t RENAME TO u;
+    SELECT name FROM sqlite_schema ORDER BY name;
+}
+expect {
+    o
+    u
+    vo
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test alter-keeps-a-view-that-misuses-an-aggregate {
+    CREATE TABLE t (a, b);
+    CREATE TABLE o (x);
+    CREATE VIEW vo AS SELECT sum (sum (x)) FROM o WHERE sum (x) > 0;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    ALTER TABLE t RENAME TO u;
+    SELECT name FROM sqlite_schema ORDER BY name;
+}
+expect {
+    o
+    u
+    vo
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test alter-keeps-a-view-that-misuses-a-window-function {
+    CREATE TABLE t (a, b);
+    CREATE TABLE o (x);
+    CREATE VIEW vo AS SELECT abs (x) OVER (), abs (x) FILTER (WHERE x) FROM o WHERE row_number () OVER () > 0;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    ALTER TABLE t RENAME TO u;
+    SELECT name FROM sqlite_schema ORDER BY name;
+}
+expect {
+    o
+    u
+    vo
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test alter-keeps-a-view-that-uses-a-missing-window {
+    CREATE TABLE t (a, b);
+    CREATE TABLE o (x);
+    CREATE VIEW vo AS SELECT x, row_number () OVER nosuchw FROM o;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    ALTER TABLE t RENAME TO u;
+    SELECT name FROM sqlite_schema ORDER BY name;
+}
+expect {
+    o
+    u
+    vo
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test alter-keeps-a-view-with-a-column-number-past-the-last-column {
+    CREATE TABLE t (a, b);
+    CREATE TABLE o (x);
+    CREATE VIEW vo AS SELECT x FROM o ORDER BY 2;
+    CREATE VIEW vo2 AS SELECT x FROM o GROUP BY 5;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    ALTER TABLE t RENAME TO u;
+    SELECT name FROM sqlite_schema ORDER BY name;
+}
+expect {
+    o
+    u
+    vo
+    vo2
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test alter-keeps-a-view-with-a-wide-scalar-subquery {
+    CREATE TABLE t (a, b);
+    CREATE TABLE o (x);
+    CREATE VIEW vo AS SELECT (SELECT x, x FROM o) FROM o;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    ALTER TABLE t RENAME TO u;
+    SELECT name FROM sqlite_schema ORDER BY name;
+}
+expect {
+    o
+    u
+    vo
+}
+
+# The views read the renamed table and column, so the rename edits them.
+@skip-if mvcc "views not supported in MVCC mode"
+test alter-renames-in-views-that-fail-the-skipped-checks {
+    CREATE TABLE t (a, b);
+    CREATE TABLE o (x);
+    CREATE VIEW v1 AS SELECT myext_fn (a) FROM t;
+    CREATE VIEW v2 AS SELECT abs (a, a), count (DISTINCT a, a) FROM t;
+    CREATE VIEW v3 AS SELECT sum (sum (a)) FROM t WHERE sum (a) > 0;
+    CREATE VIEW v4 AS SELECT a FROM t WHERE row_number () OVER (ORDER BY a) > 0 AND abs (a) OVER () AND abs (a) FILTER (WHERE a);
+    CREATE VIEW v5 AS SELECT a, row_number () OVER nosuchw, row_number () OVER w FROM t WINDOW w AS (ORDER BY a);
+    CREATE VIEW v6 AS SELECT a FROM t GROUP BY 5 ORDER BY a, 2;
+    CREATE VIEW v7 AS SELECT (SELECT a, a FROM t) FROM o;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    ALTER TABLE t RENAME TO u;
+    SELECT sql FROM sqlite_schema WHERE type = 'view' ORDER BY name;
+}
+expect {
+    CREATE VIEW v1 AS SELECT myext_fn (c) FROM "u"
+    CREATE VIEW v2 AS SELECT abs (c, c), count (DISTINCT c, c) FROM "u"
+    CREATE VIEW v3 AS SELECT sum (sum (c)) FROM "u" WHERE sum (c) > 0
+    CREATE VIEW v4 AS SELECT c FROM "u" WHERE row_number () OVER (ORDER BY c) > 0 AND abs (c) OVER () AND abs (c) FILTER (WHERE c)
+    CREATE VIEW v5 AS SELECT c, row_number () OVER nosuchw, row_number () OVER w FROM "u" WINDOW w AS (ORDER BY c)
+    CREATE VIEW v6 AS SELECT c FROM "u" GROUP BY 5 ORDER BY c, 2
+    CREATE VIEW v7 AS SELECT (SELECT c, c FROM "u") FROM o
+}
+
+# SQLite compares the sizes of row values when it binds, also for a rename.
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-fails-on-a-view-that-compares-row-values-of-different-sizes {
+    CREATE TABLE t (a);
+    CREATE TABLE o (x);
+    CREATE VIEW vo AS SELECT x FROM o WHERE (x, x) = 1;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in view vo: row value misused
+}
+
+@skip-if mvcc "views not supported in MVCC mode"
+test rename-fails-on-a-view-with-having-and-no-aggregate {
+    CREATE TABLE t (a);
+    CREATE TABLE o (x);
+    CREATE VIEW vo AS SELECT x FROM o HAVING x > 0;
+    ALTER TABLE t RENAME TO u;
+}
+expect error {
+    error in view vo: HAVING clause on a non-aggregate query
+}

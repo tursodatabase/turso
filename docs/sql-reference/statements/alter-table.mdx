@@ -43,7 +43,12 @@ Renaming a table updates all references to the table in:
 - Indexes on the table
 - Foreign key constraints (both as parent and child table)
 - CHECK constraints
-- Views that reference the table
+- Views that reference the table, also temporary views and views in an attached database
+
+Like SQLite, Turso finds each reference to the table with the same name
+resolution as a query, and writes the new name in its place. A temporary
+trigger on the table also gets the new name. The rest of the
+text of each object stays as it was. The new name is written in double quotes.
 
 <Info>
 The new table name must not collide with an existing table, view, or index name in the same database.
@@ -78,6 +83,11 @@ Renaming a column updates all references to the column in:
 - Triggers that reference the column
 - CHECK constraints that reference the column
 - Foreign key constraint definitions
+- Views that reference the column, also temporary views
+
+As in SQLite, the new name is written without quotes only if the old name was
+written without quotes and the statement gives the new name without quotes.
+Otherwise it is written in double quotes.
 
 ### Restrictions
 
@@ -85,10 +95,26 @@ A column rename fails if:
 
 - The column does not exist in the table.
 - The new column name conflicts with an existing column in the same table.
-- A trigger on the table uses a qualified reference (e.g., `table_name.column_name`) to the column in its body.
-- A trigger's WHEN clause references the column.
 - An FTS index lists the column in its `weights` option and the new name cannot be written there, for example because it contains a comma or an equals sign.
 - The column is in an FTS index and the new name is one that an FTS index cannot include (see [FTS limitations](/docs/sql-reference/functions/fts#current-limitations)).
+- A view or a trigger in the database, or a temporary view or trigger, does not compile before the rename. The error is `error in view v: <message>` or `error in trigger tr: <message>`, for example `error in view v: no such table: main.w` for a view whose table was dropped.
+- A view or a trigger does not compile after the rename. The error is `error in view v after rename: <message>` or `error in trigger tr after rename: <message>`. This occurs, for example, when a view reads the column through a subquery or another view by its old name, because the rename changes the name of that result column too.
+- A `USING` clause of a view names the old name. The error is the error of the view, for example `cannot join using column a - column not present in both tables`.
+- The table is a temporary table and a temporary view or trigger names the column. The error is `error in view v: no such column: <new name>` or `error in trigger tr: no such column: <new name>`. SQLite gives the same error, because it edits the temporary views and triggers a second time before the table has its new column name.
+
+In a trigger, `NEW.x` and `OLD.x` name a column of the table of the trigger,
+and `excluded.x` in an upsert names a column of the target of the `INSERT`.
+They get the new name of the column. `excluded` keeps its name when the table
+gets a new name. SQLite writes the new table name in place of `excluded`,
+which breaks the trigger.
+
+These checks also apply to `RENAME TO`.
+
+In the PostgreSQL frontend, a rename after which a view or a trigger does not
+compile fails with SQLSTATE `0A000` (feature not supported). PostgreSQL binds a view when it
+creates the view, so a rename never breaks a view there. For example, a view
+that reads the column `a` from a `SELECT *` view continues to work after
+`RENAME COLUMN a TO z` in PostgreSQL.
 
 ### Example
 
@@ -209,9 +235,17 @@ A column cannot be dropped if any of the following conditions are true:
 | The column is referenced by a foreign key in another table | Cannot drop column used in foreign key |
 | The column is named in a `FOREIGN KEY (...)` table constraint of the table | Unknown column in foreign key definition |
 | The table has only one column | Cannot drop the last remaining column |
-| The column appears in a trigger or view | Cannot drop column referenced by trigger or view |
+| A view or a trigger does not compile without the column | `error in view v after drop column: <message>` or `error in trigger tr after drop column: <message>` |
+| A view or a trigger does not compile before the drop | `error in view v: <message>` or `error in trigger tr: <message>` |
 
-When more than one view reads the column, the error names the first of them in the order of their rows in `sqlite_schema`.
+Like SQLite, `DROP COLUMN` compiles each view and trigger of the database and
+each temporary view and trigger, before it drops the column and again after.
+When more than one view fails, the error names the first of them in the order
+of their rows in `sqlite_schema`. The views are tested before the triggers,
+and the triggers in the order of their names.
+
+In the PostgreSQL frontend, a drop after which a view or a trigger does not
+compile fails with SQLSTATE `2BP01` (dependent objects still exist).
 
 A `CHECK` or `REFERENCES` constraint in the definition of the dropped column is dropped with the column.
 
@@ -265,6 +299,8 @@ ALTER TABLE t ALTER COLUMN id TO k TEXT;
 Use `RENAME COLUMN` to rename such a column. A `PRIMARY KEY` or `UNIQUE` constraint written after the columns, such as `PRIMARY KEY (a)`, is kept, but a column in a table-level `PRIMARY KEY` cannot change between `INTEGER` and another type.
 
 A `STORED` generated column cannot be altered, and neither can a column that a `STORED` column reads, directly or through other generated columns.
+
+When the new definition changes the name of the column, the views and the triggers are tested as for `RENAME COLUMN`. The statement fails if a view or a trigger does not compile after the change, with the error `error in view v after rename: <message>` or `error in trigger tr after rename: <message>`.
 
 ### Example
 

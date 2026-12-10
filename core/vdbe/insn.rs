@@ -316,13 +316,6 @@ pub struct DropColumnData {
     pub column_name: String,
 }
 
-/// Data for AlterColumn instruction (boxed to keep Insn small).
-#[derive(Debug, Clone)]
-pub struct AlterColumnData {
-    pub db: usize,
-    pub old_column_name: String,
-}
-
 /// Data for IntegrityCk instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct IntegrityCkData {
@@ -2268,8 +2261,12 @@ pub enum Insn {
     DropColumn {
         data: Box<DropColumnData>,
     },
-    AlterColumn {
-        data: Box<AlterColumnData>,
+    /// Fails when a view or a trigger of database `db`, or of the temp
+    /// database, does not bind, as SQLite's renameTestSchema does. After a
+    /// change, ParseSchema has already loaded the schema again.
+    TestSchema {
+        db: usize,
+        test: crate::dialect::SchemaTest,
     },
     /// Try to set the maximum page count for database P1 to the value in P3.
     /// Do not let the maximum page count fall below the current page count and
@@ -2730,7 +2727,7 @@ impl InsnVariants {
             InsnVariants::IntegrityCk => execute::op_integrity_check,
             InsnVariants::RenameTable => execute::op_rename_table,
             InsnVariants::DropColumn => execute::op_drop_column,
-            InsnVariants::AlterColumn => execute::op_alter_column,
+            InsnVariants::TestSchema => execute::op_test_schema,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
             InsnVariants::JournalMode => execute::op_journal_mode,
             InsnVariants::IfNeg => execute::op_if_neg,
@@ -2857,7 +2854,7 @@ impl Insn {
             | Self::SetCookie { .. }
             | Self::RenameTable { .. }
             | Self::DropColumn { .. }
-            | Self::AlterColumn { .. }
+            | Self::TestSchema { .. }
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,

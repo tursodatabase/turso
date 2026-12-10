@@ -1,0 +1,265 @@
+@database :memory:
+
+# ALTER TABLE RENAME binds each trigger as SQLite's renameResolveTrigger
+# does, and writes the new name in place of each name that binds to the
+# renamed table or column. NEW.x and OLD.x name a column of the table of the
+# trigger. The names that SQLite finds by name are the table of the trigger,
+# its UPDATE OF columns, and the target columns of an INSERT, an UPDATE and
+# an upsert on the renamed table.
+
+test rename-column-and-table-in-a-trigger-body {
+    CREATE TABLE t (a, b);
+    CREATE TABLE l (x, y);
+    CREATE TRIGGER tr AFTER UPDATE OF a ON t WHEN new.a > 0 BEGIN INSERT INTO l (x, y) SELECT t.a, a FROM t WHERE a = old.a; UPDATE t SET a = new.a + 1 WHERE a = 0; DELETE FROM t WHERE t.a IS NULL; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger';
+    ALTER TABLE t RENAME TO u;
+    SELECT tbl_name, sql FROM sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    CREATE TRIGGER tr AFTER UPDATE OF c ON t WHEN new.c > 0 BEGIN INSERT INTO l (x, y) SELECT t.c, c FROM t WHERE c = old.c; UPDATE t SET c = new.c + 1 WHERE c = 0; DELETE FROM t WHERE t.c IS NULL; END
+    u|CREATE TRIGGER tr AFTER UPDATE OF c ON "u" WHEN new.c > 0 BEGIN INSERT INTO l (x, y) SELECT "u".c, c FROM "u" WHERE c = old.c; UPDATE "u" SET c = new.c + 1 WHERE c = 0; DELETE FROM "u" WHERE "u".c IS NULL; END
+}
+
+# A trigger on another table names the renamed table in the target of a
+# command and in a FROM clause.
+test rename-in-the-commands-of-a-trigger-on-another-table {
+    CREATE TABLE t (a, b);
+    CREATE TABLE l (x);
+    CREATE TABLE s (y);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN UPDATE l SET x = t.a FROM t WHERE t.b = new.y; INSERT INTO t SELECT * FROM t; DELETE FROM t WHERE a IN (SELECT x FROM l); END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    ALTER TABLE t RENAME TO u;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN UPDATE l SET x = "u".c FROM "u" WHERE "u".b = new.y; INSERT INTO "u" SELECT * FROM "u"; DELETE FROM "u" WHERE c IN (SELECT x FROM l); END
+}
+
+# SQLite binds NEW.rowid and rowid to the INTEGER PRIMARY KEY, so they get
+# its new name.
+test rename-of-the-integer-primary-key-renames-the-rowid {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b);
+    CREATE TABLE l (x);
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO l VALUES (new.rowid); INSERT INTO l SELECT rowid FROM t; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO l VALUES (new.c); INSERT INTO l SELECT c FROM t; END
+}
+
+test rename-column-of-the-old-and-the-new-row {
+    CREATE TABLE t (a, b);
+    CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT old.a, new.a, old.b; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    CREATE TRIGGER tr AFTER UPDATE ON t BEGIN SELECT old.c, new.c, old.b; END
+}
+
+# The target columns and the SET columns of an upsert get the new name.
+# `excluded.a` names a column of the target. SQLite (3.50.4 and 3.54.1)
+# writes the new name of the table in place of `excluded` on RENAME TO, which
+# breaks the trigger. Turso keeps `excluded`.
+@skip-if sqlite "SQLite writes the new table name in place of excluded in an upsert of a trigger"
+test rename-in-an-upsert-of-a-trigger {
+    CREATE TABLE t (a PRIMARY KEY, b);
+    CREATE TABLE s (x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN INSERT INTO t (a, b) VALUES (new.x, 1) ON CONFLICT (a) DO UPDATE SET a = excluded.a + t.a, b = excluded.b WHERE excluded.a > 0; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger';
+    ALTER TABLE t RENAME TO u;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger';
+    INSERT INTO s VALUES (1);
+    INSERT INTO s VALUES (1);
+    SELECT * FROM u;
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN INSERT INTO t (c, b) VALUES (new.x, 1) ON CONFLICT (c) DO UPDATE SET c = excluded.c + t.c, b = excluded.b WHERE excluded.c > 0; END
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN INSERT INTO "u" (c, b) VALUES (new.x, 1) ON CONFLICT (c) DO UPDATE SET c = excluded.c + "u".c, b = excluded.b WHERE excluded.c > 0; END
+    2|1
+}
+
+test rename-column-in-a-cte-of-a-trigger {
+    CREATE TABLE t (a, b);
+    CREATE TABLE s (x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN WITH c (z) AS (SELECT a FROM t) SELECT z FROM c; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT sql FROM sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN WITH c (z) AS (SELECT c FROM t) SELECT z FROM c; END
+}
+
+# The rename changes the name of the result column of the subquery. The
+# outer query reads the old name, so the trigger does not bind after the
+# rename, and the rename fails.
+test rename-column-read-through-a-subquery-of-a-trigger-fails {
+    CREATE TABLE t (a, b);
+    CREATE TABLE s (x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN SELECT a FROM (SELECT a FROM t); END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger tr after rename: no such column: a
+}
+
+# A trigger that does not bind before the rename stops it.
+test rename-fails-on-a-trigger-that-is-already-broken {
+    CREATE TABLE t (a, b);
+    CREATE TABLE s (x);
+    CREATE TRIGGER tr AFTER INSERT ON s BEGIN SELECT y FROM s; END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+}
+expect error {
+    error in trigger tr: no such column: y
+}
+
+# A temp trigger can be on a table of main. The rename edits its text and
+# its tbl_name.
+test rename-edits-a-temp-trigger-on-a-main-table {
+    CREATE TABLE t (a, b);
+    CREATE TRIGGER temp.tr AFTER INSERT ON main.t BEGIN SELECT new.a, (SELECT a FROM main.t); END;
+    ALTER TABLE t RENAME COLUMN a TO c;
+    SELECT name, tbl_name, sql FROM temp.sqlite_schema;
+    ALTER TABLE t RENAME TO u;
+    SELECT name, tbl_name, sql FROM temp.sqlite_schema;
+    INSERT INTO u VALUES (1, 2);
+}
+expect {
+    tr|t|CREATE TRIGGER tr AFTER INSERT ON main.t BEGIN SELECT new.c, (SELECT c FROM main.t); END
+    tr|u|CREATE TRIGGER tr AFTER INSERT ON main."u" BEGIN SELECT new.c, (SELECT c FROM main."u"); END
+}
+
+# A temp trigger on a table of main, named without a database name. SQLite
+# writes CREATE TRIGGER in the stored text of a TEMP trigger and Turso writes
+# CREATE TEMP TRIGGER, so the test compares the text from AFTER on.
+test rename-column-edits-new-in-a-temp-trigger {
+    CREATE TABLE t (a, b);
+    CREATE TEMP TRIGGER trg AFTER UPDATE ON t BEGIN SELECT NEW.a; END;
+    ALTER TABLE t RENAME COLUMN a TO a2;
+    SELECT substr(sql, instr(sql, 'AFTER')) FROM temp.sqlite_schema;
+    SELECT group_concat(name) FROM pragma_table_info('t');
+}
+expect {
+    AFTER UPDATE ON t BEGIN SELECT NEW.a2; END
+    a2,b
+}
+
+# The trigger reads a column of another table that has the same name. That
+# name does not change.
+test rename-column-keeps-a-column-of-another-table-in-a-trigger {
+    CREATE TABLE t (old_col INTEGER);
+    CREATE TABLE source_rows (old_col INTEGER);
+    CREATE TABLE audit_log (seen INTEGER);
+    INSERT INTO source_rows VALUES (7);
+    CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO audit_log SELECT old_col FROM source_rows; END;
+    ALTER TABLE t RENAME COLUMN old_col TO new_col;
+    INSERT INTO t (new_col) VALUES (99);
+    SELECT seen FROM audit_log;
+}
+expect {
+    7
+}
+
+# After the rename, `b` names a column of both tables of the join.
+test rename-column-that-makes-a-trigger-ambiguous-fails {
+    CREATE TABLE src (a, b);
+    CREATE TABLE other (a, d);
+    CREATE TABLE dst (x);
+    CREATE TRIGGER trig AFTER INSERT ON dst BEGIN
+        SELECT b FROM src JOIN other ON src.a = other.a WHERE src.a = new.x;
+    END;
+    ALTER TABLE other RENAME COLUMN d TO b;
+}
+expect error {
+    error in trigger trig after rename: ambiguous column name: b
+}
+
+test rename-column-in-an-exists-of-a-trigger {
+    CREATE TABLE t1 (a, b);
+    CREATE TABLE t2 (x);
+    CREATE TABLE log (hit);
+    INSERT INTO t1 (a, b) VALUES (5, 0);
+    CREATE TRIGGER trg AFTER INSERT ON t2 BEGIN
+        INSERT INTO log (hit) SELECT EXISTS (SELECT 1 FROM t1 WHERE t1.a = 5);
+    END;
+    ALTER TABLE t1 RENAME COLUMN a TO c;
+    INSERT INTO t2 VALUES (1);
+    SELECT hit FROM log;
+}
+expect {
+    1
+}
+
+# Only the row of the table gets the new name. A trigger with the name of
+# the table keeps its name.
+test rename-table-keeps-the-name-of-a-trigger-with-the-same-name {
+    CREATE TABLE ft (a INTEGER);
+    CREATE TABLE ts (a INTEGER);
+    CREATE TRIGGER ts AFTER INSERT ON ft BEGIN SELECT 1; END;
+    ALTER TABLE ts RENAME TO ts2;
+    SELECT type, name, tbl_name FROM sqlite_schema ORDER BY type, name;
+}
+expect {
+    table|ft|ft
+    table|ts2|ts2
+    trigger|ts|ft
+}
+
+# SQLite rewrites the views and the triggers of the temp database a second
+# time when the renamed column is in a temp table (sqlite3AlterRenameColumn).
+# The second pass finds the new name in them but not yet in the table, so the
+# rename fails when a temp view or trigger names the column.
+test rename-column-of-a-temp-table-fails-when-a-temp-view-reads-it {
+    CREATE TEMP TABLE t (a, b);
+    CREATE TEMP VIEW v AS SELECT b FROM t;
+    ALTER TABLE t RENAME COLUMN b TO c;
+}
+expect error {
+    error in view v: no such column: c
+}
+
+test rename-column-of-a-temp-table-keeps-a-temp-view-that-does-not-read-it {
+    CREATE TEMP TABLE t (a, b);
+    CREATE TEMP VIEW v AS SELECT a FROM t;
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT type, sql FROM temp.sqlite_schema ORDER BY type;
+}
+expect {
+    table|CREATE TABLE t (a, c)
+    view|CREATE VIEW v AS SELECT a FROM t
+}
+
+# A WITHOUT ROWID table has no rowid, so NEW.rowid names no column.
+test new-rowid-of-a-without-rowid-table-is-not-found {
+    CREATE TABLE w (id INTEGER PRIMARY KEY, a) WITHOUT ROWID;
+    CREATE TABLE l (x);
+    CREATE TRIGGER tr AFTER INSERT ON w BEGIN INSERT INTO l VALUES (NEW.rowid); END;
+    INSERT INTO w VALUES (1, 2);
+}
+expect error {
+    no such column: (NEW|new)\.rowid
+}
+
+# A temp table hides the renamed table from the commands of a temp trigger.
+# For RENAME TO, SQLite still finds the target of a command in the database
+# of the renamed table, so the target gets the new name. For RENAME COLUMN,
+# the target is the temp table, so its columns keep their names.
+@skip-if sqlite "SQLite 3.50.4 renames the columns of a command target that a temp table hides; 3.54.1 does not"
+test rename-to-renames-a-command-target-that-a-temp-table-hides {
+    CREATE TABLE u (x);
+    CREATE TABLE t (a, b);
+    CREATE TEMP TABLE t (a, b);
+    CREATE TEMP TRIGGER tr AFTER INSERT ON u BEGIN INSERT INTO t (a, b) VALUES (1, 2); UPDATE t SET a = 1; DELETE FROM t; END;
+    ALTER TABLE main.t RENAME COLUMN a TO c;
+    SELECT substr(sql, instr(sql, 'AFTER')) FROM temp.sqlite_schema WHERE type = 'trigger';
+    ALTER TABLE main.t RENAME TO q;
+    SELECT substr(sql, instr(sql, 'AFTER')) FROM temp.sqlite_schema WHERE type = 'trigger';
+}
+expect {
+    AFTER INSERT ON u BEGIN INSERT INTO t (a, b) VALUES (1, 2); UPDATE t SET a = 1; DELETE FROM t; END
+    AFTER INSERT ON u BEGIN INSERT INTO "q" (a, b) VALUES (1, 2); UPDATE "q" SET a = 1; DELETE FROM "q"; END
+}

@@ -1596,6 +1596,9 @@ pub trait AstVisitor {
     /// leaves out its sub-expressions and the subqueries in them.
     fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl>;
 
+    /// Every result column of a SELECT, before its expression.
+    fn result_column(&mut self, _column: &ast::ResultColumn) {}
+
     /// Every table a FROM clause names.
     fn table(&mut self, _name: &ast::QualifiedName) -> Result<()> {
         Ok(())
@@ -2019,6 +2022,7 @@ fn visit_result_columns<V: AstVisitor>(
     visitor: &mut V,
 ) -> Result<()> {
     for column in columns {
+        visitor.result_column(column);
         if let ast::ResultColumn::Expr(expr, _) = column {
             visit_expr_with_subqueries(expr, visitor)?;
         }

@@ -574,7 +574,7 @@ test drop-column-is-refused-when-a-view-key-uses-it {
     ALTER TABLE src DROP COLUMN a;
 }
 expect error {
-    cannot drop column "a": referenced in VIEW v
+    error in view v after drop column: no such column: a
 }
 
 test trigger-key-reads-the-new-row {

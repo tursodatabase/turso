@@ -118,3 +118,13 @@ test schema-qualified-outer-cte-name-is-not-found {
 expect error {
     no such column: main.c.a
 }
+
+# SQLite finds a schema name only on a table of the FROM clause, so a table
+# of the schema that the query does not read gives no such column.
+@setup one-table
+test schema-qualified-column-of-a-table-not-in-from-is-not-found {
+    SELECT main.t.a;
+}
+expect error {
+    no such column: main\.t\.a
+}

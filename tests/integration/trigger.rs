@@ -690,12 +690,13 @@ fn test_alter_table_drop_column_fails_when_trigger_references_unqualified_column
     )
     .unwrap();
 
-    // Attempting to drop column y should fail because trigger references it
+    // A WHEN clause reads only NEW and OLD, so `y` does not bind even before
+    // the drop. As SQLite's sqlite3AlterDropColumn, the drop tests the
+    // triggers before it changes the table, and fails.
     assert_that!(conn.execute("ALTER TABLE t DROP COLUMN y"))
         .err()
         .display_string()
-        .contains("error in trigger")
-        .contains("after drop column");
+        .is_equal_to("error in trigger tu: no such column: y".to_string());
 }
 
 #[turso_macros::test(mvcc)]
@@ -2283,7 +2284,7 @@ fn test_trigger_compile_error_does_not_poison_future_insert_compilation() {
         .execute("INSERT INTO t VALUES (1);")
         .expect_err("single-row insert should fail while trigger references dropped table");
     assert!(
-        err.to_string().contains("no such table: ref"),
+        err.to_string().contains("no such table: main.ref"),
         "expected missing-table error, got: {err}"
     );
 
@@ -2291,7 +2292,7 @@ fn test_trigger_compile_error_does_not_poison_future_insert_compilation() {
         .execute("INSERT INTO t VALUES (2), (3);")
         .expect_err("multi-row insert should still fail instead of skipping the poisoned trigger");
     assert!(
-        err.to_string().contains("no such table: ref"),
+        err.to_string().contains("no such table: main.ref"),
         "expected missing-table error, got: {err}"
     );
 }

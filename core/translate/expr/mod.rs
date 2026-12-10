@@ -137,7 +137,7 @@ pub use utils::{
     as_binary_components, as_comparison, maybe_apply_affinity, sanitize_string,
     skip_parens_and_collate, truth_test_rhs, unwrap_parens, unwrap_parens_owned,
 };
-pub use vectors::expr_vector_size;
+pub use vectors::{check_compared_row_value_sizes, expr_vector_size};
 pub(crate) use walk::{expr_contains_function, expression_can_fail_on_input, is_volatile_function};
 pub use walk::{
     expr_is_nondeterministic, expr_is_volatile, expr_references_any_subquery,

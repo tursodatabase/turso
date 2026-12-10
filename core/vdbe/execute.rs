@@ -14,15 +14,7 @@ use crate::mvcc::database::{
 use crate::mvcc::MvccClock;
 use crate::namespace::{mangle_name, NamespaceId};
 use crate::numeric::Numeric;
-use crate::schema::alter_table::{
-    rename_identifiers, rewrite_check_expr_table_refs,
-    rewrite_column_level_fk_parent_columns_if_needed, rewrite_column_references_if_needed,
-    rewrite_fk_parent_cols_if_self_ref, rewrite_fk_parent_table_if_needed,
-    rewrite_inline_col_fk_target_if_needed, rewrite_select_namespace_table_refs,
-    rewrite_select_table_refs, rewrite_trigger_cmd_table_refs,
-};
-use crate::schema::ident::IdentRules;
-use crate::schema::{Schema, SCHEMA_TABLE_NAME};
+use crate::schema::SCHEMA_TABLE_NAME;
 use crate::security::permission::{Action, Object, PermissionDenied};
 use crate::state_machine::StateMachine;
 use crate::storage::btree::{
@@ -51,7 +43,7 @@ use crate::vdbe::affinity::{
 use crate::vdbe::hash_table::{
     HashEntry, HashInsertResult, HashTable, HashTableConfig, PendingHashInsert, DEFAULT_MEM_BUDGET,
 };
-use crate::vdbe::insn::{AlterColumnData, ConstraintInfo, DropColumnData, InsertFlags, TypeText};
+use crate::vdbe::insn::{ConstraintInfo, DropColumnData, InsertFlags, TypeText};
 use crate::vdbe::metrics::HashJoinMetrics;
 use crate::vdbe::vacuum::VacuumInPlaceOpContext;
 use crate::vdbe::value::ComparisonOp;
@@ -158,7 +150,7 @@ use super::{
     },
     CommitState,
 };
-use crate::ast::{self, ForeignKeyClause, Name, ResolveType};
+use crate::ast::{self, ResolveType};
 use crate::sync::RwLock;
 
 use super::sorter::Sorter;
@@ -10439,24 +10431,6 @@ pub fn op_rowset_test(
     Ok(InsnFunctionStepResult::Step)
 }
 
-fn parse_schema_sql_for_alter(
-    dialect: &dyn crate::Dialect,
-    entry_type: &str,
-    root_page: i64,
-    sql: &str,
-) -> Result<Option<ast::Cmd>> {
-    if entry_type == "table" && root_page != 0 {
-        let stmt = dialect.parse_table_sql_ast(sql)?;
-        if !matches!(stmt, ast::Stmt::CreateTable { .. }) {
-            return Err(LimboError::Corrupt(
-                "storage-backed table schema is not CREATE TABLE".to_string(),
-            ));
-        }
-        return Ok(Some(ast::Cmd::Stmt(stmt)));
-    }
-    dialect.parse_internal(sql).map(|(cmd, _)| cmd)
-}
-
 pub fn op_function(
     _program: &Program,
     state: &mut ProgramState,
@@ -10954,10 +10928,12 @@ pub fn op_function(
             state.registers.set_value(*dest, result);
         }
         crate::function::Func::AlterTable(alter_func) => {
+            use crate::translate::alter_rename::{renamed_sql, RenameTarget};
             let r#type = &state.registers[*start_reg].get_value().clone();
             let Value::Text(entry_type) = r#type else {
                 panic!("sqlite_schema.type should be TEXT")
             };
+            let entry_type = entry_type.as_str();
 
             let Value::Text(name) = &state.registers[*start_reg + 1].get_value() else {
                 panic!("sqlite_schema.name should be TEXT")
@@ -10976,30 +10952,30 @@ pub fn op_function(
             };
 
             let sql = &state.registers[*start_reg + 4].get_value().clone();
-
+            let database_argument = |i: usize| match state.registers[*start_reg + i].get_value() {
+                Value::Numeric(Numeric::Integer(db)) => *db as usize,
+                _ => panic!("database argument should be INTEGER"),
+            };
+            let text_argument = |i: usize| match state.registers[*start_reg + i].get_value() {
+                Value::Text(text) => text.as_str().to_string(),
+                _ => panic!("ALTER TABLE argument should be TEXT"),
+            };
+            // The database of the row, and the database of the altered table.
+            // In another database only a view or a trigger of the temp
+            // database can name the table, as in SQLite's renameTableFunc and
+            // renameColumnFunc.
+            let (row_db, target_db) = (database_argument(5), database_argument(6));
+            let same_db = row_db == target_db;
+            let sql_text = match sql {
+                Value::Text(sql) if same_db || entry_type == "view" || entry_type == "trigger" => {
+                    Some(sql.as_str())
+                }
+                _ => None,
+            };
             let (new_name, new_tbl_name, new_sql) = match alter_func {
                 AlterTableFunc::RenameTable => {
-                    let rename_from = {
-                        match &state.registers[*start_reg + 5].get_value() {
-                            Value::Text(rename_from) => {
-                                normalize_ident(connection.ident_rules(), rename_from.as_str())
-                            }
-                            _ => panic!("rename_from parameter should be TEXT"),
-                        }
-                    };
-
-                    let original_rename_to = {
-                        match &state.registers[*start_reg + 6].get_value() {
-                            Value::Text(rename_to) => rename_to,
-                            _ => panic!("rename_to parameter should be TEXT"),
-                        }
-                    };
-                    let rename_to =
-                        normalize_ident(connection.ident_rules(), original_rename_to.as_str());
-                    let supports_namespaces = connection.dialect().supports_namespaces();
-                    let row_namespace =
-                        crate::namespace::demangle_name(supports_namespaces, &name).0;
-
+                    let rename_from = normalize_ident(connection.ident_rules(), &text_argument(7));
+                    let original_rename_to = text_argument(8);
                     // Only the renamed table's own automatic indexes embed its
                     // name. Another table can share the prefix (`t` and `t_x`),
                     // so its `sqlite_autoindex_t_x_1` must stay untouched.
@@ -11008,677 +10984,112 @@ pub fn op_function(
                     // as SQLite does (`tbl_name=%Q COLLATE nocase` in
                     // alter.c). Like SQLite, store the new name as the
                     // statement wrote it.
-                    let renamed_autoindex =
-                        if normalize_ident(connection.ident_rules(), &tbl_name) == rename_from {
-                            crate::util::renamed_automatic_index_name(
-                                &normalize_ident(connection.ident_rules(), &name),
-                                &rename_from,
-                                original_rename_to.as_str(),
-                            )
-                        } else {
-                            None
-                        };
+                    let renames_table = same_db
+                        && normalize_ident(connection.ident_rules(), &tbl_name) == rename_from;
+                    let renamed_autoindex = if renames_table {
+                        crate::util::renamed_automatic_index_name(
+                            &normalize_ident(connection.ident_rules(), &name),
+                            &rename_from,
+                            original_rename_to.as_str(),
+                        )
+                    } else {
+                        None
+                    };
+                    // Only the row of the table itself gets the new name. A
+                    // trigger can have the name of the table, and keeps it,
+                    // as in SQLite's sqlite3AlterRenameTable.
                     let new_name = if let Some(index_name) = renamed_autoindex {
                         index_name
-                    } else if normalize_ident(connection.ident_rules(), &name) == rename_from {
+                    } else if renames_table && entry_type == "table" {
                         original_rename_to.to_string()
                     } else {
-                        name
+                        name.clone()
                     };
 
-                    let new_tbl_name =
-                        if normalize_ident(connection.ident_rules(), &tbl_name) == rename_from {
-                            original_rename_to.to_string()
-                        } else {
-                            tbl_name
-                        };
+                    let new_tbl_name = if renames_table {
+                        original_rename_to.to_string()
+                    } else {
+                        tbl_name
+                    };
 
-                    let new_sql = 'sql: {
-                        let Value::Text(sql) = sql else {
-                            break 'sql None;
-                        };
-                        let cmd = parse_schema_sql_for_alter(
-                            connection.dialect().as_ref(),
-                            entry_type.as_str(),
-                            *root_page,
-                            sql.as_str(),
-                        )?;
-                        let Some(ast::Cmd::Stmt(stmt)) = cmd else {
-                            return Err(LimboError::InternalError(
-                                "Unexpected command during ALTER TABLE RENAME processing"
-                                    .to_string(),
-                            )
-                            .into());
-                        };
-
-                        match stmt {
-                            ast::Stmt::CreateIndex {
-                                tbl_name,
-                                unique,
-                                if_not_exists,
-                                idx_name,
-                                columns,
-                                mut where_clause,
-                                using,
-                                with_clause,
-                            } => {
-                                let table_name =
-                                    normalize_ident(connection.ident_rules(), tbl_name.as_str());
-
-                                if rename_from != table_name {
-                                    break 'sql None;
-                                }
-
-                                // Like SQLite, rename the table in column
-                                // references such as `t.b` in the WHERE of a
-                                // partial index. Else the index no longer binds.
-                                // Index expressions cannot have such references.
-                                if let Some(expr) = where_clause.as_deref_mut() {
-                                    rewrite_check_expr_table_refs(
-                                        connection.ident_rules(),
-                                        expr,
-                                        &rename_from,
-                                        &rename_to,
-                                    );
-                                }
-
-                                Some(
-                                    ast::Stmt::CreateIndex {
-                                        tbl_name: ast::Name::exact(original_rename_to.to_string()),
-                                        unique,
-                                        if_not_exists,
-                                        idx_name,
-                                        columns,
-                                        where_clause,
-                                        using,
-                                        with_clause,
-                                    }
-                                    .to_string(),
-                                )
-                            }
-                            ast::Stmt::CreateTable {
-                                tbl_name,
-                                temporary,
-                                if_not_exists,
-                                body,
-                            } => {
-                                let this_table = normalize_ident(
-                                    connection.ident_rules(),
-                                    tbl_name.name.as_str(),
-                                );
-
-                                let ast::CreateTableBody::ColumnsAndConstraints {
-                                    mut columns,
-                                    mut constraints,
-                                    options,
-                                } = body
-                                else {
-                                    return Err(LimboError::InternalError(
-                                        "CREATE TABLE AS SELECT schemas cannot be altered"
-                                            .to_string(),
-                                    )
-                                    .into());
-                                };
-
-                                let mut any_change = false;
-
-                                // Rewrite FK targets in both paths
-                                for c in &mut constraints {
-                                    if let ast::TableConstraint::ForeignKey { clause, .. } =
-                                        &mut c.constraint
-                                    {
-                                        any_change |= rewrite_fk_parent_table_if_needed(
-                                            connection.ident_rules(),
-                                            clause,
-                                            &rename_from,
-                                            original_rename_to.as_str(),
-                                        );
-                                    }
-                                }
-                                for col in &mut columns {
-                                    any_change |= rewrite_inline_col_fk_target_if_needed(
-                                        connection.ident_rules(),
-                                        col,
-                                        &rename_from,
-                                        original_rename_to.as_str(),
-                                    );
-                                }
-
-                                // Rewrite table-qualified refs in CHECK constraints
-                                // (e.g. t1.a > 0 → t2.a > 0)
-                                if this_table == rename_from {
-                                    for c in &mut constraints {
-                                        if let ast::TableConstraint::Check {
-                                            ref mut expr,
-                                            ref mut source,
-                                        } = c.constraint
-                                        {
-                                            rewrite_check_expr_table_refs(
-                                                connection.ident_rules(),
-                                                expr,
-                                                &rename_from,
-                                                &rename_to,
-                                            );
-                                            // The captured source text no longer
-                                            // matches the rewritten expression.
-                                            *source = None;
-                                        }
-                                    }
-                                    for col in &mut columns {
-                                        for cc in &mut col.constraints {
-                                            if let ast::ColumnConstraint::Check {
-                                                ref mut expr,
-                                                ref mut source,
-                                            } = cc.constraint
-                                            {
-                                                rewrite_check_expr_table_refs(
-                                                    connection.ident_rules(),
-                                                    expr,
-                                                    &rename_from,
-                                                    &rename_to,
-                                                );
-                                                *source = None;
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if this_table == rename_from {
-                                    // Rebuild with new table identifier so SQL persists the new name.
-                                    let new_stmt = ast::Stmt::CreateTable {
-                                        tbl_name: ast::QualifiedName {
-                                            namespace: None,
-                                            name: ast::Name::exact(original_rename_to.to_string()),
-                                            alias: None,
-                                        },
-                                        temporary,
-                                        if_not_exists,
-                                        body: ast::CreateTableBody::ColumnsAndConstraints {
-                                            columns,
-                                            constraints,
-                                            options,
-                                        },
-                                    };
-                                    Some(
-                                        connection
-                                            .dialect()
-                                            .format_rewritten_table_sql(&new_stmt)?,
-                                    )
-                                } else {
-                                    // Other tables: only emit if we actually changed their FK targets.
-                                    if !any_change {
-                                        break 'sql None;
-                                    }
-                                    let new_stmt = ast::Stmt::CreateTable {
-                                        tbl_name,
-                                        temporary,
-                                        if_not_exists,
-                                        body: ast::CreateTableBody::ColumnsAndConstraints {
-                                            columns,
-                                            constraints,
-                                            options,
-                                        },
-                                    };
-                                    Some(
-                                        connection
-                                            .dialect()
-                                            .format_rewritten_table_sql(&new_stmt)?,
-                                    )
-                                }
-                            }
-                            ast::Stmt::CreateVirtualTable(ast::CreateVirtualTable {
-                                tbl_name,
-                                if_not_exists,
-                                module_name,
-                                args,
-                            }) => {
-                                let this_table = normalize_ident(
-                                    connection.ident_rules(),
-                                    tbl_name.name.as_str(),
-                                );
-                                if this_table != rename_from {
-                                    None
-                                } else {
-                                    let new_stmt =
-                                        ast::Stmt::CreateVirtualTable(ast::CreateVirtualTable {
-                                            tbl_name: ast::QualifiedName {
-                                                namespace: tbl_name.namespace,
-                                                name: ast::Name::exact(
-                                                    original_rename_to.to_string(),
-                                                ),
-                                                alias: None,
-                                            },
-                                            if_not_exists,
-                                            module_name,
-                                            args,
-                                        });
-                                    Some(new_stmt.to_string())
-                                }
-                            }
-                            ast::Stmt::CreateTrigger {
-                                temporary,
-                                if_not_exists,
-                                trigger_name,
-                                time,
-                                event,
-                                tbl_name: trigger_tbl_name,
-                                for_each_row,
-                                mut when_clause,
-                                mut commands,
-                            } => {
-                                let trigger_tbl = normalize_ident(
-                                    connection.ident_rules(),
-                                    trigger_tbl_name.name.as_str(),
-                                );
-
-                                // Rewrite ON table name if it matches the renamed table
-                                let new_trigger_tbl_name = if trigger_tbl == rename_from {
-                                    ast::QualifiedName {
-                                        namespace: trigger_tbl_name.namespace,
-                                        name: ast::Name::exact(original_rename_to.to_string()),
-                                        alias: None,
-                                    }
-                                } else {
-                                    trigger_tbl_name
-                                };
-
-                                // The WHEN clause and the body name a table of the
-                                // trigger's namespace by its bare name, as the
-                                // trigger's SQL does, not by its stored name.
-                                let (table_namespace, bare_from) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    &rename_from,
-                                );
-                                let (_, bare_to) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    original_rename_to.as_str(),
-                                );
-                                let (from, to) = if row_namespace == table_namespace {
-                                    (bare_from, bare_to)
-                                } else {
-                                    (rename_from.as_str(), original_rename_to.as_str())
-                                };
-
-                                // Rewrite WHEN clause qualified refs
-                                if let Some(ref mut when) = when_clause {
-                                    rewrite_check_expr_table_refs(
-                                        connection.ident_rules(),
-                                        when,
-                                        from,
-                                        to,
-                                    );
-                                }
-
-                                // Rewrite table references in trigger body commands
-                                for cmd in &mut commands {
-                                    rewrite_trigger_cmd_table_refs(
-                                        connection.ident_rules(),
-                                        cmd,
-                                        from,
-                                        to,
-                                    );
-                                }
-
-                                Some(
-                                    ast::Stmt::CreateTrigger {
-                                        temporary,
-                                        if_not_exists,
-                                        trigger_name,
-                                        time,
-                                        event,
-                                        tbl_name: new_trigger_tbl_name,
-                                        for_each_row,
-                                        when_clause,
-                                        commands,
-                                    }
-                                    .to_string(),
-                                )
-                            }
-                            view @ ast::Stmt::CreateView { .. } => {
-                                // The view text names the table as its own SQL
-                                // does: by its bare name, maybe with a qualifier.
-                                let (table_namespace, from) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    &rename_from,
-                                );
-                                let (_, to) = crate::namespace::demangle_name(
-                                    supports_namespaces,
-                                    original_rename_to.as_str(),
-                                );
-                                let qualifiers = connection
-                                    .with_schema(crate::MAIN_DB_ID, |schema| {
-                                        table_qualifiers(schema, table_namespace)
-                                    });
-                                rewrite_view_for_table_rename(
-                                    connection.ident_rules(),
-                                    view,
-                                    from,
-                                    to,
-                                    row_namespace == table_namespace,
-                                    qualifiers.as_deref(),
-                                )
-                                .map(|(new_sql, _)| new_sql)
-                            }
-                            _ => None,
+                    let renamed = match sql_text {
+                        Some(sql) => {
+                            let target = RenameTarget {
+                                database_id: target_db,
+                                table: &rename_from,
+                                column: None,
+                                new_name: &original_rename_to,
+                                quote: true,
+                            };
+                            renamed_sql(connection, row_db, entry_type, &name, sql, &target)?
                         }
+                        None => None,
                     };
+                    // A trigger of the temp database can be on the renamed
+                    // table of another database.
+                    let new_tbl_name = match &renamed {
+                        Some(row) if row.trigger_on_target => original_rename_to,
+                        _ => new_tbl_name,
+                    };
+                    let new_sql = renamed.map(|row| row.sql);
 
                     (new_name, new_tbl_name, new_sql)
                 }
                 AlterTableFunc::AlterColumn | AlterTableFunc::RenameColumn => {
-                    let table = {
-                        match &state.registers[*start_reg + 5].get_value() {
-                            Value::Text(rename_to) => {
-                                normalize_ident(connection.ident_rules(), rename_to.as_str())
-                            }
-                            _ => panic!("table parameter should be TEXT"),
-                        }
-                    };
-
-                    let original_rename_from = {
-                        match &state.registers[*start_reg + 6].get_value() {
-                            Value::Text(rename_from) => rename_from,
-                            _ => panic!("rename_from parameter should be TEXT"),
-                        }
-                    };
-                    let rename_from =
-                        normalize_ident(connection.ident_rules(), original_rename_from.as_str());
-
-                    let column_def = {
-                        match &state.registers[*start_reg + 7].get_value() {
-                            Value::Text(column_def) => column_def.as_str(),
-                            _ => panic!("rename_to parameter should be TEXT"),
-                        }
-                    };
-
+                    let table = normalize_ident(connection.ident_rules(), &text_argument(7));
+                    let written_old_name = text_argument(8);
+                    let rename_from = normalize_ident(connection.ident_rules(), &written_old_name);
                     let column_def = connection
                         .dialect()
-                        .parse_internal_column_definition(column_def)?;
-
-                    let _rename_to =
-                        normalize_ident(connection.ident_rules(), column_def.col_name.as_str());
-
-                    let new_sql = 'sql: {
-                        let Value::Text(sql) = sql else {
-                            break 'sql None;
-                        };
-                        let cmd = parse_schema_sql_for_alter(
-                            connection.dialect().as_ref(),
-                            entry_type.as_str(),
-                            *root_page,
-                            sql.as_str(),
-                        )?;
-                        let Some(ast::Cmd::Stmt(stmt)) = cmd else {
+                        .parse_internal_column_definition(&text_argument(9))?;
+                    let new_column = column_def.col_name.as_str();
+                    let renames = matches!(alter_func, AlterTableFunc::RenameColumn)
+                        || new_column != written_old_name;
+                    let mut new_sql = match sql_text {
+                        Some(sql) if renames => {
+                            let target = RenameTarget {
+                                database_id: target_db,
+                                table: &table,
+                                column: Some(&rename_from),
+                                new_name: new_column,
+                                quote: column_def.col_name.quoted(),
+                            };
+                            renamed_sql(connection, row_db, entry_type, &name, sql, &target)?
+                                .map(|row| row.sql)
+                        }
+                        _ => None,
+                    };
+                    // ALTER COLUMN, a Turso extension, also gives the column its
+                    // new definition.
+                    if matches!(alter_func, AlterTableFunc::AlterColumn)
+                        && same_db
+                        && entry_type == "table"
+                        && normalize_ident(connection.ident_rules(), &tbl_name) == table
+                    {
+                        let text = new_sql.as_deref().or(sql_text).expect("table SQL");
+                        let dialect = connection.dialect();
+                        let mut stmt = dialect.parse_table_sql_ast(text)?;
+                        let ast::Stmt::CreateTable {
+                            body: ast::CreateTableBody::ColumnsAndConstraints { columns, .. },
+                            ..
+                        } = &mut stmt
+                        else {
                             return Err(LimboError::InternalError(
-                                "Unexpected command during ALTER TABLE RENAME COLUMN processing"
-                                    .to_string(),
+                                "CREATE TABLE AS SELECT schemas cannot be altered".to_string(),
                             )
                             .into());
                         };
-
-                        match stmt {
-                            ast::Stmt::CreateIndex {
-                                tbl_name,
-                                mut columns,
-                                unique,
-                                if_not_exists,
-                                idx_name,
-                                mut where_clause,
-                                using,
-                                mut with_clause,
-                            } => {
-                                if table
-                                    != normalize_ident(connection.ident_rules(), tbl_name.as_str())
-                                {
-                                    break 'sql None;
-                                }
-
-                                for column in &mut columns {
-                                    rename_identifiers(
-                                        connection.ident_rules(),
-                                        column.expr.as_mut(),
-                                        &rename_from,
-                                        column_def.col_name.as_str(),
-                                    );
-                                }
-
-                                if let Some(ref mut wc) = where_clause {
-                                    rename_identifiers(
-                                        connection.ident_rules(),
-                                        wc,
-                                        &rename_from,
-                                        column_def.col_name.as_str(),
-                                    );
-                                }
-
-                                if let Some(using) = &using {
-                                    let syms = connection.syms.read();
-                                    let Some(index_method) = syms.index_methods.get(using.as_str())
-                                    else {
-                                        return Err(LimboError::InternalError(format!(
-                                            "index method {using} not found during ALTER TABLE RENAME COLUMN"
-                                        ))
-                                        .into());
-                                    };
-                                    index_method.rename_column_in_with_clause(
-                                        &mut with_clause,
-                                        &rename_from,
-                                        column_def.col_name.as_str(),
-                                    )?;
-                                }
-
-                                Some(
-                                    ast::Stmt::CreateIndex {
-                                        tbl_name,
-                                        columns,
-                                        unique,
-                                        if_not_exists,
-                                        idx_name,
-                                        where_clause,
-                                        using,
-                                        with_clause,
-                                    }
-                                    .to_string(),
-                                )
-                            }
-                            ast::Stmt::CreateTable {
-                                tbl_name,
-                                body,
-                                temporary,
-                                if_not_exists,
-                            } => {
-                                let ast::CreateTableBody::ColumnsAndConstraints {
-                                    mut columns,
-                                    mut constraints,
-                                    options,
-                                } = body
-                                else {
-                                    return Err(LimboError::InternalError(
-                                        "CREATE TABLE AS SELECT schemas cannot be altered"
-                                            .to_string(),
-                                    )
-                                    .into());
-                                };
-
-                                let normalized_tbl_name = normalize_ident(
-                                    connection.ident_rules(),
-                                    tbl_name.name.as_str(),
-                                );
-
-                                if normalized_tbl_name == table {
-                                    // This is the table being altered - update its column
-                                    let Some(column) = columns.iter_mut().find(|column| {
-                                        normalize_ident(
-                                            connection.ident_rules(),
-                                            column.col_name.as_str(),
-                                        ) == rename_from
-                                    }) else {
-                                        // MVCC/temp-schema rewrite can reach an already-updated
-                                        // CREATE TABLE SQL image for the target table. Treat that
-                                        // as idempotent and keep the existing SQL text.
-                                        break 'sql None;
-                                    };
-
-                                    match alter_func {
-                                        AlterTableFunc::AlterColumn => *column = column_def.clone(),
-                                        AlterTableFunc::RenameColumn => {
-                                            column.col_name = column_def.col_name.clone()
-                                        }
-                                        _ => unreachable!(),
-                                    }
-
-                                    // Update table-level constraints (PRIMARY KEY, UNIQUE, FOREIGN KEY)
-                                    for constraint in &mut constraints {
-                                        match &mut constraint.constraint {
-                                            ast::TableConstraint::PrimaryKey {
-                                                columns: pk_cols,
-                                                ..
-                                            } => {
-                                                for col in pk_cols {
-                                                    rename_identifiers(
-                                                        connection.ident_rules(),
-                                                        col.expr.as_mut(),
-                                                        &rename_from,
-                                                        column_def.col_name.as_str(),
-                                                    );
-                                                }
-                                            }
-                                            ast::TableConstraint::Unique {
-                                                columns: uniq_cols,
-                                                ..
-                                            } => {
-                                                for col in uniq_cols {
-                                                    rename_identifiers(
-                                                        connection.ident_rules(),
-                                                        col.expr.as_mut(),
-                                                        &rename_from,
-                                                        column_def.col_name.as_str(),
-                                                    );
-                                                }
-                                            }
-                                            ast::TableConstraint::ForeignKey {
-                                                columns: child_cols,
-                                                clause,
-                                                ..
-                                            } => {
-                                                // Update child columns in this table's FK definitions
-                                                for child_col in child_cols {
-                                                    if normalize_ident(
-                                                        connection.ident_rules(),
-                                                        child_col.col_name.as_str(),
-                                                    ) == rename_from
-                                                    {
-                                                        child_col.col_name = Name::exact(
-                                                            column_def.col_name.as_str().to_owned(),
-                                                        );
-                                                    }
-                                                }
-                                                rewrite_fk_parent_cols_if_self_ref(
-                                                    connection.ident_rules(),
-                                                    clause,
-                                                    &normalized_tbl_name,
-                                                    &rename_from,
-                                                    column_def.col_name.as_str(),
-                                                );
-                                            }
-                                            ast::TableConstraint::Check {
-                                                ref mut expr,
-                                                ref mut source,
-                                            } => {
-                                                rename_identifiers(
-                                                    connection.ident_rules(),
-                                                    expr,
-                                                    &rename_from,
-                                                    column_def.col_name.as_str(),
-                                                );
-                                                *source = None;
-                                            }
-                                        }
-                                    }
-
-                                    for col in &mut columns {
-                                        rewrite_column_references_if_needed(
-                                            connection.ident_rules(),
-                                            col,
-                                            &normalized_tbl_name,
-                                            &rename_from,
-                                            column_def.col_name.as_str(),
-                                        )?;
-                                    }
-                                } else {
-                                    // This is a different table, check if it has FKs referencing the renamed column
-                                    let mut fk_updated = false;
-
-                                    for constraint in &mut constraints {
-                                        if let ast::TableConstraint::ForeignKey {
-                                            columns: _,
-                                            clause:
-                                                ForeignKeyClause {
-                                                    tbl_name,
-                                                    columns: parent_cols,
-                                                    ..
-                                                },
-                                            ..
-                                        } = &mut constraint.constraint
-                                        {
-                                            // Check if this FK references the table being altered
-                                            if normalize_ident(
-                                                connection.ident_rules(),
-                                                tbl_name.as_str(),
-                                            ) == table
-                                            {
-                                                // Update parent column references if they match the renamed column
-                                                for parent_col in parent_cols {
-                                                    if normalize_ident(
-                                                        connection.ident_rules(),
-                                                        parent_col.col_name.as_str(),
-                                                    ) == rename_from
-                                                    {
-                                                        parent_col.col_name = Name::exact(
-                                                            column_def.col_name.as_str().to_owned(),
-                                                        );
-                                                        fk_updated = true;
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                    for col in &mut columns {
-                                        if rewrite_column_level_fk_parent_columns_if_needed(
-                                            connection.ident_rules(),
-                                            col,
-                                            &table,
-                                            &rename_from,
-                                            column_def.col_name.as_str(),
-                                        ) {
-                                            fk_updated = true;
-                                        }
-                                    }
-
-                                    // Only return updated SQL if we actually changed something
-                                    if !fk_updated {
-                                        break 'sql None;
-                                    }
-                                }
-                                let new_stmt = ast::Stmt::CreateTable {
-                                    tbl_name,
-                                    body: ast::CreateTableBody::ColumnsAndConstraints {
-                                        columns,
-                                        constraints,
-                                        options,
-                                    },
-                                    temporary,
-                                    if_not_exists,
-                                };
-                                Some(connection.dialect().format_rewritten_table_sql(&new_stmt)?)
-                            }
-                            // Trigger SQL is rewritten by separate UPDATE statements
-                            // generated by alter.rs (via rewrite_trigger_sql_for_column_rename),
-                            // so we skip triggers here to avoid redundant work.
-                            _ => None,
-                        }
-                    };
-
+                        let new_column = normalize_ident(connection.ident_rules(), new_column);
+                        let column = columns
+                            .iter_mut()
+                            .find(|column| {
+                                normalize_ident(connection.ident_rules(), column.col_name.as_str())
+                                    == new_column
+                            })
+                            .expect("the altered column is in the table");
+                        *column = column_def.clone();
+                        new_sql = Some(dialect.format_rewritten_table_sql(&stmt)?);
+                    }
                     (name, tbl_name, new_sql)
                 }
             };
@@ -17129,69 +16540,9 @@ pub fn op_rename_table(
     Ok(InsnFunctionStepResult::Step)
 }
 
-/// Renames the table `normalized_from` to `to` in a view. In a database
-/// with namespaces, `unqualified_names_table` says whether the view is in
-/// the table's namespace, and `table_qualifiers` are the names of that
-/// namespace; without namespaces both are ignored.
-fn rewrite_view_for_table_rename(
-    rules: &dyn IdentRules,
-    view: ast::Stmt,
-    normalized_from: &str,
-    to: &str,
-    unqualified_names_table: bool,
-    table_qualifiers: Option<&[String]>,
-) -> Option<(String, ast::Select)> {
-    let ast::Stmt::CreateView {
-        temporary,
-        if_not_exists,
-        view_name,
-        columns,
-        mut select,
-    } = view
-    else {
-        panic!("rewrite_view_for_table_rename called with a statement that is not CREATE VIEW");
-    };
-    let old_select = select.clone();
-    match table_qualifiers {
-        Some(qualifiers) => rewrite_select_namespace_table_refs(
-            rules,
-            &mut select,
-            normalized_from,
-            to,
-            unqualified_names_table,
-            qualifiers,
-        ),
-        None => rewrite_select_table_refs(rules, &mut select, normalized_from, to),
-    }
-    if select == old_select {
-        return None;
-    }
-    let new_sql = ast::Stmt::CreateView {
-        temporary,
-        if_not_exists,
-        view_name,
-        columns,
-        select: select.clone(),
-    }
-    .to_string();
-    Some((new_sql, select))
-}
-
-/// The qualifiers that name `namespace` in the body of a view, or None when
-/// the database has no namespaces and any qualifier may name a table.
-fn table_qualifiers(schema: &Schema, namespace: NamespaceId) -> Option<Vec<String>> {
-    if !schema.supports_namespaces() {
-        return None;
-    }
-    let name = if namespace.is_root() {
-        Some("main")
-    } else {
-        schema.namespace_name(namespace)
-    };
-    Some(name.into_iter().map(str::to_string).collect())
-}
-
-/// Checks the views after DROP COLUMN loaded the schema again.
+/// Refuses DROP COLUMN, after it loaded the schema again, when a view that
+/// the dialect says depends on the table no longer compiles. TestSchema then
+/// tests every view and trigger.
 pub fn op_drop_column(
     _program: &Program,
     state: &mut ProgramState,
@@ -17230,15 +16581,6 @@ pub fn op_drop_column(
         );
         if !dependents.is_empty() {
             return Err(LimboError::dependent_objects(dropped, dependents));
-        }
-        for (view_name, view) in schema.views(*namespace) {
-            let view_select_sql = select_from_view_sql(&conn, *db, schema, *namespace, view_name);
-            let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-                LimboError::ParseError(format!(
-                    "cannot drop column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                    column_name, view.sql,
-                ))
-            })?;
         }
         Ok(())
     })?;
@@ -17312,37 +16654,58 @@ fn select_from_view_sql(
     )
 }
 
-/// Checks the views of an attached database after RENAME COLUMN loaded its
-/// schema again.
-pub fn op_alter_column(
+pub fn op_test_schema(
     _program: &Program,
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
     _pager: &Arc<Pager>,
 ) -> InsnResult {
-    load_insn!(AlterColumn { data }, insn);
-    let AlterColumnData {
-        db,
-        old_column_name,
-    } = data.as_ref();
-    let conn = connection.clone();
-    conn.with_schema(*db, |schema| -> crate::Result<()> {
-        for (view_name, view) in schema.views(NamespaceId::ROOT) {
-            let view_select_sql =
-                select_from_view_sql(&conn, *db, schema, NamespaceId::ROOT, view_name);
-            let _ = conn.prepare_sqlite(view_select_sql.as_str()).map_err(|e| {
-                LimboError::ParseError(format!(
-                    "cannot rename column \"{}\": referenced in VIEW {view_name}: {}. {e}",
-                    old_column_name, view.sql,
-                ))
-            })?;
-        }
-        Ok(())
-    })?;
-
+    load_insn!(TestSchema { db, test }, insn);
+    test_schema(connection, *db, *test)?;
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Binds each view and trigger of database `db`, and of the temp database
+/// when `db` is not temp, as SQLite's renameTestSchema does. SQLite tests
+/// the rows in the order of `sqlite_schema`. Here the views come first, in
+/// the order of the schema, and then the triggers by name, so that the error
+/// names the same object each time when more than one object fails.
+fn test_schema(conn: &Arc<Connection>, db: usize, test: crate::dialect::SchemaTest) -> Result<()> {
+    // A temp view or trigger can read a table of any database.
+    let temp = (db != crate::TEMP_DB_ID).then_some(crate::TEMP_DB_ID);
+    for db in std::iter::once(db).chain(temp) {
+        let objects: Vec<(crate::namespace::NamespaceRef, &str, String, String)> = conn
+            .with_schema(db, |schema| {
+                let mut objects = Vec::new();
+                for id in schema.namespace_ids() {
+                    let namespace = crate::namespace::NamespaceRef {
+                        database_id: db,
+                        id,
+                    };
+                    let views = schema.views(id).map(|(name, view)| {
+                        (namespace, "view", name.to_string(), view.sql.clone())
+                    });
+                    objects.extend(views);
+                    let mut triggers: Vec<_> = schema
+                        .triggers(id)
+                        .map(|t| (namespace, "trigger", t.name.clone(), t.sql.clone()))
+                        .collect();
+                    triggers.sort_by(|a, b| a.2.cmp(&b.2));
+                    objects.extend(triggers);
+                }
+                objects
+            });
+        for (namespace, object_type, name, sql) in objects {
+            crate::translate::alter_rename::test_schema_object(conn, namespace, &name, &sql)
+                .map_err(|e| {
+                    let dialect = conn.dialect();
+                    dialect.schema_object_broken_by_alter(object_type, &name, test, e)
+                })?;
+        }
+    }
+    Ok(())
 }
 
 pub fn op_if_neg(

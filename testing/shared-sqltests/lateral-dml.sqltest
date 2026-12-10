@@ -355,19 +355,6 @@ expect {
 }
 
 @setup data
-test rename-inner-column-read-by-a-view-with-lateral {
-    CREATE VIEW v1 AS SELECT t1.a, s.c FROM t1, LATERAL (SELECT c FROM t2 WHERE t2.a = t1.a) AS s;
-    ALTER TABLE t2 RENAME COLUMN c TO m;
-    SELECT * FROM v1 ORDER BY 1, 2;
-}
-expect {
-    1|10
-    2|20
-    2|30
-    3|40
-}
-
-@setup data
 test update-from-lateral-cannot-read-the-target-table {
     UPDATE t4 SET v = s.x FROM LATERAL (SELECT t4.a * 2 AS x) AS s;
 }
