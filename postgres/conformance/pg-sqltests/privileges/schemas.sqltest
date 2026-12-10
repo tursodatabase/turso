@@ -14,6 +14,7 @@ expect error {
     permission denied for schema public
 }
 
+@compat-gap "syntax:create-view"
 test role-without-privileges-cannot-create-view {
     CREATE ROLE sc_view_creator;
     SET ROLE sc_view_creator;
@@ -23,6 +24,8 @@ test role-without-privileges-cannot-create-view {
 expect error {
     permission denied for schema public
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test role-without-privileges-cannot-create-sequence {
     CREATE ROLE sc_sequence_creator;

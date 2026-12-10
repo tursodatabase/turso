@@ -411,7 +411,7 @@ impl PostgreSQLTranslator {
             NodeRef::RenameStmt(rename) => self.translate_rename_stmt(rename)?,
             NodeRef::IndexStmt(idx) => self.translate_create_index(idx)?,
             NodeRef::TruncateStmt(truncate) => self.translate_truncate(truncate)?,
-            NodeRef::ViewStmt(view) => self.translate_create_view(view)?,
+            NodeRef::ViewStmt(_) => self.translate_create_view()?,
             NodeRef::CreateTableAsStmt(ctas) => self.translate_create_table_as(ctas)?,
             NodeRef::CreateEnumStmt(enum_stmt) => self.translate_create_enum(enum_stmt)?,
             NodeRef::AlterEnumStmt(alter) => self.translate_alter_enum(alter)?,
@@ -2305,91 +2305,9 @@ impl PostgreSQLTranslator {
         })
     }
 
-    fn translate_create_view(
-        &self,
-        view: &pg_query::protobuf::ViewStmt,
-    ) -> Result<ast::Stmt, ParseError> {
-        let relation = view
-            .view
-            .as_ref()
-            .ok_or_else(|| ParseError::internal_error("CREATE VIEW: missing view name"))?;
-        let view_name = self.qualified_name_from_range_var(relation)?;
-
-        if view.replace {
-            return Err(ParseError::not_supported("CREATE OR REPLACE VIEW").with_hint("Run DROP VIEW and CREATE VIEW in one transaction. Views that use this view must be dropped and created again too."));
-        }
-        reject_temporary(relation, "CREATE TEMPORARY VIEW")?;
-        if relation.relpersistence == "u" {
-            return Err(ParseError::not_supported("CREATE UNLOGGED VIEW"));
-        }
-        if !view.options.is_empty() {
-            return Err(ParseError::not_supported("CREATE VIEW ... WITH (options)"));
-        }
-        if matches!(
-            pg_query::protobuf::ViewCheckOption::try_from(view.with_check_option),
-            Ok(pg_query::protobuf::ViewCheckOption::LocalCheckOption
-                | pg_query::protobuf::ViewCheckOption::CascadedCheckOption)
-        ) {
-            return Err(ParseError::not_supported(
-                "CREATE VIEW ... WITH CHECK OPTION",
-            ));
-        }
-
-        // Translate column aliases
-        let columns: Vec<ast::IndexedColumn> = view
-            .aliases
-            .iter()
-            .filter_map(|alias| match &alias.node {
-                Some(pg_query::protobuf::node::Node::String(s)) => Some(ast::IndexedColumn {
-                    col_name: exact_name(&s.sval),
-                    collation_name: None,
-                    order: None,
-                }),
-                _ => None,
-            })
-            .collect();
-
-        // Translate the query
-        let query_node = view
-            .query
-            .as_ref()
-            .ok_or_else(|| ParseError::internal_error("CREATE VIEW: missing query"))?;
-        let select_stmt = match &query_node.node {
-            Some(pg_query::protobuf::node::Node::SelectStmt(s)) => s,
-            _ => {
-                return Err(ParseError::internal_error(
-                    "CREATE VIEW: expected SELECT statement",
-                ));
-            }
-        };
-        let select = self.translate_select(select_stmt)?;
-        if !columns.is_empty() {
-            let ast::OneSelect::Select {
-                columns: result_columns,
-                ..
-            } = &select.body.select
-            else {
-                return Err(ParseError::not_supported("a column list on a VALUES view")
-                    .with_hint("Write the view as SELECT * FROM (VALUES ...) AS t(a, b)."));
-            };
-            let has_star = result_columns
-                .iter()
-                .any(|c| !matches!(c, ast::ResultColumn::Expr(..)));
-            if has_star || result_columns.len() != columns.len() {
-                return Err(ParseError::not_supported(
-                    "a view column list that does not name every select-list column",
-                )
-                .with_hint("Name the columns with AS in the query instead."));
-            }
-        }
-
-        Ok(ast::Stmt::CreateView {
-            temporary: false,
-            if_not_exists: false,
-            view_name,
-            columns,
-            select,
-        })
+    fn translate_create_view(&self) -> Result<ast::Stmt, ParseError> {
+        Err(ParseError::not_supported("CREATE VIEW")
+            .with_hint("Write the query out where you would use the view."))
     }
 
     /// Translate CREATE MATERIALIZED VIEW and CREATE TABLE AS (both parsed
@@ -14489,46 +14407,6 @@ mod tests {
     }
 
     #[test]
-    fn test_create_view_translation() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "CREATE VIEW active_users AS SELECT * FROM users WHERE active = true";
-        let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
-
-        if let ast::Stmt::CreateView {
-            view_name,
-            temporary,
-            ..
-        } = translated
-        {
-            assert_eq!(view_name.name.as_str(), "active_users");
-            assert!(!temporary);
-        } else {
-            panic!("Expected CreateView, got: {translated:?}");
-        }
-    }
-
-    #[test]
-    fn test_create_view_with_columns() {
-        let translator = PostgreSQLTranslator::new();
-        let sql = "CREATE VIEW v (col1, col2) AS SELECT a, b FROM t";
-        let parsed = crate::parse(sql).unwrap();
-        let translated = translator.translate(&parsed).unwrap();
-
-        if let ast::Stmt::CreateView {
-            view_name, columns, ..
-        } = translated
-        {
-            assert_eq!(view_name.name.as_str(), "v");
-            assert_eq!(columns.len(), 2);
-            assert_eq!(columns[0].col_name.as_str(), "col1");
-            assert_eq!(columns[1].col_name.as_str(), "col2");
-        } else {
-            panic!("Expected CreateView");
-        }
-    }
-
-    #[test]
     fn test_function_within_group_order_is_translated() {
         let translator = PostgreSQLTranslator::new();
         let sql = "SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY x) FROM test";
@@ -16418,42 +16296,18 @@ mod tests {
     }
 
     #[test]
-    fn fail_closed_create_or_replace_view() {
-        assert_not_supported(
-            "CREATE OR REPLACE VIEW v AS SELECT 1",
-            "CREATE OR REPLACE VIEW",
-        );
-    }
-
-    #[test]
-    fn fail_closed_view_column_list() {
-        assert_not_supported("CREATE UNLOGGED VIEW v AS SELECT 1", "UNLOGGED VIEW");
+    fn create_view_is_not_supported() {
         for sql in [
-            "CREATE VIEW v (p, q, r) AS SELECT a, b FROM t",
-            "CREATE VIEW v (p) AS SELECT a, b FROM t",
-            "CREATE VIEW v (p, q) AS SELECT * FROM t",
-        ] {
-            assert_not_supported(sql, "view column list");
-        }
-        assert_translates("CREATE VIEW v (p, q) AS SELECT a, b FROM t");
-        assert_translates("CREATE VIEW v AS SELECT * FROM t");
-    }
-
-    #[test]
-    fn fail_closed_create_view_clauses() {
-        assert_not_supported("CREATE TEMP VIEW v AS SELECT 1", "TEMPORARY VIEW");
-        assert_not_supported(
+            "CREATE VIEW v AS SELECT 1",
+            "CREATE VIEW v (p) AS SELECT a FROM t",
+            "CREATE OR REPLACE VIEW v AS SELECT 1",
+            "CREATE TEMP VIEW v AS SELECT 1",
+            "CREATE UNLOGGED VIEW v AS SELECT 1",
             "CREATE VIEW v WITH (security_barrier = true) AS SELECT 1",
-            "WITH (options)",
-        );
-        assert_not_supported(
-            "CREATE VIEW v AS SELECT a FROM t WHERE a > 0 WITH CHECK OPTION",
-            "CHECK OPTION",
-        );
-        assert_not_supported(
-            "CREATE VIEW v AS SELECT a FROM t WHERE a > 0 WITH LOCAL CHECK OPTION",
-            "CHECK OPTION",
-        );
+            "CREATE VIEW v AS SELECT a FROM t WITH CHECK OPTION",
+        ] {
+            assert_not_supported(sql, "CREATE VIEW");
+        }
     }
 
     #[test]

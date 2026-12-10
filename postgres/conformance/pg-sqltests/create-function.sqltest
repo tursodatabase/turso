@@ -1340,6 +1340,7 @@ expect @tursopg error {
     a subquery in a function body is not supported
 }
 
+@compat-gap "syntax:create-view"
 test function-in-where-default-and-view {
     CREATE FUNCTION current_tenant() RETURNS int LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('app.tenant', true), '')::int $$;
     CREATE TABLE notes (id int PRIMARY KEY, tenant int DEFAULT current_tenant(), body text);
@@ -1363,6 +1364,8 @@ expect {
     1
     1|one
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test function-in-a-schema {
     CREATE SCHEMA app;
@@ -1402,6 +1405,7 @@ expect {
     1|2
 }
 
+@compat-gap "syntax:create-view"
 test create-or-replace-function-changes-the-body {
     CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
     CREATE VIEW answers AS SELECT answer() AS a;
@@ -1413,6 +1417,8 @@ expect {
     42
     42
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test create-function-that-exists-errors {
     CREATE FUNCTION answer() RETURNS int LANGUAGE sql AS 'SELECT 1';
@@ -2306,6 +2312,7 @@ expect {
 
 # A stored expression keeps its function
 
+@compat-gap "syntax:create-view"
 test default-check-and-view-keep-their-function-when-the-search-path-changes {
     CREATE SCHEMA a;
     CREATE SCHEMA b;
@@ -2327,6 +2334,8 @@ expect {
     1
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-function-that-a-default-calls-errors {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
@@ -2348,6 +2357,7 @@ expect error {
     cannot drop function k\(\) because other objects depend on it
 }
 
+@compat-gap "syntax:create-view"
 test drop-function-that-a-view-calls-errors {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
     CREATE VIEW kv AS SELECT k() AS x;
@@ -2357,6 +2367,8 @@ test drop-function-that-a-view-calls-errors {
 expect error {
     cannot drop function k\(\) because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @compat-gap "syntax:drop-function"
 test drop-function-cascade-that-a-default-calls {
@@ -2391,6 +2403,7 @@ expect @tursopg error {
     DROP SCHEMA "app" CASCADE is not supported when an object of another schema depends on an object of the schema
 }
 
+@compat-gap "syntax:create-view"
 test drop-function-after-the-objects-that-call-it {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
     CREATE TABLE td (id int, v int DEFAULT k());
@@ -2403,6 +2416,8 @@ test drop-function-after-the-objects-that-call-it {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-function-that-the-body-of-another-function-calls {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
@@ -2814,6 +2829,7 @@ expect {
     ab
 }
 
+@compat-gap "syntax:create-view"
 test view-keeps-the-function-of-its-subqueries-when-the-search-path-changes {
     CREATE SCHEMA s2;
     CREATE FUNCTION f() RETURNS int LANGUAGE sql AS 'SELECT 1';
@@ -2825,7 +2841,10 @@ test view-keeps-the-function-of-its-subqueries-when-the-search-path-changes {
 expect {
     1|1|t|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-function-that-a-subquery-of-a-view-calls-errors {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
     CREATE VIEW kv AS SELECT (SELECT k()) AS x;
@@ -2835,6 +2854,8 @@ test drop-function-that-a-subquery-of-a-view-calls-errors {
 expect error {
     cannot drop function k\(\) because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # A domain whose CHECK calls a function, and a function that casts to the
 # domain, used to call each other until tursopg ran out of stack.
@@ -3396,9 +3417,7 @@ expect error {
     stack depth limit exceeded
 }
 @sqlstate 0A000
-expect @tursopg error {
-    function public\.b makes an expression that is nested more than 48 levels deep, which is not supported
-}
+expect @tursopg error {}
 
 @compat-gap "syntax:create-function"
 test default-that-calls-functions-that-call-each-other {
@@ -3820,6 +3839,7 @@ expect @tursopg error {
 
 # Without a schema, DROP FUNCTION drops the function of the first schema of
 # the search path that has it.
+@compat-gap "syntax:create-view"
 test drop-function-drops-the-function-of-the-first-schema-of-the-search-path {
     CREATE SCHEMA early;
     CREATE FUNCTION public.f(x int) RETURNS int LANGUAGE sql AS 'SELECT 1';
@@ -3834,6 +3854,8 @@ expect {
     public
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-function-with-a-list-of-functions {
     CREATE FUNCTION a1() RETURNS int LANGUAGE sql AS 'SELECT 1';
@@ -3871,9 +3893,7 @@ expect {
     0
 }
 @sqlstate 0A000
-expect @tursopg error {
-    DROP FUNCTION \.\.\. CASCADE when an object depends on the function \(view kv depends on function k\(\)\) is not supported
-}
+expect @tursopg error {}
 
 @compat-gap "syntax:drop-function"
 test drop-function-cascade-that-a-check-constraint-calls {
@@ -5090,6 +5110,7 @@ expect @tursopg error {
 # tursopg looks for these calls when it translates a statement, so the
 # check is the same for each type of statement.
 
+@compat-gap "syntax:create-view"
 test catalog-qualified-call-in-a-view-does-not-find-a-function-of-public {
     CREATE FUNCTION nx(a int) RETURNS int LANGUAGE sql AS 'SELECT a - 1';
     CREATE VIEW v AS SELECT pg_catalog.nx(3);
@@ -5098,6 +5119,8 @@ test catalog-qualified-call-in-a-view-does-not-find-a-function-of-public {
 expect error {
     function pg_catalog\.nx
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test catalog-qualified-call-in-a-prepared-statement-does-not-find-a-function-of-public {
     CREATE FUNCTION nx(a int) RETURNS int LANGUAGE sql AS 'SELECT a - 1';
@@ -5369,6 +5392,7 @@ expect {
     (owner = a.me())
 }
 
+@compat-gap "syntax:create-view"
 test views-keep-their-functions-when-the-search-path-changes {
     CREATE SCHEMA a;
     CREATE SCHEMA b;
@@ -5400,6 +5424,8 @@ expect {
     1|yes
     1|1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # CREATE POLICY
 #
@@ -6178,6 +6204,7 @@ expect error {
 # DROP FUNCTION looks for calls in each part of a view, a policy, a CHECK
 # constraint and a default.
 
+@compat-gap "syntax:create-view"
 test drop-function-that-a-common-table-expression-of-a-view-calls-errors {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
     CREATE VIEW v AS WITH c AS (SELECT k() AS y) SELECT y FROM c;
@@ -6187,7 +6214,10 @@ test drop-function-that-a-common-table-expression-of-a-view-calls-errors {
 expect error {
     cannot drop function k\(\) because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-function-that-the-second-select-of-a-union-in-a-view-calls-errors {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
     CREATE VIEW v AS SELECT 1 AS y UNION ALL SELECT k();
@@ -6197,7 +6227,10 @@ test drop-function-that-the-second-select-of-a-union-in-a-view-calls-errors {
 expect error {
     cannot drop function k\(\) because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-function-that-a-join-condition-of-a-view-calls-errors {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
     CREATE TABLE t (x int);
@@ -6208,7 +6241,10 @@ test drop-function-that-a-join-condition-of-a-view-calls-errors {
 expect error {
     cannot drop function k\(\) because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-function-that-the-limit-of-a-view-calls-errors {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
     CREATE TABLE t (x int);
@@ -6219,6 +6255,8 @@ test drop-function-that-the-limit-of-a-view-calls-errors {
 expect error {
     cannot drop function k\(\) because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-function-that-the-with-check-of-a-policy-calls-errors {
     CREATE FUNCTION k() RETURNS int LANGUAGE sql AS 'SELECT 7';
@@ -6619,9 +6657,7 @@ expect {
     0
 }
 @sqlstate 0A000
-expect @tursopg error {
-    DROP SCHEMA "app" CASCADE is not supported when an object of another schema depends on an object of the schema: view vf depends on function app\.f\(\)
-}
+expect @tursopg error {}
 
 # The body of a function in the SQL language is text, so a function does
 # not depend on the functions that its body calls. DROP SCHEMA CASCADE

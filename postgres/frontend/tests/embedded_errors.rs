@@ -374,7 +374,6 @@ fn lookup_and_input_errors_report_postgres_sqlstates() {
         ("SELECT currval('nosuchschema.q')", "42P01"),
         ("SELECT setval('nosuchschema.q', 1)", "42P01"),
         ("DROP VIEW nosuchschema.v", "3F000"),
-        ("CREATE VIEW nosuchschema.v AS SELECT 1", "3F000"),
         ("CREATE SEQUENCE nosuchschema.q", "3F000"),
         ("CREATE TABLE nosuchschema.t (a INT)", "3F000"),
         ("DROP TABLE nosuchschema.t", "3F000"),
@@ -2604,7 +2603,9 @@ fn catalog_checks_do_not_execute_during_prepare() {
     .unwrap();
     let conn = Connection::connect(&db).unwrap();
     let other = Connection::connect(&db).unwrap();
-    conn.execute("CREATE TABLE t (v INT); CREATE VIEW v AS SELECT v FROM t")
+    conn.execute("CREATE TABLE t (v INT)").unwrap();
+    conn.inner()
+        .execute("CREATE VIEW v AS SELECT v FROM t")
         .unwrap();
     other.execute("CREATE SEQUENCE t_v_idx; ALTER TABLE t ADD COLUMN w INT DEFAULT 9; INSERT INTO t (v) VALUES (7)")
         .unwrap();

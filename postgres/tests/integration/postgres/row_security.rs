@@ -292,18 +292,12 @@ fn left_join_shows_the_hidden_rows_as_nulls() {
 }
 
 #[test]
-fn subqueries_ctes_and_views_see_no_hidden_rows() {
+fn subqueries_and_ctes_see_no_hidden_rows() {
     let db = TempDatabase::builder().build();
     let conn = connect_with_documents(&db);
     conn.execute("CREATE TABLE notes (id int)").unwrap();
     conn.execute("INSERT INTO notes VALUES (1), (2)").unwrap();
     conn.execute("GRANT SELECT ON notes TO alice").unwrap();
-    conn.execute("CREATE VIEW document_ids AS SELECT id FROM documents")
-        .unwrap();
-    // A view reads its tables as its owner, so alice must own it for the
-    // view to hide the rows.
-    conn.execute("ALTER VIEW document_ids OWNER TO alice")
-        .unwrap();
 
     conn.execute("SET ROLE alice").unwrap();
 
@@ -313,7 +307,6 @@ fn subqueries_ctes_and_views_see_no_hidden_rows() {
         "SELECT id FROM notes WHERE id = (SELECT max(id) FROM documents)",
         "WITH d AS (SELECT id FROM documents) SELECT id FROM d",
         "SELECT id FROM (SELECT id FROM documents) d",
-        "SELECT id FROM document_ids",
         "SELECT id FROM documents UNION SELECT id FROM documents",
     ] {
         assert!(rows(&conn, sql).is_empty(), "{sql}");

@@ -109,6 +109,7 @@ expect {
     1|2
 }
 
+@compat-gap "syntax:create-view"
 test grant-select-on-view {
     CREATE ROLE gs_view_reader;
     CREATE TABLE gs_view_base (id INT);
@@ -121,6 +122,8 @@ test grant-select-on-view {
 expect {
     2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test grant-select-twice {
     CREATE ROLE gs_twice;

@@ -291,6 +291,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test a-view-that-casts-to-a-type-of-a-schema-keeps-the-type {
     CREATE SCHEMA s;
     CREATE TYPE s.color AS ENUM ('red', 'blue');
@@ -300,6 +301,8 @@ test a-view-that-casts-to-a-type-of-a-schema-keeps-the-type {
 expect {
     red
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test a-check-constraint-that-casts-to-a-type-of-a-schema-keeps-the-type {
     CREATE SCHEMA s;

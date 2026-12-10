@@ -21,7 +21,7 @@ A table with row-level security shows a role that is neither a superuser nor
 the table's owner only the rows that the table's policies allow it, which
 `CREATE POLICY` defines. Without policies, the role sees no rows, as in
 PostgreSQL. The policies apply wherever the table appears in a query: in
-joins, subqueries, common table expressions, views and `COPY ... TO STDOUT`.
+joins, subqueries, common table expressions and `COPY ... TO STDOUT`.
 In a `LEFT JOIN`, the columns of a row the role may not see read as NULL.
 The policies also limit which rows the role may insert, update and delete.
 Superusers and the table's owner see and write every row.
@@ -31,13 +31,6 @@ Superusers and the table's owner see and write every row.
 - `name`: The name of an existing table, optionally qualified with its schema.
 
 **Notes:**
-
-A view reads its tables as the view's owner, as in PostgreSQL, so it shows its
-readers the rows its owner sees. A view that a superuser or the table's owner
-owns shows every row; a view that another role owns shows the rows the
-policies allow that role. Unlike
-PostgreSQL, a superuser reading a view sees every row, whoever owns the
-view.
 
 Virtual tables that show the database file itself can only be read by a
 superuser.
@@ -126,7 +119,7 @@ role may not read.
 
 - `name`: The name of the policy, unique among the policies of the table.
 - `table_name`: The name of an existing table, optionally qualified with its
-  schema. Views and materialized views cannot have policies.
+  schema. Materialized views cannot have policies.
 - `PERMISSIVE`, `RESTRICTIVE`: How the policy combines with the others, as
   described above. The default is `PERMISSIVE`.
 - `FOR`: The command the policy applies to. The default is `ALL`.
@@ -401,9 +394,9 @@ dropped: the statement fails with `2BP01`, as in PostgreSQL, also with
 checked, as in PostgreSQL.
 
 `DROP FUNCTION` fails with `2BP01` while a default, a `CHECK` constraint or
-a view calls the function, as in PostgreSQL. The error names each object
+a default or a `CHECK` constraint calls the function, as in PostgreSQL. The error names each object
 that calls it. With `CASCADE`, PostgreSQL
-drops that default, constraint or view too; tursopg fails with `0A000`.
+drops that default or constraint too; tursopg fails with `0A000`.
 Drop the object that calls the function first. The body of another function
 that calls the function does not keep it: as in PostgreSQL, the function is
 dropped, and a call of the other function then fails.
@@ -568,13 +561,11 @@ where role_specification is:
 
 `GRANT` gives roles privileges on tables and sequences. `GRANT SELECT`
 lets roles read tables. A role that is not a superuser reads
-a table, view or materialized view only when it owns it or `SELECT` on it
+a table or materialized view only when it owns it or `SELECT` on it
 was granted to it or to `PUBLIC`, and an owner that revoked `SELECT` from
 itself with `REVOKE` no longer reads it; otherwise reading it, directly or through
 a join, subquery or CTE, fails with `permission denied for table` (SQLSTATE
-42501). As in PostgreSQL, a view's tables are read as the view's owner, so
-`SELECT` on a view is enough when its owner may read its tables. The
-engine's own tables, which have no row in `pg_class`, can only be read and
+42501). The engine's own tables, which have no row in `pg_class`, can only be read and
 written by a superuser: the `__turso_internal_*` tables, which hold catalogs
 such as the roles and the privileges of each table, and the counter that
 gives the oids.
@@ -587,8 +578,7 @@ control list, which `pg_class.relacl` shows in PostgreSQL's form: after
 `GRANT SELECT ON accounts TO reader` by the owner `postgres`, it reads
 `{postgres=arwdDxtm/postgres,reader=r/postgres}`. The list is `NULL` until
 the first `GRANT` or `REVOKE`, when the owner has every privilege and nobody
-else has any, as in PostgreSQL. `pg_class` does not list views yet, so a view's list
-is stored but not shown.
+else has any, as in PostgreSQL.
 
 **Parameters:**
 
@@ -958,4 +948,16 @@ CREATE ROLE jonathan;
 ALTER TABLE accounts OWNER TO jonathan;
 SET ROLE jonathan;
 DROP TABLE accounts;
+```
+
+### `CREATE VIEW` — not supported
+
+`CREATE VIEW` fails with `0A000` in every form: `OR REPLACE`, `TEMP`,
+`UNLOGGED`, column lists, `WITH (...)` and `WITH CHECK OPTION`. The hint says
+to write the query out where you would use the view. A common table expression
+or a subquery in the `FROM` clause does the same job inside one statement.
+
+```sql
+WITH active AS (SELECT id FROM users WHERE active)
+SELECT count(*) FROM active;
 ```

@@ -245,6 +245,7 @@ expect error {
     cannot drop sequence zz_dropseq because other objects depend on it
 }
 
+@compat-gap "syntax:create-view"
 test drop-sequence-refuses-when-a-view-uses-it {
     DROP VIEW IF EXISTS zz_dropseq_view;
     DROP SEQUENCE IF EXISTS zz_dropseq2;
@@ -256,6 +257,8 @@ test drop-sequence-refuses-when-a-view-uses-it {
 expect error {
     cannot drop sequence zz_dropseq2 because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-sequence-works-once-nothing-uses-it {
     DROP TABLE IF EXISTS zz_dropseq_user3;
@@ -270,6 +273,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-uses-its-serial-sequence {
     DROP VIEW IF EXISTS zz_serialview_view;
     DROP TABLE IF EXISTS zz_serialview;
@@ -281,6 +285,8 @@ test drop-table-refuses-when-a-view-uses-its-serial-sequence {
 expect error {
     cannot drop table zz_serialview because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-sequence-refuses-when-a-default-calls-it-inside-an-expression {
     DROP TABLE IF EXISTS zz_dropseq_expr_user;
