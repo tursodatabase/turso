@@ -2561,8 +2561,11 @@ impl ProgramBuilder {
         let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         self.txn_mode = TransactionMode::Write;
         self.write_databases.set(database_id)?;
-        self.write_database_cookies
-            .insert(database_id, schema_cookie);
+        // The epilogue takes the cookie of the main database from the schema.
+        if database_id != crate::MAIN_DB_ID {
+            self.write_database_cookies
+                .insert(database_id, schema_cookie);
+        }
         Ok(schema_cookie)
     }
 
@@ -2588,8 +2591,11 @@ impl ProgramBuilder {
             self.txn_mode = TransactionMode::Read;
         }
         self.read_databases.set(database_id)?;
-        self.read_database_cookies
-            .insert(database_id, schema_cookie);
+        // The epilogue takes the cookie of the main database from the schema.
+        if database_id != crate::MAIN_DB_ID {
+            self.read_database_cookies
+                .insert(database_id, schema_cookie);
+        }
         Ok(schema_cookie)
     }
 
