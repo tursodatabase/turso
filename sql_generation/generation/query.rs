@@ -33,6 +33,12 @@ impl Arbitrary for Create {
     }
 }
 
+/// The maximum number of rows that a generated join can give. This number is the product of
+/// the row counts of the joined tables, and an empty table counts as one row. The generator
+/// and the shadow model keep all rows of a join in memory, and a join of large tables can use
+/// all the memory of the host.
+pub const MAX_JOIN_ROWS: usize = 10_000;
+
 impl Arbitrary for FromClause {
     fn arbitrary<R: Rng + ?Sized, C: GenerationContext>(rng: &mut R, context: &C) -> Self {
         let opts = &context.opts().query.from_clause;
@@ -44,15 +50,25 @@ impl Arbitrary for FromClause {
 
         tables.retain(|t| t.name != table.name);
 
+        let mut max_rows = table.rows.len().max(1);
         let joins: Vec<_> = (0..num_joins)
             .filter_map(|_| {
-                if tables.is_empty() {
+                // Pick only from the tables that keep the join at or below MAX_JOIN_ROWS.
+                // When all tables fit, this pick gives the same table as a pick from all
+                // tables, so the limit changes only the plans that reach it.
+                let row_limit = MAX_JOIN_ROWS / max_rows;
+                let candidates: Vec<&Table> = tables
+                    .iter()
+                    .filter(|t| t.rows.len().max(1) <= row_limit)
+                    .collect();
+                if candidates.is_empty() {
                     return None;
                 }
-                let join_table = pick(&tables, rng).clone();
+                let join_table = pick(&candidates, rng);
                 let joined_table_name = join_table.name.clone();
+                max_rows *= join_table.rows.len().max(1);
 
-                tables.retain(|t| t.name != join_table.name);
+                tables.retain(|t| t.name != joined_table_name);
                 for row in &mut table.rows {
                     assert_eq!(
                         row.len(),
@@ -1118,6 +1134,77 @@ mod insert_tests {
                 panic!("expected INSERT VALUES");
             };
             assert!(values.iter().all(|row| row[0].0.as_int().is_some()));
+        }
+    }
+}
+
+#[cfg(test)]
+mod from_clause_tests {
+    use super::*;
+    use crate::generation::tests::TestContext;
+    use crate::generation::JoinWeight;
+    use rand::SeedableRng;
+
+    /// A generated FROM clause joins only tables whose row counts multiply to at most
+    /// MAX_JOIN_ROWS, and it still joins the tables that fit.
+    #[test]
+    fn from_clause_join_stays_under_row_limit() {
+        let mut context = TestContext::default();
+        context.opts.query.from_clause.joins = vec![JoinWeight {
+            num_joins: 2,
+            weight: 1,
+        }];
+        for name in ["big0", "big1", "big2"] {
+            context.tables.push(table_with_rows(name, 200));
+        }
+        for name in ["small0", "small1"] {
+            context.tables.push(table_with_rows(name, 5));
+        }
+        let row_count = |name: &str| {
+            let table = context.tables.iter().find(|t| t.name == name).unwrap();
+            table.rows.len().max(1)
+        };
+        let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(1);
+        let mut from_clauses_with_joins = 0;
+        for _ in 0..200 {
+            let from = FromClause::arbitrary(&mut rng, &context);
+            let SelectTable::Table(first_table) = &from.table else {
+                panic!("expected a table in the FROM clause");
+            };
+            let max_rows = from
+                .joins
+                .iter()
+                .fold(row_count(first_table), |rows, join| {
+                    rows * row_count(&join.table)
+                });
+            assert!(
+                max_rows <= MAX_JOIN_ROWS,
+                "the join of {first_table} and {:?} can give {max_rows} rows",
+                from.joins
+                    .iter()
+                    .map(|join| &join.table)
+                    .collect::<Vec<_>>()
+            );
+            if !from.joins.is_empty() {
+                from_clauses_with_joins += 1;
+            }
+        }
+        assert!(from_clauses_with_joins > 0, "no FROM clause had a join");
+    }
+
+    /// A table with one INTEGER column and the rows 0 to `row_count - 1`.
+    fn table_with_rows(name: &str, row_count: i64) -> Table {
+        Table {
+            name: name.into(),
+            columns: vec![Column {
+                name: "c".into(),
+                column_type: ColumnType::Integer,
+                constraints: vec![],
+            }],
+            rows: (0..row_count)
+                .map(|value| vec![SimValue(turso_core::Value::from_i64(value))])
+                .collect(),
+            indexes: vec![],
         }
     }
 }
