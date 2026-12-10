@@ -1681,11 +1681,99 @@ fn parse_table(
         );
     }
 
+    let sequence = resolver.with_schema(database_id, |schema| {
+        schema
+            .get_sequence(namespace.id, table_name.as_str())
+            .cloned()
+    });
+    if let Some(sequence) = sequence {
+        return parse_sequence_table(
+            table_references,
+            resolver,
+            program,
+            &sequence,
+            namespace,
+            table_name,
+            maybe_alias,
+            connection,
+        );
+    }
+
     unknown_table_error(
         resolver,
         namespace,
         qualified_name,
         &normalized_qualified_name,
+    )
+}
+
+/// Adds the state of `sequence` to `table_references` as the one-row relation
+/// `(last_value, log_cnt, is_called)` that a sequence is in PostgreSQL.
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn parse_sequence_table(
+    table_references: &mut TableReferences,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    sequence: &crate::schema::Sequence,
+    namespace: NamespaceRef,
+    table_name: &ast::Name,
+    maybe_alias: Option<&As>,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    roles::check_sequence_read(connection, namespace, &sequence.name)?;
+    let backing_table = crate::translate::sequence::sequence_backing_table_name(
+        &resolver.mangle_name(namespace, &sequence.name),
+    )
+    .replace('"', "\"\"");
+    let direction = if sequence.increment_by >= 0 {
+        "DESC"
+    } else {
+        "ASC"
+    };
+    let sql = format!(
+        "SELECT value AS last_value, CAST(0 AS BIGINT) AS log_cnt, \
+         CAST(is_called AS BOOLEAN) AS is_called \
+         FROM \"{backing_table}\" ORDER BY value {direction} LIMIT 1"
+    );
+    let (Some(ast::Cmd::Stmt(ast::Stmt::Select(select))), _) = resolver
+        .catalog
+        .dialect
+        .get_internal_dialect()
+        .parse_internal(&sql)?
+    else {
+        unreachable!("the statement is SELECT");
+    };
+    let view = View {
+        name: sequence.name.clone(),
+        sql,
+        select_stmt: select.clone(),
+        columns: crate::alloc::vec![],
+        explicit_columns: crate::alloc::vec![],
+    };
+    let view_plan = resolver.with_view_scope(
+        NamespaceRef::root_of(namespace.database_id),
+        sequence.name.clone(),
+        || {
+            bind_select_plan(
+                select,
+                resolver,
+                program,
+                table_references.outer_query_refs(),
+                &BindScope::default(),
+                QueryDestination::placeholder_for_subquery(),
+                connection,
+            )
+        },
+    )?;
+    add_view_table(
+        table_references,
+        resolver,
+        program,
+        &view,
+        view_plan,
+        table_name,
+        maybe_alias,
     )
 }
 
