@@ -1,0 +1,240 @@
+use std::{fs, path::PathBuf, process::Command};
+use turso_pg_dump_fuzzer::runner::{psql_command, TursopgServer};
+
+struct Server {
+    server: TursopgServer,
+    _directory: tempfile::TempDir,
+}
+
+impl Server {
+    fn start() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        let server = TursopgServer::start(
+            &tool("TURSOPG_BINARY", "target/debug/tursopg"),
+            directory.path(),
+        )
+        .unwrap();
+        Self {
+            server,
+            _directory: directory,
+        }
+    }
+
+    fn dsn(&self) -> String {
+        self.server.dsn()
+    }
+
+    fn execute(&self, sql: &str) {
+        let output = psql_command(&tool("PSQL", "psql"), &self.dsn())
+            .args(["--command", sql])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "psql failed for {sql}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn dump(&self) -> String {
+        let output = Command::new(tool("PG_DUMP", "pg_dump"))
+            .args(["--no-password", "--no-owner", "--dbname"])
+            .arg(self.dsn())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "pg_dump failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let dump = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !dump.contains("__turso"),
+            "the dump names an internal object:\n{dump}"
+        );
+        dump
+    }
+}
+
+fn tool(variable: &str, default: &str) -> PathBuf {
+    std::env::var_os(variable).map_or_else(
+        || {
+            let path = PathBuf::from(default);
+            if path.starts_with("target") {
+                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../..")
+                    .join(path)
+            } else {
+                path
+            }
+        },
+        PathBuf::from,
+    )
+}
+
+fn dump_after(sql: &[&str]) -> String {
+    let server = Server::start();
+    for statement in sql {
+        server.execute(statement);
+    }
+    server.dump()
+}
+
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_writes_a_fresh_sequence_that_has_not_been_called() {
+    let dump = dump_after(&["CREATE SEQUENCE fresh"]);
+    assert!(dump.contains("CREATE SEQUENCE public.fresh"));
+    assert!(dump.contains("setval('public.fresh', 1, false)"));
+}
+
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_writes_the_last_value_of_a_called_sequence() {
+    let dump = dump_after(&[
+        "CREATE SEQUENCE stepped START 10 INCREMENT 5",
+        "SELECT nextval('stepped'), nextval('stepped')",
+    ]);
+    assert!(dump.contains("setval('public.stepped', 15, true)"));
+}
+
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_writes_the_last_value_of_a_descending_sequence() {
+    let dump = dump_after(&[
+        "CREATE SEQUENCE down INCREMENT -3 MINVALUE -100 MAXVALUE 100 START 100",
+        "SELECT nextval('down'), nextval('down')",
+    ]);
+    assert!(dump.contains("setval('public.down', 97, true)"));
+}
+
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_writes_a_value_that_setval_chose() {
+    let dump = dump_after(&[
+        "CREATE SEQUENCE chosen",
+        "SELECT setval('chosen', 40, false)",
+    ]);
+    assert!(dump.contains("setval('public.chosen', 40, false)"));
+}
+
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_of_a_bigserial_table_keeps_every_table_and_the_next_value() {
+    let dump = dump_after(&[
+        "CREATE TABLE t (id bigserial PRIMARY KEY, title text)",
+        "CREATE TABLE other (id integer PRIMARY KEY)",
+        "INSERT INTO t (title) VALUES ('a'), ('b')",
+    ]);
+    assert!(dump.contains("CREATE TABLE public.t "));
+    assert!(dump.contains("CREATE TABLE public.other "));
+    assert!(dump.contains("setval('public.t_id_seq', 2, true)"));
+    assert!(dump.contains("DEFAULT nextval('public.t_id_seq'::regclass)"));
+}
+
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_of_an_identity_column_keeps_the_next_value() {
+    let dump = dump_after(&[
+        "CREATE TABLE ident (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text)",
+        "INSERT INTO ident (v) VALUES ('x'), ('y'), ('z')",
+    ]);
+    assert!(dump.contains("setval('public.ident_id_seq', 3, true)"));
+}
+
+#[test]
+#[ignore = "needs tursopg, psql and pg_dump; run by make test-pgdump"]
+fn dump_writes_sequences_of_other_schemas() {
+    let dump = dump_after(&[
+        "CREATE SCHEMA app",
+        "CREATE SEQUENCE app.counter START 7",
+        "SELECT nextval('app.counter')",
+    ]);
+    assert!(dump.contains("setval('app.counter', 7, true)"));
+}
+
+fn reference_psql(dsn: &str, database: &str, args: &[&str]) -> String {
+    let mut url = url::Url::parse(dsn).unwrap();
+    url.set_path(&format!("/{database}"));
+    let output = psql_command(&tool("PSQL", "psql"), url.as_str())
+        .arg("-At")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "psql {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+#[ignore = "needs tursopg, psql, pg_dump and PG_DSN; run by make test-pgdump"]
+fn dump_of_serial_and_sequence_tables_restores_into_postgres() {
+    let dsn = std::env::var("PG_DSN").expect("PG_DSN names the PostgreSQL server");
+    let server = Server::start();
+    for statement in [
+        "CREATE TABLE t (id bigserial PRIMARY KEY, title text)",
+        "CREATE TABLE other (id integer PRIMARY KEY)",
+        "INSERT INTO t (title) VALUES ('a'), ('b')",
+        "CREATE TABLE small (id smallserial PRIMARY KEY, n serial)",
+        "INSERT INTO small DEFAULT VALUES",
+        "CREATE SEQUENCE manual START 5",
+        "CREATE TABLE manual_default (id bigint DEFAULT nextval('manual'), w int)",
+        "CREATE SCHEMA app",
+        "CREATE TABLE app.s (id serial PRIMARY KEY)",
+        "CREATE TABLE cast_default (id bigint DEFAULT nextval('manual'::regclass))",
+        "CREATE TABLE currval_default (id bigint DEFAULT currval('manual'))",
+        "CREATE TABLE setval_default (id bigint DEFAULT setval('manual', 7))",
+        "CREATE TABLE upper_default (id bigint DEFAULT nextval('APP.S_ID_SEQ'))",
+        "CREATE TABLE ident (id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY, v text)",
+        "INSERT INTO ident (v) VALUES ('x'), ('y')",
+    ] {
+        server.execute(statement);
+    }
+    let dump = server.dump();
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("dump.sql");
+    fs::write(&file, dump).unwrap();
+
+    let database = format!("restore_{}", std::process::id());
+    reference_psql(
+        &dsn,
+        "postgres",
+        &["--command", &format!("CREATE DATABASE \"{database}\"")],
+    );
+    let restored = std::panic::catch_unwind(|| {
+        reference_psql(&dsn, &database, &["--file", file.to_str().unwrap()]);
+        reference_psql(
+            &dsn,
+            &database,
+            &[
+                "--command",
+                "INSERT INTO t (title) VALUES ('c') RETURNING id",
+                "--command",
+                "INSERT INTO small DEFAULT VALUES RETURNING id, n",
+                "--command",
+                "INSERT INTO manual_default (w) VALUES (1) RETURNING id",
+                "--command",
+                "INSERT INTO app.s DEFAULT VALUES RETURNING id",
+                "--command",
+                "INSERT INTO ident (v) VALUES ('z') RETURNING id",
+            ],
+        )
+    });
+    reference_psql(
+        &dsn,
+        "postgres",
+        &[
+            "--command",
+            &format!("DROP DATABASE \"{database}\" WITH (FORCE)"),
+        ],
+    );
+    let output = restored.unwrap();
+    let lines: Vec<_> = output
+        .lines()
+        .filter(|line| !line.starts_with("INSERT"))
+        .collect();
+    assert_eq!(lines, ["3", "2|2", "5", "1", "3"]);
+}

@@ -39,7 +39,7 @@ SHARED_TESTS := ../../testing/shared-sqltests
 # 2 * num_cpu (arbitrary multiplier)
 POSTGRES_JOBS ?= $(shell expr 2 \* $$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2))
 
-.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump fuzz-pgdump build-dump-fuzzer run-upstream clean
+.PHONY: all build build-tursopg build-runner check run test run-one run-embedded run-one-embedded run-postgres run-one-postgres gaps check-gap-removals run-sqlstate-fuzzer run-identifier-fuzzer test-pgdump test-pgdump-integration fuzz-pgdump build-dump-fuzzer run-upstream clean
 
 # Build everything
 all: build
@@ -124,7 +124,10 @@ run-identifier-fuzzer:
 build-dump-fuzzer:
 	cd $(ROOT_DIR) && cargo build $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer
 
-test-pgdump: build-tursopg build-dump-fuzzer
+test-pgdump-integration: build-tursopg
+	./with-postgres.sh sh -c 'cd $(ROOT_DIR) && TURSOPG_BINARY="$(TURSOPG)" cargo test $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer --test pg_dump -- --ignored'
+
+test-pgdump: build-tursopg build-dump-fuzzer test-pgdump-integration
 	cd $(ROOT_DIR) && cargo test $(FUZZER_CARGO_PROFILE) --package turso_pg_dump_fuzzer
 	@for fixture in $(or $(FILE),$(wildcard pgdump/*.sql)); do \
 		./with-postgres.sh "$(PGDUMP_FUZZER)" --binary "$(TURSOPG)" --output pgdump/results replay "$$fixture" || exit $$?; \
