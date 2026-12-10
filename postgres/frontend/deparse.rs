@@ -4,7 +4,7 @@
 //!
 //! The catalog stores what the engine compiled the condition into, so this
 //! turns the engine's forms back into PostgreSQL's: `LIKE 'a%'` and `GLOB 'a*'` are printed
-//! as `~~ 'a%'::text`, `CAST (1 AS boolean)` as `true`. PostgreSQL prints the
+//! as `~~ 'a%'::text`. PostgreSQL prints the
 //! condition after resolving types, with every operator in parentheses and
 //! the casts PostgreSQL adds where types meet, such as `'x'::text`,
 //! `(v)::text` for a `varchar` column and `(1)::numeric` for a `numeric`
@@ -78,7 +78,7 @@ fn enum_type_name(conn: &Connection, declared_type: &str) -> Option<String> {
     crate::catalog::custom_type_name(conn, crate::catalog::user_type_oid(type_def.stored_name()))
 }
 
-/// FIXME(pg-catalog): This recomputes the PostgreSQL type of each printed expression by hand: it hand-codes the implicit pg_cast entries among smallint, integer, bigint and numeric (`number_rank`), and finds a boolean constant by the shape `CAST(1 AS boolean)` that the translator lowers `true` to. The typed expression tree of the binder, with its implicit casts from pg_cast, replaces this.
+/// FIXME(pg-catalog): This recomputes the PostgreSQL type of each printed expression by hand: it hand-codes the implicit pg_cast entries among smallint, integer, bigint and numeric (`number_rank`). The typed expression tree of the binder, with its implicit casts from pg_cast, replaces this.
 /// The types that decide how PostgreSQL prints an expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PgType {
@@ -323,18 +323,6 @@ impl Printer<'_> {
                         Some(positive) => signed_number_text(true, positive),
                         None => signed_number_text(false, &text),
                     }
-                }
-                _ => None,
-            },
-            ast::Expr::Cast {
-                expr,
-                type_name: Some(type_name),
-            } if type_name.name.eq_ignore_ascii_case("boolean") => match expr.as_ref() {
-                ast::Expr::Literal(ast::Literal::Numeric(value)) if value == "1" => {
-                    Some(Printed::new("true", PgType::Boolean))
-                }
-                ast::Expr::Literal(ast::Literal::Numeric(value)) if value == "0" => {
-                    Some(Printed::new("false", PgType::Boolean))
                 }
                 _ => None,
             },
@@ -898,8 +886,8 @@ mod tests {
                 "\"owner\" = (SELECT `CURRENT_USER` \"current_user\")",
                 "(owner = ( SELECT CURRENT_USER AS \"current_user\"))",
             ),
-            ("CAST (1 AS boolean)", "true"),
-            ("CAST (0 AS boolean)", "false"),
+            ("TRUE", "true"),
+            ("FALSE", "false"),
             (
                 "(\"id\" > 0) AND (\"id\" < 10) AND \"published\"",
                 "((id > 0) AND (id < 10) AND published)",
@@ -969,7 +957,7 @@ mod tests {
             ("-1", "int4", "'-1'::integer"),
             ("1.5", "NUMERIC(10, 2)", "1.5"),
             ("3000000000", "BIGINT", "'3000000000'::bigint"),
-            ("CAST (1 AS boolean)", "BOOLEAN", "true"),
+            ("TRUE", "BOOLEAN", "true"),
             ("1 + 2", "int4", "(1 + 2)"),
             ("`CURRENT_USER`", "TEXT", "CURRENT_USER"),
             ("\"id\" - (1 - \"n\")", "BIGINT", "(id - (1 - n))"),

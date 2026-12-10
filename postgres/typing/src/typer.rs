@@ -136,6 +136,13 @@ impl Typer<'_> {
                 let value = ast::Literal::Numeric(text.clone());
                 Ok((ast::Expr::TypedConst { value, ty }, ty))
             }
+            // PostgreSQL types `true` and `false` as constants of type bool
+            // (make_const in parse_node.c).
+            ast::Expr::Literal(value @ (ast::Literal::True | ast::Literal::False)) => {
+                let ty = self.builtin("bool")?;
+                let value = value.clone();
+                Ok((ast::Expr::TypedConst { value, ty }, ty))
+            }
             ast::Expr::Column { table, column, .. } => {
                 let ty = self
                     .context

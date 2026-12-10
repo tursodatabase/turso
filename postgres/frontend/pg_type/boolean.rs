@@ -119,8 +119,8 @@ fn bool_cast(value: &Value, _params: &[Value]) -> Result<Value> {
 }
 
 /// Registers the function of the pg_cast row from integer to boolean
-/// (`int4_bool`) under its pg_proc oid, for the typed calls of that cast. The
-/// translator writes the constant `true` as a cast of 1 to boolean.
+/// (`int4_bool`) under its pg_proc oid, for the typed calls of that cast,
+/// such as `n::boolean`.
 pub(crate) fn register_boolean_cast_functions(options: OpenOptions) -> OpenOptions {
     let oid = |name| pg_type_oid(name).expect("int4 and bool are pg_type rows");
     let (int4, bool) = (oid("int4"), oid("bool"));

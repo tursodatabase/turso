@@ -4631,16 +4631,13 @@ impl PostgreSQLTranslator {
                         }),
                     })
                 }
-                pg_query::protobuf::a_const::Val::Boolval(b) => Ok(ast::Expr::Cast {
-                    expr: Box::new(ast::Expr::Literal(ast::Literal::Numeric(
-                        if b.boolval { "1" } else { "0" }.to_string(),
-                    ))),
-                    type_name: Some(ast::Type {
-                        name: "boolean".to_string(),
-                        size: None,
-                        array_dimensions: 0,
-                    }),
-                }),
+                pg_query::protobuf::a_const::Val::Boolval(b) => {
+                    Ok(ast::Expr::Literal(if b.boolval {
+                        ast::Literal::True
+                    } else {
+                        ast::Literal::False
+                    }))
+                }
                 _ => Err(ParseError::sqlstate(
                     SQLSTATE_FEATURE_NOT_SUPPORTED,
                     "Unsupported constant type".to_string(),
@@ -14039,7 +14036,7 @@ mod tests {
             ),
             (
                 "SELECT * FROM t1 LEFT JOIN LATERAL (SELECT t1.a) s ON true",
-                "SELECT * FROM t1 LEFT OUTER JOIN LATERAL (SELECT t1.a) s ON CAST (1 AS boolean)",
+                "SELECT * FROM t1 LEFT OUTER JOIN LATERAL (SELECT t1.a) s ON TRUE",
             ),
             (
                 "SELECT * FROM t1, (SELECT 1) s",
