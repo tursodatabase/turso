@@ -49,6 +49,35 @@ pub(crate) fn type_expr(
     Ok(())
 }
 
+/// The type that the PostgreSQL 18 typer gives `expr`, an expression that
+/// reads no column, or None when the typer can't type all of `expr`. The
+/// type does not depend on which functions the engine runs, so the typer
+/// can give it for a function that the engine does not run.
+pub(crate) fn type_without_columns(expr: &ast::Expr) -> Option<ast::DialectType> {
+    turso_pg_typing::type_expr(expr, &RegisteredNames, &NoColumns)
+        .ok()
+        .map(|(_, ty)| ty)
+}
+
+/// What the typer reads from the engine for an expression that reads no
+/// column. The typer reads only the type of the expression, so each
+/// function counts as one that the engine runs.
+struct NoColumns;
+
+impl ast::TypingContext for NoColumns {
+    fn column_type(
+        &self,
+        _table: ast::TableInternalId,
+        _column: usize,
+    ) -> Option<ast::DialectType> {
+        None
+    }
+
+    fn has_function(&self, _function: ast::FunctionId, _arg_count: usize) -> bool {
+        true
+    }
+}
+
 /// The type that a column declared as `name` has: the built-in type that
 /// tursopg registers under that name.
 pub(crate) fn declared_type(name: &str) -> Option<ast::DialectType> {

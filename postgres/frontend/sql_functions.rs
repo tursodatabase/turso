@@ -272,7 +272,6 @@ pub(crate) fn create_statement(
     check_catalog_qualified_calls(conn, &stmt.definition.catalog_qualified_calls)?;
     let definition = Definition::new(stmt.definition.clone())?;
     check_name_is_not_built_in(conn, &stmt.name, definition.parameters.len())?;
-    definition.check_body_compiles(conn)?;
 
     let argument_count = definition.parameters.len();
     let schema = conn.current_schema();
@@ -342,6 +341,12 @@ pub(crate) fn create_statement(
             }
         }
     }
+    // PostgreSQL's ProcedureCreate checks the function that the statement
+    // replaces before the validator of the language checks the body. The
+    // type check comes before the compile of the body, which fails for a
+    // type that has no cast to the return type, such as integer for date.
+    check_return_type(&stmt.definition)?;
+    definition.check_body_compiles(conn)?;
     let body = Box::new(definition.body.clone());
     crate::session::session_state(conn)?.keep_created_function(&stmt.sql, definition);
     Ok(ast::Stmt::CreateFunction {
@@ -351,6 +356,110 @@ pub(crate) fn create_statement(
         body,
         sql: stmt.sql.clone(),
     })
+}
+
+/// Fails as PostgreSQL's check_sql_stmt_retval does when the value that
+/// the body of `definition` selects has a type that PostgreSQL does not
+/// convert to the return type on assignment, such as boolean for a
+/// function that returns integer. `definition` is what the translator gives,
+/// where the body is that value cast to the return type.
+// FIXME(pg-catalog): tursopg knows the type of the value only for a string literal or NULL that the body selects directly, a number, a cast, a parameter, and an arithmetic, bitwise or comparison operator on such values that has a pg_operator row for exactly their types. Another value, such as a function call, is cast to the return type also when PostgreSQL refuses its type: `RETURNS int AS 'SELECT lower(''a'')'` is created, and a call fails. An expression tree that carries PostgreSQL types gives the type of each value.
+fn check_return_type(definition: &SqlFunctionDefinition) -> turso_core::Result<()> {
+    let ast::Expr::Cast {
+        expr: value,
+        type_name: Some(return_type),
+    } = &definition.body
+    else {
+        unreachable!("translate_function_body casts the body to the return type");
+    };
+    let (Some(return_type), Some(value_type)) = (
+        crate::typing_hook::declared_type(&return_type.name),
+        selected_type(value, &definition.parameters),
+    ) else {
+        return Ok(());
+    };
+    // An error is a type that the port of PostgreSQL's coercion rules does
+    // not handle, such as a domain. Such a value is cast to the return type.
+    if crate::resolve::can_coerce_type(
+        &crate::resolve::PgCatalog,
+        &[i64::from(value_type.id.0)],
+        &[i64::from(return_type.id.0)],
+        turso_core::dialect::CastContext::Assignment,
+    ) != Ok(false)
+    {
+        return Ok(());
+    }
+    let type_name = |ty: ast::DialectType| crate::functions::format_type(i64::from(ty.id.0), None);
+    Err(sqlstate_error(
+        SQLSTATE_INVALID_FUNCTION_DEFINITION,
+        format!(
+            "return type mismatch in function declared to return {}",
+            type_name(return_type)
+        ),
+        Some(format!("Actual return type is {}.", type_name(value_type))),
+    ))
+}
+
+/// The type that PostgreSQL gives `value`, which a function body with
+/// `parameters` selects, or None when tursopg does not know it. The body
+/// reads a parameter as the translator writes it: `$1` as a variable, a name
+/// as a column.
+fn selected_type(
+    value: &ast::Expr,
+    parameters: &[SqlFunctionParameter],
+) -> Option<ast::DialectType> {
+    let mut value = value;
+    while let ast::Expr::Parenthesized(items) = value {
+        let [item] = items.as_slice() else {
+            return None;
+        };
+        value = item;
+    }
+    // A string literal or NULL has no type until PostgreSQL gives it one
+    // where it is used. A query gives the type text to such a value that it
+    // selects (resolveTargetListUnknowns).
+    if matches!(
+        value,
+        ast::Expr::Literal(ast::Literal::String(_) | ast::Literal::Null)
+    ) {
+        return crate::typing_hook::declared_type("text");
+    }
+    let type_of_parameter = |parameter: Option<&SqlFunctionParameter>| {
+        parameter.and_then(|parameter| crate::typing_hook::declared_type(&parameter.type_name))
+    };
+    // The typer types neither a parameter nor the operand of each cast, but
+    // their types are known: each one becomes a constant of its type.
+    let mut typed = value.clone();
+    walk_expr_mut(&mut typed, &mut |expr| {
+        let ty = match expr {
+            // A cast gives a value of the type that it names, whatever its
+            // operand is.
+            ast::Expr::Cast {
+                type_name: Some(type_name),
+                ..
+            } if type_name.array_dimensions == 0 => {
+                crate::typing_hook::declared_type(&type_name.name)
+            }
+            ast::Expr::Id(name) => type_of_parameter(
+                parameters
+                    .iter()
+                    .find(|parameter| parameter.name.as_deref() == Some(name.as_str())),
+            ),
+            ast::Expr::Parameter(variable) => {
+                type_of_parameter(parameters.get(variable.index.get() as usize - 1))
+            }
+            _ => return Ok(WalkControl::Continue),
+        };
+        if let Some(ty) = ty {
+            *expr = ast::Expr::TypedConst {
+                value: ast::Literal::Null,
+                ty,
+            };
+        }
+        Ok(WalkControl::SkipChildren)
+    })
+    .ok()?;
+    crate::typing_hook::type_without_columns(&typed)
 }
 
 /// What the CREATE FUNCTION statement with the text `sql` defines.

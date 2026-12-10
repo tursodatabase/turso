@@ -5387,7 +5387,8 @@ impl PostgreSQLTranslator {
             return Err(unsupported());
         };
         let value = target.val.as_deref().ok_or_else(unsupported)?;
-        // FIXME(pg-catalog): The body is cast to the return type with an explicit cast, so a body of another type is accepted: `RETURNS int AS 'SELECT ''abc''::text'` is created, and a call fails when the text is not a number. PostgreSQL's check_sql_fn_retval accepts the body only when its type is the return type or has an implicit or assignment cast to it (pg_cast.castcontext 'i' or 'a'), and fails with 42P13 "return type mismatch" otherwise; there is no such cast from text to integer. An expression tree that carries PostgreSQL types, with the casts of pg_cast, replaces the explicit cast.
+        // The frontend refuses a value whose type PostgreSQL does not convert
+        // to the return type, as PostgreSQL's check_sql_stmt_retval does.
         self.translate_expr(&pg_query::protobuf::Node {
             node: Some(Node::TypeCast(Box::new(pg_query::protobuf::TypeCast {
                 arg: Some(Box::new(value.clone())),
