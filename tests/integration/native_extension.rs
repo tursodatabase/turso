@@ -2291,6 +2291,152 @@ fn c_and_native_tables_share_cursor_dispatch() {
     );
 }
 
+/// Like SQLite, each schema load connects every virtual table again, so the
+/// module makes a new table object. ALTER TABLE loads the schema, so a module
+/// that keeps its rows in the table object loses them at each ALTER TABLE:
+/// RENAME TO of the virtual table, and ADD or DROP COLUMN of another table.
+#[test]
+fn virtual_table_connects_again_after_alter_table() {
+    let conn = c_store_connection();
+    let values = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("CREATE VIRTUAL TABLE kv USING c_store_module")
+        .unwrap();
+    conn.execute("INSERT INTO kv VALUES (1)").unwrap();
+    assert_eq!(
+        values("SELECT value FROM kv"),
+        vec![vec![Value::from_i64(1)]]
+    );
+
+    conn.execute("ALTER TABLE kv RENAME TO renamed").unwrap();
+    assert!(values("SELECT value FROM renamed").is_empty());
+    conn.execute("INSERT INTO renamed VALUES (2)").unwrap();
+    assert_eq!(
+        values("SELECT value FROM renamed"),
+        vec![vec![Value::from_i64(2)]]
+    );
+
+    conn.execute("ALTER TABLE t ADD COLUMN b").unwrap();
+    assert!(values("SELECT value FROM renamed").is_empty());
+    conn.execute("INSERT INTO renamed VALUES (3)").unwrap();
+    conn.execute("ALTER TABLE t DROP COLUMN b").unwrap();
+    conn.execute("INSERT INTO renamed VALUES (4)").unwrap();
+    assert_eq!(
+        values("SELECT value FROM renamed"),
+        vec![vec![Value::from_i64(4)]]
+    );
+
+    conn.execute("DROP TABLE renamed").unwrap();
+    assert!(values("SELECT name FROM sqlite_schema WHERE name = 'renamed'").is_empty());
+}
+
+/// A RENAME TO that a transaction rolls back leaves the old name. A later
+/// ALTER TABLE of another table loads the schema again, and the table is
+/// usable and can be dropped under the old name.
+#[test]
+fn virtual_table_rename_rolled_back() {
+    let conn = c_store_connection();
+    let values = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("CREATE VIRTUAL TABLE kv USING c_store_module")
+        .unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("ALTER TABLE kv RENAME TO r").unwrap();
+    conn.execute("INSERT INTO r VALUES (1)").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    assert!(conn.prepare("SELECT value FROM r").is_err());
+
+    conn.execute("ALTER TABLE t ADD COLUMN b").unwrap();
+    conn.execute("INSERT INTO kv VALUES (2)").unwrap();
+    assert_eq!(
+        values("SELECT value FROM kv"),
+        vec![vec![Value::from_i64(2)]]
+    );
+
+    conn.execute("DROP TABLE kv").unwrap();
+    assert_eq!(
+        values("SELECT name FROM sqlite_schema"),
+        vec![vec![Value::build_text("t")]]
+    );
+}
+
+/// COMMIT and ROLLBACK reach each table object that the transaction wrote,
+/// also an object that an ALTER TABLE in the same transaction replaced.
+#[test]
+fn virtual_table_transaction_commit_and_rollback() {
+    let conn = c_store_connection();
+    let values = |sql: &str| conn.prepare(sql).unwrap().run_collect_rows().unwrap();
+
+    conn.execute("CREATE TABLE t(a)").unwrap();
+    conn.execute("CREATE VIRTUAL TABLE kv USING c_store_module")
+        .unwrap();
+    conn.execute("INSERT INTO kv VALUES (1)").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO kv VALUES (2)").unwrap();
+    conn.execute("COMMIT").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO kv VALUES (3)").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        values("SELECT value FROM kv"),
+        vec![vec![Value::from_i64(1)], vec![Value::from_i64(2)]]
+    );
+
+    // The module asserts that each table object gets one xBegin and one
+    // xCommit, and the INSERT fails without xBegin.
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO kv VALUES (4)").unwrap();
+    conn.execute("ALTER TABLE t ADD COLUMN b").unwrap();
+    conn.execute("INSERT INTO kv VALUES (5)").unwrap();
+    conn.execute("COMMIT").unwrap();
+    assert_eq!(
+        values("SELECT value FROM kv"),
+        vec![vec![Value::from_i64(5)]]
+    );
+
+    conn.execute("BEGIN").unwrap();
+    conn.execute("INSERT INTO kv VALUES (6)").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        values("SELECT value FROM kv"),
+        vec![vec![Value::from_i64(5)]]
+    );
+}
+
+/// The schema load after CREATE VIRTUAL TABLE calls the module. When the
+/// module fails, the statement fails and leaves no table, as in SQLite.
+#[test]
+fn virtual_table_create_error_leaves_no_table() {
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)));
+    let api = unsafe { conn._build_turso_ext() };
+    let code = unsafe { CArgumentsModule::register_CArgumentsModule(&api) };
+    unsafe { conn._free_extension_ctx(api) };
+    assert_eq!(code, ResultCode::OK);
+
+    assert!(conn
+        .execute("CREATE VIRTUAL TABLE bad USING c_arguments_module(1)")
+        .is_err());
+    assert!(conn.prepare("SELECT * FROM bad").is_err());
+    let rows = conn
+        .prepare("SELECT name FROM sqlite_schema")
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert!(rows.is_empty());
+    conn.execute("CREATE TABLE t(a)").unwrap();
+}
+
+fn c_store_connection() -> Arc<Connection> {
+    let conn = connection(OpenOptions::new(Arc::new(SqliteDialect)));
+    let api = unsafe { conn._build_turso_ext() };
+    let code = unsafe { CStoreModule::register_CStoreModule(&api) };
+    unsafe { conn._free_extension_ctx(api) };
+    assert_eq!(code, ResultCode::OK);
+    conn
+}
+
 fn connection(options: OpenOptions) -> Arc<Connection> {
     Database::open(Arc::new(MemoryIO::new()), ":memory:", options)
         .unwrap()

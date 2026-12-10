@@ -87,10 +87,10 @@ impl ExtensionTable {
         }
     }
 
-    pub(crate) fn open(&self, connection: Arc<Connection>, id: u64) -> Result<ExtensionCursor> {
+    pub(crate) fn open(&self, connection: Arc<Connection>) -> Result<ExtensionCursor> {
         match self {
-            Self::C(table) => Ok(ExtensionCursor::C(table.open(connection, id)?)),
-            Self::Native(table) => Ok(ExtensionCursor::Native(table.open(connection, id)?)),
+            Self::C(table) => Ok(ExtensionCursor::C(table.open(connection)?)),
+            Self::Native(table) => Ok(ExtensionCursor::Native(table.open(connection)?)),
         }
     }
 
@@ -188,13 +188,6 @@ impl ExtensionCursor {
                 .map(IOResult::Done)
                 .map_err(Into::into),
             Self::Native(cursor) => cursor.cursor.filter(&args, idx_str.as_deref(), idx_num),
-        }
-    }
-
-    pub(crate) fn vtab_id(&self) -> u64 {
-        match self {
-            Self::C(cursor) => cursor.vtab_id,
-            Self::Native(cursor) => cursor.vtab_id,
         }
     }
 }

@@ -12,9 +12,9 @@ pub fn to_u32(v: usize) -> u32 {
 use super::{execute, BranchOffset, CursorID, FuncCtx, InsnFunction, PageIdx};
 use crate::ast::{ResolveType, SortOrder};
 use crate::function::AccumulatorFunc;
-use crate::namespace::{NamespaceId, NamespaceRef};
+use crate::namespace::NamespaceId;
 use crate::{
-    schema::{BTreeTable, CheckConstraint, Column, ForeignKey, Index, Sequence, UniqueSet},
+    schema::{BTreeTable, Index, Sequence},
     storage::{pager::CreateBTreeFlags, wal::CheckpointMode},
     sync::{Arc, OnceLock, Weak},
     translate::{collate::CollationSeq, emitter::TransactionMode, plan::BitSet},
@@ -307,44 +307,20 @@ pub struct SequenceComputeNextData {
     pub out_value_reg: usize,
 }
 
-/// Data for AddColumn instruction (boxed to keep Insn small).
+/// Data for DropColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
-pub struct AddColumnData {
+pub struct DropColumnData {
     pub db: usize,
     pub namespace: NamespaceId,
     pub table: String,
-    pub column: Column,
-    pub check_constraints: Vec<CheckConstraint>,
-    pub foreign_keys: Vec<Arc<ForeignKey>>,
-}
-
-/// Data for AddConstraint instruction (boxed to keep Insn small).
-#[derive(Debug, Clone)]
-pub struct AddConstraintData {
-    pub db: usize,
-    pub namespace: NamespaceId,
-    pub table: String,
-    /// The UNIQUE sets, foreign keys and CHECK constraints of the table with
-    /// the added constraint, as a load of the new table SQL reads them.
-    pub unique_sets: crate::alloc::Vec<UniqueSet>,
-    pub foreign_keys: crate::alloc::Vec<Arc<ForeignKey>>,
-    pub check_constraints: crate::alloc::Vec<CheckConstraint>,
-    /// The automatic index of an added UNIQUE constraint, without its root
-    /// page, and the register that has the root page.
-    pub automatic_index: Option<(Arc<Index>, usize)>,
+    pub column_name: String,
 }
 
 /// Data for AlterColumn instruction (boxed to keep Insn small).
 #[derive(Debug, Clone)]
 pub struct AlterColumnData {
     pub db: usize,
-    pub namespace: NamespaceId,
-    pub table: String,
-    pub column_index: usize,
-    pub definition: crate::ast::ColumnDefinition,
-    pub rename: bool,
-    pub rewritten_triggers: Vec<(NamespaceRef, String, String)>,
-    pub renamed_index_methods: Vec<(String, Arc<dyn crate::index_method::IndexMethodAttachment>)>,
+    pub old_column_name: String,
 }
 
 /// Data for IntegrityCk instruction (boxed to keep Insn small).
@@ -953,13 +929,6 @@ pub enum Insn {
     /// Open a cursor for a virtual table.
     VOpen {
         cursor_id: CursorID,
-    },
-
-    /// Create a new virtual table.
-    VCreate {
-        module_name: usize, // P1: Name of the module that contains the virtual table implementation
-        table_name: usize,  // P2: Name of the virtual table
-        args_reg: Option<usize>,
     },
 
     /// Initialize the position of the virtual table cursor.
@@ -2297,22 +2266,10 @@ pub enum Insn {
         data: Box<RenameTableData>,
     },
     DropColumn {
-        db: usize,
-        namespace: NamespaceId,
-        table: String,
-        column_index: usize,
-    },
-    AddColumn {
-        data: Box<AddColumnData>,
+        data: Box<DropColumnData>,
     },
     AlterColumn {
         data: Box<AlterColumnData>,
-    },
-    /// Add a constraint to a table of the in-memory schema. For a UNIQUE
-    /// constraint, also add its automatic index. The statement stores the
-    /// constraint and the index before this instruction.
-    AddConstraint {
-        data: Box<AddConstraintData>,
     },
     /// Try to set the maximum page count for database P1 to the value in P3.
     /// Do not let the maximum page count fall below the current page count and
@@ -2615,7 +2572,6 @@ impl InsnVariants {
             InsnVariants::IfNot => execute::op_if_not,
             InsnVariants::OpenRead => execute::op_open_read,
             InsnVariants::VOpen => execute::op_vopen,
-            InsnVariants::VCreate => execute::op_vcreate,
             InsnVariants::VFilter => execute::op_vfilter,
             InsnVariants::VColumn => execute::op_vcolumn,
             InsnVariants::VUpdate => execute::op_vupdate,
@@ -2774,9 +2730,7 @@ impl InsnVariants {
             InsnVariants::IntegrityCk => execute::op_integrity_check,
             InsnVariants::RenameTable => execute::op_rename_table,
             InsnVariants::DropColumn => execute::op_drop_column,
-            InsnVariants::AddColumn => execute::op_add_column,
             InsnVariants::AlterColumn => execute::op_alter_column,
-            InsnVariants::AddConstraint => execute::op_add_constraint,
             InsnVariants::MaxPgcnt => execute::op_max_pgcnt,
             InsnVariants::JournalMode => execute::op_journal_mode,
             InsnVariants::IfNeg => execute::op_if_neg,
@@ -2868,7 +2822,6 @@ impl Insn {
     pub fn is_readonly(&self) -> bool {
         match self {
             Self::Checkpoint { .. }
-            | Self::VCreate { .. }
             | Self::VUpdate { .. }
             | Self::VDestroy { .. }
             | Self::VRename { .. }
@@ -2904,9 +2857,7 @@ impl Insn {
             | Self::SetCookie { .. }
             | Self::RenameTable { .. }
             | Self::DropColumn { .. }
-            | Self::AddColumn { .. }
             | Self::AlterColumn { .. }
-            | Self::AddConstraint { .. }
             | Self::JournalMode { .. }
             | Self::Vacuum { .. } => false,
             Self::MaxPgcnt { new_max, .. } => *new_max == 0,

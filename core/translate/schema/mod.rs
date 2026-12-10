@@ -2253,12 +2253,11 @@ pub fn translate_create_virtual_table(
         if_not_exists,
         tbl_name,
         module_name,
-        args,
+        args: _,
     } = &vtab;
 
     let table_name = tbl_name.name.as_str().to_string();
     let module_name_str = module_name.as_str().to_string();
-    let args_vec = args.clone();
     let Some(vtab_module) = resolver
         .catalog
         .symbol_table
@@ -2286,35 +2285,8 @@ pub fn translate_create_virtual_table(
 
     let opts = ProgramBuilderOpts::new(2, 40, 2);
     program.extend(&opts);
-    let module_name_reg = program.emit_string8_new_reg(module_name_str.clone());
-    let table_name_reg = program.emit_string8_new_reg(table_name);
-    let args_reg = if !args_vec.is_empty() {
-        let args_start = program.alloc_registers(args_vec.len());
-
-        // Emit string8 instructions for each arg
-        for (i, arg) in args_vec.iter().enumerate() {
-            program.emit_string8(arg.clone(), args_start + i);
-        }
-        let args_record_reg = program.alloc_register();
-
-        // VCreate expects an array of args as a record
-        program.emit_insn(Insn::MakeRecord {
-            start_reg: to_u32(args_start),
-            count: to_u32(args_vec.len()),
-            dest_reg: to_u32(args_record_reg),
-            index_name: None,
-            affinity_str: None,
-        });
-        Some(args_record_reg)
-    } else {
-        None
-    };
-
-    program.emit_insn(Insn::VCreate {
-        module_name: module_name_reg,
-        table_name: table_name_reg,
-        args_reg,
-    });
+    // The ParseSchema below loads the new row, and the load makes the table
+    // object with the module, as every later load of the schema does.
     let sql = create_vtable_body_to_str(&vtab, vtab_module.clone());
     let cmd_context = CmdContext::new(connection, resolver, crate::MAIN_DB_ID);
     resolver.catalog.dialect.catalog().emit(

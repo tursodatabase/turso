@@ -49,7 +49,7 @@ use crate::{
     vdbe::{
         affinity::Affinity,
         builder::{CursorType, DmlColumnContext, DmlRowForm, ProgramBuilder},
-        insn::{to_u32, AddColumnData, AddConstraintData, Cookie, Insn, RegisterOrLiteral},
+        insn::{to_u32, Cookie, Insn, RegisterOrLiteral},
     },
     vtab::VirtualTable,
     LimboError, Numeric, Result, Value, ValueRef,
@@ -654,6 +654,10 @@ pub fn translate_alter_table(
             let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
                 LimboError::ParseError(format!("no such column: \"{column_name}\""))
             })?;
+            let dropped_column_name = column
+                .name
+                .clone()
+                .expect("column being ALTERed should be named");
 
             // Column cannot be dropped if:
             // The column is a PRIMARY KEY or part of one.
@@ -970,11 +974,14 @@ pub fn translate_alter_table(
                 p5: 0,
             });
 
+            emit_schema_reload(program, database_id);
             program.emit_insn(Insn::DropColumn {
-                db: database_id,
-                namespace: namespace.id,
-                table: btree.name.key(),
-                column_index: dropped_index,
+                data: Box::new(crate::vdbe::insn::DropColumnData {
+                    db: database_id,
+                    namespace: namespace.id,
+                    table: btree.name.key(),
+                    column_name: dropped_column_name,
+                }),
             });
         }
         ast::AlterTableBody::AddColumn(col_def) => {
@@ -1249,16 +1256,7 @@ pub fn translate_alter_table(
                 value: schema_version as i32 + 1,
                 p5: 0,
             });
-            program.emit_insn(Insn::AddColumn {
-                data: Box::new(AddColumnData {
-                    db: database_id,
-                    namespace: namespace.id,
-                    table: table_name.to_owned(),
-                    column,
-                    check_constraints: btree.check_constraints.to_vec(),
-                    foreign_keys: btree.foreign_keys.to_vec(),
-                }),
-            });
+            emit_schema_reload(program, database_id);
         }
         ast::AlterTableBody::RenameTo(new_name) => {
             let new_name = new_name.as_str();
@@ -1377,6 +1375,7 @@ pub fn translate_alter_table(
                 p5: 0,
             });
 
+            emit_schema_reload(program, database_id);
             program.emit_insn(Insn::RenameTable {
                 data: Box::new(crate::vdbe::insn::RenameTableData {
                     db: database_id,
@@ -1431,23 +1430,22 @@ pub fn translate_alter_table(
                 )));
             };
 
-            // Built here so a name an index method cannot use fails before anything is written
+            // Each index method builds its renamed attachment here, so a name that it
+            // cannot use fails before anything is written. The schema reload at the
+            // end builds the attachment again from the rewritten row.
             let old_column_name = btree.columns()[column_index]
                 .name
                 .as_deref()
                 .expect("column being ALTERed should be named");
-            let mut renamed_index_methods = Vec::new();
             for index in &table_indexes {
                 let Some(index_method) = &index.index_method else {
                     continue;
                 };
-                if let Some(attachment) = index_method.rename_column(
+                index_method.rename_column(
                     connection.dialect().as_ref(),
                     old_column_name,
                     col_name,
-                )? {
-                    renamed_index_methods.push((index.name.as_str().to_string(), attachment));
-                }
+                )?;
             }
 
             if definition
@@ -1944,18 +1942,15 @@ pub fn translate_alter_table(
                 value: schema_version as i32 + 1,
                 p5: 0,
             });
-            program.emit_insn(Insn::AlterColumn {
-                data: Box::new(crate::vdbe::insn::AlterColumnData {
-                    db: database_id,
-                    namespace: namespace.id,
-                    table: table_name.to_owned(),
-                    column_index,
-                    definition,
-                    rename,
-                    rewritten_triggers: triggers_to_rewrite,
-                    renamed_index_methods,
-                }),
-            });
+            emit_schema_reload(program, database_id);
+            if rename && database_id != crate::MAIN_DB_ID {
+                program.emit_insn(Insn::AlterColumn {
+                    data: Box::new(crate::vdbe::insn::AlterColumnData {
+                        db: database_id,
+                        old_column_name: old_column_name.to_string(),
+                    }),
+                });
+            }
         }
     };
 
@@ -1965,13 +1960,9 @@ pub fn translate_alter_table(
 /// Translates `ALTER TABLE ... ADD CONSTRAINT` of a UNIQUE, FOREIGN KEY or
 /// CHECK constraint. First, the statement checks the rows of the table. A row
 /// that breaks the constraint causes an error, and the table does not change.
-/// Then `Insn::AddConstraint` gives the table in the schema the constraints
-/// that a load of the new table SQL reads. For a UNIQUE constraint, it also
-/// adds the automatic index.
-///
-/// ParseSchema of the new schema rows cannot do this last step. A load pairs
-/// the automatic indexes of a table with its UNIQUE constraints only when it
-/// reads all of them.
+/// Then the statement writes the new table SQL and loads the whole schema
+/// again. A load pairs the automatic indexes of a table with its UNIQUE
+/// constraints only when it reads all of them.
 #[expect(clippy::too_many_arguments)]
 fn translate_add_constraint(
     program: &mut ProgramBuilder,
@@ -1987,11 +1978,10 @@ fn translate_add_constraint(
     program.flags.set_checks_existing_rows(true);
     let database_id = namespace.database_id;
     let mut automatic_index = None;
-    let mut automatic_index_data = None;
     match &constraint.constraint {
         ast::TableConstraint::Unique { .. } => {
             let set = UniqueSet::from_table_constraint(&constraint)?;
-            let (index, automatic) = emit_unique_index_of_added_set(
+            let automatic = emit_unique_index_of_added_set(
                 program,
                 resolver,
                 namespace,
@@ -2000,7 +1990,6 @@ fn translate_add_constraint(
                 table_indexes,
             )?;
             btree.unique_sets.push(set);
-            automatic_index_data = Some((index, automatic.root_reg));
             automatic_index = Some(automatic);
         }
         ast::TableConstraint::ForeignKey { columns, .. } => {
@@ -2124,20 +2113,6 @@ fn translate_add_constraint(
             crate::bail_parse_error!("ALTER TABLE ADD PRIMARY KEY is not supported")
         }
     }
-    // The schema gets the constraints as a load of the new table SQL reads them
-    // (`Schema::handle_schema_row`). Then the schema does not change at the
-    // next load. The load parses the SQL and then resolves the types. When it
-    // resolves the types, it drops the UNIQUE set of a PRIMARY KEY that becomes
-    // the rowid.
-    let stored_table_name = resolver.mangle_name(namespace, btree.name.as_str());
-    let mut loaded = resolver
-        .catalog
-        .dialect
-        .parse_table_sql(&btree.to_sql_as(&stored_table_name), btree.root_page)?;
-    resolver.with_schema(database_id, |schema| {
-        loaded.resolve_types_and_domains(schema)
-    })?;
-
     let cmd_context = CmdContext::new(connection, resolver, database_id);
     resolver.catalog.dialect.catalog().emit(
         program,
@@ -2158,17 +2133,7 @@ fn translate_add_constraint(
         value: schema_version as i32 + 1,
         p5: 0,
     });
-    program.emit_insn(Insn::AddConstraint {
-        data: Box::new(AddConstraintData {
-            db: database_id,
-            namespace: namespace.id,
-            table: btree.name.as_str().to_owned(),
-            unique_sets: loaded.unique_sets,
-            foreign_keys: loaded.foreign_keys,
-            check_constraints: loaded.check_constraints,
-            automatic_index: automatic_index_data,
-        }),
-    });
+    emit_schema_reload(program, database_id);
     Ok(())
 }
 
@@ -2179,8 +2144,8 @@ pub const REPEATED_UNIQUE_COLUMNS_NOT_SUPPORTED: &str = "a UNIQUE constraint wit
 
 /// Creates the automatic index of the UNIQUE constraint `set` that ALTER
 /// TABLE adds to `table`, and fills it from the rows of the table. Two rows
-/// with the same key fail the statement. Returns the index, without its
-/// root page, and the name and root page register of the index.
+/// with the same key fail the statement. Returns the name and root page
+/// register of the index.
 fn emit_unique_index_of_added_set(
     program: &mut ProgramBuilder,
     resolver: &Resolver,
@@ -2188,7 +2153,7 @@ fn emit_unique_index_of_added_set(
     table: &BTreeTable,
     set: &UniqueSet,
     table_indexes: &[Arc<Index>],
-) -> Result<(Arc<Index>, AutomaticIndex)> {
+) -> Result<AutomaticIndex> {
     if !table.has_rowid {
         crate::bail_parse_error!(
             "ALTER TABLE ADD CONSTRAINT UNIQUE on a WITHOUT ROWID table is not supported"
@@ -2274,13 +2239,27 @@ fn emit_unique_index_of_added_set(
         RegisterOrLiteral::Register(root_reg),
         None,
     )?;
-    Ok((
-        index,
-        AutomaticIndex {
-            name: format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
-            root_reg,
-        },
-    ))
+    Ok(AutomaticIndex {
+        name: format!("{PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX}{mangled_table_name}_{number}"),
+        root_reg,
+    })
+}
+
+/// Emits the load of every schema row of `database_id`, and of temp, into
+/// new schema objects, as SQLite's renameReloadSchema does.
+fn emit_schema_reload(program: &mut ProgramBuilder, database_id: usize) {
+    program.emit_insn(Insn::ParseSchema {
+        db: database_id,
+        where_clause: None,
+        trigger_target_database_id: None,
+    });
+    if database_id != crate::TEMP_DB_ID {
+        program.emit_insn(Insn::ParseSchema {
+            db: crate::TEMP_DB_ID,
+            where_clause: None,
+            trigger_target_database_id: None,
+        });
+    }
 }
 
 /// The CHECK constraints in `constraints`, the definition of `column`.
@@ -3211,14 +3190,7 @@ fn translate_rename_virtual_table(
         p5: 0,
     });
 
-    program.emit_insn(Insn::RenameTable {
-        data: Box::new(crate::vdbe::insn::RenameTableData {
-            db: database_id,
-            namespace: namespace.id,
-            from: old_name.to_owned(),
-            to: new_name_norm,
-        }),
-    });
+    emit_schema_reload(program, database_id);
 
     program.emit_insn(Insn::Close {
         cursor_id: schema_cur,

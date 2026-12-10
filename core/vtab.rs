@@ -238,9 +238,9 @@ impl VirtualTable {
             VirtualTableType::Pragma(table) => {
                 Ok(VirtualTableCursor::new_pragma(table.open(conn)?))
             }
-            VirtualTableType::External(table) => Ok(VirtualTableCursor::new_external(
-                table.open(conn, self.vtab_id)?,
-            )),
+            VirtualTableType::External(table) => {
+                Ok(VirtualTableCursor::new_external(table.open(conn)?))
+            }
             VirtualTableType::Internal(table) => {
                 Ok(VirtualTableCursor::new_internal(table.read().open(conn)?))
             }
@@ -511,14 +511,6 @@ impl VirtualTableCursor {
         };
         result.map(IOResult::Done).map_err(Into::into)
     }
-
-    pub(crate) fn vtab_id(&self) -> Option<u64> {
-        match &self.inner {
-            VirtualTableCursorInner::Pragma(_) => None,
-            VirtualTableCursorInner::External(cursor) => Some(cursor.vtab_id()),
-            VirtualTableCursorInner::Internal(_) => None,
-        }
-    }
 }
 
 /// Copies of the values of `registers`.
@@ -581,11 +573,7 @@ impl ExtVirtualTable {
 
     /// Accepts a pointer connection that owns the VTable, that the module
     /// can optionally use to query the other tables.
-    pub(crate) fn open(
-        &self,
-        conn: Arc<Connection>,
-        id: u64,
-    ) -> crate::Result<ExtVirtualTableCursor> {
+    pub(crate) fn open(&self, conn: Arc<Connection>) -> crate::Result<ExtVirtualTableCursor> {
         // we need a Weak<Connection> to upgrade and call from the extension.
         let weak = Arc::downgrade(&conn);
         let weak_box = Box::into_raw(Box::new(weak));
@@ -604,7 +592,7 @@ impl ExtVirtualTable {
         }) else {
             return Err(LimboError::ExtensionError("Open returned null".to_string()));
         };
-        ExtVirtualTableCursor::new(cursor, ext_conn_ptr, self.implementation.clone(), id)
+        ExtVirtualTableCursor::new(cursor, ext_conn_ptr, self.implementation.clone())
     }
 
     pub(crate) fn update(&self, args: &[Value]) -> crate::Result<Option<i64>> {
@@ -683,7 +671,6 @@ pub struct ExtVirtualTableCursor {
     // query other internal tables.
     conn_ptr: Option<NonNull<turso_ext::Conn>>,
     implementation: Arc<VTabModuleImpl>,
-    pub(crate) vtab_id: u64,
 }
 
 // SAFETY: Extension provider must guarantee Send + Sync on their side
@@ -697,13 +684,11 @@ impl ExtVirtualTableCursor {
         cursor: NonNull<c_void>,
         conn_ptr: NonNull<turso_ext::Conn>,
         implementation: Arc<VTabModuleImpl>,
-        id: u64,
     ) -> crate::Result<Self> {
         Ok(Self {
             cursor,
             conn_ptr: Some(conn_ptr),
             implementation,
-            vtab_id: id,
         })
     }
 
