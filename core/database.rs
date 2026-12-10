@@ -831,9 +831,6 @@ pub struct Database<
     wal_path: String,
     pub io: Arc<dyn IO>,
     pub(crate) buffer_pool: Arc<BufferPool>,
-    // Shared structures of a Database are the parts that are common to multiple threads that might
-    // create DB connections.
-    _shared_page_cache: Arc<RwLock<PageCache>>,
 
     /// Optional per-database MVCC durable storage override.
     ///
@@ -907,13 +904,6 @@ impl fmt::Debug for Database {
         };
         debug_struct.field("wal_state", &wal_status);
 
-        // Page cache info (just basic stats, not full contents)
-        let cache_info = match self._shared_page_cache.try_read() {
-            Some(cache) => format!("( capacity {}, used: {} )", cache.capacity(), cache.len()),
-            None => "locked".to_string(),
-        };
-        debug_struct.field("page_cache", &cache_info);
-
         debug_struct.field(
             "n_connections",
             &self
@@ -976,7 +966,6 @@ impl Database {
 
         let db_size = db_file.size()?;
 
-        let shared_page_cache = Arc::new(RwLock::new(PageCache::default()));
         let syms = SymbolTable::new();
         let arena_size = if std::env::var("TESTING").is_ok_and(|v| v.eq_ignore_ascii_case("true")) {
             BufferPool::TEST_ARENA_SIZE
@@ -1014,7 +1003,6 @@ impl Database {
                 schema
             }))),
             enum_ranks,
-            _shared_page_cache: shared_page_cache,
             shared_wal,
             #[cfg(host_shared_wal)]
             shared_wal_coordination: OnceLock::new(),
