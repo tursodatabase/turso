@@ -1182,6 +1182,106 @@ fn views_have_class_rows_and_return_rules(db: TempDatabase) {
         .unwrap()
         .is_empty());
 }
+
+#[turso_macros::test(mvcc)]
+fn view_rule_keeps_its_oid_after_a_schema_load(db: TempDatabase) {
+    let pg = db.connect_postgres();
+    pg.execute("CREATE TABLE t (a int)").unwrap();
+    pg.execute("CREATE VIEW v AS SELECT a FROM t").unwrap();
+    let read = || {
+        pg.prepare(
+            "SELECT r.oid, d.refobjid FROM pg_rewrite r \
+             JOIN pg_depend d ON d.objid = r.oid AND d.classid = 'pg_rewrite'::regclass \
+             WHERE r.ev_class = 'v'::regclass AND d.deptype = 'i'",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap()
+    };
+    let view_oid = class_row(pg.inner(), "v").unwrap().0;
+    let rows = read();
+    assert_eq!(rows.len(), 1);
+    // The rule takes the oid after the oid of its view from the counter.
+    assert_eq!(
+        rows[0],
+        vec![Value::from_i64(view_oid + 1), Value::from_i64(view_oid)]
+    );
+    pg.execute("CREATE TABLE later (b int)").unwrap();
+    pg.inner().force_reparse_schema_without_publish().unwrap();
+    assert_eq!(read(), rows);
+}
+
+/// The views that have a rule in pg_rewrite and the views that have none,
+/// by name. The load of the schema state refuses a view without a rule, so
+/// each step also loads the schema state again.
+#[turso_macros::test(mvcc)]
+fn each_way_to_create_or_drop_a_view_keeps_one_rule_per_view(db: TempDatabase) {
+    let check = |pg: &turso_pg::Connection, expected: &[&str]| {
+        pg.inner().force_reparse_schema_without_publish().unwrap();
+        let rows = pg
+            .prepare(
+                "SELECT c.relname, (SELECT count(*) FROM pg_rewrite r WHERE r.ev_class = c.oid) \
+                 FROM pg_class c WHERE c.relkind = 'v' AND c.oid >= 16384 ORDER BY c.relname",
+            )
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let expected: Vec<Vec<Value>> = expected
+            .iter()
+            .map(|name| vec![Value::build_text(name.to_string()), Value::from_i64(1)])
+            .collect();
+        assert_eq!(rows, expected);
+        let rules = pg
+            .prepare("SELECT count(*) FROM pg_rewrite WHERE oid >= 16384")
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        assert_eq!(rules, vec![vec![Value::from_i64(expected.len() as i64)]]);
+    };
+    let pg = db.connect_postgres();
+    pg.execute("CREATE TABLE t (a int)").unwrap();
+    pg.execute("CREATE VIEW v AS SELECT a FROM t").unwrap();
+    check(&pg, &["v"]);
+    // A view in another schema.
+    pg.execute("CREATE SCHEMA s").unwrap();
+    pg.execute("CREATE TABLE s.u (b int)").unwrap();
+    pg.execute("CREATE VIEW s.sv AS SELECT b FROM s.u").unwrap();
+    check(&pg, &["sv", "v"]);
+    // A view created in the transaction that creates its table.
+    pg.execute("BEGIN").unwrap();
+    pg.execute("CREATE TABLE t2 (c int)").unwrap();
+    pg.execute("CREATE VIEW v2 AS SELECT c FROM t2").unwrap();
+    pg.execute("COMMIT").unwrap();
+    check(&pg, &["sv", "v", "v2"]);
+    // The same name again after DROP VIEW.
+    pg.execute("DROP VIEW v").unwrap();
+    check(&pg, &["sv", "v2"]);
+    pg.execute("CREATE VIEW v AS SELECT a + 1 AS a1 FROM t")
+        .unwrap();
+    check(&pg, &["sv", "v", "v2"]);
+    // A view of a view, which DROP VIEW ... CASCADE drops with it.
+    pg.execute("CREATE VIEW vv AS SELECT a1 FROM v").unwrap();
+    check(&pg, &["sv", "v", "v2", "vv"]);
+    pg.execute("DROP VIEW v CASCADE").unwrap();
+    check(&pg, &["sv", "v2"]);
+    // DROP TABLE ... CASCADE drops the view that reads the table.
+    pg.execute("DROP TABLE t2 CASCADE").unwrap();
+    check(&pg, &["sv"]);
+    // DROP SCHEMA ... CASCADE drops the views in the schema.
+    pg.execute("DROP SCHEMA s CASCADE").unwrap();
+    check(&pg, &[]);
+    // A rolled back CREATE VIEW and a rolled back DROP VIEW.
+    pg.execute("CREATE VIEW w AS SELECT a FROM t").unwrap();
+    pg.execute("BEGIN").unwrap();
+    pg.execute("CREATE VIEW x AS SELECT a FROM t").unwrap();
+    pg.execute("DROP VIEW w").unwrap();
+    pg.execute("ROLLBACK").unwrap();
+    check(&pg, &["w"]);
+    drop(pg);
+    let db = db.reopen();
+    let pg = db.connect_postgres();
+    check(&pg, &["w"]);
+}
 #[turso_macros::test(mvcc)]
 fn ddl_updates_stored_class_columns(db: TempDatabase) {
     let pg = db.connect_postgres();
