@@ -1265,9 +1265,9 @@ pub fn table_constraints_from_where_clause(
                     .as_ref()
                     .and_then(|e| index_expression_position(index, e, table_reference)),
             } {
-                // FIXME: An IN on the first index column still uses
-                // [crate::translate::plan::Search::InSeek].
-                if is_in_key && (position_in_index == 0 || index.ephemeral) {
+                // A temporary index is built for its seek, and that code
+                // does not read IN values.
+                if is_in_key && index.ephemeral {
                     continue;
                 }
                 // An index seek compares keys with the index column's
@@ -1648,13 +1648,15 @@ pub fn fill_usable_constraints_for_lhs_mask(
             // can participate in the seek key.
             break;
         }
-        if usable.last().is_some_and(RangeConstraintRef::is_in_key) {
-            // FIXME: SQLite also uses the key columns after an IN column. The
-            // seek key stops at the IN column until the loop code supports
-            // more than one IN column and a range after an IN column.
+        let operator = constraints[cref.constraint_vec_pos].operator;
+        if !is_equality_operator(operator)
+            && !matches!(operator, ConstraintOperator::In { not: false, .. })
+            && usable.iter().any(RangeConstraintRef::is_in_key)
+        {
+            // FIXME: SQLite also uses a range after an IN column. The seek
+            // key stops before it until the seek code supports it.
             break;
         }
-        let operator = constraints[cref.constraint_vec_pos].operator;
         let table_col_pos = constraints[cref.constraint_vec_pos].table_col_pos;
         if is_equality_operator(operator)
             && usable

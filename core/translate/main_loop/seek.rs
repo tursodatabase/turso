@@ -200,9 +200,10 @@ pub(super) struct SeekEmitter<'a, 'plan> {
     loop_end: BranchOffset,
     seek_index: Option<&'a Arc<Index>>,
     is_index: bool,
-    /// The cursor of the IN values, when the key has an IN column. Then
-    /// `loop_end` is the label that reads the next IN value.
-    in_values_cursor_id: Option<CursorID>,
+    /// The key position and the cursor of the IN values of each IN column
+    /// of the key. When the key has an IN column, `loop_end` is the label
+    /// that reads the next value of the last IN column.
+    in_values_cursor_ids: Vec<(usize, CursorID)>,
 }
 
 impl<'a, 'plan> SeekEmitter<'a, 'plan> {
@@ -227,14 +228,15 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             loop_end,
             seek_index,
             is_index: seek_index.is_some(),
-            in_values_cursor_id: None,
+            in_values_cursor_ids: Vec::new(),
         }
     }
 
-    /// Read the IN column of the key from `cursor_id`, which is positioned on
-    /// the current IN value.
-    pub(super) fn with_in_values(mut self, cursor_id: CursorID) -> Self {
-        self.in_values_cursor_id = Some(cursor_id);
+    /// Read the IN columns of the key from these cursors. Each one is at the
+    /// key position that it gives, and it is positioned on the current IN
+    /// value.
+    pub(super) fn with_in_values(mut self, cursor_ids: Vec<(usize, CursorID)>) -> Self {
+        self.in_values_cursor_ids = cursor_ids;
         self
     }
 
@@ -295,7 +297,9 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 .and_then(|component| component.in_values.as_ref())
             {
                 let cursor_id = self
-                    .in_values_cursor_id
+                    .in_values_cursor_ids
+                    .iter()
+                    .find_map(|&(pos, cursor_id)| (pos == i).then_some(cursor_id))
                     .expect("a seek key with an IN column needs the cursor of the IN values");
                 emit_in_seek_key(
                     self.program,

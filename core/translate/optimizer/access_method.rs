@@ -352,17 +352,19 @@ impl AccessMethodSearch<'_, '_> {
         // Estimate cost for each candidate index (including the rowid index) and
         // keep the best candidate.
         //
-        // The search also tries each index with its key cut before the first
-        // IN column, as SQLite tries an index with each key length. The cost
-        // of each candidate counts the IN terms that it leaves as filters.
-        // When the rows of the key before the IN column are few, one seek and
-        // a filter cost less than a seek for each IN value. The cut key can
+        // The search also tries each index with its key cut before each IN
+        // column, as SQLite tries an index with each key length. The cost of
+        // each candidate counts the IN terms that it leaves as filters. When
+        // the rows of the key before an IN column are few, one seek and a
+        // filter cost less than a seek for each IN value. The cut key can
         // also give an order that the IN loop cannot give, for example a DESC
         // order on the IN column.
         let candidates = rhs_constraints.candidates.iter().flat_map(|candidate| {
             // `None` is the full key. `Some(n)` cuts the key before its IN
             // column number `n`, counted from 0.
-            [None, Some(0)].map(move |cut| (candidate, cut))
+            std::iter::once(None)
+                .chain((0..candidate.refs.len()).map(Some))
+                .map(move |cut| (candidate, cut))
         });
         let mut full_key_is_ordered = false;
         for (candidate, cut) in candidates {
@@ -710,7 +712,7 @@ impl AccessMethodSearch<'_, '_> {
                 },
             };
 
-            for constraint in &rhs_constraints.constraints {
+            for (constraint_pos, constraint) in rhs_constraints.constraints.iter().enumerate() {
                 let ConstraintOperator::In {
                     not,
                     estimated_values,
@@ -746,6 +748,17 @@ impl AccessMethodSearch<'_, '_> {
                         && constraint.table_col_pos == first_col_pos
                 };
                 if !matches {
+                    continue;
+                }
+                // When the IN is a key column of this index, a seek on the
+                // index reads the IN values in its own loop, and its key can
+                // also hold the columns after the IN column.
+                if candidate.index.is_some()
+                    && candidate
+                        .refs
+                        .iter()
+                        .any(|cref| cref.constraint_vec_pos == constraint_pos)
+                {
                     continue;
                 }
 
