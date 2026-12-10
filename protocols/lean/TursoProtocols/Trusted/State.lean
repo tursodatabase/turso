@@ -189,6 +189,10 @@ structure Sys where
   cache : List (Nat × Nat) := []
   /-- The high-water mark of the frame cache (`frame_cache_high_water`). -/
   cacheHw : Nat := 0
+  /-- The WAL generation (`checkpoint_seq` of the WAL header). A WAL restart
+  adds 1 to it. The Rust value is a `u32` that wraps; the cores get it as
+  `u32 gen`, which wraps the same way. -/
+  gen : Nat := 0
   deriving BEq, Hashable, Repr
 
 /-- Choices of the model. Every property in `Props.lean` uses `gateOpts`: the
@@ -259,16 +263,17 @@ structure CkSh where
   slotR : List Nat
   cache : List (Nat × Nat)
   cacheHw : Nat
+  gen : Nat
 
 /-- The checkpoint part of `s`. -/
 def Sys.ck (s : Sys) : CkSh :=
-  ⟨s.maxFrame, s.nbackfill, s.writer, s.ckptLock, s.ckW, s.marks, s.slotW, s.slotR, s.cache, s.cacheHw⟩
+  ⟨s.maxFrame, s.nbackfill, s.writer, s.ckptLock, s.ckW, s.marks, s.slotW, s.slotR, s.cache, s.cacheHw, s.gen⟩
 
 /-- Writes back the checkpoint part. The cores only read `writer`. -/
 def Sys.setCk (s : Sys) (c : CkSh) : Sys :=
   { s with maxFrame := c.maxFrame, nbackfill := c.nbackfill, ckptLock := c.ckptLock,
            ckW := c.ckW, marks := c.marks, slotW := c.slotW, slotR := c.slotR,
-           cache := c.cache, cacheHw := c.cacheHw }
+           cache := c.cache, cacheHw := c.cacheHw, gen := c.gen }
 
 /-- Reader connection `r`. -/
 def Sys.rdr (s : Sys) (r : Nat) : Rdr := s.rdrs.getD r ⟨0, .idle⟩

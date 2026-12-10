@@ -40,7 +40,7 @@ theorem lock_restart_free (sh : CkSh) (hW : sh.slotW.length = 5) (hM : sh.marks.
     (hfree : ∀ i, 1 ≤ i → i < 5 → sh.slotW.getD i false = false)
     (hR : sh.slotR = List.replicate 5 0) :
     wal_checkpoint.lock_restart ckSlotsInst sh = ok (true, lockRestartSh sh) := by
-  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch⟩ := sh
+  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch, gn⟩ := sh
   subst hR
   match ws, hW, ks, hM with
   | [w0, w1, w2, w3, w4], _, [k0, k1, k2, k3, k4], _ =>
@@ -77,7 +77,7 @@ theorem lock_restart_busy (sh : CkSh) (j : Nat) (hW : sh.slotW.length = 5)
     wal_checkpoint.lock_restart ckSlotsInst sh =
       ok (false, { sh with marks := sh.marks.mapIdx fun i k =>
         if 1 ≤ i && i < j then wal_read.READMARK_NOT_USED else k }) := by
-  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch⟩ := sh
+  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch, gn⟩ := sh
   subst hR
   match ws, hW, ks, hM with
   | [w0, w1, w2, w3, w4], _, [k0, k1, k2, k3, k4], _ =>
@@ -148,15 +148,15 @@ theorem msf_body_free (sh : CkSh) (m : Std.U64) (idx : Usize) (hidx : idx.val < 
     · simp [hk, hi, hfree, hR, hset, hs]
   · simp [hk, hm]
 
-theorem msf_loop_step {mf nb w cl cw ks ws rs ca ch} (m : Std.U64) (idx idx' : Usize) (hidx : idx.val < 5)
+theorem msf_loop_step {mf nb w cl cw ks ws rs ca ch gn} (m : Std.U64) (idx idx' : Usize) (hidx : idx.val < 5)
     (hfree : ws.getD idx.val false = false) (hR : rs.getD idx.val 0 = 0) (hlen : idx.val < ws.length)
     (hadd : idx + 1#usize = ok idx') :
     loop (fun x => wal_checkpoint.max_safe_frame_loop.body ckSlotsInst x.1 x.2.1 x.2.2)
-        (⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch⟩, m, idx) =
+        (⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch, gn⟩, m, idx) =
       loop (fun x => wal_checkpoint.max_safe_frame_loop.body ckSlotsInst x.1 x.2.1 x.2.2)
-        (⟨mf, nb, w, cl, cw, msfSet m idx.val ks, ws, rs, ca, ch⟩, m, idx') := by
+        (⟨mf, nb, w, cl, cw, msfSet m idx.val ks, ws, rs, ca, ch, gn⟩, m, idx') := by
   rw [loop]
-  simp only [msf_body_free ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch⟩ m idx hidx hfree hR hlen, hadd, bind_ok]
+  simp only [msf_body_free ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch, gn⟩ m idx hidx hfree hR hlen, hadd, bind_ok]
 
 theorem max_safe_frame_free (sh : CkSh) (m : Std.U64) (hm : m.val ≤ 4294967295)
     (hM : sh.marks.length = 5)
@@ -166,7 +166,7 @@ theorem max_safe_frame_free (sh : CkSh) (m : Std.U64) (hm : m.val ≤ 4294967295
       ok (m, { sh with marks := msfMarks m sh.marks }) := by
   have hmax : m ≤ UScalar.cast .U64 core.num.U32.MAX := by
     rw [UScalar.le_equiv, U32.cast_U64_val_eq]; simp [U32.rMax]; omega
-  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch⟩ := sh
+  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch, gn⟩ := sh
   simp only at hW
   simp only [wal_checkpoint.max_safe_frame, wal_checkpoint.max_safe_frame_loop, lift, bind_ok,
     massert, hmax, ite_true]
@@ -474,7 +474,7 @@ theorem lock_restart_held (sh : CkSh) (j : Nat) (hW : sh.slotW.length = 5)
     wal_checkpoint.lock_restart ckSlotsInst sh =
       ok (false, { sh with marks := sh.marks.mapIdx fun i k =>
         if 1 ≤ i && i < j then wal_read.READMARK_NOT_USED else k }) := by
-  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch⟩ := sh
+  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch, gn⟩ := sh
   match ws, hW, ks, hM, rs, hRl with
   | [w0, w1, w2, w3, w4], _, [k0, k1, k2, k3, k4], _, [r0, r1, r2, r3, r4], _ =>
   simp at hbusy hfree
@@ -514,7 +514,7 @@ theorem lock_restart_free_rd (sh : CkSh) (hW : sh.slotW.length = 5) (hM : sh.mar
     (hRl : sh.slotR.length = 5)
     (hfree : ∀ i, 1 ≤ i → i < 5 → sh.slotW.getD i false = false ∧ sh.slotR.getD i 0 = 0) :
     wal_checkpoint.lock_restart ckSlotsInst sh = ok (true, lockRestartSh sh) := by
-  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch⟩ := sh
+  obtain ⟨mf, nb, w, cl, cw, ks, ws, rs, ca, ch, gn⟩ := sh
   match ws, hW, ks, hM, rs, hRl with
   | [w0, w1, w2, w3, w4], _, [k0, k1, k2, k3, k4], _, [r0, r1, r2, r3, r4], _ =>
   obtain ⟨h1, h1'⟩ := hfree 1 (by omega) (by omega)

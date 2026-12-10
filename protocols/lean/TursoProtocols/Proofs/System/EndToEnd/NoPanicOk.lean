@@ -252,9 +252,9 @@ theorem wck_start_ok {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
   have hW := hG.guard.len.1
   have hM := hG.guard.len.2
   obtain ⟨r, sh', hmsf, hI⟩ := max_safe_frame_readers
-    ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, s.marks, s.slotW, s.slotR, s.cache, s.cacheHw⟩
+    ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, s.marks, s.slotW, s.slotR, s.cache, s.cacheHw, s.gen⟩
     s.maxFrame hsm hM hW (fun n _ _ => hfree n)
-  obtain ⟨M, hsh⟩ : ∃ M, sh' = ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, M, s.slotW, s.slotR, s.cache, s.cacheHw⟩ :=
+  obtain ⟨M, hsh⟩ : ∃ M, sh' = ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, M, s.slotW, s.slotR, s.cache, s.cacheHw, s.gen⟩ :=
     ⟨sh'.marks, hI.frame⟩
   subst hsh
   obtain ⟨X, hX, hXv⟩ := u64_add1_ok (u64 s.nbackfill) (by rw [hNB]; omega)
@@ -262,7 +262,7 @@ theorem wck_start_ok {sc z} {s : Sys} {B g P} {i c ret} (hG : G sc z s B g P)
       cfg.mode = .Truncate none := by simpa [ckModes] using a3
   have e : WalCkptCore.step_once walCkInst ⟨.Start, cfg, mn, mx, wm, false, none⟩ s.ck =
       ok (some (.Emit (.PrepareBackfill X r)), ⟨.AwaitPages, cfg, X, r, wm, true, none⟩,
-        ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, M, s.slotW, s.slotR, s.cache, s.cacheHw⟩) := by
+        ⟨s.maxFrame, s.nbackfill, s.writer, true, reqAll cfg.mode, M, s.slotW, s.slotR, s.cache, s.cacheHw, s.gen⟩) := by
     by_cases hle : s.maxFrame.val ≤ s.nbackfill
     · have hr : restarts cfg.mode = true := by
         cases h : restarts cfg.mode
