@@ -1913,6 +1913,11 @@ pub enum CommitYieldPoint {
     /// before the offset is advanced. Dropping the waiter here must not
     /// roll back a write the leader still owns.
     LogicalLogWriteIssued,
+    /// Fires after this transaction puts its log record in the group-commit
+    /// queue, and before it tries to lead the group. Other transactions can
+    /// then put their records in the queue, so that one leader writes them
+    /// all in one group.
+    GroupCommitEnqueued,
 }
 
 #[cfg(any(test, injected_yields))]
@@ -2296,6 +2301,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         drop(tx);
         mvcc_store.rewrite_live_versions_for_committed_tx(owner_tx, end_ts);
         if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
+            // Do the same steps as the normal commit path. Transactions that
+            // read the rows of the waiter while it was in Preparing wait for it.
+            mvcc_store.notify_committed_dependents(tx.value());
             mvcc_store.unlock_commit_lock_if_held(tx.value());
             mvcc_store.publish_committed_tx(tx.value(), end_ts);
         }
@@ -3752,6 +3760,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         self.commit_coordinator
                             .enqueue(self.tx_id, log_record, self.sync_mode);
                     self.state = CommitState::AwaitGroupCommit { end_ts, ticket };
+                    inject_transition_yield!(self, CommitYieldPoint::GroupCommitEnqueued);
                     return Ok(TransitionResult::Continue);
                 }
                 if !is_exclusive {

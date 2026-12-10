@@ -1041,3 +1041,39 @@ fn multiprocess_restart_rebuilds_from_disk_after_restart_checkpoint_changes_gene
 
     whopper.finalize().expect("finalize multiprocess whopper");
 }
+
+/// Drops suspended statements in an MVCC Elle run. A dropped COMMIT that waits
+/// for a group-commit leader leaves its log record to the leader. The leader
+/// must then notify the transactions that depend on that commit. Before the
+/// fix, `remove_tx` panicked with "commit_dep_set is not empty" on these seeds.
+/// The seeds are tied to the current workload generator: a change to the
+/// generator can make them miss the bug. About 6 seeds in 100 hit it.
+#[test]
+fn mvcc_elle_statement_drops_notify_dependents_of_abandoned_group_waiters() {
+    let dir = tempfile::tempdir().expect("create temp dir");
+    for seed in [2, 32, 55, 67, 72, 83] {
+        let elle_output = dir.path().join(format!("elle-{seed}.edn"));
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_turso_whopper"))
+            .env("SEED", seed.to_string())
+            .args([
+                "--enable-mvcc",
+                "--elle",
+                "rw-register",
+                "--statement-drop-probability",
+                "0.01",
+                "--max-connections",
+                "8",
+                "--allocation-fault-probability",
+                "0",
+                "--elle-output",
+            ])
+            .arg(&elle_output)
+            .output()
+            .expect("run turso_whopper");
+        assert!(
+            output.status.success(),
+            "seed {seed} failed:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}

@@ -318,6 +318,9 @@ pub struct WhopperOpts {
     /// invalidate the connection's cursors and page cache, so allowing one
     /// would break the suspended statement.
     pub checkpoint_probe_probability: f64,
+    /// Probability that, on a step where the chosen fiber's statement is
+    /// suspended mid-execution, the simulator drops the statement.
+    pub statement_drop_probability: f64,
     pub fts_profile: Option<fts::FtsProfile>,
 }
 
@@ -369,6 +372,7 @@ impl Default for WhopperOpts {
             reopen_probability: 0.0,
             allocation_fault_probability: 0.0,
             checkpoint_probe_probability: 0.01,
+            statement_drop_probability: 0.0,
             fts_profile: None,
         }
     }
@@ -527,6 +531,11 @@ impl WhopperOpts {
         self.allocation_fault_probability = probability;
         self
     }
+
+    pub fn with_statement_drop_probability(mut self, probability: f64) -> Self {
+        self.statement_drop_probability = probability;
+        self
+    }
 }
 
 /// Parameters for a created sequence.
@@ -572,6 +581,8 @@ pub struct Stats {
     pub fts_checkpoints: usize,
     /// Same-connection checkpoint probes fired against suspended statements
     pub checkpoint_probes: usize,
+    /// Suspended statements dropped by `statement_drop_probability`
+    pub dropped_statements: usize,
     /// Completed comparisons between the access paths of `scan_sim`
     pub scan_checks: usize,
 }
@@ -700,6 +711,8 @@ pub struct Whopper {
     allocation_fault_injector: Option<&'static SimulatorAllocationFaultInjector>,
     /// See [`WhopperOpts::checkpoint_probe_probability`].
     checkpoint_probe_probability: f64,
+    /// See [`WhopperOpts::statement_drop_probability`].
+    statement_drop_probability: f64,
     fts_profile: Option<fts::FtsProfile>,
 }
 
@@ -882,6 +895,7 @@ impl Whopper {
             close_connections_gracefully: opts.close_connections_gracefully,
             allocation_fault_injector,
             checkpoint_probe_probability: opts.checkpoint_probe_probability,
+            statement_drop_probability: opts.statement_drop_probability,
             fts_profile: opts.fts_profile,
         };
 
@@ -916,6 +930,7 @@ impl Whopper {
         self.perform_work(fiber_idx)?;
         self.io.step()?;
         self.step_fts_faults(fiber_idx)?;
+        self.maybe_drop_suspended_statement(fiber_idx)?;
         self.current_step += 1;
 
         if file_size_soft_limit_exceeded(&self.wal_path, self.file_sizes.clone()) {
@@ -923,6 +938,85 @@ impl Whopper {
         }
 
         Ok(StepResult::Ok)
+    }
+
+    /// The fiber's statement is suspended mid-execution. Occasionally drop
+    /// it, as an application does when it stops stepping a statement. This
+    /// runs the cleanup paths for abandoned statements, for example a dropped
+    /// COMMIT that is a waiter in an MVCC group commit.
+    fn maybe_drop_suspended_statement(&mut self, fiber_idx: usize) -> anyhow::Result<()> {
+        if self.statement_drop_probability <= 0.0
+            || !self.context.fibers[fiber_idx]
+                .statement
+                .borrow()
+                .as_ref()
+                .is_some_and(|stmt| stmt.is_busy())
+            || !self.rng.random_bool(self.statement_drop_probability)
+        {
+            return Ok(());
+        }
+        self.drop_suspended_statement(fiber_idx)?;
+        self.stats.dropped_statements += 1;
+        Ok(())
+    }
+
+    /// Drops the suspended statement of the fiber and starts a ROLLBACK if a
+    /// transaction is still open. The outcome of the dropped statement is
+    /// unknown: a dropped COMMIT commits if its log record is already
+    /// written. So the properties get `abort_fiber` and not `finish_op`.
+    pub(crate) fn drop_suspended_statement(&mut self, fiber_idx: usize) -> anyhow::Result<()> {
+        let fiber = &mut self.context.fibers[fiber_idx];
+        debug!(
+            "drop suspended statement: fiber={fiber_idx} exec_id={:?} txn_id={:?} op={:?}",
+            fiber.execution_id, fiber.txn_id, fiber.current_op
+        );
+        // A write statement with RETURNING has done all its writes when it
+        // returns the first row, so reset() commits it in autocommit mode, as
+        // sqlite3_reset() does. That commit can fail like a COMMIT can, for
+        // example with WriteWriteConflict. Then reset() rolls back and returns
+        // the error, and the connection stays usable.
+        if let Err(error) = fiber.statement.borrow_mut().take().unwrap().reset() {
+            if matches!(
+                crate::error_handling::classify_op_error(&error, false),
+                crate::error_handling::ErrorAction::Respawn
+                    | crate::error_handling::ErrorAction::Fatal
+            ) {
+                return Err(error.into());
+            }
+            debug!("dropped statement failed to reset: {error}");
+        }
+        for property in &self.properties {
+            property
+                .lock()
+                .unwrap()
+                .abort_fiber(fiber_idx, fiber.txn_id)?;
+        }
+        fiber.rows.clear();
+        fiber.execution_id = None;
+        fiber.chaotic_workload = None;
+        fiber.last_chaotic_result = None;
+        fiber.current_op = if fiber.connection.get_auto_commit() {
+            fiber.state = FiberState::Idle;
+            fiber.txn_id = None;
+            None
+        } else {
+            let execution_id = self.context.state.gen_execution_id();
+            fiber
+                .statement
+                .replace(Some(fiber.connection.prepare("ROLLBACK")?));
+            fiber.execution_id = Some(execution_id);
+            for property in &self.properties {
+                property.lock().unwrap().init_op(
+                    self.current_step,
+                    fiber_idx,
+                    fiber.txn_id,
+                    execution_id,
+                    &Operation::Rollback,
+                )?;
+            }
+            Some(Operation::Rollback)
+        };
+        Ok(())
     }
 
     /// The fiber's statement is suspended mid-execution. Occasionally try to

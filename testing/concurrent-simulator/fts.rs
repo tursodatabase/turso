@@ -11,7 +11,7 @@ use crate::properties::{FtsResultComparisonProperty, IntegrityCheckProperty, Pro
 use crate::workloads::{
     FTS_SIM_INDEX, FTS_SIM_TABLE, FTS_SIM_WORDS, FtsMatchWorkload, fts_sim_schema,
 };
-use crate::{FiberState, OpResult, Operation, SchemaBias, TxMode, Whopper, WhopperOpts};
+use crate::{OpResult, Operation, SchemaBias, TxMode, Whopper, WhopperOpts};
 use turso_core::SessionRole;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -252,39 +252,7 @@ impl Whopper {
             self.stats.fts_recovery_copies += 1;
         }
         if writes && self.rng.random_bool(0.01) {
-            let fiber = &mut self.context.fibers[fiber_idx];
-            fiber.statement.borrow_mut().take().unwrap().reset()?;
-            for property in &self.properties {
-                property
-                    .lock()
-                    .unwrap()
-                    .abort_fiber(fiber_idx, fiber.txn_id)?;
-            }
-            fiber.rows.clear();
-            fiber.execution_id = None;
-            fiber.chaotic_workload = None;
-            fiber.last_chaotic_result = None;
-            fiber.current_op = if fiber.connection.get_auto_commit() {
-                fiber.state = FiberState::Idle;
-                fiber.txn_id = None;
-                None
-            } else {
-                let execution_id = self.context.state.gen_execution_id();
-                fiber
-                    .statement
-                    .replace(Some(fiber.connection.prepare("ROLLBACK")?));
-                fiber.execution_id = Some(execution_id);
-                for property in &self.properties {
-                    property.lock().unwrap().init_op(
-                        self.current_step,
-                        fiber_idx,
-                        fiber.txn_id,
-                        execution_id,
-                        &Operation::Rollback,
-                    )?;
-                }
-                Some(Operation::Rollback)
-            };
+            self.drop_suspended_statement(fiber_idx)?;
             self.stats.fts_canceled_statements += 1;
         }
         Ok(())
