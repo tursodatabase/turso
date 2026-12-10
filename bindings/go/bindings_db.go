@@ -170,6 +170,7 @@ var (
 	c_turso_statement_step                   func(self TursoStatement, error_opt_out **byte) turso_status_code_t
 	c_turso_statement_run_io                 func(self TursoStatement, error_opt_out **byte) turso_status_code_t
 	c_turso_statement_reset                  func(self TursoStatement, error_opt_out **byte) turso_status_code_t
+	c_turso_statement_reprepare_if_needed    func(self TursoStatement, error_opt_out **byte) turso_status_code_t
 	c_turso_statement_finalize               func(self TursoStatement, error_opt_out **byte) turso_status_code_t
 	c_turso_statement_n_change               func(self TursoStatement) int64
 	c_turso_statement_column_count           func(self TursoStatement) int64
@@ -211,6 +212,7 @@ func registerTursoDb(handle uintptr) error {
 	purego.RegisterLibFunc(&c_turso_statement_step, handle, "turso_statement_step")
 	purego.RegisterLibFunc(&c_turso_statement_run_io, handle, "turso_statement_run_io")
 	purego.RegisterLibFunc(&c_turso_statement_reset, handle, "turso_statement_reset")
+	purego.RegisterLibFunc(&c_turso_statement_reprepare_if_needed, handle, "turso_statement_reprepare_if_needed")
 	purego.RegisterLibFunc(&c_turso_statement_finalize, handle, "turso_statement_finalize")
 	purego.RegisterLibFunc(&c_turso_statement_n_change, handle, "turso_statement_n_change")
 	purego.RegisterLibFunc(&c_turso_statement_column_count, handle, "turso_statement_column_count")
@@ -533,6 +535,18 @@ func turso_statement_run_io(self TursoStatement) error {
 func turso_statement_reset(self TursoStatement) error {
 	var errPtr *byte
 	status := c_turso_statement_reset(self, &errPtr)
+	if status == int32(TURSO_OK) {
+		return nil
+	}
+	msg := decodeAndFreeCString(errPtr)
+	return statusToError(TursoStatusCode(status), msg)
+}
+
+// turso_statement_reprepare_if_needed recompiles a statement when the schema or
+// connection settings changed since it was prepared, without executing any bytecode.
+func turso_statement_reprepare_if_needed(self TursoStatement) error {
+	var errPtr *byte
+	status := c_turso_statement_reprepare_if_needed(self, &errPtr)
 	if status == int32(TURSO_OK) {
 		return nil
 	}
