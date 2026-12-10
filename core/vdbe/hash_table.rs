@@ -21,7 +21,7 @@ use crate::{
     vdbe::metrics::HashJoinMetrics,
     CompletionError, Numeric, Result,
 };
-use branches::{mark_unlikely, unlikely};
+use branches::{likely, mark_unlikely, unlikely};
 use rapidhash::fast::RapidHasher;
 use row_writer::{append_row, RowWriter};
 use std::{cell::RefCell, collections::hash_map::Entry, hash::Hasher, ops::Range};
@@ -322,11 +322,11 @@ impl DistinctIndex {
             match self.last_with_hash.entry(hash) {
                 Entry::Vacant(slot) => {
                     let row = NewRow::new(hash, 0, key_refs, &[] as &[ValueRef])?;
-                    if unlikely(rows.push_mem(row.len()) > mem_remaining) {
+                    if unlikely(rows.push_mem(row.len(), mem_remaining) > mem_remaining) {
                         return Ok(DistinctInsertOutcome::NeedsSpill(row.len()));
                     }
                     let position = entry_position(rows.len())?;
-                    let rows_mem = rows.push_new(&row)?;
+                    let rows_mem = rows.push_new(&row, mem_remaining)?;
                     slot.insert(position);
                     return Ok(DistinctInsertOutcome::Inserted(rows_mem));
                 }
@@ -345,7 +345,8 @@ impl DistinctIndex {
             None => hash_map_growth_mem(&self.last_with_hash),
             Some(_) => hash_map_growth_mem(&self.collisions),
         };
-        if unlikely(rows.push_mem(row.len()) + map_growth > mem_remaining) {
+        let rows_mem_left = mem_remaining.saturating_sub(map_growth);
+        if unlikely(rows.push_mem(row.len(), rows_mem_left) + map_growth > mem_remaining) {
             return Ok(DistinctInsertOutcome::NeedsSpill(row.len()));
         }
         let index_mem = self.mem_used();
@@ -356,7 +357,7 @@ impl DistinctIndex {
             None => self.last_with_hash.try_reserve(1)?,
             Some(_) => self.collisions.try_reserve(1)?,
         }
-        let rows_mem = rows.push_new(&row)?;
+        let rows_mem = rows.push_new(&row, rows_mem_left)?;
         if let Some(last) = last {
             self.collisions.insert(position, last);
         }
@@ -579,13 +580,20 @@ impl RowArena {
         })
     }
 
-    /// Adds a row and returns the memory that [Self::mem_used] grew by.
+    /// Adds a row and returns the memory that [Self::mem_used] grew by. Full
+    /// spans grow by less when doubling them takes more than `mem_left` bytes
+    /// (see [Self::spans_growth]); [Self::push_mem] with the same `mem_left`
+    /// gives the memory that this adds.
     #[inline]
-    fn push_new<K: AsValueRef, P: AsValueRef>(&mut self, row: &NewRow<K, P>) -> Result<usize> {
+    fn push_new<K: AsValueRef, P: AsValueRef>(
+        &mut self,
+        row: &NewRow<K, P>,
+        mem_left: usize,
+    ) -> Result<usize> {
         let keys_len = u32::try_from(row.keys_size.total()).map_err(|_| LimboError::TooBig)?;
         let len = row.len();
         let header = encode_row_header(row.hash, row.rowid, keys_len);
-        self.write_row(len, |writer| {
+        self.write_row(len, mem_left, |writer| {
             writer.bytes(&header);
             writer.record(row.keys, row.keys_size);
             writer.record(row.payload, row.payload_size);
@@ -596,22 +604,35 @@ impl RowArena {
     /// they are checked before they are stored.
     fn push_bytes(&mut self, bytes: &[u8]) -> Result<usize> {
         HashRow::from_disk(bytes)?;
-        self.write_row(bytes.len(), |writer| writer.bytes(bytes))
+        self.write_row(bytes.len(), usize::MAX, |writer| writer.bytes(bytes))
     }
 
     /// Adds a copy of a row that a `RowArena` of this table stores. Every
     /// stored row is valid, so the bytes are not parsed again.
     fn push_stored(&mut self, bytes: &[u8]) -> Result<usize> {
         turso_debug_assert!(HashRow::parse(bytes).is_some());
-        self.write_row(bytes.len(), |writer| writer.bytes(bytes))
+        self.write_row(bytes.len(), usize::MAX, |writer| writer.bytes(bytes))
     }
 
     /// Reserves room for `len` bytes and runs `write`, which fills them with the
     /// [RowWriter]. Panics if `write` does not fill all `len` bytes. Returns the
-    /// memory that [Self::mem_used] grew by.
+    /// memory that [Self::mem_used] grew by. `mem_left` is as in
+    /// [Self::push_new].
     #[inline(always)]
-    fn write_row(&mut self, len: usize, write: impl FnOnce(&mut RowWriter)) -> Result<usize> {
+    fn write_row(
+        &mut self,
+        len: usize,
+        mem_left: usize,
+        write: impl FnOnce(&mut RowWriter),
+    ) -> Result<usize> {
         let mem_before = self.mem_used();
+        // The growth depends on the memory that the chunk takes, so it is
+        // chosen before the chunk grows, as [Self::push_mem] chooses it.
+        let spans_growth = if unlikely(self.spans.len() == self.spans.capacity()) {
+            self.spans_growth(mem_left.saturating_sub(self.chunk_push_mem(len)))
+        } else {
+            0
+        };
         let chunk_index = match self.open_chunk {
             Some(open_chunk) if self.fits(len) => open_chunk,
             _ => self.grow_for_row(len)?,
@@ -623,33 +644,43 @@ impl RowArena {
             start: u32::try_from(start).map_err(too_big)?,
             len: u32::try_from(len).map_err(too_big)?,
         };
-        if unlikely(self.spans.len() == self.spans.capacity()) {
-            self.spans.try_reserve_exact(self.spans_growth())?;
+        if unlikely(spans_growth > 0) {
+            self.spans.try_reserve_exact(spans_growth)?;
         }
         append_row(&mut self.chunks[chunk_index], len, write);
         self.spans.push(span);
         Ok(self.mem_used() - mem_before)
     }
 
-    /// The memory that adding a row of `len` bytes adds to [Self::mem_used]: a
-    /// chunk if the row does not fit in the open chunk, and more spans if they
-    /// are full. The table checks it against its budget before it adds the row.
+    /// The memory that adding a row of `len` bytes with [Self::push_new] adds
+    /// to [Self::mem_used]: a chunk if the row does not fit in the open chunk,
+    /// and more spans if they are full. The table checks it against its budget
+    /// before it adds the row, with the memory that is left in the budget as
+    /// `mem_left`.
     #[inline]
-    fn push_mem(&self, len: usize) -> usize {
-        let mut mem = 0;
-        if unlikely(!self.fits(len)) {
-            mem += match self.open_chunk_to_grow(len) {
-                Some(open_chunk) => ROW_CHUNK_BYTES - self.chunks[open_chunk].capacity(),
-                None => {
-                    self.new_chunk_capacity(len)
-                        + self.chunk_list_growth() * std::mem::size_of::<Vec<u8>>()
-                }
-            };
+    fn push_mem(&self, len: usize, mem_left: usize) -> usize {
+        let chunk_mem = self.chunk_push_mem(len);
+        if likely(self.spans.len() < self.spans.capacity()) {
+            return chunk_mem;
         }
-        if unlikely(self.spans.len() == self.spans.capacity()) {
-            mem += self.spans_growth() * std::mem::size_of::<RowSpan>();
+        chunk_mem
+            + self.spans_growth(mem_left.saturating_sub(chunk_mem)) * std::mem::size_of::<RowSpan>()
+    }
+
+    /// The memory of the chunk that a row of `len` bytes needs: none if it
+    /// fits in the open chunk.
+    #[inline]
+    fn chunk_push_mem(&self, len: usize) -> usize {
+        if likely(self.fits(len)) {
+            return 0;
         }
-        mem
+        match self.open_chunk_to_grow(len) {
+            Some(open_chunk) => ROW_CHUNK_BYTES - self.chunks[open_chunk].capacity(),
+            None => {
+                self.new_chunk_capacity(len)
+                    + self.chunk_list_growth() * std::mem::size_of::<Vec<u8>>()
+            }
+        }
     }
 
     /// Whether a row of `len` bytes fits in the free end of the open chunk.
@@ -661,13 +692,19 @@ impl RowArena {
         })
     }
 
-    /// The number of spans that full spans grow by: the first capacity, then
-    /// the capacity again, so that it doubles.
-    fn spans_growth(&self) -> usize {
-        if self.spans.capacity() == 0 {
+    /// The number of spans that full spans grow by when `mem_left` bytes are
+    /// free for them: the first capacity, then the capacity again, so that it
+    /// doubles. When the doubled spans do not fit, they grow by an eighth of
+    /// their capacity. Without this, a table that fits its budget spills when
+    /// its spans are full: at 2^20 rows the doubling alone takes 12 MB.
+    fn spans_growth(&self, mem_left: usize) -> usize {
+        let capacity = self.spans.capacity();
+        if capacity == 0 {
             ROW_INITIAL_SPANS_CAP
+        } else if capacity * std::mem::size_of::<RowSpan>() <= mem_left {
+            capacity
         } else {
-            self.spans.capacity()
+            (capacity / 8).max(ROW_INITIAL_SPANS_CAP)
         }
     }
 
@@ -1300,10 +1337,11 @@ impl SpillState {
     }
 
     /// The memory that adding a row of `len` bytes to buffer `partition_idx`
-    /// adds to [Self::buffer_mem].
+    /// adds to [Self::buffer_mem]. Buffers go to disk when the table passes
+    /// its budget, so their spans always double.
     fn buffer_push_mem(&self, partition_idx: usize, len: usize) -> usize {
         let rows = &self.partition_buffers[partition_idx];
-        rows.push_mem(len) + self.buffer_index.heap_mem(rows.len() + 1)
+        rows.push_mem(len, usize::MAX) + self.buffer_index.heap_mem(rows.len() + 1)
             - self.buffer_index.heap_mem(rows.len())
     }
 
@@ -1315,7 +1353,7 @@ impl SpillState {
         row: &NewRow<K, P>,
     ) -> Result<usize> {
         let mem_before = self.buffer_mem(partition_idx);
-        self.partition_buffers[partition_idx].push_new(row)?;
+        self.partition_buffers[partition_idx].push_new(row, usize::MAX)?;
         let mem = self.buffer_mem(partition_idx) - mem_before;
         self.buffers_mem += mem;
         self.buffered_row_bytes += row.len();
@@ -1727,16 +1765,17 @@ impl HashTable {
         let row = NewRow::new(hash, rowid, key_values, payload_values)?;
         let num_rows = self.rows.len();
         let index_mem = BucketIndex::heap_mem(num_rows + 1) - BucketIndex::heap_mem(num_rows);
+        let mem_remaining = self.mem_budget.saturating_sub(self.mem_used);
+        let rows_mem_left = mem_remaining.saturating_sub(index_mem);
 
         if unlikely(
             self.spill_state.is_some()
-                || self.rows.push_mem(row.len()) + index_mem
-                    > self.mem_budget.saturating_sub(self.mem_used),
+                || self.rows.push_mem(row.len(), rows_mem_left) + index_mem > mem_remaining,
         ) {
             return self.insert_spilled(hash, &row, metrics);
         }
 
-        let mem = self.rows.push_new(&row)? + index_mem;
+        let mem = self.rows.push_new(&row, rows_mem_left)? + index_mem;
         self.record_inserted_row(mem);
 
         Ok(IOResult::Done(()))
@@ -4297,7 +4336,7 @@ mod hashtests {
         let mut rows = RowArena::default();
         let key = [Value::from_i64(1)];
         let row = NewRow::new(1, 7, &key, NO_PAYLOAD).unwrap();
-        rows.push_new(&row).unwrap();
+        rows.push_new(&row, usize::MAX).unwrap();
         let row = rows.row_bytes(0);
         let mut buf = std::vec::Vec::new();
         write_varint_to_vec(row.len() as u64, &mut buf);
@@ -6227,7 +6266,7 @@ mod hashtests {
         for i in 0..3600i64 {
             let keys = [ValueRef::from_i64(i)];
             let row = NewRow::new(i as u64, i, &keys, &[] as &[ValueRef]).unwrap();
-            arena.push_new(&row).unwrap();
+            arena.push_new(&row, usize::MAX).unwrap();
         }
 
         // Then every row reads back intact
@@ -6257,8 +6296,8 @@ mod hashtests {
                 let payload = if i % 2 == 0 { &long } else { &short };
                 let row = NewRow::new(i as u64, i, &keys, payload).unwrap();
                 row_bytes += row.len();
-                let push_mem = arena.push_mem(row.len());
-                assert_eq!(arena.push_new(&row).unwrap(), push_mem);
+                let push_mem = arena.push_mem(row.len(), usize::MAX);
+                assert_eq!(arena.push_new(&row, usize::MAX).unwrap(), push_mem);
             }
 
             // Then the chunks hold the long rows and one first chunk of short rows
@@ -7435,7 +7474,7 @@ mod hashtests {
                 let lower = ((i / 3 % 17) as u64) | (((i % 3) as u64) << 11);
                 let key = [ValueRef::from_i64(i as i64)];
                 let row = NewRow::new(tag | lower, i as i64, &key, &[] as &[ValueRef]).unwrap();
-                arena.push_new(&row).unwrap();
+                arena.push_new(&row, usize::MAX).unwrap();
             }
 
             // When building the BucketIndex
@@ -7476,7 +7515,7 @@ mod hashtests {
             for (rowid, &(hash, key)) in rows.iter().enumerate() {
                 let keys = [ValueRef::from_i64(key)];
                 let row = NewRow::new(hash, rowid as i64, &keys, &[] as &[ValueRef]).unwrap();
-                arena.push_new(&row).unwrap();
+                arena.push_new(&row, usize::MAX).unwrap();
             }
             let index = BucketIndex::build(&arena).unwrap();
             (arena, index)
@@ -7544,8 +7583,8 @@ mod hashtests {
         let k1 = [ValueRef::from_i64(20)];
         let r0 = NewRow::new(1, 100, &k0, &[] as &[ValueRef]).unwrap();
         let r1 = NewRow::new(2, 200, &k1, &[] as &[ValueRef]).unwrap();
-        arena.push_new(&r0).unwrap();
-        arena.push_new(&r1).unwrap();
+        arena.push_new(&r0, usize::MAX).unwrap();
+        arena.push_new(&r1, usize::MAX).unwrap();
         let len_before = arena.len();
         let mem_before = arena.mem_used();
 
@@ -7563,7 +7602,7 @@ mod hashtests {
         assert_eq!(arena.row(1).key_values(), vec![Value::from_i64(20)]);
         let k2 = [ValueRef::from_i64(30)];
         let r2 = NewRow::new(3, 300, &k2, &[] as &[ValueRef]).unwrap();
-        arena.push_new(&r2).unwrap();
+        arena.push_new(&r2, usize::MAX).unwrap();
         assert_eq!(arena.len(), len_before + 1);
         assert_eq!(arena.row(2).key_values(), vec![Value::from_i64(30)]);
     }
@@ -7578,7 +7617,7 @@ mod hashtests {
         // When the row length counts the payload but only the header is written,
         // then write_row panics instead of keeping uninitialized bytes as a row
         let empty_record_len = record_size(NO_PAYLOAD).unwrap().total();
-        let _ = arena.write_row(ROW_HEADER_LEN + empty_record_len, |writer| {
+        let _ = arena.write_row(ROW_HEADER_LEN + empty_record_len, usize::MAX, |writer| {
             writer.bytes(&header)
         });
     }
@@ -7600,7 +7639,7 @@ mod hashtests {
             DistinctInsertOutcome::Inserted(_)
         ));
         assert_eq!(rows.chunks[0].capacity(), ROW_INITIAL_CHUNK_BYTES);
-        assert!(rows.push_mem(ROW_HEADER_LEN + 3) > 1);
+        assert!(rows.push_mem(ROW_HEADER_LEN + 3, 1) > 1);
         let mem_after_first = rows.mem_used();
 
         // When try_insert hits the memory budget on a vacant hash and on an occupied colliding hash (scalar and text)
@@ -7782,6 +7821,35 @@ mod hashtests {
             arena_heap_mem(&ht.rows) + bucket_index_heap_mem(&ht.index),
             mem
         );
+    }
+
+    /// Full spans grow by an eighth when doubling them does not fit the
+    /// budget, so a join build that fits its budget without the doubling does
+    /// not spill, and the budget counts the spans that it has.
+    #[test]
+    fn test_join_build_near_its_budget_grows_full_spans_by_less() {
+        // A power of two times the first capacity, so the spans are full.
+        const ROWS: usize = ROW_INITIAL_SPANS_CAP * 128;
+        let mut ht = table_with_budget(1 << 30);
+        for row in 0..ROWS {
+            insert_small_join_row(&mut ht, row as i64);
+        }
+        assert_eq!(ht.rows.spans.capacity(), ROWS);
+
+        // Room for the next row with an eighth more spans, a new chunk and the
+        // growth of the bucket index, but not for twice the spans.
+        let span_size = std::mem::size_of::<RowSpan>();
+        let slack = BucketIndex::heap_mem(ROWS + 1) - BucketIndex::heap_mem(ROWS)
+            + ROWS / 8 * span_size
+            + ROW_CHUNK_BYTES
+            + 1024;
+        assert!(slack < ROWS * span_size);
+        ht.mem_budget = join_build_heap_mem(&ht) + slack;
+        insert_small_join_row(&mut ht, ROWS as i64);
+
+        assert!(!ht.has_spilled(), "spilled at row {ROWS}");
+        assert_eq!(ht.rows.spans.capacity(), ROWS + ROWS / 8);
+        assert_eq!(ht.mem_used, join_build_heap_mem(&ht));
     }
 
     /// Rows just over half a chunk long take about their bytes, so a join build
