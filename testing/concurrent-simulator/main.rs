@@ -463,6 +463,14 @@ fn run_inprocess(args: &Args, seed: u64, swarm: Option<&SwarmConfig>) -> anyhow:
         );
     }
 
+    let copies = &whopper.logical_log_copies;
+    if copies.copies > 0 || copies.busy > 0 {
+        println!(
+            "\n{} logical log copies checked ({} with frames, {} of a new log), {} reads busy",
+            copies.copies, copies.copies_with_frames, copies.new_logs, copies.busy
+        );
+    }
+
     if whopper.stats.scan_checks > 0 {
         println!(
             "\n{} scan_sim access path comparisons",
@@ -567,7 +575,7 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
     } else {
         let allow_passive_checkpoint =
             !args.enable_mvcc || args.enable_experimental_mvcc_passive_checkpoint;
-        let w: Vec<(u32, Box<dyn Workload>)> = vec![
+        let mut w: Vec<(u32, Box<dyn Workload>)> = vec![
             (
                 5,
                 Box::new(WalCheckpointWorkload {
@@ -605,6 +613,15 @@ fn build_workloads_and_properties(args: &Args, swarm: Option<&SwarmConfig>) -> B
             (15, Box::new(ScanSimWriteWorkload)),
             (8, Box::new(ScanSimCompareWorkload)),
         ];
+        // The check of the copy cannot decrypt frames. A passive checkpoint
+        // empties the log without the lock that the read takes, so core refuses
+        // the read in passive mode.
+        if args.enable_mvcc
+            && !args.enable_encryption
+            && !args.enable_experimental_mvcc_passive_checkpoint
+        {
+            w.push((5, Box::new(ReadLogicalLogWorkload)));
+        }
         let w = match swarm {
             Some(swarm) => {
                 let w = swarm.pick_workloads(w);

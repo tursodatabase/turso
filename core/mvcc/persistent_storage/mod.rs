@@ -102,6 +102,15 @@ pub trait DurableStorage: Send + Sync + Debug {
     fn reset_to_fresh_header(&self) -> Result<Completion>;
     fn get_logical_log_file(&self) -> Arc<dyn File>;
     fn logical_log_offset(&self) -> u64;
+
+    /// Returns the log header and the end offset of the written frames, read
+    /// together under the log lock. The header is `None` when the log has no
+    /// header yet. After a truncate the header can be only in memory: the
+    /// file is empty and the next frame writes the header.
+    ///
+    /// Returns [`LimboError::Busy`] while a header write or a truncate is in
+    /// flight.
+    fn logical_log_header_and_end(&self) -> Result<(Option<logical_log::LogHeader>, u64)>;
     fn should_checkpoint(&self) -> bool;
     /// Set the checkpoint threshold in bytes of logical-log data written.
     /// A negative value disables automatic checkpointing.
@@ -137,6 +146,48 @@ pub trait DurableStorage: Send + Sync + Debug {
     fn encryption_ctx(&self) -> Option<EncryptionContext> {
         None
     }
+}
+
+/// A copy of the MVCC logical log that [`crate::MvStore::read_logical_log`]
+/// returns. The bytes are as the log stores them, so the frames of an
+/// encrypted database are encrypted.
+///
+/// The log can be in one of these states:
+/// - The file holds the header and no frame, as after `PRAGMA journal_mode`:
+///   `header_in_file` is true and `end_offset` is 0.
+/// - Recovery found the header and no whole frame after it, as after a crash
+///   that tore the first frame: `header_in_file` is true and `end_offset` is
+///   `LOG_HDR_SIZE`.
+/// - The file holds the header and frames: `end_offset` is the header size
+///   plus the length of `frames`.
+/// - A blocking checkpoint emptied the file while the database is open:
+///   `header` is the header with the new salt, which the next frame writes,
+///   and `header_in_file` is false.
+/// - The database was opened with an empty log file: `header` is `None` and
+///   `header_in_file` is false. The next frame writes a header with a new salt.
+#[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogicalLogCopy {
+    /// The header that the log holds in memory, or `None` when it has none yet.
+    pub header: Option<[u8; logical_log::LOG_HDR_SIZE]>,
+    /// The salt of `header`. A checkpoint that empties the log and a reset of
+    /// the log choose a new salt, so a different salt means a different log.
+    /// The same salt is not always the same log: a reset whose header write
+    /// fails empties the log and keeps the old salt.
+    pub salt: Option<u64>,
+    /// Whether the file holds a header. This is a check of the file size
+    /// after the header and offset are read, outside the log lock. While the
+    /// first commit after a blocking checkpoint writes, it can be true with
+    /// `end_offset` 0; the file then holds `header`.
+    pub header_in_file: bool,
+    /// The written frames, the file bytes from the end of the header to
+    /// `end_offset`. A frame is written before it is synced, so a crash can
+    /// lose frames that are in this copy.
+    pub frames: Vec<u8>,
+    /// The end of the written frames in the file: 0 or `LOG_HDR_SIZE` when
+    /// the log has no frame, otherwise the header size plus the length of
+    /// `frames`.
+    pub end_offset: u64,
 }
 
 pub struct Storage {
@@ -249,6 +300,10 @@ impl DurableStorage for Storage {
 
     fn logical_log_offset(&self) -> u64 {
         self.log_offset.load(Ordering::Relaxed)
+    }
+
+    fn logical_log_header_and_end(&self) -> Result<(Option<logical_log::LogHeader>, u64)> {
+        self.with_log(|log| log.header_and_written_end())
     }
 
     fn encryption_ctx(&self) -> Option<EncryptionContext> {

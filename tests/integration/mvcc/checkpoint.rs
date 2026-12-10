@@ -5839,7 +5839,7 @@ pub(super) fn wal_path_for_db(path: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{path}-wal"))
 }
 
-fn step_until_checkpoint_before_pager_commit_yield(
+pub(super) fn step_until_checkpoint_before_pager_commit_yield(
     stmt: &mut turso_core::Statement,
     injector: &FixedYieldInjector,
     io: &Arc<dyn IO>,
@@ -5859,7 +5859,7 @@ fn step_until_checkpoint_before_pager_commit_yield(
     panic!("checkpoint did not reach its guarded write phase");
 }
 
-fn step_until_done(stmt: &mut turso_core::Statement, io: &Arc<dyn IO>, context: &str) {
+pub(super) fn step_until_done(stmt: &mut turso_core::Statement, io: &Arc<dyn IO>, context: &str) {
     for _ in 0..100_000 {
         match stmt.step().unwrap() {
             turso_core::StepResult::Done => return,

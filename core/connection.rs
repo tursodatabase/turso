@@ -2247,6 +2247,37 @@ impl Connection {
         })
     }
 
+    /// Returns a consistent copy of the MVCC logical log, or `None` when the
+    /// database does not use MVCC. See [`MvStore::read_logical_log`].
+    ///
+    /// Returns [`LimboError::Busy`] when the database replaced its MVCC store
+    /// during the read, as a reload after an external restore does.
+    ///
+    /// Do not call this while an external restore of the database runs. The
+    /// reload publishes the new store before it recovers the log, so a copy
+    /// from that time can have no frames while the log file holds frames.
+    #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+    pub fn read_mvcc_logical_log(
+        &self,
+    ) -> Result<Option<crate::mvcc::persistent_storage::LogicalLogCopy>> {
+        let Some(mv_store) = self.mv_store().clone() else {
+            return Ok(None);
+        };
+        let copy = mv_store.read_logical_log(self.db.io.as_ref())?;
+        // The checkpoint lock and the second look at the header belong to
+        // `mv_store`. A new store writes to the same log file without them, so
+        // the copy is good only if no new store was published. A new store
+        // writes nothing before it is published.
+        let same_store = self
+            .mv_store()
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &mv_store));
+        if !same_store {
+            return Err(LimboError::Busy);
+        }
+        Ok(Some(copy))
+    }
+
     /// Insert `frame` (header included) at the position `frame_no` in the WAL
     /// If WAL already has frame at that position - turso-db will compare content of the page and either report conflict or return OK
     /// If attempt to write frame at the position `frame_no` will create gap in the WAL - method will return error

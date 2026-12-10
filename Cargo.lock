@@ -7707,6 +7707,7 @@ dependencies = [
  "turso",
  "turso_core",
  "turso_macros",
+ "turso_sqlite",
 ]
 
 [[package]]
