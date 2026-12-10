@@ -3,8 +3,9 @@
 # =============================================================================
 # Adversarial Grace Hash Join Tests
 # =============================================================================
-# These tests are designed to trigger grace hash join spilling (32KB budget in
-# debug builds) and verify correctness of partition-based processing.
+# These tests are designed to trigger grace hash join spilling and verify
+# correctness of partition-based processing. They spill only in debug builds,
+# which have a 32KB budget; release builds, which CI uses, have 64MB.
 # Tables are created WITHOUT indexes on join columns to force hash join selection.
 
 # =============================================================================
@@ -1226,10 +1227,12 @@ matrix hash-join-json-generated-column-matrix {
     ORDER BY 1, 2;
 }
 
-# Enough rows to spill the hash table (32KB budget in debug builds), so the
+# Enough rows to spill the hash table in debug builds (32KB budget), so the
 # payload of JOIN and LEFT JOIN also goes through the spill files and the grace
-# loop. The setup does not use generate_series, which the SQLite oracle of the
-# matrix lacks.
+# loop. Release builds, which CI uses, do not spill here:
+# test_spilled_hash_join_keeps_json_subtype in tests/integration/statement.rs
+# covers the spill in every build. The setup does not use generate_series,
+# which the SQLite oracle of the matrix lacks.
 setup hash-join-json-generated-column-spill {
     CREATE TABLE jl(k);
     CREATE TABLE jr(k, a, pad, b AS (json_array(a, pad)));
@@ -1250,17 +1253,6 @@ test hash-join-json-generated-column-spill-left-uses-a-hash-join {
 }
 expect pattern {
     HASH JOIN jl
-}
-
-@setup hash-join-json-generated-column-spill
-@skip-if sqlite "SQLite does not have a hash join plan"
-test hash-join-json-generated-column-spill-left-has-a-grace-loop {
-    EXPLAIN
-    SELECT count(*), count(jl.k), count(jr.k), sum(json_array(jr.b) = '[' || jr.b || ']')
-    FROM jr LEFT JOIN jl ON jl.k = jr.k;
-}
-expect pattern {
-    HashGraceInit
 }
 
 @setup hash-join-json-generated-column-spill
@@ -1318,7 +1310,9 @@ expect {
     [[1]]|[1]|1
 }
 
-# Enough rows to spill the hash table built from the materialized input.
+# Enough rows to spill the hash table built from the materialized input in
+# debug builds. test_spilled_materialized_hash_join_keeps_json_subtype in
+# tests/integration/statement.rs covers the spill in every build.
 setup hash-join-json-generated-column-materialized-spill {
     CREATE TABLE a(k INTEGER PRIMARY KEY, s, pad, v AS (json_array(s, pad)));
     CREATE TABLE b(k INTEGER PRIMARY KEY);
@@ -1497,9 +1491,9 @@ expect {
     300
 }
 
-# 600 distinct rows of about 140 bytes do not fit the 32KB budget, so the
-# DISTINCT hash table spills. Each row keeps the spelling of its first
-# occurrence.
+# 600 distinct rows of about 140 bytes do not fit the 32KB budget of debug
+# builds, so the DISTINCT hash table spills there. Each row keeps the spelling
+# of its first occurrence.
 @setup hash-key-collations
 test hash-key-collations-distinct-spills {
     SELECT count(*), sum(length(t)), sum(length(r)), sum(typeof(n) = 'text')
