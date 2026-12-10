@@ -83,7 +83,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    LANGUAGE plpgsql is not supported
+    a PL/pgSQL function that does not return trigger is not supported
 }
 
 @compat-gap "syntax:create-function"

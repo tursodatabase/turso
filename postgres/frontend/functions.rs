@@ -72,6 +72,18 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::text_functions::register_text_functions(options);
     let options = crate::pg_type::register_network_functions(options);
     options
+        .extension_function(pg_scalar_function(
+            crate::sql_functions::TRIGGER_FUNCTION_CALL,
+            FunctionArity::Exact(0),
+            false,
+            |_, _| -> Result<Option<String>> {
+                Err(sqlstate_error(
+                    SQLSTATE_FEATURE_NOT_SUPPORTED,
+                    "trigger functions can only be called as triggers",
+                    None,
+                ))
+            },
+        ))
         .extension_function(
             pg_scalar_function(
                 "array_to_json",

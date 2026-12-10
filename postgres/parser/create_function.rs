@@ -1,9 +1,10 @@
 //! The checks of CREATE FUNCTION and CREATE PROCEDURE.
 //!
 //! tursopg supports functions in the SQL language whose body is one query,
-//! which it inlines where they are called. A statement that PostgreSQL
-//! rejects gets PostgreSQL's error. Otherwise a statement that tursopg cannot
-//! run gets an error that names the first feature that tursopg does not
+//! which it inlines where they are called, and trigger functions in
+//! PL/pgSQL (see [`crate::plpgsql`]). A statement that PostgreSQL rejects
+//! gets PostgreSQL's error. Otherwise a statement that tursopg cannot run
+//! gets an error that names the first feature that tursopg does not
 //! support, so that each feature can be enabled on its own.
 
 use crate::cmdtag::CommandTag;
@@ -65,7 +66,7 @@ pub(crate) fn check_create_function(
     }
     let body = function_body(&options, stmt, &language)?;
     if language == "plpgsql" {
-        return check_plpgsql_function(sql, result_type.as_ref(), &parameter_types);
+        return check_plpgsql_function(stmt, sql, &options, result_type.as_ref(), &parameter_types);
     }
     let body_statements = match body {
         Some(body) if is_sql => Some(parse_body(body)?),
@@ -83,12 +84,7 @@ pub(crate) fn check_create_function(
         Some(_) => return Err(ParseError::not_supported("a BEGIN ATOMIC function body")),
         None => {}
     }
-    if options.contains_key("transform") {
-        return Err(ParseError::not_supported("TRANSFORM in CREATE FUNCTION"));
-    }
-    if options.contains_key("window") {
-        return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
-    }
+    check_transform_and_window(&options)?;
     if let Some(statements) = &body_statements {
         check_body_statements(statements)?;
     }
@@ -103,9 +99,12 @@ pub(crate) fn check_create_function(
 
 /// Raises the errors of PostgreSQL's PL/pgSQL validator and compiler for a
 /// function in PL/pgSQL, whose statement has the text `sql`, then the error
-/// for the first feature that tursopg does not support.
+/// for the first feature that tursopg does not support. Ok for a trigger
+/// function that tursopg can define.
 fn check_plpgsql_function(
+    stmt: &CreateFunctionStmt,
     sql: &str,
+    options: &HashMap<&str, &DefElem>,
     result_type: Option<&TypeClass>,
     parameter_types: &[TypeClass],
 ) -> Result<(), ParseError> {
@@ -142,10 +141,32 @@ fn check_plpgsql_function(
     if result_type == Some(&TypeClass::ColumnType) {
         return Err(ParseError::not_supported("%TYPE in a function result type"));
     }
-    crate::plpgsql::compile(sql)?;
+    let function = crate::plpgsql::compile(sql)?;
 
     // PostgreSQL accepts the statement from here on.
-    Err(ParseError::not_supported("LANGUAGE plpgsql"))
+    if !matches!(result_type, Some(TypeClass::Pseudo(name)) if name == "trigger") {
+        return Err(ParseError::not_supported(
+            "a PL/pgSQL function that does not return trigger",
+        ));
+    }
+    if stmt.return_type.as_ref().is_some_and(|t| t.setof) {
+        return Err(ParseError::not_supported("RETURNS SETOF"));
+    }
+    check_transform_and_window(options)?;
+    crate::plpgsql::check_trigger_function_features(&function)?;
+    // The compiler refuses a trigger function with parameters.
+    check_option_features(&stmt.options, false)
+}
+
+/// Refuses TRANSFORM and WINDOW, which tursopg does not support.
+fn check_transform_and_window(options: &HashMap<&str, &DefElem>) -> Result<(), ParseError> {
+    if options.contains_key("transform") {
+        return Err(ParseError::not_supported("TRANSFORM in CREATE FUNCTION"));
+    }
+    if options.contains_key("window") {
+        return Err(ParseError::not_supported("WINDOW in CREATE FUNCTION"));
+    }
+    Ok(())
 }
 
 /// Whether the type that [`classify_type`] classifies as a pseudo-type

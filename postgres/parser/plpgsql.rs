@@ -6,10 +6,13 @@
 //! contains. The compiler gives the error of PostgreSQL, or the parse tree of
 //! the function.
 //!
-//! tursopg does not define PL/pgSQL functions yet. CREATE FUNCTION refuses a
-//! function that compiles with feature_not_supported.
+//! tursopg supports only trigger functions whose body returns NEW, OLD or
+//! NULL. CREATE FUNCTION refuses the other statements of PL/pgSQL with
+//! feature_not_supported.
 
-use pg_query::protobuf::PLpgSqlFunction;
+use pg_query::protobuf::node::Node;
+use pg_query::protobuf::p_lpg_sql_stmt::Node as Statement;
+use pg_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmtReturn};
 
 use crate::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_ERROR_IN_ASSIGNMENT, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -33,6 +36,124 @@ pub(crate) fn compile(sql: &str) -> Result<PLpgSqlFunction, ParseError> {
     function
         .function
         .ok_or_else(|| ParseError::internal_error("the statement defines no PL/pgSQL function"))
+}
+
+/// Refuses a trigger function whose body tursopg cannot run. tursopg runs
+/// a body that is one block of `RETURN NEW`, `RETURN OLD` and `RETURN NULL`
+/// statements, without variables and without an EXCEPTION section.
+pub(crate) fn check_trigger_function_features(
+    function: &PLpgSqlFunction,
+) -> Result<(), ParseError> {
+    let not_supported =
+        |what: &str| ParseError::not_supported(format!("{what} in a PL/pgSQL function"));
+    let block = function
+        .action
+        .as_ref()
+        .ok_or_else(|| ParseError::internal_error("a PL/pgSQL function without a body"))?;
+    if !block.initvarnos.is_empty() {
+        return Err(not_supported("a DECLARE section"));
+    }
+    if block.exceptions.is_some() {
+        return Err(not_supported("an EXCEPTION section"));
+    }
+    for statement in &block.body {
+        let statement = statement
+            .node
+            .as_ref()
+            .ok_or_else(|| ParseError::internal_error("a PL/pgSQL statement without a kind"))?;
+        match statement {
+            Statement::StmtReturn(stmt) if returns_new_old_or_null(function, stmt)? => {}
+            Statement::StmtReturn(_) => {
+                return Err(not_supported(
+                    "a RETURN of a value other than NEW, OLD or NULL",
+                ))
+            }
+            other => return Err(not_supported(statement_name(other))),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `stmt` returns NEW, OLD or NULL. The compiler gives the number
+/// of the variable for a RETURN of a row variable, and the text of the
+/// expression for a RETURN of any other value.
+fn returns_new_old_or_null(
+    function: &PLpgSqlFunction,
+    stmt: &PLpgSqlStmtReturn,
+) -> Result<bool, ParseError> {
+    match &stmt.expr {
+        None => Ok(stmt.retvarno == function.new_varno || stmt.retvarno == function.old_varno),
+        Some(expr) => is_null(expr),
+    }
+}
+
+/// Whether the expression `expr` of a PL/pgSQL statement is the constant
+/// NULL.
+fn is_null(expr: &PLpgSqlExpr) -> Result<bool, ParseError> {
+    // The compiler checked the syntax of the expression, and gives the mode
+    // that parses it as the target of a SELECT.
+    let parsed = pg_query::parse(&expr.query, expr.parse_mode).map_err(|error| {
+        ParseError::internal_error(format!(
+            "the PL/pgSQL expression {:?} does not parse: {error}",
+            expr.query
+        ))
+    })?;
+    let [statement] = parsed.protobuf.stmts.as_slice() else {
+        return Ok(false);
+    };
+    let Some(Node::SelectStmt(select)) =
+        statement.stmt.as_ref().and_then(|stmt| stmt.node.as_ref())
+    else {
+        return Ok(false);
+    };
+    let [target] = select.target_list.as_slice() else {
+        return Ok(false);
+    };
+    let Some(Node::ResTarget(target)) = &target.node else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        target.val.as_deref().and_then(|value| value.node.as_ref()),
+        Some(Node::AConst(constant)) if constant.isnull
+    ))
+}
+
+/// The statement as an error message names it. The names are the names of
+/// PostgreSQL's plpgsql_stmt_typename.
+fn statement_name(statement: &Statement) -> &'static str {
+    match statement {
+        Statement::StmtBlock(_) => "a nested block",
+        Statement::StmtAssign(_) => "an assignment",
+        Statement::StmtIf(_) => "IF",
+        Statement::StmtCase(_) => "CASE",
+        Statement::StmtLoop(_) => "LOOP",
+        Statement::StmtWhile(_) => "WHILE",
+        Statement::StmtFori(_) => "FOR with an integer loop variable",
+        Statement::StmtFors(_) => "FOR over SELECT rows",
+        Statement::StmtForc(_) => "FOR over a cursor",
+        Statement::StmtForeachA(_) => "FOREACH over an array",
+        Statement::StmtExit(exit) if exit.is_exit => "EXIT",
+        Statement::StmtExit(_) => "CONTINUE",
+        Statement::StmtReturn(_) => "RETURN",
+        Statement::StmtReturnNext(_) => "RETURN NEXT",
+        Statement::StmtReturnQuery(_) => "RETURN QUERY",
+        Statement::StmtRaise(_) => "RAISE",
+        Statement::StmtAssert(_) => "ASSERT",
+        Statement::StmtExecsql(_) => "an SQL statement",
+        Statement::StmtDynexecute(_) => "EXECUTE",
+        Statement::StmtDynfors(_) => "FOR over an EXECUTE statement",
+        Statement::StmtGetdiag(diagnostics) if diagnostics.is_stacked => "GET STACKED DIAGNOSTICS",
+        Statement::StmtGetdiag(_) => "GET DIAGNOSTICS",
+        Statement::StmtOpen(_) => "OPEN",
+        Statement::StmtFetch(fetch) if fetch.is_move => "MOVE",
+        Statement::StmtFetch(_) => "FETCH",
+        Statement::StmtClose(_) => "CLOSE",
+        Statement::StmtPerform(_) => "PERFORM",
+        Statement::StmtCall(call) if call.is_call => "CALL",
+        Statement::StmtCall(_) => "DO",
+        Statement::StmtCommit(_) => "COMMIT",
+        Statement::StmtRollback(_) => "ROLLBACK",
+    }
 }
 
 /// The error of PostgreSQL for a function that the PL/pgSQL compiler
