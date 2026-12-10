@@ -1058,13 +1058,87 @@ fn use_pushed_change_hint_for_local_replay(
     !raw_page_replay_on_sql_conn && matches!(stream_kind, DbChangesStreamKind::LegacyPages)
 }
 
-/// Main WAL state after the PASSIVE checkpoint of its synced frames.
-struct SyncedWalCheckpoint {
-    /// Main WAL frames up to this one hold the last synced state.
-    watermark: u64,
-    /// Main WAL frames up to this one are in the DB file.
-    backfilled: u64,
+mod synced_wal {
+    use crate::wal_session::WalSession;
+    use crate::Result;
+    use turso_core::{types::WalState, LimboError};
+
+    /// Main WAL state after the PASSIVE checkpoint of its synced frames. The fields are
+    /// private to this module, so a caller gets the watermark only from `check_under_session`.
+    pub(super) struct SyncedWalCheckpoint {
+        /// Main WAL frames up to this one hold the last synced state.
+        watermark: u64,
+        /// Main WAL frames up to this one are in the DB file.
+        backfilled: u64,
+        /// Salt of the main WAL that `watermark` counts frames of.
+        wal_salt: Option<Vec<u32>>,
+    }
+
+    /// The synced part of the main WAL, read under a WAL session on the main DB.
+    pub(super) struct SyncedWal {
+        /// Main WAL frames up to this one hold the last synced state.
+        pub(super) watermark: u64,
+        /// State of the main WAL under the session.
+        pub(super) wal_state: WalState,
+        /// Salt of the main WAL under the session.
+        pub(super) wal_salt: Option<Vec<u32>>,
+    }
+
+    impl SyncedWalCheckpoint {
+        pub(super) fn new(watermark: u64, backfilled: u64, wal_salt: Option<Vec<u32>>) -> Self {
+            Self {
+                watermark,
+                backfilled,
+                wal_salt,
+            }
+        }
+
+        /// Whether the DB file has every main WAL frame up to the watermark.
+        pub(super) fn backfilled_to_watermark(&self) -> bool {
+            self.backfilled >= self.watermark
+        }
+
+        /// Returns the synced part of the main WAL. `main_session` is a begun session on the
+        /// main DB, so the WAL cannot change meanwhile. `wal_salt` is the salt of the main WAL
+        /// file, read under that session.
+        ///
+        /// On a WAL database, fails with Busy if the WAL was restarted after the PASSIVE
+        /// checkpoint. Between the two, a TRUNCATE or RESTART checkpoint on an app connection
+        /// can empty the WAL, and an app write can start a new one. The watermark counts frames
+        /// of the old WAL, so the frames of the new WAL, which are local changes, would count
+        /// as synced. On an MVCC database (`mvcc`), the SDK's sync busy gate stops the app's
+        /// statements during sync operations, and the PASSIVE checkpoint itself empties the
+        /// WAL.
+        pub(super) fn check_under_session(
+            self,
+            main_session: &WalSession,
+            wal_salt: Option<Vec<u32>>,
+            mvcc: bool,
+        ) -> Result<SyncedWal> {
+            assert!(main_session.in_txn(), "the main WAL session must be begun");
+            let wal_state = main_session.conn().wal_state()?;
+            if !mvcc
+                && self.watermark > 0
+                && (wal_salt != self.wal_salt || wal_state.max_frame < self.watermark)
+            {
+                tracing::info!(
+                    "the main WAL was restarted after the PASSIVE checkpoint: watermark={}, salt={:?}, now {:?}, salt={:?}",
+                    self.watermark,
+                    self.wal_salt,
+                    wal_state,
+                    wal_salt
+                );
+                return Err(LimboError::Busy.into());
+            }
+            Ok(SyncedWal {
+                watermark: self.watermark,
+                wal_state,
+                wal_salt,
+            })
+        }
+    }
 }
+use synced_wal::{SyncedWal, SyncedWalCheckpoint};
 
 impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
     pub async fn read_db_meta<Ctx>(
@@ -1647,12 +1721,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             watermark
         );
         let main_conn = connect_untracked(&self.main_tape)?;
-        let main_wal = self.io.try_open(&self.main_db_wal_path)?;
-        let main_wal_salt = if let Some(main_wal) = main_wal {
-            read_wal_salt(coro, &main_wal).await?
-        } else {
-            None
-        };
+        let main_wal_salt = self.main_wal_salt(coro).await?;
 
         tracing::info!(
             "checkpoint(path={:?}): main_wal_salt={:?}",
@@ -1667,10 +1736,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
                 meta.revert_since_wal_salt = main_wal_salt.clone();
             })
             .await?;
-            return Ok(SyncedWalCheckpoint {
-                watermark: 0,
-                backfilled: 0,
-            });
+            return Ok(SyncedWalCheckpoint::new(0, 0, main_wal_salt));
         }
         // we do this Passive checkpoint in order to transfer all synced frames to the DB file and make history of revert DB valid
         // if we will not do that we will be in situation where WAL in the revert DB is not valid relative to the DB file
@@ -1694,14 +1760,20 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             result
         );
         if result.wal_max_frame < watermark {
+            // A TRUNCATE or RESTART checkpoint on an app connection can empty the WAL after
+            // the salt read above. The next sync operation sees the new salt.
+            if self.main_wal_salt(coro).await? != main_wal_salt {
+                return Err(LimboError::Busy.into());
+            }
             return Err(Error::DatabaseSyncEngineError(
                 format!("unable to checkpoint synced portion of WAL: result={result:?}, watermark={watermark}"),
             ));
         }
-        Ok(SyncedWalCheckpoint {
+        Ok(SyncedWalCheckpoint::new(
             watermark,
-            backfilled: result.wal_total_backfilled,
-        })
+            result.wal_total_backfilled,
+            main_wal_salt,
+        ))
     }
 
     pub async fn stats<Ctx>(&self, coro: &Coro<Ctx>) -> Result<SyncEngineStats> {
@@ -1769,15 +1841,6 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             return Ok(());
         }
 
-        let SyncedWalCheckpoint {
-            watermark,
-            backfilled,
-        } = self.checkpoint_passive(coro).await?;
-
-        tracing::info!(
-            "checkpoint(path={:?}): passive checkpoint is done",
-            self.main_db_path
-        );
         aristo::intent_stmt!(
             "For a correct revert WAL, the DB file must contain all synced frames and no \
              other frames. If a reader has a snapshot that ends before the revert \
@@ -1787,12 +1850,15 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             verify = "test",
             id = "db_file_contains_exactly_synced_frames_before_revert_wal"
         );
-        if backfilled < watermark {
+        let passive = self.checkpoint_passive(coro).await?;
+        tracing::info!(
+            "checkpoint(path={:?}): passive checkpoint is done",
+            self.main_db_path
+        );
+        if !passive.backfilled_to_watermark() {
             tracing::info!(
-                "checkpoint(path={:?}): only {} of {} synced WAL frames are in the DB file because a connection reads an older snapshot",
+                "checkpoint(path={:?}): not all synced WAL frames are in the DB file because a connection reads an older snapshot",
                 self.main_db_path,
-                backfilled,
-                watermark
             );
             return Err(LimboError::Busy.into());
         }
@@ -1812,6 +1878,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             db_size
         );
 
+        let watermark;
         let main_wal_state;
         let main_wal_salt;
         {
@@ -1825,20 +1892,14 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             let mut main_session = WalSession::new(main_conn.clone());
             main_session.begin(coro, std::time::Duration::ZERO).await?;
 
-            main_wal_state = main_conn.wal_state()?;
             // The metadata pairs the watermark with the salt of the WAL it counts, so read
             // the salt under the same session as `max_frame`. Before the session begins, a
             // local write can add frames to a WAL file that a TRUNCATE checkpoint emptied.
-            main_wal_salt = match self.io.try_open(&self.main_db_wal_path)? {
-                Some(main_wal) => read_wal_salt(coro, &main_wal).await?,
-                None => None,
-            };
-            tracing::info!(
-                "checkpoint(path={:?}): main DB WAL state: {:?}, salt: {:?}",
-                self.main_db_path,
-                main_wal_state,
-                main_wal_salt
-            );
+            SyncedWal {
+                watermark,
+                wal_state: main_wal_state,
+                wal_salt: main_wal_salt,
+            } = self.synced_wal(coro, passive, &main_session).await?;
 
             let mut revert_session = DatabaseWalSession::new(coro, revert_session).await?;
 
@@ -1922,6 +1983,25 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         publish_schema_after_sync_checkpoint(&main_conn)?;
 
         Ok(())
+    }
+
+    /// Runs `SyncedWalCheckpoint::check_under_session` with the salt of the main WAL file.
+    async fn synced_wal<Ctx>(
+        &self,
+        coro: &Coro<Ctx>,
+        passive: SyncedWalCheckpoint,
+        main_session: &WalSession,
+    ) -> Result<SyncedWal> {
+        let wal_salt = self.main_wal_salt(coro).await?;
+        passive.check_under_session(main_session, wal_salt, self.main_tape.mvcc_enabled())
+    }
+
+    /// Salt from the header of the main WAL file, or `None` if the file is missing or empty.
+    async fn main_wal_salt<Ctx>(&self, coro: &Coro<Ctx>) -> Result<Option<Vec<u32>>> {
+        match self.io.try_open(&self.main_db_wal_path)? {
+            Some(main_wal) => read_wal_salt(coro, &main_wal).await,
+            None => Ok(None),
+        }
     }
 
     /// Converts the local database to MVCC journal mode when the remote
@@ -2570,7 +2650,7 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         // Unlike `checkpoint`, a pull does not need every synced frame in the DB
         // file: it copies revert WAL frames as raw pages and reads the pages of
         // local changes as of the watermark.
-        let watermark = self.checkpoint_passive(coro).await?.watermark;
+        let passive = self.checkpoint_passive(coro).await?;
 
         let revert_conn = self.open_revert_db_conn(coro).await?;
         let main_conn = connect_untracked(&self.main_tape)?;
@@ -2590,6 +2670,10 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         main_session
             .begin(coro, self.pull_busy_timeout(stream_kind))
             .await?;
+        let watermark = self
+            .synced_wal(coro, passive, &main_session)
+            .await?
+            .watermark;
 
         // we need to make sure that updates from the session will not be commited accidentally in the middle of the pull process
         // in order to achieve that we mark current session as "nested program" which eliminates possibility that data will be actually commited without our explicit command
