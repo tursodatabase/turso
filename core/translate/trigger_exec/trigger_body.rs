@@ -17,12 +17,12 @@ use crate::sync::Arc;
 use crate::translate::emitter::new_values::emit_converted_value;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::BindScope;
-use crate::translate::plan::QueryDestination;
+use crate::translate::plan::{ColumnMask, QueryDestination};
 use crate::translate::select::translate_select;
 use crate::translate::{translate_inner, ProgramBuilder};
 use crate::util::rewrite_from_clause_expressions;
 use crate::vdbe::insn::Insn;
-use crate::Result;
+use crate::{turso_assert, Result};
 
 use super::{
     assigned_column, rewrite_expressions_in_select_for_subprogram,
@@ -47,6 +47,11 @@ pub struct TriggerBody<'a, 'c, 'r> {
     /// firing statement (trigger.c codeRowTrigger). A statement whose triggers
     /// cannot abort does not use a statement journal for them.
     may_abort: bool,
+    /// The columns of NEW that the dialect says that the body writes (see
+    /// [crate::dialect::Dialect::columns_written_by_trigger]). A statement
+    /// takes only these columns as changed by its triggers, so a write to any
+    /// other column would be lost.
+    new_columns: &'a ColumnMask,
 }
 
 impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
@@ -55,6 +60,7 @@ impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
         resolver: &'a mut Resolver<'r>,
         ctx: &'a TriggerSubprogramContext<'c>,
         connection: &'a Arc<crate::Connection>,
+        new_columns: &'a ColumnMask,
     ) -> Self {
         Self {
             program,
@@ -62,6 +68,7 @@ impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
             ctx,
             connection,
             may_abort: false,
+            new_columns,
         }
     }
 
@@ -145,6 +152,10 @@ impl<'a, 'c, 'r> TriggerBody<'a, 'c, 'r> {
     )]
     pub fn write_new(&mut self, column: Column, value: &ast::Expr) -> Result<()> {
         let Column(index) = column;
+        turso_assert!(
+            self.new_columns.get(index),
+            "a trigger body writes a column of NEW that columns_written_by_trigger does not list"
+        );
         let parameter = {
             let mut param_alloc = self.ctx.param_alloc.borrow_mut();
             if !param_alloc.has_row(TriggerRow::New) {

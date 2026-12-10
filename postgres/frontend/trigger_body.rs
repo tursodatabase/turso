@@ -86,10 +86,5 @@ fn assignment(command: &ast::TriggerCmd) -> Option<(ast::Name, &ast::Expr)> {
     let ast::Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
         return None;
     };
-    // The literal keeps its quotes, and a quote inside it is doubled.
-    let column = column
-        .strip_prefix('\'')?
-        .strip_suffix('\'')?
-        .replace("''", "'");
-    Some((ast::Name::exact(column), value))
+    Some((ast::Name::exact(crate::deparse::unquote(column)?), value))
 }

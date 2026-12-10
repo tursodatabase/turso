@@ -151,6 +151,23 @@ fn open(mvcc: bool) -> TempDatabase {
         .build()
 }
 
+/// The dialect of these tests, but it does not list the columns of NEW that
+/// its trigger bodies write (see `Dialect::columns_written_by_trigger`).
+struct UnlistedAssignDialect {
+    inner: AssignDialect,
+}
+
+#[turso_macros::delegate(to = self.inner)]
+impl Dialect for UnlistedAssignDialect {
+    fn name(&self) -> &'static str {
+        "test-assign-unlisted"
+    }
+
+    fn columns_written_by_trigger(&self, _commands: &[ast::TriggerCmd]) -> Vec<ast::Name> {
+        Vec::new()
+    }
+}
+
 /// The rows of `query`, each as its values joined with `|`. A text value is
 /// in quotes.
 fn rows(conn: &Arc<Connection>, query: &str) -> Vec<String> {
@@ -175,6 +192,31 @@ fn error(conn: &Arc<Connection>, sql: &str) -> String {
     conn.execute(sql)
         .expect_err(&format!("{sql} must fail"))
         .to_string()
+}
+
+/// A statement takes as changed only the columns that the dialect lists. A
+/// body that writes another column would lose the write, so core stops with a
+/// panic in place of a wrong row.
+#[test]
+#[should_panic(
+    expected = "a trigger body writes a column of NEW that columns_written_by_trigger does not list"
+)]
+fn write_to_unlisted_column_panics() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(UnlistedAssignDialect {
+            inner: AssignDialect {
+                custom_types: false,
+            },
+        }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT test_assign('b', 1); END;
+         INSERT INTO t VALUES (1, 2);",
+    )
+    .unwrap();
+    let _ = conn.execute("UPDATE t SET a = 3");
 }
 
 #[test]

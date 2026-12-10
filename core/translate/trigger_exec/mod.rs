@@ -360,12 +360,14 @@ fn execute_trigger_commands(
         ctx: subprogram_ctx,
         builder,
         namespace: trigger_namespace,
+        new_columns,
         ..
     } = &mut *subprogram;
     let body_may_abort =
         resolver.with_trigger_scope(*trigger_namespace, trigger.name.clone(), |resolver| {
             let dialect = resolver.catalog.dialect.clone();
-            let mut body = TriggerBody::new(builder, resolver, subprogram_ctx, connection);
+            let mut body =
+                TriggerBody::new(builder, resolver, subprogram_ctx, connection, new_columns);
             dialect.compile_trigger_body(trigger, &mut body)?;
             Ok(body.finish())
         })?;
@@ -391,6 +393,8 @@ struct TriggerSubprogram<'a> {
     builder: DynBox<ProgramBuilder>,
     /// The namespace in which the body finds its tables.
     namespace: NamespaceRef,
+    /// The columns of NEW that the dialect says that the body writes.
+    new_columns: ColumnMask,
 }
 
 /// Takes a trigger out of the triggers that a connection compiles, when the
@@ -478,12 +482,18 @@ fn begin_trigger_subprogram<'a>(
     } else {
         namespace
     };
+    let new_columns = columns_modified_by_triggers(
+        std::slice::from_ref(trigger),
+        &ctx.table,
+        resolver.catalog.dialect.as_ref(),
+    )?;
     builder.prologue();
     Ok(Box::new(TriggerSubprogram {
         _compiling: compiling,
         ctx: subprogram_ctx,
         builder,
         namespace,
+        new_columns,
     }))
 }
 
@@ -506,6 +516,7 @@ fn end_trigger_subprogram(
         ctx,
         mut builder,
         namespace: _,
+        new_columns: _,
     } = *subprogram;
     builder.epilogue(resolver.schema());
     if body_may_abort {
