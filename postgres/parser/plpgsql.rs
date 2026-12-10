@@ -16,9 +16,9 @@ use pg_query::protobuf::{PLpgSqlExpr, PLpgSqlFunction, PLpgSqlStmtReturn};
 
 use crate::sqlstate::{
     SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_ERROR_IN_ASSIGNMENT, SQLSTATE_FEATURE_NOT_SUPPORTED,
-    SQLSTATE_INVALID_COLUMN_REFERENCE, SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    SQLSTATE_NULL_VALUE_NOT_ALLOWED, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR,
-    SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_INVALID_FUNCTION_DEFINITION, SQLSTATE_NULL_VALUE_NOT_ALLOWED,
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_OBJECT,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use crate::ParseError;
 
@@ -172,8 +172,9 @@ fn statement_name(statement: &Statement) -> &'static str {
 // PL/pgSQL function and that does not have the SQLSTATE syntax_error: the
 // errors of CREATE FUNCTION itself (functioncmds.c and its copy in
 // pg_query_parse_plpgsql.c), and the errors of the PL/pgSQL compiler
-// (pl_comp.c, pl_gram.y). Every other error is an error of the compiler
-// with syntax_error. "loop variable of loop over rows must be a record
+// (pl_comp.c, pl_gram.y). tursopg checks a VARIADIC parameter and refuses a
+// DEFAULT before libpg_query runs, so their errors are not in the tables.
+// Every other error is an error of the compiler with syntax_error. "loop variable of loop over rows must be a record
 // variable or list of scalar variables" has two SQLSTATEs in pl_gram.y, so
 // it gets syntax_error. An error of libpg_query that holds its SQLSTATE and
 // the step that raised it would replace the tables.
@@ -270,27 +271,7 @@ const DEFINITION_ERROR_SQLSTATES: &[(&str, &str)] = &[
         SQLSTATE_INVALID_FUNCTION_DEFINITION,
     ),
     (
-        "VARIADIC parameter must be the last input parameter",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
-        "VARIADIC parameter must be an array",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
         "parameter name \"%s\" used more than once",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
-        "only input parameters can have default values",
-        SQLSTATE_INVALID_FUNCTION_DEFINITION,
-    ),
-    (
-        "cannot use table references in parameter default value",
-        SQLSTATE_INVALID_COLUMN_REFERENCE,
-    ),
-    (
-        "input parameters after one with a default value must also have defaults",
         SQLSTATE_INVALID_FUNCTION_DEFINITION,
     ),
     (

@@ -405,6 +405,9 @@ These are errors with SQLSTATE `0A000`:
 - A `DECLARE` section, an `EXCEPTION` section, a nested block, and each
   statement other than `RETURN NEW`, `RETURN OLD` and `RETURN NULL`.
 - `SECURITY DEFINER`, `SET`, `SUPPORT`, `TRANSFORM` and `WINDOW`.
+- A parameter with a `DEFAULT`, and a `VARIADIC` parameter. A trigger
+  function with a `VARIADIC` array parameter gets `42P13`, as in
+  PostgreSQL.
 - A function whose compilation looks up an object, such as a variable of a
   type in a schema other than `pg_catalog` and `public`, or a result type
   written with `%TYPE`.

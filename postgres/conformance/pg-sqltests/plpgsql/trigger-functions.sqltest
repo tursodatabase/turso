@@ -172,6 +172,116 @@ expect {
     t|plpgsql|10|t|t|t|t|t
 }
 
+# The parameters of a function in PL/pgSQL. PostgreSQL checks a VARIADIC
+# parameter and computes a default before the PL/pgSQL compiler runs.
+
+test trigger-function-with-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a int[]) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    trigger functions cannot have declared arguments
+}
+
+test plpgsql-variadic-argument-that-is-not-an-array {
+    CREATE FUNCTION f(VARIADIC a int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+test plpgsql-variadic-argument-that-is-not-last {
+    CREATE FUNCTION f(VARIADIC a int[], b int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be the last input parameter
+}
+
+# The VARIADIC parameter comes before the parameter with its name.
+test plpgsql-variadic-argument-before-a-name-used-twice {
+    CREATE FUNCTION f(VARIADIC a int, a int[]) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+# PostgreSQL checks the VARIADIC parameter before it computes the default of
+# the parameter before it.
+test plpgsql-variadic-argument-after-a-default {
+    CREATE FUNCTION f(a int DEFAULT 1, VARIADIC b int) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    VARIADIC parameter must be an array
+}
+
+# int2vector and cstring[] have an element type.
+test trigger-function-with-int2vector-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a int2vector) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    trigger functions cannot have declared arguments
+}
+
+test trigger-function-with-cstring-array-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a cstring[]) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    trigger functions cannot have declared arguments
+}
+
+test plpgsql-record-array-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a record[]) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 0A000
+expect error {
+    PL/pgSQL functions cannot accept type record\[\]
+}
+
+@compat-gap "syntax:create-function"
+test plpgsql-function-with-variadic-argument {
+    CREATE FUNCTION f(VARIADIC a int[]) RETURNS int LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$;
+    SELECT f(1, 2);
+}
+expect {
+    1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a VARIADIC parameter is not supported
+}
+
+# tursopg cannot compute a default as PostgreSQL does.
+@compat-gap "syntax:create-function"
+test trigger-function-with-default-argument {
+    CREATE FUNCTION f(a int DEFAULT 1) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 42P13
+expect error {
+    trigger functions cannot have declared arguments
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function parameter with a DEFAULT is not supported
+}
+
+test plpgsql-default-with-subquery {
+    CREATE FUNCTION f(a int DEFAULT (SELECT 1)) RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+}
+@sqlstate 0A000
+expect error {
+    cannot use subquery in DEFAULT expression
+}
+@sqlstate 0A000
+expect @tursopg error {
+    a function parameter with a DEFAULT is not supported
+}
+
 # With check_function_bodies off, PostgreSQL does not compile the body, and
 # accepts a body that does not compile. tursopg needs the compiled body to
 # define the function. The checks of CREATE FUNCTION itself still run.
