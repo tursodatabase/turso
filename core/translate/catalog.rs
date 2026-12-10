@@ -3,6 +3,7 @@ use std::cell::RefCell;
 
 use crate::ast;
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::SmallVec;
 
 use crate::alloc::TursoIteratorExt;
 use crate::function::Func;
@@ -45,7 +46,7 @@ pub(crate) struct CatalogContext<'a> {
     /// order, from the connection's search path. Temp comes before them.
     /// The first one is where CREATE puts an object whose name has no
     /// qualifier.
-    search_order: Vec<NamespaceRef>,
+    search_order: SmallVec<[NamespaceRef; 1]>,
 }
 
 /// How deep an expression may be after the calls of SQL functions in it

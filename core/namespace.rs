@@ -24,6 +24,7 @@
 use crate::sync::RwLock;
 use crate::{turso_assert, MAIN_DB_ID, TEMP_DB_ID};
 use rustc_hash::FxHashMap as HashMap;
+use smallvec::{smallvec, SmallVec};
 
 /// A namespace of a database's schema. Every database has the root
 /// namespace, which has the objects of the database itself; a schema can
@@ -285,8 +286,13 @@ impl Qualifiers {
 
     /// The targets of [`Self::search_order`]. Without a search path, this
     /// does not copy the names of the databases, which the order of each
-    /// compiled statement does not need.
-    pub fn search_order_targets(&self, search_path: Option<&[String]>) -> Vec<NamespaceRef> {
+    /// compiled statement does not need. The list keeps one target inline,
+    /// so the order of a connection that attaches no database needs no
+    /// allocation for each compiled statement.
+    pub fn search_order_targets(
+        &self,
+        search_path: Option<&[String]>,
+    ) -> SmallVec<[NamespaceRef; 1]> {
         if search_path.is_some() {
             return self
                 .search_order(search_path)
@@ -294,7 +300,7 @@ impl Qualifiers {
                 .map(|namespace| namespace.target)
                 .collect();
         }
-        let mut order = vec![NamespaceRef::root_of(MAIN_DB_ID)];
+        let mut order: SmallVec<[NamespaceRef; 1]> = smallvec![NamespaceRef::root_of(MAIN_DB_ID)];
         order.extend(
             self.attached_databases()
                 .into_iter()
@@ -399,7 +405,10 @@ mod tests {
                 .into_iter()
                 .map(|namespace| namespace.target)
                 .collect();
-            assert_eq!(namespaces.search_order_targets(search_path), targets);
+            assert_eq!(
+                namespaces.search_order_targets(search_path).as_slice(),
+                targets
+            );
         }
     }
 
