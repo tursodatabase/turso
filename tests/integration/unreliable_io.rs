@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 
 use turso_core::{
     io::FileSyncType, Buffer, Clock, Completion, CompletionError, ConnectOpts, Connection,
-    Database, File, LimboError, OpenFlags, PlatformIO, SessionRole, IO,
+    Database, DatabaseOpts, File, LimboError, OpenFlags, OpenOptions, PlatformIO, SessionRole, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -212,28 +212,7 @@ impl UnreliableIo {
         &self,
         db_path_sim: &str,
     ) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
-        let files = self.durable_files();
-        let dir = tempfile::TempDir::new()?;
-        let db_path = dir.path().join("recovered.db");
-        std::fs::write(
-            &db_path,
-            files
-                .get(db_path_sim)
-                .map(Vec::as_slice)
-                .unwrap_or_default(),
-        )?;
-        for suffix in ["-wal", "-log"] {
-            if let Some(bytes) = files.get(&format!("{db_path_sim}{suffix}")) {
-                std::fs::write(dir.path().join(format!("recovered.db{suffix}")), bytes)?;
-            }
-        }
-        let recovered_db = Database::open_file(
-            Arc::new(PlatformIO::new()?),
-            db_path.to_str().unwrap(),
-            Arc::new(SqliteDialect),
-        )?;
-        let recovered = recovered_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
-        Ok((dir, recovered))
+        recover_image(db_path_sim, &self.durable_files(), DatabaseOpts::default())
     }
 
     /// Simulate power loss right now: return, for each file, only the bytes
@@ -433,4 +412,34 @@ impl File for UnreliableFile {
     fn size(&self) -> turso_core::Result<u64> {
         self.inner.size()
     }
+}
+
+/// Writes the image of the database file, its WAL and its MVCC logical log to
+/// a new directory and opens it with a fresh database that uses `db_opts`.
+fn recover_image(
+    db_path_sim: &str,
+    files: &HashMap<String, Vec<u8>>,
+    db_opts: DatabaseOpts,
+) -> anyhow::Result<(tempfile::TempDir, Arc<Connection>)> {
+    let dir = tempfile::TempDir::new()?;
+    let db_path = dir.path().join("recovered.db");
+    std::fs::write(
+        &db_path,
+        files
+            .get(db_path_sim)
+            .map(Vec::as_slice)
+            .unwrap_or_default(),
+    )?;
+    for suffix in ["-wal", "-log"] {
+        if let Some(bytes) = files.get(&format!("{db_path_sim}{suffix}")) {
+            std::fs::write(dir.path().join(format!("recovered.db{suffix}")), bytes)?;
+        }
+    }
+    let recovered_db = Database::open(
+        Arc::new(PlatformIO::new()?),
+        db_path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)).db_opts(db_opts),
+    )?;
+    let recovered = recovered_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    Ok((dir, recovered))
 }
