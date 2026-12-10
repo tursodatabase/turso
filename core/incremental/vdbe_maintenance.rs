@@ -103,13 +103,18 @@ struct MaintenanceProgramCacheKey {
 /// Per-connection prepared maintenance programs, invalidated by the schema
 /// cookie and normal prepared-statement context generation.
 pub(crate) struct MaintenanceProgramCache {
-    entries: crate::sync::RwLock<FxHashMap<MaintenanceProgramCacheKey, Arc<PreparedProgram>>>,
+    /// Boxed, because only a connection that maintains a materialized view
+    /// fills it.
+    entries: crate::sync::RwLock<Option<Box<MaintenancePrograms>>>,
 }
+
+/// The maintenance programs of a connection, by view and input.
+type MaintenancePrograms = FxHashMap<MaintenanceProgramCacheKey, Arc<PreparedProgram>>;
 
 impl MaintenanceProgramCache {
     pub(crate) fn new() -> Self {
         Self {
-            entries: crate::sync::RwLock::new(FxHashMap::default()),
+            entries: crate::sync::RwLock::new(None),
         }
     }
 
@@ -120,6 +125,7 @@ impl MaintenanceProgramCache {
     ) -> Option<Arc<PreparedProgram>> {
         self.entries
             .read()
+            .as_ref()?
             .get(key)
             .filter(|program| program.is_compatible_with(connection))
             .cloned()
@@ -127,6 +133,7 @@ impl MaintenanceProgramCache {
 
     fn insert(&self, key: MaintenanceProgramCacheKey, program: Arc<PreparedProgram>) {
         let mut entries = self.entries.write();
+        let entries = entries.get_or_insert_default();
         entries.retain(|existing, _| existing.schema_version == key.schema_version);
         entries.insert(key, program);
     }

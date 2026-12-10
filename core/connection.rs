@@ -450,6 +450,10 @@ pub(crate) enum CompiledSetting {
     WritesStoredValues,
 }
 
+/// The last value of each sequence that a connection used, by the database
+/// and the normalized name of the sequence.
+type SequenceCurrvals = HashMap<(usize, String), i64>;
+
 /// Database connection handle.
 ///
 /// If you add a setting that affects SQL compilation or execution, make it a
@@ -503,8 +507,9 @@ pub struct Connection {
     /// consumers such as sync clients.
     #[cfg(feature = "conn_raw_api")]
     portable_logical_changes_enabled: AtomicBool,
+    /// Boxed, because only a raw-log consumer such as a sync client sets it.
     #[cfg(feature = "conn_raw_api")]
-    mvcc_log_metadata: RwLock<HashMap<String, String>>,
+    mvcc_log_metadata: RwLock<Option<Box<HashMap<String, String>>>>,
     capture_data_changes: RwLock<Option<CaptureDataChangesInfo>>,
     /// CDC v2: transaction ID for grouping CDC records by transaction.
     /// -1 means unset (will be assigned on first CDC write in the transaction).
@@ -669,7 +674,9 @@ pub struct Connection {
     check_constraints_pragma: CompiledFlag,
     automatic_index_pragma: CompiledFlag,
     /// Track when each virtual table instance is currently in transaction.
-    pub(crate) vtab_txn_states: RwLock<HashSet<u64>>,
+    /// Boxed, because only a connection that writes to a virtual table of an
+    /// extension sets it.
+    pub(crate) vtab_txn_states: RwLock<Option<Box<HashSet<u64>>>>,
     /// One prepared cursor per index-method attachment touched by the active
     /// database transaction. Statement reset transfers cursors here so the
     /// eventual transaction outcome is delivered exactly once per attachment.
@@ -693,7 +700,8 @@ pub struct Connection {
     pub(crate) prepare_context_generation: AtomicU64,
     /// Per-connection last-returned value for each sequence (for currval()),
     /// by the database and normalized name of the sequence.
-    sequence_currvals: RwLock<HashMap<(usize, String), i64>>,
+    /// Boxed, because only a connection that uses a sequence sets it.
+    sequence_currvals: RwLock<Option<Box<SequenceCurrvals>>>,
     /// The role the session logged in as. `SET ROLE` checks against it.
     session_role: RoleId,
     /// The role whose privileges statements are checked against.
@@ -817,7 +825,7 @@ impl Connection {
             #[cfg(feature = "conn_raw_api")]
             portable_logical_changes_enabled: AtomicBool::new(false),
             #[cfg(feature = "conn_raw_api")]
-            mvcc_log_metadata: RwLock::new(HashMap::default()),
+            mvcc_log_metadata: RwLock::new(None),
             capture_data_changes: RwLock::new(None),
             cdc_transaction_id: AtomicI64::new(-1),
             closed: AtomicBool::new(false),
@@ -884,7 +892,7 @@ impl Connection {
             )),
             check_constraints_pragma: CompiledFlag::new(false),
             automatic_index_pragma: CompiledFlag::new(true),
-            vtab_txn_states: RwLock::new(HashSet::default()),
+            vtab_txn_states: RwLock::new(None),
             index_method_tx_cursors: crate::sync::Mutex::new(Vec::new()),
             has_index_method_tx_cursors: crate::sync::atomic::AtomicBool::new(false),
             named_savepoints: RwLock::new(Vec::new()),
@@ -892,7 +900,7 @@ impl Connection {
             prepare_context_generation: AtomicU64::new(0),
             session_role: role,
             current_role: RwLock::new(role),
-            sequence_currvals: RwLock::new(HashMap::default()),
+            sequence_currvals: RwLock::new(None),
         });
         // Close and drop of the connection lower this count.
         db.n_connections.fetch_add(1, Ordering::SeqCst);
@@ -2659,10 +2667,12 @@ impl Connection {
             let mut metadata = self.mvcc_log_metadata.write();
             match value {
                 Some(value) => {
-                    metadata.insert(key, value);
+                    metadata.get_or_insert_default().insert(key, value);
                 }
                 None => {
-                    metadata.remove(&key);
+                    if let Some(metadata) = metadata.as_mut() {
+                        metadata.remove(&key);
+                    }
                 }
             }
         }
@@ -2674,20 +2684,24 @@ impl Connection {
 
     #[cfg(feature = "conn_raw_api")]
     pub(crate) fn mvcc_log_meta_snapshot(&self) -> HashMap<String, String> {
-        self.mvcc_log_metadata.read().clone()
+        self.mvcc_log_metadata
+            .read()
+            .as_deref()
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub(crate) fn clear_mvcc_log_meta(&self) {
         #[cfg(feature = "conn_raw_api")]
         {
-            self.mvcc_log_metadata.write().clear();
+            *self.mvcc_log_metadata.write() = None;
         }
     }
 
     pub fn mvcc_log_meta(&self, key: &str) -> Option<String> {
         #[cfg(feature = "conn_raw_api")]
         {
-            return self.mvcc_log_metadata.read().get(key).cloned();
+            return self.mvcc_log_metadata.read().as_ref()?.get(key).cloned();
         }
         #[cfg(not(feature = "conn_raw_api"))]
         {
@@ -3999,6 +4013,7 @@ impl Connection {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .write()
+            .get_or_insert_default()
             .insert((database_id, normalized), value);
     }
 
@@ -4007,6 +4022,7 @@ impl Connection {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
         self.sequence_currvals
             .read()
+            .as_ref()?
             .get(&(database_id, normalized))
             .copied()
     }
@@ -4019,23 +4035,23 @@ impl Connection {
     /// session" until a nextval/setval establishes it.
     pub fn clear_sequence_currval(&self, database_id: usize, name: &str) {
         let normalized = crate::util::normalize_ident(self.ident_rules(), name);
-        self.sequence_currvals
-            .write()
-            .remove(&(database_id, normalized));
+        if let Some(currvals) = self.sequence_currvals.write().as_mut() {
+            currvals.remove(&(database_id, normalized));
+        }
     }
 
     /// Drop this connection's currval entries for every sequence.
     pub fn clear_sequence_currvals(&self) {
-        self.sequence_currvals.write().clear();
+        *self.sequence_currvals.write() = None;
     }
 
     /// Drop this connection's currval entries of every sequence of a
     /// database. Called on DETACH, since the next ATTACH can get the same
     /// database id.
     pub(crate) fn clear_sequence_currvals_of_database(&self, database_id: usize) {
-        self.sequence_currvals
-            .write()
-            .retain(|(db, _), _| *db != database_id);
+        if let Some(currvals) = self.sequence_currvals.write().as_mut() {
+            currvals.retain(|(db, _), _| *db != database_id);
+        }
     }
 
     /// Total times this connection's autonomous sequence inner-tx ran into

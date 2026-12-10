@@ -1859,7 +1859,7 @@ pub fn op_vbegin(
         .vtab_id()
         .expect("VBegin on non ext-virtual table cursor");
     let mut states = connection.vtab_txn_states.write();
-    if states.insert(vtab_id) {
+    if states.get_or_insert_default().insert(vtab_id) {
         // Only begin a new transaction if one is not already active for this virtual table module
         let vtabs = &connection.syms.read().vtabs;
         let vtab = vtabs
@@ -4200,10 +4200,10 @@ fn build_constraint_violation_error(
 
 /// Call xCommit on all virtual tables that participated in the current transaction.
 pub(crate) fn vtab_commit_all(conn: &Connection) -> crate::Result<()> {
-    let mut set = conn.vtab_txn_states.write();
-    if set.is_empty() {
+    let mut states = conn.vtab_txn_states.write();
+    let Some(set) = states.as_mut().filter(|set| !set.is_empty()) else {
         return Ok(());
-    }
+    };
     let reg = &conn.syms.read().vtabs;
     for id in set.drain() {
         let vtab = reg
@@ -4436,10 +4436,10 @@ fn has_index_method_work(state: &ProgramState) -> bool {
 
 /// Rollback all virtual tables that are part of the current transaction.
 pub(crate) fn vtab_rollback_all(conn: &Connection) -> crate::Result<()> {
-    let mut set = conn.vtab_txn_states.write();
-    if set.is_empty() {
+    let mut states = conn.vtab_txn_states.write();
+    let Some(set) = states.as_mut().filter(|set| !set.is_empty()) else {
         return Ok(());
-    }
+    };
     let reg = &conn.syms.read().vtabs;
     for id in set.drain() {
         let vtab = reg
