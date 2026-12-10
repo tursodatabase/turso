@@ -7418,3 +7418,79 @@ test to-char-multiplier-power-of-ten-overflows-the-integer-type {
 expect error {
     integer out of range
 }
+
+test to-char-of-aggregates {
+    CREATE TABLE t (i int);
+    INSERT INTO t VALUES (12), (7);
+    SELECT '[' || to_char(count(*), '9') || ']', '[' || to_char(count(i), '99') || ']', '[' || to_char(sum(i), '999') || ']' FROM t;
+}
+expect {
+    [ 2]|[  2]|[  19]
+}
+
+test to-char-of-window-functions {
+    CREATE TABLE t (i int);
+    INSERT INTO t VALUES (12), (7);
+    SELECT '[' || to_char(row_number() OVER (ORDER BY i), '9') || ']',
+           '[' || to_char(rank() OVER (ORDER BY i), '9') || ']',
+           '[' || to_char(dense_rank() OVER (ORDER BY i), '9') || ']',
+           '[' || to_char(ntile(2) OVER (ORDER BY i), '9') || ']',
+           '[' || to_char(percent_rank() OVER (ORDER BY i), '9D9') || ']',
+           '[' || to_char(cume_dist() OVER (ORDER BY i), '9D9') || ']'
+    FROM t ORDER BY i;
+}
+expect {
+    [ 1]|[ 1]|[ 1]|[ 1]|[  .0]|[  .5]
+    [ 2]|[ 2]|[ 2]|[ 2]|[ 1.0]|[ 1.0]
+}
+
+test to-char-of-the-result-of-a-math-function {
+    CREATE TABLE t (f float8, a smallint, b bigint);
+    INSERT INTO t VALUES (2.25, 1, 5);
+    SELECT '[' || to_char(sqrt(f), '9D99') || ']', '[' || to_char(power(f, 2), '9D99') || ']', '[' || to_char(round(f), '9') || ']', '[' || to_char(mod(a, 5), '9') || ']' FROM t;
+}
+expect {
+    [ 1.50]|[ 5.06]|[ 2]|[ 1]
+}
+
+test to-char-of-sum-of-smallint {
+    CREATE TABLE t (a smallint);
+    INSERT INTO t VALUES (1), (2);
+    SELECT '[' || to_char(sum(a), '9') || ']' FROM t;
+}
+expect {
+    [ 3]
+}
+
+test to-char-of-calls-that-return-numeric {
+    CREATE TABLE t (a int, b bigint, f float8);
+    INSERT INTO t VALUES (9, 6, 1.5), (10, 7, 2.5);
+    SELECT '[' || to_char(sum(b), '99') || ']',
+           '[' || to_char(avg(a), '99.9') || ']',
+           '[' || to_char(stddev(a), '9.99') || ']',
+           '[' || to_char(sum(f), '99.9') || ']',
+           '[' || to_char(avg(b), '99.9') || ']'
+    FROM t;
+}
+expect {
+    [ 13]|[  9.5]|[  .71]|[  4.0]|[  6.5]
+}
+
+test to-char-of-a-window-sum-of-bigint {
+    CREATE TABLE t (b bigint);
+    INSERT INTO t VALUES (5), (6);
+    SELECT '[' || to_char(sum(b) OVER (), '99') || ']' FROM t;
+}
+expect {
+    [ 11]
+    [ 11]
+}
+
+test to-char-of-the-result-of-a-function-over-a-subquery-column {
+    CREATE TABLE t (f float8);
+    INSERT INTO t VALUES (2.25);
+    SELECT '[' || to_char(round(x), '99') || ']' FROM (SELECT f AS x FROM t) s;
+}
+expect {
+    [  2]
+}

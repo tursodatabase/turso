@@ -238,7 +238,8 @@ PostgreSQL rounds it half to even. `+ - * / % & | << >>`, `-x` and `~x` on
 these types run the function of their `pg_operator` row (`int4pl`, `int48mul`
 and the others): the result has the wider type of the operands and fails with
 22003 outside its range, and division by zero fails with 22012. An integer
-written in the statement and the result of a function have no registered type:
+written in the statement and the result of a function that no `pg_proc` row
+types have no registered type:
 next to a smallint, integer or bigint they count as an integer, or as a bigint
 when the value is outside the range of integer, and two of them are added as
 64-bit integers, so `2147483647 + 1` gives 2147483648 where PostgreSQL fails.
