@@ -2704,15 +2704,8 @@ struct CountedYieldIO {
     steps: std::sync::atomic::AtomicUsize,
 }
 
-impl turso_core::Clock for CountedYieldIO {
-    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = self.inner)]
+impl turso_core::Clock for CountedYieldIO {}
 
 impl turso_core::IO for CountedYieldIO {
     fn open_file(

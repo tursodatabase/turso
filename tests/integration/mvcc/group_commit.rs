@@ -10,8 +10,7 @@ use turso_core::mvcc::yield_hooks::YieldPointMarker;
 use turso_core::security::roles::SessionRole;
 use turso_core::{
     Buffer, Clock, Completion, ConnectOpts, Connection, Database, File, LimboError, MemoryIO,
-    MonotonicInstant, OpenFlags, Result, Statement, StepResult, SyncMode, Value, WallClockInstant,
-    IO,
+    OpenFlags, Result, Statement, StepResult, SyncMode, Value, IO,
 };
 
 fn pragma_int(conn: &Arc<Connection>, query: &str) -> i64 {
@@ -833,14 +832,8 @@ struct SyncCountingIo {
     syncs: Arc<AtomicUsize>,
 }
 
-impl Clock for SyncCountingIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = self.inner)]
+impl Clock for SyncCountingIo {}
 
 impl IO for SyncCountingIo {
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {

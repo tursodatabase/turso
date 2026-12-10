@@ -1,8 +1,6 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use turso_core::io::clock::MonotonicInstant;
-use turso_core::io::clock::WallClockInstant;
 use turso_core::io::Clock;
 use turso_core::io::File;
 use turso_core::io::IO;
@@ -34,15 +32,8 @@ impl StepGuardedIO {
     }
 }
 
-impl Clock for StepGuardedIO {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = self.inner)]
+impl Clock for StepGuardedIO {}
 
 impl IO for StepGuardedIO {
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {
