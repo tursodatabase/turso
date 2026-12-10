@@ -1025,15 +1025,15 @@ fn emit_delete_insns_when_triggers_present(
                     skip_not_found_label,
                 )?;
             }
+
+            // The triggers may have changed the table, so seek the row again.
+            program.emit_insn(Insn::NotExists {
+                cursor: main_table_cursor_id,
+                rowid_reg,
+                target_pc: skip_not_found_label,
+            });
         }
     }
-
-    // BEFORE DELETE Triggers may have altered the btree so we need to seek again.
-    program.emit_insn(Insn::NotExists {
-        cursor: main_table_cursor_id,
-        rowid_reg,
-        target_pc: skip_not_found_label,
-    });
 
     emit_delete_row_common(
         connection,

@@ -21,7 +21,7 @@ QUERY PLAN
 
 BYTECODE
 addr  opcode            p1  p2  p3  p4            p5  comment
-   0  Init               0  43   0                 0  Start at 43
+   0  Init               0  42   0                 0  Start at 42
    1  OpenWrite          1   5   0                 0  root=5; iDb=0
    2  OpenWrite          2  13   0                 0  root=13; iDb=0
    3  OpenWrite          3  12   0                 0  root=12; iDb=0
@@ -52,18 +52,17 @@ addr  opcode            p1  p2  p3  p4            p5  comment
   28  OpenWrite          1   5   0                 0  root=5; iDb=0
   29  OpenWrite          5  13   0                 0  root=13; iDb=0
   30  OpenWrite          6  12   0                 0  root=12; iDb=0
-  31    RowSetRead       1  42   9                 0
-  32    NotExists        1  41   9                 0
-  33    NotExists        1  41   9                 0
-  34    Column           1   2  10                 0  r[10]=orders.product_id
-  35    RowId            1  11   0                 0  r[11]=orders.rowid
-  36    IdxDelete        2  10   2                 1
-  37    Column           1   1  12                 0  r[12]=orders.user_id
-  38    RowId            1  13   0                 0  r[13]=orders.rowid
-  39    IdxDelete        3  12   2                 1
-  40    Delete           1   0   0  orders         0
-  41  Goto               0  31   0                 0
-  42  Halt               0   0   0                 0
-  43  Transaction        0   2  10                 0  iDb=0 tx_mode=Write
-  44  String8            0   5   0  inactive       0  r[5]='inactive'
-  45  Goto               0   1   0                 0
+  31    RowSetRead       1  41   9                 0
+  32    NotExists        1  40   9                 0
+  33    Column           1   2  10                 0  r[10]=orders.product_id
+  34    RowId            1  11   0                 0  r[11]=orders.rowid
+  35    IdxDelete        2  10   2                 1
+  36    Column           1   1  12                 0  r[12]=orders.user_id
+  37    RowId            1  13   0                 0  r[13]=orders.rowid
+  38    IdxDelete        3  12   2                 1
+  39    Delete           1   0   0  orders         0
+  40  Goto               0  31   0                 0
+  41  Halt               0   0   0                 0
+  42  Transaction        0   2  10                 0  iDb=0 tx_mode=Write
+  43  String8            0   5   0  inactive       0  r[5]='inactive'
+  44  Goto               0   1   0                 0
