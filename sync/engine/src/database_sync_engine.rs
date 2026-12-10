@@ -1843,6 +1843,12 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             return Ok(());
         }
 
+        let busy_timeout = if self.checkpoint_needs_sync_busy_gate() {
+            // The SDK fails the app's statements meanwhile, so the app cannot release a lock.
+            std::time::Duration::ZERO
+        } else {
+            self.opts.busy_timeout
+        };
         aristo::intent_stmt!(
             "For a correct revert WAL, the DB file must contain all synced frames and no \
              other frames. If a reader has a snapshot that ends before the revert \
@@ -1884,15 +1890,11 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
         let main_wal_state;
         let main_wal_salt;
         {
-            // Checkpoints always run behind the SDK's sync busy gate, so waiting for the app
-            // cannot succeed.
             let mut revert_session = WalSession::new(revert_conn.clone());
-            revert_session
-                .begin(coro, std::time::Duration::ZERO)
-                .await?;
+            revert_session.begin(coro, busy_timeout).await?;
 
             let mut main_session = WalSession::new(main_conn.clone());
-            main_session.begin(coro, std::time::Duration::ZERO).await?;
+            main_session.begin(coro, busy_timeout).await?;
 
             // The metadata pairs the watermark with the salt of the WAL it counts, so read
             // the salt under the same session as `max_frame`. Before the session begins, a
@@ -2321,6 +2323,17 @@ impl<IO: SyncEngineIo> DatabaseSyncEngine<IO> {
             DbChangesStreamKind::LegacyPages | DbChangesStreamKind::Pages => false,
         };
         self.main_tape.mvcc_enabled() || stream_needs_gate
+    }
+
+    /// Whether the SDK must fail the app's statements while `checkpoint` runs.
+    ///
+    /// An MVCC database needs it: there `Connection::checkpoint` ignores
+    /// `upper_bound_inclusive` and the engine sets no checkpoint frame cap, so nothing keeps a
+    /// change that the app commits during the checkpoint out of the DB file. On a WAL database,
+    /// `checkpoint` waits for locks like other writers, and fails with Busy when another
+    /// connection restarts the WAL under it.
+    pub fn checkpoint_needs_sync_busy_gate(&self) -> bool {
+        self.main_tape.mvcc_enabled()
     }
 
     /// Sync all new changes from remote DB and apply them locally
