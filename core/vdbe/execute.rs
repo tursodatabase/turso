@@ -19,7 +19,7 @@ use crate::schema::alter_table::{
     rewrite_column_level_fk_parent_columns_if_needed, rewrite_column_references_if_needed,
     rewrite_fk_parent_cols_if_self_ref, rewrite_fk_parent_table_if_needed,
     rewrite_inline_col_fk_target_if_needed, rewrite_select_namespace_table_refs,
-    rewrite_select_table_refs, rewrite_trigger_cmd_table_refs, rewrite_view_sql_for_column_rename,
+    rewrite_select_table_refs, rewrite_trigger_table_refs, rewrite_view_sql_for_column_rename,
     RewrittenView,
 };
 use crate::schema::ident::{Ident, IdentRules};
@@ -11502,25 +11502,31 @@ pub(super) fn op_function(
                                     trigger_tbl_name
                                 };
 
-                                // Rewrite WHEN clause qualified refs
-                                if let Some(ref mut when) = when_clause {
-                                    rewrite_check_expr_table_refs(
-                                        connection.ident_rules(),
-                                        when,
-                                        &rename_from,
-                                        original_rename_to.as_str(),
-                                    );
-                                }
-
-                                // Rewrite table references in trigger body commands
-                                for cmd in &mut commands {
-                                    rewrite_trigger_cmd_table_refs(
-                                        connection.ident_rules(),
-                                        cmd,
-                                        &rename_from,
-                                        original_rename_to.as_str(),
-                                    );
-                                }
+                                // The trigger's SQL names the table by its bare
+                                // name or with a qualifier, not by its stored
+                                // name. A bare name is the table only in a
+                                // trigger of the table's namespace.
+                                let (table_namespace, from) = crate::namespace::demangle_name(
+                                    supports_namespaces,
+                                    &rename_from,
+                                );
+                                let (_, to) = crate::namespace::demangle_name(
+                                    supports_namespaces,
+                                    original_rename_to.as_str(),
+                                );
+                                let qualifiers = connection
+                                    .with_schema(crate::MAIN_DB_ID, |schema| {
+                                        table_qualifiers(schema, table_namespace)
+                                    });
+                                rewrite_trigger_table_refs(
+                                    connection.ident_rules(),
+                                    when_clause.as_deref_mut(),
+                                    &mut commands,
+                                    from,
+                                    to,
+                                    row_namespace == table_namespace,
+                                    qualifiers.as_deref(),
+                                );
 
                                 Some(
                                     ast::Stmt::CreateTrigger {
@@ -17255,21 +17261,30 @@ fn sql_might_reference_identifier(sql: &str, ident: &str) -> bool {
         .any(|window| window.eq_ignore_ascii_case(ident))
 }
 
+/// Renames the table `normalized_from` to `normalized_to` in a trigger. In a
+/// database with namespaces, `unqualified_names_table` says whether the
+/// trigger is in the table's namespace, and `table_qualifiers` are the names
+/// of that namespace; without namespaces both are ignored.
 fn rewrite_trigger_for_table_rename(
     conn: &Connection,
     trigger: &mut crate::schema::Trigger,
     normalized_from: &str,
     normalized_to: &str,
+    unqualified_names_table: bool,
+    table_qualifiers: Option<&[String]>,
 ) {
     let old_sql = trigger.sql.clone();
     // Keep `ON aux.t` qualified and `ON t` unqualified, as written.
     let table_qualifier = trigger.written_table_qualifier(conn.dialect().as_ref());
-    for cmd in &mut trigger.commands {
-        rewrite_trigger_cmd_table_refs(conn.ident_rules(), cmd, normalized_from, normalized_to);
-    }
-    if let Some(ref mut when) = trigger.when_clause {
-        rewrite_check_expr_table_refs(conn.ident_rules(), when, normalized_from, normalized_to);
-    }
+    rewrite_trigger_table_refs(
+        conn.ident_rules(),
+        trigger.when_clause.as_mut(),
+        &mut trigger.commands,
+        normalized_from,
+        normalized_to,
+        unqualified_names_table,
+        table_qualifiers,
+    );
     let new_sql = regenerate_trigger_sql(trigger, table_qualifier);
     if new_sql != old_sql {
         trigger.sql = new_sql;
@@ -17411,11 +17426,19 @@ pub(super) fn op_rename_table(
 
         // Update triggers: move from old table name key to new, and update
         // each trigger's table_name field and body commands.
+        let qualifiers = table_qualifiers(schema, *namespace);
         if let Some(mut triggers) = schema.take_triggers(*namespace, &normalized_from) {
             for trigger_arc in &mut triggers {
                 let trigger = Arc::make_mut(trigger_arc);
                 normalized_to.clone_into(&mut trigger.table_name);
-                rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
+                rewrite_trigger_for_table_rename(
+                    &conn,
+                    trigger,
+                    &normalized_from,
+                    &normalized_to,
+                    true,
+                    qualifiers.as_deref(),
+                );
             }
             schema.insert_triggers(*namespace, normalized_to.to_owned(), triggers);
         }
@@ -17463,16 +17486,26 @@ pub(super) fn op_rename_table(
         }
 
         // Also update triggers on OTHER tables that reference the renamed table
-        // in their body commands (e.g., INSERT INTO old_name in a trigger on another table)
-        for trigger_arc in schema.triggers_mut(*namespace) {
-            if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
-                continue;
+        // in their body commands (e.g., INSERT INTO old_name in a trigger on another table).
+        // A trigger of another namespace names the table with a qualifier.
+        let trigger_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
+        for trigger_namespace in trigger_namespaces {
+            for trigger_arc in schema.triggers_mut(trigger_namespace) {
+                if !sql_might_reference_identifier(&trigger_arc.sql, &normalized_from) {
+                    continue;
+                }
+                let trigger = Arc::make_mut(trigger_arc);
+                rewrite_trigger_for_table_rename(
+                    &conn,
+                    trigger,
+                    &normalized_from,
+                    &normalized_to,
+                    trigger_namespace == *namespace,
+                    qualifiers.as_deref(),
+                );
             }
-            let trigger = Arc::make_mut(trigger_arc);
-            rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
         }
 
-        let qualifiers = table_qualifiers(schema, *namespace);
         let mut view_rewrites = Vec::new();
         let view_namespaces: Vec<NamespaceId> = schema.namespace_ids().collect();
         for view_namespace in view_namespaces {
@@ -17532,6 +17565,8 @@ pub(super) fn op_rename_table(
                             trigger,
                             &normalized_from,
                             &normalized_to,
+                            true,
+                            None,
                         );
                         triggers_to_rename.push_back(trigger_arc);
                     } else {
@@ -17557,7 +17592,14 @@ pub(super) fn op_rename_table(
                     continue;
                 }
                 let trigger = Arc::make_mut(trigger_arc);
-                rewrite_trigger_for_table_rename(&conn, trigger, &normalized_from, &normalized_to);
+                rewrite_trigger_for_table_rename(
+                    &conn,
+                    trigger,
+                    &normalized_from,
+                    &normalized_to,
+                    true,
+                    None,
+                );
             }
             Ok(())
         })??;
