@@ -350,7 +350,7 @@ mod tests {
             PgCast::CREATE_SQL,
             "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
              casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, \
-             castcontext TEXT NOT NULL, castmethod TEXT NOT NULL)"
+             castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL)"
         );
         assert_eq!(
             PgCast::INDEX_SQL,

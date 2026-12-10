@@ -44,8 +44,8 @@ use std::sync::{Arc, LazyLock};
 use turso_core::ast;
 use turso_core::dialect::parse_statement;
 use turso_core::native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule};
-use turso_core::schema::{BTreeTable, Schema};
-use turso_core::types::{IOCompletions, IOResultOr};
+use turso_core::schema::{BTreeTable, Column, Schema};
+use turso_core::types::{IOCompletions, IOResultOr, TextInput};
 use turso_core::{
     Completion, Connection, IOResult, Insn, LimboError, NamespaceId, Numeric, OpenOptions,
     ProgramBuilder, Result, Statement, StepResult, Value,
@@ -106,16 +106,13 @@ pub(crate) fn register_catalog_tables(mut options: OpenOptions) -> OpenOptions {
     options
 }
 
-/// The type that the overlay of the catalog `name` of [`CATALOG_TABLES`]
-/// declares for its column `column`, in place of the SQLite type of the
-/// stored table. None when the overlay keeps the SQLite type, and for a name
-/// that is not one of the catalogs.
-pub(crate) fn declared_column_type(name: &str, column: &str) -> Option<&'static str> {
+/// The columns of the overlay of the catalog `name` of [`CATALOG_TABLES`],
+/// without `tableoid`. None for a name that is not one of the catalogs.
+pub(crate) fn overlay_columns(name: &str) -> Option<Vec<Column>> {
     let catalog = CATALOG_TABLES
         .iter()
         .find(|catalog| catalog.name() == name)?;
-    let position = catalog.columns().iter().position(|c| *c == column)?;
-    catalog.declared_types[position]
+    Some(catalog.table.columns().to_vec())
 }
 
 /// Whether `name` is the name of a catalog of [`CATALOG_TABLES`].
@@ -157,9 +154,11 @@ pub(crate) struct Catalog {
     /// The catalog as core reads its `CREATE TABLE`: its name, its columns
     /// and its rowid.
     table: BTreeTable,
-    /// For each column, the type that the overlay declares in place of the
-    /// SQLite type of `table`, or None to keep the SQLite type.
-    declared_types: Vec<Option<&'static str>>,
+    /// For each column, the INPUT of its type when the type does not store
+    /// text. The built-in rows and the stored table hold a value of such a
+    /// type as PostgreSQL prints it, and the overlay gives the value that
+    /// the type stores.
+    inputs: Vec<Option<TextInput>>,
     /// The oid of the catalog in `pg_class`, the `tableoid` of its rows.
     table_oid: i64,
     rows: &'static dyn BuiltinRows,
@@ -181,7 +180,7 @@ pub(crate) struct Catalog {
 
 impl Catalog {
     fn of<C: CatalogTable>() -> Self {
-        // FIXME(registered-types): see parse_catalog_sql.
+        // The generator writes the SQL for the parser of the engine.
         let table = BTreeTable::from_stored_sql(&SqliteDialect, C::CREATE_SQL, 0, false)
             .unwrap_or_else(|error| {
                 panic!("the CREATE TABLE of {} is malformed: {error}", C::NAME)
@@ -193,7 +192,11 @@ impl Catalog {
             "{} has a type for each column",
             C::NAME
         );
-        let declared_types = C::COLUMN_TYPES.iter().map(|ty| declared_type(ty)).collect();
+        let inputs = table
+            .columns()
+            .iter()
+            .map(|column| crate::pg_type::input_of_type_that_stores_no_text(&column.ty_str))
+            .collect();
         let key = C::ROWS.key_columns();
         assert!(
             (1..=TOMBSTONE_KEY_COLUMNS).contains(&key.len()),
@@ -232,7 +235,7 @@ impl Catalog {
             .collect();
         let mut catalog = Self {
             table,
-            declared_types,
+            inputs,
             table_oid: i64::from(C::OID),
             rows: C::ROWS,
             object,
@@ -323,6 +326,19 @@ impl Catalog {
     /// before it gets here.
     pub(crate) fn insert_statements(&self, row: &[Value]) -> Result<Vec<String>> {
         assert_eq!(row.len(), self.column_count(), "a row of {}", self.name());
+        // The stored table is not STRICT, so an INSERT statement gives a
+        // value the affinity of the declared type of its column. A column
+        // such as `name` has the affinity NUMERIC, which makes the text
+        // `12` a number. Only `text` is known to keep a text here. Bytecode
+        // of a `CatalogWriter` writes a row with a text in another column.
+        for (value, column) in row.iter().zip(self.table.columns()) {
+            assert!(
+                !matches!(value, Value::Text(_)) || column.ty_str.eq_ignore_ascii_case("text"),
+                "an INSERT statement changes a text in the column {:?} of {}",
+                column.name,
+                self.name()
+            );
+        }
         let key = self.key_values(row)?;
         let mut statements = self.tombstone_statements(&key)?;
         let values: Vec<String> = row
@@ -439,6 +455,17 @@ impl Catalog {
         )
     }
 
+    /// Changes the values of `row`, as the built-in rows and the stored
+    /// table hold them, to the values that the types of the overlay store.
+    fn convert_row(&self, row: &mut [Value]) -> Result<()> {
+        for (value, input) in row.iter_mut().zip(&self.inputs) {
+            if let (Value::Text(text), Some(input)) = (&*value, input) {
+                *value = input(None, text.as_str())?;
+            }
+        }
+        Ok(())
+    }
+
     /// The values of the key columns of `row`.
     fn key_values(&self, row: &[Value]) -> Result<Vec<i64>> {
         self.key()
@@ -456,28 +483,14 @@ impl Catalog {
     }
 }
 
-/// The type that the overlay of a catalog declares for a column whose type
-/// is `bki_type` in `postgres.bki`, in place of the SQLite type of the stored
-/// table. None keeps the SQLite type.
-///
-/// A type is here when the overlay gives the values of its columns in the
-/// form of that type. A `name` is text, as the built-in rows and the stored
-/// table hold it, so its values need no change.
-fn declared_type(bki_type: &str) -> Option<&'static str> {
-    match bki_type {
-        "name" => Some("name"),
-        _ => None,
-    }
-}
-
 /// The statement `sql`, a `CREATE TABLE` or `CREATE INDEX` statement that
 /// the generator writes for a catalog.
 ///
 /// FIXME(registered-types): The generator writes the SQL of a catalog in
-/// SQLite syntax, with SQLite types (INTEGER, TEXT, REAL) in place of the
-/// types of PostgreSQL, so it is parsed with the SQLite dialect. Once the
-/// types of the catalogs are registered, the generator writes the types of
-/// PostgreSQL, and the PostgreSQL dialect parses this SQL.
+/// the syntax of the engine, so it is parsed with the SQLite dialect. It
+/// names some types of PostgreSQL that the frontend registers, and writes
+/// a SQLite type (INTEGER, TEXT) for the others. Once it names each type,
+/// the PostgreSQL dialect parses this SQL.
 fn parse_catalog_sql(sql: &str) -> ast::Stmt {
     match parse_statement(&SqliteDialect, sql) {
         Ok(Some(ast::Cmd::Stmt(stmt))) => stmt,
@@ -527,28 +540,13 @@ impl std::fmt::Debug for CatalogVTab {
 impl VirtualTableModule for CatalogVTab {
     type Table = Self;
 
-    /// The `CREATE TABLE` statement of the catalog, with the declared type
-    /// of each column and the column `tableoid` after its columns. A
-    /// catalog with a declared type is STRICT, so that its columns have
-    /// these types.
+    /// The `CREATE TABLE` statement of the overlay: the columns of the
+    /// stored table and the column `tableoid` after them. The overlay is
+    /// STRICT, so that its columns have the types that they name.
     fn schema(&self, _args: &[Value]) -> Result<String> {
-        let mut table = self.0.table.clone();
-        let mut columns = table.columns_mut();
-        for (column, declared) in columns.iter_mut().zip(&self.0.declared_types) {
-            if let Some(ty) = declared {
-                column.ty_str = ty.to_string();
-                column.written_ty_str = None;
-            }
-        }
-        drop(columns);
-        let mut create_sql = table.to_sql();
+        let mut create_sql = self.0.table.to_sql();
         create_sql.truncate(create_sql.len() - 1);
-        let strict = if self.0.declared_types.iter().all(Option::is_none) {
-            ""
-        } else {
-            " STRICT"
-        };
-        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN){strict}"))
+        Ok(format!("{create_sql}, tableoid INTEGER HIDDEN) STRICT"))
     }
 
     fn create(&self, _args: &[Value]) -> Result<Self::Table> {
@@ -881,6 +879,7 @@ impl CatalogCursor {
         if let Some(index) = self.builtin.find(|index| !deleted.contains(index)) {
             self.row.clear();
             self.catalog.rows.row(index, &mut ValueRow(&mut self.row));
+            self.catalog.convert_row(&mut self.row)?;
             self.current = Current::Builtin(index);
             return Ok(IOResult::Done(true));
         }
@@ -905,6 +904,7 @@ impl CatalogCursor {
                             self.catalog.name()
                         ))
                     })?;
+                self.catalog.convert_row(&mut values)?;
                 self.row = values;
                 self.current = Current::Stored(rowid);
                 Ok(IOResult::Done(true))
@@ -982,8 +982,8 @@ mod tests {
             description.create_sql,
             [
                 "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
-                 classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, \
-                 description TEXT NOT NULL)",
+                 classoid INTEGER NOT NULL, objsubid int4 NOT NULL, \
+                 description text NOT NULL)",
                 "CREATE UNIQUE INDEX pg_description_o_c_o_index \
                  ON pg_description (objoid, classoid, objsubid)",
             ]
@@ -1008,28 +1008,54 @@ mod tests {
         );
     }
 
-    /// The overlay declares the `name` columns of a catalog as `name`, and
-    /// keeps the SQLite type of its other columns.
+    /// The overlay declares the types of the stored table.
     #[test]
     fn the_overlay_declares_the_types_of_the_columns() {
-        let schema = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
+        let overlay_sql = |catalog| CatalogVTab(catalog).schema(&[]).unwrap();
         assert_eq!(
-            schema(catalog::<PgEnum>()),
+            overlay_sql(catalog::<PgEnum>()),
             "CREATE TABLE pg_enum (oid INTEGER PRIMARY KEY, enumtypid INTEGER NOT NULL, \
-             enumsortorder REAL NOT NULL, enumlabel name NOT NULL, \
+             enumsortorder float4 NOT NULL, enumlabel name NOT NULL, \
              tableoid INTEGER HIDDEN) STRICT"
         );
-        // pg_description has no column of a declared type, so it is not
-        // STRICT.
         assert_eq!(
-            schema(catalog::<PgDescription>()),
-            "CREATE TABLE pg_description (objoid INTEGER NOT NULL, \
-             classoid INTEGER NOT NULL, objsubid INTEGER NOT NULL, \
-             description TEXT NOT NULL, tableoid INTEGER HIDDEN)"
+            overlay_sql(catalog::<PgInitPrivs>()),
+            "CREATE TABLE pg_init_privs (objoid INTEGER NOT NULL, classoid INTEGER NOT NULL, \
+             objsubid int4 NOT NULL, privtype \"char\" NOT NULL, initprivs TEXT NOT NULL, \
+             tableoid INTEGER HIDDEN) STRICT"
         );
-        assert_eq!(declared_column_type("pg_enum", "enumlabel"), Some("name"));
-        assert_eq!(declared_column_type("pg_enum", "enumtypid"), None);
-        assert_eq!(declared_column_type("pg_type", "typname"), None);
+        let types: Vec<String> = overlay_columns("pg_namespace")
+            .unwrap()
+            .iter()
+            .map(|column| column.ty_str.clone())
+            .collect();
+        assert_eq!(types, ["INTEGER", "name", "INTEGER", "TEXT"]);
+        assert!(overlay_columns("pg_type").is_none());
+    }
+
+    /// The overlay gives a `"char"` and a vector as the type stores it,
+    /// and leaves a value of a type that stores text as it is.
+    #[test]
+    fn the_overlay_gives_the_values_that_its_types_store() {
+        // pg_init_privs: objoid, classoid, objsubid, privtype, initprivs.
+        let mut row = vec![
+            Value::from_i64(1259),
+            Value::from_i64(1259),
+            Value::from_i64(0),
+            Value::from_text("i"),
+            Value::from_text("{postgres=r/postgres}"),
+        ];
+        catalog::<PgInitPrivs>().convert_row(&mut row).unwrap();
+        assert_eq!(row[3], Value::from_i64(i64::from(b'i')));
+        assert_eq!(row[4], Value::from_text("{postgres=r/postgres}"));
+
+        // pg_index is not on the list, but its vectors would be read so.
+        let index = Catalog::of::<turso_pg_catalog::PgIndex>();
+        let indkey = index.columns().iter().position(|c| *c == "indkey").unwrap();
+        let mut row = vec![Value::Null; index.column_count()];
+        row[indkey] = Value::from_text("1 3");
+        index.convert_row(&mut row).unwrap();
+        assert_eq!(row[indkey], crate::pg_type::int2vector_value(&[1, 3]));
     }
 
     #[test]

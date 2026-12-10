@@ -3216,3 +3216,36 @@ test regclass-of-integer-primary-key-index-has-no-schema {
 expect {
     t_pkey
 }
+
+# The catalogs that have a stored table declare the types of PostgreSQL
+# for these columns.
+test pg-attribute-types-of-stored-catalogs {
+    SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod)
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'pg_catalog'
+      AND c.relname IN ('pg_description', 'pg_enum', 'pg_init_privs', 'pg_namespace')
+      AND a.attname IN ('objsubid', 'description', 'enumsortorder', 'enumlabel',
+                        'privtype', 'nspname')
+    ORDER BY c.relname, a.attnum;
+}
+expect {
+    pg_description|objsubid|integer
+    pg_description|description|text
+    pg_enum|enumsortorder|real
+    pg_enum|enumlabel|name
+    pg_init_privs|objsubid|integer
+    pg_init_privs|privtype|"char"
+    pg_namespace|nspname|name
+}
+
+# A "char" column of a catalog that has a stored table compares with a
+# string literal, and prints as its character.
+test stored-catalog-char-column-compares-with-a-literal {
+    SELECT DISTINCT privtype FROM pg_init_privs WHERE privtype = 'i' AND objoid = 1259;
+    SELECT count(*) FROM pg_init_privs WHERE privtype = 'e';
+}
+expect {
+    i
+    0
+}

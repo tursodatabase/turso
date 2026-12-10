@@ -1414,22 +1414,20 @@ pub(crate) fn builtin_catalog_columns(
     schema: &Schema,
     name: &str,
 ) -> Vec<turso_core::schema::Column> {
+    // A catalog with a stored table has the columns of its overlay, which
+    // a statement reads. The stored table declares another type for some.
+    if let Some(columns) = crate::catalog_table::overlay_columns(name) {
+        return columns;
+    }
     let table = schema.get_table(NamespaceId::ROOT, name);
     let fallback;
     let columns = if let Some(table) = table.as_ref() {
         table.columns()
     } else {
-        // Stored catalogs do not exist when bootstrap statements are built.
-        let sql = match name {
-            PgDescription::NAME => PgDescription::CREATE_SQL,
-            PgEnum::NAME => PgEnum::CREATE_SQL,
-            PgInitPrivs::NAME => PgInitPrivs::CREATE_SQL,
-            PgNamespace::NAME => PgNamespace::CREATE_SQL,
-            "pg_class" => PgClassTable::SCHEMA,
-            _ => panic!("a registered catalog has a schema: {name}"),
-        };
+        // pg_class is not registered when bootstrap statements are built.
+        assert_eq!(name, "pg_class", "a registered catalog has a schema");
         fallback = PostgresDialect::default()
-            .parse_table_sql(sql, 0)
+            .parse_table_sql(PgClassTable::SCHEMA, 0)
             .expect("catalog DDL is valid");
         fallback.columns()
     };
@@ -1437,17 +1435,6 @@ pub(crate) fn builtin_catalog_columns(
         .iter()
         .filter(|column| !column.hidden())
         .cloned()
-        .map(|mut column| {
-            let declared = column
-                .name
-                .as_deref()
-                .and_then(|c| crate::catalog_table::declared_column_type(name, c));
-            if let Some(ty) = declared {
-                column.ty_str = ty.to_string();
-                column.written_ty_str = None;
-            }
-            column
-        })
         .collect()
 }
 

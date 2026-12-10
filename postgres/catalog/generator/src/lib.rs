@@ -69,23 +69,25 @@
 //! unique index is on the column `oid` alone, `oid` is the
 //! `INTEGER PRIMARY KEY`, and `INDEX_SQL` leaves out that index.
 //!
-//! The column types are those that the PostgreSQL frontend gives its
-//! catalog tables:
+//! A column has the name of its type in PostgreSQL when the PostgreSQL
+//! frontend registers the type and can give its values in the form of the
+//! type. Any other column has a SQLite type:
 //!
-//! | bki type                                          | SQLite type |
+//! | bki type                                          | column type |
 //! |---------------------------------------------------|-------------|
-//! | `oid`, `regproc`, `xid`, `int2`, `int4`, `int8`   | `INTEGER`   |
-//! | `bool`                                            | `BOOLEAN`   |
-//! | `float4`                                          | `REAL`      |
-//! | `char`, `name`, `text`, `pg_node_tree`            | `TEXT`      |
-//! | `oidvector`, `int2vector` and each array type     | `TEXT`      |
+//! | `bool`, `name`, `text`, `int2`, `int4`, `int8`, `float4`, `int2vector`, `oidvector` | the bki type |
+//! | `char`                                            | `"char"`    |
+//! | `oid`, `regproc`, `xid`                           | `INTEGER`   |
+//! | `pg_node_tree` and each array type                | `TEXT`      |
 //! | `timestamptz`, `pg_lsn`, `anyarray`, `_pg_statistic`, `pg_ndistinct`, `pg_dependencies`, `pg_mcv_list` | `TEXT` |
 //! | `bytea`                                           | `BLOB`      |
 //!
-//! An array is `TEXT` and not an array type such as `TEXT[]`, because core
-//! decodes arrays only in STRICT tables, and a built-in catalog cannot be
-//! STRICT. A `regproc` holds the oid of a function, as PostgreSQL stores
-//! it.
+//! The stored table of a catalog is not STRICT, so a type name there is
+//! only a name: the table holds each value as the built-in rows write it
+//! (see below). An array is `TEXT` and not an array type such as `oid[]`,
+//! because core has arrays only in STRICT tables. An `oid` is `INTEGER`
+//! for now (see `column_type` of `sql.rs`). A `regproc` holds the oid of a
+//! function, as PostgreSQL stores it.
 
 //!
 //! # The built-in rows of a catalog
