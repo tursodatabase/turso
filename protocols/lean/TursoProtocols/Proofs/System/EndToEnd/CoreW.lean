@@ -67,6 +67,13 @@ theorem e_wc (s : Sys) (i : Nat) (tx : Tx) (c : CommitCore) (r : FrameRange) d (
     Bool.false_eq_true]
   rw [e]; rfl
 
+theorem mem_getLast?_append {α} {l l' : List α} {q : α} (h : q ∈ (l ++ l').getLast?) :
+    q ∈ l.getLast? ∨ q ∈ l' := by
+  rcases List.eq_nil_or_concat l' with rfl | ⟨L, b, rfl⟩
+  · exact .inl (by simpa using h)
+  · rw [List.concat_eq_append] at h ⊢; rw [← List.append_assoc, List.getLast?_concat] at h
+    simp at h; subst h; exact .inr (by simp)
+
 theorem norm_write {s U : Sys} {B g P X W W'} {nf : List Frame} {a : Nat} {sg : List Cnt}
     (hN : Norm s B g P X W) (hla : (flat P ++ X).length = a)
     (hU : U.wal = s.wal.take a ++ nf ++ s.wal.drop (a + nf.length)) (hnc : nf.map cnt = sg)
@@ -87,10 +94,10 @@ theorem norm_write {s U : Sys} {B g P X W W'} {nf : List Frame} {a : Nat} {sg : 
   have hfw : f ∈ s.wal := by rw [he]; exact List.mem_append_right _ hfJ
   rcases hJ f hfJ with h1 | ⟨h1, h2⟩
   · exact .inl h1
-  · refine .inr ⟨h1, fun q hq => ?_⟩
-    rw [List.drop_append_of_le_length hPA, List.map_append, List.mem_append] at hq
-    rcases hq with hq | hq
-    · exact h2 q hq
+  · refine .inr ⟨h1, fun q hq hqc => ?_⟩
+    rw [List.drop_append_of_le_length hPA, List.map_append] at hq
+    rcases mem_getLast?_append hq with hq | hq
+    · exact h2 q hq hqc
     · obtain ⟨x, hx, rfl⟩ := List.mem_map.1 hq
       exact hnew f hfw x hx
 

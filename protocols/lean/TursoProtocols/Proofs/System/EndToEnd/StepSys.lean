@@ -157,7 +157,8 @@ theorem TI_norm {sc} {s : Sys} {B g P X W} (h : Norm s B g P X W) (hne : flat P 
       (fun f hf => hseq f (by rw [he]; exact List.mem_append_right _ (List.mem_of_mem_take hf)))
   obtain ⟨fl, hfl, hls⟩ := lastSeq_mem (p := 0) hAne
   have hTc : ∀ f ∈ J.take k,
-      f.commit = false ∧ ∀ q ∈ (A.drop (flat P).length).map (·.seq), f.seq < q := by
+      f.commit = false ∧ ∀ q ∈ ((A.drop (flat P).length).map fun f => (f.seq, f.commit)).getLast?,
+        q.2 = true → f.seq < q.1 := by
     intro f hf
     have h1 := hT f hf
     have h2 := hseq f (by rw [he]; exact List.mem_append_right _ (List.mem_of_mem_take hf))
@@ -182,18 +183,38 @@ theorem TI_norm {sc} {s : Sys} {B g P X W} (h : Norm s B g P X W) (hne : flat P 
         · omega
         · subst h; simp at hkJ; omega
       obtain ⟨f, hf⟩ := List.exists_mem_of_ne_nil _ hne'
-      have hX0 : X = [] := by
-        by_cases h0 : X = []
-        · exact h0
-        · have hq := lastSeq_drop (p := 0) (n := (flat P).length) (l := A)
-            (by have := List.length_pos_iff.2 h0; omega)
-          have h1 := (hTc f hf).2 _ hq
-          have h2 := hT f hf
-          have h3 := hseq f (by rw [he]; exact List.mem_append_right _ (List.mem_of_mem_take hf))
-          omega
+      have hXc : ∀ x ∈ X, x.2.2 = false := by
+        rcases hX with hX | ⟨F, rfl, -, -⟩
+        · exact hX
+        by_cases hp : F.pages = []
+        · have e : segC F = [] := by simp [segC, seg, hp]
+          intro x hx; rw [segs, e, List.append_nil] at hx; exact seg_nocommit _ _ x hx
+        exfalso
+        rcases endsCommit_segs F hp with h0 | ⟨a, x, hax, hx⟩
+        · have := congrArg List.length h0
+          simp only [segs, segS, segC, List.length_append, seg_length, List.length_nil] at this
+          exact hp (List.length_eq_zero_iff.1 (by omega))
+        obtain ⟨A', fl', rfl⟩ : ∃ A' fl', A = A' ++ [fl'] :=
+          ⟨A.dropLast, A.getLast hAne, (List.dropLast_append_getLast hAne).symm⟩
+        rw [hax, ← List.append_assoc, List.map_append, List.map_singleton] at hc
+        have hcx := (List.append_inj' hc rfl).2
+        have hfc : fl'.commit = true := by
+          rw [List.singleton_inj] at hcx; rw [← hx, ← hcx]; rfl
+        have hlen : (flat P).length ≤ A'.length := by
+          have := congrArg List.length (List.append_inj' hc rfl).1; simp at this; omega
+        have hq : (fl'.seq, fl'.commit) ∈
+            (((A' ++ [fl']).drop (flat P).length).map fun f => (f.seq, f.commit)).getLast? := by
+          rw [List.drop_append_of_le_length hlen, List.map_append, List.map_singleton, List.getLast?_concat]
+          rfl
+        have h1 := (hTc f hf).2 _ hq hfc
+        have h2 := hT f hf
+        have h3 := hseq f (by rw [he]; exact List.mem_append_right _ (List.mem_of_mem_take hf))
+        simp [Durability.lastSeq] at h2
+        omega
       left
       intro x hx
-      rw [hX0, List.nil_append] at hx
+      rcases List.mem_append.1 hx with hx | hx
+      · exact hXc x hx
       obtain ⟨f, hf, rfl⟩ := List.mem_map.1 hx
       exact (hTc f hf).1
 

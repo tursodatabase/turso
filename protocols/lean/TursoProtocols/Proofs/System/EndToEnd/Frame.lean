@@ -90,7 +90,15 @@ theorem seqs_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') :
   | nil => rfl
   | cons hf _ ih => simp only [List.map_cons, hf.seq, ih]
 
-theorem stale_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') {g : Nat} {X : List Nat} :
+theorem sc_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') :
+    w'.map (fun f => (f.seq, f.commit)) = w.map (fun f => (f.seq, f.commit)) := by
+  induction h with
+  | nil => rfl
+  | @cons a b _ _ hf _ ih =>
+    have hc : b.commit = a.commit := by rw [hf.1]
+    simp only [List.map_cons, hf.seq, hc, ih]
+
+theorem stale_sameF {w w' : List Frame} (h : List.Forall₂ SameF w w') {g : Nat} {X : List (Nat × Bool)} :
     (∀ f ∈ w, Stale g X f) → ∀ f ∈ w', Stale g X f := by
   induction h with
   | nil => simp
@@ -112,9 +120,9 @@ theorem Norm.congr {s s' : Sys} {B g P X W} (h : Norm s B g P X W)
   have e2 : (A ++ J).drop A.length = J := by simp
   rw [e1] at h1
   rw [e2] at h2
-  have e3 : ((s'.wal.take A.length).drop (flat P).length).map (·.seq) =
-      (A.drop (flat P).length).map (·.seq) := by
-    rw [List.map_drop, List.map_drop, seqs_sameF h1]
+  have e3 : ((s'.wal.take A.length).drop (flat P).length).map (fun f => (f.seq, f.commit)) =
+      (A.drop (flat P).length).map (fun f => (f.seq, f.commit)) := by
+    rw [List.map_drop, List.map_drop, sc_sameF h1]
   refine ⟨_, _, (List.take_append_drop _ _).symm, (cnt_sameF h1).trans hc, linked_sameF h1 hk,
     seq_sameF h1 (p := fun _ q => g < q) hA, ?_, hwr.trans hwt⟩
   rw [e3]

@@ -387,8 +387,8 @@ def effect (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCore) (e : Effec
 the WAL position of the connection goes back to the committed max frame. Then
 `end_write_tx` releases the write lock. The frames that the transaction wrote
 stay in the WAL above the committed max frame, and `rollback_cache` drops them
-from the frame cache. The model has no checksums and no WAL header, so the
-checksum and the generation of the position are 0. `msg` is the label. -/
+from the frame cache. The model has no checksums, so the checksum of the
+position is 0. The generation of the position is `gen`. `msg` is the label. -/
 leaf rollbackTx (rust := "core/storage/pager.rs:3940-3966 rollback_tx" "core/storage/wal.rs:4539-4596 rollback"
     "core/storage/wal.rs:4590 rollback_cache")
     (s : Sys) (i : Nat) (msg : String) : Label × Sys :=

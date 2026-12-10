@@ -314,18 +314,20 @@ def allDur (s : Sys) : Prop := ∀ f ∈ s.wal, f.st = .durable
 
 /-- The frame `f` is after the frames of this generation in the WAL: a frame
 of an earlier WAL generation (sequence number up to `g`), or a frame that a
-rolled-back transaction of this generation left. Such a frame is not a commit
-frame, and its sequence number is below each number in `X`. -/
-def Stale (g : Nat) (X : List Nat) (f : Frame) : Prop :=
-  f.seq ≤ g ∨ (f.commit = false ∧ ∀ q ∈ X, f.seq < q)
+rolled-back transaction or savepoint of this generation left. Such a frame is
+not a commit frame. `X` holds the pairs (sequence number, commit flag) of the
+frames of `X` in `A`. When the last of them is a commit frame, the sequence
+number of `f` is below its sequence number, so `f` does not link after it. -/
+def Stale (g : Nat) (X : List (Nat × Bool)) (f : Frame) : Prop :=
+  f.seq ≤ g ∨ (f.commit = false ∧ ∀ q ∈ X.getLast?, q.2 = true → f.seq < q.1)
 
 /-- The WAL holds frames `A` of this generation (sequence numbers above `g`)
 with the frames of `P` and then `X`, linked, and then frames `J` that are
-`Stale`: they are older than the frames of `X` in `A`.
+`Stale`: they do not link after a commit frame at the end of `A`.
 `written` holds the ids of `B ++ P` and then `W`. -/
 def Norm (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (X : List Cnt) (W : List Nat) : Prop :=
   ∃ A J, s.wal = A ++ J ∧ A.map cnt = flat P ++ X ∧ linked 0 A ∧ (∀ f ∈ A, g < f.seq) ∧
-    (∀ f ∈ J, Stale g ((A.drop (flat P).length).map (·.seq)) f) ∧ s.written = ids (B ++ P) ++ W
+    (∀ f ∈ J, Stale g ((A.drop (flat P).length).map fun f => (f.seq, f.commit)) f) ∧ s.written = ids (B ++ P) ++ W
 
 /-- `Norm` while no WAL fsync failed. -/
 def NormIf (s : Sys) (B : List Tx) (g : Nat) (P : List Tx) (X : List Cnt) (W : List Nat) : Prop :=
