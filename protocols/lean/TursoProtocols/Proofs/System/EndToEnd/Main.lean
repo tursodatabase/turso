@@ -37,7 +37,7 @@ took it with the mark `mf`. -/
 theorem crs_held {u : Bool} {s : CkSh} {mf nb : U64} {res} {k : CkSh}
     (hk : CkLoops.CrsPost u s mf nb res k) (n : Nat) (hn1 : 1 ≤ n) (hn : k.slotR.getD n 0 ≠ 0) :
     s.slotR.getD n 0 ≠ 0 ∨ (u = true ∧ (k.marks.getD n wal_read.READMARK_NOT_USED).val = mf.val) := by
-  have h8 := hk.2.2.2.2.2.2.2
+  have h8 := hk.2.2.2.2.2.2.2.1
   rcases res with _ | _ | i
   · dsimp only at h8; rw [h8] at hn; exact .inl hn
   · obtain ⟨-, -, -, hsr, -⟩ := h8
@@ -143,12 +143,12 @@ theorem G_rbegin {sc z} {s : Sys} {B g P} (hG : G sc z s B g P) (r : Nat) (hr : 
         (by rw [hk.2.2.2.2.2.1]; exact hG.rd.w)
     rcases res with _ | _ | i
     · simp only [Result.match.ok]
-      have hsr : k.slotR = s.slotR := hk.2.2.2.2.2.2.2
+      have hsr : k.slotR = s.slotR := hk.2.2.2.2.2.2.2.1
       have hR : k.slotR.length = s.slotR.length := by rw [hsr]
       exact G_crs hG hk hu' hR _ (by
         rw [hsr]; exact h'.swap hr hid _ (fun _ _ => rfl) (fun _ => trivial))
     · simp only [Result.match.ok]
-      obtain ⟨-, hcl, hsw, hsr, hut⟩ := hk.2.2.2.2.2.2.2
+      obtain ⟨-, hcl, hsw, hsr, hut⟩ := hk.2.2.2.2.2.2.2.1
       have hR : k.slotR.length = s.slotR.length := by
         rw [hsr]; exact List.length_modify _ _ _
       exact G_crs hG hk hu' hR _ (by
@@ -157,7 +157,7 @@ theorem G_rbegin {sc z} {s : Sys} {B g P} (hG : G sc z s B g P) (r : Nat) (hr : 
           (by rw [hk.2.2.2.2.2.1]; exact hsw) (fun _ => by rw [hk.2.2.2.1]; exact hcl)
           (fun _ => (huu hut).2) (fun h => absurd rfl h) (fun _ _ _ _ => rfl))
     · simp only [Result.match.ok]
-      obtain ⟨hi1, hi5, hsw, hsr, -⟩ := hk.2.2.2.2.2.2.2
+      obtain ⟨hi1, hi5, hsw, hsr, -⟩ := hk.2.2.2.2.2.2.2.1
       have hR : k.slotR.length = s.slotR.length := by
         rw [hsr]; exact List.length_modify _ _ _
       exact G_crs hG hk hu' hR _ (by

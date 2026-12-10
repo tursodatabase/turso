@@ -138,14 +138,14 @@ theorem rbegin_rdr {sc z} {s : Sys} {B g P} (hG : G sc z s B g P) {r' r k m sn m
       split at h
       · cases h
       · exact .inl h
-    · obtain ⟨-, -, -, -, hut⟩ := hk.2.2.2.2.2.2.2
+    · obtain ⟨-, -, -, -, hut⟩ := hk.2.2.2.2.2.2.2.1
       simp only [Result.match.ok, rdr_updRdr] at h
       split at h
       · rename_i hc
         obtain ⟨rfl, rfl, rfl⟩ := RSt.active.inj h
         exact .inr ⟨⟨_, _, _, hc.1 ▸ hld⟩, hmf hut, fun h0 => absurd rfl h0⟩
       · exact .inl h
-    · obtain ⟨-, -, -, -, hle, -, hut⟩ := hk.2.2.2.2.2.2.2
+    · obtain ⟨-, -, -, -, hle, -, hut⟩ := hk.2.2.2.2.2.2.2.1
       have hv : (u64 mf0).val = mf0 := by rw [hmf hut, u64_val_self]
       simp only [Result.match.ok, rdr_updRdr] at h
       split at h
