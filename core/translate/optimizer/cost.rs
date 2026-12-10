@@ -266,10 +266,15 @@ pub(crate) fn is_unique_point_lookup(
 ) -> bool {
     // Only plain `=` equalities count. An `IS` equality matches NULL keys, and
     // a UNIQUE index can store many NULL keys, so a key with an `IS` component
-    // can return many rows.
+    // can return many rows. An IN seeks once for each value, so it can also
+    // return many rows.
     let eq_count = usable_constraint_refs
         .iter()
-        .take_while(|cref| cref.eq.as_ref().is_some_and(|eq| !eq.null_matching))
+        .take_while(|cref| {
+            cref.eq
+                .as_ref()
+                .is_some_and(|eq| !eq.null_matching && eq.in_values.is_none())
+        })
         .count();
     index_info.unique && eq_count >= index_info.column_count
 }
@@ -520,7 +525,12 @@ fn estimate_rows_from_analyze_stats(
     let idx_stats = table_stats.index_stat(&index.name)?;
 
     if eq_prefix_len <= idx_stats.avg_rows_per_distinct_prefix.len() {
-        Some(idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64)
+        // The average is for one key. An IN column gives one key for each
+        // IN value.
+        Some(
+            idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64
+                * in_seeks_per_search(constraint_refs),
+        )
     } else {
         // Stats exist for this index but don't cover the equality prefix length.
         // Return None to fall through to selectivity-based estimation.
@@ -621,6 +631,13 @@ pub(super) fn estimate_seek_cost(
         analyze_ctx,
     );
 
+    // An IN column makes one seek for each IN value. `rows_per_seek` counts
+    // the rows of all of these seeks. The IN values of one search have the
+    // same key before the IN column, so their seeks read the pages that the
+    // first seek read. These pages are in the cache, and a seek after the
+    // first one costs only the comparisons of a binary search in each page.
+    let in_seeks = in_seeks_per_search(usable_constraint_refs);
+    let comparisons_per_seek = tree_depth * index_info.rows_per_leaf_page.max(2.0).log2();
     let base_cost = estimate_index_cost(
         base_row_count,
         tree_depth,
@@ -628,6 +645,8 @@ pub(super) fn estimate_seek_cost(
         input_cardinality, // num_seeks = outer cardinality
         rows_per_seek,
         params,
+    ) + Cost(
+        input_cardinality * (in_seeks - 1.0) * comparisons_per_seek * params.cpu_cost_per_seek,
     );
 
     let is_full_scan = usable_constraint_refs.is_empty();
@@ -640,6 +659,17 @@ pub(super) fn estimate_seek_cost(
     } else {
         base_cost
     }
+}
+
+/// The number of index seeks that one search makes: the product of the
+/// estimated value counts of the IN columns of the key, or 1 when the key has
+/// no IN column.
+fn in_seeks_per_search(usable_constraint_refs: &[RangeConstraintRef]) -> f64 {
+    usable_constraint_refs
+        .iter()
+        .filter_map(|cref| cref.eq.as_ref()?.in_values)
+        .map(|values| values.max(1.0))
+        .product()
 }
 
 #[cfg(test)]
