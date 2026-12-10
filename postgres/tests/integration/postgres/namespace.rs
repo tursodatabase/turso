@@ -205,6 +205,12 @@ fn objects_of_a_namespace_survive_reopening_and_renaming(db: TempDatabase) {
         1
     );
     conn.execute("ALTER TABLE app.t RENAME TO u").unwrap();
+    // The trigger body names the table by its bare name. The rename must
+    // change it in the stored row, which a reopen reads.
+    drop(conn);
+    drop(db);
+    let db = reopen(&path);
+    let conn = db.connect_limbo();
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM app.u"), 2);
     conn.execute("INSERT INTO app.u VALUES(2, 'b')").unwrap();
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM app.u"), 4);
