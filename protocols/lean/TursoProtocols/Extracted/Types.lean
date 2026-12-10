@@ -925,4 +925,28 @@ structure wal_recovery.RecoveryCore where
   header_valid : Bool
   scan : wal_recovery.FrameScan
 
+/-- [turso_protocols::wal_rollback::WalPos]
+    Source: 'protocols/src/wal_rollback.rs', lines 19:0-23:1
+    Visibility: public -/
+structure wal_rollback.WalPos where
+  frame : Std.U64
+  checksum : (Std.U32 × Std.U32)
+  checkpoint_seq : Std.U32
+
+/-- [turso_protocols::wal_rollback::RollbackPlan]
+    Source: 'protocols/src/wal_rollback.rs', lines 28:0-36:1
+    Visibility: public -/
+structure wal_rollback.RollbackPlan where
+  max_frame : Std.U64
+  checksum : (Std.U32 × Std.U32)
+  reset_states : Bool
+
+/-- [turso_protocols::wal_rollback::Impossible]
+    Source: 'protocols/src/wal_rollback.rs', lines 40:0-48:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_rollback.Impossible where
+| StaleGeneration : wal_rollback.Impossible
+| BehindCommitted : wal_rollback.Impossible
+
 end turso_protocols

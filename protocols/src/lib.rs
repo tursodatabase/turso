@@ -18,3 +18,4 @@ pub mod wal_checkpoint;
 pub mod wal_commit;
 pub mod wal_read;
 pub mod wal_recovery;
+pub mod wal_rollback;

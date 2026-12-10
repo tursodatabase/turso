@@ -11724,4 +11724,180 @@ def wal_recovery.RecoveryCore.finalize
        frames_read := i
      }, { self with phase := wal_recovery.Phase.Done })
 
+/-- [turso_protocols::wal_rollback::{impl core::clone::Clone for turso_protocols::wal_rollback::WalPos}::clone]:
+    Source: 'protocols/src/wal_rollback.rs', lines 17:9-17:14
+    Visibility: public -/
+def wal_rollback.WalPos.Insts.CoreCloneClone.clone
+  (self : wal_rollback.WalPos) : Result wal_rollback.WalPos := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::clone::Clone for turso_protocols::wal_rollback::WalPos}]
+    Source: 'protocols/src/wal_rollback.rs', lines 17:9-17:14 -/
+@[reducible]
+def wal_rollback.WalPos.Insts.CoreCloneClone : core.clone.Clone
+  wal_rollback.WalPos := {
+  clone := wal_rollback.WalPos.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::marker::Copy for turso_protocols::wal_rollback::WalPos}]
+    Source: 'protocols/src/wal_rollback.rs', lines 17:16-17:20 -/
+@[reducible]
+def wal_rollback.WalPos.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_rollback.WalPos := {
+  cloneInst := wal_rollback.WalPos.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_rollback::{impl core::clone::Clone for turso_protocols::wal_rollback::RollbackPlan}::clone]:
+    Source: 'protocols/src/wal_rollback.rs', lines 26:9-26:14
+    Visibility: public -/
+def wal_rollback.RollbackPlan.Insts.CoreCloneClone.clone
+  (self : wal_rollback.RollbackPlan) : Result wal_rollback.RollbackPlan := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::clone::Clone for turso_protocols::wal_rollback::RollbackPlan}]
+    Source: 'protocols/src/wal_rollback.rs', lines 26:9-26:14 -/
+@[reducible]
+def wal_rollback.RollbackPlan.Insts.CoreCloneClone : core.clone.Clone
+  wal_rollback.RollbackPlan := {
+  clone := wal_rollback.RollbackPlan.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::marker::Copy for turso_protocols::wal_rollback::RollbackPlan}]
+    Source: 'protocols/src/wal_rollback.rs', lines 26:16-26:20 -/
+@[reducible]
+def wal_rollback.RollbackPlan.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_rollback.RollbackPlan := {
+  cloneInst := wal_rollback.RollbackPlan.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_rollback::{impl core::fmt::Debug for turso_protocols::wal_rollback::Impossible}::fmt]:
+    Source: 'protocols/src/wal_rollback.rs', lines 39:9-39:14
+    Visibility: public -/
+def wal_rollback.Impossible.Insts.CoreFmtDebug.fmt
+  (self : wal_rollback.Impossible) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_rollback.Impossible.StaleGeneration =>
+    core.fmt.Formatter.write_str f (toStr "StaleGeneration")
+  | wal_rollback.Impossible.BehindCommitted =>
+    core.fmt.Formatter.write_str f (toStr "BehindCommitted")
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::fmt::Debug for turso_protocols::wal_rollback::Impossible}]
+    Source: 'protocols/src/wal_rollback.rs', lines 39:9-39:14 -/
+@[reducible]
+def wal_rollback.Impossible.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_rollback.Impossible := {
+  fmt := wal_rollback.Impossible.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_rollback::{impl core::clone::Clone for turso_protocols::wal_rollback::Impossible}::clone]:
+    Source: 'protocols/src/wal_rollback.rs', lines 39:16-39:21
+    Visibility: public -/
+def wal_rollback.Impossible.Insts.CoreCloneClone.clone
+  (self : wal_rollback.Impossible) : Result wal_rollback.Impossible := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::clone::Clone for turso_protocols::wal_rollback::Impossible}]
+    Source: 'protocols/src/wal_rollback.rs', lines 39:16-39:21 -/
+@[reducible]
+def wal_rollback.Impossible.Insts.CoreCloneClone : core.clone.Clone
+  wal_rollback.Impossible := {
+  clone := wal_rollback.Impossible.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::marker::Copy for turso_protocols::wal_rollback::Impossible}]
+    Source: 'protocols/src/wal_rollback.rs', lines 39:23-39:27 -/
+@[reducible]
+def wal_rollback.Impossible.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_rollback.Impossible := {
+  cloneInst := wal_rollback.Impossible.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_rollback::{impl core::cmp::PartialEq<turso_protocols::wal_rollback::Impossible> for turso_protocols::wal_rollback::Impossible}::eq]:
+    Source: 'protocols/src/wal_rollback.rs', lines 39:29-39:38
+    Visibility: public -/
+def wal_rollback.Impossible.Insts.CoreCmpPartialEqImpossible.eq
+  (self : wal_rollback.Impossible) (other : wal_rollback.Impossible) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::cmp::PartialEq<turso_protocols::wal_rollback::Impossible> for turso_protocols::wal_rollback::Impossible}]
+    Source: 'protocols/src/wal_rollback.rs', lines 39:29-39:38 -/
+@[reducible]
+def wal_rollback.Impossible.Insts.CoreCmpPartialEqImpossible :
+  core.cmp.PartialEq wal_rollback.Impossible wal_rollback.Impossible := {
+  eq := wal_rollback.Impossible.Insts.CoreCmpPartialEqImpossible.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::marker::StructuralPartialEq for turso_protocols::wal_rollback::Impossible}]
+    Source: 'protocols/src/wal_rollback.rs', lines 39:29-39:38 -/
+@[reducible]
+def wal_rollback.Impossible.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_rollback.Impossible := {
+}
+
+/-- Trait implementation: [turso_protocols::wal_rollback::{impl core::cmp::Eq for turso_protocols::wal_rollback::Impossible}]
+    Source: 'protocols/src/wal_rollback.rs', lines 39:40-39:42 -/
+@[reducible]
+impl_def wal_rollback.Impossible.Insts.CoreCmpEq : core.cmp.Eq
+  wal_rollback.Impossible := {
+  partialEqInst := wal_rollback.Impossible.Insts.CoreCmpPartialEqImpossible
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    wal_rollback.Impossible.Insts.CoreCmpEq
+}
+
+/-- [turso_protocols::wal_rollback::plan]:
+    Source: 'protocols/src/wal_rollback.rs', lines 53:0-74:1
+    Visibility: public -/
+def wal_rollback.plan
+  (committed : wal_rollback.WalPos) (savepoint : Option wal_rollback.WalPos) :
+  Result (core.result.Result wal_rollback.RollbackPlan wal_rollback.Impossible)
+  := do
+  match savepoint with
+  | none =>
+    ok (core.result.Result.Ok
+      {
+        max_frame := committed.frame,
+        checksum := committed.checksum,
+        reset_states := true
+      })
+  | some sp =>
+    if sp.checkpoint_seq != committed.checkpoint_seq
+    then ok (core.result.Result.Err wal_rollback.Impossible.StaleGeneration)
+    else
+      if sp.frame < committed.frame
+      then ok (core.result.Result.Err wal_rollback.Impossible.BehindCommitted)
+      else
+        ok (core.result.Result.Ok
+          {
+            max_frame := sp.frame,
+            checksum := sp.checksum,
+            reset_states := false
+          })
+
+/-- [turso_protocols::wal_rollback::must_discard_on_rollback]:
+    Source: 'protocols/src/wal_rollback.rs', lines 80:0-94:1
+    Visibility: public -/
+def wal_rollback.must_discard_on_rollback
+  (dirty_or_locked : Bool) (loaded : Bool) (pinned : Bool)
+  (wal_frame : Option Std.U64) (committed_max_frame : Std.U64) :
+  Result Bool
+  := do
+  if dirty_or_locked
+  then ok true
+  else
+    if loaded
+    then
+      if pinned
+      then ok true
+      else
+        match wal_frame with
+        | none => ok false
+        | some frame => ok (frame > committed_max_frame)
+    else ok true
+
 end turso_protocols

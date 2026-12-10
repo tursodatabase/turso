@@ -1225,14 +1225,15 @@ impl Page {
     pub fn must_discard_on_rollback(&self, committed_max_frame: u64) -> bool {
         let inner = self.get();
         let flags = inner.flags.load(Ordering::Acquire);
-        if flags & (PAGE_DIRTY | PAGE_LOCKED) != 0 || flags & PAGE_LOADED == 0 {
-            return true;
-        }
-        if inner.pin_count.load(Ordering::Acquire) > 0 {
-            return true;
-        }
+        let pinned = inner.pin_count.load(Ordering::Acquire) > 0;
         let tag = inner.wal_tag.load(Ordering::Acquire);
-        Self::wal_tag_holds_frame(tag) && unpack_tag_pair(tag).0 > committed_max_frame
+        turso_protocols::wal_rollback::must_discard_on_rollback(
+            flags & (PAGE_DIRTY | PAGE_LOCKED) != 0,
+            flags & PAGE_LOADED != 0,
+            pinned,
+            Self::wal_tag_holds_frame(tag).then(|| unpack_tag_pair(tag).0),
+            committed_max_frame,
+        )
     }
 
     /// Returns true if the page is not dirty and has a WAL tag of a frame after
