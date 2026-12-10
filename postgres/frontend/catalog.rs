@@ -34,7 +34,7 @@ use turso_core::{
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace};
+use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace, PgRewrite};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
@@ -1367,11 +1367,12 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_description,
-            // pg_enum, pg_init_privs and pg_namespace.
+            // pg_enum, pg_init_privs, pg_namespace and pg_rewrite.
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
             (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
+            (PgRewrite::OID as i64, PgRewrite::NAME, RelationKind::Table, false),
         ];
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
@@ -1400,7 +1401,6 @@ builtin_catalogs! {
     (12018, "pg_policies", PgPoliciesTable, View, false),
     (3256, "pg_policy", PgPolicyTable, Table, false),
     (1255, "pg_proc", PgProcTable, Table, false),
-    (PG_REWRITE_OID, "pg_rewrite", PgRewriteTable, Table, false),
     (12000, "pg_roles", PgRolesTable, View, false),
     (2224, "pg_sequence", PgSequenceTable, Table, false),
     (12048, "pg_sequences", PgSequencesTable, View, false),
@@ -1425,6 +1425,7 @@ pub(crate) fn builtin_catalog_columns(
             PgEnum::NAME => PgEnum::CREATE_SQL,
             PgInitPrivs::NAME => PgInitPrivs::CREATE_SQL,
             PgNamespace::NAME => PgNamespace::CREATE_SQL,
+            PgRewrite::NAME => PgRewrite::CREATE_SQL,
             "pg_class" => PgClassTable::SCHEMA,
             _ => panic!("a registered catalog has a schema: {name}"),
         };
@@ -4774,38 +4775,7 @@ pub(crate) fn relation_dependents(
 }
 
 /// Fixed PostgreSQL OID of pg_rewrite, which has the rewrite rules of views.
-const PG_REWRITE_OID: i64 = 2618;
-
-#[derive(Debug)]
-struct PgRewriteTable;
-
-impl SnapshotRows for PgRewriteTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_rewrite (oid INTEGER, rulename name, ev_class INTEGER, ev_type \"char\", ev_enabled \"char\", is_instead BOOLEAN, ev_qual TEXT, ev_action TEXT, tableoid INTEGER HIDDEN) STRICT";
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 10;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        // FIXME(pg-rewrite): PostgreSQL's _RETURN is an enabled INSTEAD
-        // SELECT rule with no qualification (<>). The action is SQL here;
-        // a PostgreSQL query-tree representation would replace it.
-        view_rules(&conn.current_schema())
-            .into_iter()
-            .map(|rule| {
-                vec![
-                    Value::from_i64(rule.oid),
-                    Value::build_text("_RETURN"),
-                    Value::from_i64(rule.view_oid),
-                    Value::build_text("1"),
-                    Value::build_text("O"),
-                    Value::from_i64(1),
-                    Value::build_text("<>"),
-                    Value::build_text(rule.view.select_stmt.to_string()),
-                ]
-            })
-            .collect()
-    }
-}
+const PG_REWRITE_OID: i64 = PgRewrite::OID as i64;
 
 /// The `_RETURN` rule of a view, also described by pg_depend.
 struct ViewRule<'a> {
@@ -4815,7 +4785,8 @@ struct ViewRule<'a> {
     view: &'a turso_core::schema::View,
 }
 
-/// The rules of the views that have a class row, ordered by oid.
+/// The rules of the views that have a class row, ordered by oid. The oid
+/// of a rule is the oid of its row in pg_rewrite.
 fn view_rules(schema: &Schema) -> Vec<ViewRule<'_>> {
     let mut rules: Vec<ViewRule> = schema
         .namespace_ids()
@@ -4823,7 +4794,7 @@ fn view_rules(schema: &Schema) -> Vec<ViewRule<'_>> {
             schema.views(namespace).filter_map(move |(name, view)| {
                 let view_oid = stored_relation_oid(schema, namespace, name)?;
                 Some(ViewRule {
-                    oid: view_oid + VIEW_RULE_OID_OFFSET,
+                    oid: crate::rules::view_rule_oid(schema, view_oid)?,
                     view_oid,
                     namespace,
                     view,
@@ -4834,10 +4805,6 @@ fn view_rules(schema: &Schema) -> Vec<ViewRule<'_>> {
     rules.sort_by_key(|rule| rule.oid);
     rules
 }
-
-/// What is added to the oid of a view to make the oid of its `_RETURN` rule.
-/// The oids of relations stay below `CONSTRAINT_OID_START`.
-const VIEW_RULE_OID_OFFSET: i64 = 3 << 30;
 
 fn catalog_column_numbers(text: Option<&str>) -> Vec<i64> {
     match text {
@@ -6733,7 +6700,6 @@ mod tests {
             "pg_trigger",
             "pg_statistic_ext",
             "pg_inherits",
-            "pg_rewrite",
             "pg_foreign_table",
             "pg_partitioned_table",
             "pg_collation",

@@ -112,11 +112,12 @@ fn functions_are_stored_in_the_database_file() {
         query(&conn, "SELECT oid FROM pg_proc WHERE proname = 'label'"),
         oid
     );
-    // The oid of a function is not given to a relation made later.
+    // The oid of a function is not given to a relation made later. The
+    // view took 16388 and the _RETURN rule of the view 16389.
     conn.execute("CREATE TABLE u (id int)").unwrap();
     assert_eq!(
         query(&conn, "SELECT oid FROM pg_class WHERE relname = 'u'"),
-        [[Value::from_i64(16389)]]
+        [[Value::from_i64(16390)]]
     );
 }
 

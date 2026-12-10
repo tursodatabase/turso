@@ -118,6 +118,14 @@ Catalog indexes are not implemented, so built-in catalogs report
 privileges that `initdb` granted on its relations, functions and schemas. The
 rows come from the running binary, as the built-in rows of `pg_description` do.
 No statement writes the catalog.
+`pg_rewrite` is a stored table with the `_RETURN` rule of each view.
+`CREATE VIEW` stores the rule with the next oid of the database, and the rule
+keeps that oid until the view is dropped. `ev_action` holds a form that only
+tursopg reads and that names the view, not the query tree of PostgreSQL, and
+`pg_get_expr` refuses it as PostgreSQL does. The SQL of a view is not in the
+catalog: `pg_get_viewdef` and `pg_views` do not exist. A materialized view has no rule,
+where PostgreSQL gives it one. The rules of PostgreSQL's system views are not
+in the catalog.
 `pg_description` has the 3,675 built-in comments of PostgreSQL 18 and the
 comments that `COMMENT ON` stored. The built-in comments come from the running
 binary and are not stored in the database file, so a newer binary shows its own
@@ -140,9 +148,8 @@ for PUBLIC. These are catalog defaults; role management is not implemented.
 `pg_depend` has the rows of each view's `_RETURN` rule: the rule is part of
 the view, and depends on each table and view that the view reads, as whole
 relations and not column by column. The rule is in `pg_rewrite` and the
-view is in `pg_class` with `relhasrules` set. The rule action is SQL text,
-not a PostgreSQL query tree. DROP reads these rows to find the views that depend
-on what it drops.
+view is in `pg_class` with `relhasrules` set. DROP reads these rows to find
+the views that depend on what it drops.
 `pg_operator` has the rows of PostgreSQL 18, with PostgreSQL's oids, for the
 operators `=`, `<>`, `<`, `<=`, `>`, `>=`, `+`, `-`, `*`, `/`, `%`, `&`, `|`,
 `<<`, `>>`, `~`, `!~`, `~*`, `!~*` and `||` whose operand and result types are

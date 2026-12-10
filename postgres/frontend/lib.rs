@@ -30,6 +30,7 @@ mod procs;
 mod resolve;
 mod role_keywords;
 mod roles;
+mod rules;
 mod schema_init;
 mod schema_state;
 mod session;

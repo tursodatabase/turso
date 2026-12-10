@@ -1,8 +1,9 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
-//! relation catalog of [`crate::classes`], the roles of [`crate::roles`]
-//! with their memberships of [`crate::auth_members`], and the functions of
-//! [`crate::function_catalog`], each loaded from its own table.
+//! relation catalog of [`crate::classes`], the rules of the views of
+//! [`crate::rules`], the roles of [`crate::roles`] with their memberships of
+//! [`crate::auth_members`], and the functions of [`crate::function_catalog`],
+//! each loaded from its own table.
 
 use std::sync::Arc;
 
@@ -16,12 +17,14 @@ use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
 use crate::function_catalog::{self, FunctionCatalog};
 use crate::roles::{self, RoleCatalog};
+use crate::rules::{self, ViewRules};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemaState {
     pub(crate) classes: Arc<ClassCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
     pub(crate) functions: Arc<FunctionCatalog>,
+    pub(crate) rules: Arc<ViewRules>,
 }
 
 /// The frontend's schema state, or None when it is not loaded, as in a
@@ -39,15 +42,17 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
     ]
 }
 
-/// Loads the frontend's schema state. It reads four tables in order:
-/// classes, roles, memberships, functions. `reading` is the table being
-/// read now, None before the first one. When a table ends, its rows go into
-/// `classes`, `roles` or `functions`. The step stores the result only after the last table, because
-/// a statement must never see classes without their roles.
+/// Loads the frontend's schema state. It reads five tables in order:
+/// classes, rules, roles, memberships, functions. `reading` is the table
+/// being read now, None before the first one. When a table ends, its rows go
+/// into `classes`, `rules`, `roles` or `functions`. The step stores the
+/// result only after the last table, because a statement must never see
+/// classes without their roles.
 #[derive(Default)]
 struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
+    rules: ViewRules,
     roles: RoleCatalog,
     functions: FunctionCatalog,
 }
@@ -60,6 +65,8 @@ struct TableRows {
 #[derive(Clone, Copy)]
 enum Table {
     Classes,
+    /// `pg_rewrite`, for the rule of each view.
+    Rules,
     Roles,
     Memberships,
     Functions,
@@ -70,9 +77,10 @@ impl LoadStep for SchemaStateRows {
         let schema = load.schema();
         let next = match self.reading.as_ref().map(|reading| reading.table) {
             None => classes::schema_state_query(schema)?.map(|sql| (Table::Classes, sql)),
-            Some(Table::Classes) => {
-                roles::schema_state_query(schema).map(|sql| (Table::Roles, sql))
-            }
+            Some(Table::Classes) => rules::schema_state_query(schema)
+                .map(|sql| (Table::Rules, sql))
+                .or_else(|| roles::schema_state_query(schema).map(|sql| (Table::Roles, sql))),
+            Some(Table::Rules) => roles::schema_state_query(schema).map(|sql| (Table::Roles, sql)),
             Some(Table::Roles) => {
                 auth_members::schema_state_query(schema).map(|sql| (Table::Memberships, sql))
             }
@@ -109,6 +117,7 @@ impl LoadStep for SchemaStateRows {
             Table::Classes => {
                 self.classes = ClassCatalog::build(load.schema(), rows)?;
             }
+            Table::Rules => self.rules = ViewRules::from_rows(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,
@@ -119,8 +128,10 @@ impl LoadStep for SchemaStateRows {
 
 impl SchemaStateRows {
     fn store_schema_state(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
+        self.rules.check(&self.classes)?;
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
             classes: Arc::new(std::mem::take(&mut self.classes)),
+            rules: Arc::new(std::mem::take(&mut self.rules)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
             functions: Arc::new(std::mem::take(&mut self.functions)),
         }));

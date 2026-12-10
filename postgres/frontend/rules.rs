@@ -1,0 +1,297 @@
+//! The `_RETURN` rules of views: the rows of `pg_rewrite`.
+//!
+//! In PostgreSQL a view is a relation with an `INSTEAD SELECT` rule named
+//! `_RETURN`, and `pg_depend` says that the rule is part of the view and
+//! that it reads the relations of the query of the view.
+//!
+//! `pg_rewrite` is a catalog of [`crate::catalog_table`]. `CREATE VIEW`
+//! inserts the row of the rule with the next oid of the database, after the
+//! class row of the view, and a statement that drops a view deletes the
+//! row. So the rule keeps its oid while the view exists. The load of the
+//! schema state reads `oid` and `ev_class` of each row, and `pg_depend`
+//! names each rule by that oid.
+//!
+//! `ev_action` is of the type `pg_node_tree` in PostgreSQL: the query tree
+//! of the view, a form that only the server reads. The engine keeps the
+//! query of a view in the SQL of the view, and changes that SQL when a
+//! relation that the view reads gets a new name. So the stored form here
+//! only names the view: `{"view_query":<oid of the view>}`. As in
+//! PostgreSQL, a read of the column shows the stored value, and
+//! `pg_get_expr` refuses it, because it is a query and not an expression.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+use turso_core::schema::{RelationKind, Schema};
+use turso_core::{
+    CatalogApply, CmdContext, Insn, LimboError, Numeric, ProgramBuilder, Result, Value,
+};
+use turso_pg_catalog::{CatalogTable, PgRewrite};
+use turso_pg_parser::sqlstate::{
+    SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+};
+
+use crate::catalog_table::catalog;
+use crate::catalog_writer::CatalogWriter;
+use crate::classes::{read_back_integer, ClassCatalog};
+use crate::error::sqlstate_error;
+use crate::oids::FIRST_NORMAL_OBJECT_ID;
+use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
+
+const RULENAME_COLUMN: usize = 1;
+const EV_CLASS_COLUMN: usize = 2;
+const EV_TYPE_COLUMN: usize = 3;
+const EV_ENABLED_COLUMN: usize = 4;
+const IS_INSTEAD_COLUMN: usize = 5;
+const EV_QUAL_COLUMN: usize = 6;
+const EV_ACTION_COLUMN: usize = 7;
+
+/// The name of the rule of a view.
+const VIEW_RULE_NAME: &str = "_RETURN";
+
+/// The stored form of `ev_action`: the oid of the view whose query the rule
+/// holds.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredAction {
+    view_query: i64,
+}
+
+/// The rule of each view, from the rows of `pg_rewrite`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct ViewRules {
+    /// The oid of the rule of each view, by the oid of the view.
+    rule_by_view: BTreeMap<i64, i64>,
+}
+
+impl ViewRules {
+    /// The rules of `rows`, the rows that [`schema_state_query`] read.
+    /// Stored rows are input from disk, so an invalid row is corruption.
+    pub(crate) fn from_rows(rows: &[Vec<Value>]) -> Result<Self> {
+        let mut rules = Self::default();
+        for row in rows {
+            let (rule_oid, view_oid) = match row.as_slice() {
+                [Value::Numeric(Numeric::Integer(rule)), Value::Numeric(Numeric::Integer(view))]
+                    if *rule > 0 && *view > 0 =>
+                {
+                    (*rule, *view)
+                }
+                _ => {
+                    return Err(LimboError::Corrupt(format!(
+                        "{} has an invalid row: {row:?}",
+                        PgRewrite::NAME
+                    )))
+                }
+            };
+            if rules.rule_by_view.insert(view_oid, rule_oid).is_some() {
+                return Err(LimboError::Corrupt(format!(
+                    "{} has two rules for the relation {view_oid}",
+                    PgRewrite::NAME
+                )));
+            }
+        }
+        Ok(rules)
+    }
+
+    /// Checks that each rule is on a view of `classes` and that each view
+    /// that a statement created has a rule.
+    pub(crate) fn check(&self, classes: &ClassCatalog) -> Result<()> {
+        for view_oid in self.rule_by_view.keys() {
+            let is_view = classes
+                .get_by_oid(*view_oid)
+                .is_some_and(|class| class.relkind == RelationKind::View);
+            if !is_view {
+                return Err(LimboError::Corrupt(format!(
+                    "{} has a rule for the relation {view_oid}, which is not a view",
+                    PgRewrite::NAME
+                )));
+            }
+        }
+        let view_without_rule = classes.classes().find(|class| {
+            class.relkind == RelationKind::View
+                && class.oid >= FIRST_NORMAL_OBJECT_ID
+                && !self.rule_by_view.contains_key(&class.oid)
+        });
+        if let Some(view) = view_without_rule {
+            return Err(LimboError::Corrupt(format!(
+                "view \"{}\" has no row in {}",
+                view.relname,
+                PgRewrite::NAME
+            )));
+        }
+        Ok(())
+    }
+
+    /// The oid of the rule of the view with the oid `view_oid`.
+    pub(crate) fn rule_of(&self, view_oid: i64) -> Option<i64> {
+        self.rule_by_view.get(&view_oid).copied()
+    }
+}
+
+/// The query that reads the oid and the view of each row of the stored
+/// table of `pg_rewrite`, or None when the database has no such table.
+pub(crate) fn schema_state_query(schema: &Schema) -> Option<String> {
+    schema
+        .has_table(turso_core::NamespaceId::ROOT, PgRewrite::NAME)
+        .then(|| format!("SELECT oid, ev_class FROM {}", PgRewrite::NAME))
+}
+
+/// Whether `stored`, a value of a `pg_node_tree` column, is the stored form
+/// of `ev_action`.
+pub(crate) fn is_stored_action(stored: &str) -> bool {
+    serde_json::from_str::<StoredAction>(stored).is_ok()
+}
+
+/// The error of `pg_get_expr` for the value of `ev_action`, as PostgreSQL
+/// gives it.
+pub(crate) fn query_is_not_an_expression() -> LimboError {
+    sqlstate_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "input is a query, not an expression",
+        None,
+    )
+}
+
+/// Emits the insert of the `_RETURN` rule of a new view. `view_oid_reg`
+/// holds the oid of the view.
+pub(crate) fn emit_new_view_rule(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    view_oid_reg: usize,
+) -> Result<()> {
+    let writer = open_writer(program, ctx.schema)?;
+    let row = writer.alloc_row_with_oid(program, ctx)?;
+    program.emit_insn(Insn::Copy {
+        src_reg: view_oid_reg,
+        dst_reg: row.column(EV_CLASS_COLUMN),
+        extra_amount: 0,
+    });
+    // FIXME(pg-rewrite): PostgreSQL's _RETURN is an enabled INSTEAD SELECT
+    // rule with no qualification (<>), and ev_action is the query tree of
+    // the view (pg_node_tree), which a read of the column shows as text.
+    // Here ev_action only names the view, so a read shows that reference.
+    // A PostgreSQL query tree of the view would replace it. The SQL of a
+    // view is not in the catalog until pg_get_viewdef exists.
+    let texts = [
+        (RULENAME_COLUMN, VIEW_RULE_NAME),
+        // CMD_SELECT.
+        (EV_TYPE_COLUMN, "1"),
+        // RULE_FIRES_ON_ORIGIN.
+        (EV_ENABLED_COLUMN, "O"),
+        (EV_QUAL_COLUMN, "<>"),
+    ];
+    for (column, value) in texts {
+        program.emit_insn(Insn::String8 {
+            value: value.to_string(),
+            dest: row.column(column),
+        });
+    }
+    program.emit_int(1, row.column(IS_INSTEAD_COLUMN));
+    // The text is the JSON of a `StoredAction` with the oid of the view,
+    // which the statement only has in a register.
+    let action = row.column(EV_ACTION_COLUMN);
+    program.emit_insn(Insn::String8 {
+        value: "{\"view_query\":".to_string(),
+        dest: action,
+    });
+    program.emit_insn(Insn::Concat {
+        lhs: action,
+        rhs: view_oid_reg,
+        dest: action,
+    });
+    let end_reg = program.emit_string8_new_reg("}".to_string());
+    program.emit_insn(Insn::Concat {
+        lhs: action,
+        rhs: end_reg,
+        dest: action,
+    });
+    writer.insert(program, &row);
+    emit_catalog_apply(program, RuleCreated, vec![view_oid_reg, row.rowid]);
+    Ok(())
+}
+
+/// Emits the deletion of the `_RETURN` rule of the view with the oid
+/// `view_oid`.
+pub(crate) fn emit_drop_view_rule(
+    program: &mut ProgramBuilder,
+    schema: &Schema,
+    view_oid: i64,
+) -> Result<()> {
+    let rule_oid = view_rule_oid(schema, view_oid).ok_or_else(|| {
+        LimboError::Corrupt(format!(
+            "the view {view_oid} has no row in {}",
+            PgRewrite::NAME
+        ))
+    })?;
+    let writer = open_writer(program, schema)?;
+    let oid_reg = program.alloc_register();
+    program.emit_int(rule_oid, oid_reg);
+    let row = writer.seek_row(
+        program,
+        oid_reg,
+        format!("{} has no row for the rule {rule_oid}", PgRewrite::NAME),
+    );
+    writer.delete(program, &row);
+    emit_catalog_apply(program, RuleDropped { view_oid }, vec![]);
+    Ok(())
+}
+
+/// The oid of the rule of the view with the oid `view_oid`, None when the
+/// schema state is not loaded or the relation has no rule.
+pub(crate) fn view_rule_oid(schema: &Schema, view_oid: i64) -> Option<i64> {
+    schema_state(schema)?.rules.rule_of(view_oid)
+}
+
+/// Opens the stored table of `pg_rewrite` for writing.
+fn open_writer(program: &mut ProgramBuilder, schema: &Schema) -> Result<CatalogWriter> {
+    CatalogWriter::open(program, schema, catalog::<PgRewrite>())?.ok_or_else(|| {
+        sqlstate_error(
+            SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+            format!("the database has no {} table", PgRewrite::NAME),
+            None,
+        )
+    })
+}
+
+/// The rule that the statement created. The values are the oid of the view
+/// and the oid of the rule.
+#[derive(Debug)]
+struct RuleCreated;
+
+impl CatalogApply for RuleCreated {
+    fn apply(&self, schema: &mut Schema, values: &[Value]) -> Result<()> {
+        let [view_oid, rule_oid] = values else {
+            return Err(LimboError::InternalError(
+                "a created rule carries the oid of its view and its own oid".to_string(),
+            ));
+        };
+        let (view_oid, rule_oid) = (read_back_integer(view_oid)?, read_back_integer(rule_oid)?);
+        change_schema_state(schema, |state| {
+            let rules = std::sync::Arc::make_mut(&mut state.rules);
+            assert!(
+                rules.rule_by_view.insert(view_oid, rule_oid).is_none(),
+                "the view {view_oid} already has a rule"
+            );
+            Ok(())
+        })
+    }
+}
+
+/// The rule of the view with the oid `view_oid`, which the statement
+/// dropped.
+#[derive(Debug)]
+struct RuleDropped {
+    view_oid: i64,
+}
+
+impl CatalogApply for RuleDropped {
+    fn apply(&self, schema: &mut Schema, _values: &[Value]) -> Result<()> {
+        change_schema_state(schema, |state| {
+            std::sync::Arc::make_mut(&mut state.rules)
+                .rule_by_view
+                .remove(&self.view_oid);
+            Ok(())
+        })
+    }
+}
+
