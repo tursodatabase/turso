@@ -1672,6 +1672,8 @@ pub struct SharedPagerState {
     /// Set when a pager builds page 1. After that, the page size does not change, also
     /// when the write of page 1 fails, as with BTS_PAGESIZE_FIXED in SQLite.
     page_size_fixed: AtomicBool,
+    /// The completion of the last write or fsync of page 1 of an empty database.
+    page_1_io: Mutex<Option<Completion>>,
 }
 
 impl SharedPagerState {
@@ -1714,6 +1716,7 @@ impl SharedPagerState {
             encryption_verifier,
             page_size: AtomicU32::new(page_size),
             page_size_fixed: AtomicBool::new(false),
+            page_1_io: Mutex::new(None),
         })
     }
 
@@ -5903,6 +5906,12 @@ impl Pager {
             AllocatePage1State::Start => {
                 turso_assert!(!self.db_initialized());
                 tracing::trace!("allocate_page1(Start)");
+                // Wait for a write of page 1 by another pager, so that the shared state
+                // keeps the only write of page 1 that can be pending.
+                let pending = self.shared.page_1_io.lock().clone();
+                if let Some(c) = pending.filter(|c| !c.finished()) {
+                    io_yield_one!(c);
+                }
                 self.reset_page_size_in_encryption_ctx(self.get_page_size_unchecked());
 
                 let IOResult::Done(mut default_header) = self.with_header(|header| *header)? else {
@@ -5959,6 +5968,7 @@ impl Pager {
 
                 // Pin page1 to prevent eviction while stored in state machine
                 page1.pin();
+                *self.shared.page_1_io.lock() = Some(c.clone());
                 *self.allocate_page1_state.write() = AllocatePage1State::Writing {
                     page: page1,
                     completion: c.clone(),
@@ -5993,6 +6003,7 @@ impl Pager {
                     .inspect_err(|_| {
                         *self.allocate_page1_state.write() = AllocatePage1State::Start;
                     })?;
+                    *self.shared.page_1_io.lock() = Some(c.clone());
                     *self.allocate_page1_state.write() = AllocatePage1State::Syncing {
                         page,
                         completion: c.clone(),
