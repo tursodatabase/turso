@@ -5123,12 +5123,15 @@ impl Schema {
             &Arc<BTreeTable>,
         ) -> Result<Option<ResolvedFkRef>>,
     ) -> Result<Vec<ResolvedFkRef>> {
-        let target = normalize_ident(self.ident_rules, table_name);
+        // The key borrows the name when the name is already in its key form.
+        let target = self.ident_rules.key(table_name);
         let parent_tbl = self
             .get_btree_table(namespace, &target)
             .ok_or_else(|| fk_mismatch_err("<unknown>", &target))?;
 
-        let mut out = Vec::try_with_capacity_ext(4)?; // arbitrary estimate
+        // Most tables have no foreign key that references them, so the list
+        // allocates only for the first one that the loop finds.
+        let mut out = Vec::try_with_capacity_ext(0)?;
         for (child_namespace, objects) in &self.namespaces {
             for t in objects.tables.values() {
                 let Some(child) = t.btree() else {
