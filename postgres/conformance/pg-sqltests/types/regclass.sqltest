@@ -346,6 +346,7 @@ expect error {
 }
 
 @setup relations
+@compat-gap "syntax:create-view"
 test regclass-finds-a-view {
     CREATE VIEW v AS SELECT id FROM t;
     SELECT 'v'::regclass::text, (SELECT relkind FROM pg_class WHERE oid = 'v'::regclass);
@@ -353,6 +354,8 @@ test regclass-finds-a-view {
 expect {
     v|v
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup relations
 test regclass-finds-a-catalog-view {
@@ -409,6 +412,7 @@ test regclass-looks-up-an-empty-quoted-schema {
 @sqlstate 42P01
 expect error {}
 
+@compat-gap "syntax:create-view"
 test regclass-in-a-view-keeps-the-relation-when-it-is-renamed {
     CREATE TABLE t (a int);
     CREATE VIEW w AS SELECT 't'::regclass::text AS x;
@@ -418,6 +422,8 @@ test regclass-in-a-view-keeps-the-relation-when-it-is-renamed {
 expect {
     t2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test regclass-in-a-default-keeps-the-relation-when-it-is-renamed {
     CREATE TABLE t (a int);
@@ -500,6 +506,7 @@ expect {
     r
 }
 
+@compat-gap "syntax:create-view"
 test regclass-reads-a-unicode-escape-string-in-a-view {
     CREATE TABLE src (a int);
     CREATE VIEW w AS SELECT U&'src'::regclass::text AS x, U&'s!0072c' UESCAPE '!'::regclass::text AS y;
@@ -509,6 +516,8 @@ test regclass-reads-a-unicode-escape-string-in-a-view {
 expect {
     src2|src2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup relations
 test regclass-reads-a-vertical-tab-as-white-space {

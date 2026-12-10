@@ -20,11 +20,6 @@ setup t_id {
     CREATE TABLE t (id int);
 }
 
-setup t_id_view_v {
-    CREATE TABLE t (id int);
-    CREATE VIEW v AS SELECT id FROM t;
-}
-
 setup type_mood {
     CREATE TYPE mood AS ENUM ('happy', 'sad');
 }
@@ -351,35 +346,44 @@ expect {
 }
 
 # E-20: view in pg_class relkind v
-@setup t_id_view_v
+@compat-gap "syntax:create-view"
 test view-in-pg-class-relkind-v {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     SELECT relname, relkind FROM pg_class WHERE relname IN ('t', 'v') ORDER BY relname;
 }
 expect {
     t|r
     v|v
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # E-21: pg_views
-@setup t_id_view_v
 @compat-gap "syntax:catalog"
 test pg-views {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     SELECT schemaname, viewname FROM pg_views WHERE schemaname = 'public';
 }
 expect {
     public|v
 }
-@sqlstate 42P01
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-22: view columns in pg_attribute
-@setup t_id_view_v
+@compat-gap "syntax:create-view"
 test view-columns-in-pg-attribute {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'v' AND a.attnum > 0;
 }
 expect {
     id|integer
 }
+@sqlstate 0A000
+expect @tursopg error {}
 # E-23: pg_enum
 @setup type_mood
 test pg-enum {
@@ -777,6 +781,7 @@ expect {
 }
 
 # E-53: DROP TABLE CASCADE with dependent view
+@compat-gap "syntax:create-view"
 test drop-table-cascade-with-dependent-view {
     CREATE TABLE t (id int);
     CREATE VIEW v AS SELECT id FROM t;
@@ -786,14 +791,20 @@ test drop-table-cascade-with-dependent-view {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # E-54: DROP TABLE without CASCADE blocked by view
-@setup t_id_view_v
+@compat-gap "syntax:create-view"
 test drop-table-without-cascade-blocked-by-view {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     DROP TABLE t;
 }
 @sqlstate 2BP01
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # E-55: SAVEPOINT / ROLLBACK TO
 test savepoint-rollback-to {

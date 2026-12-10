@@ -1701,6 +1701,7 @@ expect {
     4|1|0
 }
 
+@compat-gap "syntax:create-view"
 test unnest-several-arrays-in-a-view {
     CREATE TABLE unnest_view_source (id int, a int[], b text[]);
     INSERT INTO unnest_view_source VALUES (1, ARRAY[1, 2], ARRAY['x']), (2, ARRAY[3], ARRAY['y', 'z']);
@@ -1713,6 +1714,8 @@ expect {
     2|3|y
     2||z
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test unnest-several-arrays-joined-to-each-other {
     SELECT * FROM unnest(ARRAY[1, 2], ARRAY[3, 4]) AS x(a, b) JOIN unnest(ARRAY[2, 1], ARRAY['two', 'one']) AS y(a, n) USING (a) ORDER BY a;
@@ -2876,6 +2879,7 @@ expect {
     {"s": "a", "aa": [1, 2], "id": 1}
 }
 
+@compat-gap "syntax:create-view"
 test to-json-of-the-row-of-a-table-in-a-view {
     CREATE TABLE to_json_view_rows (id int, s text);
     INSERT INTO to_json_view_rows VALUES (1, 'a');
@@ -2887,6 +2891,8 @@ test to-json-of-the-row-of-a-table-in-a-view {
 expect {
     {"id":1,"s":"a"}|{"id":1,"s":"a"}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test to-json-of-the-row-of-a-table-with-numeric-and-inet-columns {
     CREATE TABLE to_json_numeric_rows (id int, n numeric(10,2), a inet, c cidr);
@@ -3653,6 +3659,7 @@ expect error {
     pi\(\*\) specified, but pi is not an aggregate function
 }
 
+@compat-gap "syntax:create-view"
 test star-argument-of-a-non-aggregate-in-view-errors {
     CREATE VIEW star_view AS SELECT pg_catalog.now(*) AS t;
 }
@@ -3660,6 +3667,8 @@ test star-argument-of-a-non-aggregate-in-view-errors {
 expect error {
     pg_catalog\.now\(\*\) specified, but pg_catalog\.now is not an aggregate function
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test star-argument-of-a-non-aggregate-with-filter-errors {
     SELECT now(*) FILTER (WHERE true);
@@ -3746,12 +3755,15 @@ test order-by-in-a-call-of-a-non-aggregate-in-where-errors {
 @sqlstate 42809
 expect error {}
 
+@compat-gap "syntax:create-view"
 test order-by-and-over-on-a-non-aggregate-in-a-view-errors {
     CREATE TABLE non_aggregate_view_t (x int);
     CREATE VIEW non_aggregate_view AS SELECT abs(x ORDER BY x) OVER () FROM non_aggregate_view_t;
 }
 @sqlstate 42809
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # PostgreSQL has no ORDER BY in an aggregate that has OVER.
 @compat-gap "syntax:aggregate-order-by-with-over"

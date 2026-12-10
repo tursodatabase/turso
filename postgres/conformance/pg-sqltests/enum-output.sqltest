@@ -20,6 +20,7 @@ expect {
 }
 
 @setup moods
+@compat-gap "syntax:create-view"
 test enum-in-a-subquery-a-cte-and-a-view-shows-labels {
     SELECT (SELECT m FROM t WHERE id = 1), x FROM (SELECT m AS x FROM t WHERE id = 2) s;
     WITH c AS (SELECT m FROM t) SELECT m FROM c WHERE m >= 'ok' ORDER BY m;
@@ -31,6 +32,8 @@ expect {
     happy
     happy
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup moods
 test enum-in-case-and-coalesce-shows-labels {

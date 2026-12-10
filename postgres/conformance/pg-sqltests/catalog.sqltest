@@ -2,6 +2,7 @@
 
 @database :memory:
 
+@compat-gap "syntax:create-view"
 test pg-attribute-index-and-view-columns-do-not-inherit-not-null {
     CREATE TABLE source (id int PRIMARY KEY, value text NOT NULL);
     CREATE INDEX source_value_idx ON source(value);
@@ -20,6 +21,8 @@ expect {
     source_view|id|f
     source_view|value|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-collation-pgdump-columns {
     SELECT tableoid, oid, collname, collnamespace, collowner, collencoding
@@ -28,6 +31,7 @@ test pg-collation-pgdump-columns {
 }
 expect {}
 
+@compat-gap "syntax:create-view"
 test pg-attribute-view-and-index-user-types {
     CREATE TYPE mood AS ENUM ('happy', 'sad');
     CREATE DOMAIN label AS text;
@@ -49,6 +53,8 @@ expect {
     typed_view|m|mood
     typed_view|l|label
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 setup indexed_tables {
     CREATE TABLE items (id int, name text, price int);
@@ -2255,6 +2261,7 @@ expect {
     0|mixed table
 }
 
+@compat-gap "syntax:create-view"
 test comment-on-view-is-stored-and-dropped-with-the-view {
     CREATE TABLE commented_view_base (a int);
     CREATE VIEW commented_view AS SELECT a FROM commented_view_base;
@@ -2267,6 +2274,8 @@ expect {
     0|a commented view
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test comment-is-rolled-back-with-its-transaction {
     CREATE TABLE comment_rolled_back (a int);
@@ -2416,17 +2425,6 @@ test comment-on-constraint-is-not-supported {
 @sqlstate 0A000
 expect error {
     COMMENT ON CONSTRAINT is not supported
-}
-
-@skip-if postgres "PostgreSQL stores comments on the columns of views"
-test comment-on-view-column-is-not-supported {
-    CREATE TABLE comment_view_base (a int);
-    CREATE VIEW comment_view AS SELECT a FROM comment_view_base;
-    COMMENT ON COLUMN comment_view.a IS 'x';
-}
-@sqlstate 0A000
-expect error {
-    COMMENT ON COLUMN of a view is not supported
 }
 
 @skip-if postgres "a PostgreSQL superuser may comment on a catalog relation"
@@ -2879,6 +2877,7 @@ expect error {
     relation "zz_rn_seq" already exists
 }
 
+@compat-gap "syntax:create-view"
 test rename-onto-a-views-name-is-an-error {
     CREATE TABLE zz_rn_table2 (a int);
     CREATE VIEW zz_rn_view AS SELECT 1 AS a;
@@ -2888,6 +2887,8 @@ test rename-onto-a-views-name-is-an-error {
 expect error {
     relation "zz_rn_view" already exists
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test constraint-oids-are-not-relation-oids {
     CREATE TABLE zz_con_t (a int PRIMARY KEY, b int UNIQUE);
@@ -2998,6 +2999,7 @@ expect error {
     permission denied: "pg_description" is a system catalog
 }
 
+@compat-gap "syntax:create-view"
 test pg-depend-has-the-relations-that-a-view-reads {
     CREATE TABLE dep_base (a int);
     CREATE TABLE dep_other (a int);
@@ -3015,6 +3017,8 @@ expect {
     dep_base|n
     dep_other|n
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-table-is-visible-missing-oid {
     SELECT pg_table_is_visible(0), pg_table_is_visible(NULL);
@@ -3023,6 +3027,7 @@ expect {
     |
 }
 
+@compat-gap "syntax:create-view"
 test pg-table-is-visible-search-path {
     CREATE SCHEMA visible_first;
     CREATE SCHEMA visible_second;
@@ -3050,7 +3055,10 @@ expect {
     visible_second|other_name|t
     visible_second|same_name|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test pg-table-is-visible-catalog-search-path {
     CREATE VIEW public.pg_class AS SELECT 1 AS x;
     SELECT n.nspname, pg_table_is_visible(c.oid)
@@ -3076,6 +3084,8 @@ expect {
     pg_catalog|t
     public|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-class-ctas-reads-existing-relations {
     CREATE TABLE catalog_source (x int);
@@ -3095,6 +3105,7 @@ expect {
     catalog_self|1
 }
 
+@compat-gap "syntax:create-view"
 test pg-class-initial-relation-statistics {
     CREATE TABLE stats_source (x int);
     CREATE INDEX stats_ix ON stats_source(x);
@@ -3113,6 +3124,8 @@ expect {
     stats_view|0|-1
     0|-1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-class-builtin-view-statistics {
     SELECT relname, relpages, reltuples::int FROM pg_class

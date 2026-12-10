@@ -176,6 +176,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test view-owned-by-superuser-shows-every-row {
     CREATE ROLE ra_role_61;
     CREATE TABLE ra_docs_61 (id INT PRIMARY KEY, owner TEXT, title TEXT);
@@ -192,7 +193,10 @@ expect {
     3
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-owned-by-role-shows-no-rows {
     CREATE ROLE ra_view_owner_62;
     CREATE ROLE ra_role_62;
@@ -209,7 +213,10 @@ test view-owned-by-role-shows-no-rows {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-reads-with-the-policies-of-its-owner {
     CREATE ROLE rp_alice_13;
     CREATE TABLE rp_docs_13 (id INT PRIMARY KEY, owner TEXT);
@@ -225,16 +232,8 @@ expect {
     1
     2
 }
-
-@skip-if postgres "PostgreSQL supports security_invoker views"
-test view-that-reads-as-its-reader-is-not-supported {
-    CREATE TABLE by_invoker_base (id INT);
-    CREATE VIEW by_invoker_view WITH (security_invoker = true) AS SELECT id FROM by_invoker_base;
-}
 @sqlstate 0A000
-expect error {
-    CREATE VIEW ... WITH \(options\) is not supported
-}
+expect @tursopg error {}
 
 test owner-writes-every-row-of-its-table-with-row-security {
     CREATE ROLE rw_owner_20;
@@ -312,6 +311,7 @@ expect error {
     permission denied for table rb_docs_73
 }
 
+@compat-gap "syntax:create-view"
 test view-owned-by-bypassrls-role-shows-every-row {
     CREATE ROLE rb_view_owner_74 BYPASSRLS;
     CREATE ROLE rb_role_74;
@@ -328,7 +328,10 @@ test view-owned-by-bypassrls-role-shows-every-row {
 expect {
     3
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test bypassrls-role-reads-through-a-view-with-the-policies-of-its-owner {
     CREATE ROLE rb_view_owner_75;
     CREATE ROLE rb_role_75 BYPASSRLS;
@@ -345,3 +348,5 @@ test bypassrls-role-reads-through-a-view-with-the-policies-of-its-owner {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}

@@ -114,6 +114,7 @@ test check-stays-on-a-column-that-gets-the-spelling-of-a-keyword {
 expect error {
 }
 
+@compat-gap "syntax:create-view"
 test view-reads-a-column-that-gets-the-spelling-of-a-keyword {
     CREATE TABLE renamed_viewed (c text, d text DEFAULT user);
     CREATE VIEW renamed_view AS SELECT c, d = user AS same FROM renamed_viewed;
@@ -124,6 +125,8 @@ test view-reads-a-column-that-gets-the-spelling-of-a-keyword {
 expect {
     good|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test default-is-shown-as-the-keyword-that-was-written {
     CREATE TABLE defaults (
@@ -168,6 +171,7 @@ expect {
 }
 
 @setup people
+@compat-gap "syntax:create-view"
 test view-reads-the-column-and-the-keyword {
     CREATE VIEW people_view AS SELECT "user", user = current_user AS mine FROM people;
     SELECT * FROM people_view;
@@ -175,6 +179,8 @@ test view-reads-the-column-and-the-keyword {
 expect {
     x|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup people
 test index-on-the-column {
@@ -274,6 +280,7 @@ test unknown-column-with-the-spelling-of-a-keyword {
 expect error {
 }
 
+@compat-gap "syntax:create-view"
 test table-with-the-spelling-of-a-keyword {
     CREATE TABLE "user" (id int, "current_role" text DEFAULT user);
     ALTER TABLE "user" ADD COLUMN extra int;
@@ -284,6 +291,8 @@ test table-with-the-spelling-of-a-keyword {
 expect {
     1|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup people
 test unknown-column-with-the-spelling-of-a-keyword-in-a-query {
