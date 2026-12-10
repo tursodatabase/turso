@@ -10,7 +10,7 @@ use super::checkpoint::{
 };
 use super::test_db::MvccTestDbNoConn;
 use super::transactions::{generate_simple_string_row, get_record_value, write_synthetic_row};
-use crate::unreliable_io::UnreliableIo;
+use crate::unreliable_io::{SyncFailure, UnreliableIo};
 use rand::Rng;
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -12971,6 +12971,101 @@ fn test_power_loss_after_checkpoint_recovery_skips_checkpointed_log_frames() {
         ]]
     );
     assert_integrity_ok(&recovered);
+}
+
+/// What this test checks: When the fsync of the logical log fails in a commit and
+/// `data_sync_retry` is off (the default), the commit panics, as a failed WAL fsync does. The
+/// fsync failure is checked as a completion that fails at once or at the next I/O step, and
+/// as an I/O error and a VFS error that `File::sync` returns.
+/// Why this matters: the log record is already in the file when the fsync runs. The commit
+/// cannot roll back, because the record can come back after a restart. It cannot publish
+/// either, because a reader would see a row that a power loss can lose.
+#[test]
+fn test_failed_logical_log_fsync_panics_with_data_sync_retry_off() {
+    for failure in [
+        SyncFailure::Completion,
+        SyncFailure::Deferred,
+        SyncFailure::Returned,
+        SyncFailure::ReturnedByVfs,
+    ] {
+        failed_logical_log_fsync_panics(failure, &["INSERT INTO t VALUES (1)"]);
+    }
+}
+
+/// What this test checks: The same as
+/// `test_failed_logical_log_fsync_panics_with_data_sync_retry_off`, for a `BEGIN CONCURRENT`
+/// transaction, whose commit goes through group commit.
+#[test]
+fn test_failed_logical_log_fsync_in_group_commit_panics_with_data_sync_retry_off() {
+    for failure in [
+        SyncFailure::Completion,
+        SyncFailure::Deferred,
+        SyncFailure::Returned,
+        SyncFailure::ReturnedByVfs,
+    ] {
+        failed_logical_log_fsync_panics(
+            failure,
+            &["BEGIN CONCURRENT", "INSERT INTO t VALUES (1)", "COMMIT"],
+        );
+    }
+}
+
+/// Runs the statements with a failing fsync of the logical log and checks that it panics with the
+/// message of a failed fsync. Without the panic, it shows what a new reader and a power loss
+/// see.
+fn failed_logical_log_fsync_panics(failure: SyncFailure, statements: &[&str]) {
+    let db_path = format!("mvcc-failed-log-fsync-{failure:?}-{}.db", statements.len());
+    let io = Arc::new(UnreliableIo::new());
+    let db = Database::open_file_with_flags(
+        io.clone(),
+        &db_path,
+        OpenFlags::default(),
+        DatabaseOpts::new(),
+        None,
+        Arc::new(SqliteDialect),
+    )
+    .unwrap();
+    let conn = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    conn.execute("PRAGMA journal_mode = 'mvcc'").unwrap();
+    conn.execute("CREATE TABLE t(pk INTEGER PRIMARY KEY)")
+        .unwrap();
+    io.fail_next_sync(&format!("{db_path}-log"), failure);
+
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        statements.iter().try_for_each(|sql| conn.execute(sql))
+    }));
+    let Err(panic) = outcome else {
+        let reader = db
+            .connect(ConnectOpts::new(SessionRole::Superuser))
+            .unwrap();
+        let (_dir, recovered) = io.crash_now_and_recover(&db_path).unwrap();
+        panic!(
+            "{failure:?}: the commit did not panic: it returned {:?}, a new reader sees {:?}, and \
+             a power loss recovers {:?}",
+            outcome.unwrap(),
+            get_rows(&reader, "SELECT pk FROM t"),
+            get_rows(&recovered, "SELECT pk FROM t"),
+        );
+    };
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(
+        message.contains("fsync error (data_sync_retry=off)"),
+        "{failure:?}: unexpected panic: {message}"
+    );
+    // Some bindings turn a panic into an error, so the process can go on.
+    let reader = db
+        .connect(ConnectOpts::new(SessionRole::Superuser))
+        .unwrap();
+    assert!(
+        get_rows(&reader, "SELECT pk FROM t").is_empty(),
+        "{failure:?}: a new reader sees the commit after the panic"
+    );
 }
 
 /// What this test checks: A switch from MVCC to WAL mode makes the truncation of the logical log
