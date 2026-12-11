@@ -1,5 +1,6 @@
 @database :memory:
 @requires-file trigger "trigger tests require trigger support"
+@skip-file-if mvcc "mvcc has different root pages"
 
 # The bytecode of statements that fire triggers, with the subprogram of each
 # trigger. A change to the way core compiles a trigger body shows up here.
@@ -10,7 +11,6 @@ setup before_insert_logs_row {
     CREATE TRIGGER t_bi BEFORE INSERT ON t BEGIN INSERT INTO log VALUES (NEW.a, NEW.b); END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup before_insert_logs_row
 snapshot before-insert-trigger-inserts-row {
     INSERT INTO t VALUES (1, 'x');
@@ -24,7 +24,6 @@ setup after_update_with_when {
     END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup after_update_with_when
 snapshot after-update-trigger-with-when-updates-row {
     UPDATE t SET b = b + 1;
@@ -36,7 +35,6 @@ setup before_delete_deletes_rows {
     CREATE TRIGGER t_bd BEFORE DELETE ON t BEGIN DELETE FROM child WHERE parent = OLD.a; END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup before_delete_deletes_rows
 snapshot before-delete-trigger-deletes-rows {
     DELETE FROM t WHERE a = 1;
@@ -48,7 +46,6 @@ setup raise_in_select {
     CREATE TRIGGER t_abort BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'too large') WHERE NEW.a > 100; END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup raise_in_select
 snapshot trigger-raise-ignore-and-abort {
     INSERT INTO t VALUES (1, 'x');
@@ -60,7 +57,6 @@ setup update_of_column {
     CREATE TRIGGER t_au_b AFTER UPDATE OF b ON t BEGIN INSERT INTO log VALUES (NEW.b - OLD.b); END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup update_of_column
 snapshot update-of-trigger-fires-for-its-column {
     UPDATE t SET b = 2, c = 3;
@@ -78,7 +74,6 @@ setup several_commands {
     END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup several_commands
 snapshot trigger-with-several-commands {
     INSERT INTO t VALUES (1, 'x');
@@ -92,7 +87,6 @@ setup upsert_in_body {
     END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup upsert_in_body
 snapshot trigger-with-upsert {
     INSERT INTO t VALUES (5, 'x');
@@ -106,7 +100,6 @@ setup conflict_override {
 
 # An UPSERT that updates a row overrides the conflict clauses of the
 # statements of its triggers.
-@skip-if mvcc "mvcc has different root pages"
 @setup conflict_override
 snapshot upsert-overrides-conflict-clause-of-trigger {
     INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
@@ -120,7 +113,6 @@ setup nested_triggers {
     CREATE TRIGGER u_ai AFTER INSERT ON u BEGIN INSERT INTO log VALUES (NEW.b + 1); END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup nested_triggers
 snapshot nested-triggers {
     INSERT INTO t VALUES (1);
@@ -135,7 +127,6 @@ setup update_from_in_body {
     END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup update_from_in_body
 snapshot trigger-with-update-from {
     INSERT INTO t VALUES (1, 3);
@@ -147,7 +138,6 @@ setup rowid_references {
     CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (NEW.rowid, OLD.id, NEW.oid); END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup rowid_references
 snapshot trigger-reads-rowid-and-its-alias {
     UPDATE t SET b = 'y' WHERE id = 1;
@@ -162,7 +152,6 @@ setup subquery_in_when_and_body {
     END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup subquery_in_when_and_body
 snapshot trigger-with-subqueries-in-when-and-body {
     INSERT INTO t VALUES (1);
@@ -176,7 +165,6 @@ setup trigger_in_attached_database {
 }
 
 # The unqualified table of the body is in the database of the trigger.
-@skip-if mvcc "mvcc has different root pages"
 @setup trigger_in_attached_database
 snapshot trigger-in-attached-database {
     INSERT INTO aux.t VALUES (1);
@@ -188,7 +176,6 @@ setup temp_trigger {
     CREATE TEMP TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.a); END;
 }
 
-@skip-if mvcc "mvcc has different root pages"
 @setup temp_trigger
 snapshot temp-trigger {
     INSERT INTO t VALUES (1);
