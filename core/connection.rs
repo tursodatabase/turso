@@ -567,10 +567,12 @@ pub struct Connection {
     /// Next value returned by the test-only `test_nondet_counter()` function.
     #[cfg(feature = "test_helper")]
     pub(crate) test_nondet_counter: AtomicI64,
-    mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
+    /// Packed `Option<(TxID, TransactionMode)>`: bit 63 = present, bits 61..62 = mode, bits 0..60 = tx_id.
+    mv_tx: AtomicU64,
     /// Per-attached-database MVCC transactions.
     /// Main DB uses `mv_tx` above for zero-cost hot path access.
     attached_mv_txs: RwLock<HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>>,
+    has_attached_mv_txs: AtomicBool,
     #[cfg(any(test, injected_yields))]
     yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
     #[cfg(any(test, injected_yields))]
@@ -836,8 +838,9 @@ impl Connection {
             sequence_inner_retries: AtomicU64::new(0),
             #[cfg(feature = "test_helper")]
             test_nondet_counter: AtomicI64::new(0),
-            mv_tx: RwLock::new(None),
+            mv_tx: AtomicU64::new(0),
             attached_mv_txs: RwLock::new(HashMap::default()),
+            has_attached_mv_txs: AtomicBool::new(false),
             #[cfg(any(test, injected_yields))]
             yield_injector: RwLock::new(None),
             #[cfg(any(test, injected_yields))]
@@ -4915,18 +4918,49 @@ impl Connection {
         matches!(self.get_tx_state(), TransactionState::Write { .. })
     }
 
+    #[inline(always)]
     pub(crate) fn get_mv_tx_id(&self) -> Option<u64> {
-        self.mv_tx.read().map(|(tx_id, _)| tx_id)
+        let raw = self.mv_tx.load(Ordering::Acquire);
+        if raw & (1u64 << 63) == 0 {
+            None
+        } else {
+            Some(raw & ((1u64 << 61) - 1))
+        }
     }
 
+    #[inline(always)]
     pub fn get_mv_tx(&self) -> Option<(u64, TransactionMode)> {
-        *self.mv_tx.read()
+        let raw = self.mv_tx.load(Ordering::Acquire);
+        if raw & (1u64 << 63) == 0 {
+            return None;
+        }
+        let tx_id = raw & ((1u64 << 61) - 1);
+        let mode = match (raw >> 61) & 0b11 {
+            0 => TransactionMode::None,
+            1 => TransactionMode::Read,
+            2 => TransactionMode::Write,
+            _ => TransactionMode::Concurrent,
+        };
+        Some((tx_id, mode))
     }
 
     #[inline(always)]
     pub(crate) fn set_mv_tx(&self, tx_id_and_mode: Option<(u64, TransactionMode)>) {
         tracing::debug!("set_mv_tx: {:?}", tx_id_and_mode);
-        *self.mv_tx.write() = tx_id_and_mode;
+        let packed = match tx_id_and_mode {
+            None => 0,
+            Some((tx_id, mode)) => {
+                debug_assert!(tx_id < (1u64 << 61), "tx_id exceeds packed 61-bit range");
+                let mode_bits = match mode {
+                    TransactionMode::None => 0u64,
+                    TransactionMode::Read => 1u64,
+                    TransactionMode::Write => 2u64,
+                    TransactionMode::Concurrent => 3u64,
+                };
+                (1u64 << 63) | (mode_bits << 61) | tx_id
+            }
+        };
+        self.mv_tx.store(packed, Ordering::Release);
     }
 
     /// After an MVCC commit of the main database: forget the MVCC transaction,
@@ -4940,9 +4974,12 @@ impl Connection {
 
     /// Get MVCC transaction ID for a specific database.
     /// Uses fast path for main DB, O(1) HashMap lookup for attached DBs.
+    #[inline(always)]
     pub(crate) fn get_mv_tx_id_for_db(&self, db: usize) -> Option<u64> {
         if db == crate::MAIN_DB_ID {
             self.get_mv_tx_id()
+        } else if !self.has_attached_mv_txs.load(Ordering::Acquire) {
+            None
         } else {
             self.attached_mv_txs
                 .read()
@@ -4952,9 +4989,12 @@ impl Connection {
     }
 
     /// Get MVCC transaction ID and mode for a specific database.
+    #[inline(always)]
     pub fn get_mv_tx_for_db(&self, db: usize) -> Option<(u64, TransactionMode)> {
         if db == crate::MAIN_DB_ID {
             self.get_mv_tx()
+        } else if !self.has_attached_mv_txs.load(Ordering::Acquire) {
+            None
         } else {
             self.attached_mv_txs.read().get(&db).copied()
         }
@@ -4969,9 +5009,12 @@ impl Connection {
             match val {
                 Some(v) => {
                     txs.insert(db, v);
+                    self.has_attached_mv_txs.store(true, Ordering::Release);
                 }
                 None => {
                     txs.remove(&db);
+                    self.has_attached_mv_txs
+                        .store(!txs.is_empty(), Ordering::Release);
                 }
             }
         }
@@ -4986,6 +5029,9 @@ impl Connection {
     /// callers in `close()`, `rollback_current_txn()`, and `op_auto_commit`
     /// should all delegate here.
     pub(crate) fn rollback_attached_mvcc_txs(&self, clear_schemas: bool) {
+        if !self.has_attached_mv_txs.load(Ordering::Acquire) {
+            return;
+        }
         let txs: HashMap<usize, _> = self.attached_mv_txs.read().clone();
         let mut cleared_any_schema = false;
         for (&db_id, &(tx_id, _mode)) in &txs {
@@ -5006,6 +5052,7 @@ impl Connection {
             }
         }
         self.attached_mv_txs.write().clear();
+        self.has_attached_mv_txs.store(false, Ordering::Release);
         if cleared_any_schema {
             self.bump_prepare_context_generation();
         }
@@ -5354,7 +5401,11 @@ impl Connection {
     }
 
     /// Iterate over all attached MVCC transactions, calling `f(db_id, tx_id)` for each.
+    #[inline(always)]
     pub(crate) fn for_each_attached_mv_tx(&self, mut f: impl FnMut(usize, u64)) {
+        if !self.has_attached_mv_txs.load(Ordering::Acquire) {
+            return;
+        }
         let txs = self.attached_mv_txs.read();
         for (&db_id, &(tx_id, _)) in txs.iter() {
             f(db_id, tx_id);
@@ -5363,7 +5414,11 @@ impl Connection {
 
     /// Get the next attached MVCC transaction.
     /// Returns an arbitrary entry from `attached_mv_txs`, or `None` if empty.
+    #[inline(always)]
     pub(crate) fn next_attached_mv_tx(&self) -> Option<(usize, u64, TransactionMode)> {
+        if !self.has_attached_mv_txs.load(Ordering::Acquire) {
+            return None;
+        }
         self.attached_mv_txs
             .read()
             .iter()

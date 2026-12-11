@@ -880,12 +880,12 @@ impl LogicalLog {
         }
 
         // 6. Observer hook: gets shared ownership of a zero-copy view into the
-        // on-disk bytes.
-        let raw = Arc::new(tx.buf.into_boxed_slice());
+        // on-disk bytes without shrinking/reallocating `tx.buf`.
+        let raw = Arc::new(tx.buf);
         let shared = if is_first_write {
-            SharedBufferData::new(raw)
+            SharedBufferData::from_vec(raw)
         } else {
-            SharedBufferData::new_view(raw, LOG_HDR_SIZE)
+            SharedBufferData::from_vec_view(raw, LOG_HDR_SIZE)
         };
         if let Some(cb) = on_serialization_complete {
             // `self.running_crc` has not been touched yet in this write: it is
@@ -932,6 +932,10 @@ impl LogicalLog {
     pub fn log_tx(&mut self, tx: LogRecord) -> Result<Completion> {
         let (c, _) = self.frame_and_pwrite_tx(tx, true, None)?;
         Ok(c)
+    }
+
+    pub fn has_pending_header_change(&self) -> bool {
+        self.pending_header_change.is_some()
     }
 
     pub fn upgrade_header_for_log_tx(&mut self, tx: &LogRecord) -> Result<Option<Completion>> {
@@ -4307,8 +4311,14 @@ mod tests {
         assert_eq!(captured.len(), 2);
         assert_eq!(captured[0].0.len(), first_len as usize);
         assert_eq!(captured[1].0.len(), second_len as usize);
-        assert!(matches!(&captured[0].0, SharedBufferData::Full(_)));
-        assert!(matches!(&captured[1].0, SharedBufferData::View(_)));
+        assert!(matches!(
+            &captured[0].0,
+            SharedBufferData::Full(_) | SharedBufferData::Vec(_)
+        ));
+        assert!(matches!(
+            &captured[1].0,
+            SharedBufferData::View(_) | SharedBufferData::VecView(_)
+        ));
 
         let first_on_disk = read_file_range_bytes(&file, &io, 0, first_len as usize);
         let second_on_disk = read_file_range_bytes(&file, &io, first_len, second_len as usize);

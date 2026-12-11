@@ -1578,7 +1578,7 @@ fn emit_commit_phase(
             record_reg,
             unpacked_start: Some(idx_start_reg),
             unpacked_count: Some((num_cols + 1) as u32),
-            flags: IdxInsertFlags::new().nchange(true),
+            flags: IdxInsertFlags::new().nchange(true).preflight_checked(true),
         });
 
         if let Some(lbl) = commit_skip_label {

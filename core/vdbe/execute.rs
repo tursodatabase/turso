@@ -1429,51 +1429,110 @@ pub fn op_open_read(
         }
         CursorType::BTreeTable(table) => {
             // Regular table
-            if !table.has_rowid && connection.get_mv_tx_id_for_db(*db).is_some() {
+            let mv_tx_id = mv_store
+                .as_ref()
+                .and_then(|_| connection.get_mv_tx_id_for_db(*db));
+            if !table.has_rowid && mv_tx_id.is_some() {
                 return Err(LimboError::ParseError(
                     "WITHOUT ROWID tables are not supported in MVCC mode".to_string(),
                 )
                 .into());
             }
-            let btree_cursor: Box<BTreeCursor> = if table.has_rowid {
-                BTreeCursor::new_table_boxed(
-                    pager,
-                    maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
-                    num_columns,
-                )
+            let cursor = if let (Some(mv_store), Some(tx_id)) = (mv_store.as_ref(), mv_tx_id) {
+                if let Some(reused) = try_reuse_recycled_mvcc_cursor(
+                    &mut state.recycled_mvcc_cursors,
+                    *cursor_id,
+                    mv_store,
+                    connection,
+                    tx_id,
+                    *root_page,
+                    true,
+                    &pager,
+                    false,
+                    cursor_work.clone(),
+                )? {
+                    OpenedBTree::Mvcc(reused)
+                } else {
+                    OpenedBTree::Mvcc(Box::new(
+                        MvCursor::new_lazy_table(
+                            mv_store.clone(),
+                            connection,
+                            tx_id,
+                            *root_page,
+                            pager,
+                            num_columns,
+                            false,
+                        )?
+                        .with_work_counters(cursor_work.clone()),
+                    ))
+                }
             } else {
-                BTreeCursor::new_without_rowid_table_boxed(
-                    pager,
-                    maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
-                    table.as_ref(),
-                    num_columns,
-                )
+                let btree_cursor: Box<BTreeCursor> = if table.has_rowid {
+                    BTreeCursor::new_table_boxed(
+                        pager,
+                        maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
+                        num_columns,
+                    )
+                } else {
+                    BTreeCursor::new_without_rowid_table_boxed(
+                        pager,
+                        maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
+                        table.as_ref(),
+                        num_columns,
+                    )
+                };
+                OpenedBTree::Plain(btree_cursor)
             };
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Table)?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
         }
         CursorType::BTreeIndex(index) => {
-            let btree_cursor = BTreeCursor::new_index_boxed(
-                pager,
-                maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
-                index.as_ref(),
-                num_columns,
-            )?;
-            let index_info = match mv_store.as_ref() {
-                Some(mv_store) => {
-                    Arc::new(IndexInfo::new_from_index_in(index, mv_store.allocator())?)
+            let mv_tx_id = mv_store
+                .as_ref()
+                .and_then(|_| connection.get_mv_tx_id_for_db(*db));
+            let cursor = if let (Some(mv_store), Some(tx_id)) = (mv_store.as_ref(), mv_tx_id) {
+                if let Some(reused) = try_reuse_recycled_mvcc_cursor(
+                    &mut state.recycled_mvcc_cursors,
+                    *cursor_id,
+                    mv_store,
+                    connection,
+                    tx_id,
+                    *root_page,
+                    false,
+                    &pager,
+                    false,
+                    cursor_work.clone(),
+                )? {
+                    OpenedBTree::Mvcc(reused)
+                } else {
+                    let index_info =
+                        Arc::new(IndexInfo::new_from_index_in(index, mv_store.allocator())?);
+                    OpenedBTree::Mvcc(Box::new(
+                        MvCursor::new_lazy_index(
+                            mv_store.clone(),
+                            connection,
+                            tx_id,
+                            *root_page,
+                            pager,
+                            index.clone(),
+                            index_info,
+                            num_columns,
+                            false,
+                        )?
+                        .with_work_counters(cursor_work.clone()),
+                    ))
                 }
-                None => btree_cursor
-                    .index_info
-                    .as_ref()
-                    .expect("a cursor opened on an index holds its key")
-                    .clone(),
+            } else {
+                let btree_cursor = BTreeCursor::new_index_boxed(
+                    pager,
+                    maybe_transform_root_page_to_positive(mv_store.as_ref(), *root_page),
+                    index.as_ref(),
+                    num_columns,
+                )?;
+                OpenedBTree::Plain(btree_cursor)
             };
-            let cursor =
-                maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Index(index_info))?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
@@ -13019,6 +13078,17 @@ pub fn op_idx_insert(
                 panic!("IdxInsert: not a BTreeIndex cursor");
             };
 
+            // MVCC index inserts do not need the cursor positioned on a B-tree page.
+            // Skip the redundant seek when uniqueness is either not required or already
+            // checked by a preflight NoConflict in the same statement.
+            if (!index_meta.unique || flags.has(IdxInsertFlags::PREFLIGHT_CHECKED))
+                && !flags.has(IdxInsertFlags::NO_OP_DUPLICATE)
+                && get_cursor!(state, cursor_id).as_btree_mut().is_mvcc()
+            {
+                *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
+                return Ok(InsnFunctionStepResult::Step);
+            }
+
             // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
             // Skip the redundant seek and go directly to insert.
             // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
@@ -13771,58 +13841,69 @@ pub fn op_open_write(
 
     if !can_reuse_cursor {
         let cursor_work = state.cursor_work.clone();
-        let maybe_promote_to_mvcc_cursor = |btree_cursor: Box<BTreeCursor>,
-                                            mv_cursor_type: MvccCursorType|
-         -> Result<OpenedBTree> {
-            if let Some(tx_id) = connection.get_mv_tx_id_for_db(*db) {
-                let mv_store = mv_store
-                    .as_ref()
-                    .expect("mv_store should be Some when MVCC transaction is active")
-                    .clone();
-                Ok(OpenedBTree::Mvcc(Box::new(
-                    MvCursor::new(
-                        mv_store,
-                        connection,
-                        tx_id,
-                        root_page,
-                        mv_cursor_type,
-                        btree_cursor,
-                    )?
-                    .with_work_counters(cursor_work.clone()),
-                )))
-            } else if mv_store.is_some() {
-                Err(LimboError::InternalError(
-                    "OpenWrite requires an active MVCC transaction".to_string(),
-                ))
-            } else {
-                Ok(OpenedBTree::Plain(btree_cursor))
-            }
-        };
+        let mv_tx_id = connection.get_mv_tx_id_for_db(*db);
+        if mv_tx_id.is_none() && mv_store.is_some() {
+            return Err(LimboError::InternalError(
+                "OpenWrite requires an active MVCC transaction".to_string(),
+            )
+            .into());
+        }
         if let Some(index) = maybe_index {
             let num_columns = index.columns.len();
-            let btree_cursor = btree_cursor_with_yield_context(
-                BTreeCursor::new_index_boxed(
-                    pager,
-                    maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
-                    index.as_ref(),
-                    num_columns,
-                )?,
-                connection,
-            );
-            let index_info = Arc::new(if let Some(mv_store) = mv_store.as_ref() {
-                IndexInfo::new_from_index_in(index, mv_store.allocator())?
+            let cursor = if let Some(tx_id) = mv_tx_id {
+                let mv_store = mv_store
+                    .as_ref()
+                    .expect("mv_store should be Some when MVCC transaction is active");
+                if let Some(reused) = try_reuse_recycled_mvcc_cursor(
+                    &mut state.recycled_mvcc_cursors,
+                    *cursor_id,
+                    mv_store,
+                    connection,
+                    tx_id,
+                    root_page,
+                    false,
+                    &pager,
+                    true,
+                    cursor_work.clone(),
+                )? {
+                    OpenedBTree::Mvcc(reused)
+                } else {
+                    let index_info =
+                        Arc::new(IndexInfo::new_from_index_in(index, mv_store.allocator())?);
+                    OpenedBTree::Mvcc(Box::new(
+                        MvCursor::new_lazy_index(
+                            mv_store.clone(),
+                            connection,
+                            tx_id,
+                            root_page,
+                            pager,
+                            index.clone(),
+                            index_info,
+                            num_columns,
+                            true,
+                        )?
+                        .with_work_counters(cursor_work),
+                    ))
+                }
             } else {
-                IndexInfo::new_from_index(index)?
-            });
-            let cursor =
-                maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Index(index_info))?;
+                let btree_cursor = btree_cursor_with_yield_context(
+                    BTreeCursor::new_index_boxed(
+                        pager,
+                        maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
+                        index.as_ref(),
+                        num_columns,
+                    )?,
+                    connection,
+                );
+                OpenedBTree::Plain(btree_cursor)
+            };
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
         } else {
             if matches!(cursor_type, CursorType::BTreeTable(table_rc) if !table_rc.has_rowid)
-                && connection.get_mv_tx_id_for_db(*db).is_some()
+                && mv_tx_id.is_some()
             {
                 return Err(LimboError::ParseError(
                     "WITHOUT ROWID tables are not supported in MVCC mode".to_string(),
@@ -13837,28 +13918,61 @@ pub fn op_open_write(
                 ),
             };
 
-            let btree_cursor: Box<BTreeCursor> = match cursor_type {
-                CursorType::BTreeTable(table_rc) if !table_rc.has_rowid => {
-                    btree_cursor_with_yield_context(
-                        BTreeCursor::new_without_rowid_table_boxed(
+            let cursor = if let Some(tx_id) = mv_tx_id {
+                let mv_store = mv_store
+                    .as_ref()
+                    .expect("mv_store should be Some when MVCC transaction is active");
+                if let Some(reused) = try_reuse_recycled_mvcc_cursor(
+                    &mut state.recycled_mvcc_cursors,
+                    *cursor_id,
+                    mv_store,
+                    connection,
+                    tx_id,
+                    root_page,
+                    true,
+                    &pager,
+                    true,
+                    cursor_work.clone(),
+                )? {
+                    OpenedBTree::Mvcc(reused)
+                } else {
+                    OpenedBTree::Mvcc(Box::new(
+                        MvCursor::new_lazy_table(
+                            mv_store.clone(),
+                            connection,
+                            tx_id,
+                            root_page,
+                            pager,
+                            num_columns,
+                            true,
+                        )?
+                        .with_work_counters(cursor_work),
+                    ))
+                }
+            } else {
+                let btree_cursor: Box<BTreeCursor> = match cursor_type {
+                    CursorType::BTreeTable(table_rc) if !table_rc.has_rowid => {
+                        btree_cursor_with_yield_context(
+                            BTreeCursor::new_without_rowid_table_boxed(
+                                pager,
+                                maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
+                                table_rc.as_ref(),
+                                num_columns,
+                            ),
+                            connection,
+                        )
+                    }
+                    _ => btree_cursor_with_yield_context(
+                        BTreeCursor::new_table_boxed(
                             pager,
                             maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
-                            table_rc.as_ref(),
                             num_columns,
                         ),
                         connection,
-                    )
-                }
-                _ => btree_cursor_with_yield_context(
-                    BTreeCursor::new_table_boxed(
-                        pager,
-                        maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
-                        num_columns,
                     ),
-                    connection,
-                ),
+                };
+                OpenedBTree::Plain(btree_cursor)
             };
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Table)?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
@@ -15139,10 +15253,23 @@ pub fn op_close(
         state.closed_index_method_cursors.push((cursor, context));
     }
     let cursors = &mut state.cursors;
-    cursors
+    if let Some(Cursor::Dyn(mut cursor, ..)) = cursors
         .get_mut(*cursor_id)
         .expect("cursor_id should be valid")
-        .take();
+        .take()
+    {
+        if let Some(mv) = (&mut *cursor as &mut dyn std::any::Any).downcast_mut::<MvCursor>() {
+            mv.park_for_reuse();
+            if state.recycled_mvcc_cursors.len() <= *cursor_id {
+                state
+                    .recycled_mvcc_cursors
+                    .resize_with(*cursor_id + 1, || None);
+            }
+            state.recycled_mvcc_cursors[*cursor_id] = Some(cursor);
+        } else {
+            cursor.recycle();
+        }
+    }
     state.cursor_databases[*cursor_id] = None;
     if let Some(deferred_seek) = state.deferred_seeks.get_mut(*cursor_id) {
         deferred_seek.take();
@@ -15150,6 +15277,45 @@ pub fn op_close(
     state.ephemeral_temp_files.remove(cursor_id);
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn try_reuse_recycled_mvcc_cursor(
+    recycled: &mut [Option<Box<dyn CursorTrait>>],
+    cursor_id: usize,
+    mv_store: &Arc<crate::MvStore>,
+    connection: &Arc<Connection>,
+    tx_id: u64,
+    root_page: i64,
+    is_table: bool,
+    pager: &Arc<Pager>,
+    install_yield_context: bool,
+    cursor_work: crate::vdbe::metrics::CursorWorkHandle,
+) -> Result<Option<Box<dyn CursorTrait>>> {
+    let Some(slot) = recycled.get_mut(cursor_id) else {
+        return Ok(None);
+    };
+    let Some(mut cursor) = slot.take() else {
+        return Ok(None);
+    };
+    let reusable = match (&mut *cursor as &mut dyn std::any::Any).downcast_mut::<MvCursor>() {
+        Some(mv) => mv.rebind_for_tx(
+            mv_store,
+            connection,
+            tx_id,
+            root_page,
+            is_table,
+            pager,
+            install_yield_context,
+            cursor_work,
+        )?,
+        None => false,
+    };
+    if reusable {
+        Ok(Some(cursor))
+    } else {
+        Ok(None)
+    }
 }
 
 pub fn op_is_null(

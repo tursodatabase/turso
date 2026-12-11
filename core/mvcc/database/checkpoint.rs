@@ -4,9 +4,10 @@ use crate::alloc::{
 };
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    DeleteRowStateMachine, IndexRowsEntry, MVTableId, MvStore, RowID, RowKey, RowVersion,
-    RowVersions, SortableIndexKey, TxTimestampOrID, WalPos, WriteRowStateMachine,
-    MVCC_META_KEY_PERSISTENT_TX_TS_MAX, MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
+    DeleteRowStateMachine, IndexKeyProbe, IndexLeaf, IndexRowsMap, MVTableId, MvStore, RowID,
+    RowKey, RowLeaf, RowVersion, SortableIndexKey, TableRowMap, TableRowStore, TableRowValue,
+    TxTimestampOrID, WalPos, WriteRowStateMachine, MVCC_META_KEY_PERSISTENT_TX_TS_MAX,
+    MVCC_META_TABLE_NAME, SQLITE_SCHEMA_MVCC_TABLE_ID,
 };
 use crate::mvcc::sqlite_schema_row::{
     types_table_root_page, SqliteSchemaRow, SQLITE_SCHEMA_COLUMN_COUNT,
@@ -17,7 +18,7 @@ use crate::mvcc::yield_points::{inject_transition_failure, inject_transition_yie
 use crate::namespace::{mangle_name, NamespaceId};
 use crate::schema::{Index, Schema, Table};
 use crate::skiplist::base::RefEntry;
-use crate::skiplist::comparator::{BasicComparator, Comparator};
+use crate::skiplist::comparator::BasicComparator;
 use crate::skiplist::{SkipMap, SkiplistAllocator};
 use crate::state_machine::{StateMachine, StateTransition, TransitionResult};
 use crate::storage::btree::{BTreeCursor, CursorTrait};
@@ -164,6 +165,59 @@ fn last_key_of_first_table<V, A: SkiplistAllocator>(
         .inner
         .next_back(guard)
         .map(|last| CollectEntry::new(last, guard).key().clone());
+    Some(last.unwrap_or_else(|| first.key().clone()))
+}
+
+fn walk_table_row_store<A: ConcurrentAllocator>(
+    store: &TableRowStore<A>,
+    cursor: &mut TableWalkCursor,
+    bounds: (Bound<RowID>, Bound<RowID>),
+    mut visit: impl FnMut(&RowID, &TableRowValue<A>) -> Result<bool>,
+) -> Result<bool> {
+    loop {
+        let lower = match &cursor.last_visited {
+            None => bounds.0.clone(),
+            Some(last) if cursor.table_is_done() => match next_table_start(last.table_id) {
+                Some(start) => Bound::Included(start),
+                None => return Ok(false),
+            },
+            Some(last) => Bound::Excluded(last.clone()),
+        };
+        if cursor.table_end.is_none() || cursor.table_is_done() {
+            let Some(table_end) =
+                last_key_of_first_table_in_store(store, (lower.clone(), bounds.1.clone()))
+            else {
+                return Ok(false);
+            };
+            cursor.table_end = Some(table_end);
+        }
+        let table_end = cursor.table_end.clone().expect("set above");
+        for entry in store.range((lower, Bound::Included(table_end.clone()))) {
+            cursor.last_visited = Some(entry.key().clone());
+            if visit(entry.key(), entry.value())? {
+                return Ok(true);
+            }
+        }
+        cursor.last_visited = Some(table_end);
+    }
+}
+
+fn last_key_of_first_table_in_store<A: ConcurrentAllocator>(
+    store: &TableRowStore<A>,
+    bounds: (Bound<RowID>, Bound<RowID>),
+) -> Option<RowID> {
+    let first = store.range(bounds).next()?;
+    let table_bounds = (
+        Bound::Included(first.key().clone()),
+        match next_table_start(first.key().table_id) {
+            Some(start) => Bound::Excluded(start),
+            None => Bound::Unbounded,
+        },
+    );
+    let last = store
+        .range(table_bounds)
+        .next_back()
+        .map(|last| last.key().clone());
     Some(last.unwrap_or_else(|| first.key().clone()))
 }
 
@@ -1237,11 +1291,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     fn collect_table_rows_from_store(&mut self, processed: &mut usize) -> Result<bool> {
         let bounds = self.collect_table_bounds();
         let mvstore = self.mvstore.clone();
-        let guard = epoch::pin();
         let mut cursor = std::mem::take(&mut self.collect_table_cursor);
-        let result = walk_table_keys(&mvstore.rows, &guard, &mut cursor, bounds, |key, chain| {
+        let result = walk_table_row_store(&mvstore.rows, &mut cursor, bounds, |key, value| {
             tracing::trace!("collecting {key:?}");
-            let row_versions = chain.read();
+            let row_versions = value.read();
             self.collect_table_row_versions(key, &row_versions)?;
             *processed += 1;
             Ok(*processed >= COLLECT_PREEMPTION_THRESHOLD)
@@ -1254,7 +1307,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         let bounds = self.collect_table_bounds();
         let mvstore = self.mvstore.clone();
         let guard = epoch::pin();
-        let mut rows = LockstepCursor::new(&mvstore.rows, &guard);
         let mut cursor = std::mem::take(&mut self.collect_table_cursor);
         let result = walk_table_keys(
             &mvstore.checkpoint_dirty_table_keys,
@@ -1265,9 +1317,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 tracing::trace!("collecting dirty {key:?}");
                 *processed += 1;
                 self.record_prune_candidate(key, stamp.load(Ordering::Acquire))?;
-                if let Some(chain) = rows.advance_to(key) {
-                    let row_versions = chain.read();
-                    self.collect_table_row_versions(key, &row_versions)?;
+                if let RowKey::Int(rowid_int) = key.row_id {
+                    if let Some(res) =
+                        mvstore
+                            .rows
+                            .with_row_read(key.table_id, rowid_int, |row_versions| {
+                                self.collect_table_row_versions(key, row_versions)
+                            })
+                    {
+                        res?;
+                    }
                 }
                 Ok(*processed >= COLLECT_PREEMPTION_THRESHOLD)
             },
@@ -1545,14 +1604,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 },
             };
             self.collect_index_key_end = Some(key_end.clone());
-            let inner_bounds: (Bound<Arc<SortableIndexKey>>, Bound<Arc<SortableIndexKey>>) =
-                match self.collect_index_key_cursor.clone() {
-                    None => (Bound::Unbounded, Bound::Included(key_end)),
-                    Some(last) => (Bound::Excluded(last), Bound::Included(key_end)),
-                };
-            let mut inner_range = index_rows_map.range(inner_bounds);
-            while let Some(pinned) = inner_range.inner.next(&guard) {
-                let entry = CollectEntry::new(pinned, &guard);
+            let inner_start = match self.collect_index_key_cursor.clone() {
+                None => Bound::Unbounded,
+                Some(last) => Bound::Excluded(last),
+            };
+            for entry in index_rows_map.range_directed(
+                inner_start,
+                Bound::Included(key_end),
+                crate::translate::plan::IterationDirection::Forwards,
+            ) {
                 let versions = entry.value().read();
                 self.collect_index_tableid_cursor = Some(index_id);
                 self.collect_index_key_cursor = Some(entry.key().clone());
@@ -1577,11 +1637,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         let mut processed = 0;
         let mvstore = self.mvstore.clone();
         let guard = epoch::pin();
-        let mut current_index: Option<(
-            MVTableId,
-            IndexRowsEntry<'_, A>,
-            IndexKeyCursor<'_, '_, A>,
-        )> = None;
+        let mut current_index: Option<(MVTableId, Arc<IndexRowsMap<A>>)> = None;
         let mut cursor = std::mem::take(&mut self.collect_dirty_index_cursor);
         let result = walk_table_keys(
             &mvstore.checkpoint_dirty_index_keys,
@@ -1595,16 +1651,18 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 let RowKey::Record(index_key) = &key.row_id else {
                     unreachable!("dirty index keys always carry a Record key");
                 };
-                if current_index
-                    .as_ref()
-                    .is_none_or(|(id, _, _)| *id != index_id)
-                {
-                    current_index = new_index_key_cursor(&mvstore, index_id, &guard);
+                if current_index.as_ref().is_none_or(|(id, _)| *id != index_id) {
+                    current_index = mvstore
+                        .index_rows
+                        .get(&index_id)
+                        .map(|e| (index_id, e.value().clone()));
                 }
-                if let Some((_, _, keys)) = current_index.as_mut() {
-                    if let Some(chain) = keys.advance_to(index_key) {
-                        let versions = chain.read();
-                        self.collect_index_row_versions(index_id, index_key, &versions)?;
+                if let Some((_, index_map)) = current_index.as_ref() {
+                    let probe = IndexKeyProbe::new(index_key.as_ref());
+                    if let Some(res) = index_map.with_key_read(&probe, |versions| {
+                        self.collect_index_row_versions(index_id, index_key, versions)
+                    }) {
+                        res?;
                     }
                 }
                 Ok(processed >= COLLECT_PREEMPTION_THRESHOLD)
@@ -1959,52 +2017,52 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 table_id: SQLITE_SCHEMA_MVCC_TABLE_ID,
                 row_id: RowKey::Int(sqlite_schema_rowid),
             };
-            let sqlite_schema_row = self
+            let mut rv_opt = Some(row_version);
+            let ended_created = self
                 .mvstore
                 .rows
-                .get(&key)
-                .expect("sqlite_schema row not found");
-            let mut row_versions = sqlite_schema_row.value().write();
-            // Patch payloads in place (same version ids), don't append: a duplicate
-            // (id, begin, end) would leave a phantom current version after a later
-            // DELETE (which ends only the first match), causing spurious write-write
-            // conflicts at commit time.
-            //
-            // Only replace the row payload (positive rootpage). Preserve begin/end so a
-            // DROP that committed after our snapshot keeps its end stamp — wholesale
-            // replace of the collected clone would resurrect the table (#7956).
-            //
-            // Patch every version that still has the placeholder rootpage, not only the
-            // collected one: an ALTER TABLE that wrote this row after our snapshot copied
-            // the placeholder into its version. If that version kept it, the next checkpoint
-            // would take the patched version for a DROP and the ALTER's version for a CREATE,
-            // and replace the B-tree with an empty one (#8077).
-            let mut newest_patched_ended = None;
-            for existing in row_versions.iter_mut() {
-                let refers_to_created_btree = existing.id == row_version.id
-                    || sqlite_schema_btree_identity(SQLITE_SCHEMA_MVCC_TABLE_ID, existing)
-                        .expect("sqlite_schema rows in the MVCC store are valid records")
-                        .is_some_and(|identity| identity.root_page == i64::from(table_id));
-                if !refers_to_created_btree {
-                    continue;
-                }
-                let record = SqliteSchemaRow::from_record_bytes(existing.payload(&key))
-                    .and_then(|row| row.with_root_page(root_page as i64).to_record())
-                    .expect("sqlite_schema rows in the MVCC store are valid records");
-                existing.data = Some(crate::alloc::try_arc_slice_from_slice_in(
-                    record.get_payload(),
-                    self.mvstore.allocator(),
-                )?);
-                newest_patched_ended = Some(existing.end().is_some());
-            }
-            match newest_patched_ended {
-                Some(true) => {
-                    self.ended_created_roots.insert(root_page as i64);
-                }
-                Some(false) => {}
-                None => self
-                    .mvstore
-                    .insert_version_raw(&mut row_versions, row_version)?,
+                .with_row_write_if_exists(
+                    SQLITE_SCHEMA_MVCC_TABLE_ID,
+                    sqlite_schema_rowid,
+                    None,
+                    |row_versions| -> std::result::Result<bool, TryReserveError> {
+                        let mut newest_patched_ended = None;
+                        let target_id = rv_opt.as_ref().unwrap().id;
+                        for existing in row_versions.iter_mut() {
+                            let refers_to_created_btree = existing.id == target_id
+                                || sqlite_schema_btree_identity(
+                                    SQLITE_SCHEMA_MVCC_TABLE_ID,
+                                    existing,
+                                )
+                                .expect("sqlite_schema rows in the MVCC store are valid records")
+                                .is_some_and(|identity| identity.root_page == i64::from(table_id));
+                            if !refers_to_created_btree {
+                                continue;
+                            }
+                            let record = SqliteSchemaRow::from_record_bytes(existing.payload(&key))
+                                .and_then(|row| row.with_root_page(root_page as i64).to_record())
+                                .expect("sqlite_schema rows in the MVCC store are valid records");
+                            existing.data = Some(crate::alloc::try_arc_slice_from_slice_in(
+                                record.get_payload(),
+                                self.mvstore.allocator(),
+                            )?);
+                            newest_patched_ended = Some(existing.end().is_some());
+                        }
+                        match newest_patched_ended {
+                            Some(true) => Ok(true),
+                            Some(false) => Ok(false),
+                            None => {
+                                self.mvstore
+                                    .insert_version_raw(row_versions, rv_opt.take().unwrap())?;
+                                Ok(false)
+                            }
+                        }
+                    },
+                )
+                .expect("sqlite_schema row not found")
+                .0?;
+            if ended_created {
+                self.ended_created_roots.insert(root_page as i64);
             }
         }
 
@@ -2219,13 +2277,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         let mut index = next_index;
         let mut processed = 0;
         let total = self.write_set.len() + self.unwritten_table_rows.len();
-        // The write set has the rows of each table in key order, so a cursor
-        // that walks the rows map gets to each row in a few steps, where a
-        // lookup searches from the head of the map. `seek` also finds a row
-        // that the cursor has passed, as at the start of the next table.
         let mvstore = self.mvstore.clone();
-        let guard = epoch::pin();
-        let mut rows = LockstepCursor::new(&mvstore.rows, &guard);
+        let mut cached_table: Option<Arc<TableRowMap<A>>> = None;
+        let mut cached_leaf: Option<Arc<RowLeaf<A>>> = None;
         while index < total {
             let current = index;
             index += 1;
@@ -2245,20 +2299,41 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     true,
                 )
             };
-            if let Some(chain) = rows.seek(row_id) {
-                let mut versions = chain.write();
-                if stamp {
-                    self.mvstore.stamp_chain_materialized(
-                        &mut versions,
-                        materialized_frame,
-                        snapshot_ts,
-                    );
+            if cached_table
+                .as_ref()
+                .is_none_or(|t| t.table_id != row_id.table_id)
+            {
+                cached_table = mvstore.rows.get_table(row_id.table_id);
+                cached_leaf = None;
+            }
+            let found = if let (Some(ref table), RowKey::Int(rowid_int)) =
+                (&cached_table, row_id.row_id.clone())
+            {
+                if let Some((dropped, leaf)) =
+                    table.with_row_write_if_exists(rowid_int, cached_leaf.as_ref(), |versions| {
+                        if stamp {
+                            self.mvstore.stamp_chain_materialized(
+                                versions,
+                                materialized_frame,
+                                snapshot_ts,
+                            );
+                        }
+                        self.mvstore
+                            .gc_chain_now(versions, lwm, ckpt_max, min_reader_mark)
+                    })
+                {
+                    if !cached_leaf.as_ref().is_some_and(|l| Arc::ptr_eq(l, &leaf)) {
+                        cached_leaf = Some(leaf);
+                    }
+                    self.mvstore.dec_live_version_count_approx(dropped);
+                    true
+                } else {
+                    false
                 }
-                let dropped =
-                    self.mvstore
-                        .gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
-                self.mvstore.dec_live_version_count_approx(dropped);
             } else {
+                false
+            };
+            if !found {
                 // The MVCC metadata table row (persistent_tx_ts_max) is staged
                 // directly into the write set by maybe_stage_mvcc_metadata_write() and do not
                 // have a backing in-memory MVCC version chain. Skip GC for these.
@@ -2297,19 +2372,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         let mut index = next_index;
         let mut processed = 0;
         let total = self.index_write_set.len() + self.unwritten_index_rows.len();
-        // See gc_checkpointed_table_versions: the write set has the keys of
-        // each index in key order, so a cursor that walks the keys of the
-        // index gets to each key in a few steps. Another index starts a new
-        // cursor. `seek` also finds a key that the cursor has passed, for
-        // example a key of `unwritten_index_rows`, which come after the write
-        // set.
         let mvstore = self.mvstore.clone();
-        let guard = epoch::pin();
-        let mut current_index: Option<(
-            MVTableId,
-            IndexRowsEntry<'_, A>,
-            IndexKeyCursor<'_, '_, A>,
-        )> = None;
+        let mut current_index: Option<(MVTableId, Arc<IndexRowsMap<A>>)> = None;
+        let mut cached_leaf: Option<Arc<IndexLeaf<A>>> = None;
         while index < total {
             let current = index;
             index += 1;
@@ -2329,32 +2394,33 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         &self.unwritten_index_rows[current - self.index_write_set.len()];
                     (*index_id, sortable_key, true)
                 };
-                if current_index
-                    .as_ref()
-                    .is_none_or(|(id, _, _)| *id != index_id)
-                {
-                    current_index = Some(
-                        new_index_key_cursor(&mvstore, index_id, &guard)
-                            .expect("index_id from write set must exist in index_rows"),
-                    );
+                if current_index.as_ref().is_none_or(|(id, _)| *id != index_id) {
+                    let entry = mvstore
+                        .index_rows
+                        .get(&index_id)
+                        .expect("index_id from write set must exist in index_rows");
+                    current_index = Some((index_id, entry.value().clone()));
+                    cached_leaf = None;
                 }
-                let (_, _, keys) = current_index
-                    .as_mut()
-                    .expect("the cursor of the index was set above");
-                let chain = keys
-                    .seek(sortable_key)
+                let (_, index_map) = current_index.as_ref().expect("the index map was set above");
+                let probe = IndexKeyProbe::new(sortable_key.as_ref());
+                let (dropped, leaf) = index_map
+                    .with_key_write_if_exists(&probe, cached_leaf.as_ref(), |versions| {
+                        if stamp {
+                            self.mvstore.stamp_chain_materialized(
+                                versions,
+                                materialized_frame,
+                                snapshot_ts,
+                            );
+                        }
+                        self.mvstore
+                            .gc_chain_now(versions, lwm, ckpt_max, min_reader_mark)
+                    })
+                    .map(|(dropped, _, leaf)| (dropped, leaf))
                     .expect("index row from write set must exist in inner map");
-                let mut versions = chain.write();
-                if stamp {
-                    self.mvstore.stamp_chain_materialized(
-                        &mut versions,
-                        materialized_frame,
-                        snapshot_ts,
-                    );
+                if !cached_leaf.as_ref().is_some_and(|l| Arc::ptr_eq(l, &leaf)) {
+                    cached_leaf = Some(leaf);
                 }
-                let dropped =
-                    self.mvstore
-                        .gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 self.mvstore.dec_live_version_count_approx(dropped);
             }
             processed += 1;
@@ -3704,91 +3770,6 @@ impl<K, V, C, A: SkiplistAllocator> Drop for CollectEntry<'_, '_, K, V, C, A> {
         if let Some(entry) = self.entry.take() {
             entry.release(self.guard);
         }
-    }
-}
-
-impl<'a, 'g, K, V, C: Comparator<K>, A: SkiplistAllocator> CollectEntry<'a, 'g, K, V, C, A> {
-    fn next(&self) -> Option<Self> {
-        self.entry
-            .as_ref()
-            .expect("collect entry still held")
-            .next(self.guard)
-            .map(|entry| Self::new(entry, self.guard))
-    }
-}
-
-type IndexKeyCursor<'a, 'g, A> = LockstepCursor<'a, 'g, Arc<SortableIndexKey>, RowVersions<A>, A>;
-
-/// A cursor at the start of the keys of the index `index_id`, with the
-/// entry of the index in the index map, which the cursor walks. None if the
-/// index map has no entry for `index_id`.
-fn new_index_key_cursor<'a, 'g, Clock: LogicalClock, A: ConcurrentAllocator>(
-    mvstore: &'a MvStore<Clock, A>,
-    index_id: MVTableId,
-    guard: &'g epoch::Guard,
-) -> Option<(MVTableId, IndexRowsEntry<'a, A>, IndexKeyCursor<'a, 'g, A>)> {
-    let index = mvstore.index_rows.get(&index_id)?;
-    let keys = LockstepCursor::new(index.value(), guard);
-    Some((index_id, index, keys))
-}
-
-struct LockstepCursor<'a, 'g, K, V, A: SkiplistAllocator> {
-    map: &'a SkipMap<K, V, BasicComparator, A>,
-    current: Option<CollectEntry<'a, 'g, K, V, BasicComparator, A>>,
-    guard: &'g epoch::Guard,
-}
-
-impl<'a, 'g, K: Ord + Clone, V, A: SkiplistAllocator> LockstepCursor<'a, 'g, K, V, A> {
-    const NEAR_STEPS: usize = 8;
-
-    fn new(map: &'a SkipMap<K, V, BasicComparator, A>, guard: &'g epoch::Guard) -> Self {
-        Self {
-            map,
-            current: None,
-            guard,
-        }
-    }
-
-    /// The value of `key`, as `SkipMap::get` gives it. `advance_to` only
-    /// walks forward, so it gives None for a key that the cursor has passed.
-    /// Thus after a None from `advance_to`, this function searches again from
-    /// the head of the map.
-    fn seek(&mut self, key: &K) -> Option<&'a V> {
-        if let Some(value) = self.advance_to(key) {
-            return Some(value);
-        }
-        // Without a current entry, `advance_to` searches the map.
-        self.current = None;
-        self.advance_to(key)
-    }
-
-    fn advance_to(&mut self, key: &K) -> Option<&'a V> {
-        let mut steps = 0;
-        loop {
-            let Some(current) = self.current.as_ref() else {
-                break;
-            };
-            match current.key().cmp(key) {
-                std::cmp::Ordering::Equal => return Some(current.value()),
-                std::cmp::Ordering::Greater => return None,
-                std::cmp::Ordering::Less if steps < Self::NEAR_STEPS => {
-                    let next = current.next();
-                    self.current = next;
-                    steps += 1;
-                }
-                std::cmp::Ordering::Less => break,
-            }
-        }
-        self.current = self
-            .map
-            .range((Bound::Included(key.clone()), Bound::Unbounded))
-            .inner
-            .next(self.guard)
-            .map(|entry| CollectEntry::new(entry, self.guard));
-        self.current
-            .as_ref()
-            .filter(|current| current.key() == key)
-            .map(|current| current.value())
     }
 }
 

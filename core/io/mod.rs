@@ -1,4 +1,4 @@
-use crate::alloc::DynBoxedSlice;
+use crate::alloc::{DynBoxedSlice, DynVec};
 use crate::storage::buffer_pool::ArenaBuffer;
 use crate::storage::sqlite3_ondisk::WAL_FRAME_HEADER_SIZE;
 use crate::sync::Arc;
@@ -691,12 +691,47 @@ pub type BufferData = Pin<Box<[u8]>>;
 pub enum SharedBufferData {
     Full(Arc<DynBoxedSlice<u8>>),
     View(SharedBufferView),
+    Vec(Arc<DynVec<u8>>),
+    VecView(SharedVecBufferView),
 }
 
 #[derive(Clone)]
 pub struct SharedBufferView {
     data: Arc<DynBoxedSlice<u8>>,
     start: usize,
+}
+
+#[derive(Clone)]
+pub struct SharedVecBufferView {
+    data: Arc<DynVec<u8>>,
+    start: usize,
+}
+
+impl SharedVecBufferView {
+    fn new(data: Arc<DynVec<u8>>, start: usize) -> Self {
+        assert!(
+            start <= data.len(),
+            "SharedBufferData::from_vec_view: start ({start}) > data.len() ({})",
+            data.len()
+        );
+        Self { data, start }
+    }
+
+    pub fn len(&self) -> usize {
+        self.data.len() - self.start
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn as_slice(&self) -> &[u8] {
+        &self.data.as_slice()[self.start..]
+    }
+
+    pub fn as_ptr(&self) -> *const u8 {
+        unsafe { self.data.as_ptr().add(self.start) }
+    }
 }
 
 impl SharedBufferView {
@@ -735,10 +770,20 @@ impl SharedBufferData {
         Self::View(SharedBufferView::new(data, start))
     }
 
+    pub fn from_vec(data: Arc<DynVec<u8>>) -> Self {
+        Self::Vec(data)
+    }
+
+    pub fn from_vec_view(data: Arc<DynVec<u8>>, start: usize) -> Self {
+        Self::VecView(SharedVecBufferView::new(data, start))
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Self::Full(data) => data.len(),
             Self::View(view) => view.len(),
+            Self::Vec(data) => data.len(),
+            Self::VecView(view) => view.len(),
         }
     }
 
@@ -750,6 +795,8 @@ impl SharedBufferData {
         match self {
             Self::Full(data) => data.as_ref().as_ref(),
             Self::View(view) => view.as_slice(),
+            Self::Vec(data) => data.as_slice(),
+            Self::VecView(view) => view.as_slice(),
         }
     }
 
@@ -757,6 +804,8 @@ impl SharedBufferData {
         match self {
             Self::Full(data) => data.as_ref().as_ptr(),
             Self::View(view) => view.as_ptr(),
+            Self::Vec(data) => data.as_ptr(),
+            Self::VecView(view) => view.as_ptr(),
         }
     }
 }

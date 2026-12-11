@@ -151,13 +151,6 @@ impl<'a> CursorWorkRef<'a> {
         }
     }
 
-    /// An owned handle to the same counters, for an object that outlives this reference,
-    /// such as an MvStore iterator that counts its own entries.
-    #[cfg(debug_assertions)]
-    pub(crate) fn handle(self) -> CursorWorkHandle {
-        self.counters.clone()
-    }
-
     #[cfg(debug_assertions)]
     #[inline]
     fn bump(counter: &AtomicU64) {
@@ -168,8 +161,9 @@ impl<'a> CursorWorkRef<'a> {
     }
 
     /// Counted by the iterator of [`crate::mvcc::cursor::counted_mvcc_iterator`].
-    #[cfg(debug_assertions)]
+    #[inline(always)]
     pub(crate) fn mvcc_entry_examined(self) {
+        #[cfg(debug_assertions)]
         Self::bump(&self.counters.mvcc_entries_examined);
     }
 

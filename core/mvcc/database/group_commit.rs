@@ -1,9 +1,7 @@
 use super::{LogRecord, TxID};
 use crate::io::Completion;
 use crate::storage::wal::TursoRwLock;
-#[cfg(any(test, feature = "test_helper"))]
-use crate::sync::atomic::AtomicUsize;
-use crate::sync::atomic::{AtomicBool, Ordering};
+use crate::sync::atomic::{fence, AtomicBool, AtomicUsize, Ordering};
 use crate::sync::Arc;
 use crate::sync::Mutex;
 use crate::SyncMode;
@@ -67,10 +65,25 @@ pub(crate) enum GroupWork {
     None,
 }
 
+pub(crate) enum EnqueueOrLead {
+    Lead {
+        writing: QueuedCommit,
+        rest: VecDeque<QueuedCommit>,
+    },
+    SyncPrefix {
+        ticket: u64,
+    },
+    Wait {
+        ticket: u64,
+    },
+}
+
 #[derive(Debug)]
 pub(crate) struct CommitCoordinator {
     pub pager_commit_lock: Arc<TursoRwLock>,
     group_commit_enabled: AtomicBool,
+    parked_count: AtomicUsize,
+    has_unsynced_full_sync: AtomicBool,
     group: Mutex<GroupState>,
     #[cfg(any(test, feature = "test_helper"))]
     last_group_size: AtomicUsize,
@@ -83,6 +96,8 @@ impl CommitCoordinator {
         Self {
             pager_commit_lock: Arc::new(TursoRwLock::new()),
             group_commit_enabled: AtomicBool::new(true),
+            parked_count: AtomicUsize::new(0),
+            has_unsynced_full_sync: AtomicBool::new(false),
             group: Mutex::new(GroupState {
                 next_ticket: 0,
                 durable_through: 0,
@@ -109,25 +124,37 @@ impl CommitCoordinator {
     pub(crate) fn park(&self, ticket: u64) -> Completion {
         #[cfg(any(test, feature = "test_helper"))]
         self.park_calls.fetch_add(1, Ordering::Relaxed);
+        self.parked_count.fetch_add(1, Ordering::SeqCst);
         let mut group = self.group.lock();
         let can_progress = group.durable_through >= ticket
             || group.retry.contains(&ticket)
             || !self.pager_commit_lock.is_write_locked();
         if can_progress {
+            self.parked_count.fetch_sub(1, Ordering::Relaxed);
             return Completion::new_yield();
         }
-        group
-            .parked
-            .entry(ticket)
-            .or_insert_with(Completion::new_wait)
-            .clone()
+        match group.parked.entry(ticket) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                let completion = Completion::new_wait();
+                entry.insert(completion.clone());
+                completion
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                self.parked_count.fetch_sub(1, Ordering::Relaxed);
+                entry.get().clone()
+            }
+        }
     }
 
     pub(crate) fn unlock_pager_commit_lock(&self) {
         self.pager_commit_lock.unlock();
+        fence(Ordering::SeqCst);
+        if self.parked_count.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let woken = {
             let mut group = self.group.lock();
-            take_parked_through(&mut group, u64::MAX)
+            take_parked_through(&mut group, u64::MAX, &self.parked_count)
         };
         wake(woken);
     }
@@ -140,6 +167,7 @@ impl CommitCoordinator {
         self.group_commit_enabled.store(enabled, Ordering::Release);
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, tx_id: TxID, log_record: LogRecord, sync_mode: SyncMode) -> u64 {
         let mut group = self.group.lock();
         group.next_ticket += 1;
@@ -151,6 +179,59 @@ impl CommitCoordinator {
             sync_mode,
         });
         ticket
+    }
+
+    /// Fast-path entry into group commit: tries the commit lock up front so an
+    /// uncontended committer takes leadership under a single mutex acquisition
+    /// without going through `AwaitGroupCommit`.
+    pub(crate) fn try_lead_or_enqueue(
+        &self,
+        tx_id: TxID,
+        log_record: LogRecord,
+        sync_mode: SyncMode,
+    ) -> EnqueueOrLead {
+        let got_lock = self.pager_commit_lock.write();
+        let mut group = self.group.lock();
+        group.next_ticket += 1;
+        let ticket = group.next_ticket;
+        let entry = QueuedCommit {
+            ticket,
+            tx_id,
+            log_record,
+            sync_mode,
+        };
+        if !got_lock {
+            group.pending.push_back(entry);
+            return EnqueueOrLead::Wait { ticket };
+        }
+        if !group.retry.is_empty() {
+            group.pending.push_back(entry);
+            if group.written_through > group.durable_through {
+                return EnqueueOrLead::SyncPrefix { ticket };
+            }
+            drop(group);
+            self.unlock_pager_commit_lock();
+            return EnqueueOrLead::Wait { ticket };
+        }
+        if group.pending.is_empty() {
+            #[cfg(any(test, feature = "test_helper"))]
+            self.last_group_size.store(1, Ordering::Release);
+            EnqueueOrLead::Lead {
+                writing: entry,
+                rest: VecDeque::new(),
+            }
+        } else {
+            group.pending.push_back(entry);
+            let writing = group
+                .pending
+                .pop_front()
+                .expect("pending queue is non-empty");
+            let rest = std::mem::take(&mut group.pending);
+            #[cfg(any(test, feature = "test_helper"))]
+            self.last_group_size
+                .store(rest.len() + 1, Ordering::Release);
+            EnqueueOrLead::Lead { writing, rest }
+        }
     }
 
     #[cfg(test)]
@@ -195,19 +276,64 @@ impl CommitCoordinator {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn mark_durable(&self, ticket: u64) {
         let woken = {
             let mut group = self.group.lock();
             let ticket = dense_prefix_cap(ticket, group.written_through, &group.retry);
             group.durable_through = group.durable_through.max(ticket);
             let durable_through = group.durable_through;
+            self.has_unsynced_full_sync.store(
+                group.full_sync_written_through > durable_through,
+                Ordering::Release,
+            );
             // request_retry runs before a later commit is marked durable.
-            group
-                .dropped_claimed
-                .retain(|&dropped| dropped > durable_through);
-            take_parked_through(&mut group, durable_through)
+            if !group.dropped_claimed.is_empty() {
+                group
+                    .dropped_claimed
+                    .retain(|&dropped| dropped > durable_through);
+            }
+            take_parked_through(&mut group, durable_through, &self.parked_count)
         };
         wake(woken);
+    }
+
+    pub(crate) fn mark_durable_written(&self) {
+        let woken = {
+            let mut group = self.group.lock();
+            let ticket =
+                dense_prefix_cap(group.written_through, group.written_through, &group.retry);
+            group.durable_through = group.durable_through.max(ticket);
+            let durable_through = group.durable_through;
+            self.has_unsynced_full_sync.store(
+                group.full_sync_written_through > durable_through,
+                Ordering::Release,
+            );
+            if !group.dropped_claimed.is_empty() {
+                group
+                    .dropped_claimed
+                    .retain(|&dropped| dropped > durable_through);
+            }
+            take_parked_through(&mut group, durable_through, &self.parked_count)
+        };
+        wake(woken);
+    }
+
+    /// Combines `note_written`, optional `note_full_sync_written`, and
+    /// `clear_issued` under a single lock acquisition.
+    pub(crate) fn finish_written_record(&self, ticket: u64, full_sync: bool) {
+        let mut group = self.group.lock();
+        group.dropped_claimed.remove(&ticket);
+        if group.retry.is_empty() || !group.retry.iter().any(|&hole| hole <= ticket) {
+            group.written_through = group.written_through.max(ticket);
+        }
+        if full_sync {
+            group.full_sync_written_through = group.full_sync_written_through.max(ticket);
+            if group.full_sync_written_through > group.durable_through {
+                self.has_unsynced_full_sync.store(true, Ordering::Release);
+            }
+        }
+        group.issued = None;
     }
 
     pub(crate) fn durable_through(&self) -> u64 {
@@ -223,16 +349,11 @@ impl CommitCoordinator {
         group.written_through = group.written_through.max(ticket);
     }
 
-    pub(crate) fn note_full_sync_written(&self, ticket: u64) {
-        let mut group = self.group.lock();
-        group.full_sync_written_through = group.full_sync_written_through.max(ticket);
-    }
-
     pub(crate) fn needs_full_sync(&self) -> bool {
-        let group = self.group.lock();
-        group.full_sync_written_through > group.durable_through
+        self.has_unsynced_full_sync.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(crate) fn written_through(&self) -> u64 {
         self.group.lock().written_through
     }
@@ -241,7 +362,9 @@ impl CommitCoordinator {
     pub(crate) fn drop_pending(&self, ticket: u64) -> bool {
         let mut group = self.group.lock();
         group.retry.remove(&ticket);
-        group.parked.remove(&ticket);
+        if group.parked.remove(&ticket).is_some() {
+            self.parked_count.fetch_sub(1, Ordering::Relaxed);
+        }
         if let Some(index) = group
             .pending
             .iter()
@@ -270,7 +393,15 @@ impl CommitCoordinator {
                 if group.durable_through >= ticket {
                     group.durable_through = ticket.saturating_sub(1);
                 }
-                group.parked.remove(&ticket)
+                self.has_unsynced_full_sync.store(
+                    group.full_sync_written_through > group.durable_through,
+                    Ordering::Release,
+                );
+                let removed = group.parked.remove(&ticket);
+                if removed.is_some() {
+                    self.parked_count.fetch_sub(1, Ordering::Relaxed);
+                }
+                removed
             }
         };
         wake(woken);
@@ -322,11 +453,22 @@ impl CommitCoordinator {
     }
 }
 
-fn take_parked_through(group: &mut GroupState, through: u64) -> Vec<Completion> {
+fn take_parked_through(
+    group: &mut GroupState,
+    through: u64,
+    parked_count: &AtomicUsize,
+) -> Vec<Completion> {
+    if group.parked.is_empty() {
+        return Vec::new();
+    }
     let keep = group.parked.split_off(&through.saturating_add(1));
-    std::mem::replace(&mut group.parked, keep)
+    let woken: Vec<Completion> = std::mem::replace(&mut group.parked, keep)
         .into_values()
-        .collect()
+        .collect();
+    if !woken.is_empty() {
+        parked_count.fetch_sub(woken.len(), Ordering::Relaxed);
+    }
+    woken
 }
 
 fn wake(parked: impl IntoIterator<Item = Completion>) {

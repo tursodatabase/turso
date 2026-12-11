@@ -2877,7 +2877,7 @@ fn emit_update_index_and_fk_checks(
             record_reg: ctx.record_reg,
             unpacked_start: Some(ctx.idx_start_reg),
             unpacked_count: Some((ctx.num_cols + 1) as u32),
-            flags: IdxInsertFlags::new().nchange(true),
+            flags: IdxInsertFlags::new().nchange(true).preflight_checked(true),
         });
 
         if let Some(label) = skip_insert_label {

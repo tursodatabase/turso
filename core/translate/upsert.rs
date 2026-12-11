@@ -1345,7 +1345,7 @@ pub fn emit_upsert(
                 record_reg: pending.record_reg,
                 unpacked_start: Some(pending.ins_start),
                 unpacked_count: Some((k + 1) as u32),
-                flags: IdxInsertFlags::new().nchange(true),
+                flags: IdxInsertFlags::new().nchange(true).preflight_checked(true),
             });
 
             if let Some(lbl) = maybe_skip_ins {

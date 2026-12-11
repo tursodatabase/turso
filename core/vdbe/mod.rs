@@ -1149,6 +1149,9 @@ pub struct ProgramState {
     pub(crate) extension_state: crate::native_ext::ExtensionState,
     pub pc: InsnReference,
     pub(crate) cursors: Vec<Option<Cursor>>,
+    /// Recycled MVCC cursors parked by `op_close` or `ProgramState::reset` so repeated
+    /// executions of a prepared statement reuse leaf/map caches and avoid per-row Box allocs.
+    pub(crate) recycled_mvcc_cursors: Vec<Option<Box<dyn crate::storage::btree::CursorTrait>>>,
     /// Database id associated with each opened cursor. Ephemeral and pseudo
     /// cursors have no database id.
     cursor_databases: Vec<Option<usize>>,
@@ -1379,6 +1382,7 @@ impl ProgramState {
             extension_state: crate::native_ext::ExtensionState::None,
             pc: 0,
             cursors,
+            recycled_mvcc_cursors: Vec::new(),
             cursor_databases,
             index_method_contexts: vec![None; max_cursors],
             closed_index_method_cursors: Vec::new(),
@@ -1576,10 +1580,11 @@ impl ProgramState {
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
         self.cursor_databases.fill(None);
-        for (cursor, context) in self
+        for (idx, (cursor, context)) in self
             .cursors
             .iter_mut()
             .zip(self.index_method_contexts.iter_mut())
+            .enumerate()
         {
             if let (Some(Cursor::IndexMethod(cursor)), Some(context)) =
                 (cursor.as_mut(), context.as_ref())
@@ -1590,7 +1595,19 @@ impl ProgramState {
                 Some(Cursor::BTree(cursor, ..)) => {
                     crate::storage::btree::CursorTrait::recycle(cursor)
                 }
-                Some(Cursor::Dyn(cursor, ..)) => cursor.recycle(),
+                Some(Cursor::Dyn(mut cursor, ..)) => {
+                    if let Some(mv) =
+                        (&mut *cursor as &mut dyn std::any::Any).downcast_mut::<crate::MvCursor>()
+                    {
+                        mv.park_for_reuse();
+                        if self.recycled_mvcc_cursors.len() <= idx {
+                            self.recycled_mvcc_cursors.resize_with(idx + 1, || None);
+                        }
+                        self.recycled_mvcc_cursors[idx] = Some(cursor);
+                    } else {
+                        cursor.recycle();
+                    }
+                }
                 _ => {}
             }
             *context = None;

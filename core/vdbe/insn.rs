@@ -115,6 +115,7 @@ impl IdxInsertFlags {
     pub const NCHANGE: u8 = 0x02; // Increment the change counter
     pub const USE_SEEK: u8 = 0x04; // Skip seek if last one was same key
     pub const NO_OP_DUPLICATE: u8 = 0x08; // Do not error on duplicate key
+    pub const PREFLIGHT_CHECKED: u8 = 0x10; // Unique constraint was already checked in this statement
     pub fn new() -> Self {
         IdxInsertFlags(0)
     }
@@ -142,6 +143,14 @@ impl IdxInsertFlags {
             self.0 |= IdxInsertFlags::NCHANGE;
         } else {
             self.0 &= !IdxInsertFlags::NCHANGE;
+        }
+        self
+    }
+    pub fn preflight_checked(mut self, checked: bool) -> Self {
+        if checked {
+            self.0 |= IdxInsertFlags::PREFLIGHT_CHECKED;
+        } else {
+            self.0 &= !IdxInsertFlags::PREFLIGHT_CHECKED;
         }
         self
     }

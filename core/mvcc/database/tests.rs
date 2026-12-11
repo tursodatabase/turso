@@ -65,31 +65,37 @@ impl FailOnDemandAlloc {
 #[test]
 fn write_set_take_transfers_entries_without_cloning() {
     let mut write_set = WriteSet::<TursoAllocator>::new();
-    let row_versions: RowVersions<TursoAllocator> = Arc::new(RwLock::new(empty_version_chain()));
-    let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
+    let table_store = TableRowStore::new_in(TursoAllocator);
+    let table = table_store.get_or_create_table(MVTableId::from(-2));
+    let ((), leaf) = table
+        .with_row_write_or_insert::<(), crate::alloc::TryReserveError>(1, None, |_, _| Ok(()))
+        .unwrap();
 
-    write_set.push(row_id, Arc::clone(&row_versions));
-    let entries_ptr = write_set.entries.as_ptr();
-    let entries_capacity = write_set.entries.capacity();
-    let strong_count = Arc::strong_count(&row_versions);
+    write_set.push_table(MVTableId::from(-2), 1, &leaf);
+    let entries_ptr = write_set.table_entries.as_ptr();
+    let entries_capacity = write_set.table_entries.capacity();
+    let strong_count = Arc::strong_count(&leaf);
 
     let transferred = write_set.take();
 
-    assert!(write_set.entries.is_empty());
-    assert_eq!(transferred.entries.as_ptr(), entries_ptr);
-    assert_eq!(transferred.entries.capacity(), entries_capacity);
-    assert_eq!(Arc::strong_count(&row_versions), strong_count);
-    assert!(Arc::ptr_eq(&transferred.entries[0].1, &row_versions));
+    assert!(write_set.table_entries.is_empty());
+    assert_eq!(transferred.table_entries.as_ptr(), entries_ptr);
+    assert_eq!(transferred.table_entries.capacity(), entries_capacity);
+    assert_eq!(Arc::strong_count(&leaf), strong_count);
+    assert!(Arc::ptr_eq(&transferred.table_leaves[0], &leaf));
 }
 
 #[test]
 #[should_panic(expected = "write set cannot be modified unless transaction is active")]
 fn aborted_transaction_rejects_write_set_insert() {
     let tx = new_tx(1, 1, TransactionState::Aborted);
-    let row_versions: RowVersions<TursoAllocator> = Arc::new(RwLock::new(empty_version_chain()));
-    let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
+    let table_store = TableRowStore::new_in(TursoAllocator);
+    let table = table_store.get_or_create_table(MVTableId::from(-2));
+    let ((), leaf) = table
+        .with_row_write_or_insert::<(), crate::alloc::TryReserveError>(1, None, |_, _| Ok(()))
+        .unwrap();
 
-    tx.add_to_write_set(row_id, row_versions);
+    tx.add_table_to_write_set(MVTableId::from(-2), 1, &leaf);
 }
 
 #[test]
@@ -226,15 +232,14 @@ fn insert_version_retries_when_gc_unlinks_the_chain_during_the_lock_wait() {
     )
     .unwrap();
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
-    let unlinked = store
-        .get_or_create_table_row_entry(row_id.clone())
-        .unwrap()
-        .value()
-        .clone();
+    let table = store.rows.get_or_create_table(row_id.table_id);
+    let ((), leaf) = table
+        .with_row_write_or_insert::<(), crate::alloc::TryReserveError>(1, None, |_, _| Ok(()))
+        .unwrap();
 
-    let inserted_into = std::thread::scope(|scope| {
-        // GC locks an empty chain, and unlinks it while it holds the lock.
-        let gc_lock = unlinked.write();
+    std::thread::scope(|scope| {
+        // GC holds the leaf write lock and removes the empty key before releasing it.
+        let mut gc_lock = leaf.write_inner();
         let writer = scope.spawn(|| {
             let row_version = RowVersion {
                 id: 1,
@@ -246,18 +251,13 @@ fn insert_version_retries_when_gc_unlinks_the_chain_during_the_lock_wait() {
             };
             store.insert_version(row_id.clone(), row_version).unwrap().0
         });
-        // The writer finds the chain and then waits for its lock. If the writer is slower and
-        // finds no chain, it creates a new one, and the assertions also hold.
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(store.rows.get(&row_id).unwrap().remove());
+        assert!(gc_lock.remove_if_empty(1));
         drop(gc_lock);
-        writer.join().unwrap()
+        let _ = writer.join().unwrap();
     });
 
-    assert!(!Arc::ptr_eq(&inserted_into, &unlinked));
-    assert!(unlinked.read().is_empty());
     let mapped = store.rows.get(&row_id).unwrap();
-    assert!(Arc::ptr_eq(mapped.value(), &inserted_into));
     assert_eq!(mapped.value().read().len(), 1);
 }
 
@@ -533,12 +533,13 @@ fn seqcompact_tombstone_payload_uses_store_allocator() {
     )
     .unwrap();
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
-    let versions = store
-        .get_or_create_table_row_entry(row_id.clone())
-        .unwrap()
-        .value()
-        .clone();
-    versions.write().try_reserve(1).unwrap();
+    let table = store.rows.get_or_create_table(row_id.table_id);
+    let _ = table
+        .with_row_write_or_insert::<(), crate::alloc::TryReserveError>(1, None, |versions, _| {
+            versions.try_reserve(1)?;
+            Ok(())
+        })
+        .unwrap();
 
     alloc.fail_allocations(true);
     store.seqcompact_commit_delete(row_id, 10);
@@ -580,7 +581,7 @@ fn mv_store_insert_allocation_failure_leaves_tx_state_untouched() {
     assert!(tx.write_set.lock().is_empty());
 
     let savepoints = tx.savepoint_stack.read();
-    let savepoint = savepoints.last().unwrap();
+    let savepoint = savepoints.stack.last().unwrap();
     assert!(savepoint.created_table_versions.is_empty());
 }
 
@@ -1331,16 +1332,20 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         write_set: Mutex::new(WriteSet::new()),
         header: RwLock::new(DatabaseHeader::default()),
         header_dirty: AtomicBool::new(false),
-        savepoint_stack: RwLock::new(Vec::new()),
+        savepoint_stack: RwLock::new(super::SavepointStack::default()),
+        has_savepoints: AtomicBool::new(false),
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: super::TxSharedState::new(),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
+        removed_from_txs: AtomicBool::new(false),
+        version_id_next: AtomicU64::new(0),
+        version_id_limit: AtomicU64::new(0),
     }
 }
 
@@ -1348,7 +1353,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
 /// Why this matters: Concurrency bugs are correctness bugs: they create anomalies users can observe as wrong query results.
 #[test]
 fn test_snapshot_isolation_tx_visible1() {
-    let txs: SkipMap<TxID, Transaction> = SkipMap::from_iter([
+    let txs: super::ActiveTxs = super::ActiveTxs::from_iter([
         (1, new_tx(1, 1, TransactionState::Committed(2))),
         (2, new_tx(2, 2, TransactionState::Committed(5))),
         (3, new_tx(3, 3, TransactionState::Aborted)),
@@ -1358,7 +1363,7 @@ fn test_snapshot_isolation_tx_visible1() {
         // tx 8 with Preparing(3): current_tx (begin_ts=4) can speculatively read
         (8, new_tx(8, 1, TransactionState::Preparing(3))),
     ]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let finalized_tx_states = super::FinalizedTxStates::new();
 
     let current_tx = new_tx(4, 4, TransactionState::Preparing(7));
 
@@ -1459,9 +1464,9 @@ fn test_snapshot_isolation_tx_visible1() {
 
 #[test]
 fn test_visibility_uses_finalized_state_for_removed_committed_tx() {
-    let txs: SkipMap<TxID, Transaction> = SkipMap::new();
-    let finalized_tx_states: SkipMap<TxID, TransactionState> =
-        SkipMap::from_iter([(42, TransactionState::Committed(5))]);
+    let txs: super::ActiveTxs = super::ActiveTxs::new();
+    let finalized_tx_states =
+        super::FinalizedTxStates::from_iter([(42, TransactionState::Committed(5))]);
     let reader = new_tx(7, 10, TransactionState::Active);
 
     let inserted_row = RowVersion {
@@ -1534,9 +1539,9 @@ fn test_gc_keeps_finalized_tx_state_of_tx_still_in_txs() {
 /// and adds to CommitDepSet.
 #[test]
 fn test_commit_dependency_speculative_read() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let txs: super::ActiveTxs =
+        super::ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
+    let finalized_tx_states = super::FinalizedTxStates::new();
 
     // Reader with begin_ts=10 > end_ts=5 → speculative read → dependency
     let reader = new_tx(2, 10, TransactionState::Active);
@@ -1568,9 +1573,9 @@ fn test_commit_dependency_speculative_read() {
 /// and decrements their CommitDepCounter.
 #[test]
 fn test_commit_dependency_cascade_abort() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let txs: super::ActiveTxs =
+        super::ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
+    let finalized_tx_states = super::FinalizedTxStates::new();
 
     let reader = new_tx(2, 10, TransactionState::Active);
 
@@ -1613,8 +1618,8 @@ fn test_commit_dependency_cascade_abort() {
 /// Test that registering a dependency on an already-committed tx is a no-op.
 #[test]
 fn test_commit_dependency_already_committed() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Committed(5)))]);
+    let txs: super::ActiveTxs =
+        super::ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Committed(5)))]);
 
     let reader = new_tx(2, 10, TransactionState::Active);
 
@@ -1627,8 +1632,8 @@ fn test_commit_dependency_already_committed() {
 /// Test that registering a dependency on an already-aborted tx sets AbortNow.
 #[test]
 fn test_commit_dependency_already_aborted() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Aborted))]);
+    let txs: super::ActiveTxs =
+        super::ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Aborted))]);
 
     let reader = new_tx(2, 10, TransactionState::Active);
 
@@ -1641,11 +1646,11 @@ fn test_commit_dependency_already_aborted() {
 /// Test speculative ignore in is_end_visible registers dependency.
 #[test]
 fn test_commit_dependency_speculative_ignore() {
-    let txs: SkipMap<TxID, Transaction> = SkipMap::from_iter([
+    let txs: super::ActiveTxs = super::ActiveTxs::from_iter([
         (1, new_tx(1, 1, TransactionState::Committed(2))),
         (3, new_tx(3, 3, TransactionState::Preparing(5))),
     ]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let finalized_tx_states = super::FinalizedTxStates::new();
 
     // Reader with begin_ts=10 > end_ts=5: will speculatively ignore (treat as deleted)
     let reader = new_tx(4, 10, TransactionState::Active);
@@ -1796,9 +1801,9 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
 /// register one commit dependency (dedup).
 #[test]
 fn test_commit_dependency_multiple_reads_dedup() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let txs: super::ActiveTxs =
+        super::ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
+    let finalized_tx_states = super::FinalizedTxStates::new();
 
     let reader = new_tx(2, 10, TransactionState::Active);
 
@@ -2129,8 +2134,8 @@ fn test_commit_dep_threaded_readonly_abort_cascades() {
 /// a concurrent drain could fetch_sub(1) on a zero counter, wrapping to MAX.
 #[test]
 fn test_commit_dependency_counter_no_underflow() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
+    let txs: super::ActiveTxs =
+        super::ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
     let reader = new_tx(2, 10, TransactionState::Active);
 
     // Register dependency: counter should go 0 → 1
@@ -2151,8 +2156,8 @@ fn test_commit_dependency_counter_no_underflow() {
 /// tx from txs, so register_commit_dependency saw None and assumed "committed."
 #[test]
 fn test_commit_dependency_terminated_tx_sets_abort() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Terminated))]);
+    let txs: super::ActiveTxs =
+        super::ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Terminated))]);
 
     let reader = new_tx(2, 10, TransactionState::Active);
     register_commit_dependency(&txs, &reader, 1);
@@ -2175,7 +2180,7 @@ fn test_commit_dependency_terminated_tx_sets_abort() {
 /// from the map (Issue #3 fix ensures this).
 #[test]
 fn test_commit_dependency_missing_tx_assumes_committed() {
-    let txs: SkipMap<TxID, Transaction> = SkipMap::new();
+    let txs: super::ActiveTxs = super::ActiveTxs::new();
 
     let reader = new_tx(2, 10, TransactionState::Active);
     register_commit_dependency(&txs, &reader, 99);
@@ -2439,15 +2444,16 @@ fn commit_dep_finish_writer_commit(mvcc_store: &Arc<crate::MvStore>, writer_tx_i
         panic!("writer should be preparing");
     };
     for entry in mvcc_store.rows.iter() {
-        let mut rvs = entry.value().write();
-        for rv in rvs.iter_mut() {
-            if rv.begin() == Some(TxTimestampOrID::TxID(writer_tx_id)) {
-                rv.set_begin(Some(TxTimestampOrID::Timestamp(end_ts)));
+        entry.value().with_write(|rvs| {
+            for rv in rvs.iter_mut() {
+                if rv.begin() == Some(TxTimestampOrID::TxID(writer_tx_id)) {
+                    rv.set_begin(Some(TxTimestampOrID::Timestamp(end_ts)));
+                }
+                if rv.end() == Some(TxTimestampOrID::TxID(writer_tx_id)) {
+                    rv.set_end(Some(TxTimestampOrID::Timestamp(end_ts)));
+                }
             }
-            if rv.end() == Some(TxTimestampOrID::TxID(writer_tx_id)) {
-                rv.set_end(Some(TxTimestampOrID::Timestamp(end_ts)));
-            }
-        }
+        });
     }
     writer_tx.state.store(TransactionState::Committed(end_ts));
     for dep_tx_id in writer_tx.commit_dep_set.lock().drain() {
@@ -2481,11 +2487,15 @@ fn transaction_display() {
     let tx_id = 42;
     let begin_ts = 20250914;
 
-    let empty_versions = || Arc::new(RwLock::new(empty_version_chain()));
+    let table_store = TableRowStore::new_in(TursoAllocator);
+    let table = table_store.get_or_create_table((-2).into());
+    let ((), leaf) = table
+        .with_row_write_or_insert::<(), crate::alloc::TryReserveError>(11, None, |_, _| Ok(()))
+        .unwrap();
     let write_set = Mutex::new({
         let mut write_set: WriteSet = WriteSet::new();
-        write_set.push(RowID::new((-2).into(), RowKey::Int(11)), empty_versions());
-        write_set.push(RowID::new((-2).into(), RowKey::Int(13)), empty_versions());
+        write_set.push_table((-2).into(), 11, &leaf);
+        write_set.push_table((-2).into(), 13, &leaf);
         write_set
     });
 
@@ -2496,16 +2506,20 @@ fn transaction_display() {
         write_set,
         header: RwLock::new(DatabaseHeader::default()),
         header_dirty: AtomicBool::new(false),
-        savepoint_stack: RwLock::new(Vec::new()),
+        savepoint_stack: RwLock::new(super::SavepointStack::default()),
+        has_savepoints: AtomicBool::new(false),
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: super::TxSharedState::new(),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
+        removed_from_txs: AtomicBool::new(false),
+        version_id_next: AtomicU64::new(0),
+        version_id_limit: AtomicU64::new(0),
     };
 
     let expected = "{ state: Preparing(20250915), id: 42, begin_ts: 20250914, write_set: [RowID { table_id: MVTableId(-2), row_id: Int(11) }, RowID { table_id: MVTableId(-2), row_id: Int(13) }] }";
@@ -4231,20 +4245,22 @@ fn commit_validation_reports_conflict_for_evicted_tombstone_writer() {
         row_id: RowKey::Int(1),
     };
     let entry = db.mvcc_store.rows.get(&row_id).unwrap();
-    entry.value().write().push(RowVersion {
-        id: 0,
-        begin: PackedTs::pack(None),
-        end: PackedTs::pack(Some(TxTimestampOrID::TxID(evicted_writer))),
-        data: generate_simple_string_row((-2).into(), 1, "original").data,
-        btree_resident: true,
-        materialized_at: WalPos::ORIGIN,
+    entry.value().with_write(|rvs| {
+        rvs.push(RowVersion {
+            id: 0,
+            begin: PackedTs::pack(None),
+            end: PackedTs::pack(Some(TxTimestampOrID::TxID(evicted_writer))),
+            data: generate_simple_string_row((-2).into(), 1, "original").data,
+            btree_resident: true,
+            materialized_at: WalPos::ORIGIN,
+        });
     });
     drop(entry);
 
     // The evicted writer committed, so T2 must lose with a write-write
     // conflict — not a panic.
     assert!(matches!(
-        commit_tx(db.mvcc_store.clone(), &conn2, tx2),
+        commit_tx(db.mvcc_store, &conn2, tx2),
         Err(LimboError::WriteWriteConflict)
     ));
 }

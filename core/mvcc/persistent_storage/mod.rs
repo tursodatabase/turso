@@ -1,7 +1,7 @@
 use crate::io::FileSyncType;
 use crate::storage::encryption::EncryptionContext;
 use crate::storage::sqlite3_ondisk::DatabaseHeader;
-use crate::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use crate::sync::Arc;
 use crate::sync::RwLock;
 use crate::turso_assert;
@@ -70,6 +70,12 @@ pub trait DurableStorage: Send + Sync + Debug {
     /// work that must finish before commit publication.
     fn on_log_write_complete(&self) -> Result<Completion> {
         Ok(Completion::new_yield())
+    }
+
+    /// Returns whether `on_log_write_complete` performs extra durability work.
+    /// When false, the commit path skips calling it and avoids allocating a yield completion.
+    fn has_on_log_write_complete(&self) -> bool {
+        true
     }
 
     /// Persist the current logical-log header to durable storage.
@@ -143,6 +149,9 @@ pub struct Storage {
     pub logical_log: RwLock<LogicalLog>,
     /// Shadowed from LogicalLog::offset for lock-free should_checkpoint() reads.
     log_offset: AtomicU64,
+    /// Shadowed from LogicalLog::has_pending_header_change() to avoid locking
+    /// `logical_log` on the common upgrade_header_for_log_tx no-op path.
+    has_pending_header_change: AtomicBool,
     checkpoint_threshold: AtomicI64,
 }
 
@@ -155,6 +164,7 @@ impl Storage {
         Self {
             logical_log: RwLock::new(LogicalLog::new(file, io, encryption_ctx)),
             log_offset: AtomicU64::new(0),
+            has_pending_header_change: AtomicBool::new(false),
             checkpoint_threshold: AtomicI64::new(DEFAULT_LOG_CHECKPOINT_THRESHOLD),
         }
     }
@@ -167,6 +177,8 @@ impl Storage {
         let mut log = self.logical_log.write();
         let result = f(&mut log);
         self.log_offset.store(log.offset, Ordering::Relaxed);
+        self.has_pending_header_change
+            .store(log.has_pending_header_change(), Ordering::Release);
         result
     }
 }
@@ -216,7 +228,19 @@ impl DurableStorage for Storage {
     }
 
     fn upgrade_header_for_log_tx(&self, m: &LogRecord) -> Result<Option<Completion>> {
+        #[cfg(feature = "conn_raw_api")]
+        let portable_changes_enabled = m.portable_changes_enabled || !m.portable_changes.is_empty();
+        #[cfg(not(feature = "conn_raw_api"))]
+        let portable_changes_enabled = false;
+
+        if !portable_changes_enabled && !self.has_pending_header_change.load(Ordering::Acquire) {
+            return Ok(None);
+        }
         self.with_log(|log| log.upgrade_header_for_log_tx(m))
+    }
+
+    fn has_on_log_write_complete(&self) -> bool {
+        false
     }
 
     fn sync(&self, sync_type: FileSyncType) -> Result<Completion> {

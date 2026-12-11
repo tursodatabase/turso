@@ -1,13 +1,14 @@
 use crate::alloc::{ConcurrentAllocator, TursoAllocator};
-use crate::skiplist::{comparator::BasicComparator, map::Entry};
 use crate::turso_assert;
 use crate::types::IOResultOr;
 use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TxSharedState,
+    create_seek_range, ChainView, IndexKeyProbe, IndexLeaf, IndexPrefixProbe, IndexRangeIter,
+    IndexRowValue, IndexRowsMap, MVTableId, MvStore, MvccReadSnapshot, Row, RowID, RowKey, RowLeaf,
+    RowidAllocator, SingleTableRangeIter, SortableIndexKey, TableRowMap, TableRowStore,
+    TableRowValue, Transaction,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -17,8 +18,8 @@ use crate::sync::atomic::Ordering as AtomicOrdering;
 use crate::sync::Arc;
 use crate::translate::plan::IterationDirection;
 use crate::types::{
-    compare_immutable, IOCompletions, IOResult, ImmutableRecord, IndexInfo, SeekKey, SeekOp,
-    SeekResult, Value, ValueRef,
+    compare_immutable, IOCompletions, IOResult, ImmutableRecord, IndexInfo, RecordBuf, SeekKey,
+    SeekOp, SeekResult, Value, ValueRef,
 };
 use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, CursorWorkRef};
 use crate::vdbe::Register;
@@ -29,6 +30,12 @@ use std::fmt::Debug;
 use std::ops::Bound;
 #[cfg(any(test, injected_yields))]
 use strum::EnumCount;
+
+#[derive(Clone, Debug)]
+enum ChainHandle<A: ConcurrentAllocator = TursoAllocator> {
+    Table(TableRowValue<A>),
+    Index(IndexRowValue<A>),
+}
 
 #[derive(Clone)]
 enum CursorPosition<A: ConcurrentAllocator = TursoAllocator> {
@@ -41,9 +48,9 @@ enum CursorPosition<A: ConcurrentAllocator = TursoAllocator> {
         in_btree: bool,
         /// Resolved MVCC version chain for this row, captured from the range
         /// iterator so `read_mvcc_current_row` can skip a second `self.rows.get`.
-        /// `Some` only for MVCC table rows reached via the scan path; `None`
-        /// (btree rows, index rows, seek/insert positions) falls back to a lookup.
-        versions: Option<RowVersions<A>>,
+        /// `Some` only for MVCC rows reached via the scan or point-lookup path; `None`
+        /// (btree rows, insert positions) falls back to a lookup.
+        versions: Option<ChainHandle<A>>,
     },
     /// We have reached the end of the table.
     End,
@@ -142,6 +149,28 @@ fn current_pos_is_only_row_of_seek_key(
             *current == *target
         }
         (RowKey::Record(current), SeekKey::IndexKey(target), MvccCursorType::Index(index_info)) => {
+            let target_cols = target.column_count();
+            let indexed_cols = index_info.num_cols - usize::from(index_info.has_rowid);
+            if target_cols != index_info.num_cols
+                && !(index_info.is_unique && target_cols == indexed_cols)
+            {
+                return Ok(false);
+            }
+            if let Some(key_info) = index_info.key_info.first() {
+                if matches!(
+                    key_info.collation,
+                    crate::translate::collate::CollationSeq::Text(_)
+                ) {
+                    if let (Some(a), Some(b)) = (
+                        SortableIndexKey::first_integer(target.get_payload()),
+                        current.first_int_with_cols(),
+                    ) {
+                        if a != b {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
             // This is the check of `seek_key_names_one_row`. The seek key is decoded once
             // for both checks, because each seek with an equality operator comes here.
             let target_values = target.get_values_inline()?;
@@ -149,7 +178,7 @@ fn current_pos_is_only_row_of_seek_key(
                 && compare_immutable(
                     target_values.iter(),
                     current.key.get_values_inline()?.iter(),
-                    &index_info.key_info[..target.column_count()],
+                    &index_info.key_info[..target_cols],
                 )
                 .is_eq()
         }
@@ -199,7 +228,7 @@ fn cursor_yield_key(tx_id: u64, table_id: MVTableId) -> u64 {
 #[derive(Debug, Clone)]
 struct DualCursorPeek<A: ConcurrentAllocator = TursoAllocator> {
     /// Head of the MvStore
-    mvcc_peek: CursorPeek<RowVersions<A>>,
+    mvcc_peek: CursorPeek<ChainHandle<A>>,
     /// Head of the B-tree
     btree_peek: CursorPeek<()>,
 }
@@ -298,99 +327,6 @@ pub enum MvccCursorType {
     Index(Arc<IndexInfo>),
 }
 
-pub(crate) type MvccEntry<'l, T, A = TursoAllocator> =
-    Entry<'l, T, RowVersions<A>, BasicComparator, A>;
-
-pub(crate) type MvccIterator<'l, T, A = TursoAllocator> =
-    Box<dyn Iterator<Item = MvccEntry<'l, T, A>> + Send + Sync>;
-
-/// Extends the lifetime of a SkipMap iterator to `'static`.
-///
-/// # Why a macro instead of a function?
-///
-/// Rust's `crate::skiplist::map::Entry<'a, K, V>` is *invariant* over `K`, meaning
-/// the lifetime `'a` cannot be coerced through a function boundary. When we try to pass
-/// `Box<dyn Iterator<Item = Entry<'_, K, V>>>` to a function expecting a generic lifetime,
-/// the compiler cannot unify the lifetimes across the function call.
-///
-/// A macro expands inline at the call site, avoiding the function boundary entirely and
-/// allowing the explicit transmute with both source and destination types specified.
-///
-/// # Safety
-///
-/// The caller must ensure that the underlying `SkipMap` from which the iterator was created
-/// outlives the returned iterator. This is guaranteed when:
-/// - For table iterators: The `MvStore.rows` SkipMap is held in an `Arc<MvStore>` that
-///   outlives the cursor.
-/// - For index iterators: The `MvStore.index_rows` SkipMap is held in an `Arc<MvStore>`
-///   that outlives the cursor.
-macro_rules! static_iterator_hack {
-    ($iter:expr, $key_type:ty) => {
-        static_iterator_hack!($iter, $key_type, crate::alloc::TursoAllocator)
-    };
-    ($iter:expr, $key_type:ty, $alloc:ty) => {
-        // SAFETY: See macro documentation above.
-        unsafe {
-            std::mem::transmute::<
-                Box<
-                    dyn Iterator<Item = crate::mvcc::cursor::MvccEntry<'_, $key_type, $alloc>>
-                        + Send
-                        + Sync,
-                >,
-                Box<
-                    dyn Iterator<Item = crate::mvcc::cursor::MvccEntry<'static, $key_type, $alloc>>
-                        + Send
-                        + Sync,
-                >,
-            >($iter)
-        }
-    };
-}
-
-pub(crate) use static_iterator_hack;
-
-/// Counts the work of an MvStore iterator that a cursor uses: one seek when it is made,
-/// and one examined entry for each entry that it returns. All MvStore iterators of
-/// cursors go through this function, so the counts do not depend on each call site.
-/// In release builds it returns `iter` unchanged.
-pub(crate) fn counted_mvcc_iterator<T: 'static, A: ConcurrentAllocator>(
-    iter: MvccIterator<'static, T, A>,
-    work: CursorWorkRef<'_>,
-) -> MvccIterator<'static, T, A> {
-    work.mvcc_seek();
-    #[cfg(debug_assertions)]
-    {
-        Box::new(CountedMvccIterator {
-            inner: iter,
-            work: work.handle(),
-        })
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        iter
-    }
-}
-
-/// See [`counted_mvcc_iterator`].
-#[cfg(debug_assertions)]
-struct CountedMvccIterator<I> {
-    inner: I,
-    work: CursorWorkHandle,
-}
-
-#[cfg(debug_assertions)]
-impl<I: Iterator> Iterator for CountedMvccIterator<I> {
-    type Item = I::Item;
-
-    fn next(&mut self) -> Option<I::Item> {
-        let item = self.inner.next();
-        if item.is_some() {
-            cursor_work(&self.work).mvcc_entry_examined();
-        }
-        item
-    }
-}
-
 /// Forward scan over `index_rows`, co-advanced with the B-tree cursor so the
 /// per-row "is this B-tree row shadowed by MVCC?" check is an amortized-O(1)
 /// merge step instead of an `index_rows.get()` (O(log N)) per scanned row.
@@ -418,12 +354,12 @@ enum IndexShadowScanState<A: ConcurrentAllocator = TursoAllocator> {
     /// Not yet created; built lazily on the next shadow check.
     #[default]
     Uninitialized,
-    /// Positioned at `key`, holding its version chain. The shadow bit is resolved
+    /// Positioned at `key`, holding its version handle. The shadow bit is resolved
     /// lazily (only when a B-tree row matches this key exactly).
     Peeked {
-        iter: MvccIterator<'static, Arc<SortableIndexKey>, A>,
+        iter: Box<IndexRangeIter<A>>,
         key: Arc<SortableIndexKey>,
-        versions: RowVersions<A>,
+        value: IndexRowValue<A>,
     },
     /// Ran past the last version; every remaining B-tree row is visible.
     Exhausted,
@@ -437,18 +373,20 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
         self.state = IndexShadowScanState::Uninitialized;
     }
 
-    /// Advance `iter` to its next entry, cloning the key and version-chain `Arc`
-    /// (both cheap) so no borrowed skiplist `Entry` is held afterward. The shadow
-    /// bit is deliberately not resolved here. See [`IndexShadowScanState::Peeked`].
+    /// Advance `iter` to its next entry. The shadow bit is resolved lazily.
     fn advance(
-        mut iter: MvccIterator<'static, Arc<SortableIndexKey>, A>,
+        mut iter: Box<IndexRangeIter<A>>,
+        work: CursorWorkRef<'_>,
     ) -> IndexShadowScanState<A> {
         match iter.next() {
-            Some(entry) => IndexShadowScanState::Peeked {
-                key: entry.key().clone(),
-                versions: entry.value().clone(),
-                iter,
-            },
+            Some(entry) => {
+                work.mvcc_entry_examined();
+                IndexShadowScanState::Peeked {
+                    key: entry.key().clone(),
+                    value: entry.value().clone(),
+                    iter,
+                }
+            }
             None => IndexShadowScanState::Exhausted,
         }
     }
@@ -472,30 +410,18 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
             self.epoch = epoch;
         }
         if matches!(self.state, IndexShadowScanState::Uninitialized) {
-            // Scoped so the skiplist guard drops before later `db` borrows.
-            let iter = {
-                // Avoid allocating skiplist here with `try_get_or_insert_with`
-                let index_rows = db.index_rows.get(&table_id);
-                // Seed at the first index key >= the B-tree key rather than at
-                // the start of `index_rows`, so a seek-initiated scan does not
-                // re-walk every preceding version on its first row check.
-                let iter_box: Box<
-                    dyn Iterator<Item = MvccEntry<'_, Arc<SortableIndexKey>, A>> + Send + Sync,
-                > = match index_rows {
-                    Some(index_rows) => {
-                        Box::new(index_rows.value().range::<SortableIndexKey, _>((
-                            std::ops::Bound::Included(key.as_ref()),
-                            std::ops::Bound::Unbounded,
-                        )))
-                    }
-                    None => Box::new(std::iter::empty()),
-                };
-                counted_mvcc_iterator(
-                    static_iterator_hack!(iter_box, Arc<SortableIndexKey>, A),
-                    work,
-                )
+            work.mvcc_seek();
+            self.state = match db.index_rows.get(&table_id) {
+                Some(index_rows) => {
+                    let iter = Box::new(index_rows.value().range_directed(
+                        std::ops::Bound::Included(key.clone()),
+                        std::ops::Bound::Unbounded,
+                        IterationDirection::Forwards,
+                    ));
+                    Self::advance(iter, work)
+                }
+                None => IndexShadowScanState::Exhausted,
             };
-            self.state = Self::advance(iter);
         }
         loop {
             match &self.state {
@@ -504,7 +430,7 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
                 IndexShadowScanState::Uninitialized => unreachable!("created just above"),
                 IndexShadowScanState::Peeked {
                     key: scan_key,
-                    versions,
+                    value,
                     ..
                 } => match scan_key.as_ref().cmp(key.as_ref()) {
                     // No version exactly at this key -> visible.
@@ -512,7 +438,7 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
                     // Version present at this key -> resolve the shadow bit now,
                     // on the one key that actually matches a B-tree row.
                     std::cmp::Ordering::Equal => {
-                        return Ok(!db.index_chain_invalidates_btree(versions, table_id, tx_id)?);
+                        return Ok(!db.index_value_invalidates_btree(value, table_id, tx_id)?);
                     }
                     // Scan is behind the B-tree (a version-only key). Catch up below.
                     std::cmp::Ordering::Less => {}
@@ -524,7 +450,138 @@ impl<A: ConcurrentAllocator> IndexShadowScan<A> {
             else {
                 unreachable!("Less arm matched Peeked")
             };
-            self.state = Self::advance(iter);
+            self.state = Self::advance(iter, work);
+        }
+    }
+}
+
+enum LazyBTreeCursor {
+    Opened(Box<dyn CursorTrait>),
+    DeferredTable {
+        pager: Arc<Pager>,
+        root_page: i64,
+        num_columns: usize,
+        #[cfg(any(test, injected_yields))]
+        install_yield_context: bool,
+    },
+    DeferredIndex {
+        pager: Arc<Pager>,
+        root_page: i64,
+        index: Arc<crate::schema::Index>,
+        num_columns: usize,
+        #[cfg(any(test, injected_yields))]
+        install_yield_context: bool,
+    },
+}
+
+impl LazyBTreeCursor {
+    fn get_pager(&self) -> Arc<Pager> {
+        match self {
+            LazyBTreeCursor::Opened(c) => c.get_pager(),
+            LazyBTreeCursor::DeferredTable { pager, .. }
+            | LazyBTreeCursor::DeferredIndex { pager, .. } => pager.clone(),
+        }
+    }
+
+    fn has_negative_root_page(&self) -> bool {
+        match self {
+            LazyBTreeCursor::Opened(c) => c.root_page() < 0,
+            LazyBTreeCursor::DeferredTable { root_page, .. }
+            | LazyBTreeCursor::DeferredIndex { root_page, .. } => *root_page < 0,
+        }
+    }
+
+    fn is_opened(&self) -> bool {
+        matches!(self, LazyBTreeCursor::Opened(_))
+    }
+
+    fn matches_pager(&self, target: &Arc<Pager>) -> bool {
+        match self {
+            LazyBTreeCursor::Opened(_) => false,
+            LazyBTreeCursor::DeferredTable { pager, .. }
+            | LazyBTreeCursor::DeferredIndex { pager, .. } => Arc::ptr_eq(pager, target),
+        }
+    }
+
+    #[cfg(any(test, injected_yields))]
+    fn set_install_yield_context(&mut self, value: bool) {
+        match self {
+            LazyBTreeCursor::DeferredTable {
+                install_yield_context,
+                ..
+            }
+            | LazyBTreeCursor::DeferredIndex {
+                install_yield_context,
+                ..
+            } => *install_yield_context = value,
+            LazyBTreeCursor::Opened(_) => {}
+        }
+    }
+
+    fn ensure_opened(
+        &mut self,
+        resolved_root_page: Option<i64>,
+        #[cfg(any(test, injected_yields))] connection: Option<Arc<Connection>>,
+    ) -> Result<()> {
+        match self {
+            LazyBTreeCursor::Opened(c) => {
+                if let Some(root) = resolved_root_page {
+                    c.set_root_page(root);
+                }
+                Ok(())
+            }
+            LazyBTreeCursor::DeferredTable {
+                pager,
+                root_page,
+                num_columns,
+                #[cfg(any(test, injected_yields))]
+                install_yield_context,
+            } => {
+                let root = resolved_root_page.unwrap_or(*root_page);
+                #[allow(unused_mut)]
+                let mut cursor = BTreeCursor::new_table_boxed(pager.clone(), root, *num_columns);
+                #[cfg(any(test, injected_yields))]
+                if *install_yield_context {
+                    if let Some(conn) = connection.as_ref() {
+                        cursor.install_yield_context(conn);
+                    }
+                }
+                *self = LazyBTreeCursor::Opened(cursor);
+                Ok(())
+            }
+            LazyBTreeCursor::DeferredIndex {
+                pager,
+                root_page,
+                index,
+                num_columns,
+                #[cfg(any(test, injected_yields))]
+                install_yield_context,
+            } => {
+                let root = resolved_root_page.unwrap_or(*root_page);
+                #[allow(unused_mut)]
+                let mut cursor = BTreeCursor::new_index_boxed(
+                    pager.clone(),
+                    root,
+                    index.as_ref(),
+                    *num_columns,
+                )?;
+                #[cfg(any(test, injected_yields))]
+                if *install_yield_context {
+                    if let Some(conn) = connection.as_ref() {
+                        cursor.install_yield_context(conn);
+                    }
+                }
+                *self = LazyBTreeCursor::Opened(cursor);
+                Ok(())
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn opened_mut(&mut self) -> &mut dyn CursorTrait {
+        match self {
+            LazyBTreeCursor::Opened(c) => c.as_mut(),
+            _ => unreachable!("btree cursor must be opened before access"),
         }
     }
 }
@@ -539,22 +596,45 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     yield_instance_id: u64,
     current_pos: CursorPosition<A>,
     /// Stateful MVCC table iterator if this is a table cursor.
-    table_iterator: Option<MvccIterator<'static, RowID, A>>,
+    table_iterator: Option<SingleTableRangeIter<A>>,
     /// Stateful MVCC index iterator if this is an index cursor.
-    index_iterator: Option<MvccIterator<'static, Arc<SortableIndexKey>, A>>,
+    index_iterator: Option<IndexRangeIter<A>>,
     mv_cursor_type: MvccCursorType,
     table_id: MVTableId,
+    /// Original root_page/table_id passed when opening this cursor (for recycling checks).
+    opened_root_page: i64,
+    /// `MvStore::clear_epoch` observed when caches were populated.
+    cached_clear_epoch: u64,
     tx_id: u64,
     snapshot: MvccReadSnapshot,
     /// Reusable immutable record, used to allow better allocation strategy.
     reusable_immutable_record: Option<ImmutableRecord>,
+    /// Reusable buffer for `seek_unpacked` so unpacked probes avoid heap allocation.
+    seek_record_buf: Option<RecordBuf>,
     /// Eq-only table seek copies the occupying payload under the version lock.
     /// Passive GC can empty the live chain before Column.
     eq_seek_row: Option<Row>,
     /// Set once the B-tree is readable at this cursor's snapshot. It stays
     /// readable for the cursor's lifetime.
     btree_readable: bool,
-    btree_cursor: Box<dyn CursorTrait>,
+    /// Last `MvStore::rootpage_epoch` where `is_btree_readable_at` returned false.
+    btree_unreadable_epoch: u64,
+    btree_cursor: LazyBTreeCursor,
+    /// Cached per-table rowid allocator to avoid repeated lock + hash lookups.
+    cached_rowid_allocator: Option<Arc<RowidAllocator>>,
+    /// Cached per-table B-tree map to avoid repeated `rows.get_table` lookups.
+    cached_table_map: Option<Arc<TableRowMap<A>>>,
+    /// Cached table leaf hint for O(1) sequential writes and deletes.
+    cached_table_leaf: Option<Arc<RowLeaf<A>>>,
+    /// Cached per-index row map to avoid repeated `index_rows.get(&table_id)` lookups.
+    cached_index_rows: Option<Arc<IndexRowsMap<A>>>,
+    /// Cached index leaf hint for O(1) sequential inserts.
+    cached_index_leaf: Option<Arc<IndexLeaf<A>>>,
+    /// Separate cached index leaf hint for equality seeks and deletes so UPDATE does not
+    /// thrash between old deleted keys and newly appended tail keys.
+    cached_index_seek_leaf: Option<Arc<IndexLeaf<A>>>,
+    /// Cached prefix `IndexInfo` for repeated partial-column index seeks.
+    cached_prefix_index_info: Option<(usize, Arc<IndexInfo>)>,
     null_flag: bool,
     creating_new_rowid: bool,
     state: Option<MvccLazyCursorState>,
@@ -575,13 +655,8 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     mvcc_range_end: Option<RowKey>,
     /// Forward scan over `index_rows`; see [`IndexShadowScan`].
     index_shadow_scan: IndexShadowScan<A>,
-    /// [`MvStore::table_rows_epoch`] or [`MvStore::index_rows_epoch`], by cursor
-    /// type, read before the MVCC peek was taken.
-    /// See [`Self::mvcc_head_is_stale`].
-    mvcc_peek_epoch: u64,
-    /// The write counter and the abort flag of the cursor's transaction. See
-    /// [`Self::mvcc_head_is_stale`] and [`Self::tx_should_abort`].
-    tx_shared: Arc<TxSharedState>,
+    /// The cursor's transaction handle, cached to avoid per-write `MvStore::txs` lookups.
+    tx: Arc<Transaction<A>>,
     /// The value of the write counter before the MVCC peek was taken.
     mvcc_peek_tx_writes: u64,
     /// The work counters of the statement that opened the cursor.
@@ -614,12 +689,87 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             (&*btree_cursor as &dyn Any).is::<BTreeCursor>(),
             "BTreeCursor expected for mvcc cursor"
         );
+        Self::new_inner(
+            db,
+            connection,
+            tx_id,
+            root_page_or_table_id,
+            mv_cursor_type,
+            LazyBTreeCursor::Opened(btree_cursor),
+        )
+    }
+
+    pub(crate) fn new_lazy_table(
+        db: Arc<MvStore<Clock, A>>,
+        connection: &Arc<Connection>,
+        tx_id: u64,
+        root_page_or_table_id: i64,
+        pager: Arc<Pager>,
+        num_columns: usize,
+        install_yield_context: bool,
+    ) -> Result<MvccLazyCursor<Clock, A>> {
+        #[cfg(not(any(test, injected_yields)))]
+        let _ = install_yield_context;
+        Self::new_inner(
+            db,
+            connection,
+            tx_id,
+            root_page_or_table_id,
+            MvccCursorType::Table,
+            LazyBTreeCursor::DeferredTable {
+                pager,
+                root_page: root_page_or_table_id,
+                num_columns,
+                #[cfg(any(test, injected_yields))]
+                install_yield_context,
+            },
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn new_lazy_index(
+        db: Arc<MvStore<Clock, A>>,
+        connection: &Arc<Connection>,
+        tx_id: u64,
+        root_page_or_table_id: i64,
+        pager: Arc<Pager>,
+        index: Arc<crate::schema::Index>,
+        index_info: Arc<IndexInfo>,
+        num_columns: usize,
+        install_yield_context: bool,
+    ) -> Result<MvccLazyCursor<Clock, A>> {
+        #[cfg(not(any(test, injected_yields)))]
+        let _ = install_yield_context;
+        Self::new_inner(
+            db,
+            connection,
+            tx_id,
+            root_page_or_table_id,
+            MvccCursorType::Index(index_info),
+            LazyBTreeCursor::DeferredIndex {
+                pager,
+                root_page: root_page_or_table_id,
+                index,
+                num_columns,
+                #[cfg(any(test, injected_yields))]
+                install_yield_context,
+            },
+        )
+    }
+
+    fn new_inner(
+        db: Arc<MvStore<Clock, A>>,
+        connection: &Arc<Connection>,
+        tx_id: u64,
+        root_page_or_table_id: i64,
+        mv_cursor_type: MvccCursorType,
+        btree_cursor: LazyBTreeCursor,
+    ) -> Result<MvccLazyCursor<Clock, A>> {
         // Resolve the root page against this reader's snapshot: a PASSIVE checkpoint may have
         // dropped (and possibly reused) the page during collection while we still reference it at an
         // older snapshot. The WAL read mark keeps the pages readable; this keeps the in-memory
         // root_page -> table_id reverse lookup snapshot-consistent. See `retired_rootpages`.
-        let snapshot = db.read_snapshot(tx_id)?;
-        let tx_shared = db.tx_shared_state(tx_id)?;
+        let (snapshot, tx) = db.cursor_tx_context(tx_id)?;
         let table_id = if connection.experimental_mvcc_passive_checkpoint_enabled() {
             // Under PASSIVE checkpointing a transaction can capture a schema cookie older than
             // the drop committed within its own snapshot (the drop publishes its cookie after
@@ -632,6 +782,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         } else {
             db.get_table_id_from_root_page_at(root_page_or_table_id, snapshot.begin_ts)
         };
+        let clear_epoch = db.clear_epoch();
         Ok(Self {
             db,
             #[cfg(any(test, injected_yields))]
@@ -645,10 +796,21 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             mv_cursor_type,
             current_pos: CursorPosition::BeforeFirst,
             table_id,
+            opened_root_page: root_page_or_table_id,
+            cached_clear_epoch: clear_epoch,
             reusable_immutable_record: None,
+            seek_record_buf: None,
             eq_seek_row: None,
             btree_readable: false,
+            btree_unreadable_epoch: 0,
             btree_cursor,
+            cached_rowid_allocator: None,
+            cached_table_map: None,
+            cached_table_leaf: None,
+            cached_index_rows: None,
+            cached_index_leaf: None,
+            cached_index_seek_leaf: None,
+            cached_prefix_index_info: None,
             null_flag: false,
             creating_new_rowid: false,
             state: None,
@@ -658,11 +820,166 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             eq_bound: None,
             mvcc_range_end: None,
             index_shadow_scan: IndexShadowScan::default(),
-            mvcc_peek_epoch: 0,
-            tx_shared,
+            tx,
             mvcc_peek_tx_writes: 0,
             work: new_cursor_work_handle(),
         })
+    }
+
+    /// Clears per-statement cursor position and iterator state while retaining cached
+    /// table/index map handles and leaf hints for reuse on the next statement execution.
+    pub(crate) fn park_for_reuse(&mut self) {
+        self.end_new_rowid();
+        self.reset_dual_peek();
+        self.invalidate_record();
+        self.eq_seek_row = None;
+        self.eq_bound = None;
+        self.mvcc_range_end = None;
+        self.heads_dir = None;
+        self.state = None;
+        self.count_state = None;
+        self.null_flag = false;
+        self.current_pos = CursorPosition::BeforeFirst;
+        self.index_shadow_scan.reset();
+        self.mvcc_peek_tx_writes = 0;
+    }
+
+    /// Rebinds a parked cursor for `tx_id` on the same table/index without reallocating
+    /// the cursor or rebuilding `IndexInfo` / table caches. Returns `Ok(false)` when the
+    /// cursor cannot be reused and the caller must open a fresh one.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn rebind_for_tx(
+        &mut self,
+        db: &Arc<MvStore<Clock, A>>,
+        connection: &Arc<Connection>,
+        tx_id: u64,
+        root_page_or_table_id: i64,
+        is_table: bool,
+        pager: &Arc<Pager>,
+        install_yield_context: bool,
+        work: CursorWorkHandle,
+    ) -> Result<bool> {
+        if !Arc::ptr_eq(&self.db, db)
+            || self.opened_root_page != root_page_or_table_id
+            || matches!(self.mv_cursor_type, MvccCursorType::Table) != is_table
+        {
+            return Ok(false);
+        }
+        let clear_epoch = db.clear_epoch();
+        if clear_epoch != self.cached_clear_epoch {
+            self.cached_table_map = None;
+            self.cached_table_leaf = None;
+            self.cached_rowid_allocator = None;
+            self.cached_index_rows = None;
+            self.cached_index_leaf = None;
+            self.cached_index_seek_leaf = None;
+            self.cached_clear_epoch = clear_epoch;
+        }
+        self.work = work;
+        #[cfg(any(test, injected_yields))]
+        {
+            self.yield_instance_id = connection.next_yield_instance_id();
+            self.connection = Arc::downgrade(connection);
+            self.btree_cursor
+                .set_install_yield_context(install_yield_context);
+        }
+        #[cfg(not(any(test, injected_yields)))]
+        let _ = install_yield_context;
+
+        // Fast path: same active transaction (e.g. prepared statement loop inside BEGIN..COMMIT).
+        if self.tx_id == tx_id && !self.tx.is_removed_from_txs() {
+            return Ok(true);
+        }
+
+        // Across transactions, only reuse when the physical B-tree cursor stayed deferred
+        // and uses the same pager.
+        if self.btree_cursor.is_opened() || !self.btree_cursor.matches_pager(pager) {
+            return Ok(false);
+        }
+        let (snapshot, tx) = db.cursor_tx_context(tx_id)?;
+        let table_id = if connection.experimental_mvcc_passive_checkpoint_enabled() {
+            db.try_get_table_id_from_root_page_at(root_page_or_table_id, snapshot.begin_ts)
+                .ok_or(LimboError::SchemaUpdated)?
+        } else {
+            db.get_table_id_from_root_page_at(root_page_or_table_id, snapshot.begin_ts)
+        };
+        if table_id != self.table_id {
+            self.table_id = table_id;
+            self.cached_table_map = None;
+            self.cached_table_leaf = None;
+            self.cached_rowid_allocator = None;
+            self.cached_index_rows = None;
+            self.cached_index_leaf = None;
+            self.cached_index_seek_leaf = None;
+        }
+        self.btree_readable = false;
+        self.btree_unreadable_epoch = 0;
+        self.tx_id = tx_id;
+        self.snapshot = snapshot;
+        self.tx = tx;
+        Ok(true)
+    }
+
+    #[inline]
+    fn get_table_map_cached(&mut self) -> Option<Arc<TableRowMap<A>>> {
+        if let Some(ref table) = self.cached_table_map {
+            return Some(table.clone());
+        }
+        let table = self.db.rows.get_table(self.table_id)?;
+        self.cached_table_map = Some(table.clone());
+        Some(table)
+    }
+
+    #[inline]
+    fn get_or_create_table_map_cached(&mut self) -> Arc<TableRowMap<A>> {
+        if let Some(ref table) = self.cached_table_map {
+            return table.clone();
+        }
+        let table = self.db.rows.get_or_create_table(self.table_id);
+        self.cached_table_map = Some(table.clone());
+        table
+    }
+
+    #[inline(always)]
+    fn has_yield_injector(&self) -> bool {
+        #[cfg(any(test, injected_yields))]
+        {
+            self.connection
+                .upgrade()
+                .is_some_and(|c| c.yield_injector().is_some())
+        }
+        #[cfg(not(any(test, injected_yields)))]
+        {
+            false
+        }
+    }
+
+    #[inline]
+    fn rowid_allocator(&mut self) -> &Arc<RowidAllocator> {
+        let table_id = self.table_id;
+        let db = &self.db;
+        self.cached_rowid_allocator
+            .get_or_insert_with(|| db.get_rowid_allocator(&table_id))
+    }
+
+    #[inline]
+    fn get_or_create_index_rows_cached(&mut self) -> Result<Arc<IndexRowsMap<A>>> {
+        if let Some(ref rows) = self.cached_index_rows {
+            return Ok(rows.clone());
+        }
+        let rows = self.db.get_or_create_index_rows_arc(self.table_id)?;
+        self.cached_index_rows = Some(rows.clone());
+        Ok(rows)
+    }
+
+    #[inline]
+    fn get_index_rows_cached(&mut self) -> Option<Arc<IndexRowsMap<A>>> {
+        if let Some(ref rows) = self.cached_index_rows {
+            return Some(rows.clone());
+        }
+        let rows = self.db.get_index_rows_arc(self.table_id)?;
+        self.cached_index_rows = Some(rows.clone());
+        Some(rows)
     }
 
     /// Counts the work of this cursor in `work`, the counters of the statement that opens it.
@@ -710,7 +1027,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         }
         tracing::trace!("current_row({:?})", self.current_pos);
         match &self.current_pos {
-            CursorPosition::Loaded { in_btree: true, .. } => self.btree_cursor.record(),
+            CursorPosition::Loaded { in_btree: true, .. } => {
+                self.btree_cursor.opened_mut().record()
+            }
             CursorPosition::Loaded {
                 in_btree: false,
                 row_id,
@@ -725,8 +1044,24 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     // Fast path: serialize the visible version straight into our
                     // reusable record — like the btree cursor does with a cell —
                     // instead of cloning a `Row` first.
-                    self.db
-                        .read_visible_into_record(self.snapshot, row_id, versions, record)?
+                    match versions {
+                        ChainHandle::Table(value) => {
+                            self.db.read_visible_into_record_from_table_value(
+                                self.snapshot,
+                                row_id,
+                                value,
+                                record,
+                            )?
+                        }
+                        ChainHandle::Index(value) => {
+                            self.db.read_visible_into_record_from_index_value(
+                                self.snapshot,
+                                row_id,
+                                value,
+                                record,
+                            )?
+                        }
+                    }
                 } else {
                     // Cold fallback (seek-positioned, no cached chain): point
                     // lookup, then serialize.
@@ -772,7 +1107,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// transaction only goes from false to true, so a false flag gives the same answer
     /// without the lookup of the transaction. [`Self::current_row`] checks it for each row.
     fn tx_should_abort(&self) -> bool {
-        self.tx_shared.abort_now.load(AtomicOrdering::Acquire)
+        self.tx.shared.abort_now.load(AtomicOrdering::Acquire)
             && self.db.tx_should_abort(self.tx_id)
     }
 
@@ -786,11 +1121,18 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             _ => panic!("invalid position to read current mvcc row"),
         };
         // Scan path: the range iterator already resolved this row's version
-        // chain, so read it directly instead of a second skiplist lookup.
+        // chain, so read it directly instead of a second map lookup.
         if let Some(versions) = versions {
-            return self
-                .db
-                .read_visible_from_versions(self.snapshot, row_id, versions);
+            return match versions {
+                ChainHandle::Table(value) => {
+                    self.db
+                        .read_visible_from_table_value(self.snapshot, row_id, value)
+                }
+                ChainHandle::Index(value) => {
+                    self.db
+                        .read_visible_from_index_value(self.snapshot, row_id, value)
+                }
+            };
         }
         let maybe_index_id = match &self.mv_cursor_type {
             MvccCursorType::Index(_) => Some(self.table_id),
@@ -815,14 +1157,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     pub fn start_new_rowid(&mut self) -> IOResultOr<NextRowidResult> {
         tracing::trace!("start_new_rowid");
 
-        let allocator = self.db.get_rowid_allocator(&self.table_id);
+        let allocator = self.rowid_allocator();
         let locked = allocator.lock();
         if !locked {
             // Yield, some other cursor is generating new rowid
             return Ok(IOResult::IO(IOCompletions(Completion::new_yield())));
         }
 
-        self.creating_new_rowid = true;
         let res = if allocator.is_uninitialized() {
             NextRowidResult::Uninitialized
         } else if let Some((next_rowid, prev_max_rowid)) = allocator.get_next_rowid() {
@@ -833,16 +1174,16 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         } else {
             NextRowidResult::FindRandom
         };
+        self.creating_new_rowid = true;
         Ok(IOResult::Done(res))
     }
 
     pub fn initialize_max_rowid(&mut self, max_rowid: Option<i64>) -> Result<()> {
-        let allocator = self.db.get_rowid_allocator(&self.table_id);
         turso_assert!(
             self.creating_new_rowid,
             "cursor didn't start creating new rowid"
         );
-        allocator.initialize(max_rowid);
+        self.rowid_allocator().initialize(max_rowid);
         Ok(())
     }
 
@@ -867,8 +1208,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         },
     )]
     pub fn allocate_next_rowid(&self) -> Option<(i64, Option<i64>)> {
-        let allocator = self.db.get_rowid_allocator(&self.table_id);
-        allocator.get_next_rowid()
+        if let Some(ref allocator) = self.cached_rowid_allocator {
+            allocator.get_next_rowid()
+        } else {
+            let allocator = self.db.get_rowid_allocator(&self.table_id);
+            allocator.get_next_rowid()
+        }
     }
 
     pub fn end_new_rowid(&mut self) {
@@ -880,8 +1225,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         // this might be false if there was an error during `op_new_rowid` before calling `start_new_rowid` so we can call this function
         // in any case
         if self.creating_new_rowid {
-            let allocator = self.db.get_rowid_allocator(&self.table_id);
-            allocator.unlock();
+            self.rowid_allocator().unlock();
             self.creating_new_rowid = false;
         }
     }
@@ -890,7 +1234,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         self.current_pos.clone()
     }
 
-    fn is_btree_allocated(&mut self) -> bool {
+    fn is_btree_allocated(&mut self) -> Result<bool> {
         // Dual gate (logical base-validity AND physical visibility): a PASSIVE checkpoint may
         // materialize this object's btree during collection. This cursor may read it only if the binding
         // covers our snapshot AND its pages were already durable when we pinned our read mark
@@ -898,23 +1242,38 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         // materialization therefore stays version-store-only for its whole life and never seeks
         // the page its read mark can't see. See `MvStore::is_btree_readable_at`.
         if self.btree_readable {
-            return true;
+            return Ok(true);
+        }
+        let epoch = self.db.rootpage_epoch();
+        if self.btree_unreadable_epoch == epoch {
+            return Ok(false);
         }
         if !self.db.is_btree_readable_at(
             &self.table_id,
             self.snapshot.begin_ts,
             self.snapshot.read_mark,
         ) {
-            return false;
+            self.btree_unreadable_epoch = epoch;
+            return Ok(false);
         }
-        if self.btree_cursor.root_page() < 0 {
+        let resolved_root = if self.btree_cursor.has_negative_root_page() {
             let Some(root) = self.db.current_root_page(&self.table_id) else {
-                return false;
+                self.btree_unreadable_epoch = epoch;
+                return Ok(false);
             };
-            self.btree_cursor.set_root_page(root as i64);
-        }
+            Some(root as i64)
+        } else {
+            None
+        };
+        #[cfg(any(test, injected_yields))]
+        let conn = self.connection.upgrade();
+        self.btree_cursor.ensure_opened(
+            resolved_root,
+            #[cfg(any(test, injected_yields))]
+            conn,
+        )?;
         self.btree_readable = true;
-        true
+        Ok(true)
     }
 
     fn query_btree_version_is_valid(&self, key: &RowKey) -> Result<bool> {
@@ -924,17 +1283,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             .query_btree_version_is_valid(self.table_id, key, self.tx_id)
     }
 
-    fn mvcc_rows_epoch(&self) -> u64 {
-        match self.mv_cursor_type {
-            MvccCursorType::Table => self.db.table_rows_epoch(),
-            MvccCursorType::Index(_) => self.db.index_rows_epoch(),
-        }
-    }
-
     /// Records the state of the MvStore before the MvStore head is positioned.
     fn note_mvcc_head_positioned(&mut self) {
-        self.mvcc_peek_epoch = self.mvcc_rows_epoch();
-        self.mvcc_peek_tx_writes = self.tx_shared.writes.load(AtomicOrdering::SeqCst);
+        self.mvcc_peek_tx_writes = self.tx_writes_for_cursor();
     }
 
     /// Whether the MvStore head can be stale: a write of the cursor's own transaction came
@@ -944,17 +1295,15 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// they do not make the head stale. A head that each foreign write made stale would
     /// examine the same hidden entries again after each page read.
     fn mvcc_head_is_stale(&mut self) -> bool {
-        let epoch = self.mvcc_rows_epoch();
-        if epoch == self.mvcc_peek_epoch {
-            // Each write of the own transaction also changes the epoch. The epoch is one
-            // atomic load, so it is checked first.
-            return false;
+        self.tx_writes_for_cursor() != self.mvcc_peek_tx_writes
+    }
+
+    #[inline(always)]
+    fn tx_writes_for_cursor(&self) -> u64 {
+        match self.mv_cursor_type {
+            MvccCursorType::Table => self.tx.shared.table_writes.load(AtomicOrdering::Acquire),
+            MvccCursorType::Index(_) => self.tx.shared.index_writes.load(AtomicOrdering::Acquire),
         }
-        if self.tx_shared.writes.load(AtomicOrdering::SeqCst) != self.mvcc_peek_tx_writes {
-            return true;
-        }
-        self.mvcc_peek_epoch = epoch;
-        false
     }
 
     /// Moves the cursor one row in `dir`. This is the body of `next` and `prev`.
@@ -1248,11 +1597,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             btree_order == btree_after
         };
         let stop = match mv_cursor_type {
-            MvccCursorType::Table => {
-                let iter = table_iterator
-                    .as_mut()
-                    .expect("the MvStore iterator is positioned");
-                match (eq_bound, btree_key) {
+            MvccCursorType::Table => match table_iterator.as_mut() {
+                None => None,
+                Some(iter) => match (eq_bound, btree_key) {
                     // A table scan has no bound and a B-tree head with a rowid. The loop
                     // compares each rowid with the rowid of the B-tree head as integers,
                     // because the comparison of two `RowKey` values costs more.
@@ -1285,25 +1632,25 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                         work,
                         |key| comes_first(EntryKey::Row(key)),
                     )?,
-                }
-            }
+                },
+            },
             MvccCursorType::Index(_) => {
                 turso_assert!(!take_payload, "an index cursor takes no copy of a row");
-                let iter = index_iterator
-                    .as_mut()
-                    .expect("the MvStore iterator is positioned");
-                match (eq_bound, &btree_probe) {
-                    // An index scan has no bound and a B-tree head. The loop compares each
-                    // key with the probe of the B-tree key only, so that it does not check
-                    // the bound and the B-tree key of the other cases for each entry.
-                    (None, Some(probe)) => {
-                        Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
-                            probe.cmp(key) == btree_after
-                        })?
-                    }
-                    _ => Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
-                        comes_first(EntryKey::Index(key))
-                    })?,
+                match index_iterator.as_mut() {
+                    None => None,
+                    Some(iter) => match (eq_bound, &btree_probe) {
+                        // An index scan has no bound and a B-tree head. The loop compares each
+                        // key with the probe of the B-tree key only, so that it does not check
+                        // the bound and the B-tree key of the other cases for each entry.
+                        (None, Some(probe)) => {
+                            Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
+                                probe.cmp(key) == btree_after
+                            })?
+                        }
+                        _ => Self::skip_hidden_index_entries(db, iter, snapshot, work, |key| {
+                            comes_first(EntryKey::Index(key))
+                        })?,
+                    },
                 }
             }
         };
@@ -1329,40 +1676,39 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     #[inline(always)]
     fn skip_hidden_table_entries(
         db: &MvStore<Clock, A>,
-        iter: &mut MvccIterator<'static, RowID, A>,
+        iter: &mut SingleTableRangeIter<A>,
         snapshot: MvccReadSnapshot,
         table_id: MVTableId,
         take_payload: bool,
         work: CursorWorkRef<'_>,
         comes_first: impl Fn(&RowKey) -> bool,
-    ) -> Result<Option<(RowKey, RowVersions<A>, Option<Option<Row>>)>> {
-        for entry in iter {
-            let RowID {
-                table_id: entry_table_id,
-                row_id: key,
-            } = entry.key();
-            // All tables share one map, so an entry of another table ends this one.
-            if *entry_table_id != table_id {
-                break;
-            }
-            let row = if comes_first(key) {
+    ) -> Result<Option<(RowKey, ChainHandle<A>, Option<Option<Row>>)>> {
+        while let Some((rowid, value)) = iter.next_row() {
+            work.mvcc_entry_examined();
+            let key = RowKey::Int(rowid);
+            let row = if comes_first(&key) {
                 work.visibility_check();
-                let versions = entry.value().read();
-                let ChainView::Visible(version) =
-                    db.view_of_versions(snapshot, table_id, key, &versions)?
-                else {
+                let visible = value.with_read(|versions| -> Result<Option<Option<Row>>> {
+                    let ChainView::Visible(version) =
+                        db.view_of_versions(snapshot, table_id, &key, versions)?
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(Some(take_payload.then(|| {
+                        version.row(&RowID {
+                            table_id,
+                            row_id: RowKey::Int(rowid),
+                        })
+                    })))
+                });
+                let Some(visible_row) = visible.transpose()?.flatten() else {
                     continue;
                 };
-                Some(take_payload.then(|| {
-                    version.row(&RowID {
-                        table_id,
-                        row_id: key.clone(),
-                    })
-                }))
+                Some(visible_row)
             } else {
                 None
             };
-            return Ok(Some((key.clone(), entry.value().clone(), row)));
+            return Ok(Some((key, ChainHandle::Table(value), row)));
         }
         Ok(None)
     }
@@ -1373,19 +1719,21 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     #[inline(always)]
     fn skip_hidden_index_entries(
         db: &MvStore<Clock, A>,
-        iter: &mut MvccIterator<'static, Arc<SortableIndexKey>, A>,
+        iter: &mut IndexRangeIter<A>,
         snapshot: MvccReadSnapshot,
         work: CursorWorkRef<'_>,
         comes_first: impl Fn(&SortableIndexKey) -> bool,
-    ) -> Result<Option<(RowKey, RowVersions<A>, Option<Option<Row>>)>> {
+    ) -> Result<Option<(RowKey, ChainHandle<A>, Option<Option<Row>>)>> {
         for entry in iter {
+            work.mvcc_entry_examined();
             let key = entry.key();
             let row = if comes_first(key) {
                 work.visibility_check();
-                if db
-                    .find_visible_version(snapshot, &entry.value().read())?
-                    .is_none()
-                {
+                let visible = entry.value().with_read(|versions| {
+                    db.find_visible_version(snapshot, versions)
+                        .map(|v| v.is_some())
+                });
+                if !visible.transpose()?.unwrap_or(false) {
                     continue;
                 }
                 Some(None)
@@ -1394,7 +1742,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             };
             return Ok(Some((
                 RowKey::Record(key.clone()),
-                entry.value().clone(),
+                ChainHandle::Index(entry.value().clone()),
                 row,
             )));
         }
@@ -1448,13 +1796,22 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             unreachable!("the MvStore head holds an entry");
         };
         cursor_work(&self.work).visibility_check();
-        self.db.cursor_view_of_chain(
-            self.snapshot,
-            self.table_id,
-            key,
-            versions,
-            self.take_eq_payload(),
-        )
+        match versions {
+            ChainHandle::Table(value) => self.db.cursor_view_of_table_value(
+                self.snapshot,
+                self.table_id,
+                key,
+                value,
+                self.take_eq_payload(),
+            ),
+            ChainHandle::Index(value) => self.db.cursor_view_of_index_value(
+                self.snapshot,
+                self.table_id,
+                key,
+                value,
+                self.take_eq_payload(),
+            ),
+        }
     }
 
     /// Whether the walk copies the visible version of a table row into `eq_seek_row`: only
@@ -1470,14 +1827,28 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     }
 
     /// Whether the B-tree head is visible when the MvStore head has the same key. The
-    /// MvStore head holds the chain of that key, so no skiplist search is necessary.
+    /// MvStore head holds the chain of that key, so no map search is necessary.
     fn tied_btree_head_is_valid(&self) -> Result<bool> {
         let CursorPeek::Raw { versions, .. } = &self.dual_peek.mvcc_peek else {
             unreachable!("the MvStore head holds an entry");
         };
         cursor_work(&self.work).visibility_check();
-        self.db
-            .chain_leaves_btree_row_valid(self.tx_id, self.table_id, &versions.read())
+        match versions {
+            ChainHandle::Table(value) => match value.with_read(|v| {
+                self.db
+                    .chain_leaves_btree_row_valid(self.tx_id, self.table_id, v)
+            }) {
+                Some(res) => res,
+                None => Ok(true),
+            },
+            ChainHandle::Index(value) => match value.with_read(|v| {
+                self.db
+                    .chain_leaves_btree_row_valid(self.tx_id, self.table_id, v)
+            }) {
+                Some(res) => res,
+                None => Ok(true),
+            },
+        }
     }
 
     /// Whether the B-tree row `key` is visible: no MvStore version hides it.
@@ -1495,7 +1866,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         &mut self,
         key: RowKey,
         in_btree: bool,
-        versions: Option<RowVersions<A>>,
+        versions: Option<ChainHandle<A>>,
         dir: IterationDirection,
     ) {
         self.current_pos = CursorPosition::Loaded {
@@ -1535,69 +1906,55 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         }
         match &self.mv_cursor_type {
             MvccCursorType::Table => {
-                let table_id = self.table_id;
-                let row_id = |row_id| RowID { table_id, row_id };
-                let start = match start {
-                    Bound::Included(key) => Bound::Included(row_id(key)),
-                    Bound::Excluded(key) => Bound::Excluded(row_id(key)),
-                    // All tables share one map, so the range starts at the edge of this table.
-                    Bound::Unbounded => Bound::Included(row_id(RowKey::Int(match dir {
-                        IterationDirection::Forwards => i64::MIN,
-                        IterationDirection::Backwards => i64::MAX,
-                    }))),
-                };
-                let range = range(start, end.map(row_id), dir);
-                let iter_box: Box<dyn Iterator<Item = MvccEntry<'_, RowID, A>> + Send + Sync> =
-                    match dir {
-                        IterationDirection::Forwards => Box::new(self.db.rows.range(range)),
-                        IterationDirection::Backwards => Box::new(self.db.rows.range(range).rev()),
+                if let (Bound::Included(ref start_key), Some(ref end_key)) = (&start, &end) {
+                    if start_key == end_key {
+                        cursor_work(&self.work).mvcc_seek();
+                        let rowid = start_key.to_int_or_panic();
+                        let entry = self
+                            .get_table_map_cached()
+                            .and_then(|table| table.get_entry(rowid));
+                        self.dual_peek.mvcc_peek = match entry {
+                            Some(entry) => {
+                                cursor_work(&self.work).mvcc_entry_examined();
+                                CursorPeek::Raw {
+                                    key: start_key.clone(),
+                                    versions: ChainHandle::Table(entry.value().clone()),
+                                }
+                            }
+                            None => CursorPeek::SeekPast(start_key.clone()),
+                        };
+                        return Ok(());
+                    }
+                }
+                cursor_work(&self.work).mvcc_seek();
+                if let Some(table) = self.get_table_map_cached() {
+                    let start_int = match start {
+                        Bound::Included(key) => Bound::Included(key.to_int_or_panic()),
+                        Bound::Excluded(key) => Bound::Excluded(key.to_int_or_panic()),
+                        Bound::Unbounded => Bound::Unbounded,
                     };
-                self.table_iterator = Some(counted_mvcc_iterator(
-                    static_iterator_hack!(iter_box, RowID, A),
-                    cursor_work(&self.work),
-                ));
+                    let end_int = end.map(|key| key.to_int_or_panic());
+                    let (lo, hi) = range(start_int, end_int, dir);
+                    self.table_iterator =
+                        Some(TableRowStore::single_table_range(table, lo, hi, dir));
+                }
             }
             MvccCursorType::Index(_) => {
-                // The skip list compares each key on the search path and each key of the
-                // walk with a bound. A probe reads the first integer of the bound once.
+                cursor_work(&self.work).mvcc_seek();
                 let start = match start {
-                    Bound::Included(RowKey::Record(key)) => {
-                        Bound::Included(IndexKeyProbe::new(key))
-                    }
-                    Bound::Excluded(RowKey::Record(key)) => {
-                        Bound::Excluded(IndexKeyProbe::new(key))
-                    }
+                    Bound::Included(RowKey::Record(key)) => Bound::Included(key),
+                    Bound::Excluded(RowKey::Record(key)) => Bound::Excluded(key),
                     Bound::Unbounded => Bound::Unbounded,
                     _ => unreachable!("index keys are records"),
                 };
                 let end = end.map(|key| match key {
-                    RowKey::Record(key) => IndexKeyProbe::new(key),
+                    RowKey::Record(key) => key,
                     RowKey::Int(_) => unreachable!("index keys are records"),
                 });
-                let range = range(start, end, dir);
-                let index_rows = self.db.get_or_create_index_rows(self.table_id)?;
-                let index_rows = index_rows.value();
-                let iter_box: Box<
-                    dyn Iterator<Item = MvccEntry<'_, Arc<SortableIndexKey>, A>> + Send + Sync,
-                > = match (range, dir) {
-                    // A walk from an edge of the index has no bound. The step of an iterator
-                    // over the full map costs less than the step of a range, which checks
-                    // the bounds.
-                    ((Bound::Unbounded, Bound::Unbounded), IterationDirection::Forwards) => {
-                        Box::new(index_rows.iter())
-                    }
-                    ((Bound::Unbounded, Bound::Unbounded), IterationDirection::Backwards) => {
-                        Box::new(index_rows.iter().rev())
-                    }
-                    (range, IterationDirection::Forwards) => Box::new(index_rows.range(range)),
-                    (range, IterationDirection::Backwards) => {
-                        Box::new(index_rows.range(range).rev())
-                    }
-                };
-                self.index_iterator = Some(counted_mvcc_iterator(
-                    static_iterator_hack!(iter_box, Arc<SortableIndexKey>, A),
-                    cursor_work(&self.work),
-                ));
+                let (lo, hi) = range(start, end, dir);
+                if let Some(index_rows) = self.get_index_rows_cached() {
+                    self.index_iterator = Some(index_rows.range_directed(lo, hi, dir));
+                }
             }
         }
         self.step_mvcc_head();
@@ -1606,39 +1963,37 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// Sets the MvStore head to the next entry of the MvStore iterator.
     fn step_mvcc_head(&mut self) {
-        let table_id = self.table_id;
         let end = match &self.mvcc_range_end {
             Some(key) => CursorPeek::SeekPast(key.clone()),
             None => CursorPeek::Exhausted,
         };
         self.dual_peek.mvcc_peek = match &self.mv_cursor_type {
-            MvccCursorType::Table => {
-                let iter = self
-                    .table_iterator
-                    .as_mut()
-                    .expect("the MvStore iterator is positioned");
-                match iter.next() {
-                    // All tables share one map, so an entry of another table ends this one.
-                    Some(entry) if entry.key().table_id == table_id => CursorPeek::Raw {
-                        key: entry.key().row_id.clone(),
-                        versions: entry.value().clone(),
-                    },
-                    _ => end,
-                }
-            }
-            MvccCursorType::Index(_) => {
-                let iter = self
-                    .index_iterator
-                    .as_mut()
-                    .expect("the MvStore iterator is positioned");
-                match iter.next() {
-                    Some(entry) => CursorPeek::Raw {
-                        key: RowKey::Record(entry.key().clone()),
-                        versions: entry.value().clone(),
-                    },
+            MvccCursorType::Table => match self.table_iterator.as_mut() {
+                Some(iter) => match iter.next_row() {
+                    Some((rowid, value)) => {
+                        cursor_work(&self.work).mvcc_entry_examined();
+                        CursorPeek::Raw {
+                            key: RowKey::Int(rowid),
+                            versions: ChainHandle::Table(value),
+                        }
+                    }
                     None => end,
-                }
-            }
+                },
+                None => end,
+            },
+            MvccCursorType::Index(_) => match self.index_iterator.as_mut() {
+                Some(iter) => match iter.next() {
+                    Some(entry) => {
+                        cursor_work(&self.work).mvcc_entry_examined();
+                        CursorPeek::Raw {
+                            key: RowKey::Record(entry.key().clone()),
+                            versions: ChainHandle::Index(entry.value().clone()),
+                        }
+                    }
+                    None => end,
+                },
+                None => end,
+            },
         };
     }
 
@@ -1657,15 +2012,23 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     return Ok(IOResult::Done(()));
                 }
             };
-            if !self.is_btree_allocated() {
+            if !self.is_btree_allocated()? {
                 self.dual_peek.btree_peek = CursorPeek::Exhausted;
                 return Ok(IOResult::Done(()));
             }
             match (from_edge, dir) {
-                (true, IterationDirection::Forwards) => return_if_io!(self.btree_cursor.rewind()),
-                (true, IterationDirection::Backwards) => return_if_io!(self.btree_cursor.last()),
-                (false, IterationDirection::Forwards) => return_if_io!(self.btree_cursor.next()),
-                (false, IterationDirection::Backwards) => return_if_io!(self.btree_cursor.prev()),
+                (true, IterationDirection::Forwards) => {
+                    return_if_io!(self.btree_cursor.opened_mut().rewind())
+                }
+                (true, IterationDirection::Backwards) => {
+                    return_if_io!(self.btree_cursor.opened_mut().last())
+                }
+                (false, IterationDirection::Forwards) => {
+                    return_if_io!(self.btree_cursor.opened_mut().next())
+                }
+                (false, IterationDirection::Backwards) => {
+                    return_if_io!(self.btree_cursor.opened_mut().prev())
+                }
             }
             if from_edge {
                 cursor_work(&self.work).btree_seek();
@@ -1688,7 +2051,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             unreachable!("the B-tree head is not positioned");
         };
         let key = key.clone();
-        if !self.is_btree_allocated() {
+        if !self.is_btree_allocated()? {
             self.dual_peek.btree_peek = CursorPeek::Exhausted;
             return Ok(IOResult::Done(()));
         }
@@ -1697,9 +2060,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             IterationDirection::Backwards => SeekOp::LT,
         };
         let result = return_if_io!(match &key {
-            RowKey::Int(rowid) => self.btree_cursor.seek(SeekKey::TableRowId(*rowid), op),
+            RowKey::Int(rowid) => self
+                .btree_cursor
+                .opened_mut()
+                .seek(SeekKey::TableRowId(*rowid), op),
             RowKey::Record(record) => self
                 .btree_cursor
+                .opened_mut()
                 .seek(SeekKey::IndexKey(record.key.clone()), op),
         });
         cursor_work(&self.work).btree_seek();
@@ -1713,7 +2080,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// Sets the B-tree head to the entry that the B-tree cursor is on.
     fn set_btree_head_from_cursor(&mut self) -> Result<()> {
-        let key = if self.btree_cursor.has_record() {
+        let key = if self.btree_cursor.opened_mut().has_record() {
             self.get_btree_current_key()?
         } else {
             None
@@ -1731,7 +2098,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         match &self.mv_cursor_type {
             MvccCursorType::Table => {
                 let maybe_rowid = loop {
-                    match self.btree_cursor.rowid()? {
+                    match self.btree_cursor.opened_mut().rowid()? {
                         IOResult::Done(maybe_rowid) => {
                             break maybe_rowid.map(RowKey::Int);
                         }
@@ -1744,7 +2111,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             }
             MvccCursorType::Index(index_info) => {
                 let maybe_record = loop {
-                    match self.btree_cursor.record()? {
+                    match self.btree_cursor.opened_mut().record()? {
                         IOResult::Done(maybe_record) => {
                             break maybe_record;
                         }
@@ -1767,7 +2134,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     }
 
     /// The key of `seek_key` as the cursor compares it with its heads.
-    fn seek_row_key(&self, seek_key: &SeekKey<'_>) -> Result<RowKey> {
+    fn seek_row_key(&mut self, seek_key: &SeekKey<'_>) -> Result<RowKey> {
         Ok(match seek_key {
             SeekKey::TableRowId(row_id) => RowKey::Int(*row_id),
             SeekKey::IndexKey(index_key) => {
@@ -1780,14 +2147,30 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 // own.
                 let index_info = if num_cols == index_info.num_cols {
                     index_info.clone()
+                } else if let Some((cached_cols, ref cached_info)) = self.cached_prefix_index_info {
+                    if cached_cols == num_cols {
+                        cached_info.clone()
+                    } else {
+                        let info = Arc::new(IndexInfo::new_in(
+                            index_info.key_info.iter().cloned(),
+                            index_info.has_rowid,
+                            num_cols,
+                            index_info.is_unique,
+                            self.db.allocator(),
+                        )?);
+                        self.cached_prefix_index_info = Some((num_cols, info.clone()));
+                        info
+                    }
                 } else {
-                    Arc::new(IndexInfo::new_in(
+                    let info = Arc::new(IndexInfo::new_in(
                         index_info.key_info.iter().cloned(),
                         index_info.has_rowid,
                         num_cols,
                         index_info.is_unique,
                         self.db.allocator(),
-                    )?)
+                    )?);
+                    self.cached_prefix_index_info = Some((num_cols, info.clone()));
+                    info
                 };
                 RowKey::Record(Arc::new(SortableIndexKey::new_from_payload_in(
                     index_key,
@@ -1796,6 +2179,91 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 )?))
             }
         })
+    }
+
+    /// Zero-allocation fast path for `SeekOp::GE { eq_only: true }` on uncheckpointed MVCC
+    /// indexes when the seek key names at most one row (e.g. `NoConflict` unique checks and
+    /// `IdxDelete` exact-key seeks).
+    fn try_seek_index_eq_fast(
+        &mut self,
+        record: &ImmutableRecord,
+        registers: &[Register],
+    ) -> Result<Option<SeekResult>> {
+        let num_cols = registers.len();
+        let index_info = match &self.mv_cursor_type {
+            MvccCursorType::Index(info) => info.clone(),
+            MvccCursorType::Table => return Ok(None),
+        };
+        let indexed_cols = index_info.num_cols - usize::from(index_info.has_rowid);
+        let one_row = num_cols == index_info.num_cols
+            || (index_info.is_unique
+                && num_cols == indexed_cols
+                && !registers
+                    .iter()
+                    .any(|r| matches!(r, Register::Value(Value::Null))));
+        if !one_row || self.is_btree_allocated()? {
+            return Ok(None);
+        }
+        self.drop_eq_bound_unless_kept();
+        let Some(index_rows) = self.get_index_rows_cached() else {
+            cursor_work(&self.work).mvcc_seek();
+            self.reset_dual_peek();
+            self.invalidate_record();
+            self.set_null_flag(false);
+            self.current_pos = CursorPosition::End;
+            self.dual_peek.mvcc_peek = CursorPeek::Exhausted;
+            self.dual_peek.btree_peek = CursorPeek::Exhausted;
+            self.heads_dir = Some(IterationDirection::Forwards);
+            return Ok(Some(SeekResult::NotFound));
+        };
+        let probe = IndexPrefixProbe::from_record(record, &index_info, num_cols);
+        cursor_work(&self.work).mvcc_seek();
+        let snapshot = self.snapshot;
+        let db = &self.db;
+        let work_handle = &self.work;
+        let found = index_rows.scan_prefix(
+            &probe,
+            Some(&mut self.cached_index_seek_leaf),
+            |key, versions, leaf| -> Result<_> {
+                let work = cursor_work(work_handle);
+                work.mvcc_entry_examined();
+                work.visibility_check();
+                if db.find_visible_version(snapshot, versions)?.is_some() {
+                    return Ok(std::ops::ControlFlow::Break((
+                        key.clone(),
+                        IndexRowValue::from_leaf(index_rows.clone(), leaf.clone(), key.clone()),
+                    )));
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        )?;
+        self.reset_dual_peek();
+        self.invalidate_record();
+        self.set_null_flag(false);
+        self.note_mvcc_head_positioned();
+        if let Some((found_key, found_versions)) = found {
+            let row_key = RowKey::Record(found_key);
+            self.eq_bound = Some(EqBound {
+                key: row_key.clone(),
+                one_row: true,
+                kept: false,
+            });
+            self.dual_peek.mvcc_peek = CursorPeek::SeekPast(row_key.clone());
+            self.dual_peek.btree_peek = CursorPeek::Exhausted;
+            self.land(
+                row_key,
+                false,
+                Some(ChainHandle::Index(found_versions)),
+                IterationDirection::Forwards,
+            );
+            Ok(Some(SeekResult::Found))
+        } else {
+            self.current_pos = CursorPosition::End;
+            self.dual_peek.mvcc_peek = CursorPeek::Exhausted;
+            self.dual_peek.btree_peek = CursorPeek::Exhausted;
+            self.heads_dir = Some(IterationDirection::Forwards);
+            Ok(Some(SeekResult::NotFound))
+        }
     }
 
     /// Lands an equality seek on the B-tree head without a seek of either source, when the
@@ -1945,8 +2413,22 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     }
 
     fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult> {
-        let record = ImmutableRecord::from_registers(registers, registers.len())?;
-        self.seek(SeekKey::IndexKey(record.as_record_ref()), op)
+        let buf = self.seek_record_buf.take().unwrap_or_else(RecordBuf::alloc);
+        let record = ImmutableRecord::build_from_registers(registers, buf)?;
+        let res = if self.state.is_none()
+            && op == (SeekOp::GE { eq_only: true })
+            && !self.has_yield_injector()
+            && matches!(self.mv_cursor_type, MvccCursorType::Index(_))
+        {
+            match self.try_seek_index_eq_fast(&record, registers)? {
+                Some(fast_res) => Ok(IOResult::Done(fast_res)),
+                None => self.seek(SeekKey::IndexKey(record.as_record_ref()), op),
+            }
+        } else {
+            self.seek(SeekKey::IndexKey(record.as_record_ref()), op)
+        };
+        self.seek_record_buf = Some(record.retire());
+        res
     }
 
     fn seek(&mut self, seek_key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
@@ -2054,9 +2536,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                         self.state = None;
                         return Ok(IOResult::Done(SeekResult::Found));
                     }
-                    if self.is_btree_allocated() {
-                        let seek_result =
-                            return_if_io!(self.btree_cursor.seek(seek_key.clone(), op));
+                    if self.is_btree_allocated()? {
+                        let seek_result = return_if_io!(self
+                            .btree_cursor
+                            .opened_mut()
+                            .seek(seek_key.clone(), op));
                         cursor_work(&self.work).btree_seek();
                         match seek_result {
                             SeekResult::Found => self.set_btree_head_from_cursor()?,
@@ -2161,41 +2645,38 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
             in_btree: was_btree_resident,
             versions: None,
         };
-        let maybe_index_id = match &self.mv_cursor_type {
-            MvccCursorType::Index(_) => Some(self.table_id),
-            MvccCursorType::Table => None,
-        };
-        // FIXME: set btree to somewhere close to this rowid?
-        if self
-            .db
-            .read_from_table_or_index(self.tx_id, &row.id, maybe_index_id)?
-            .is_some()
-        {
-            let updated = self
-                .db
-                .update_to_table_or_index(self.tx_id, row, maybe_index_id)
-                .inspect_err(|_| {
-                    self.current_pos = CursorPosition::BeforeFirst;
-                })?;
-            turso_assert!(
-                updated,
-                "read found a visible version but update could not supersede it"
-            );
-        } else if was_btree_resident {
-            // The row exists in B-tree but not in MvStore - mark it as B-tree resident
-            // so that checkpoint knows to write deletes to the B-tree file.
-            self.db
-                .insert_btree_resident_to_table_or_index(self.tx_id, row, maybe_index_id)
-                .inspect_err(|_| {
-                    self.current_pos = CursorPosition::BeforeFirst;
-                })?;
-        } else {
-            self.db
-                .insert_to_table_or_index(self.tx_id, row, maybe_index_id)
-                .inspect_err(|_| {
-                    self.current_pos = CursorPosition::BeforeFirst;
-                })?;
-        }
+        let (maybe_index_id, cached_allocator, cached_index_rows, cached_table) =
+            match &self.mv_cursor_type {
+                MvccCursorType::Index(_) => {
+                    let rows = self.get_or_create_index_rows_cached()?;
+                    (Some(self.table_id), None, Some(rows), None)
+                }
+                MvccCursorType::Table => {
+                    let alloc = if was_btree_resident {
+                        None
+                    } else {
+                        Some(self.rowid_allocator().clone())
+                    };
+                    let table = self.get_or_create_table_map_cached();
+                    (None, alloc, None, Some(table))
+                }
+            };
+        self.db
+            .upsert_from_cursor_with_hints(
+                self.tx_id,
+                Some(&self.tx),
+                row,
+                maybe_index_id,
+                was_btree_resident,
+                cached_allocator.as_deref(),
+                cached_index_rows.as_deref(),
+                Some(&mut self.cached_index_leaf),
+                cached_table.as_deref(),
+                Some(&mut self.cached_table_leaf),
+            )
+            .inspect_err(|_| {
+                self.current_pos = CursorPosition::BeforeFirst;
+            })?;
         self.invalidate_record();
         Ok(IOResult::Done(()))
     }
@@ -2209,14 +2690,18 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         };
         if in_btree {
             turso_assert!(
-                self.is_btree_allocated(),
+                self.is_btree_allocated()?,
                 "MVCC cursor marked current row as B-tree resident without an allocated B-tree",
                 { "row_id": &rowid }
             );
         }
-        let maybe_index_id = match &self.mv_cursor_type {
-            MvccCursorType::Index(_) => Some(self.table_id),
-            MvccCursorType::Table => None,
+        let (maybe_index_id, cached_index_rows, cached_table) = match &self.mv_cursor_type {
+            MvccCursorType::Index(_) => (
+                Some(self.table_id),
+                Some(self.get_or_create_index_rows_cached()?),
+                None,
+            ),
+            MvccCursorType::Table => (None, None, self.get_table_map_cached()),
         };
         // If the cursor is positioned at a btree-resident row, the VDBE may never
         // have materialized the row's record (e.g. UPDATE through a DeferredSeek
@@ -2233,11 +2718,16 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         } else {
             None
         };
-        self.db.delete_from_table_or_index(
+        self.db.delete_from_table_or_index_with_hints(
             self.tx_id,
+            Some(&self.tx),
             rowid,
             maybe_index_id,
             btree_record.as_ref(),
+            cached_index_rows.as_deref(),
+            Some(&mut self.cached_index_seek_leaf),
+            cached_table.as_deref(),
+            Some(&mut self.cached_table_leaf),
         )?;
         self.invalidate_record();
         Ok(IOResult::Done(()))
@@ -2260,33 +2750,18 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 Value::Numeric(crate::numeric::Numeric::Integer(i)) => i,
                 _ => unreachable!("btree tables are indexed by integers!"),
             };
-            let inclusive = true;
-
-            // Check MVCC first. This is a point existence probe, so it is
-            // eq-only: bound the skiplist walk to the single rowid instead of
-            // scanning forward over invisible concurrent rows.
-            let rowid = self.db.seek_rowid(
-                RowID {
-                    table_id: self.table_id,
-                    row_id: RowKey::Int(*int_key),
-                },
-                inclusive,
-                true,
-                false,
-                IterationDirection::Forwards,
-                self.snapshot,
-                &mut self.table_iterator,
-                cursor_work(&self.work),
-            );
-
-            let mvcc_versions = match rowid {
-                Some((rowid, versions, _)) => {
-                    let RowKey::Int(rowid) = rowid.row_id else {
-                        panic!("Rowid is not an integer in mvcc table cursor");
-                    };
-                    (rowid == *int_key).then_some(versions)
+            // Check MVCC first with a direct point lookup instead of a boxed range iterator.
+            let mvcc_versions = match self.get_table_map_cached() {
+                Some(table) => self.db.lookup_visible_table_row(
+                    &table,
+                    *int_key,
+                    self.snapshot,
+                    cursor_work(&self.work),
+                ),
+                None => {
+                    cursor_work(&self.work).mvcc_seek();
+                    None
                 }
-                None => None,
             };
 
             tracing::trace!(
@@ -2295,25 +2770,27 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
             );
 
             // If found in MVCC, update dual_peek and return true
-            if let Some(versions) = mvcc_versions {
+            if let Some(value) = mvcc_versions {
+                let lookup_id = RowID {
+                    table_id: self.table_id,
+                    row_id: RowKey::Int(*int_key),
+                };
+                let handle = ChainHandle::Table(value);
                 self.dual_peek.mvcc_peek = CursorPeek::Raw {
                     key: RowKey::Int(*int_key),
-                    versions: versions.clone(),
+                    versions: handle.clone(),
                 };
                 self.current_pos = CursorPosition::Loaded {
-                    row_id: RowID {
-                        table_id: self.table_id,
-                        row_id: RowKey::Int(*int_key),
-                    },
+                    row_id: lookup_id,
                     in_btree: false,
-                    versions: Some(versions),
+                    versions: Some(handle),
                 };
                 self.state = None;
                 return Ok(IOResult::Done(true));
             }
 
             // MVCC doesn't have it, but we need to check B-tree too
-            if self.is_btree_allocated() {
+            if self.is_btree_allocated()? {
                 // Check if the B-tree version is valid (not shadowed/deleted by MVCC)
                 let btree_is_valid = self.query_btree_version_is_valid(&RowKey::Int(*int_key))?;
 
@@ -2338,12 +2815,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
             panic!("Invalid state {:?}", self.state);
         };
         turso_assert!(
-            self.is_btree_allocated(),
+            self.is_btree_allocated()?,
             "BTree should be allocated when we are in ExistsBtree state"
         );
 
         // Check if row exists in B-tree
-        let found = return_if_io!(self.btree_cursor.exists(key));
+        let found = return_if_io!(self.btree_cursor.opened_mut().exists(key));
         cursor_work(&self.work).btree_seek();
 
         if found {
@@ -2471,9 +2948,9 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     }
 
     fn seek_end(&mut self) -> IOResultOr<()> {
-        if self.is_btree_allocated() {
+        if self.is_btree_allocated()? {
             // Defer to btree cursor's seek_end implementation
-            self.btree_cursor.seek_end()
+            self.btree_cursor.opened_mut().seek_end()
         } else {
             // SkipMap inserts don't require cursor positioning because
             // SeekEnd instruction is only used for insertions.
