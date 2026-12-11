@@ -1710,7 +1710,10 @@ struct StreamingState {
     /// checksum of the last valid commit frame
     last_valid_checksum: (u32, u32),
     last_valid_frame: u64,
-    pending_frames: FxHashMap<u64, Vec<u64>>,
+    /// The frames of each page after the last commit frame. The next commit
+    /// frame moves them to the frame cache. Most pages have one frame, which
+    /// the list keeps inline, as the frame cache does.
+    pending_frames: FxHashMap<u64, smallvec::SmallVec<[u64; 1]>>,
     page_size: usize,
     use_native_endian: bool,
     header_valid: bool,
@@ -1989,7 +1992,7 @@ impl StreamingWalReader {
         let mut frame_cache = wfs.runtime.frame_cache.lock();
         for (page, mut frames) in state.pending_frames.drain() {
             // Only include frames up to last valid commit
-            frames.retain(|&f| f <= state.last_valid_frame);
+            frames.retain(|f| *f <= state.last_valid_frame);
             if !frames.is_empty() {
                 frame_cache.entry(page).or_default().extend(frames);
             }
