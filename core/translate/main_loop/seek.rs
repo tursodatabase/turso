@@ -13,7 +13,11 @@ fn index_seek_affinities(seek_def: &SeekDef, seek_key: &SeekKey) -> String {
     seek_def
         .iter(seek_key)
         .zip(seek_def.iter_affinity(seek_key))
-        .map(|(key_component, aff)| match key_component {
+        .enumerate()
+        .map(|(pos, (key_component, aff))| match key_component {
+            // The IN values got the affinity when they were read into the
+            // temporary index.
+            _ if seek_def.is_in_key_component(pos) => affinity::SQLITE_AFF_BLOB,
             SeekKeyComponent::Expr(expr) if aff.expr_needs_no_affinity_change(expr) => {
                 affinity::SQLITE_AFF_BLOB
             }
@@ -196,6 +200,10 @@ pub(super) struct SeekEmitter<'a, 'plan> {
     loop_end: BranchOffset,
     seek_index: Option<&'a Arc<Index>>,
     is_index: bool,
+    /// The key position and the cursor of the IN values of each IN column
+    /// of the key. When the key has an IN column, `loop_end` is the label
+    /// that reads the next value of the last IN column.
+    in_values_cursor_ids: Vec<(usize, CursorID)>,
 }
 
 impl<'a, 'plan> SeekEmitter<'a, 'plan> {
@@ -220,7 +228,16 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             loop_end,
             seek_index,
             is_index: seek_index.is_some(),
+            in_values_cursor_ids: Vec::new(),
         }
+    }
+
+    /// Read the IN columns of the key from these cursors. Each one is at the
+    /// key position that it gives, and it is positioned on the current IN
+    /// value.
+    pub(super) fn with_in_values(mut self, cursor_ids: Vec<(usize, CursorID)>) -> Self {
+        self.in_values_cursor_ids = cursor_ids;
+        self
     }
 
     /// Emit the start bound and position the cursor at the first candidate row.
@@ -273,6 +290,30 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
 
         for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
             let reg = self.start_reg + i;
+            if let Some(source) = self
+                .seek_def
+                .prefix
+                .get(i)
+                .and_then(|component| component.in_values.as_ref())
+            {
+                let cursor_id = self
+                    .in_values_cursor_ids
+                    .iter()
+                    .find_map(|&(pos, cursor_id)| (pos == i).then_some(cursor_id))
+                    .expect("a seek key with an IN column needs the cursor of the IN values");
+                emit_in_seek_key(
+                    self.program,
+                    self.tables,
+                    &self.t_ctx.resolver,
+                    self.seek_index,
+                    source,
+                    cursor_id,
+                    self.loop_end,
+                    reg,
+                    i,
+                )?;
+                continue;
+            }
             match key {
                 SeekKeyComponent::Expr(expr) => {
                     translate_expr_no_constant_opt(
@@ -317,26 +358,29 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
         let null_matching_mask = NullMatchingMask::from(null_matching_bits);
 
         if let Some(idx) = self.seek_index {
-            let keys = self
-                .seek_def
-                .iter(&self.seek_def.start)
-                .map(|key| match key {
+            for (i, key) in self.seek_def.iter(&self.seek_def.start).enumerate() {
+                // The IN values are encoded where they are read.
+                if self.seek_def.is_in_key_component(i) {
+                    continue;
+                }
+                let key = match key {
                     SeekKeyComponent::Expr(expr) => Some(expr),
                     SeekKeyComponent::Null => None,
                     SeekKeyComponent::None => {
                         unreachable!("None component is not possible in iterator")
                     }
-                });
-            encode_seek_keys_for_custom_types(
-                self.program,
-                self.tables,
-                idx,
-                self.start_reg,
-                keys,
-                0,
-                None,
-                &self.t_ctx.resolver,
-            )?;
+                };
+                encode_seek_keys_for_custom_types(
+                    self.program,
+                    self.tables,
+                    idx,
+                    self.start_reg + i,
+                    [key],
+                    i,
+                    None,
+                    &self.t_ctx.resolver,
+                )?;
+            }
             let affinities = index_seek_affinities(self.seek_def, &self.seek_def.start);
             if affinities.chars().any(|c| c != affinity::SQLITE_AFF_BLOB) {
                 self.program.emit_insn(Insn::Affinity {
