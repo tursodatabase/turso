@@ -859,7 +859,7 @@ impl ProgramBuilder {
             ast::ParameterKind::Numbered => {
                 self.parameters.push_numbered(index);
             }
-            ast::ParameterKind::Anonymous => {
+            ast::ParameterKind::Anonymous | ast::ParameterKind::Declared(_) => {
                 self.parameters.push_index(index);
             }
             ast::ParameterKind::CallerColumn { .. } => {
