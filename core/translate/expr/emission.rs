@@ -228,9 +228,13 @@ impl ReturningBufferCtx {
     ) -> Result<Self> {
         let columns = result_columns
             .iter()
-            .map(|column| {
-                let name = column.name(table_references).map(String::from);
-                Column::new_default_text(name, String::new(), None)
+            .enumerate()
+            .map(|(index, column)| {
+                let name = column.name(table_references).map_or_else(
+                    || crate::translate::plan::default_column_name(index),
+                    String::from,
+                );
+                Column::new_default_text(Some(name), String::new(), None)
             })
             .try_collect()?;
         let buffer_table = Arc::new(BTreeTable::new(

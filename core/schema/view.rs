@@ -546,9 +546,7 @@ fn extract_view_columns_inner(
                     .map(|alias| alias.name().as_str().to_string())
                     .or_else(|| view_column_reference_name(schema.ident_rules(), expr, &sources))
                     .unwrap_or_else(|| expr.to_string());
-                let mut column = view_result_column(expr, &sources);
-                column.column.name = Some(name);
-                columns.push(column);
+                columns.push(view_result_column(expr, &sources, name));
             }
             ast::ResultColumn::Star => {
                 let mut expanded = expand_view_star(&sources);
@@ -660,8 +658,10 @@ fn view_column_reference_name(
     extract_column_name_from_expr(rules, expr)
 }
 
-fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
-    if let Some(column) = view_referenced_column(expr, sources) {
+/// The column named `name` that the result column `expr` gives a view.
+fn view_result_column(expr: &ast::Expr, sources: &[ViewSource], name: String) -> ViewColumn {
+    if let Some(mut column) = view_referenced_column(expr, sources) {
+        column.column.name = Some(name);
         return column;
     }
     let ty_str = view_affinity_type_name(view_expression_affinity(expr, sources));
@@ -669,7 +669,7 @@ fn view_result_column(expr: &ast::Expr, sources: &[ViewSource]) -> ViewColumn {
     ViewColumn {
         table_index: usize::MAX,
         column: Column::new(
-            None,
+            Some(name),
             ty_str.to_string(),
             None,
             None,

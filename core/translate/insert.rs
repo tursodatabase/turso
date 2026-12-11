@@ -44,8 +44,8 @@ use crate::{
             open_read_index, open_read_table,
         },
         plan::{
-            ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
-            QueryDestination, ResultSetColumn, TableReferences,
+            default_column_name, ColumnMask, ColumnUsedMask, EvalAt, JoinedTable,
+            NonFromClauseSubquery, Operation, QueryDestination, ResultSetColumn, TableReferences,
         },
         planner::ROWID_STRS,
         select::translate_insert_source_select,
@@ -2668,7 +2668,7 @@ pub struct AutoincMeta {
 
 pub static ROWID_COLUMN: std::sync::LazyLock<Column> = std::sync::LazyLock::new(|| {
     Column::new(
-        None,          // name
+        Some("rowid".to_string()),
         String::new(), // type string
         None,          // default
         None,          // generated
@@ -4199,8 +4199,13 @@ fn insert_select_temp_table(
 ) -> Result<Arc<BTreeTable>> {
     let value_columns = (0..num_values)
         .map(|i| {
-            let name = insert_target_column(table, columns, i).and_then(|col| col.name.clone());
-            Column::new_default_text(name, String::new(), None)
+            // A value for the rowid has no target column, so it is named as the
+            // column list writes it.
+            let name = insert_target_column(table, columns, i)
+                .and_then(|col| col.name.clone())
+                .or_else(|| columns.get(i).map(|name| name.as_str().to_string()))
+                .unwrap_or_else(|| default_column_name(i));
+            Column::new_default_text(Some(name), String::new(), None)
         })
         .try_collect()?;
     Ok(Arc::new(BTreeTable::new(

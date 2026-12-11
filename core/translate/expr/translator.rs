@@ -948,8 +948,10 @@ fn translate_cast_expr(
                     Some(resolved) => resolved.primitive,
                     None => cast_type_name.clone(),
                 };
+            // emit_array_encode_as() reads the type of the elements from a
+            // column. No code reads the name of this column.
             let mut column = Column::new(
-                None,
+                Some("cast".to_string()),
                 element_type_name,
                 None,
                 None,
