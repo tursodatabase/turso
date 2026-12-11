@@ -24,10 +24,10 @@ impl Display for CreateTrigger {
             TriggerEvent::Delete => ("DELETE", "OLD"),
         };
         let table = if let Some((schema, table)) = self.table_name.split_once('.') {
-            write!(f, "CREATE TRIGGER {schema}.{} ", self.name)?;
+            write!(f, "CREATE TRIGGER IF NOT EXISTS {schema}.{} ", self.name)?;
             table
         } else {
-            write!(f, "CREATE TRIGGER {} ", self.name)?;
+            write!(f, "CREATE TRIGGER IF NOT EXISTS {} ", self.name)?;
             self.table_name.as_str()
         };
         // Reading the affected row exercises the trigger without changing shadow rows.

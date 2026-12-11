@@ -62,7 +62,7 @@ impl Default for QueryProfile {
             drop_sequence_weight: 1,
             nextval_weight: 10,
             setval_weight: 2,
-            create_trigger_weight: 0,
+            create_trigger_weight: 2,
         }
     }
 }

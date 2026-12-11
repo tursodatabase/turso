@@ -642,7 +642,7 @@ async fn async_main(opts: Opts) -> Result<(), Box<dyn std::error::Error + Send +
     } else {
         schema.to_sql()
     };
-    if opts.triggers {
+    if opts.triggers && opts.db_ref.is_none() {
         ddl_statements.extend(
             schema
                 .tables

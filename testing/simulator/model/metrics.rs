@@ -55,6 +55,7 @@ impl Remaining {
         let total_nextval = (max_interactions * opts.nextval_weight) / total_weight;
         let total_setval = (max_interactions * opts.setval_weight) / total_weight;
         let total_drop_sequence = (max_interactions * opts.drop_sequence_weight) / total_weight;
+        let total_create_trigger = (max_interactions * opts.create_trigger_weight) / total_weight;
 
         let remaining_select = total_select
             .checked_sub(stats.select_count)
@@ -99,6 +100,9 @@ impl Remaining {
         let mut remaining_drop_sequence = total_drop_sequence
             .checked_sub(stats.drop_sequence_count)
             .unwrap_or_default();
+        let remaining_create_trigger = total_create_trigger
+            .checked_sub(stats.create_trigger_count)
+            .unwrap_or_default();
 
         if mvcc {
             // TODO: index not supported yet for mvcc
@@ -127,8 +131,7 @@ impl Remaining {
             insert: remaining_insert,
             create: remaining_create,
             create_index: remaining_create_index,
-            create_trigger: ((max_interactions * opts.create_trigger_weight) / total_weight)
-                .saturating_sub(stats.create_trigger_count),
+            create_trigger: remaining_create_trigger,
             delete: remaining_delete,
             drop: remaining_drop,
             update: remaining_update,
