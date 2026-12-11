@@ -499,12 +499,16 @@ fn test_wal_with_bad_header_checksum_is_ignored() -> anyhow::Result<()> {
 /// A write transaction that spills the same pages many times must reuse the
 /// frame of each page, as SQLite does, instead of appending a new frame on
 /// each spill. Before the commit, the overwritten frames must not damage the
-/// committed data. After the commit, WAL recovery must accept the transaction.
+/// committed frames in the WAL. After the commit, WAL recovery must accept the
+/// transaction.
 #[test]
 fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     let tmp_db = TempDatabase::new_empty();
     let conn = tmp_db.connect_limbo();
     create_table_for_repeated_spills(&conn, 10_000)?;
+    // Committed frames of pages that the DELETE spills.
+    conn.execute("UPDATE t SET v = v || 'c' WHERE id % 100 = 1")?;
+    let committed_check = "SELECT count(*) FROM t WHERE v LIKE '%c'";
     let page_count = execute_and_get_ints(&conn, "PRAGMA page_count")?[0] as u64;
 
     conn.execute("BEGIN")?;
@@ -515,6 +519,11 @@ fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
         assert_eq!(quick_check, "ok");
         let count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
         assert_eq!(count, 10_000, "uncommitted frames must not be visible");
+        let committed: i64 = sqlite.query_row(committed_check, (), |r| r.get(0))?;
+        assert_eq!(
+            committed, 100,
+            "spills must not write over committed frames"
+        );
     }
     conn.execute("COMMIT")?;
 

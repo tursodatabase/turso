@@ -4372,8 +4372,8 @@ impl Pager {
                                         continue;
                                     }
                                     None => {
-                                        // WAL already initialized — append directly.
-                                        return self.spill_append_frames_to_wal(pages);
+                                        // WAL already initialized — write directly.
+                                        return self.spill_write_frames_to_wal(pages);
                                     }
                                 }
                             } else {
@@ -4412,8 +4412,8 @@ impl Pager {
                     if !completion.succeeded() {
                         io_yield_one!(completion);
                     }
-                    // WAL is now initialized; append the spill frames.
-                    return self.spill_append_frames_to_wal(pages);
+                    // WAL is now initialized; write the spill frames.
+                    return self.spill_write_frames_to_wal(pages);
                 }
                 SpillState::WritingToWal { pages, completions } => {
                     for c in &completions {
@@ -4478,16 +4478,16 @@ impl Pager {
         }
     }
 
-    /// Append the prepared spill `pages` as WAL frames. Returns `Done` if
-    /// the write completed synchronously, otherwise transitions to
+    /// Write the prepared spill `pages` to the WAL as frames. Returns `Done`
+    /// if the write completed synchronously, otherwise transitions to
     /// `SpillState::WritingToWal` and yields the write completion. The WAL
     /// must already be initialized (callers route through `PreparingWal*`
     /// first).
-    fn spill_append_frames_to_wal(&self, pages: Vec<PinGuard>) -> IOResultOr<()> {
+    fn spill_write_frames_to_wal(&self, pages: Vec<PinGuard>) -> IOResultOr<()> {
         let wal = self
             .wal
             .as_ref()
-            .expect("spill_append_frames_to_wal requires a WAL");
+            .expect("spill_write_frames_to_wal requires a WAL");
         let page_sz = self.get_page_size().unwrap_or_default();
         let wal_pages: Vec<PageRef> = pages
             .iter()
