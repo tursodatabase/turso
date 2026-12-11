@@ -6,7 +6,7 @@ use crate::translate::expr::{walk_expr, WalkControl};
 use crate::translate::optimizer::constraints::RangeConstraintRef;
 use crate::translate::plan::JoinedTable;
 
-use super::constraints::Constraint;
+use super::constraints::{Constraint, ConstraintOperator, EqConstraintRef};
 use super::cost_params::CostModelParams;
 
 /// A simple newtype wrapper over a f64 that represents the cost of an operation.
@@ -393,9 +393,10 @@ pub(crate) fn estimate_rows_per_seek(
 
     let selectivity_multiplier: f64 = usable_constraint_refs
         .iter()
-        .map(|cref| {
+        .enumerate()
+        .map(|(key_pos, cref)| {
             if let Some(ref eq) = cref.eq {
-                return constraints[eq.constraint_pos].selectivity;
+                return key_selectivity(&constraints[eq.constraint_pos], eq, key_pos);
             }
             let mut selectivity = 1.0;
             if let Some(lower_bound) = cref.lower_bound {
@@ -479,8 +480,36 @@ fn join_probe_constant_selectivity(
     }
     equality_constraints
         .filter(|constraint| constraint.lhs_mask.is_empty())
-        .map(|constraint| constraint.selectivity)
+        .map(|constraint| match constraint.operator {
+            // The row count of the key already has one key for each IN
+            // value, so the constant counts with the selectivity of one value.
+            ConstraintOperator::In {
+                value_selectivity, ..
+            } => value_selectivity,
+            _ => constraint.selectivity,
+        })
         .product()
+}
+
+/// The selectivity of the key column `eq` at position `key_pos` of the key.
+///
+/// The selectivity of an IN term supposes that each IN value matches one
+/// row. After other key columns, an IN reads the rows of one key for each IN
+/// value, as `=` reads the rows of one key, so it counts the selectivity of
+/// `=` for each value. As the first key column, an IN keeps the estimate of
+/// the IN search of an index on that column, which reads one row for each
+/// value. Thus the plans that compare this search with other plans, for
+/// example with a multi-index OR, do not change.
+fn key_selectivity(constraint: &Constraint, eq: &EqConstraintRef, key_pos: usize) -> f64 {
+    match (constraint.operator, eq.in_values) {
+        (
+            ConstraintOperator::In {
+                value_selectivity, ..
+            },
+            Some(in_values),
+        ) if key_pos > 0 => (value_selectivity * in_values.max(1.0)).min(1.0),
+        _ => constraint.selectivity,
+    }
 }
 
 /// Estimate rows per seek using ANALYZE stats (sqlite_stat1 histogram data).
@@ -525,7 +554,12 @@ fn estimate_rows_from_analyze_stats(
     let idx_stats = table_stats.index_stat(&index.name)?;
 
     if eq_prefix_len <= idx_stats.avg_rows_per_distinct_prefix.len() {
-        Some(idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64)
+        // The average is for one key. An IN column gives one key for each
+        // IN value.
+        Some(
+            idx_stats.avg_rows_per_distinct_prefix[eq_prefix_len - 1] as f64
+                * in_seeks_per_search(constraint_refs),
+        )
     } else {
         // Stats exist for this index but don't cover the equality prefix length.
         // Return None to fall through to selectivity-based estimation.
@@ -645,6 +679,17 @@ pub(super) fn estimate_seek_cost(
     } else {
         base_cost
     }
+}
+
+/// The number of index seeks that one search makes: the product of the
+/// estimated value counts of the IN columns of the key, or 1 when the key has
+/// no IN column.
+fn in_seeks_per_search(usable_constraint_refs: &[RangeConstraintRef]) -> f64 {
+    usable_constraint_refs
+        .iter()
+        .filter_map(|cref| cref.eq.as_ref()?.in_values)
+        .map(|values| values.max(1.0))
+        .product()
 }
 
 #[cfg(test)]
