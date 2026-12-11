@@ -11,7 +11,7 @@ use crate::dialect::{
     CastDecision, CastSource, Catalog, ClauseKind, Dependent, Dialect, DialectChecks,
     DialectTyping, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
     ForeignKeyOrder, FunctionChoice, OperandType, OperatorChoice, ResultAliases, ScalarFuncContext,
-    SqliteCatalog, TypeRef, Visibility,
+    SqliteCatalog, TableRemoval, TypeRef, Visibility,
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
@@ -571,6 +571,17 @@ impl DialectChecks for DialectThatCannotParse {
     }
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_table_removal(
+        &self,
+        _removal: TableRemoval,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &str,
+    ) -> Result<()> {
         Ok(())
     }
 }

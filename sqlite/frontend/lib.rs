@@ -14,7 +14,8 @@ use turso_core::dialect::{
     resolve_builtin_function, table_sql_for_replay, undefined_operator_message, CastContext,
     CastDecision, CastSource, Catalog, ClauseKind, Dependent, DropColumnInTableForeignKey,
     ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder, FunctionChoice, OperandType,
-    OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
+    OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TableRemoval, TypeRef,
+    Visibility,
 };
 use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
@@ -583,6 +584,17 @@ impl DialectChecks for SqliteDialect {
     }
 
     fn check_index_key_type(&self, _column_type: &TypeRef, _base_type: &TypeRef) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_table_removal(
+        &self,
+        _removal: TableRemoval,
+        _connection: &Connection,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _table: &str,
+    ) -> Result<()> {
         Ok(())
     }
 }
