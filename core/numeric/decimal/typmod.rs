@@ -13,15 +13,8 @@ impl Decimal {
     /// error when it then has more than `precision - scale` digits before the
     /// point. NaN fits every precision and scale, and an infinity fits none.
     pub(crate) fn fit(mut self, precision: i64, scale: i64) -> crate::Result<Self> {
-        if !(1..=MAX_PRECISION).contains(&precision) {
-            return Err(LimboError::Constraint(format!(
-                "NUMERIC precision {precision} must be between 1 and {MAX_PRECISION}"
-            )));
-        }
-        if !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
-            return Err(LimboError::Constraint(format!(
-                "NUMERIC scale {scale} must be between {MIN_SCALE} and {MAX_SCALE}"
-            )));
+        if let Some(message) = numeric_typmod_error(precision, scale) {
+            return Err(LimboError::Constraint(message));
         }
         match self.sign {
             Sign::NaN => return Ok(self),
@@ -45,6 +38,22 @@ impl Decimal {
         }
         self.checked()
     }
+}
+
+/// The message of the error for a precision or a scale that
+/// `numeric(precision, scale)` does not allow, or `None` when it allows them.
+pub fn numeric_typmod_error(precision: i64, scale: i64) -> Option<String> {
+    if !(1..=MAX_PRECISION).contains(&precision) {
+        return Some(format!(
+            "NUMERIC precision {precision} must be between 1 and {MAX_PRECISION}"
+        ));
+    }
+    if !(MIN_SCALE..=MAX_SCALE).contains(&scale) {
+        return Some(format!(
+            "NUMERIC scale {scale} must be between {MIN_SCALE} and {MAX_SCALE}"
+        ));
+    }
+    None
 }
 
 fn field_overflow() -> LimboError {

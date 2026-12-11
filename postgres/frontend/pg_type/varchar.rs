@@ -15,11 +15,8 @@ impl RegisteredType for Varchar {
         FormatName::Length("character varying")
     }
 
-    fn type_modifier(&self, modifiers: &[i64]) -> Option<i64> {
-        match modifiers {
-            [length] => Some(length + super::VARHDRSZ),
-            _ => None,
-        }
+    fn type_modifier(&self, modifiers: &[i64]) -> Result<Option<i64>, super::InvalidModifier> {
+        super::string_length_modifier("varchar", modifiers)
     }
 }
 

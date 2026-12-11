@@ -62,7 +62,7 @@ pub(crate) fn apply_cast(
         cast.target,
         target,
         context,
-    )))
+    )?))
 }
 
 /// `operand` cast to the type modifier of `target`, as the function that the
@@ -78,19 +78,19 @@ fn coerce_to_modifier(
     ty: CastType,
     target: &TypeRef,
     context: CastContext,
-) -> ast::Expr {
+) -> Result<ast::Expr> {
     if target.array_dimensions > 0 {
-        return operand;
+        return Ok(operand);
     }
-    let Some((function, typmod)) = modifier_typmod(ty, target) else {
-        return operand;
+    let Some((function, typmod)) = modifier_typmod(ty, target)? else {
+        return Ok(operand);
     };
     let number = |value: i64| ast::Expr::Literal(ast::Literal::Numeric(value.to_string()));
     let mut args = vec![operand, number(typmod)];
     if function.arg_types.len() == 3 {
         args.push(number(i64::from(context == CastContext::Explicit)));
     }
-    ast::Expr::FunctionCall {
+    Ok(ast::Expr::FunctionCall {
         name: ast::Name::exact(function.name.to_string()),
         distinctness: None,
         args: args.into_iter().map(Box::new).collect(),
@@ -101,20 +101,27 @@ fn coerce_to_modifier(
             over_clause: None,
         },
         schema_expr: Default::default(),
-    }
+    })
 }
 
 /// The function that coerces to the type `ty`, and the type modifier that
 /// `target` writes for it, when `ty` has such a function.
-fn modifier_typmod(ty: CastType, target: &TypeRef) -> Option<(&'static crate::procs::Proc, i64)> {
-    let function = modifier_coercion_function(ty)?;
-    let modifiers = target
+fn modifier_typmod(
+    ty: CastType,
+    target: &TypeRef,
+) -> Result<Option<(&'static crate::procs::Proc, i64)>> {
+    let Some(function) = modifier_coercion_function(ty) else {
+        return Ok(None);
+    };
+    let Some(modifiers) = target
         .modifiers
         .iter()
         .map(crate::catalog::type_parameter_value)
-        .collect::<Option<Vec<_>>>()?;
-    let typmod = crate::pg_type::type_modifier(ty.oid(), &modifiers)?;
-    Some((function, typmod))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    Ok(crate::pg_type::type_modifier(ty.oid(), &modifiers)?.map(|typmod| (function, typmod)))
 }
 
 /// Fails for a cast of a typed value from or to an enum type, unless it is a cast to the same enum

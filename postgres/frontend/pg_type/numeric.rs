@@ -6,8 +6,8 @@ use turso_core::schema::{OperatorArg, OperatorSignature, RangeOffsets};
 use turso_core::type_ordering::TypeOrdering;
 use turso_core::types::{Order, TextInput, TextOutput, Type};
 use turso_core::{
-    fit_stored_numeric, format_numeric_text, stored_numeric_from_text, stored_numeric_text,
-    LimboError, Numeric, Result, Value,
+    fit_stored_numeric, format_numeric_text, numeric_typmod_error, stored_numeric_from_text,
+    stored_numeric_text, LimboError, Numeric, Result, Value,
 };
 
 /// An exact decimal number. `numeric(precision, scale)` limits the digits; a
@@ -21,15 +21,23 @@ impl RegisteredType for NumericType {
         FormatName::Numeric
     }
 
-    fn type_modifier(&self, modifiers: &[i64]) -> Option<i64> {
+    fn type_modifier(&self, modifiers: &[i64]) -> Result<Option<i64>, super::InvalidModifier> {
         const SCALE_MASK: i64 = 0x7ff;
-        match modifiers {
-            [precision] => Some((precision << 16) + super::VARHDRSZ),
-            [precision, scale] => {
-                Some(((precision << 16) | (scale & SCALE_MASK)) + super::VARHDRSZ)
+        let (precision, scale) = match modifiers {
+            [precision] => (*precision, 0),
+            [precision, scale] => (*precision, *scale),
+            _ => {
+                return Err(super::InvalidModifier(
+                    "invalid NUMERIC type modifier".to_string(),
+                ))
             }
-            _ => None,
+        };
+        if let Some(message) = numeric_typmod_error(precision, scale) {
+            return Err(super::InvalidModifier(message));
         }
+        Ok(Some(
+            ((precision << 16) | (scale & SCALE_MASK)) + super::VARHDRSZ,
+        ))
     }
 }
 
