@@ -1659,3 +1659,162 @@ test a-superuser-uses-a-schema-without-usage {
 expect {
     1
 }
+
+# has_schema_privilege() reports the privileges on a schema.
+
+test has-schema-privilege-of-a-named-role {
+    CREATE ROLE hp1_plain;
+    CREATE ROLE hp1_group;
+    CREATE ROLE hp1_member;
+    CREATE ROLE hp1_noinherit NOINHERIT;
+    GRANT hp1_group TO hp1_member;
+    GRANT hp1_group TO hp1_noinherit;
+    CREATE SCHEMA hs;
+    GRANT USAGE ON SCHEMA hs TO hp1_group;
+    SELECT has_schema_privilege('hp1_plain', 'hs', 'usage'),
+        has_schema_privilege('hp1_group', 'hs', 'usage'),
+        has_schema_privilege('hp1_group', 'hs', 'create'),
+        has_schema_privilege('hp1_member', 'hs', 'usage'),
+        has_schema_privilege('hp1_noinherit', 'hs', 'usage');
+}
+expect {
+    f|t|f|t|f
+}
+
+test has-schema-privilege-of-the-current-role {
+    CREATE ROLE hp2_member;
+    CREATE SCHEMA hs;
+    GRANT USAGE ON SCHEMA hs TO hp2_member;
+    SELECT has_schema_privilege('hs', 'usage'), has_schema_privilege('hs', 'create');
+    SET ROLE hp2_member;
+    SELECT has_schema_privilege('hs', 'usage'), has_schema_privilege('hs', 'create');
+}
+expect {
+    t|t
+    t|f
+}
+
+test has-schema-privilege-with-oids {
+    CREATE ROLE hp3_member;
+    CREATE SCHEMA hs;
+    GRANT USAGE ON SCHEMA hs TO hp3_member;
+    SELECT has_schema_privilege(r.oid, 'hs', 'USAGE'),
+        has_schema_privilege('hp3_member', n.oid, 'usage'),
+        has_schema_privilege(r.oid, n.oid, 'usage'),
+        has_schema_privilege(n.oid, 'usage')
+    FROM pg_roles r, pg_namespace n
+    WHERE r.rolname = 'hp3_member' AND n.nspname = 'hs';
+}
+expect {
+    t|t|t|t
+}
+
+test has-schema-privilege-of-public {
+    CREATE SCHEMA hs;
+    SELECT has_schema_privilege('public', 'hs', 'usage'),
+        has_schema_privilege('public', 'public', 'usage'),
+        has_schema_privilege('public', 'public', 'create');
+}
+expect {
+    f|t|f
+}
+
+test has-schema-privilege-of-the-built-in-schemas {
+    CREATE ROLE hp5_plain;
+    SELECT has_schema_privilege('hp5_plain', 'pg_catalog', 'usage'),
+        has_schema_privilege('hp5_plain', 'information_schema', 'usage'),
+        has_schema_privilege('hp5_plain', 'pg_catalog', 'create'),
+        has_schema_privilege('hp5_plain', 'pg_toast', 'usage'),
+        has_schema_privilege('hp5_plain', 'public', 'usage'),
+        has_schema_privilege('hp5_plain', 'public', 'create'),
+        has_schema_privilege('pg_database_owner', 'public', 'create');
+}
+expect {
+    t|t|f|f|t|f|t
+}
+
+test has-schema-privilege-with-a-list-of-privileges {
+    CREATE ROLE hp6_plain;
+    CREATE ROLE hp6_member;
+    CREATE SCHEMA hs;
+    GRANT USAGE ON SCHEMA hs TO hp6_member;
+    SELECT has_schema_privilege('hp6_plain', 'hs', ' usage , create '),
+        has_schema_privilege('hp6_member', 'hs', 'create,usage');
+}
+expect {
+    f|t
+}
+
+test has-schema-privilege-with-grant-option {
+    CREATE ROLE hp7_member;
+    CREATE SCHEMA hs;
+    GRANT USAGE ON SCHEMA hs TO hp7_member;
+    SELECT has_schema_privilege('postgres', 'hs', 'usage with grant option'),
+        has_schema_privilege('hp7_member', 'hs', 'USAGE WITH GRANT OPTION');
+}
+expect {
+    t|f
+}
+
+test has-schema-privilege-follows-grant-and-revoke {
+    CREATE ROLE hp8_plain;
+    CREATE SCHEMA hs;
+    GRANT CREATE ON SCHEMA hs TO hp8_plain;
+    SELECT has_schema_privilege('hp8_plain', 'hs', 'create');
+    REVOKE CREATE ON SCHEMA hs FROM hp8_plain;
+    SELECT has_schema_privilege('hp8_plain', 'hs', 'create');
+}
+expect {
+    t
+    f
+}
+
+test has-schema-privilege-of-a-schema-oid-that-does-not-exist {
+    CREATE ROLE hp9_plain;
+    SELECT has_schema_privilege('postgres', 999999::oid, 'usage'),
+        has_schema_privilege('hp9_plain', 999999::oid, 'usage') IS NULL;
+}
+expect {
+    t|t
+}
+
+test has-schema-privilege-with-null-is-null {
+    SELECT has_schema_privilege('public', 'public', NULL) IS NULL,
+        has_schema_privilege(NULL::text, 'usage') IS NULL;
+}
+expect {
+    t|t
+}
+
+test has-schema-privilege-of-a-schema-that-does-not-exist-errors {
+    SELECT has_schema_privilege('hp_nosuch_schema', 'usage');
+}
+@sqlstate 3F000
+expect error {
+    schema "hp_nosuch_schema" does not exist
+}
+
+test has-schema-privilege-matches-the-schema-name-exactly {
+    CREATE SCHEMA hp_exact;
+    SELECT has_schema_privilege('HP_EXACT', 'usage');
+}
+@sqlstate 3F000
+expect error {
+    schema "HP_EXACT" does not exist
+}
+
+test has-schema-privilege-of-a-role-that-does-not-exist-errors {
+    SELECT has_schema_privilege('hp_nosuch_role', 'public', 'usage');
+}
+@sqlstate 42704
+expect error {
+    role "hp_nosuch_role" does not exist
+}
+
+test has-schema-privilege-of-an-unknown-privilege-errors {
+    SELECT has_schema_privilege('public', 'usage, select');
+}
+@sqlstate 22023
+expect error {
+    unrecognized privilege type: "select"
+}

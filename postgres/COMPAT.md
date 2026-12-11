@@ -254,8 +254,9 @@ with 22023. The units `timezone`, `timezone_h` and `timezone_m`, the
 three-argument form with a time zone fail with 0A000, and so does the `week` of an interval, as in PostgreSQL. An untyped literal as the second argument is ambiguous (42725), and another type finds no function (42883).
 Session information functions: `version()`, `current_database()` /
 `current_catalog`, `current_schema` (call, bare-keyword, and FROM-position
-forms; the first schema of `search_path` that exists), `current_schemas(boolean)`
-(existing schemas in search order, optionally including implicit `pg_catalog`), `pg_backend_pid()`, `quote_ident()`, `quote_literal()`;
+forms; the first schema of `search_path` that exists and that the current role has `USAGE` on), `current_schemas(boolean)`
+(existing schemas with `USAGE` in search order, optionally including implicit `pg_catalog`), `pg_backend_pid()`, `quote_ident()`, `quote_literal()`;
+`has_schema_privilege()` in its six forms, with the role and the schema each given by name or oid, and `USAGE`, `CREATE` and their `WITH GRANT OPTION` forms, which only the owner and superusers have;
 `obj_description()`/`col_description()` read `pg_description`; `obj_description()`
 knows the catalogs `pg_class` and `pg_namespace` and returns NULL for any other.
 A call of either in a column DEFAULT, a CHECK constraint or an index, or with an aggregate or window function in an argument, is rejected with 0A000.

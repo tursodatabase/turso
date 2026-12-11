@@ -682,7 +682,9 @@ look up an object in it: a table, sequence, function or type. A name
 that the statement qualifies with a schema without `USAGE` fails with
 `permission denied for schema` (SQLSTATE 42501). A name without a schema is
 not looked up in such a schema, and `current_schema()` and
-`current_schemas()` leave it out. The owner of a schema has no privilege that
+`current_schemas()` leave it out. `has_schema_privilege([role,] schema,
+privilege)` reports whether a role has `USAGE` or `CREATE` on a schema, as in
+PostgreSQL. The owner of a schema has no privilege that
 the list does not give it, so an owner that revokes `USAGE` from itself loses
 it. A column default, a `CHECK` constraint and a policy keep the objects that
 they name, so a statement that uses them needs no `USAGE` on the schemas of

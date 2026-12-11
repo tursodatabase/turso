@@ -1,6 +1,9 @@
 use crate::acl::{acl_role_name, Privileges as AclPrivileges};
-use crate::catalog::{regclass_text, role_name_by_oid};
+use crate::catalog::{regclass_text, role_name_by_oid, role_oid, role_oid_by_name};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
+use crate::namespace::acl::{
+    role_has_schema_privileges, schema_named, schema_of_oid, SchemaPrivilegeQuery,
+};
 use crate::pg_type::StoredInterval;
 use crate::pg_type::{
     built_in_type_named, char_text, lookup_type_name, regtype_text, type_input, NamedTypeKind,
@@ -59,6 +62,11 @@ macro_rules! scalar_functions {
 
 pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = register_scalar_functions(options);
+    let options = options.extension_function(resolved_function(
+        "has_schema_privilege",
+        FunctionArity::OneOf(&[2, 3]),
+        false,
+    ));
     let options = crate::pg_type::register_integer_operator_functions(options);
     let options = crate::pg_type::register_integer_cast_functions(options);
     let options = crate::pg_type::register_integer_comparison_functions(options);
@@ -391,6 +399,24 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         "current_schemas"(FunctionArity::Exact(1), false) => {
             exec_current_schemas(connection, args[0].get_value())?
         },
+        "has_schema_privilege_name_name"(FunctionArity::Exact(3), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_name_id"(FunctionArity::Exact(3), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_id_name"(FunctionArity::Exact(3), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_id_id"(FunctionArity::Exact(3), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_name"(FunctionArity::Exact(2), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_id"(FunctionArity::Exact(2), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
         "current_user"(FunctionArity::Exact(0), false) => {
             role_keyword_name(connection, RoleKeyword::CurrentUser)?
         },
@@ -636,6 +662,60 @@ impl ScalarReturn for Uuid {
     fn into_value(self) -> Value {
         Value::from_slice(&self.0).expect("16 bytes fit in memory")
     }
+}
+
+/// `has_schema_privilege([role,] schema, privilege)`, with each of the six
+/// forms of PostgreSQL: the role and the schema are each a name or an oid,
+/// and without the role it is the current role. NULL when an argument is
+/// NULL, or when no schema has the oid and the role is not a superuser.
+fn exec_has_schema_privilege(conn: &Connection, args: &[Register]) -> Result<Option<Boolean>> {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.get_value(), Value::Null))
+    {
+        return Ok(None);
+    }
+    let (role, schema, privilege) = match args {
+        [schema, privilege] => (role_oid(conn.current_role()), schema, privilege),
+        [role, schema, privilege] => (
+            role_oid_of_argument(conn, role.get_value())?,
+            schema,
+            privilege,
+        ),
+        _ => unreachable!("has_schema_privilege takes 2 or 3 arguments"),
+    };
+    let namespace = match schema.get_value() {
+        Value::Text(name) => Some(schema_named(conn, name.as_str())?),
+        value => schema_of_oid(conn, oid_value(value)?),
+    };
+    let privileges = SchemaPrivilegeQuery::parse(&privilege.get_value().to_string())?;
+    let schema = conn.current_schema();
+    Ok(role_has_schema_privileges(&schema, namespace, role, &privileges).map(Boolean))
+}
+
+/// The oid of the role that an argument of a has_*_privilege function
+/// names: an oid, or a role name, where `public` is PUBLIC. As in
+/// PostgreSQL, the name is not folded to lowercase.
+fn role_oid_of_argument(conn: &Connection, value: &Value) -> Result<i64> {
+    let Value::Text(name) = value else {
+        return oid_value(value);
+    };
+    if name.as_str() == "public" {
+        return Ok(role_oid(RoleId::PUBLIC));
+    }
+    role_oid_by_name(&connection_roles(conn), name.as_str()).ok_or_else(|| {
+        sqlstate_error(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("role \"{}\" does not exist", name.as_str()),
+            None,
+        )
+    })
+}
+
+fn oid_value(value: &Value) -> Result<i64> {
+    value.as_int().ok_or_else(|| {
+        LimboError::ConversionError(format!("invalid input syntax for type oid: \"{value}\""))
+    })
 }
 
 fn exec_current_schemas(conn: &Connection, argument: &Value) -> Result<Option<String>> {
@@ -1001,7 +1081,7 @@ pub(crate) fn role_name_in(roles: &RoleCatalog, role: RoleId) -> Result<String> 
         Some(role) => Ok(role.name),
         None => Err(sqlstate_error(
             SQLSTATE_UNDEFINED_OBJECT,
-            format!("invalid role OID: {}", crate::catalog::role_oid(role)),
+            format!("invalid role OID: {}", role_oid(role)),
             None,
         )),
     }

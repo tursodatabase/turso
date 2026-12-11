@@ -32,12 +32,14 @@ use turso_pg_catalog::{CatalogTable, PgNamespace};
 
 use super::{namespace_oid, open_writer, NAME_COLUMN, OWNER_COLUMN};
 use crate::acl::{Acl, Privileges};
+use crate::catalog::{builtin_schemas, PG_DATABASE_OWNER_OID, SUPERUSER_OID};
 use crate::catalog::{role_id_from_oid, role_name_by_oid, role_oid_by_name};
-use crate::catalog::{PG_DATABASE_OWNER_OID, SUPERUSER_OID};
 use crate::catalog_table::catalog;
 use crate::catalog_writer::Duplicates;
+use crate::error::sqlstate_error;
 use crate::roles::{schema_roles, RoleCatalog};
 use crate::schema_state::{change_schema_state, emit_catalog_apply, schema_state};
+use crate::session::undefined_schema;
 
 const ACL_COLUMN: usize = 3;
 
@@ -152,6 +154,110 @@ fn has_schema_privilege(conn: &Connection, name: &str, privilege: ast::Privilege
     conn.with_schema(MAIN_DB_ID, |schema| {
         role_has_namespace_privilege(schema, qualifier.target.id, role, privilege)
     })
+}
+
+/// The namespace of schema `name`, for has_schema_privilege: a schema that
+/// pg_namespace lists, found by its exact name. Fails as PostgreSQL does
+/// when there is none.
+pub(crate) fn schema_named(conn: &Connection, name: &str) -> turso_core::Result<NamespaceId> {
+    if let Some((oid, _)) = builtin_schemas().find(|(_, builtin)| *builtin == name) {
+        return Ok(NamespaceId::new(oid));
+    }
+    conn.qualifier(name)
+        .filter(|qualifier| !qualifier.is_database() && qualifier.database_id() == MAIN_DB_ID)
+        .map(|qualifier| qualifier.target.id)
+        .ok_or_else(|| undefined_schema(name))
+}
+
+/// The namespace of the schema with oid `oid`, or None when pg_namespace
+/// lists no such schema.
+pub(crate) fn schema_of_oid(conn: &Connection, oid: i64) -> Option<NamespaceId> {
+    let oid = u32::try_from(oid).ok()?;
+    if builtin_schemas().any(|(builtin, _)| builtin == oid) {
+        return Some(NamespaceId::new(oid));
+    }
+    let namespace = NamespaceId::new(oid);
+    conn.with_schema(MAIN_DB_ID, |schema| {
+        schema.namespace_name(namespace).is_some()
+    })
+    .then_some(namespace)
+}
+
+/// The privileges that a has_schema_privilege call asks about: any of them
+/// makes the answer true.
+pub(crate) struct SchemaPrivilegeQuery {
+    privileges: Privileges,
+    grant_options: Privileges,
+}
+
+impl SchemaPrivilegeQuery {
+    /// Reads the privilege text of has_schema_privilege as PostgreSQL's
+    /// convert_any_priv_string does: privileges separated by commas, each
+    /// with spaces around it, matched without regard to case.
+    pub(crate) fn parse(text: &str) -> turso_core::Result<Self> {
+        let mut query = Self {
+            privileges: Privileges::empty(),
+            grant_options: Privileges::empty(),
+        };
+        for chunk in text.split(',') {
+            let chunk = chunk.trim_matches(|c: char| c.is_ascii_whitespace());
+            let (privilege, grant_option) = match chunk.to_ascii_lowercase().as_str() {
+                "usage" => (Privileges::USAGE, false),
+                "usage with grant option" => (Privileges::USAGE, true),
+                "create" => (Privileges::CREATE, false),
+                "create with grant option" => (Privileges::CREATE, true),
+                _ => {
+                    return Err(sqlstate_error(
+                        turso_pg_parser::sqlstate::SQLSTATE_INVALID_PARAMETER_VALUE,
+                        format!("unrecognized privilege type: \"{chunk}\""),
+                        None,
+                    ))
+                }
+            };
+            if grant_option {
+                query.grant_options |= privilege;
+            } else {
+                query.privileges |= privilege;
+            }
+        }
+        Ok(query)
+    }
+}
+
+/// Whether the role with oid `role` has any privilege of `query` on
+/// `namespace`, as PostgreSQL's has_schema_privilege decides. A superuser
+/// has every privilege, also on a schema that does not exist. None when
+/// `namespace` is None, which is no schema, and the role is not a superuser.
+/// The owner, and a role with its privileges, has every grant option,
+/// whatever the list says. No other role has one, because GRANT ... WITH
+/// GRANT OPTION is not supported.
+pub(crate) fn role_has_schema_privileges(
+    schema: &Schema,
+    namespace: Option<NamespaceId>,
+    role: i64,
+    query: &SchemaPrivilegeQuery,
+) -> Option<bool> {
+    let roles = schema_roles(schema);
+    let role_id = role_id_from_oid(role);
+    if role_id.is_some_and(|role| roles.is_superuser(role)) {
+        return Some(true);
+    }
+    let namespace = namespace?;
+    let (owner, acl) = owner_and_acl(schema, namespace);
+    let (acl_roles, has_owner_privileges) = match role_id {
+        Some(role) => (
+            acl_roles_of(roles, role),
+            has_privileges_of_owner(roles, role, owner),
+        ),
+        // pg_database_owner, or an oid that is no role: only its own
+        // entries and those of PUBLIC count.
+        None => (vec![role], role == owner),
+    };
+    let has_privilege = query
+        .privileges
+        .iter()
+        .any(|privilege| acl.grants(&acl_roles, privilege));
+    Some(has_privilege || (has_owner_privileges && !query.grant_options.is_empty()))
 }
 
 /// Whether `role` has `privilege`, USAGE or CREATE, on `namespace`, as

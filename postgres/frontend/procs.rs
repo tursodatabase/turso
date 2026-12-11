@@ -184,6 +184,12 @@ pub(crate) const PROCS: &[Proc] = procs![
     (2157, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[700], 701, "aggregate_dummy"),
     (2158, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[701], 701, "aggregate_dummy"),
     (2159, "stddev", "a", false, false, false, "i", "s", 1.0, 0.0, 0, &[1700], 1700, "aggregate_dummy"),
+    (2268, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[19, 25, 25], 16, "has_schema_privilege_name_name"),
+    (2269, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[19, 26, 25], 16, "has_schema_privilege_name_id"),
+    (2270, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 25, 25], 16, "has_schema_privilege_id_name"),
+    (2271, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 26, 25], 16, "has_schema_privilege_id_id"),
+    (2272, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[25, 25], 16, "has_schema_privilege_name"),
+    (2273, "has_schema_privilege", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 25], 16, "has_schema_privilege_id"),
     (2508, "pg_get_constraintdef", "f", false, true, false, "s", "s", 1.0, 0.0, 0, &[26, 16], 25, "pg_get_constraintdef_ext"),
     (2546, "interval_pl_date", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1082], 1114, "interval_pl_date"),
     (2548, "interval_pl_timestamp", "f", false, true, false, "i", "s", 1.0, 0.0, 0, &[1186, 1114], 1114, "interval_pl_timestamp"),
@@ -292,6 +298,12 @@ const RESOLVED_SOURCES: &[&str] = &[
     "float4_to_char",
     "float8_to_char",
     "timestamp_to_char",
+    "has_schema_privilege_name_name",
+    "has_schema_privilege_name_id",
+    "has_schema_privilege_id_name",
+    "has_schema_privilege_id_id",
+    "has_schema_privilege_name",
+    "has_schema_privilege_id",
 ];
 
 /// The functions that are found by their name and not by a row of `pg_proc`.
