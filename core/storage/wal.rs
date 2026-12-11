@@ -3008,9 +3008,11 @@ pub struct WalSharedRuntime {
     // One difference between SQLite and limbo is that we will never support multi process, meaning
     // we don't need WAL's index file. So we can do stuff like this without shared memory.
     // TODO: this will need refactoring because this is incredible memory inefficient.
-    // Most pages have one frame in the WAL. The list of a page keeps one frame
-    // inline, so such a page needs no allocation for its list.
-    pub frame_cache: Arc<SpinLock<FxHashMap<u64, SmallVec<[u64; 1]>>>>,
+    // Most pages have one frame in the WAL. The list of a page keeps two frames
+    // inline, so such a page needs no allocation for its list. Two frames take
+    // the room of the pointer and the length of a list on the heap, so the
+    // list has the size of a Vec.
+    pub frame_cache: Arc<SpinLock<FxHashMap<u64, SmallVec<[u64; 2]>>>>,
     /// Upper bound on the frame numbers in `frame_cache` for the active WAL
     /// generation. `cache_frame` sets it to the frame that it caches, and
     /// `rollback_cache` lowers it to the rollback target, which can be above
