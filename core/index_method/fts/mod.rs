@@ -1674,7 +1674,7 @@ impl FtsCursor {
                         self.state = FtsState::ProbeFormat { rewound: false };
                         continue;
                     }
-                    self.control = Some(match FtsControl::decode(&bytes)? {
+                    self.control = Some(match FtsControl::decode(bytes)? {
                         ControlRecord::Current(control) => control,
                         ControlRecord::OtherVersion(format_version) => {
                             return Err(self.unsupported_format_error(format_version).into());
@@ -1817,7 +1817,7 @@ impl FtsCursor {
                         continue;
                     };
                     let segment_id = parse_segment_id(uuid)?;
-                    let descriptor = SegmentDescriptor::decode(segment_id, &bytes)?;
+                    let descriptor = SegmentDescriptor::decode(segment_id, bytes)?;
                     // Duplicate segment ids in one searcher trip a
                     // SearcherGeneration assert inside Tantivy; dedupe the
                     // registry scan defensively.
@@ -1935,7 +1935,7 @@ impl FtsCursor {
                                 if chunks
                                     .entry(file_ord)
                                     .or_default()
-                                    .insert(chunk_no, bytes)
+                                    .insert(chunk_no, bytes.to_vec())
                                     .is_some()
                                 {
                                     return Err(LimboError::Corrupt(format!(
@@ -3026,7 +3026,8 @@ impl FtsBackingRowDumper {
             let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte| {
                 (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
             });
-            self.rows.push((path, chunk_no, bytes.len(), hash));
+            self.rows
+                .push((path.to_string(), chunk_no, bytes.len(), hash));
             self.advance_pending = true;
         }
     }
