@@ -607,6 +607,27 @@ impl MvccTestDb {
 }
 
 #[test]
+fn interleaved_transactions_get_distinct_version_ids() {
+    let db = MvccTestDb::new();
+    let store = &db.mvcc_store;
+    let table_id = MVTableId::from(-2);
+    let txs: Vec<TxID> = (0..2)
+        .map(|_| store.begin_tx(db.conn.pager.load().clone()).unwrap())
+        .collect();
+
+    let mut ids = HashSet::default();
+    for rowid in 0..1000 {
+        let row = generate_simple_string_row(table_id, rowid, "x");
+        store.insert(txs[rowid as usize % 2], row).unwrap();
+        let row_id = RowID::new(table_id, RowKey::Int(rowid));
+        let chain = store.rows.get(&row_id).unwrap().value().clone();
+        ids.insert(chain.read()[0].id);
+    }
+
+    assert_eq!(ids.len(), 1000);
+}
+
+#[test]
 fn mvcc_active_read_tx_blocks_vacuum_gate() {
     let db = MvccTestDb::new();
     let pager = db.conn.pager.load().clone();
@@ -1382,6 +1403,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
+        version_ids: Default::default(),
     }
 }
 
@@ -2547,6 +2569,7 @@ fn transaction_display() {
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
+        version_ids: Default::default(),
     };
 
     let expected = "{ state: Preparing(20250915), id: 42, begin_ts: 20250914, write_set: [RowID { table_id: MVTableId(-2), row_id: Int(11) }, RowID { table_id: MVTableId(-2), row_id: Int(13) }] }";

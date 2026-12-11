@@ -1320,6 +1320,32 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     portable_logical_changes: bool,
     /// The write counter and the abort flag. The cursors of the transaction keep a clone.
     shared: Arc<TxSharedState>,
+    /// IDs for the row versions that this transaction creates.
+    version_ids: VersionIdBatch,
+}
+
+/// Version IDs that a transaction took from [`MvStore::version_id_counter`] and has
+/// not used yet. Only the connection of the transaction uses them.
+#[derive(Debug, Default)]
+struct VersionIdBatch {
+    next: AtomicU64,
+    /// The first ID after the batch.
+    end: AtomicU64,
+}
+
+impl VersionIdBatch {
+    const LEN: u64 = 256;
+
+    /// Returns an unused ID. Takes a new batch from `counter` when this one is empty.
+    fn next_id(&self, counter: &AtomicU64) -> u64 {
+        let mut id = self.next.load(Ordering::Relaxed);
+        if id == self.end.load(Ordering::Relaxed) {
+            id = counter.fetch_add(Self::LEN, Ordering::SeqCst);
+            self.end.store(id + Self::LEN, Ordering::Relaxed);
+        }
+        self.next.store(id + 1, Ordering::Relaxed);
+        id
+    }
 }
 
 /// The state of a transaction that its cursors read. It is in one `Arc`, so that a cursor
@@ -1371,6 +1397,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             holds_blocking_checkpoint_read: AtomicBool::new(false),
             shared: Arc::new(TxSharedState::new()),
             created_table_ids: Mutex::new(Vec::new()),
+            version_ids: VersionIdBatch::default(),
         }
     }
 
@@ -5837,7 +5864,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         turso_assert_eq!(tx.state, TransactionState::Active);
 
         let id = row.id.clone();
-        let version_id = self.get_version_id();
+        let version_id = tx.version_ids.next_id(&self.version_id_counter);
         let row_version = RowVersion::new(
             version_id,
             Some(TxTimestampOrID::TxID(tx.tx_id)),
@@ -6019,8 +6046,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         return Ok(false);
                     }
                     let id = RowID::new(id.table_id, RowKey::Record(arc_key.clone()));
-                    let version_id =
-                        self.insert_tombstone(tx_id, None, &mut locked_row_versions)?;
+                    let version_id = self.insert_tombstone(tx, None, &mut locked_row_versions)?;
                     drop(locked_row_versions);
                     self.bump_index_rows_epoch();
                     if !chain_in_write_set {
@@ -6066,8 +6092,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     RowPayload,
                     crate::alloc::try_arc_slice_from_slice_in(payload, self.allocator())
                 )?;
-                let version_id =
-                    self.insert_tombstone(tx_id, Some(data), &mut locked_row_versions)?;
+                let version_id = self.insert_tombstone(tx, Some(data), &mut locked_row_versions)?;
                 drop(locked_row_versions);
                 self.bump_table_rows_epoch();
                 tx.record_created_table_version(id.clone(), version_id);
@@ -6134,17 +6159,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn insert_tombstone(
         &self,
-        tx_id: TxID,
+        tx: &Transaction<A>,
         data: Option<crate::alloc::ArcSlice<u8>>,
         versions: &mut RowVersionChain<A>,
     ) -> Result<u64, TryReserveError> {
-        let version_id = self.get_version_id();
+        let version_id = tx.version_ids.next_id(&self.version_id_counter);
         // Tombstones over B-tree-resident rows have no MVCC creator begin.
         // They invalidate B-tree visibility via end timestamp only.
         let version = RowVersion::new(
             version_id,
             None,
-            Some(TxTimestampOrID::TxID(tx_id)),
+            Some(TxTimestampOrID::TxID(tx.tx_id)),
             data,
             true,
         );
