@@ -1097,19 +1097,16 @@ impl PostgreSQLTranslator {
                             tbl_name.name.as_str()
                         )));
                     }
-                    if !matches!(
-                        pg_type.as_str(),
-                        "int2" | "int4" | "int8" | "smallint" | "integer" | "int" | "bigint"
-                    ) {
+                    let Some(identity_type) = SequenceDataType::of_name(&pg_type) else {
                         return Err(ParseError::sqlstate(
                             SQLSTATE_INVALID_PARAMETER_VALUE,
                             "identity column type must be smallint, integer, or bigint",
                         ));
-                    }
+                    };
                     has_identity = true;
                     let (sequence_name, option_nodes) =
                         identity_sequence_name(&constraint.options, tbl_name)?;
-                    let options = SequenceOptions::new(&option_nodes, Some(&pg_type))?;
+                    let options = SequenceOptions::new(&option_nodes, Some(identity_type))?;
                     default_expr = Some(self.serial_default(
                         tbl_name,
                         &name,
@@ -1174,13 +1171,21 @@ impl PostgreSQLTranslator {
 
         // For serial columns, add DEFAULT nextval('namespace.tablename_colname_seq')
         if is_serial && default_expr.is_none() {
-            default_expr = Some(self.serial_default(
-                tbl_name,
-                &name,
-                None,
-                SequenceOptions::default(),
-                serial_sequences,
-            ));
+            default_expr = Some(
+                self.serial_default(
+                    tbl_name,
+                    &name,
+                    None,
+                    SequenceOptions::new(
+                        &[],
+                        Some(
+                            SequenceDataType::of_name(&mapping.type_name)
+                                .expect("a serial column has an integer type"),
+                        ),
+                    )?,
+                    serial_sequences,
+                ),
+            );
         }
 
         // PRIMARY KEY (only on column level if there's no table-level PK)
@@ -7403,8 +7408,49 @@ fn join_keeps_unmatched_right_rows(join: &ast::JoinedSelectTable) -> bool {
     )
 }
 
+/// The integer type of a sequence, which gives the range of its values.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SequenceDataType {
+    Smallint,
+    Integer,
+    #[default]
+    Bigint,
+}
+
+impl SequenceDataType {
+    /// The type that the name of an integer type, in the lowercase spelling
+    /// of PostgreSQL, stands for.
+    fn of_name(name: &str) -> Option<Self> {
+        match name {
+            "int2" | "smallint" => Some(Self::Smallint),
+            "int4" | "integer" | "int" => Some(Self::Integer),
+            "int8" | "bigint" => Some(Self::Bigint),
+            _ => None,
+        }
+    }
+
+    /// The name that PostgreSQL gives the type, which is how `AS` writes it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Smallint => "smallint",
+            Self::Integer => "integer",
+            Self::Bigint => "bigint",
+        }
+    }
+
+    /// The smallest and the largest value of the type.
+    pub fn range(self) -> (i64, i64) {
+        match self {
+            Self::Smallint => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            Self::Integer => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            Self::Bigint => (i64::MIN, i64::MAX),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SequenceOptions {
+    pub data_type: SequenceDataType,
     pub start: Option<i64>,
     pub increment: Option<i64>,
     pub min_value: Option<i64>,
@@ -7417,7 +7463,7 @@ impl SequenceOptions {
     /// option names.
     pub fn new(
         options: &[pg_query::protobuf::Node],
-        data_type: Option<&str>,
+        data_type: Option<SequenceDataType>,
     ) -> Result<Self, ParseError> {
         let mut start = None;
         let mut increment = None;
@@ -7425,7 +7471,6 @@ impl SequenceOptions {
         let mut max_value = None;
         let mut cycle = false;
 
-        let mut as_type = data_type.map(str::to_string);
         let mut seen = std::collections::HashSet::new();
         let mut as_type_name = None;
         let mut cache = None;
@@ -7504,29 +7549,23 @@ impl SequenceOptions {
             }
         }
 
-        // AS smallint/integer narrows the default bound in the sequence's
-        // direction; bigint is the default range.
-        if let Some(type_name) = as_type_name {
-            as_type = Some(sequence_data_type(type_name)?.to_string());
-        }
-        if let Some(as_type) = as_type {
-            let (type_min, type_max, type_name) = match as_type.to_lowercase().as_str() {
-                "int2" | "smallint" => (i16::MIN as i64, i16::MAX as i64, "smallint"),
-                "int4" | "integer" | "int" => (i32::MIN as i64, i32::MAX as i64, "integer"),
-                "int8" | "bigint" => (i64::MIN, i64::MAX, "bigint"),
-                other => {
-                    return Err(ParseError::sqlstate(
-                        SQLSTATE_FEATURE_NOT_SUPPORTED,
-                        format!("CREATE SEQUENCE AS {other} is not supported"),
-                    ))
-                }
-            };
+        // The type of an identity column, or an `AS` type, narrows the default
+        // bound in the sequence's direction, and bounds the values that the
+        // statement gives. Without a type the range is that of bigint.
+        let declared = match (as_type_name, data_type) {
+            (Some(type_name), _) => Some(sequence_data_type(type_name)?),
+            (None, declared) => declared,
+        };
+        let data_type = declared.unwrap_or_default();
+        if declared.is_some() {
+            let (type_min, type_max) = data_type.range();
             for (option, value) in [("MINVALUE", min_value), ("MAXVALUE", max_value)] {
                 if let Some(value) = value.filter(|v| !(type_min..=type_max).contains(v)) {
                     return Err(ParseError::sqlstate(
                         SQLSTATE_INVALID_PARAMETER_VALUE,
                         format!(
-                            "{option} ({value}) is out of range for sequence data type {type_name}"
+                            "{option} ({value}) is out of range for sequence data type {}",
+                            data_type.name()
                         ),
                     ));
                 }
@@ -7559,6 +7598,7 @@ impl SequenceOptions {
         }
 
         Ok(Self {
+            data_type,
             start,
             increment,
             min_value,
@@ -7571,7 +7611,7 @@ impl SequenceOptions {
 /// The integer type that `AS type` of a sequence names.
 fn sequence_data_type(
     type_name: &pg_query::protobuf::TypeName,
-) -> Result<&'static str, ParseError> {
+) -> Result<SequenceDataType, ParseError> {
     let names = extract_key_columns(&type_name.names)?;
     let name = object_name(&type_name.names, is_default_schema, "type")?;
     if names.len() == 2 && !is_pg_catalog(&names[0]) {
@@ -7580,17 +7620,12 @@ fn sequence_data_type(
     if name.chars().any(char::is_uppercase) {
         return Err(type_does_not_exist(&name));
     }
-    let integer_type = match name.as_str() {
-        "int2" | "smallint" => "smallint",
-        "int4" | "integer" | "int" => "integer",
-        "int8" | "bigint" => "bigint",
-        _ => {
-            return Err(ParseError::sqlstate(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
-                "sequence type must be smallint, integer, or bigint".to_string(),
-            ))
-        }
-    };
+    let integer_type = SequenceDataType::of_name(name.as_str()).ok_or_else(|| {
+        ParseError::sqlstate(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            "sequence type must be smallint, integer, or bigint".to_string(),
+        )
+    })?;
     // PostgreSQL refuses a modifier on an integer type as a syntax error.
     // The grammar gives a sequence type no array bounds.
     if !type_name.typmods.is_empty() || !type_name.array_bounds.is_empty() {

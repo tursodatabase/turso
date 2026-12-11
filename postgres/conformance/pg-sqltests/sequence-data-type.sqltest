@@ -1,6 +1,153 @@
-# The limits of a sequence that has an integer type.
+# The integer type of a sequence gives the range of its values: `AS`, the
+# type of an identity column, and the type of a serial column all set it.
 
 @database :memory:
+
+test as-smallint-ascending-bounds {
+    CREATE SEQUENCE dt_small AS smallint;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_small';
+}
+expect {
+    1|32767
+}
+
+test as-integer-ascending-bounds {
+    CREATE SEQUENCE dt_int AS integer;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_int';
+}
+expect {
+    1|2147483647
+}
+
+test as-bigint-ascending-bounds {
+    CREATE SEQUENCE dt_big AS bigint;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_big';
+}
+expect {
+    1|9223372036854775807
+}
+
+test without-as-the-bounds-are-those-of-bigint {
+    CREATE SEQUENCE dt_none;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_none';
+}
+expect {
+    1|9223372036854775807
+}
+
+test as-smallint-descending-bounds {
+    CREATE SEQUENCE dt_small_desc AS smallint INCREMENT -1;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_small_desc';
+    SELECT nextval('dt_small_desc');
+}
+expect {
+    -32768|-1
+    -1
+}
+
+test as-integer-descending-bounds {
+    CREATE SEQUENCE dt_int_desc AS integer INCREMENT -1;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_int_desc';
+}
+expect {
+    -2147483648|-1
+}
+
+test as-int2-int4-int8-and-int-are-the-same-types {
+    CREATE SEQUENCE dt_int2 AS int2;
+    CREATE SEQUENCE dt_int4 AS int4;
+    CREATE SEQUENCE dt_int8 AS int8;
+    CREATE SEQUENCE dt_int_alias AS int;
+    SELECT sequencename, max_value FROM pg_sequences
+        WHERE sequencename IN ('dt_int2', 'dt_int4', 'dt_int8', 'dt_int_alias')
+        ORDER BY sequencename;
+}
+expect {
+    dt_int2|32767
+    dt_int4|2147483647
+    dt_int8|9223372036854775807
+    dt_int_alias|2147483647
+}
+
+test as-with-the-pg-catalog-schema {
+    CREATE SEQUENCE dt_qualified AS pg_catalog.int2;
+    SELECT max_value FROM pg_sequences WHERE sequencename = 'dt_qualified';
+}
+expect {
+    32767
+}
+
+test explicit-bounds-inside-the-type-are-kept {
+    CREATE SEQUENCE dt_inside AS smallint MINVALUE 10 MAXVALUE 20;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_inside';
+}
+expect {
+    10|20
+}
+
+test explicit-bounds-at-the-edges-of-the-type-are-kept {
+    CREATE SEQUENCE dt_edges AS smallint MINVALUE -32768 MAXVALUE 32767;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_edges';
+}
+expect {
+    -32768|32767
+}
+
+test maxvalue-above-the-type-is-refused {
+    CREATE SEQUENCE dt_over AS smallint MAXVALUE 40000;
+}
+@sqlstate 22023
+expect error {
+    MAXVALUE \(40000\) is out of range for sequence data type smallint
+}
+
+test maxvalue-one-above-the-type-is-refused {
+    CREATE SEQUENCE dt_over_one AS smallint MAXVALUE 32768;
+}
+@sqlstate 22023
+expect error {
+    MAXVALUE \(32768\) is out of range for sequence data type smallint
+}
+
+test minvalue-below-the-type-is-refused {
+    CREATE SEQUENCE dt_under AS smallint MINVALUE -40000;
+}
+@sqlstate 22023
+expect error {
+    MINVALUE \(-40000\) is out of range for sequence data type smallint
+}
+
+test minvalue-one-below-the-type-is-refused {
+    CREATE SEQUENCE dt_under_one AS integer MINVALUE -2147483649;
+}
+@sqlstate 22023
+expect error {
+    MINVALUE \(-2147483649\) is out of range for sequence data type integer
+}
+
+test start-above-the-type-is-refused {
+    CREATE SEQUENCE dt_start AS smallint START 40000;
+}
+@sqlstate 22023
+expect error {
+    START value \(40000\) cannot be greater than MAXVALUE \(32767\)
+}
+
+test a-type-that-is-not-an-integer-is-refused {
+    CREATE SEQUENCE dt_text AS text;
+}
+@sqlstate 22023
+expect error {
+    sequence type must be smallint, integer, or bigint
+}
+
+test numeric-is-not-a-sequence-type {
+    CREATE SEQUENCE dt_numeric AS numeric;
+}
+@sqlstate 22023
+expect error {
+    sequence type must be smallint, integer, or bigint
+}
 
 test nextval-stops-at-the-maximum-of-the-type {
     CREATE SEQUENCE dt_stop AS smallint START 32766;
@@ -77,4 +224,117 @@ test bigint-start-at-the-maximum-gives-it-once {
 @sqlstate 2200H
 expect error {
     nextval: reached maximum value of sequence "dt_big_edge" \(9223372036854775807\)
+}
+
+test serial-column-sequence-has-the-bounds-of-integer {
+    CREATE TABLE dt_serial (id serial, other integer);
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_serial_id_seq';
+}
+expect {
+    1|2147483647
+}
+
+test smallserial-column-sequence-has-the-bounds-of-smallint {
+    CREATE TABLE dt_smallserial (id smallserial);
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_smallserial_id_seq';
+}
+expect {
+    1|32767
+}
+
+test bigserial-column-sequence-has-the-bounds-of-bigint {
+    CREATE TABLE dt_bigserial (id bigserial);
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_bigserial_id_seq';
+}
+expect {
+    1|9223372036854775807
+}
+
+test serial2-serial4-and-serial8-are-the-same-as-the-long-names {
+    CREATE TABLE dt_serial_alias (a serial2, b serial4, c serial8);
+    SELECT sequencename, max_value FROM pg_sequences
+        WHERE sequencename LIKE 'dt_serial_alias_%' ORDER BY sequencename;
+}
+expect {
+    dt_serial_alias_a_seq|32767
+    dt_serial_alias_b_seq|2147483647
+    dt_serial_alias_c_seq|9223372036854775807
+}
+
+test smallserial-insert-stops-at-the-maximum {
+    CREATE TABLE dt_small_insert (id smallserial, v integer);
+    SELECT setval('dt_small_insert_id_seq', 32766);
+    INSERT INTO dt_small_insert (v) VALUES (1);
+    INSERT INTO dt_small_insert (v) VALUES (2);
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_small_insert_id_seq" \(32767\)
+}
+
+test serial-insert-takes-the-last-value-of-the-type {
+    CREATE TABLE dt_serial_last (id serial, v integer);
+    SELECT setval('dt_serial_last_id_seq', 2147483646);
+    INSERT INTO dt_serial_last (v) VALUES (1);
+    SELECT id FROM dt_serial_last;
+}
+expect {
+    2147483646
+    2147483647
+}
+
+test serial-insert-stops-after-the-last-value-of-the-type {
+    CREATE TABLE dt_serial_over (id serial, v integer);
+    SELECT setval('dt_serial_over_id_seq', 2147483647);
+    INSERT INTO dt_serial_over (v) VALUES (1);
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_serial_over_id_seq" \(2147483647\)
+}
+
+test identity-column-sequence-has-the-bounds-of-its-type {
+    CREATE TABLE dt_identity (
+        a smallint GENERATED ALWAYS AS IDENTITY,
+        b integer GENERATED ALWAYS AS IDENTITY,
+        c bigint GENERATED ALWAYS AS IDENTITY
+    );
+    SELECT sequencename, max_value FROM pg_sequences
+        WHERE sequencename LIKE 'dt_identity_%' ORDER BY sequencename;
+}
+expect {
+    dt_identity_a_seq|32767
+    dt_identity_b_seq|2147483647
+    dt_identity_c_seq|9223372036854775807
+}
+
+test identity-column-with-options-keeps-them-inside-its-type {
+    CREATE TABLE dt_identity_options (
+        a smallint GENERATED BY DEFAULT AS IDENTITY (START WITH 10 MAXVALUE 12)
+    );
+    SELECT min_value, max_value, start_value FROM pg_sequences
+        WHERE sequencename = 'dt_identity_options_a_seq';
+}
+expect {
+    1|12|10
+}
+
+test identity-column-option-above-its-type-is-refused {
+    CREATE TABLE dt_identity_over (
+        a smallint GENERATED ALWAYS AS IDENTITY (MAXVALUE 40000)
+    );
+}
+@sqlstate 22023
+expect error {
+    MAXVALUE \(40000\) is out of range for sequence data type smallint
+}
+
+test descending-identity-column-bounds {
+    CREATE TABLE dt_identity_desc (
+        a smallint GENERATED ALWAYS AS IDENTITY (INCREMENT BY -1)
+    );
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_identity_desc_a_seq';
+}
+expect {
+    -32768|-1
 }
