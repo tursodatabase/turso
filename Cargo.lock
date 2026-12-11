@@ -4748,11 +4748,11 @@ dependencies = [
 [[package]]
 name = "prost"
 version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2796faa41db3ec313a31f7624d9286acf277b52de526150b7e69f3debf891ee5"
+source = "git+https://github.com/tursodatabase/prost?rev=e27dfe2413df633496a57b4508d8c17c1b19d032#e27dfe2413df633496a57b4508d8c17c1b19d032"
 dependencies = [
  "bytes",
  "prost-derive 0.13.5",
+ "stacker",
 ]
 
 [[package]]
@@ -4788,8 +4788,7 @@ dependencies = [
 [[package]]
 name = "prost-derive"
 version = "0.13.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8a56d757972c98b346a9b766e3f02746cde6dd1cd1d1d563472929fdd74bec4d"
+source = "git+https://github.com/tursodatabase/prost?rev=e27dfe2413df633496a57b4508d8c17c1b19d032#e27dfe2413df633496a57b4508d8c17c1b19d032"
 dependencies = [
  "anyhow",
  "itertools 0.14.0",
