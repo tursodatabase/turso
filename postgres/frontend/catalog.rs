@@ -538,6 +538,40 @@ impl Dialect for PostgresDialect {
         false
     }
 
+    fn result_column_name_from_subquery(
+        &self,
+        expr: &ast::Expr,
+        first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String> {
+        // The translator gives a column no name only when this chain ends in
+        // a scalar subquery with a `*` target (`ColumnName::OfStarSubquery`).
+        // It writes a subscript as a call of array_element or array_slice on
+        // the array.
+        let name_from =
+            |expr: &ast::Expr| self.result_column_name_from_subquery(expr, first_column_name);
+        match expr {
+            ast::Expr::SubqueryResult {
+                subquery_id,
+                lhs: None,
+                query_type: ast::SubqueryType::RowValue { .. },
+                ..
+            } => Some(first_column_name(*subquery_id).unwrap_or_else(|| "?column?".to_string())),
+            ast::Expr::Cast { expr, .. } | ast::Expr::Collate(expr, _) => name_from(expr),
+            ast::Expr::Case {
+                else_expr: Some(else_expr),
+                ..
+            } => name_from(else_expr),
+            ast::Expr::Parenthesized(exprs) if exprs.len() == 1 => name_from(&exprs[0]),
+            ast::Expr::FunctionCall { name, args, .. }
+                if name.as_str().eq_ignore_ascii_case("array_element")
+                    || name.as_str().eq_ignore_ascii_case("array_slice") =>
+            {
+                name_from(args.first()?)
+            }
+            _ => None,
+        }
+    }
+
     fn clause_scope(&self, clause: ClauseKind) -> Visibility {
         Visibility {
             result_aliases: match clause {

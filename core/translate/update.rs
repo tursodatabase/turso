@@ -508,7 +508,12 @@ fn prepare_update_plan(
             connection,
         )?;
 
-        process_returning_clause(&mut body.returning, &mut returning_table_references)?
+        process_returning_clause(
+            &mut body.returning,
+            &mut returning_table_references,
+            &non_from_clause_subqueries,
+            resolver,
+        )?
     } else {
         vec![]
     };

@@ -3002,7 +3002,9 @@ impl PostgreSQLTranslator {
             }
             let name = if res_target.name.is_empty() {
                 match derived_column_name(val) {
-                    Some(name) => name,
+                    Some(ColumnName::Known(name)) => name,
+                    // Only the binding of the query knows this name.
+                    Some(ColumnName::OfStarSubquery) => return false,
                     None if matches!(val.node, Some(Node::AConst(_))) => "?column?".to_string(),
                     None => return false,
                 }
@@ -4149,10 +4151,16 @@ impl PostgreSQLTranslator {
                         } else {
                             let expr = self.translate_expr(val)?;
                             let alias: Option<ast::As> = if res_target.name.is_empty() {
-                                Some(match derived_column_name(val) {
-                                    Some(name) => ast::As::Elided(exact_name(name)),
-                                    None => ast::As::ImplicitColumnName(exact_name("?column?")),
-                                })
+                                match derived_column_name(val) {
+                                    Some(ColumnName::Known(name)) => {
+                                        Some(ast::As::Elided(exact_name(name)))
+                                    }
+                                    // The binding of the query names the column.
+                                    Some(ColumnName::OfStarSubquery) => None,
+                                    None => {
+                                        Some(ast::As::ImplicitColumnName(exact_name("?column?")))
+                                    }
+                                }
                             } else {
                                 Some(ast::As::Elided(exact_name(&res_target.name)))
                             };
@@ -8115,22 +8123,39 @@ pub fn is_catalog_view_name(name: &str) -> bool {
 /// expression they wrap, and a field selection is named after the field. Only
 /// when the wrapped expression has no name is a cast named after its outermost
 /// target type and a CASE `case`, so `1::int::text` is named `text`.
-fn derived_column_name(node: &pg_query::protobuf::Node) -> Option<String> {
-    expression_name(node).or_else(|| cast_or_case_name(node))
+fn derived_column_name(node: &pg_query::protobuf::Node) -> Option<ColumnName> {
+    expression_name(node).or_else(|| cast_or_case_name(node).map(ColumnName::Known))
 }
 
-fn expression_name(node: &pg_query::protobuf::Node) -> Option<String> {
+/// The name that PostgreSQL derives for a result column without an alias.
+enum ColumnName {
+    Known(String),
+    /// The name of the first column of a scalar subquery whose leftmost
+    /// SELECT has a `*` or `t.*` target. PostgreSQL expands the star before
+    /// it names the subquery. The translator does not know the columns of
+    /// the star, so the binding of the query gives the name
+    /// (`Dialect::result_column_name_from_subquery`).
+    OfStarSubquery,
+}
+
+fn expression_name(node: &pg_query::protobuf::Node) -> Option<ColumnName> {
     use pg_query::protobuf::node::Node;
     let name = match &node.node {
-        Some(Node::FuncCall(func_call)) => return last_string(&func_call.funcname),
-        Some(Node::ColumnRef(col_ref)) => return last_string(&col_ref.fields),
+        Some(Node::FuncCall(func_call)) => {
+            return last_string(&func_call.funcname).map(ColumnName::Known)
+        }
+        Some(Node::ColumnRef(col_ref)) => {
+            return last_string(&col_ref.fields).map(ColumnName::Known)
+        }
         Some(Node::TypeCast(type_cast)) => return expression_name(type_cast.arg.as_deref()?),
         Some(Node::CaseExpr(case_expr)) => return expression_name(case_expr.defresult.as_deref()?),
         Some(Node::CollateClause(collate)) => return expression_name(collate.arg.as_deref()?),
         Some(Node::AIndirection(indirection)) => {
             return last_string(&indirection.indirection)
+                .map(ColumnName::Known)
                 .or_else(|| expression_name(indirection.arg.as_deref()?))
         }
+        Some(Node::SubLink(sub_link)) => return sub_link_name(sub_link),
         Some(Node::AArrayExpr(_)) => "array",
         Some(Node::CoalesceExpr(_)) => "coalesce",
         Some(Node::MinMaxExpr(min_max)) => {
@@ -8165,7 +8190,58 @@ fn expression_name(node: &pg_query::protobuf::Node) -> Option<String> {
         }
         _ => return None,
     };
-    Some(name.to_string())
+    Some(ColumnName::Known(name.to_string()))
+}
+
+/// The name of a subquery in an expression, as PostgreSQL's
+/// FigureColnameInternal() gives it: `exists` for EXISTS, `array` for
+/// ARRAY(SELECT ...), and for a scalar subquery the name of the column that
+/// the subquery gives, which is `?column?` when the column has no name. When
+/// a `*` gives the column, only the binding of the query knows its name. A
+/// subquery that compares values, as IN does, has no name.
+fn sub_link_name(sub_link: &pg_query::protobuf::SubLink) -> Option<ColumnName> {
+    use pg_query::protobuf::{node::Node, SubLinkType};
+    match sub_link.sub_link_type() {
+        SubLinkType::ExistsSublink => Some(ColumnName::Known("exists".to_string())),
+        SubLinkType::ArraySublink => Some(ColumnName::Known("array".to_string())),
+        SubLinkType::ExprSublink => {
+            let Some(Node::SelectStmt(select)) = &sub_link.subselect.as_deref()?.node else {
+                return None;
+            };
+            // A set operation names its columns after its leftmost SELECT.
+            let mut leftmost: &pg_query::protobuf::SelectStmt = select;
+            while is_set_operation(leftmost) {
+                leftmost = leftmost.larg.as_deref()?;
+            }
+            // VALUES names its columns column1, column2, and so on.
+            if leftmost.target_list.is_empty() && !leftmost.values_lists.is_empty() {
+                return Some(ColumnName::Known("column1".to_string()));
+            }
+            let Some(Node::ResTarget(target)) = &leftmost.target_list.first()?.node else {
+                return None;
+            };
+            if !target.name.is_empty() {
+                return Some(ColumnName::Known(target.name.clone()));
+            }
+            let value = target.val.as_deref()?;
+            let is_star = match &value.node {
+                Some(Node::AStar(_)) => true,
+                Some(Node::ColumnRef(col_ref)) => col_ref
+                    .fields
+                    .last()
+                    .is_some_and(|f| matches!(f.node, Some(Node::AStar(_)))),
+                _ => false,
+            };
+            if is_star {
+                return Some(ColumnName::OfStarSubquery);
+            }
+            Some(
+                derived_column_name(value)
+                    .unwrap_or_else(|| ColumnName::Known("?column?".to_string())),
+            )
+        }
+        _ => None,
+    }
 }
 
 fn cast_or_case_name(node: &pg_query::protobuf::Node) -> Option<String> {
@@ -10439,10 +10515,11 @@ pub fn unnamed_index_name<E>(
             continue;
         };
         let name = if elem.name.is_empty() {
-            elem.expr
-                .as_deref()
-                .and_then(derived_column_name)
-                .unwrap_or_else(|| "expr".to_string())
+            match elem.expr.as_deref().and_then(derived_column_name) {
+                Some(ColumnName::Known(name)) => name,
+                // PostgreSQL refuses a subquery in an index expression.
+                Some(ColumnName::OfStarSubquery) | None => "expr".to_string(),
+            }
         } else {
             elem.name.clone()
         };

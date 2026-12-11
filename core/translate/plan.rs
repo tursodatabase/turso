@@ -3451,6 +3451,32 @@ fn output_column_names_in_query(
         .collect()
 }
 
+/// The name that the dialect gives a result column without a name after a
+/// scalar subquery in `expr`, the bound expression of the column. `subqueries`
+/// holds the subqueries that binding `expr` added, with their plans.
+pub(super) fn result_column_name_from_subquery(
+    expr: &ast::Expr,
+    subqueries: &[NonFromClauseSubquery],
+    resolver: &Resolver,
+) -> Option<String> {
+    resolver
+        .catalog
+        .dialect
+        .result_column_name_from_subquery(expr, &|subquery_id| {
+            let subquery = subqueries
+                .iter()
+                .find(|subquery| subquery.internal_id == subquery_id)?;
+            let SubqueryState::Unevaluated { plan: Some(plan) } = &subquery.state else {
+                return None;
+            };
+            let (result_columns, tables) = naming_select(plan);
+            result_columns
+                .first()?
+                .subquery_column_name(tables)
+                .map(str::to_string)
+        })
+}
+
 /// The result columns that give the output columns of `plan` their names,
 /// and the tables that the result columns read: those of the first SELECT.
 fn naming_select(plan: &Plan) -> (&[ResultSetColumn], &TableReferences) {

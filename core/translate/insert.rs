@@ -4010,7 +4010,8 @@ pub(crate) fn plan_returning(
         resolver,
         connection,
     )?;
-    let result_columns = process_returning_clause(returning, table_references)?;
+    let result_columns =
+        process_returning_clause(returning, table_references, &returning_subqueries, resolver)?;
     Ok((result_columns, returning_subqueries))
 }
 

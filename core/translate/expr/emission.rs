@@ -1,6 +1,7 @@
 use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::schema::BTreeCharacteristics;
+use crate::translate::plan::{result_column_name_from_subquery, NonFromClauseSubquery};
 use crate::vdbe::builder::CursorType;
 
 /// Emit literal values - shared between regular and RETURNING expression evaluation
@@ -118,10 +119,13 @@ pub fn emit_function_call(
 }
 
 /// Process a RETURNING clause, converting ResultColumn expressions into ResultSetColumn structures
-/// with proper column binding and alias handling.
+/// with proper column binding and alias handling. `subqueries` holds the
+/// planned subqueries of the clause.
 pub fn process_returning_clause(
     returning: &mut [ast::ResultColumn],
     table_references: &mut TableReferences,
+    subqueries: &[NonFromClauseSubquery],
+    resolver: &Resolver,
 ) -> Result<Vec<ResultSetColumn>> {
     let mut result_columns = Vec::with_capacity(returning.len());
     // plan_subqueries_from_returning bound the names, so they are not bound
@@ -155,7 +159,13 @@ pub fn process_returning_clause(
                     Some(ast::As::ImplicitColumnName(name)) => {
                         (None, Some(name.as_str().to_string()))
                     }
-                    Some(ast::As::ReplacedColumnName(_)) | None => (None, None),
+                    Some(ast::As::ReplacedColumnName(_)) => (None, None),
+                    // A dialect can name a column without a name after a
+                    // scalar subquery in it.
+                    None => (
+                        result_column_name_from_subquery(expr, subqueries, resolver),
+                        None,
+                    ),
                 };
 
                 result_columns.push(ResultSetColumn {

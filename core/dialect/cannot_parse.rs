@@ -208,6 +208,14 @@ impl Dialect for DialectThatCannotParse {
         true
     }
 
+    fn result_column_name_from_subquery(
+        &self,
+        _expr: &ast::Expr,
+        _first_column_name: &dyn Fn(ast::TableInternalId) -> Option<String>,
+    ) -> Option<String> {
+        None
+    }
+
     fn binds_names_at_create(&self) -> bool {
         false
     }

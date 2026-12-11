@@ -519,7 +519,12 @@ pub fn prepare_delete_plan(
     target.identifier = alias;
     target.has_alias = has_alias;
 
-    let result_columns = process_returning_clause(&mut returning, &mut table_references)?;
+    let result_columns = process_returning_clause(
+        &mut returning,
+        &mut table_references,
+        &non_from_clause_subqueries,
+        resolver,
+    )?;
 
     // Check if there are DELETE triggers. If so, we need to materialize the write set into a RowSet first.
     // This is done in SQLite for all DELETE triggers on the affected table even if the trigger would not have an impact
