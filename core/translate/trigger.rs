@@ -5,7 +5,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::Table;
 use crate::sync::Arc;
 use crate::translate::emitter::Resolver;
-use crate::translate::trigger_exec::{assigned_column, trigger_assignment};
+use crate::translate::trigger_exec::assigned_column;
 use crate::translate::ProgramBuilder;
 use crate::translate::ProgramBuilderOpts;
 use crate::util::{escape_sql_string_literal, normalize_ident};
@@ -298,9 +298,10 @@ pub fn translate_create_trigger(
     Ok(())
 }
 
-/// Checks the assignments to NEW in the commands of a trigger. Only a BEFORE
-/// INSERT or BEFORE UPDATE trigger can set a column of NEW, and only a column
-/// that is not the rowid and not a generated column.
+/// Checks the columns of NEW that the commands of a trigger write (see
+/// [Dialect::columns_written_by_trigger]). Only a BEFORE INSERT or BEFORE
+/// UPDATE trigger can set a column of NEW, and only a column that is not the
+/// rowid and not a generated column.
 fn validate_trigger_assignments(
     time: Option<ast::TriggerTime>,
     event: &ast::TriggerEvent,
@@ -308,10 +309,7 @@ fn validate_trigger_assignments(
     commands: &[ast::TriggerCmd],
     dialect: &dyn Dialect,
 ) -> Result<()> {
-    for command in commands {
-        let Some((column, _)) = trigger_assignment(command, dialect) else {
-            continue;
-        };
+    for column in dialect.columns_written_by_trigger(commands) {
         let is_before = matches!(time, None | Some(ast::TriggerTime::Before));
         let has_new = matches!(
             event,

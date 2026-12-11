@@ -5,9 +5,10 @@
 
 use crate::common::{limbo_exec_rows, TempDatabase};
 use std::sync::Arc;
-use turso_core::ast::TypeParam;
+use turso_core::ast::{self, TypeParam};
 use turso_core::dialect::Dialect;
-use turso_core::schema::SchemaBuilder;
+use turso_core::schema::{SchemaBuilder, Trigger};
+use turso_core::trigger_body::TriggerBody;
 use turso_core::types::{Conversion, Order, Type};
 use turso_core::{Connection, Result, Value};
 
@@ -42,9 +43,70 @@ impl Dialect for AssignDialect {
         }
     }
 
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        Some("test_assign")
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        body: &mut TriggerBody<'_, '_, '_>,
+    ) -> Result<()> {
+        for command in &trigger.commands {
+            if let Some((column, value)) = assignment(command) {
+                let column = body.column(&column)?;
+                body.write_new(column, value)?;
+                continue;
+            }
+            let statement = turso_sqlite::trigger_command_statement(command, body);
+            body.run(statement)?;
+        }
+        Ok(())
     }
+
+    fn columns_written_by_trigger(&self, commands: &[ast::TriggerCmd]) -> Vec<ast::Name> {
+        commands
+            .iter()
+            .filter_map(|command| assignment(command).map(|(column, _)| column))
+            .collect()
+    }
+}
+
+/// The column and the value of `command` when it is `SELECT
+/// test_assign('column', value)` with no other clause. None for any other
+/// command.
+fn assignment(command: &ast::TriggerCmd) -> Option<(ast::Name, &ast::Expr)> {
+    let ast::TriggerCmd::Select(select) = command else {
+        return None;
+    };
+    let ast::Expr::FunctionCall {
+        name,
+        distinctness: None,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        ..
+    } = turso_core::single_value_of(select)?
+    else {
+        return None;
+    };
+    if !name.as_str().eq_ignore_ascii_case("test_assign")
+        || !order_by.is_empty()
+        || !within_group.is_empty()
+        || filter_over.filter_clause.is_some()
+        || filter_over.over_clause.is_some()
+    {
+        return None;
+    }
+    let [column, value] = args.as_slice() else {
+        return None;
+    };
+    let ast::Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
+        return None;
+    };
+    // The literal keeps its quotes, and a quote inside it is doubled.
+    let column = column
+        .strip_prefix('\'')?
+        .strip_suffix('\'')?
+        .replace("''", "'");
+    Some((ast::Name::exact(column), value))
 }
 
 /// Text that a column stores in upper case: its ENCODE changes the value.
@@ -89,6 +151,23 @@ fn open(mvcc: bool) -> TempDatabase {
         .build()
 }
 
+/// The dialect of these tests, but it does not list the columns of NEW that
+/// its trigger bodies write (see `Dialect::columns_written_by_trigger`).
+struct UnlistedAssignDialect {
+    inner: AssignDialect,
+}
+
+#[turso_macros::delegate(to = self.inner)]
+impl Dialect for UnlistedAssignDialect {
+    fn name(&self) -> &'static str {
+        "test-assign-unlisted"
+    }
+
+    fn columns_written_by_trigger(&self, _commands: &[ast::TriggerCmd]) -> Vec<ast::Name> {
+        Vec::new()
+    }
+}
+
 /// The rows of `query`, each as its values joined with `|`. A text value is
 /// in quotes.
 fn rows(conn: &Arc<Connection>, query: &str) -> Vec<String> {
@@ -113,6 +192,31 @@ fn error(conn: &Arc<Connection>, sql: &str) -> String {
     conn.execute(sql)
         .expect_err(&format!("{sql} must fail"))
         .to_string()
+}
+
+/// A statement takes as changed only the columns that the dialect lists. A
+/// body that writes another column would lose the write, so core stops with a
+/// panic in place of a wrong row.
+#[test]
+#[should_panic(
+    expected = "a trigger body writes a column of NEW that columns_written_by_trigger does not list"
+)]
+fn write_to_unlisted_column_panics() {
+    let db = TempDatabase::builder()
+        .with_dialect(Arc::new(UnlistedAssignDialect {
+            inner: AssignDialect {
+                custom_types: false,
+            },
+        }))
+        .build();
+    let conn = db.connect_limbo();
+    conn.execute(
+        "CREATE TABLE t(a, b);
+         CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN SELECT test_assign('b', 1); END;
+         INSERT INTO t VALUES (1, 2);",
+    )
+    .unwrap();
+    let _ = conn.execute("UPDATE t SET a = 3");
 }
 
 #[test]

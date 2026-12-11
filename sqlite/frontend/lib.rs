@@ -5,6 +5,7 @@
 //! SQLite parser.
 
 mod expanded_sql;
+mod trigger_body;
 mod typing;
 
 use std::sync::Arc;
@@ -16,8 +17,11 @@ use turso_core::dialect::{
     ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder, FunctionChoice, OperandType,
     OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
 };
-use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef};
+use turso_core::schema::{
+    BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, Trigger, TypeDef,
+};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
+use turso_core::trigger_body::TriggerBody;
 use turso_core::{
     Connection, Dialect, DialectChecks, DialectTyping, Func, LimboError, NamespaceId, OpenOptions,
     Register, Result, ScalarFunc, Value,
@@ -25,6 +29,7 @@ use turso_core::{
 use turso_parser::parser::Parser;
 
 pub use expanded_sql::expanded_sql;
+pub use trigger_body::trigger_command_statement;
 pub use turso_core::dialect::{SQLITE_VERSION, SQLITE_VERSION_NUMBER};
 pub use typing::type_of as sqlite_type_of;
 
@@ -36,8 +41,17 @@ impl Dialect for SqliteDialect {
         false
     }
 
-    fn trigger_assign_function(&self) -> Option<&'static str> {
-        None
+    fn compile_trigger_body(
+        &self,
+        trigger: &Trigger,
+        body: &mut TriggerBody<'_, '_, '_>,
+    ) -> Result<()> {
+        trigger_body::compile_trigger_body(trigger, body)
+    }
+
+    // A SQLite trigger cannot write the NEW row.
+    fn columns_written_by_trigger(&self, _commands: &[ast::TriggerCmd]) -> Vec<ast::Name> {
+        Vec::new()
     }
 
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {

@@ -13,23 +13,20 @@ use crate::translate::subquery::{
 use crate::translate::{
     build_program,
     emitter::Resolver,
-    expr::{
-        expr_type::column_custom_type_names, sanitize_string, translate_expr, walk_expr_mut,
-        BindScope,
-    },
+    expr::{expr_type::column_custom_type_names, translate_expr, walk_expr_mut, BindScope},
     new_program_builder,
     planner::ROWID_STRS,
     ProgramBuilder, ProgramBuilderOpts,
 };
 use crate::turso_assert;
-use crate::util::{normalize_ident, rewrite_select_expressions, single_value_of};
+use crate::util::{normalize_ident, rewrite_select_expressions};
 use crate::vdbe::insn::{Insn, Subprogram};
 use crate::vdbe::BranchOffset;
 use crate::{bail_parse_error, Dialect, QueryMode, Result};
 use std::cell::RefCell;
 use std::num::NonZero;
 
-mod trigger_body;
+pub(crate) mod trigger_body;
 use trigger_body::TriggerBody;
 
 /// Context for trigger execution
@@ -260,78 +257,6 @@ fn rewrite_upsert_exprs_for_subprogram(
     Ok(())
 }
 
-/// Converts a command of a trigger body to the statement that the body runs.
-/// The statement takes the conflict resolution of the statement that fires
-/// the trigger, if that statement has one, and an unqualified table of a
-/// trigger in an attached database is in that database. NEW and OLD stay as
-/// they are: [TriggerBody::run] rewrites them.
-///
-/// It returns the statement in a [Box] and it is not inlined, so that the frames
-/// on the recursive path of nested programs keep only the [Box] (see
-/// [crate::translate::translate_inner]).
-#[turso_macros::trace_stack(detail = trigger_command_kind(cmd))]
-#[inline(never)]
-fn trigger_cmd_to_stmt(
-    cmd: &ast::TriggerCmd,
-    subprogram_ctx: &TriggerSubprogramContext,
-) -> Box<ast::Stmt> {
-    use ast::{InsertBody, QualifiedName};
-
-    let tbl_name = |name: &ast::Name| QualifiedName {
-        namespace: subprogram_ctx.db_name.clone(),
-        name: name.clone(),
-        alias: None,
-    };
-    match cmd {
-        ast::TriggerCmd::Insert {
-            or_conflict,
-            tbl_name: name,
-            col_names,
-            select,
-            upsert,
-            returning,
-        } => Box::new(ast::Stmt::Insert {
-            overriding_system_value: false,
-            with: None,
-            // If override_conflict is set (e.g., in UPSERT DO UPDATE context),
-            // use it instead of the command's or_conflict to ensure errors propagate.
-            or_conflict: subprogram_ctx.override_conflict.or(*or_conflict),
-            tbl_name: tbl_name(name),
-            columns: col_names.clone(),
-            body: InsertBody::Select(select.clone(), upsert.clone()),
-            returning: returning.clone(),
-        }),
-        ast::TriggerCmd::Update {
-            or_conflict,
-            tbl_name: name,
-            sets,
-            from,
-            where_clause,
-        } => Box::new(ast::Stmt::Update(ast::Update {
-            with: None,
-            or_conflict: subprogram_ctx.override_conflict.or(*or_conflict),
-            tbl_name: tbl_name(name),
-            indexed: None,
-            sets: sets.clone(),
-            from: from.clone(),
-            where_clause: where_clause.clone(),
-            returning: vec![],
-        })),
-        ast::TriggerCmd::Delete {
-            tbl_name: name,
-            where_clause,
-        } => Box::new(ast::Stmt::Delete {
-            tbl_name: tbl_name(name),
-            where_clause: where_clause.clone(),
-            returning: vec![],
-            indexed: None,
-            with: None,
-            truncate: false,
-        }),
-        ast::TriggerCmd::Select(select) => Box::new(ast::Stmt::Select(select.clone())),
-    }
-}
-
 /// Rewrite NEW/OLD references in all expressions within a SELECT statement for subprogram
 fn rewrite_expressions_in_select_for_subprogram(
     select: &mut ast::Select,
@@ -435,20 +360,15 @@ fn execute_trigger_commands(
         ctx: subprogram_ctx,
         builder,
         namespace: trigger_namespace,
+        new_columns,
         ..
     } = &mut *subprogram;
     let body_may_abort =
         resolver.with_trigger_scope(*trigger_namespace, trigger.name.clone(), |resolver| {
             let dialect = resolver.catalog.dialect.clone();
-            let mut body = TriggerBody::new(builder, resolver, subprogram_ctx, connection);
-            for command in trigger.commands.iter() {
-                if let Some((column, value)) = trigger_assignment(command, dialect.as_ref()) {
-                    let column = body.column(&column)?;
-                    body.write_new(column, value)?;
-                    continue;
-                }
-                body.run(trigger_cmd_to_stmt(command, subprogram_ctx))?;
-            }
+            let mut body =
+                TriggerBody::new(builder, resolver, subprogram_ctx, connection, new_columns);
+            dialect.compile_trigger_body(trigger, &mut body)?;
             Ok(body.finish())
         })?;
     end_trigger_subprogram(
@@ -473,6 +393,8 @@ struct TriggerSubprogram<'a> {
     builder: DynBox<ProgramBuilder>,
     /// The namespace in which the body finds its tables.
     namespace: NamespaceRef,
+    /// The columns of NEW that the dialect says that the body writes.
+    new_columns: ColumnMask,
 }
 
 /// Takes a trigger out of the triggers that a connection compiles, when the
@@ -560,12 +482,18 @@ fn begin_trigger_subprogram<'a>(
     } else {
         namespace
     };
+    let new_columns = columns_modified_by_triggers(
+        std::slice::from_ref(trigger),
+        &ctx.table,
+        resolver.catalog.dialect.as_ref(),
+    )?;
     builder.prologue();
     Ok(Box::new(TriggerSubprogram {
         _compiling: compiling,
         ctx: subprogram_ctx,
         builder,
         namespace,
+        new_columns,
     }))
 }
 
@@ -588,6 +516,7 @@ fn end_trigger_subprogram(
         ctx,
         mut builder,
         namespace: _,
+        new_columns: _,
     } = *subprogram;
     builder.epilogue(resolver.schema());
     if body_may_abort {
@@ -603,62 +532,20 @@ fn end_trigger_subprogram(
     )
 }
 
-/// The columns of `table` that the commands of `triggers` assign to NEW.
+/// The columns of `table` that the bodies of `triggers` can write in the NEW row.
 pub(crate) fn columns_modified_by_triggers(
     triggers: &[Arc<Trigger>],
     table: &BTreeTable,
     dialect: &dyn Dialect,
 ) -> Result<ColumnMask> {
     let mut columns = ColumnMask::default();
-    for command in triggers.iter().flat_map(|trigger| &trigger.commands) {
-        let Some((column, _)) = trigger_assignment(command, dialect) else {
-            continue;
-        };
-        let (index, _) = assigned_column(table, &column)?;
-        columns.set(index)?;
+    for trigger in triggers {
+        for column in dialect.columns_written_by_trigger(&trigger.commands) {
+            let (index, _) = assigned_column(table, &column)?;
+            columns.set(index)?;
+        }
     }
     Ok(columns)
-}
-
-/// The column and the value of a trigger command that assigns to NEW: the
-/// command `SELECT f('column', value)` with no other clause, where `f` is the
-/// assignment function of `dialect` (see [Dialect::trigger_assign_function]).
-/// None for any other command.
-pub(crate) fn trigger_assignment<'a>(
-    command: &'a ast::TriggerCmd,
-    dialect: &dyn Dialect,
-) -> Option<(ast::Name, &'a Expr)> {
-    let function = dialect.trigger_assign_function()?;
-    let ast::TriggerCmd::Select(select) = command else {
-        return None;
-    };
-    let Expr::FunctionCall {
-        name,
-        distinctness: None,
-        args,
-        order_by,
-        within_group,
-        filter_over,
-        ..
-    } = single_value_of(select)?
-    else {
-        return None;
-    };
-    if !name.as_str().eq_ignore_ascii_case(function)
-        || !order_by.is_empty()
-        || !within_group.is_empty()
-        || filter_over.filter_clause.is_some()
-        || filter_over.over_clause.is_some()
-    {
-        return None;
-    }
-    let [column, value] = args.as_slice() else {
-        return None;
-    };
-    let Expr::Literal(ast::Literal::String(column)) = column.as_ref() else {
-        return None;
-    };
-    Some((ast::Name::exact(sanitize_string(column)), value))
 }
 
 /// The index and the definition of the column of `table` that an
@@ -1058,15 +945,6 @@ fn trigger_event_kind(event: &TriggerEvent) -> &'static str {
         TriggerEvent::Insert => "insert",
         TriggerEvent::Update => "update",
         TriggerEvent::UpdateOf(_) => "update_of",
-    }
-}
-
-fn trigger_command_kind(command: &ast::TriggerCmd) -> &'static str {
-    match command {
-        ast::TriggerCmd::Insert { .. } => "insert",
-        ast::TriggerCmd::Update { .. } => "update",
-        ast::TriggerCmd::Delete { .. } => "delete",
-        ast::TriggerCmd::Select(_) => "select",
     }
 }
 
