@@ -1551,6 +1551,18 @@ impl ProgramState {
             )
     }
 
+    /// Closes the cursors that read through MVCC, after the last read of the statement. The
+    /// statement itself can stay open for a long time before it is reset.
+    fn close_dyn_cursors(&mut self) {
+        for slot in &mut self.cursors {
+            if matches!(slot, Some(Cursor::Dyn(..))) {
+                if let Some(Cursor::Dyn(cursor, ..)) = slot.take() {
+                    cursor.recycle();
+                }
+            }
+        }
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
@@ -2981,6 +2993,7 @@ impl Program {
         match &result {
             ProgramStep::Row => {}
             ProgramStep::Done => {
+                state.close_dyn_cursors();
                 crate::native_ext::close_cursors(&mut state.cursors);
                 state.execution_state = ProgramExecutionState::Done;
                 // The metrics of a statement are read when it is done (see
@@ -3332,6 +3345,7 @@ impl Program {
         execute::vtab_commit_all(connection)?;
         return_if_io!(execute::index_method_stage_statement_all(state));
         state.end_statement(connection, pager, EndStatement::ReleaseSavepoint)?;
+        state.close_dyn_cursors();
         // Sequence backing-table compaction and sqlite_sequence sync are
         // emitted as straight-line bytecode inside the nextval / advance_past
         // / setval translators (`core/translate/sequence.rs`,
