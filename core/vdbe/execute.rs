@@ -42,7 +42,7 @@ use crate::translate::collate::CollationSeq;
 use crate::types::IOResultOr;
 use crate::types::{
     compare_immutable, compare_record, AsValueRef, Extendable, IOCompletions, IOResult,
-    ImmutableRecord, IndexInfo, SeekResult, Text,
+    ImmutableRecord, SeekResult, Text,
 };
 use crate::types::{StorageClass, StrictType};
 use crate::util::{escape_sql_string_literal, normalize_ident, trim_ascii_whitespace};
@@ -13787,59 +13787,44 @@ pub fn op_open_write(
         is_btree_cursor_on_root_page(cursors.get(*cursor_id).and_then(Option::as_ref), root_page);
 
     if !can_reuse_cursor {
-        let cursor_work = state.cursor_work.clone();
-        let maybe_promote_to_mvcc_cursor = |btree_cursor: Box<BTreeCursor>,
-                                            mv_cursor_type: MvccCursorType|
-         -> Result<OpenedBTree> {
-            if let Some(tx_id) = connection.get_mv_tx_id_for_db(*db) {
-                let mv_store = mv_store
-                    .as_ref()
-                    .expect("mv_store should be Some when MVCC transaction is active")
-                    .clone();
-                Ok(OpenedBTree::Mvcc(Box::new(
-                    MvCursor::new(
-                        mv_store,
-                        connection,
-                        tx_id,
-                        root_page,
-                        mv_cursor_type,
-                        btree_cursor,
-                    )?
-                    .with_work_counters(cursor_work.clone()),
-                )))
-            } else if mv_store.is_some() {
-                Err(LimboError::InternalError(
+        let mvcc = match (mv_store.as_ref(), connection.get_mv_tx_id_for_db(*db)) {
+            (Some(mv_store), Some(tx_id)) => Some(MvccCursorOpener {
+                mv_store,
+                connection,
+                tx_id,
+                cursor_work: state.cursor_work.clone(),
+            }),
+            (Some(_), None) => {
+                return Err(LimboError::InternalError(
                     "OpenWrite requires an active MVCC transaction".to_string(),
-                ))
-            } else {
-                Ok(OpenedBTree::Plain(btree_cursor))
+                )
+                .into());
             }
+            (None, Some(_)) => unreachable!("an MVCC transaction needs an MvStore"),
+            (None, None) => None,
         };
         if let Some(index) = maybe_index {
             let num_columns = index.columns.len();
-            let btree_cursor = btree_cursor_with_yield_context(
-                BTreeCursor::new_index_boxed(
+            let cursor = match mvcc {
+                Some(mvcc) => OpenedBTree::Mvcc(mvcc.open(UnopenedBTree {
                     pager,
-                    maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
-                    index.as_ref(),
+                    root_page,
                     num_columns,
-                )?,
-                connection,
-            );
-            let index_info = Arc::new(if let Some(mv_store) = mv_store.as_ref() {
-                IndexInfo::new_from_index_in(index, mv_store.allocator())?
-            } else {
-                IndexInfo::new_from_index(index)?
-            });
-            let cursor =
-                maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Index(index_info))?;
+                    index: Some(index.clone()),
+                    can_yield: true,
+                })?),
+                None => OpenedBTree::Plain(btree_cursor_with_yield_context(
+                    BTreeCursor::new_index_boxed(pager, root_page, index.as_ref(), num_columns)?,
+                    connection,
+                )),
+            };
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
                 .replace(cursor.into_cursor());
         } else {
             if matches!(cursor_type, CursorType::BTreeTable(table_rc) if !table_rc.has_rowid)
-                && connection.get_mv_tx_id_for_db(*db).is_some()
+                && mvcc.is_some()
             {
                 return Err(LimboError::ParseError(
                     "WITHOUT ROWID tables are not supported in MVCC mode".to_string(),
@@ -13854,28 +13839,30 @@ pub fn op_open_write(
                 ),
             };
 
-            let btree_cursor: Box<BTreeCursor> = match cursor_type {
-                CursorType::BTreeTable(table_rc) if !table_rc.has_rowid => {
-                    btree_cursor_with_yield_context(
+            let cursor = match (mvcc, cursor_type) {
+                (Some(mvcc), _) => OpenedBTree::Mvcc(mvcc.open(UnopenedBTree {
+                    pager,
+                    root_page,
+                    num_columns,
+                    index: None,
+                    can_yield: true,
+                })?),
+                (None, CursorType::BTreeTable(table_rc)) if !table_rc.has_rowid => {
+                    OpenedBTree::Plain(btree_cursor_with_yield_context(
                         BTreeCursor::new_without_rowid_table_boxed(
                             pager,
-                            maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
+                            root_page,
                             table_rc.as_ref(),
                             num_columns,
                         ),
                         connection,
-                    )
+                    ))
                 }
-                _ => btree_cursor_with_yield_context(
-                    BTreeCursor::new_table_boxed(
-                        pager,
-                        maybe_transform_root_page_to_positive(mv_store.as_ref(), root_page),
-                        num_columns,
-                    ),
+                (None, _) => OpenedBTree::Plain(btree_cursor_with_yield_context(
+                    BTreeCursor::new_table_boxed(pager, root_page, num_columns),
                     connection,
-                ),
+                )),
             };
-            let cursor = maybe_promote_to_mvcc_cursor(btree_cursor, MvccCursorType::Table)?;
             cursors
                 .get_mut(*cursor_id)
                 .expect("cursor_id should be valid")
