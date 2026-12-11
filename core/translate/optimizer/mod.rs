@@ -381,9 +381,9 @@ fn try_match_index_method_pattern(
     let pattern_has_limit = pattern.limit.is_some();
     let pattern_offset = pattern.limit.as_ref().and_then(|x| x.offset.as_ref());
 
-    // The checks of ORDER BY, LIMIT and OFFSET below do not need the bound
-    // pattern, and most patterns of an index fail them. So they come before
-    // the copy and the binding of the pattern.
+    // The checks of ORDER BY, LIMIT, OFFSET and of the number of WHERE terms
+    // below do not need the bound pattern, and most patterns of an index fail
+    // them. So they come before the copy and the binding of the pattern.
 
     // If pattern has ORDER BY or LIMIT, ORDER BY must match exactly
     if (pattern_has_order_by || pattern_has_limit) && order_by.len() != pattern.order_by.len() {
@@ -395,6 +395,20 @@ fn try_match_index_method_pattern(
     if (pattern_has_limit && limit.is_none())
         || (pattern_offset.is_some() && offset.is_none())
         || (pattern_has_limit && pattern_offset.is_none() && offset.is_some())
+    {
+        return None;
+    }
+
+    // A pattern with a WHERE clause must cover a WHERE term of the query.
+    if where_clause.is_some() && query_where_terms.is_empty() {
+        return None;
+    }
+
+    // A pattern with ORDER BY or LIMIT must cover all the WHERE terms of the
+    // query, because post-filtering would disrupt the order or apply limits
+    // incorrectly. Its WHERE clause covers at most one term.
+    if (pattern_has_order_by || pattern_has_limit)
+        && query_where_terms.len() > usize::from(where_clause.is_some())
     {
         return None;
     }
@@ -524,15 +538,6 @@ fn try_match_index_method_pattern(
 
     // Pattern requires WHERE but we didn't match any
     if pattern_where_clause.is_some() && where_query_covered.is_none() {
-        return None;
-    }
-
-    let where_covered_completely = query_where_terms.is_empty()
-        || (where_query_covered.is_some() && query_where_terms.len() == 1);
-
-    // When WHERE is not completely covered, skip patterns with ORDER BY/LIMIT
-    // because post-filtering would disrupt the order or apply limits incorrectly
-    if !where_covered_completely && (pattern_has_order_by || pattern_has_limit) {
         return None;
     }
 
