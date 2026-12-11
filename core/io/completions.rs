@@ -107,9 +107,10 @@ impl Context {
 
 pub(super) struct CompletionInner {
     completion_type: CompletionType,
-    /// None means we completed successfully
+    /// None means we completed successfully. The error is boxed, because each
+    /// completion has this field and few completions fail.
     // Thread safe with OnceLock
-    pub(super) result: crate::sync::OnceLock<Option<CompletionError>>,
+    pub(super) result: crate::sync::OnceLock<Option<Box<CompletionError>>>,
     context: Context,
     /// The group this completion belongs to, if any. `CompletionGroup::add`
     /// sets it before the completion is submitted, so by the time the
@@ -458,7 +459,7 @@ impl Completion {
 
     pub fn get_error(&self) -> Option<CompletionError> {
         match &self.inner {
-            Some(inner) => inner.result.get().and_then(|res| *res),
+            Some(inner) => inner.result.get().and_then(|res| res.as_deref().copied()),
             None => None,
         }
     }
@@ -524,14 +525,14 @@ impl Completion {
             };
 
             // Use callback error if present, otherwise use the original IO error
-            callback_error.or_else(|| result.err())
+            callback_error.or_else(|| result.err()).map(Box::new)
         });
         // Only the call that finished this completion counts it into its
         // group.
         if first {
             let parent = inner.parent.lock().take();
             if let Some(group) = parent {
-                group.group_one_done(inner.result.get().and_then(|e| *e));
+                group.group_one_done(inner.result.get().and_then(|e| e.as_deref().copied()));
             }
         }
         inner.context.wake();
