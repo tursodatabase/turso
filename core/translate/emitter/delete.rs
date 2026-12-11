@@ -377,7 +377,7 @@ fn emit_clear_btree_delete(
     program.emit_insn(Insn::ClearBtree {
         db: table_ref.namespace.database_id,
         root: table.root_page,
-        count: ClearBtreeCount::ChangesAndRowsWritten,
+        count: ClearBtreeCount::ChangesAndRowsWritten { table },
     });
     Ok(true)
 }
