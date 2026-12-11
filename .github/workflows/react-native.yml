@@ -227,24 +227,51 @@ jobs:
             ~/Library/Caches/CocoaPods
           key: ${{ runner.os }}-rn-tarballs-v1-${{ hashFiles('examples/react-native/package.json', 'examples/react-native/ios/Podfile.lock') }}
 
-      # pod install contacts Maven Central even when the cache holds every
-      # tarball, because React Native's podspecs check that the artifacts of
-      # its version exist. A host that does not answer fails the step, so
-      # try again after a pause.
+      # React Native checks that its prebuilt artifacts exist on Maven
+      # Central with `curl -I` and plain curl downloads, on every run. When a
+      # check gets no answer, it does not fail: it falls back to building
+      # React Native, or Hermes from its GitHub main branch, from source, and
+      # pod install exits 0. So:
+      # - Every curl in this step reads $CURL_HOME/.curlrc, which bounds
+      #   each request, retries transient errors and keeps an HTTP error
+      #   page from being saved as a tarball.
+      # - An attempt passes only if it installed the prebuilt pods.
+      # - A failed attempt is tried again after a pause.
       - name: Install CocoaPods dependencies
+        timeout-minutes: 25
+        env:
+          CURL_HOME: ${{ runner.temp }}/curl
         run: |
+          mkdir -p "$CURL_HOME"
+          printf '%s\n' fail 'connect-timeout = 20' 'speed-limit = 1024' \
+            'speed-time = 60' 'retry = 3' retry-connrefused \
+            'proto-redir = "=https"' > "$CURL_HOME/.curlrc"
+
+          uses_prebuilt_pods() {
+            for pod in hermes-engine/Pre-built React-Core-prebuilt ReactNativeDependencies; do
+              if ! grep -q "^  - $pod " Pods/Manifest.lock; then
+                echo "::warning::pod install did not install the prebuilt $pod: a Maven Central check failed and React Native fell back to building from source."
+                return 1
+              fi
+            done
+          }
+
           attempts=3
           for attempt in $(seq "$attempts"); do
-            if bundle exec pod install; then
+            echo "::group::pod install, attempt $attempt of $attempts"
+            status=0
+            bundle exec pod install || status=$?
+            echo "::endgroup::"
+            if [ "$status" -eq 0 ] && uses_prebuilt_pods; then
               exit 0
             fi
             if [ "$attempt" -lt "$attempts" ]; then
               delay=$((attempt * 60))
-              echo "::warning::pod install failed (attempt $attempt of $attempts); trying again in $delay seconds."
+              echo "::warning::pod install attempt $attempt of $attempts failed; trying again in $delay seconds."
               sleep "$delay"
             fi
           done
-          echo "::error::pod install failed $attempts times."
+          echo "::error::pod install failed $attempts times. Open the groups of the attempts above for the cause."
           exit 1
         working-directory: examples/react-native/ios
 
