@@ -36,7 +36,7 @@ pub(crate) fn rows_are_left_out(name: &str) -> bool {
 /// A catalog whose rowid is its `oid` is not here: its row is an object of
 /// that catalog. Another catalog with built-in rows must be here, so that
 /// each built-in row has an object that the pin rule can decide on.
-const ROW_OBJECTS: [(&str, ObjectCatalog, &str); 9] = [
+const ROW_OBJECTS: [(&str, ObjectCatalog, &str); 10] = [
     ("pg_aggregate", ObjectCatalog::Named("pg_proc"), "aggfnoid"),
     ("pg_attribute", ObjectCatalog::Named("pg_class"), "attrelid"),
     ("pg_depend", ObjectCatalog::Column("classid"), "objid"),
@@ -48,6 +48,7 @@ const ROW_OBJECTS: [(&str, ObjectCatalog, &str); 9] = [
     ("pg_index", ObjectCatalog::Named("pg_class"), "indexrelid"),
     ("pg_init_privs", ObjectCatalog::Column("classoid"), "objoid"),
     ("pg_range", ObjectCatalog::Named("pg_type"), "rngtypid"),
+    ("pg_sequence", ObjectCatalog::Named("pg_class"), "seqrelid"),
     (
         "pg_shdescription",
         ObjectCatalog::Column("classoid"),

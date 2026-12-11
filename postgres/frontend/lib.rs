@@ -31,6 +31,7 @@ mod role_keywords;
 mod roles;
 mod schema_init;
 mod schema_state;
+mod sequence_rows;
 mod session;
 mod settings;
 mod sql_functions;

@@ -35,7 +35,7 @@ use turso_core::{
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace};
+use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace, PgSequence};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
@@ -1384,11 +1384,12 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_description,
-            // pg_enum, pg_init_privs and pg_namespace.
+            // pg_enum, pg_init_privs, pg_namespace and pg_sequence.
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
             (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
+            (PgSequence::OID as i64, PgSequence::NAME, RelationKind::Table, false),
         ];
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
@@ -1419,7 +1420,6 @@ builtin_catalogs! {
     (1255, "pg_proc", PgProcTable, Table, false),
     (PG_REWRITE_OID, "pg_rewrite", PgRewriteTable, Table, false),
     (12000, "pg_roles", PgRolesTable, View, false),
-    (2224, "pg_sequence", PgSequenceTable, Table, false),
     (12048, "pg_sequences", PgSequencesTable, View, false),
     (12104, "pg_settings", PgSettingsTable, View, false),
     (12033, "pg_tables", PgTablesTable, View, false),
@@ -3881,38 +3881,6 @@ fn attrdef_entries(conn: &Connection) -> Vec<AttrdefEntry> {
     entries
 }
 
-#[derive(Debug)]
-struct PgSequenceTable;
-
-impl SnapshotRows for PgSequenceTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_sequence (
-        seqrelid INTEGER, seqtypid INTEGER, seqstart BIGINT, seqincrement BIGINT,
-        seqmax BIGINT, seqmin BIGINT, seqcache BIGINT, seqcycle BOOLEAN,
-        tableoid INTEGER HIDDEN
-    )";
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 10;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        sequence_catalog_entries(&conn.current_schema())
-            .into_iter()
-            .map(|(oid, _, seq)| {
-                vec![
-                    Value::from_i64(oid),
-                    Value::from_i64(20),
-                    Value::from_i64(seq.start_value),
-                    Value::from_i64(seq.increment_by),
-                    Value::from_i64(seq.max_value),
-                    Value::from_i64(seq.min_value),
-                    Value::from_i64(1),
-                    Value::from_i64(i64::from(seq.cycle)),
-                ]
-            })
-            .collect()
-    }
-}
-
 /// The sequences the catalogs list, each with its stored oid and its
 /// namespace, so a join on them agrees across catalogs.
 fn sequence_catalog_entries(schema: &Schema) -> Vec<(i64, NamespaceId, &Sequence)> {
@@ -3950,13 +3918,13 @@ impl SnapshotRows for PgSequencesTable {
             sequencename name,
             sequenceowner name,
             data_type TEXT,
-            start_value INTEGER,
-            min_value INTEGER,
-            max_value INTEGER,
-            increment_by INTEGER,
-            cycle INTEGER,
-            cache_size INTEGER,
-            last_value INTEGER
+            start_value BIGINT,
+            min_value BIGINT,
+            max_value BIGINT,
+            increment_by BIGINT,
+            cycle BOOLEAN,
+            cache_size BIGINT,
+            last_value BIGINT
         ) STRICT";
     const TABLE_OID: Option<i64> = None;
     const ESTIMATED_COST: f64 = 100.0;
@@ -3976,58 +3944,93 @@ impl SnapshotRows for PgSequencesTable {
                 };
                 let seq_name = seq.name.clone();
                 let owner_name = relation_owner_name(conn, &schema, namespace, &seq_name);
-                rows.push(vec![
-                    Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
-                    Value::build_text(seq_name),           // sequencename
-                    Value::build_text(owner_name),         // sequenceowner
-                    Value::build_text("bigint"),           // data_type
-                    Value::from_i64(seq.start_value),      // start_value
-                    Value::from_i64(seq.min_value),        // min_value
-                    Value::from_i64(seq.max_value),        // max_value
-                    Value::from_i64(seq.increment_by),     // increment_by
-                    Value::from_i64(i64::from(seq.cycle)), // cycle
-                    Value::from_i64(1), // cache_size (PG default; Turso doesn't cache)
-                    Value::Null,        // last_value, read by `row_queries`
-                ]);
+                let mut row = vec![Value::Null; 11];
+                row[SEQUENCES_SCHEMANAME] =
+                    Value::build_text(schema_name_of(&schema, namespace).to_string());
+                row[SEQUENCES_SEQUENCENAME] = Value::build_text(seq_name);
+                row[SEQUENCES_SEQUENCEOWNER] = Value::build_text(owner_name);
+                rows.push(row);
             }
         }
         rows
     }
 
-    fn row_queries(conn: &Connection, rows: &[Vec<Value>]) -> Vec<Option<RowQuery>> {
-        const LAST_VALUE: usize = 10;
-        rows.iter()
-            .map(|row| {
-                let (Value::Text(schema), Value::Text(sequence)) = (&row[0], &row[1]) else {
-                    return None;
-                };
-                let namespace = conn.qualifier(schema.as_str())?.target.id;
-                let readable = conn.may_read_sequence(
-                    NamespaceRef {
-                        database_id: MAIN_DB_ID,
-                        id: namespace,
+    /// The parameters of a sequence come from its row of `pg_sequence`, and its
+    /// last value from the sequence itself, as PostgreSQL's view reads them.
+    fn row_queries(conn: &Connection, rows: &[Vec<Value>]) -> Vec<RowQuery> {
+        let schema = conn.current_schema();
+        let mut queries = Vec::new();
+        for (position, row) in rows.iter().enumerate() {
+            let (Value::Text(schema_name), Value::Text(sequence)) =
+                (&row[SEQUENCES_SCHEMANAME], &row[SEQUENCES_SEQUENCENAME])
+            else {
+                continue;
+            };
+            let Some(namespace) = conn.qualifier(schema_name.as_str()).map(|q| q.target.id) else {
+                continue;
+            };
+            if let Some(oid) = stored_relation_oid(&schema, namespace, sequence.as_str()) {
+                queries.push(RowQuery {
+                    row: position,
+                    sql: format!(
+                        "SELECT format_type(seqtypid, NULL), seqstart, seqmin, seqmax, seqincrement, \
+                         seqcycle, seqcache FROM pg_sequence WHERE seqrelid = {oid}"
+                    ),
+                    fill: |row, cells| {
+                        cells[SEQUENCES_DATA_TYPE] = Value::build_text(row.get::<String>(0)?);
+                        for (cell, column) in [
+                            (SEQUENCES_START_VALUE, 1),
+                            (SEQUENCES_MIN_VALUE, 2),
+                            (SEQUENCES_MAX_VALUE, 3),
+                            (SEQUENCES_INCREMENT_BY, 4),
+                            (SEQUENCES_CYCLE, 5),
+                            (SEQUENCES_CACHE_SIZE, 6),
+                        ] {
+                            cells[cell] = Value::from_i64(row.get::<i64>(column)?);
+                        }
+                        Ok(())
                     },
-                    sequence.as_str(),
-                );
-                readable.then(|| RowQuery {
-                    column: LAST_VALUE,
+                });
+            }
+            let readable = conn.may_read_sequence(
+                NamespaceRef {
+                    database_id: MAIN_DB_ID,
+                    id: namespace,
+                },
+                sequence.as_str(),
+            );
+            if readable {
+                queries.push(RowQuery {
+                    row: position,
                     sql: format!(
                         "SELECT last_value, is_called FROM {}.{}",
-                        quote_identifier(schema.as_str()),
+                        quote_identifier(schema_name.as_str()),
                         quote_identifier(sequence.as_str())
                     ),
-                    value: |row| {
-                        Ok(if row.get::<i64>(1)? != 0 {
-                            Value::from_i64(row.get::<i64>(0)?)
-                        } else {
-                            Value::Null
-                        })
+                    fill: |row, cells| {
+                        if row.get::<i64>(1)? != 0 {
+                            cells[SEQUENCES_LAST_VALUE] = Value::from_i64(row.get::<i64>(0)?);
+                        }
+                        Ok(())
                     },
-                })
-            })
-            .collect()
+                });
+            }
+        }
+        queries
     }
 }
+
+const SEQUENCES_SCHEMANAME: usize = 0;
+const SEQUENCES_SEQUENCENAME: usize = 1;
+const SEQUENCES_SEQUENCEOWNER: usize = 2;
+const SEQUENCES_DATA_TYPE: usize = 3;
+const SEQUENCES_START_VALUE: usize = 4;
+const SEQUENCES_MIN_VALUE: usize = 5;
+const SEQUENCES_MAX_VALUE: usize = 6;
+const SEQUENCES_INCREMENT_BY: usize = 7;
+const SEQUENCES_CYCLE: usize = 8;
+const SEQUENCES_CACHE_SIZE: usize = 9;
+const SEQUENCES_LAST_VALUE: usize = 10;
 
 pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
     options = register_builtin_catalogs(options);
@@ -5059,23 +5062,24 @@ trait SnapshotRows: Debug + Send + Sync + 'static {
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>>;
 
-    /// For each of `rows`, the statement that gives a value which the rows
-    /// cannot hold, or none. The cursor runs the statements without
-    /// blocking, so that a statement may wait for I/O.
-    fn row_queries(_conn: &Connection, _rows: &[Vec<Value>]) -> Vec<Option<RowQuery>> {
+    /// The statements that give values which `rows` cannot hold. The cursor
+    /// runs them without blocking, so that a statement may wait for I/O.
+    fn row_queries(_conn: &Connection, _rows: &[Vec<Value>]) -> Vec<RowQuery> {
         Vec::new()
     }
 }
 
 /// The function of a snapshot catalog table that gives the statements of its rows.
-type RowQueries = fn(&Connection, &[Vec<Value>]) -> Vec<Option<RowQuery>>;
+type RowQueries = fn(&Connection, &[Vec<Value>]) -> Vec<RowQuery>;
 
-/// A statement that gives the value of one column of a row of a snapshot
-/// catalog table, from the first row that it returns.
+/// A statement that fills cells of a row of a snapshot catalog table from the
+/// first row that it returns. A statement that returns no row leaves the
+/// cells as they are.
 struct RowQuery {
-    column: usize,
+    /// The position of the row in the rows that the table loaded.
+    row: usize,
     sql: String,
-    value: fn(&turso_core::Row) -> turso_core::Result<Value>,
+    fill: fn(&turso_core::Row, &mut [Value]) -> turso_core::Result<()>,
 }
 
 /// A catalog whose rows are made in memory on each read. The rows hold the
@@ -5137,7 +5141,7 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
             queries: Vec::new(),
             next_query: 0,
             statement: None,
-            found: None,
+            filled: false,
         })
     }
 
@@ -5173,10 +5177,10 @@ struct SnapshotCursor {
     char_columns: Vec<usize>,
     rows: Vec<Vec<Value>>,
     current_row: usize,
-    queries: Vec<Option<RowQuery>>,
+    queries: Vec<RowQuery>,
     next_query: usize,
     statement: Option<turso_core::Statement>,
-    found: Option<Value>,
+    filled: bool,
 }
 
 impl VirtualTableCursor for SnapshotCursor {
@@ -5222,28 +5226,29 @@ impl VirtualTableCursor for SnapshotCursor {
                 }
             }
         }
-        while self.next_query < self.queries.len() {
-            let Some(query) = &self.queries[self.next_query] else {
-                self.next_query += 1;
-                continue;
-            };
+        while let Some(query) = self.queries.get(self.next_query) {
             if self.statement.is_none() {
                 self.statement = Some(self.conn.prepare_internal(&query.sql)?);
-                self.found = None;
+                self.filled = false;
             }
             let statement = self.statement.as_mut().expect("the statement is prepared");
-            let found = &mut self.found;
+            let cells = &mut self.rows[query.row];
+            let filled = &mut self.filled;
             let result = statement.run_with_row_callback_nonblock(|row| {
-                if found.is_none() {
-                    *found = Some((query.value)(row)?);
+                if !*filled {
+                    (query.fill)(row, cells)?;
+                    *filled = true;
                 }
                 Ok(())
-            })?;
-            if let IOResult::IO(completions) = result {
-                return Ok(IOResult::IO(completions));
-            }
-            if let Some(value) = self.found.take() {
-                self.rows[self.next_query][query.column] = value;
+            });
+            match result {
+                Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
+                Ok(IOResult::Done(())) => {}
+                Err(error) => {
+                    self.statement = None;
+                    self.next_query = 0;
+                    return Err(error);
+                }
             }
             self.statement = None;
             self.next_query += 1;
@@ -6803,7 +6808,6 @@ mod tests {
             "pg_type",
             "pg_attrdef",
             "pg_input_error_info",
-            "pg_sequence",
             "pg_sequences",
             "pg_settings",
             "pg_extension",
