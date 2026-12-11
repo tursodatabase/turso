@@ -351,7 +351,21 @@ impl AccessMethodSearch<'_, '_> {
         let mut usable_constraint_refs = SmallVec::new();
         // Estimate cost for each candidate index (including the rowid index) and
         // keep the best candidate.
-        for candidate in rhs_constraints.candidates.iter() {
+        //
+        // The search also tries each index with its key cut before the first
+        // IN column, as SQLite tries an index with each key length. The cost
+        // of each candidate counts the IN terms that it leaves as filters.
+        // When the rows of the key before the IN column are few, one seek and
+        // a filter cost less than a seek for each IN value. The cut key can
+        // also give an order that the IN loop cannot give, for example a DESC
+        // order on the IN column.
+        let candidates = rhs_constraints.candidates.iter().flat_map(|candidate| {
+            // `None` is the full key. `Some(n)` cuts the key before its IN
+            // column number `n`, counted from 0.
+            [None, Some(0)].map(move |cut| (candidate, cut))
+        });
+        let mut full_key_is_ordered = false;
+        for (candidate, cut) in candidates {
             usable_constraint_refs.clear();
             fill_usable_constraints_for_lhs_mask(
                 &rhs_constraints.constraints,
@@ -360,6 +374,34 @@ impl AccessMethodSearch<'_, '_> {
                 rhs_table_idx,
                 &mut usable_constraint_refs,
             );
+            if let Some(nth_in_key) = cut {
+                // Without ANALYZE stats, the row count of the key before the
+                // IN column is a guess, and the costs cannot show which key
+                // reads fewer rows. Then a seek for each IN value has the
+                // better worst case, and the cut key is tried only for an
+                // order that the full key cannot give. SQLite also keeps the
+                // IN column in the key without stats.
+                let has_stats = candidate.index.as_ref().is_some_and(|index| {
+                    analyze_stats
+                        .table_stats(rhs_table.namespace.id, rhs_table.table.name())
+                        .and_then(|table_stats| table_stats.index_stat(&index.name))
+                        .is_some()
+                });
+                let for_order = maybe_order_target.is_some() && !full_key_is_ordered;
+                if !has_stats && !for_order {
+                    continue;
+                }
+                let Some(cut_pos) = usable_constraint_refs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cref)| cref.is_in_key())
+                    .map(|(pos, _)| pos)
+                    .nth(nth_in_key)
+                else {
+                    continue;
+                };
+                usable_constraint_refs.truncate(cut_pos);
+            }
             // The unmatched-row pass reads expressions from the table cursor after
             // a full index scan ends. An expression-index cursor cannot supply
             // values to that pass. A constrained seek remains safe because the
@@ -453,6 +495,9 @@ impl AccessMethodSearch<'_, '_> {
                     (IterationDirection::Forwards, false, Cost(0.0))
                 };
 
+            if cut.is_none() {
+                full_key_is_ordered = is_index_ordered;
+            }
             if index_info.is_none() && !is_index_ordered {
                 continue;
             }
