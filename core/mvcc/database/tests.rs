@@ -16,6 +16,7 @@ use crate::storage::sqlite3_ondisk::DatabaseHeader;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::Mutex;
 use crate::sync::RwLock;
+use crate::types::compare_immutable;
 use crate::{ConnectOpts, DatabaseOpts, LimboError, OpenFlags};
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
@@ -347,7 +348,7 @@ fn index_key_payload_allocation_uses_passed_allocator() {
 /// `compare_immutable` on the decoded values, for integers of every serial
 /// type, for texts of one-byte and two-byte serial types, for values of
 /// different kinds, for both sort orders, for another collation and for
-/// keys of different lengths. An `IndexKeyProbe` gives the same order.
+/// keys of different lengths. An `IndexKeyProbe` and an `IndexPrefixProbe` give the same order.
 #[test]
 fn index_key_order_matches_compare_immutable() {
     use crate::ast::SortOrder;
@@ -440,6 +441,11 @@ fn index_key_order_matches_compare_immutable() {
             Equivalent::equivalent(&map_key, &IndexKeyProbe::new(lhs)),
             order.is_eq()
         );
+        let num_cols = lhs.metadata.num_cols;
+        let prefix = IndexPrefixProbe::new(&lhs.key, &lhs.metadata, num_cols).unwrap();
+        assert_eq!(prefix.cmp(rhs), order);
+        assert_eq!(Comparable::compare(&map_key, &prefix), order.reverse());
+        assert_eq!(Equivalent::equivalent(&map_key, &prefix), order.is_eq());
     };
 
     for (first_order, second_order, collation) in [
@@ -461,6 +467,14 @@ fn index_key_order_matches_compare_immutable() {
                     assert_eq!(lhs.cmp(&rhs), expected(&lhs, &rhs), "{a:?} {b:?}");
                     assert_eq!(lhs == rhs, expected(&lhs, &rhs).is_eq());
                     assert_probe_order(&lhs, &rhs);
+                    // The probe reads only its first column, as the key of the prefix does.
+                    assert_eq!(
+                        IndexPrefixProbe::new(&lhs.key, &lhs.metadata, 1)
+                            .unwrap()
+                            .cmp(&rhs),
+                        expected(&key(&[a.clone()], &prefix), &rhs),
+                        "{a:?} {b:?}"
+                    );
                 }
                 let lhs = key(&[a.clone()], &prefix);
                 let rhs = key(&[b.clone(), Value::build_text("x")], &full);
