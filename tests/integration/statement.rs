@@ -804,3 +804,88 @@ fn test_spilled_hash_join_counts_the_same_on_every_probe_pass() {
         "no pass went through grace: {metrics:?}"
     );
 }
+
+/// The JSON spill tests in join/hash.sqltest spill only in debug builds,
+/// because release builds have a 64MB hash budget. CI runs the sqltests in
+/// release, so this test forces a 32KB budget to send the saved JSON subtypes
+/// through the spill files and the grace loop in every build profile.
+#[test]
+fn test_spilled_hash_join_keeps_json_subtype() {
+    let conn = open_test_connection().unwrap();
+    for sql in [
+        "CREATE TABLE jl(k)",
+        "CREATE TABLE jr(k, a, pad, b AS (json_array(a, pad)))",
+        "INSERT INTO jl SELECT value FROM generate_series(1, 3000) WHERE value % 3 <> 0",
+        "INSERT INTO jr SELECT value, value, hex(zeroblob(50))
+         FROM generate_series(2, 3001) WHERE value % 5 <> 0",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    // LEFT JOIN: the unmatched build rows of spilled partitions come out of
+    // the grace loop.
+    assert_spilled_hash_join_rows(
+        &conn,
+        "SELECT count(*), count(jl.k), count(jr.k), sum(json_array(jr.b) = '[' || jr.b || ']')
+         FROM jr LEFT JOIN jl ON jl.k = jr.k",
+        &[2400, 1599, 2400, 2400],
+    );
+}
+
+/// Like [test_spilled_hash_join_keeps_json_subtype], for a hash table built
+/// from a materialized build input, which stores the subtypes in its rows.
+#[test]
+fn test_spilled_materialized_hash_join_keeps_json_subtype() {
+    let conn = open_test_connection().unwrap();
+    for sql in [
+        "CREATE TABLE a(k INTEGER PRIMARY KEY, s, pad, v AS (json_array(s, pad)))",
+        "CREATE TABLE b(k INTEGER PRIMARY KEY)",
+        "CREATE TABLE c(u, r)",
+        "CREATE TABLE d(x)",
+        "INSERT INTO a SELECT value, value, hex(zeroblob(50))
+         FROM generate_series(1, 3000) WHERE value % 7 <> 0",
+        "INSERT INTO b SELECT value FROM generate_series(1, 3000)",
+        "INSERT INTO c SELECT value, value % 2 FROM generate_series(1, 3000)",
+        "INSERT INTO d VALUES (1)",
+        "ANALYZE",
+    ] {
+        conn.execute(sql).unwrap();
+    }
+    let plan = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT count(*) FROM a RIGHT JOIN d JOIN b ON a.k = b.k
+             JOIN c ON b.k = c.u WHERE c.r OR a.s",
+        )
+        .unwrap()
+        .run_collect_rows()
+        .unwrap();
+    assert!(
+        format!("{plan:?}").contains("MATERIALIZE hash build input for b"),
+        "the build input is not materialized: {plan:?}"
+    );
+    assert_spilled_hash_join_rows(
+        &conn,
+        "SELECT count(*), sum(json_array(a.v) = '[' || a.v || ']')
+         FROM a RIGHT JOIN d JOIN b ON a.k = b.k JOIN c ON b.k = c.u
+         WHERE c.r OR a.s",
+        &[2572, 2572],
+    );
+}
+
+/// Runs `sql` with a 32KB hash budget, checks its one row, and checks that
+/// the hash build spilled and went through the grace loop.
+fn assert_spilled_hash_join_rows(conn: &Arc<turso_core::Connection>, sql: &str, expected: &[i64]) {
+    let mut stmt = conn.prepare(sql).unwrap();
+    let hash_builds = stmt.set_hash_build_mem_budget(32 * 1024);
+    assert!(hash_builds >= 1, "no hash join in {sql}");
+
+    let rows = stmt.run_collect_rows().unwrap();
+    let expected: Vec<Value> = expected.iter().copied().map(Value::from_i64).collect();
+    assert_eq!(rows, vec![expected], "{sql}");
+
+    let metrics = stmt.metrics().hash_join;
+    assert!(metrics.spill_chunks > 0, "build did not spill: {metrics:?}");
+    assert!(
+        metrics.grace_partitions_processed > 0,
+        "no pass went through grace: {metrics:?}"
+    );
+}

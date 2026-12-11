@@ -959,12 +959,13 @@ pub enum MaterializedColumnRef {
 pub enum MaterializedBuildInputMode {
     /// Ephemeral table contains only build-side rowids.
     RowidOnly,
-    /// Ephemeral table contains join keys followed by payload columns.
+    /// Ephemeral table contains join keys followed by the payload values, then
+    /// the saved payload subtypes, in the layout of [HashPayload].
     KeyPayload {
         /// Number of join keys stored at the start of each row.
         num_keys: usize,
-        /// Payload columns (after the keys) in ephemeral-table order.
-        payload_columns: Vec<MaterializedColumnRef>,
+        /// Payload stored after the keys.
+        payload: HashPayload,
     },
 }
 
@@ -1048,11 +1049,8 @@ pub struct HashCtx {
     /// Starting register where payload columns are stored after HashProbe/HashNext.
     /// None if payload optimization is not used for this hash join.
     pub payload_start_reg: Option<usize>,
-    /// Column references stored in payload, in order.
-    /// `payload_start_reg + i` contains the value for `payload_columns[i]`.
-    /// These references may point at multiple tables when a build input was
-    /// materialized from a join prefix.
-    pub payload_columns: Vec<MaterializedColumnRef>,
+    /// Payload stored in the hash table, in register order from `payload_start_reg`.
+    pub payload: HashPayload,
     pub build_table_cursor_id: Option<CursorID>,
     pub join_type: HashJoinType,
     /// Gosub register for the inner-loop subroutine wrapping subsequent tables.
@@ -1067,6 +1065,66 @@ pub struct HashCtx {
     /// Register: 0 during main probe loop, 1 during grace loop.
     /// Used by IfPos dispatch before HashNext to route to the grace loop's HashNext.
     pub grace_flag_reg: Option<usize>,
+}
+
+/// The values a hash table row carries besides its keys.
+///
+/// The payload registers hold the value of each entry of `columns`, then one
+/// saved subtype for each entry of `subtypes`, in that order. The hash build,
+/// the probe and a materialized build input all use this layout, so it is
+/// kept in one place.
+#[derive(Debug, Clone, Default)]
+pub struct HashPayload {
+    /// Column references stored in the payload, in order. These references
+    /// may point at multiple tables when a build input was materialized from
+    /// a join prefix.
+    pub columns: Vec<MaterializedColumnRef>,
+    /// Indexes into `columns` of the values whose text subtype the hash table
+    /// stores. See [payload_subtype_indexes].
+    pub subtypes: Vec<usize>,
+}
+
+impl HashPayload {
+    /// Number of payload registers: the values, then the saved subtypes.
+    pub fn num_regs(&self) -> usize {
+        self.columns.len() + self.subtypes.len()
+    }
+}
+
+/// Indexes into `payload_columns` of the virtual generated columns.
+///
+/// A hash table row and a materialized build input row store the payload
+/// values as a record, and a record has no place for a text subtype. A stored
+/// column has no subtype to lose, because it is read from a record too. A
+/// virtual generated column is computed when it is read, and can give JSON
+/// text (`b AS (json_array(a))`). The probe side must still see JSON there, as
+/// it does when it reads the column from the table.
+pub(crate) fn payload_subtype_indexes(
+    payload_columns: &[MaterializedColumnRef],
+    table_references: &TableReferences,
+) -> Result<Vec<usize>> {
+    Ok(payload_columns
+        .iter()
+        .enumerate()
+        .filter(|(_, payload)| {
+            let MaterializedColumnRef::Column {
+                table_id,
+                column_idx,
+                ..
+            } = payload
+            else {
+                return false;
+            };
+            matches!(
+                table_references
+                    .find_joined_table_by_internal_id(*table_id)
+                    .and_then(|table| table.columns().get(*column_idx))
+                    .map(|column| column.generated_type()),
+                Some(crate::schema::GeneratedType::Virtual { .. })
+            )
+        })
+        .map(|(i, _)| i)
+        .try_collect()?)
 }
 
 /// The TranslateCtx struct holds various information and labels used during bytecode generation.

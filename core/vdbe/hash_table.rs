@@ -1,25 +1,31 @@
-use crate::alloc::vec;
 use crate::alloc::*;
+use crate::alloc::{try_vec, vec};
 use crate::turso_assert;
 use crate::types::IOResultOr;
 use crate::{
     error::LimboError,
     io::{Buffer, Completion, File, TempFile, IO},
     io_yield_one, return_if_io,
-    storage::sqlite3_ondisk::{read_varint, read_varint_partial, varint_len, write_varint_to_vec},
+    storage::sqlite3_ondisk::{
+        read_text, read_varint_partial, try_read_integer, varint_len, write_varint_to_vec,
+    },
     sync::{
         atomic::{self, AtomicUsize},
         Arc, RwLock,
     },
     translate::collate::CollationSeq,
-    types::{AsValueRef, IOCompletions, IOResult, Value, ValueRef},
+    types::{
+        append_record, record_size, AsValueRef, IOCompletions, IOResult, RecordSize, SerialType,
+        SerialTypeKind, TextRef, TextSubtype, ValueIterator, ValueRef,
+    },
     vdbe::metrics::HashJoinMetrics,
     CompletionError, Numeric, Result,
 };
-use branches::{mark_unlikely, unlikely};
+use branches::{likely, mark_unlikely, unlikely};
 use rapidhash::fast::RapidHasher;
-use std::{cell::RefCell, hash::Hasher};
-use turso_macros::{turso_assert_eq, AtomicEnum};
+use row_writer::{append_row, RowWriter};
+use std::{cell::RefCell, collections::hash_map::Entry, hash::Hasher, ops::Range};
+use turso_macros::{turso_assert_eq, turso_debug_assert, AtomicEnum};
 
 const DEFAULT_SEED: u64 = 1337;
 
@@ -31,23 +37,10 @@ pub const DEFAULT_MEM_BUDGET: usize = 32 * 1024;
 /// TODO: make configurable via PRAGMA
 #[cfg(not(debug_assertions))]
 pub const DEFAULT_MEM_BUDGET: usize = 64 * 1024 * 1024;
-const DEFAULT_BUCKETS: usize = 1024;
-/// When the in-memory table holds this many entries for each bucket, it doubles
-/// its buckets (see [HashTable::grow_buckets_if_full]).
-const MAX_ENTRIES_PER_BUCKET: usize = 16;
-/// The in-memory table does not grow its buckets before it holds this many
-/// entries. The entries of a smaller table stay in the CPU caches, so a long
-/// chain costs less than the move of the entries into more buckets.
-const MIN_ENTRIES_TO_GROW: usize = DEFAULT_BUCKETS * MAX_ENTRIES_PER_BUCKET;
 /// Minimum number of partitions for grace hash join.
 pub const MIN_PARTITIONS: usize = 16;
 /// Maximum number of partitions for adaptive partitioning.
 pub const MAX_PARTITIONS: usize = 128;
-const NULL_HASH: u8 = 0;
-const INT_HASH: u8 = 1;
-const FLOAT_HASH: u8 = 2;
-const TEXT_HASH: u8 = 3;
-const BLOB_HASH: u8 = 4;
 
 /// Hash function for join keys using rapidhash
 /// Takes collation into account when hashing text values
@@ -64,50 +57,15 @@ fn hash_join_key<V: AsValueRef>(key_values: &[V], collations: &[CollationSeq]) -
 
 /// Check if any of the key values is NULL.
 /// Rows with NULL join keys should be skipped in hash joins since NULL != NULL in SQL.
-fn has_null_key(key_values: &[Value]) -> bool {
-    key_values.iter().any(|v| matches!(v, Value::Null))
-}
-
-/// Check if any of the key value refs is NULL.
-fn has_null_key_ref(key_values: &[ValueRef]) -> bool {
-    key_values.iter().any(|v| matches!(v, ValueRef::Null))
-}
-
-/// Check if two key value arrays are equal, taking collation into account.
-/// The second keys can be `Value`s or `ValueRef`s, as in [hash_join_key].
-fn keys_equal<V: AsValueRef>(key1: &[Value], key2: &[V], collations: &[CollationSeq]) -> bool {
-    if key1.len() != key2.len() {
-        return false;
-    }
-    turso_assert_eq!(key1.len(), collations.len());
-    for ((v1, v2), collation) in key1.iter().zip(key2.iter()).zip(collations) {
-        if !values_equal(v1.as_ref(), v2.as_value_ref(), collation) {
-            return false;
-        }
-    }
-    true
-}
-
-/// Check if two values are equal, using the specified collation for text comparison.
-/// NOTE: In SQL, NULL = NULL evaluates to NULL (falsy), so this returns false for NULL comparisons.
-fn values_equal(v1: ValueRef, v2: ValueRef, collation: &CollationSeq) -> bool {
-    match (v1, v2) {
-        // NULL = NULL is false in SQL (actually NULL, which is falsy)
-        (ValueRef::Null, _) | (_, ValueRef::Null) => false,
-        _ => collation.compare(v1, v2).is_eq(),
-    }
-}
-
-/// DISTINCT equality: NULLs compare equal to NULL.
-fn keys_equal_distinct(key1: &[Value], key2: &[ValueRef], collations: &[CollationSeq]) -> bool {
-    if key1.len() != key2.len() {
-        return false;
-    }
-    turso_assert_eq!(key1.len(), collations.len());
-    key1.iter()
-        .zip(key2.iter())
-        .zip(collations)
-        .all(|((v1, v2), collation)| collation.compare(v1.as_ref(), *v2).is_eq())
+#[inline(always)]
+fn has_null_key<I>(key_values: I) -> bool
+where
+    I: IntoIterator,
+    I::Item: AsValueRef,
+{
+    key_values
+        .into_iter()
+        .any(|v| matches!(v.as_value_ref(), ValueRef::Null))
 }
 
 /// State machine states for hash table operations.
@@ -120,299 +78,58 @@ pub enum HashTableState {
     Closed,
 }
 
-/// A probe entry returned by `grace_next_probe_entry()`.
-/// The VDBE writes these to registers for HashProbe to use.
-#[derive(Debug)]
-pub struct GraceProbeEntry {
-    pub key_values: Vec<Value>,
-    pub probe_rowid: i64,
+/// Byte layout of the row header: `[hash: 8][rowid: 8][key record length: 4]`.
+const ROW_HASH_RANGE: Range<usize> = 0..8;
+const ROW_ROWID_RANGE: Range<usize> = 8..16;
+const ROW_KEYS_LEN_RANGE: Range<usize> = 16..20;
+const ROW_HEADER_LEN: usize = 20;
+
+/// A row of a hash table: the rowid of the build row, a record of the key values,
+/// and a record of the payload values, both in the SQLite record format. A row is
+/// stored as `[hash: 8][rowid: 8][key record length: 4][key record][payload record]`,
+/// with little-endian numbers, in memory and in a spill file alike.
+#[derive(Debug, Clone, Copy)]
+pub struct HashRow<'a> {
+    hash: u64,
+    rowid: i64,
+    keys: &'a [u8],
+    payload: &'a [u8],
 }
 
-/// A single entry in a hash table bucket.
-#[derive(Debug, Clone)]
-pub struct HashEntry {
-    /// Hash value of the join keys.
-    pub hash: u64,
-    /// The join key values.
-    pub key_values: Vec<Value>,
-    /// The rowid of the row in the build table.
-    /// During probe phase, we'll use SeekRowid to fetch the full row
-    /// (unless payload_values contains all needed columns).
-    pub rowid: i64,
-    /// Optional payload values - columns from the build table that are stored
-    /// directly in the hash entry to avoid SeekRowid during probe phase.
-    /// When populated, these are the result columns needed from the build table,
-    /// stored in column index order as specified during hash table construction.
-    pub payload_values: Vec<Value>,
-}
-
-#[derive(Debug)]
-pub(crate) struct PendingHashInsert {
-    pub(crate) key_values: Vec<Value>,
-    pub(crate) rowid: i64,
-    pub(crate) payload_values: Vec<Value>,
-}
-
-#[derive(Debug)]
-pub(crate) enum HashInsertResult {
-    Done,
-    IO {
-        io: IOCompletions,
-        pending: PendingHashInsert,
-    },
-}
-
-impl HashEntry {
-    fn new(hash: u64, key_values: Vec<Value>, rowid: i64) -> Self {
-        Self {
-            hash,
-            key_values,
-            rowid,
-            payload_values: vec![],
-        }
+impl<'a> HashRow<'a> {
+    /// Reads a row from bytes that a spill file returned, which can be truncated.
+    fn from_disk(bytes: &'a [u8]) -> Result<Self> {
+        Self::parse(bytes).ok_or_else(|| LimboError::Corrupt("hash table row: truncated".into()))
     }
 
-    const fn new_with_payload(
-        hash: u64,
-        key_values: Vec<Value>,
-        rowid: i64,
-        payload_values: Vec<Value>,
-    ) -> Self {
-        Self {
-            hash,
-            key_values,
-            rowid,
-            payload_values,
-        }
-    }
-
-    /// Returns true if this entry has payload values stored.
-    pub const fn has_payload(&self) -> bool {
-        !self.payload_values.is_empty()
-    }
-
-    /// Get the size of this entry in bytes (approximate).
-    /// This is a lightweight estimate for memory budgeting, not a precise measurement.
-    fn size_bytes(&self) -> usize {
-        Self::size_from_values(&self.key_values, &self.payload_values)
-    }
-
-    fn size_from_values(key_values: &[Value], payload_values: &[Value]) -> usize {
-        let value_size = |v: &Value| match v {
-            Value::Null => 1,
-            Value::Numeric(_) => 8,
-            Value::Text(t) => t.as_str().len(),
-            Value::Blob(b) => b.len(),
-        };
-        let key_size: usize = key_values.iter().map(value_size).sum();
-        let payload_size: usize = payload_values.iter().map(value_size).sum();
-        key_size + payload_size + 8 + 8 // +8 for hash, +8 for rowid
-    }
-
-    /// Calculate the serialized size of a single Value.
+    /// Reads a row from its stored bytes, or returns `None` if the bytes are too
+    /// short for the row that their header describes.
     #[inline]
-    fn value_serialized_size(v: &Value) -> usize {
-        1 + match v {
-            Value::Null => 0,
-            Value::Numeric(_) => 8,
-            Value::Text(t) => {
-                let len = t.as_str().len();
-                varint_len(len as u64) + len
-            }
-            Value::Blob(b) => varint_len(b.len() as u64) + b.len(),
-        }
+    fn parse(bytes: &'a [u8]) -> Option<Self> {
+        let (header, records) = bytes.split_at_checked(ROW_HEADER_LEN)?;
+        let keys_len = u32::from_le_bytes(header[ROW_KEYS_LEN_RANGE].try_into().expect("4 bytes"));
+        let (keys, payload) = records.split_at_checked(keys_len as usize)?;
+        Some(Self {
+            hash: read_row_hash(header),
+            rowid: i64::from_le_bytes(header[ROW_ROWID_RANGE].try_into().expect("8 bytes")),
+            keys,
+            payload,
+        })
     }
 
-    /// Calculate the exact serialized size of this entry.
-    fn serialized_size(&self) -> usize {
-        8 + 8 // hash + rowid
-            + varint_len(self.key_values.len() as u64)
-            + self.key_values.iter().map(Self::value_serialized_size).sum::<usize>()
-            + varint_len(self.payload_values.len() as u64)
-            + self.payload_values.iter().map(Self::value_serialized_size).sum::<usize>()
+    /// The rowid of the build row.
+    pub fn rowid(&self) -> i64 {
+        self.rowid
     }
 
-    /// Serialize this entry to bytes for disk storage.
-    /// Format: [hash:8][rowid:8][num_keys:varint][keys...][num_payload:varint][payload...]
-    /// Each value is: [type:1][len:varint (for text/blob)][data]
-    fn serialize(&self, buf: &mut std::vec::Vec<u8>) -> Result<()> {
-        buf.try_reserve(self.serialized_size())?;
-        self.append_to(buf);
-        Ok(())
+    /// The record of the key values.
+    pub fn keys_record(&self) -> &'a [u8] {
+        self.keys
     }
 
-    /// Appends the bytes of [Self::serialize] to `buf`. The caller reserves
-    /// [Self::serialized_size] bytes of `buf` first, so that the append does
-    /// not allocate. `buf` is a `std::vec::Vec` because the spilled bytes go
-    /// into a [Buffer], and on `--cfg nightly` builds the `Vec` of
-    /// `crate::alloc` has another allocator.
-    fn append_to(&self, buf: &mut std::vec::Vec<u8>) {
-        buf.extend_from_slice(&self.hash.to_le_bytes());
-        buf.extend_from_slice(&self.rowid.to_le_bytes());
-
-        // Write number of keys and key values
-        write_varint_to_vec(self.key_values.len() as u64, buf);
-        for value in &self.key_values {
-            Self::serialize_value(value, buf);
-        }
-
-        // Write number of payload values and payload values
-        write_varint_to_vec(self.payload_values.len() as u64, buf);
-        for value in &self.payload_values {
-            Self::serialize_value(value, buf);
-        }
-    }
-
-    /// Helper to serialize a single Value to bytes.
-    fn serialize_value(value: &Value, buf: &mut std::vec::Vec<u8>) {
-        match value {
-            Value::Null => {
-                buf.push(NULL_HASH);
-            }
-            Value::Numeric(Numeric::Integer(i)) => {
-                buf.push(INT_HASH);
-                buf.extend_from_slice(&i.to_le_bytes());
-            }
-            Value::Numeric(Numeric::Float(f)) => {
-                buf.push(FLOAT_HASH);
-                buf.extend_from_slice(&f64::from(*f).to_le_bytes());
-            }
-            Value::Text(t) => {
-                buf.push(TEXT_HASH);
-                let bytes = t.as_str().as_bytes();
-                write_varint_to_vec(bytes.len() as u64, buf);
-                buf.extend_from_slice(bytes);
-            }
-            Value::Blob(b) => {
-                buf.push(BLOB_HASH);
-                write_varint_to_vec(b.len() as u64, buf);
-                buf.extend_from_slice(b);
-            }
-        }
-    }
-
-    /// Deserialize an entry from bytes, returning (entry, bytes_consumed) or error.
-    fn deserialize(buf: &[u8]) -> Result<(Self, usize)> {
-        if unlikely(buf.len() < 16) {
-            return Err(LimboError::Corrupt(
-                "HashEntry: buffer too small for header".to_string(),
-            ));
-        }
-
-        // buffer len checked above
-        let hash = u64::from_le_bytes(buf[0..8].try_into().expect("expect 8 bytes"));
-        let rowid = i64::from_le_bytes(buf[8..16].try_into().expect("expect 8 bytes"));
-        let mut offset = 16;
-
-        // Read number of keys and key values
-        let (num_keys, varint_len) = read_varint(&buf[offset..])?;
-        offset += varint_len;
-
-        let mut key_values = Vec::try_with_capacity_ext(num_keys as usize)?;
-        for _ in 0..num_keys {
-            let (value, consumed) = Self::deserialize_value(&buf[offset..])?;
-            key_values
-                .push_within_capacity(value)
-                .expect("key values vector was preallocated");
-            offset += consumed;
-        }
-
-        // Read number of payload values and payload values
-        let (num_payload, varint_len) = read_varint(&buf[offset..])?;
-        offset += varint_len;
-
-        let mut payload_values = Vec::try_with_capacity_ext(num_payload as usize)?;
-        for _ in 0..num_payload {
-            let (value, consumed) = Self::deserialize_value(&buf[offset..])?;
-            payload_values
-                .push_within_capacity(value)
-                .expect("payload values vector was preallocated");
-            offset += consumed;
-        }
-
-        Ok((
-            Self {
-                hash,
-                key_values,
-                rowid,
-                payload_values,
-            },
-            offset,
-        ))
-    }
-
-    /// Helper to deserialize a single Value from bytes.
-    /// Returns (Value, bytes_consumed).
-    fn deserialize_value(buf: &[u8]) -> Result<(Value, usize)> {
-        if unlikely(buf.is_empty()) {
-            return Err(LimboError::Corrupt(
-                "HashEntry: unexpected end of buffer".to_string(),
-            ));
-        }
-        let value_type = buf[0];
-        let mut offset = 1;
-
-        let value = match value_type {
-            NULL_HASH => Value::Null,
-            INT_HASH => {
-                if unlikely(offset + 8 > buf.len()) {
-                    return Err(LimboError::Corrupt(
-                        "HashEntry: buffer too small for integer".to_string(),
-                    ));
-                }
-                let i =
-                    i64::from_le_bytes(buf[offset..offset + 8].try_into().expect("expect 8 bytes"));
-                offset += 8;
-                Value::from_i64(i)
-            }
-            FLOAT_HASH => {
-                if unlikely(offset + 8 > buf.len()) {
-                    return Err(LimboError::Corrupt(
-                        "HashEntry: buffer too small for float".to_string(),
-                    ));
-                }
-                let f =
-                    f64::from_le_bytes(buf[offset..offset + 8].try_into().expect("expect 8 bytes"));
-                offset += 8;
-                Value::from_f64(f)
-            }
-            TEXT_HASH => {
-                let (str_len, varint_len) = read_varint(&buf[offset..])?;
-                offset += varint_len;
-                if unlikely(offset + str_len as usize > buf.len()) {
-                    return Err(LimboError::Corrupt(
-                        "HashEntry: buffer too small for text".to_string(),
-                    ));
-                }
-                // SAFETY: We serialized this data ourselves, so it should be valid UTF-8.
-                // Skipping validation here for performance in the spill/reload path.
-                // Doing checked utf8 construction here is a massive performance hit.
-                let bytes = buf[offset..offset + str_len as usize].to_vec();
-                let s = unsafe { String::from_utf8_unchecked(bytes) };
-                offset += str_len as usize;
-                Value::Text(s.into())
-            }
-            BLOB_HASH => {
-                let (blob_len, varint_len) = read_varint(&buf[offset..])?;
-                offset += varint_len;
-                if unlikely(offset + blob_len as usize > buf.len()) {
-                    return Err(LimboError::Corrupt(
-                        "HashEntry: buffer too small for blob".to_string(),
-                    ));
-                }
-                let b =
-                    crate::types::value_blob_from_slice(&buf[offset..offset + blob_len as usize])?;
-                offset += blob_len as usize;
-                Value::Blob(b)
-            }
-            _ => {
-                mark_unlikely();
-                return Err(LimboError::Corrupt(format!(
-                    "HashEntry: unknown value type {value_type}",
-                )));
-            }
-        };
-        Ok((value, offset))
+    /// The record of the payload values.
+    pub fn payload_record(&self) -> &'a [u8] {
+        self.payload
     }
 }
 
@@ -443,29 +160,815 @@ impl Partitioning {
     }
 }
 
-/// A bucket in the hash table. Uses chaining for collision resolution.
-#[derive(Debug, Clone)]
-pub struct HashBucket {
-    entries: Vec<HashEntry>,
+/// Finds the entries with one hash in a list of entries that no longer
+/// changes. It has about one bucket per entry. The slots of bucket `b` are
+/// `slots[starts[b]..starts[b + 1]]`, in the order of their entries, so the
+/// rows that match one probe key come out in insertion order.
+struct BucketIndex {
+    starts: Vec<u32>,
+    slots: Vec<BucketSlot>,
 }
 
-impl HashBucket {
-    fn new() -> Self {
-        Self { entries: vec![] }
+impl Default for BucketIndex {
+    fn default() -> Self {
+        Self {
+            starts: vec![],
+            slots: vec![],
+        }
+    }
+}
+
+/// The high 32 bits of the hash and the entry position in the row arena
+/// (8 bytes). A probe compares the tag before it reads the row, so it does
+/// not read most rows of other keys.
+#[derive(Clone, Copy)]
+struct BucketSlot {
+    hash_tag: u32,
+    entry: u32,
+}
+
+impl BucketSlot {
+    #[inline(always)]
+    const fn tag(hash: u64) -> u32 {
+        (hash >> 32) as u32
+    }
+}
+
+impl BucketIndex {
+    fn build(rows: &RowArena) -> Result<Self> {
+        if rows.is_empty() {
+            return Ok(Self::default());
+        }
+        let num_entries = entry_position(rows.len())?;
+        let num_buckets = rows.len().next_power_of_two();
+        let mask = num_buckets - 1;
+        let mut starts: Vec<u32> = try_vec![0; num_buckets + 1]?;
+        for position in 0..rows.len() {
+            starts[rows.hash(position) as usize & mask] += 1;
+        }
+        let mut end = 0;
+        for start in &mut starts[..num_buckets] {
+            end += *start;
+            *start = end;
+        }
+        starts[num_buckets] = num_entries;
+        let mut slots: Vec<BucketSlot> = try_vec![
+            BucketSlot {
+                hash_tag: 0,
+                entry: 0,
+            };
+            num_entries as usize
+        ]?;
+        for position in (0..num_entries).rev() {
+            let hash = rows.hash(position as usize);
+            let start = &mut starts[hash as usize & mask];
+            *start -= 1;
+            slots[*start as usize] = BucketSlot {
+                hash_tag: BucketSlot::tag(hash),
+                entry: position,
+            };
+        }
+        Ok(Self { starts, slots })
     }
 
-    fn insert(&mut self, entry: HashEntry) -> Result<()> {
-        self.entries.try_push(entry)?;
+    /// The heap memory that [Self::build] allocates for `num_rows` rows: a
+    /// slot per row, and a start per bucket and one more. The budget counts it
+    /// while the rows are added, so that the index that the build makes at the
+    /// end fits too.
+    const fn heap_mem(num_rows: usize) -> usize {
+        if num_rows == 0 {
+            return 0;
+        }
+        num_rows * std::mem::size_of::<BucketSlot>()
+            + (num_rows.next_power_of_two() + 1) * std::mem::size_of::<u32>()
+    }
+
+    /// The heap memory of the index.
+    fn mem_used(&self) -> usize {
+        self.slots.capacity() * std::mem::size_of::<BucketSlot>()
+            + self.starts.capacity() * std::mem::size_of::<u32>()
+    }
+
+    /// The positions in `slots` of the bucket of `hash`. An index that was not
+    /// built, such as the index of a partition without chunks, has no entries.
+    #[inline]
+    fn bucket(&self, hash: u64) -> Range<usize> {
+        let Some(mask) = self.starts.len().checked_sub(2) else {
+            return 0..0;
+        };
+        let bucket = hash as usize & mask;
+        self.starts[bucket] as usize..self.starts[bucket + 1] as usize
+    }
+
+    /// Returns the position in `slots` and the decoded row of the first slot in
+    /// `range` whose row has full `hash` and satisfies `matches_row`.
+    #[inline]
+    fn find_in<'a>(
+        &self,
+        rows: &'a RowArena,
+        range: Range<usize>,
+        hash: u64,
+        mut matches_row: impl FnMut(HashRow<'a>) -> Result<bool>,
+    ) -> Result<Option<(usize, HashRow<'a>)>> {
+        let tag = BucketSlot::tag(hash);
+        for position in range {
+            let slot = self.slots[position];
+            if slot.hash_tag == tag {
+                let row = rows.row(slot.entry as usize);
+                if row.hash == hash && matches_row(row)? {
+                    return Ok(Some((position, row)));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+enum DistinctInsertOutcome {
+    Duplicate,
+    /// The key was added. Holds the memory that the rows and the index grew by.
+    Inserted(usize),
+    /// The memory that the key needs does not fit. Holds the length of its row.
+    NeedsSpill(usize),
+}
+
+/// Finds the entry with a key while a DISTINCT adds entries. Different keys have
+/// the same 64-bit hash only rarely, so each hash maps to its latest entry and
+/// any older colliding entries live in a cold overflow map (`collisions`) that
+/// allocates zero memory on collision-free workloads.
+#[derive(Default)]
+struct DistinctIndex {
+    last_with_hash: HashMap<u64, u32>,
+    /// Only populated on 64-bit hash collisions: maps entry position -> previous
+    /// entry position sharing the same hash.
+    collisions: HashMap<u32, u32>,
+}
+
+impl DistinctIndex {
+    /// Adds the key if it is new and the memory that it needs, its row and the
+    /// growth of a full map, is at most `mem_remaining`. The hash is looked up
+    /// before a map grows, because only a new hash needs room in `last_with_hash`.
+    fn try_insert<V: AsValueRef>(
+        &mut self,
+        rows: &mut RowArena,
+        hash: u64,
+        key_refs: &[V],
+        collations: &[CollationSeq],
+        mem_remaining: usize,
+    ) -> Result<DistinctInsertOutcome> {
+        let last = if self.last_with_hash.len() < self.last_with_hash.capacity() {
+            // A map with room does not allocate in `entry`, so a new hash is
+            // found and added with one lookup, and the map grows by nothing.
+            match self.last_with_hash.entry(hash) {
+                Entry::Vacant(slot) => {
+                    let row = NewRow::new(hash, 0, key_refs, &[] as &[ValueRef])?;
+                    if unlikely(rows.push_mem(row.len(), mem_remaining) > mem_remaining) {
+                        return Ok(DistinctInsertOutcome::NeedsSpill(row.len()));
+                    }
+                    let position = entry_position(rows.len())?;
+                    let rows_mem = rows.push_new(&row, mem_remaining)?;
+                    slot.insert(position);
+                    return Ok(DistinctInsertOutcome::Inserted(rows_mem));
+                }
+                Entry::Occupied(slot) => Some(*slot.get()),
+            }
+        } else {
+            self.last_with_hash.get(&hash).copied()
+        };
+        if let Some(last) = last {
+            if Self::chain_contains(&self.collisions, rows, last, key_refs, collations)? {
+                return Ok(DistinctInsertOutcome::Duplicate);
+            }
+        }
+        let row = NewRow::new(hash, 0, key_refs, &[] as &[ValueRef])?;
+        let map_growth = match last {
+            None => hash_map_growth_mem(&self.last_with_hash),
+            Some(_) => hash_map_growth_mem(&self.collisions),
+        };
+        let rows_mem_left = mem_remaining.saturating_sub(map_growth);
+        if unlikely(rows.push_mem(row.len(), rows_mem_left) + map_growth > mem_remaining) {
+            return Ok(DistinctInsertOutcome::NeedsSpill(row.len()));
+        }
+        let index_mem = self.mem_used();
+        let position = entry_position(rows.len())?;
+        // Reserve first, so that a failed allocation leaves the index unchanged.
+        // `insert` of a hash that the map has does not allocate.
+        match last {
+            None => self.last_with_hash.try_reserve(1)?,
+            Some(_) => self.collisions.try_reserve(1)?,
+        }
+        let rows_mem = rows.push_new(&row, rows_mem_left)?;
+        if let Some(last) = last {
+            self.collisions.insert(position, last);
+        }
+        self.last_with_hash.insert(hash, position);
+        Ok(DistinctInsertOutcome::Inserted(
+            rows_mem + self.mem_used() - index_mem,
+        ))
+    }
+
+    /// The heap memory of the maps.
+    fn mem_used(&self) -> usize {
+        hash_map_heap_mem(&self.last_with_hash) + hash_map_heap_mem(&self.collisions)
+    }
+
+    #[inline]
+    fn chain_contains<V: AsValueRef>(
+        collisions: &HashMap<u32, u32>,
+        rows: &RowArena,
+        last: u32,
+        key_refs: &[V],
+        collations: &[CollationSeq],
+    ) -> Result<bool> {
+        if key_record_equals_values(
+            rows.row(last as usize).keys_record(),
+            key_refs,
+            collations,
+            NullKeys::EqualEachOther,
+        )? {
+            return Ok(true);
+        }
+        if unlikely(!collisions.is_empty()) {
+            let mut position = last;
+            while let Some(&prev) = collisions.get(&position) {
+                if key_record_equals_values(
+                    rows.row(prev as usize).keys_record(),
+                    key_refs,
+                    collations,
+                    NullKeys::EqualEachOther,
+                )? {
+                    return Ok(true);
+                }
+                position = prev;
+            }
+        }
+        Ok(false)
+    }
+
+    /// Empties the index for the next run of a DISTINCT, for example in a
+    /// correlated subquery. Clearing the map costs time in proportion to its
+    /// capacity, so a map much larger than its last use is freed instead.
+    fn clear(&mut self) {
+        if self.last_with_hash.capacity() > 4 * self.last_with_hash.len().max(64) {
+            *self = Self::default();
+        } else {
+            if !self.last_with_hash.is_empty() {
+                self.last_with_hash.clear();
+            }
+            if !self.collisions.is_empty() {
+                self.collisions.clear();
+            }
+        }
+    }
+}
+
+/// Converts a number of entries or an entry position to the `u32` that the
+/// indexes store.
+fn entry_position(position: usize) -> Result<u32> {
+    u32::try_from(position)
+        .map_err(|_| LimboError::InternalError("hash table holds too many entries".into()))
+}
+
+/// One bit per entry, set when a probe matched the entry. Outer joins use it to
+/// find the build rows that no probe matched.
+struct MatchedBits(Vec<u64>);
+
+impl Default for MatchedBits {
+    fn default() -> Self {
+        Self(vec![])
+    }
+}
+
+impl MatchedBits {
+    fn new(num_entries: usize) -> Result<Self> {
+        Ok(Self(try_vec![0; num_entries.div_ceil(64)]?))
+    }
+
+    #[inline]
+    fn set(&mut self, position: usize) {
+        self.0[position / 64] |= 1 << (position % 64);
+    }
+
+    fn clear(&mut self) {
+        self.0.fill(0);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn first_unmatched(&self, num_entries: usize, from: usize) -> Option<usize> {
+        if from >= num_entries {
+            return None;
+        }
+        let first_word = from / 64;
+        let mut mask = !0u64 << (from % 64);
+        for (offset, &word) in self.0.get(first_word..)?.iter().enumerate() {
+            let unmatched = (!word) & mask;
+            if unmatched != 0 {
+                let pos = (first_word + offset) * 64 + unmatched.trailing_zeros() as usize;
+                return (pos < num_entries).then_some(pos);
+            }
+            mask = !0u64;
+        }
+        None
+    }
+}
+
+/// Rows in chunks of bytes, so that adding a row never moves the rows before
+/// it. A growing `Vec` copies all rows when it grows, and for a moment holds the
+/// old and the new copy. Rows go to the open chunk while they fit in its free
+/// end. A row longer than [ROW_LONG_BYTES] that does not fit gets a chunk of
+/// exactly its size, and the open chunk stays open for the next rows, so a
+/// long row leaves no empty end behind.
+struct RowArena {
+    chunks: Vec<Vec<u8>>,
+    spans: Vec<RowSpan>,
+    /// The sum of the capacities of `chunks`.
+    chunk_bytes: usize,
+    /// The sum of the lengths of the rows.
+    row_bytes: usize,
+    /// The index of the chunk that the next rows go to, if any.
+    open_chunk: Option<usize>,
+}
+
+impl Default for RowArena {
+    fn default() -> Self {
+        Self {
+            chunks: vec![],
+            spans: vec![],
+            chunk_bytes: 0,
+            row_bytes: 0,
+            open_chunk: None,
+        }
+    }
+}
+
+/// Where the bytes of one row are in a [RowArena].
+#[derive(Clone, Copy)]
+struct RowSpan {
+    chunk: u32,
+    start: u32,
+    len: u32,
+}
+
+/// The capacity of the first chunk. It is small so that a table with few rows,
+/// such as a DISTINCT that runs again for each row of a correlated subquery,
+/// takes little memory.
+const ROW_INITIAL_CHUNK_BYTES: usize = 4 * 1024;
+/// The first capacity of the spans, so that the first rows do not grow them in
+/// many small steps. [RowArena::clear] keeps spans whose capacity is at most 4
+/// times the larger of their length and this capacity.
+const ROW_INITIAL_SPANS_CAP: usize = 128;
+/// The capacity of the later chunks. The first chunk grows to it in one step,
+/// so it is copied at most one time. A large chunk is allocated rarely, and when
+/// rows are short, the empty end of a full chunk, which the budget counts, is a
+/// small part of it.
+const ROW_CHUNK_BYTES: usize = 64 * 1024;
+/// A row longer than this that does not fit in the open chunk gets a chunk of
+/// its own size. A shorter row starts a new open chunk, so a full chunk has an
+/// empty end of less than a quarter of it. A row that is only a bit longer than
+/// half a chunk would leave almost half of a chunk empty.
+const ROW_LONG_BYTES: usize = ROW_CHUNK_BYTES / 4;
+
+/// The values of a row to add, with the sizes of their records. The sizes are
+/// known before the row is added, so the memory budget can be checked first.
+struct NewRow<'v, K, P> {
+    hash: u64,
+    rowid: i64,
+    keys: &'v [K],
+    keys_size: RecordSize,
+    payload: &'v [P],
+    payload_size: RecordSize,
+}
+
+impl<'v, K: AsValueRef, P: AsValueRef> NewRow<'v, K, P> {
+    #[inline]
+    fn new(hash: u64, rowid: i64, keys: &'v [K], payload: &'v [P]) -> Result<Self> {
+        Ok(Self {
+            hash,
+            rowid,
+            keys,
+            keys_size: record_size(keys)?,
+            payload,
+            payload_size: record_size(payload)?,
+        })
+    }
+
+    /// The number of bytes of the stored row.
+    #[inline]
+    fn len(&self) -> usize {
+        ROW_HEADER_LEN + self.keys_size.total() + self.payload_size.total()
+    }
+}
+
+impl RowArena {
+    /// Creates an arena pre-sized for a known row count and byte size, used
+    /// when a spill chunk is loaded, so parsing needs no reallocations.
+    fn with_capacity_hint(num_entries: usize, total_bytes: usize) -> Result<Self> {
+        let mut chunks = vec![];
+        let mut chunk_bytes = 0;
+        let mut open_chunk = None;
+        if total_bytes > 0 {
+            let chunk: Vec<u8> = Vec::try_with_capacity_ext(total_bytes.min(ROW_CHUNK_BYTES))?;
+            chunk_bytes = chunk.capacity();
+            chunks.try_push(chunk)?;
+            open_chunk = Some(0);
+        }
+        Ok(Self {
+            chunks,
+            spans: Vec::try_with_capacity_ext(num_entries)?,
+            chunk_bytes,
+            row_bytes: 0,
+            open_chunk,
+        })
+    }
+
+    /// Adds a row and returns the memory that [Self::mem_used] grew by. Full
+    /// spans grow by less when doubling them takes more than `mem_left` bytes
+    /// (see [Self::spans_growth]); [Self::push_mem] with the same `mem_left`
+    /// gives the memory that this adds.
+    #[inline]
+    fn push_new<K: AsValueRef, P: AsValueRef>(
+        &mut self,
+        row: &NewRow<K, P>,
+        mem_left: usize,
+    ) -> Result<usize> {
+        let keys_len = u32::try_from(row.keys_size.total()).map_err(|_| LimboError::TooBig)?;
+        let len = row.len();
+        let header = encode_row_header(row.hash, row.rowid, keys_len);
+        self.write_row(len, mem_left, |writer| {
+            writer.bytes(&header);
+            writer.record(row.keys, row.keys_size);
+            writer.record(row.payload, row.payload_size);
+        })
+    }
+
+    /// Adds a row that a spill file returned. The bytes can be truncated, so
+    /// they are checked before they are stored.
+    fn push_bytes(&mut self, bytes: &[u8]) -> Result<usize> {
+        HashRow::from_disk(bytes)?;
+        self.write_row(bytes.len(), usize::MAX, |writer| writer.bytes(bytes))
+    }
+
+    /// Adds a copy of a row that a `RowArena` of this table stores. Every
+    /// stored row is valid, so the bytes are not parsed again.
+    fn push_stored(&mut self, bytes: &[u8]) -> Result<usize> {
+        turso_debug_assert!(HashRow::parse(bytes).is_some());
+        self.write_row(bytes.len(), usize::MAX, |writer| writer.bytes(bytes))
+    }
+
+    /// Reserves room for `len` bytes and runs `write`, which fills them with the
+    /// [RowWriter]. Panics if `write` does not fill all `len` bytes. Returns the
+    /// memory that [Self::mem_used] grew by. `mem_left` is as in
+    /// [Self::push_new].
+    #[inline(always)]
+    fn write_row(
+        &mut self,
+        len: usize,
+        mem_left: usize,
+        write: impl FnOnce(&mut RowWriter),
+    ) -> Result<usize> {
+        let mem_before = self.mem_used();
+        // The growth depends on the memory that the chunk takes, so it is
+        // chosen before the chunk grows, as [Self::push_mem] chooses it.
+        let spans_growth = if unlikely(self.spans.len() == self.spans.capacity()) {
+            self.spans_growth(mem_left.saturating_sub(self.chunk_push_mem(len)))
+        } else {
+            0
+        };
+        let chunk_index = match self.open_chunk {
+            Some(open_chunk) if self.fits(len) => open_chunk,
+            _ => self.grow_for_row(len)?,
+        };
+        let too_big = |_| LimboError::TooBig;
+        let start = self.chunks[chunk_index].len();
+        let span = RowSpan {
+            chunk: u32::try_from(chunk_index).map_err(too_big)?,
+            start: u32::try_from(start).map_err(too_big)?,
+            len: u32::try_from(len).map_err(too_big)?,
+        };
+        if unlikely(spans_growth > 0) {
+            self.spans.try_reserve_exact(spans_growth)?;
+        }
+        append_row(&mut self.chunks[chunk_index], len, write);
+        self.spans.push(span);
+        self.row_bytes += len;
+        Ok(self.mem_used() - mem_before)
+    }
+
+    /// The memory that adding a row of `len` bytes with [Self::push_new] adds
+    /// to [Self::mem_used]: a chunk if the row does not fit in the open chunk,
+    /// and more spans if they are full. The table checks it against its budget
+    /// before it adds the row, with the memory that is left in the budget as
+    /// `mem_left`.
+    #[inline]
+    fn push_mem(&self, len: usize, mem_left: usize) -> usize {
+        let chunk_mem = self.chunk_push_mem(len);
+        if likely(self.spans.len() < self.spans.capacity()) {
+            return chunk_mem;
+        }
+        chunk_mem
+            + self.spans_growth(mem_left.saturating_sub(chunk_mem)) * std::mem::size_of::<RowSpan>()
+    }
+
+    /// The memory of the chunk that a row of `len` bytes needs: none if it
+    /// fits in the open chunk.
+    #[inline]
+    fn chunk_push_mem(&self, len: usize) -> usize {
+        if likely(self.fits(len)) {
+            return 0;
+        }
+        match self.open_chunk_to_grow(len) {
+            Some(open_chunk) => ROW_CHUNK_BYTES - self.chunks[open_chunk].capacity(),
+            None => {
+                self.new_chunk_capacity(len)
+                    + self.chunk_list_growth() * std::mem::size_of::<Vec<u8>>()
+            }
+        }
+    }
+
+    /// Whether a row of `len` bytes fits in the free end of the open chunk.
+    #[inline(always)]
+    fn fits(&self, len: usize) -> bool {
+        self.open_chunk.is_some_and(|open_chunk| {
+            let chunk = &self.chunks[open_chunk];
+            chunk.capacity() - chunk.len() >= len
+        })
+    }
+
+    /// The number of spans that full spans grow by when `mem_left` bytes are
+    /// free for them: the first capacity, then the capacity again, so that it
+    /// doubles. When the doubled spans do not fit, they grow by an eighth of
+    /// their capacity. Without this, a table that fits its budget spills when
+    /// its spans are full: at 2^20 rows the doubling alone takes 12 MB.
+    fn spans_growth(&self, mem_left: usize) -> usize {
+        let capacity = self.spans.capacity();
+        if capacity == 0 {
+            ROW_INITIAL_SPANS_CAP
+        } else if capacity * std::mem::size_of::<RowSpan>() <= mem_left {
+            capacity
+        } else {
+            (capacity / 8).max(ROW_INITIAL_SPANS_CAP)
+        }
+    }
+
+    /// The number of chunks that the list of chunks grows by when a chunk is
+    /// added: none while it has room, then 4 at first and its capacity later,
+    /// so that it doubles.
+    fn chunk_list_growth(&self) -> usize {
+        if self.chunks.len() < self.chunks.capacity() {
+            0
+        } else {
+            self.chunks.capacity().max(4)
+        }
+    }
+
+    /// Makes room for a row of `len` bytes that does not fit in the open chunk,
+    /// and returns the index of the chunk that the row goes to. The first open
+    /// chunk is allocated at 4 KiB so tiny tables stay small, and grows straight
+    /// to 64 KiB once exceeded (at most one 4 KiB copy). Later open chunks are
+    /// allocated at 64 KiB so larger tables never waste a third chunk. A long
+    /// row gets a chunk of its own size, and the open chunk stays open.
+    #[cold]
+    #[inline(never)]
+    fn grow_for_row(&mut self, len: usize) -> Result<usize> {
+        if let Some(open_chunk) = self.open_chunk_to_grow(len) {
+            let chunk = &mut self.chunks[open_chunk];
+            let capacity = chunk.capacity();
+            chunk.try_reserve_exact(ROW_CHUNK_BYTES - chunk.len())?;
+            self.chunk_bytes += chunk.capacity() - capacity;
+            return Ok(open_chunk);
+        }
+        let chunk: Vec<u8> = Vec::try_with_capacity_ext(self.new_chunk_capacity(len))?;
+        let capacity = chunk.capacity();
+        self.chunks.try_reserve_exact(self.chunk_list_growth())?;
+        self.chunks.push(chunk);
+        self.chunk_bytes += capacity;
+        let chunk_index = self.chunks.len() - 1;
+        if len <= ROW_LONG_BYTES {
+            self.open_chunk = Some(chunk_index);
+        }
+        Ok(chunk_index)
+    }
+
+    /// The open chunk if [Self::grow_for_row] grows it for a row of `len`
+    /// bytes, instead of adding a chunk. Only an open chunk smaller than
+    /// [ROW_CHUNK_BYTES] grows, and only for a row that is not long, which would
+    /// leave the rest of the grown chunk empty if no short rows follow.
+    fn open_chunk_to_grow(&self, len: usize) -> Option<usize> {
+        self.open_chunk.filter(|&open_chunk| {
+            let chunk = &self.chunks[open_chunk];
+            len <= ROW_LONG_BYTES
+                && chunk.len() + len <= ROW_CHUNK_BYTES
+                && chunk.capacity() < ROW_CHUNK_BYTES
+        })
+    }
+
+    /// The capacity of the chunk that [Self::grow_for_row] adds for a row of
+    /// `len` bytes.
+    fn new_chunk_capacity(&self, len: usize) -> usize {
+        if len > ROW_LONG_BYTES {
+            len
+        } else if self.open_chunk.is_none() && len <= ROW_INITIAL_CHUNK_BYTES {
+            ROW_INITIAL_CHUNK_BYTES
+        } else {
+            ROW_CHUNK_BYTES
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn is_empty(&self) -> bool {
+        self.spans.is_empty()
+    }
+
+    /// The heap memory of the rows: the capacities of the chunks, of the list
+    /// of chunks and of the spans. It changes only when a chunk or the spans
+    /// are allocated or freed, not on each row.
+    #[inline]
+    fn mem_used(&self) -> usize {
+        self.chunk_bytes
+            + self.chunks.capacity() * std::mem::size_of::<Vec<u8>>()
+            + self.spans.capacity() * std::mem::size_of::<RowSpan>()
+    }
+
+    /// Whether the rows take at least `min_bytes` bytes.
+    fn holds_at_least(&self, min_bytes: usize) -> bool {
+        self.row_bytes >= min_bytes
+    }
+
+    #[inline]
+    fn row(&self, position: usize) -> HashRow<'_> {
+        HashRow::parse(self.row_bytes(position))
+            .expect("a stored row was checked when it was added")
+    }
+
+    #[inline]
+    fn row_bytes(&self, position: usize) -> &[u8] {
+        let span = self.spans[position];
+        let start = span.start as usize;
+        &self.chunks[span.chunk as usize][start..start + span.len as usize]
+    }
+
+    #[inline]
+    fn hash(&self, position: usize) -> u64 {
+        let span = self.spans[position];
+        let start = span.start as usize;
+        read_row_hash(&self.chunks[span.chunk as usize][start..])
+    }
+
+    /// Removes all rows. The open chunk is kept for the next rows, so that a
+    /// DISTINCT that runs again, for example in a correlated subquery, does not
+    /// allocate it again. The chunks of long rows are freed, and so are spans
+    /// much larger than their last use.
+    fn clear(&mut self) {
+        let open_chunk = self
+            .open_chunk
+            .map(|open_chunk| self.chunks.swap_remove(open_chunk));
+        // The list had the open chunk, so it has room to take it back.
+        self.chunks.clear();
+        self.open_chunk = None;
+        if let Some(mut chunk) = open_chunk {
+            turso_debug_assert!(chunk.capacity() <= ROW_CHUNK_BYTES);
+            chunk.clear();
+            self.chunks.push(chunk);
+            self.open_chunk = Some(0);
+        }
+        self.chunk_bytes = self.chunks.first().map_or(0, Vec::capacity);
+        self.row_bytes = 0;
+        if self.spans.capacity() > 4 * self.spans.len().max(ROW_INITIAL_SPANS_CAP) {
+            self.spans = vec![];
+        } else {
+            self.spans.clear();
+        }
+    }
+
+    /// Calls `f` with the hash and the bytes of each row, in insertion order. A
+    /// chunk is freed when `f` has seen its last row, so that the rows and their
+    /// copies are never all in memory at the same time.
+    fn drain(self, mut f: impl FnMut(u64, &[u8]) -> Result<()>) -> Result<()> {
+        let Self {
+            mut chunks, spans, ..
+        } = self;
+        for span in spans {
+            let chunk = &mut chunks[span.chunk as usize];
+            let start = span.start as usize;
+            let end = start + span.len as usize;
+            let bytes = &chunk[start..end];
+            f(read_row_hash(bytes), bytes)?;
+            // Rows are appended to a chunk in insertion order, so the row that
+            // ends the chunk is its last row. Rows of the open chunk and of long
+            // rows can come in any order, so this is checked for each row.
+            if end == chunk.len() {
+                *chunk = vec![];
+            }
+        }
         Ok(())
     }
+}
 
-    const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+/// Writes rows into arena chunks. It is a module of its own so that only the
+/// methods of [RowWriter] can change `written`. They move it only past bytes
+/// they have initialized, so [append_row] is sound whatever `write` does.
+mod row_writer {
+    use crate::alloc::Vec;
+    use crate::types::{copy_to_uninit, write_record, AsValueRef, RecordSize};
+    use std::mem::MaybeUninit;
+    use turso_macros::turso_assert_eq;
+
+    /// Appends a row of `len` bytes, filled by `write`, to `chunk`. Panics if
+    /// `chunk` has no room for `len` more bytes or if `write` does not fill
+    /// all of them.
+    #[inline(always)]
+    pub(super) fn append_row(chunk: &mut Vec<u8>, len: usize, write: impl FnOnce(&mut RowWriter)) {
+        let start = chunk.len();
+        let mut writer = RowWriter {
+            dst: &mut chunk.spare_capacity_mut()[..len],
+            written: 0,
+        };
+        write(&mut writer);
+        turso_assert_eq!(
+            writer.written,
+            len,
+            "the row writer must fill the whole row"
+        );
+        // SAFETY: the first `written` bytes of the spare capacity are
+        // initialized (see `RowWriter`), and `written` is `len`.
+        unsafe { chunk.set_len(start + len) };
     }
 
-    fn size_bytes(&self) -> usize {
-        self.entries.iter().map(|e| e.size_bytes()).sum()
+    /// Fills the bytes of a new row from the start. The bytes before `written`
+    /// are initialized, the ones after it may not be.
+    pub(super) struct RowWriter<'a> {
+        dst: &'a mut [MaybeUninit<u8>],
+        written: usize,
     }
+
+    impl RowWriter<'_> {
+        #[inline(always)]
+        pub(super) fn bytes(&mut self, src: &[u8]) {
+            let end = self.written + src.len();
+            // `copy_to_uninit` panics unless it initializes all of its slice.
+            copy_to_uninit(&mut self.dst[self.written..end], src);
+            self.written = end;
+        }
+
+        /// Writes the record of `values`. `size` is what `record_size` returned
+        /// for the same values.
+        #[inline(always)]
+        pub(super) fn record<'v>(
+            &mut self,
+            values: impl IntoIterator<Item = impl AsValueRef + 'v>,
+            size: RecordSize,
+        ) {
+            let end = self.written + size.total();
+            // `write_record` panics unless it initializes all of its slice.
+            write_record(values, size, &mut self.dst[self.written..end]);
+            self.written = end;
+        }
+    }
+}
+
+/// The index that the rows of a partition buffer get if they stay in memory.
+/// The budget counts its memory with the buffer, so that the index that a join
+/// builds at the end of the build fits too.
+#[derive(Clone, Copy)]
+enum BufferIndex {
+    /// No index: probe rows, and the rows of a spilled DISTINCT, which
+    /// `distinct_key_places` finds.
+    None,
+    /// A [BucketIndex]: the rows of a join build.
+    Buckets,
+}
+
+impl BufferIndex {
+    /// The heap memory of the index of `num_rows` rows.
+    #[inline]
+    const fn heap_mem(self, num_rows: usize) -> usize {
+        match self {
+            Self::None => 0,
+            Self::Buckets => BucketIndex::heap_mem(num_rows),
+        }
+    }
+}
+
+/// Encodes the 20-byte row header (`[hash: 8][rowid: 8][keys_len: 4]`).
+#[inline(always)]
+fn encode_row_header(hash: u64, rowid: i64, keys_len: u32) -> [u8; ROW_HEADER_LEN] {
+    let mut header = [0u8; ROW_HEADER_LEN];
+    header[ROW_HASH_RANGE].copy_from_slice(&hash.to_le_bytes());
+    header[ROW_ROWID_RANGE].copy_from_slice(&rowid.to_le_bytes());
+    header[ROW_KEYS_LEN_RANGE].copy_from_slice(&keys_len.to_le_bytes());
+    header
+}
+
+/// Reads the 64-bit hash prefix of a stored row header.
+#[inline(always)]
+fn read_row_hash(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes[ROW_HASH_RANGE].try_into().expect("8 bytes"))
 }
 
 /// I/O state for spilled partition operations
@@ -514,18 +1017,21 @@ pub struct SpilledPartition {
     state: PartitionState,
     /// I/O state for async operations
     io_state: Arc<AtomicSpillIOState>,
-    /// Read buffer for loading partition back
-    read_buffer: Arc<RwLock<Vec<u8>>>,
+    /// Completed I/O read buffer held until `parse_partition_chunk` consumes it
+    read_buffer: Arc<RwLock<Option<Arc<Buffer>>>>,
     /// Length of data in read buffer
     buffer_len: Arc<AtomicUsize>,
-    /// Hash buckets for this partition (populated after loading)
-    buckets: Vec<HashBucket>,
+    /// Rows of this partition in the order of its chunks (populated after loading)
+    rows: RowArena,
+    /// Finds the entries of a hash (built after loading)
+    index: BucketIndex,
     /// Current chunk being loaded (for multi-chunk reads)
     current_chunk_idx: usize,
-    /// Approximate memory used by the resident buckets for this partition
+    /// The heap memory of the rows and the index of this partition while it is loaded
     resident_mem: usize,
-    /// Parallel to `buckets`: tracks which entries have been matched (for FULL OUTER JOIN).
-    matched_bits: Vec<Vec<bool>>,
+    /// Which entries have been matched (for FULL OUTER JOIN). Each load parses
+    /// the chunks in the same order, so the bits stay valid after a reload.
+    matched: MatchedBits,
     /// Partial entry bytes spanning chunk boundaries
     partial_entry: Vec<u8>,
     /// Parsed entries for validation
@@ -539,12 +1045,13 @@ impl SpilledPartition {
             chunks: vec![],
             state: PartitionState::OnDisk,
             io_state: Arc::new(AtomicSpillIOState::new(SpillIOState::None)),
-            read_buffer: Arc::new(RwLock::new(vec![])),
+            read_buffer: Arc::new(RwLock::new(None)),
             buffer_len: Arc::new(atomic::AtomicUsize::new(0)),
-            buckets: vec![],
+            rows: RowArena::default(),
+            index: BucketIndex::default(),
             current_chunk_idx: 0,
             resident_mem: 0,
-            matched_bits: vec![],
+            matched: MatchedBits::default(),
             partial_entry: vec![],
             parsed_entries: 0,
         }
@@ -582,16 +1089,17 @@ impl SpilledPartition {
         )
     }
 
-    /// Drop the loaded buckets so that the next load reads every chunk from disk.
+    /// Drop the loaded entries so that the next load reads every chunk from disk.
     /// Returns the resident memory that was freed.
     fn unload(&mut self) -> usize {
         let freed = self.resident_mem;
-        self.buckets.clear();
+        self.rows = RowArena::default();
+        self.index = BucketIndex::default();
         self.state = PartitionState::OnDisk;
         self.resident_mem = 0;
         self.current_chunk_idx = 0;
         self.buffer_len.store(0, atomic::Ordering::Release);
-        self.read_buffer.write().clear();
+        *self.read_buffer.write() = None;
         self.partial_entry.clear();
         self.parsed_entries = 0;
         self.io_state.set(SpillIOState::None);
@@ -623,9 +1131,7 @@ impl SpilledPartition {
                             "Completed read of spilled partition chunk: bytes_read={}",
                             bytes_read
                         );
-                        let mut persistent_buf = read_buffer_ref.write();
-                        persistent_buf.clear();
-                        persistent_buf.extend_from_slice(&buf.as_slice()[..bytes_read as usize]);
+                        *read_buffer_ref.write() = Some(buf);
                         buffer_len.store(bytes_read as usize, atomic::Ordering::Release);
                         io_state.set(SpillIOState::ReadComplete);
                         None
@@ -646,44 +1152,9 @@ impl SpilledPartition {
     }
 }
 
-/// In-memory partition buffer for grace hash join.
-/// During build phase, entries are first accumulated here before spilling.
-struct PartitionBuffer {
-    /// Entries in this partition
-    entries: Vec<HashEntry>,
-    /// Total memory used by entries in this partition
-    mem_used: usize,
-}
-
-impl PartitionBuffer {
-    fn new() -> Self {
-        Self {
-            entries: vec![],
-            mem_used: 0,
-        }
-    }
-
-    fn insert(&mut self, entry: HashEntry) -> Result<()> {
-        self.mem_used += entry.size_bytes();
-        self.entries.try_push(entry)?;
-        Ok(())
-    }
-
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.mem_used = 0;
-    }
-
-    const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-}
-
 /// Configuration for the hash table.
 #[derive(Debug, Clone)]
 pub struct HashTableConfig {
-    /// Initial number of buckets (must be power of 2).
-    pub initial_buckets: usize,
     /// Maximum memory budget in bytes.
     pub mem_budget: usize,
     /// Number of keys in the join condition.
@@ -701,7 +1172,6 @@ pub struct HashTableConfig {
 impl Default for HashTableConfig {
     fn default() -> Self {
         Self {
-            initial_buckets: DEFAULT_BUCKETS,
             mem_budget: DEFAULT_MEM_BUDGET,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -716,10 +1186,20 @@ impl Default for HashTableConfig {
 /// The build side and the probe side of a grace hash join each have one.
 struct SpillState {
     /// In-memory partition buffers for grace hash join.
-    /// When spilling is triggered, entries are partitioned by hash before writing.
-    partition_buffers: Vec<PartitionBuffer>,
+    /// When spilling is triggered, rows are partitioned by hash before writing.
+    partition_buffers: Vec<RowArena>,
+    /// The index that the rows of a buffer get if they stay in memory.
+    buffer_index: BufferIndex,
+    /// The sum of [Self::buffer_mem] over all buffers. It is kept up to date, so
+    /// that an insert over the budget does not add it up over all partitions.
+    buffers_mem: usize,
+    /// The sum of the row bytes of all buffers. It is kept up to date for the
+    /// same reason as `buffers_mem`.
+    buffered_row_bytes: usize,
     /// Spilled partitions metadata, tracks what's on disk
     partitions: Vec<SpilledPartition>,
+    /// Maps logical partition index -> index in `partitions` for O(1) lookup.
+    partition_slots: Vec<Option<usize>>,
     /// Current file offset for next spill write
     next_spill_offset: u64,
     /// Temporary file for spilled data.
@@ -728,22 +1208,18 @@ struct SpillState {
     partitioning: Partitioning,
     /// DISTINCT only, empty otherwise: where the key with each hash is. Equal keys
     /// have equal hashes, so a new key needs no disk read and a duplicate of a key
-    /// on disk needs to read only that one key, not its whole partition.
+    /// on disk needs to read only that one key, not its whole partition. The maps
+    /// keep an entry for each key, also for the keys on disk, so their memory,
+    /// which the budget counts, is the least memory that a spilled DISTINCT takes.
     distinct_key_places: Vec<HashMap<u64, PackedDistinctKeyPlace>>,
     distinct_key_read: Option<DistinctKeyRead>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DistinctKeyPlace {
-    /// The key is in the partition buffer, at `index` when the packed place
-    /// has room for the index.
-    InBuffer {
-        index: Option<usize>,
-    },
-    OnDisk {
-        offset: u64,
-        len: usize,
-    },
+    InBuffer,
+    InBufferAt(usize),
+    OnDisk { offset: u64, len: usize },
     OnDiskWithoutOffset,
     SharedByDifferentKeys,
 }
@@ -753,22 +1229,22 @@ struct PackedDistinctKeyPlace(u64);
 
 impl PackedDistinctKeyPlace {
     const LEN_BITS: u32 = 24;
+    const SENTINEL_PREFIX: u64 = ((1u64 << (u64::BITS - Self::LEN_BITS)) - 1) << Self::LEN_BITS;
     const IN_BUFFER: u64 = u64::MAX;
     const SHARED_BY_DIFFERENT_KEYS: u64 = u64::MAX - 1;
     const ON_DISK_WITHOUT_OFFSET: u64 = u64::MAX - 2;
-    /// The packed place of a key at index 0 of the buffer. A key at index i
-    /// is at this value plus i, below the three values above. A key on disk
-    /// has an offset below 2^40 - 1, so its packed place is below this value.
-    const IN_BUFFER_AT_INDEX_0: u64 = u64::MAX - ((1 << Self::LEN_BITS) - 1);
+    const IN_BUFFER_AT_LIMIT: u64 = (1u64 << Self::LEN_BITS) - 3;
 
     fn new(place: DistinctKeyPlace) -> Self {
         match place {
-            DistinctKeyPlace::InBuffer { index: Some(index) }
-                if (index as u64) < Self::ON_DISK_WITHOUT_OFFSET - Self::IN_BUFFER_AT_INDEX_0 =>
-            {
-                Self(Self::IN_BUFFER_AT_INDEX_0 + index as u64)
+            DistinctKeyPlace::InBuffer => Self(Self::IN_BUFFER),
+            DistinctKeyPlace::InBufferAt(idx) => {
+                if (idx as u64) < Self::IN_BUFFER_AT_LIMIT {
+                    Self(Self::SENTINEL_PREFIX | idx as u64)
+                } else {
+                    Self(Self::IN_BUFFER)
+                }
             }
-            DistinctKeyPlace::InBuffer { .. } => Self(Self::IN_BUFFER),
             DistinctKeyPlace::SharedByDifferentKeys => Self(Self::SHARED_BY_DIFFERENT_KEYS),
             DistinctKeyPlace::OnDiskWithoutOffset => Self(Self::ON_DISK_WITHOUT_OFFSET),
             DistinctKeyPlace::OnDisk { offset, len } => {
@@ -785,12 +1261,12 @@ impl PackedDistinctKeyPlace {
 
     fn get(self) -> DistinctKeyPlace {
         match self.0 {
-            Self::IN_BUFFER => DistinctKeyPlace::InBuffer { index: None },
+            Self::IN_BUFFER => DistinctKeyPlace::InBuffer,
             Self::SHARED_BY_DIFFERENT_KEYS => DistinctKeyPlace::SharedByDifferentKeys,
             Self::ON_DISK_WITHOUT_OFFSET => DistinctKeyPlace::OnDiskWithoutOffset,
-            packed if packed >= Self::IN_BUFFER_AT_INDEX_0 => DistinctKeyPlace::InBuffer {
-                index: Some((packed - Self::IN_BUFFER_AT_INDEX_0) as usize),
-            },
+            packed if packed >= Self::SENTINEL_PREFIX => {
+                DistinctKeyPlace::InBufferAt((packed - Self::SENTINEL_PREFIX) as usize)
+            }
             packed => DistinctKeyPlace::OnDisk {
                 offset: packed >> Self::LEN_BITS,
                 len: (packed & ((1u64 << Self::LEN_BITS) - 1)) as usize,
@@ -810,12 +1286,17 @@ impl SpillState {
         io: &Arc<dyn IO>,
         temp_store: crate::TempStore,
         partitioning: Partitioning,
+        buffer_index: BufferIndex,
     ) -> Result<Self> {
         Ok(SpillState {
             partition_buffers: (0..partitioning.count)
-                .map(|_| PartitionBuffer::new())
+                .map(|_| RowArena::default())
                 .try_collect()?,
+            buffer_index,
+            buffers_mem: 0,
+            buffered_row_bytes: 0,
             partitions: vec![],
+            partition_slots: try_vec![None; partitioning.count]?,
             next_spill_offset: 0,
             temp_file: TempFile::with_temp_store(io, temp_store)?,
             partitioning,
@@ -826,16 +1307,70 @@ impl SpillState {
         })
     }
 
+    #[inline]
     fn find_partition_mut(&mut self, logical_idx: usize) -> Option<&mut SpilledPartition> {
-        self.partitions
-            .iter_mut()
-            .find(|p| p.partition_idx == logical_idx)
+        let slot = (*self.partition_slots.get(logical_idx)?)?;
+        Some(&mut self.partitions[slot])
     }
 
+    #[inline]
     fn find_partition(&self, logical_idx: usize) -> Option<&SpilledPartition> {
-        self.partitions
-            .iter()
-            .find(|p| p.partition_idx == logical_idx)
+        let slot = (*self.partition_slots.get(logical_idx)?)?;
+        Some(&self.partitions[slot])
+    }
+
+    /// The memory that the budget counts for buffer `partition_idx`: its rows
+    /// and the index that they get if they stay in memory.
+    fn buffer_mem(&self, partition_idx: usize) -> usize {
+        let rows = &self.partition_buffers[partition_idx];
+        rows.mem_used() + self.buffer_index.heap_mem(rows.len())
+    }
+
+    /// The fewest bytes of rows that a buffer holds for its spill to be worth a
+    /// write when the buffers take `mem_budget`: a first chunk, or the share of
+    /// the budget of one partition if that is less. A spill of fewer rows frees
+    /// little memory, because the next row of the partition allocates the first
+    /// chunk and the spans again.
+    fn min_spill_bytes(&self, mem_budget: usize) -> usize {
+        (mem_budget / self.partitioning.count).min(ROW_INITIAL_CHUNK_BYTES)
+    }
+
+    /// The memory that adding a row of `len` bytes to buffer `partition_idx`
+    /// adds to [Self::buffer_mem]. Buffers go to disk when the table passes
+    /// its budget, so their spans always double.
+    fn buffer_push_mem(&self, partition_idx: usize, len: usize) -> usize {
+        let rows = &self.partition_buffers[partition_idx];
+        rows.push_mem(len, usize::MAX) + self.buffer_index.heap_mem(rows.len() + 1)
+            - self.buffer_index.heap_mem(rows.len())
+    }
+
+    /// Adds `row` to buffer `partition_idx` and returns the memory that
+    /// [Self::buffer_mem] grew by.
+    fn push_to_buffer<K: AsValueRef, P: AsValueRef>(
+        &mut self,
+        partition_idx: usize,
+        row: &NewRow<K, P>,
+    ) -> Result<usize> {
+        let mem_before = self.buffer_mem(partition_idx);
+        self.partition_buffers[partition_idx].push_new(row, usize::MAX)?;
+        let mem = self.buffer_mem(partition_idx) - mem_before;
+        self.buffers_mem += mem;
+        self.buffered_row_bytes += row.len();
+        Ok(mem)
+    }
+
+    /// Records where the DISTINCT key with `hash` is, and returns the memory
+    /// that the map of the partition grew by.
+    fn set_distinct_key_place(
+        &mut self,
+        partition_idx: usize,
+        hash: u64,
+        place: DistinctKeyPlace,
+    ) -> Result<usize> {
+        let places = &mut self.distinct_key_places[partition_idx];
+        let mem_before = hash_map_heap_mem(places);
+        places.try_insert(hash, PackedDistinctKeyPlace::new(place))?;
+        Ok(hash_map_heap_mem(places) - mem_before)
     }
 
     /// Write the buffers of the given partitions to the temp file in one I/O operation,
@@ -851,35 +1386,28 @@ impl SpillState {
             idx: usize,
             num_entries: usize,
             data_size: usize,
+            row_bytes: usize,
             mem_freed: usize,
-            entry_sizes: Vec<usize>,
         }
 
         // Calculate the sizes first, so that the I/O buffer is allocated once.
         let mut metas = Vec::try_with_capacity_ext(partition_indices.len())?;
         let mut total_size = 0usize;
         for &partition_idx in partition_indices {
-            let partition = &self.partition_buffers[partition_idx];
-            if partition.is_empty() {
+            let rows = &self.partition_buffers[partition_idx];
+            if rows.is_empty() {
                 continue;
             }
-
-            let mut entry_sizes = Vec::try_with_capacity_ext(partition.entries.len())?;
-            let mut partition_size = 0usize;
-            for entry in &partition.entries {
-                let entry_size = entry.serialized_size();
-                entry_sizes
-                    .push_within_capacity(entry_size)
-                    .expect("entry sizes vector was preallocated");
-                partition_size += varint_len(entry_size as u64) + entry_size;
+            let mut partition_size = rows.row_bytes;
+            for position in 0..rows.len() {
+                partition_size += varint_len(rows.row_bytes(position).len() as u64);
             }
-
             metas.try_push(PartitionMeta {
                 idx: partition_idx,
-                num_entries: partition.entries.len(),
+                num_entries: rows.len(),
                 data_size: partition_size,
-                mem_freed: partition.mem_used,
-                entry_sizes,
+                row_bytes: rows.row_bytes,
+                mem_freed: self.buffer_mem(partition_idx),
             })?;
             total_size += partition_size;
         }
@@ -888,10 +1416,10 @@ impl SpillState {
             return Ok(None);
         }
 
-        // Serialize all partitions into a single I/O buffer. The entries are
-        // appended to a Vec that has room for all of them, so the buffer is not
-        // filled with zeros that the entries then overwrite.
-        let mut data = Vec::new();
+        // Write all partitions into a single I/O buffer. A row is stored as the
+        // same bytes in memory and on disk, so it is copied without encoding. The
+        // buffer has room for all rows, so it is not first filled with zeros.
+        let mut data = std::vec::Vec::new();
         data.try_reserve_exact(total_size)?;
         let base_file_offset = self.next_spill_offset;
         let mut total_mem_freed = 0usize;
@@ -899,36 +1427,29 @@ impl SpillState {
 
         for meta in &metas {
             let file_offset = base_file_offset + data.len() as u64;
-            for (entry, &entry_size) in self.partition_buffers[meta.idx]
-                .entries
-                .iter()
-                .zip(meta.entry_sizes.iter())
-            {
-                write_varint_to_vec(entry_size as u64, &mut data);
+            let rows = &self.partition_buffers[meta.idx];
+            for position in 0..rows.len() {
+                let row = rows.row_bytes(position);
+                write_varint_to_vec(row.len() as u64, &mut data);
                 record_distinct_key_on_disk(
                     &mut self.distinct_key_places[meta.idx],
-                    entry.hash,
+                    rows.hash(position),
                     base_file_offset + data.len() as u64,
-                    entry_size,
+                    row.len(),
                 );
-                entry.append_to(&mut data);
+                data.extend_from_slice(row);
             }
 
-            self.partition_buffers[meta.idx].clear();
+            // A spilled partition takes new rows slowly, and the budget no longer
+            // counts the memory of its buffer, so the memory is freed.
+            self.partition_buffers[meta.idx] = RowArena::default();
+            self.buffers_mem -= meta.mem_freed;
+            self.buffered_row_bytes -= meta.row_bytes;
             total_mem_freed += meta.mem_freed;
 
-            let partition = match self
-                .partitions
-                .iter()
-                .position(|p| p.partition_idx == meta.idx)
-            {
-                Some(pos) => &mut self.partitions[pos],
-                None => {
-                    self.partitions.try_push(SpilledPartition::new(meta.idx))?;
-                    self.partitions
-                        .last_mut()
-                        .expect("partition was just added")
-                }
+            let partition = match self.partition_slots[meta.idx] {
+                Some(slot) => &mut self.partitions[slot],
+                None => self.push_partition(SpilledPartition::new(meta.idx))?,
             };
             if partition.state == PartitionState::Loaded {
                 partition.unload();
@@ -965,6 +1486,14 @@ impl SpillState {
         self.next_spill_offset += total_size as u64;
         Ok(Some((completion, total_mem_freed)))
     }
+
+    fn push_partition(&mut self, partition: SpilledPartition) -> Result<&mut SpilledPartition> {
+        let logical_idx = partition.partition_idx;
+        let slot = self.partitions.len();
+        self.partitions.try_push(partition)?;
+        self.partition_slots[logical_idx] = Some(slot);
+        Ok(&mut self.partitions[slot])
+    }
 }
 
 /// Probe-side buffering/spilling state for grace hash join.
@@ -972,19 +1501,17 @@ impl SpillState {
 /// and a separate temp file.
 struct ProbeSpillState {
     spill: SpillState,
-    /// Current memory used by probe buffers.
-    mem_used: usize,
-    /// Memory budget for probe-side buffers.
+    /// Memory budget for probe-side buffers, which `spill.buffers_mem` counts.
     mem_budget: usize,
 }
 
 /// State for grace hash join partition-by-partition processing.
 /// The VDBE drives the loop; this tracks partition iteration and probe chunk loading.
 struct GraceState {
-    /// Current probe entries loaded from disk (one chunk at a time).
-    probe_entries: Vec<HashEntry>,
-    /// Cursor into probe_entries.
-    probe_entry_cursor: usize,
+    /// Current probe rows loaded from disk (one chunk at a time).
+    probe_rows: RowArena,
+    /// Cursor into probe_rows.
+    probe_row_cursor: usize,
     /// Ordered list of partition indices to process (only spilled ones).
     partitions_to_process: Vec<usize>,
     /// Index into partitions_to_process.
@@ -1017,23 +1544,31 @@ enum GracePartitionLoadState {
 ///
 /// The table is keyed by an N-column join key. Keys are hashed using a stable
 /// rapidhash hasher that is aware of SQLite-style collations for text values.
-/// Each entry stores:
+/// Each row is stored as bytes (see [HashRow]):
 ///
 /// - the precomputed hash value,
-/// - a owned copy of the join key values, and
-/// - the rowid of the build-side row, used later to SeekRowid into the build table.
+/// - the rowid of the build-side row, used later to SeekRowid into the build table, and
+/// - a record of the join key values and a record of the payload values, both in the SQLite
+///   record format.
 ///
-/// Collisions within a hash bucket are resolved using simple chaining (a `Vec<HashEntry>`),
-/// and equality is determined by comparing the stored key values against probe keys using
-/// the same collation-aware comparison logic that was used when hashing.
+/// The rows are kept in one `RowArena` in insertion order, and a spill writes the same bytes to
+/// disk. For a join, a bucket index built at the end of the build finds the rows of a hash; for
+/// DISTINCT, a hash map finds them while rows are added. Key records with equal bytes are equal.
+/// Other key records are compared value by value, with the same collation-aware comparison
+/// that was used when hashing.
 pub struct HashTable {
-    /// Initial bucket count used to reinitialize after spills.
-    initial_buckets: usize,
-    /// The hash buckets (used when not spilled).
-    buckets: Vec<HashBucket>,
+    /// Rows of the table while it has not spilled, in insertion order.
+    rows: RowArena,
+    /// Finds the entries of a hash for a join probe. `finalize_build` builds it.
+    index: BucketIndex,
+    /// Finds an entry by key for DISTINCT while entries are added.
+    distinct_index: DistinctIndex,
     /// Number of entries in the table.
     num_entries: usize,
-    /// Current memory usage in bytes.
+    /// The heap memory that the budget counts: the rows and their index (for a
+    /// join, the index that `finalize_build` builds for them), the partition
+    /// buffers, and the maps of a spilled DISTINCT. Loaded partitions count
+    /// their memory in their `resident_mem` instead.
     mem_used: usize,
     /// Memory budget in bytes.
     mem_budget: usize,
@@ -1045,31 +1580,30 @@ pub struct HashTable {
     state: HashTableState,
     /// IO object for disk operations.
     io: Arc<dyn IO>,
-    /// Current probe position bucket index.
-    probe_bucket_idx: usize,
-    /// Current probe entry index within bucket.
-    probe_entry_idx: usize,
+    /// Positions in the slots of the bucket index that the current probe has not
+    /// checked yet.
+    probe_slots: Range<usize>,
+    /// Position of the entry of the last match, for `mark_current_matched`.
+    probe_match: Option<usize>,
     /// Cached hash of current probe keys (to avoid recomputing)
     current_probe_hash: Option<u64>,
-    /// Current probe key values being searched.
-    current_probe_keys: Option<Vec<Value>>,
+    /// The current probe keys as a record, populated lazily only when a match
+    /// leaves remaining bucket slots for `next_match`. Reuses its allocation.
+    probe_keys: Vec<u8>,
+    /// Partitions and spill file of the build side, set when the table first spills.
     spill_state: Option<SpillState>,
     /// Index of current spilled partition being probed
     current_spill_partition_idx: usize,
-    /// Track non-empty buckets for fast clear in distinct/group-by usage.
-    non_empty_buckets: Vec<usize>,
     /// LRU of resident spilled partitions to cap memory for DISTINCT, grace,
     /// and unmatched-scan partition loads.
     loaded_partitions_lru: RefCell<VecDeque<usize>>,
     /// Temp storage mode (memory vs file) for spilled data
     temp_store: crate::TempStore,
-    /// Whether to track matched entries (for FULL OUTER JOIN).
+    /// Whether to track matched entries (for outer joins).
     track_matched: bool,
-    /// Parallel to `buckets`: one `Vec<bool>` per bucket tracking which entries were matched.
-    matched_bits: Vec<Vec<bool>>,
-    /// Bucket index for iterating unmatched entries.
-    unmatched_scan_bucket: usize,
-    /// Entry index within bucket for iterating unmatched entries.
+    /// Matched bits for `rows` (for outer joins).
+    matched: MatchedBits,
+    /// Position of the next entry to check when iterating unmatched entries.
     unmatched_scan_entry: usize,
     /// Partition index for iterating unmatched entries in spilled mode.
     unmatched_scan_partition: usize,
@@ -1124,16 +1658,10 @@ impl HashTable {
                 "custom collations are not supported by hash tables".to_string(),
             ));
         }
-        let num_buckets = config.initial_buckets;
-        let buckets = (0..num_buckets).map(|_| HashBucket::new()).try_collect()?;
-        let matched_bits = if config.track_matched {
-            (0..num_buckets).map(|_| vec![]).try_collect()?
-        } else {
-            vec![]
-        };
         Ok(Self {
-            initial_buckets: config.initial_buckets,
-            buckets,
+            rows: RowArena::default(),
+            index: BucketIndex::default(),
+            distinct_index: DistinctIndex::default(),
             num_entries: 0,
             mem_used: 0,
             mem_budget: config.mem_budget,
@@ -1141,18 +1669,16 @@ impl HashTable {
             collations: config.collations,
             state: HashTableState::Building,
             io,
-            probe_bucket_idx: 0,
-            probe_entry_idx: 0,
-            current_probe_keys: None,
+            probe_slots: 0..0,
+            probe_match: None,
+            probe_keys: vec![],
             current_probe_hash: None,
             spill_state: None,
             current_spill_partition_idx: 0,
             loaded_partitions_lru: VecDeque::new().into(),
-            non_empty_buckets: vec![],
             temp_store: config.temp_store,
             track_matched: config.track_matched,
-            matched_bits,
-            unmatched_scan_bucket: 0,
+            matched: MatchedBits::default(),
             unmatched_scan_entry: 0,
             unmatched_scan_partition: 0,
             partition_count_override: config.partition_count,
@@ -1190,9 +1716,10 @@ impl HashTable {
         partitions.next_power_of_two()
     }
 
-    /// For a given hash value, get the partition index.
-    /// SAFETY: only call this when spill_state is Some.
-    fn partition_index(&self, hash: u64) -> usize {
+    /// The partition that holds the rows with `hash`, a hash from
+    /// [Self::hash_keys]. Panics if the table has not spilled.
+    #[inline]
+    pub fn partition_index(&self, hash: u64) -> usize {
         let spill_state = self.spill_state.as_ref().expect("spill state must exist");
         spill_state.partitioning.index(hash)
     }
@@ -1203,33 +1730,16 @@ impl HashTable {
         }
     }
 
-    /// Insert a row into the hash table, returns IOResult because this may spill to disk.
-    /// When memory budget is exceeded, triggers grace hash join by partitioning and spilling.
-    /// Rows with NULL join keys are skipped since NULL != NULL in SQL.
-    /// (This is specific to hash join semantics, not DISTINCT.)
-    pub fn insert(
+    /// Insert a row into the hash table; may yield `IOResult::IO` when spilling.
+    /// After an I/O, the caller re-enters with the same row.
+    #[inline]
+    pub fn insert<K: AsValueRef, P: AsValueRef>(
         &mut self,
-        key_values: Vec<Value>,
+        key_values: &[K],
         rowid: i64,
-        payload_values: Vec<Value>,
+        payload_values: &[P],
         metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<()> {
-        let pending = PendingHashInsert {
-            key_values,
-            rowid,
-            payload_values,
-        };
-        match self.insert_pending(pending, metrics)? {
-            HashInsertResult::Done => Ok(IOResult::Done(())),
-            HashInsertResult::IO { io, .. } => Ok(IOResult::IO(io)),
-        }
-    }
-
-    pub(crate) fn insert_pending(
-        &mut self,
-        pending: PendingHashInsert,
-        metrics: Option<&mut HashJoinMetrics>,
-    ) -> Result<HashInsertResult> {
         turso_assert!(
             matches!(
                 self.state,
@@ -1239,92 +1749,68 @@ impl HashTable {
             { "state": format!("{:?}", self.state) }
         );
 
-        // Skip rows with NULL join keys - they can never match anything since NULL != NULL in SQL.
-        // However, when track_matched is enabled (outer joins), we must keep NULL-key entries
-        // so they appear as unmatched in the unmatched scan.
-        if has_null_key(&pending.key_values) && !self.track_matched {
-            return Ok(HashInsertResult::Done);
+        // A NULL key matches no probe row. An outer join keeps the row, because
+        // it returns the build rows without a match.
+        if unlikely(!self.track_matched && has_null_key(key_values)) {
+            return Ok(IOResult::Done(()));
         }
 
-        // Compute hash of the join keys using collations
-        let hash = hash_join_key(&pending.key_values, &self.collations);
-        let entry_size = HashEntry::size_from_values(&pending.key_values, &pending.payload_values);
+        let hash = hash_join_key(key_values, &self.collations);
+        let row = NewRow::new(hash, rowid, key_values, payload_values)?;
+        let num_rows = self.rows.len();
+        let index_mem = BucketIndex::heap_mem(num_rows + 1) - BucketIndex::heap_mem(num_rows);
+        let mem_remaining = self.mem_budget.saturating_sub(self.mem_used);
+        let rows_mem_left = mem_remaining.saturating_sub(index_mem);
 
-        // Check if we would exceed memory budget
-        if self.mem_used + entry_size > self.mem_budget {
-            if self.spill_state.is_none() {
-                tracing::debug!(
-                    "Hash table memory budget exceeded (used: {}, budget: {}), spilling to disk",
-                    self.mem_used,
-                    self.mem_budget
-                );
-                // First time exceeding budget, trigger spill
-                // Move all existing bucket entries into partition buffers
-                let partition_count = self.choose_partition_count(entry_size);
-                let partitioning = Partitioning::new(partition_count);
-                self.spill_state = Some(SpillState::new(&self.io, self.temp_store, partitioning)?);
-                self.redistribute_to_partitions()?;
-                self.state = HashTableState::Spilled;
-            };
-
-            // Spill whole partitions until the new entry fits
-            if let Some(c) = self.spill_partitions_for_entry(entry_size, metrics)? {
-                // I/O pending, caller will re-enter after completion and retry the insert.
-                if !c.finished() {
-                    return Ok(HashInsertResult::IO {
-                        io: IOCompletions(c),
-                        pending,
-                    });
-                }
-            }
+        if unlikely(
+            self.spill_state.is_some()
+                || self.rows.push_mem(row.len(), rows_mem_left) + index_mem > mem_remaining,
+        ) {
+            return self.insert_spilled(hash, &row, metrics);
         }
 
-        let PendingHashInsert {
-            key_values,
-            rowid,
-            payload_values,
-        } = pending;
-        let entry = if payload_values.is_empty() {
-            HashEntry::new(hash, key_values, rowid)
-        } else {
-            HashEntry::new_with_payload(hash, key_values, rowid, payload_values)
-        };
+        let mem = self.rows.push_new(&row, rows_mem_left)? + index_mem;
+        self.record_inserted_row(mem);
 
-        if self.spill_state.is_some() {
-            let partition_idx = {
-                let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                spill_state.partitioning.index(hash)
-            };
-            let spill_state = self.spill_state.as_mut().expect("spill state must exist");
-            // In spilled mode, insert into partition buffer
-            spill_state.partition_buffers[partition_idx].insert(entry)?;
-        } else {
-            // Normal mode, insert into hash bucket
-            self.grow_buckets_if_full()?;
-            let bucket_idx = (hash as usize) % self.buckets.len();
-            if self.buckets[bucket_idx].entries.is_empty() {
-                self.non_empty_buckets.try_push(bucket_idx)?;
-            }
-            self.buckets[bucket_idx].insert(entry)?;
-            if self.track_matched {
-                self.matched_bits[bucket_idx].try_push(false)?;
-            }
-        }
-
-        self.num_entries += 1;
-        self.mem_used += entry_size;
-
-        Ok(HashInsertResult::Done)
+        Ok(IOResult::Done(()))
     }
 
-    /// Insert keys into the hash table if not already present.
-    /// Returns true if inserted, false if duplicate found.
-    /// Unlike hash join inserts, DISTINCT keeps NULLs and treats NULL==NULL.
-    pub fn insert_distinct(
+    #[cold]
+    #[inline(never)]
+    fn insert_spilled<K: AsValueRef, P: AsValueRef>(
         &mut self,
-        key_values: &[Value],
-        key_refs: &[ValueRef],
-        mut metrics: Option<&mut HashJoinMetrics>,
+        hash: u64,
+        row: &NewRow<K, P>,
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<()> {
+        if self.spill_state.is_none() {
+            tracing::debug!(
+                "Hash table memory budget exceeded (used: {}, budget: {}), spilling to disk",
+                self.mem_used,
+                self.mem_budget
+            );
+            self.init_spill_state(row.len(), BufferIndex::Buckets)?;
+        }
+        let partition_idx = self.partition_index(hash);
+        let spill_state = self.spill_state.as_ref().expect("spill state exists");
+        let row_mem = spill_state.buffer_push_mem(partition_idx, row.len());
+        if let Some(c) = self.spill_partitions_for_entry(row_mem, metrics)? {
+            if !c.finished() {
+                return Ok(IOResult::IO(IOCompletions(c)));
+            }
+        }
+
+        let spill_state = self.spill_state.as_mut().expect("spill state exists");
+        let mem = spill_state.push_to_buffer(partition_idx, row)?;
+        self.record_inserted_row(mem);
+        Ok(IOResult::Done(()))
+    }
+
+    /// Insert keys if not already present (NULL equals NULL). Returns `true` if inserted.
+    pub fn insert_distinct<V: AsValueRef>(
+        &mut self,
+        key_refs: &[V],
+        metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<bool> {
         turso_assert!(
             self.state == HashTableState::Building || self.state == HashTableState::Spilled,
@@ -1333,218 +1819,178 @@ impl HashTable {
         );
 
         let hash = hash_join_key(key_refs, &self.collations);
+        if unlikely(self.spill_state.is_some()) {
+            return self.insert_distinct_spilled(hash, key_refs, metrics);
+        }
 
-        if self.spill_state.is_some() {
-            let partition_idx = self.partition_index(hash);
-            let place = self
-                .spill_state
-                .as_ref()
-                .expect("spill state exists")
-                .distinct_key_places[partition_idx]
-                .get(&hash)
-                .map(|place| place.get());
-            // Check partition buffer for duplicates. Each entry of the buffer
-            // has the place InBuffer or SharedByDifferentKeys, so the buffer has
-            // no key with this hash when the place is another one. InBuffer
-            // means that the buffer has one key with this hash, and its index
-            // says where.
-            let has_buffer_dup = {
-                let spill_state = self.spill_state.as_ref().expect("spill state exists");
-                let buffer = &spill_state.partition_buffers[partition_idx];
-                let is_dup = |entry: &HashEntry| {
-                    entry.hash == hash
-                        && keys_equal_distinct(&entry.key_values, key_refs, &self.collations)
-                };
-                match place {
-                    Some(DistinctKeyPlace::InBuffer { index: Some(index) }) => {
-                        let entry = &buffer.entries[index];
-                        crate::turso_debug_assert!(
-                            entry.hash == hash,
-                            "the index of a buffered DISTINCT key points to an entry with its hash"
-                        );
-                        is_dup(entry)
-                    }
-                    Some(
-                        DistinctKeyPlace::InBuffer { index: None }
-                        | DistinctKeyPlace::SharedByDifferentKeys,
-                    ) => buffer.entries.iter().any(is_dup),
-                    None
-                    | Some(
-                        DistinctKeyPlace::OnDisk { .. } | DistinctKeyPlace::OnDiskWithoutOffset,
-                    ) => {
-                        crate::turso_debug_assert!(
-                            !buffer.entries.iter().any(|entry| entry.hash == hash),
-                            "a buffered DISTINCT key has the place InBuffer or SharedByDifferentKeys"
-                        );
-                        false
-                    }
-                }
-            };
-            if has_buffer_dup {
-                return Ok(IOResult::Done(false));
+        match self.distinct_index.try_insert(
+            &mut self.rows,
+            hash,
+            key_refs,
+            &self.collations,
+            self.mem_budget.saturating_sub(self.mem_used),
+        )? {
+            DistinctInsertOutcome::Duplicate => Ok(IOResult::Done(false)),
+            DistinctInsertOutcome::Inserted(mem) => {
+                self.record_inserted_row(mem);
+                Ok(IOResult::Done(true))
             }
+            DistinctInsertOutcome::NeedsSpill(row_len) => {
+                self.spill_and_insert_distinct(hash, key_refs, row_len, metrics)
+            }
+        }
+    }
 
-            let has_spilled_dup = match place {
-                None | Some(DistinctKeyPlace::InBuffer { .. }) => false,
-                Some(DistinctKeyPlace::OnDisk { offset, len }) => {
-                    return_if_io!(self.spilled_key_equals(
-                        offset,
-                        len,
-                        key_refs,
-                        metrics.as_deref_mut()
-                    ))
-                }
-                Some(
-                    DistinctKeyPlace::OnDiskWithoutOffset | DistinctKeyPlace::SharedByDifferentKeys,
-                ) => {
-                    return_if_io!(self.spilled_partition_has_key(
+    #[cold]
+    #[inline(never)]
+    fn spill_and_insert_distinct<V: AsValueRef>(
+        &mut self,
+        hash: u64,
+        key_refs: &[V],
+        row_len: usize,
+        metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<bool> {
+        // A spilled DISTINCT finds its keys with `distinct_key_places`.
+        self.init_spill_state(row_len, BufferIndex::None)?;
+        self.record_distinct_key_places()?;
+        self.insert_distinct_spilled(hash, key_refs, metrics)
+    }
+
+    /// Starts to spill: moves the rows to partition buffers, whose rows get
+    /// `buffer_index` if they stay in memory. `row_len` is the length of the
+    /// row that did not fit.
+    fn init_spill_state(&mut self, row_len: usize, buffer_index: BufferIndex) -> Result<()> {
+        let partition_count = self.choose_partition_count(row_len);
+        let partitioning = Partitioning::new(partition_count);
+        self.spill_state = Some(SpillState::new(
+            &self.io,
+            self.temp_store,
+            partitioning,
+            buffer_index,
+        )?);
+        self.redistribute_to_partitions()?;
+        self.state = HashTableState::Spilled;
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn insert_distinct_spilled<V: AsValueRef>(
+        &mut self,
+        hash: u64,
+        key_refs: &[V],
+        mut metrics: Option<&mut HashJoinMetrics>,
+    ) -> IOResultOr<bool> {
+        let new_row = NewRow::new(hash, 0, key_refs, &[] as &[ValueRef])?;
+        let partition_idx = self.partition_index(hash);
+        let spill_state = self.spill_state.as_ref().expect("spill state exists");
+        let places = &spill_state.distinct_key_places[partition_idx];
+        let place = places.get(&hash).map(|place| place.get());
+        // A new hash takes an entry in the map of places, which grows when full.
+        let places_mem = if place.is_none() {
+            hash_map_growth_mem(places)
+        } else {
+            0
+        };
+        let row_mem = spill_state.buffer_push_mem(partition_idx, new_row.len()) + places_mem;
+
+        // Each row of a partition buffer has the place InBufferAt, InBuffer or
+        // SharedByDifferentKeys, so with no place or a place on disk, the
+        // buffer has no key with this hash and the check reads none of its rows.
+        let has_dup = match place {
+            None => {
+                turso_debug_assert!(
+                    !self.buffer_has_hash(partition_idx, hash),
+                    "a buffered DISTINCT key has a place in the buffer"
+                );
+                false
+            }
+            Some(DistinctKeyPlace::InBufferAt(idx)) => {
+                let spill_state = self.spill_state.as_ref().expect("spill state exists");
+                let row = spill_state.partition_buffers[partition_idx].row(idx);
+                turso_debug_assert!(
+                    row.hash == hash,
+                    "the place of a buffered DISTINCT key points to a row with its hash"
+                );
+                key_record_equals_values(
+                    row.keys_record(),
+                    key_refs,
+                    &self.collations,
+                    NullKeys::EqualEachOther,
+                )?
+            }
+            Some(DistinctKeyPlace::InBuffer) => {
+                self.buffer_has_distinct_key(partition_idx, hash, key_refs)?
+            }
+            Some(DistinctKeyPlace::OnDisk { offset, len }) => {
+                turso_debug_assert!(
+                    !self.buffer_has_hash(partition_idx, hash),
+                    "a buffered DISTINCT key has a place in the buffer"
+                );
+                return_if_io!(self.spilled_key_equals(
+                    offset,
+                    len,
+                    key_refs,
+                    metrics.as_deref_mut()
+                ))
+            }
+            Some(DistinctKeyPlace::OnDiskWithoutOffset) => {
+                turso_debug_assert!(
+                    !self.buffer_has_hash(partition_idx, hash),
+                    "a buffered DISTINCT key has a place in the buffer"
+                );
+                return_if_io!(self.spilled_partition_has_key(
+                    partition_idx,
+                    hash,
+                    key_refs,
+                    metrics.as_deref_mut()
+                ))
+            }
+            Some(DistinctKeyPlace::SharedByDifferentKeys) => {
+                self.buffer_has_distinct_key(partition_idx, hash, key_refs)?
+                    || return_if_io!(self.spilled_partition_has_key(
                         partition_idx,
                         hash,
                         key_refs,
                         metrics.as_deref_mut()
                     ))
-                }
+            }
+        };
+        if has_dup {
+            return Ok(IOResult::Done(false));
+        }
+
+        if let Some(c) = self.spill_partitions_for_entry(row_mem, metrics)? {
+            if !c.succeeded() {
+                return Ok(IOResult::IO(IOCompletions(c)));
+            }
+        }
+
+        let mem = {
+            let spill_state = self.spill_state.as_mut().expect("spill state exists");
+            let entry_idx = spill_state.partition_buffers[partition_idx].len();
+            let rows_mem = spill_state.push_to_buffer(partition_idx, &new_row)?;
+            let new_place = match place {
+                None => DistinctKeyPlace::InBufferAt(entry_idx),
+                Some(_) => DistinctKeyPlace::SharedByDifferentKeys,
             };
-            if has_spilled_dup {
-                return Ok(IOResult::Done(false));
-            }
-
-            let entry_size = HashEntry::size_from_values(key_values, &[]);
-            if let Some(c) = self.spill_partitions_for_entry(entry_size, metrics.as_deref_mut())? {
-                if !c.succeeded() {
-                    return Ok(IOResult::IO(IOCompletions(c)));
-                }
-            }
-
-            {
-                let spill_state = self.spill_state.as_mut().expect("spill state exists");
-                let buffer = &mut spill_state.partition_buffers[partition_idx];
-                buffer.insert(HashEntry::new(
-                    hash,
-                    key_values.iter().cloned().try_collect()?,
-                    0,
-                ))?;
-                let new_place = match place {
-                    None => DistinctKeyPlace::InBuffer {
-                        index: Some(buffer.entries.len() - 1),
-                    },
-                    Some(_) => DistinctKeyPlace::SharedByDifferentKeys,
-                };
-                spill_state.distinct_key_places[partition_idx]
-                    .try_insert(hash, PackedDistinctKeyPlace::new(new_place))?;
-            }
-            self.num_entries += 1;
-            self.mem_used += entry_size;
-            return Ok(IOResult::Done(true));
-        }
-
-        // Non-spilled mode: check main buckets
-        self.grow_buckets_if_full()?;
-        let bucket_idx = (hash as usize) % self.buckets.len();
-        let bucket = &self.buckets[bucket_idx];
-        for entry in &bucket.entries {
-            if entry.hash == hash
-                && keys_equal_distinct(&entry.key_values, key_refs, &self.collations)
-            {
-                return Ok(IOResult::Done(false));
-            }
-        }
-
-        let entry_size = HashEntry::size_from_values(key_values, &[]);
-        if self.mem_used + entry_size > self.mem_budget {
-            if self.spill_state.is_none() {
-                let partition_count = self.choose_partition_count(entry_size);
-                let partitioning = Partitioning::new(partition_count);
-                self.spill_state = Some(SpillState::new(&self.io, self.temp_store, partitioning)?);
-                self.redistribute_to_partitions()?;
-                self.record_distinct_key_places()?;
-                self.state = HashTableState::Spilled;
-            }
-            return self.insert_distinct(key_values, key_refs, metrics);
-        }
-
-        if self.buckets[bucket_idx].entries.is_empty() {
-            self.non_empty_buckets.try_push(bucket_idx)?;
-        }
-        self.buckets[bucket_idx].insert(HashEntry::new(
-            hash,
-            key_values.iter().cloned().try_collect()?,
-            0,
-        ))?;
-        self.num_entries += 1;
-        self.mem_used += entry_size;
+            rows_mem + spill_state.set_distinct_key_place(partition_idx, hash, new_place)?
+        };
+        self.record_inserted_row(mem);
         Ok(IOResult::Done(true))
     }
 
-    /// Doubles the buckets of the in-memory table when it holds
-    /// [MAX_ENTRIES_PER_BUCKET] entries for each bucket and at least
-    /// [MIN_ENTRIES_TO_GROW] entries. A probe and a DISTINCT insert read all the
-    /// entries of one bucket, so without this a large table makes each of them
-    /// read a long chain.
-    ///
-    /// The unmatched scan of an outer join returns the entries in bucket order.
-    /// Thus a table that tracks matched entries keeps its buckets, so that the
-    /// order of the rows of the join does not change.
-    fn grow_buckets_if_full(&mut self) -> Result<()> {
-        if self.track_matched
-            || self.num_entries < MIN_ENTRIES_TO_GROW
-            || self.num_entries < self.buckets.len() * MAX_ENTRIES_PER_BUCKET
-        {
-            return Ok(());
-        }
-        self.grow_buckets()
+    #[inline(always)]
+    fn record_inserted_row(&mut self, mem: usize) {
+        self.num_entries += 1;
+        self.mem_used += mem;
     }
 
-    /// Doubles the number of buckets. `hash % (2 * n)` is `hash % n` or
-    /// `hash % n + n`, so bucket `i` splits into buckets `i` and `i + n`. Both
-    /// keep the insertion order of their entries, so a probe returns the
-    /// entries of a key in the same order as before.
-    #[cold]
-    #[inline(never)]
-    fn grow_buckets(&mut self) -> Result<()> {
-        turso_assert!(
-            self.spill_state.is_none(),
-            "only the in-memory table grows its buckets"
-        );
-        let old_count = self.buckets.len();
-        let new_count = old_count * 2;
-        let moves = |idx: usize, entry: &HashEntry| (entry.hash as usize) % new_count != idx;
-        // All the memory is reserved before the first entry moves. Thus a failed
-        // allocation leaves the table as it was, and not with some buckets split.
-        self.non_empty_buckets
-            .try_reserve(new_count.saturating_sub(self.non_empty_buckets.len()))?;
-        self.buckets.try_reserve_exact(old_count)?;
-        self.buckets.resize_with(new_count, HashBucket::new);
-        let (low, high) = self.buckets.split_at_mut(old_count);
-        let reserved = low.iter().zip(high.iter_mut()).enumerate().try_for_each(
-            |(idx, (bucket, new_bucket))| {
-                let move_count = bucket.entries.iter().filter(|e| moves(idx, e)).count();
-                new_bucket.entries.try_reserve_exact(move_count)
-            },
-        );
-        if let Err(err) = reserved {
-            self.buckets.truncate(old_count);
-            return Err(err.into());
-        }
-        for (idx, (bucket, new_bucket)) in low.iter_mut().zip(high.iter_mut()).enumerate() {
-            for entry in bucket.entries.extract_if(.., |e| moves(idx, e)) {
-                new_bucket.entries.push(entry);
-            }
-        }
-        self.non_empty_buckets.clear();
-        for (idx, bucket) in self.buckets.iter().enumerate() {
-            if !bucket.is_empty() {
-                self.non_empty_buckets.push(idx);
-            }
-        }
-        Ok(())
-    }
-
-    fn spilled_key_equals(
+    fn spilled_key_equals<V: AsValueRef>(
         &mut self,
         offset: u64,
         len: usize,
-        key_refs: &[ValueRef],
+        key_refs: &[V],
         metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<bool> {
         let spill_state = self.spill_state.as_mut().expect("spill state exists");
@@ -1599,25 +2045,26 @@ impl HashTable {
         }
         let bytes = read.bytes.read();
         if unlikely(bytes.len() != len) {
-            return Err(LimboError::Corrupt("HashEntry: truncated entry".into()).into());
+            return Err(LimboError::Corrupt("hash table row: truncated".into()).into());
         }
         if let Some(metrics) = metrics {
             metrics.load_bytes_read = metrics.load_bytes_read.saturating_add(len as u64);
         }
-        let (entry, consumed) = HashEntry::deserialize(&bytes)?;
-        turso_assert_eq!(consumed, len, "expected to consume entire entry");
-        Ok(IOResult::Done(keys_equal_distinct(
-            &entry.key_values,
+        let row = HashRow::from_disk(&bytes)?;
+        let equal = key_record_equals_values(
+            row.keys_record(),
             key_refs,
             &self.collations,
-        )))
+            NullKeys::EqualEachOther,
+        )?;
+        Ok(IOResult::Done(equal))
     }
 
-    fn spilled_partition_has_key(
+    fn spilled_partition_has_key<V: AsValueRef>(
         &mut self,
         partition_idx: usize,
         hash: u64,
-        key_refs: &[ValueRef],
+        key_refs: &[V],
         metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<bool> {
         if !self.is_partition_loaded(partition_idx) {
@@ -1627,89 +2074,110 @@ impl HashTable {
         let Some(partition) = spill_state.find_partition(partition_idx) else {
             return Ok(IOResult::Done(false));
         };
-        if partition.buckets.is_empty() {
-            return Ok(IOResult::Done(false));
+        let found = partition
+            .index
+            .find_in(&partition.rows, partition.index.bucket(hash), hash, |row| {
+                key_record_equals_values(
+                    row.keys_record(),
+                    key_refs,
+                    &self.collations,
+                    NullKeys::EqualEachOther,
+                )
+            })?
+            .is_some();
+        Ok(IOResult::Done(found))
+    }
+
+    fn buffer_has_distinct_key<V: AsValueRef>(
+        &self,
+        partition_idx: usize,
+        hash: u64,
+        key_refs: &[V],
+    ) -> Result<bool> {
+        let spill_state = self.spill_state.as_ref().expect("spill state exists");
+        let rows = &spill_state.partition_buffers[partition_idx];
+        for position in 0..rows.len() {
+            if rows.hash(position) == hash
+                && key_record_equals_values(
+                    rows.row(position).keys_record(),
+                    key_refs,
+                    &self.collations,
+                    NullKeys::EqualEachOther,
+                )?
+            {
+                return Ok(true);
+            }
         }
-        let bucket = &partition.buckets[(hash as usize) % partition.buckets.len()];
-        Ok(IOResult::Done(bucket.entries.iter().any(|entry| {
-            entry.hash == hash && keys_equal_distinct(&entry.key_values, key_refs, &self.collations)
-        })))
+        Ok(false)
+    }
+
+    /// Debug check: whether the partition buffer has a row with this hash.
+    fn buffer_has_hash(&self, partition_idx: usize, hash: u64) -> bool {
+        let spill_state = self.spill_state.as_ref().expect("spill state exists");
+        let rows = &spill_state.partition_buffers[partition_idx];
+        (0..rows.len()).any(|position| rows.hash(position) == hash)
     }
 
     fn record_distinct_key_places(&mut self) -> Result<()> {
         let spill_state = self.spill_state.as_mut().expect("spill state must exist");
-        for (partition_idx, buffer) in spill_state.partition_buffers.iter().enumerate() {
-            for (index, entry) in buffer.entries.iter().enumerate() {
-                let place = match spill_state.distinct_key_places[partition_idx].get(&entry.hash) {
-                    None => DistinctKeyPlace::InBuffer { index: Some(index) },
+        let mut mem = 0;
+        for partition_idx in 0..spill_state.partitioning.count {
+            for position in 0..spill_state.partition_buffers[partition_idx].len() {
+                let hash = spill_state.partition_buffers[partition_idx].hash(position);
+                let place = match spill_state.distinct_key_places[partition_idx].get(&hash) {
+                    None => DistinctKeyPlace::InBufferAt(position),
                     Some(_) => DistinctKeyPlace::SharedByDifferentKeys,
                 };
-                spill_state.distinct_key_places[partition_idx]
-                    .try_insert(entry.hash, PackedDistinctKeyPlace::new(place))?;
+                mem += spill_state.set_distinct_key_place(partition_idx, hash, place)?;
             }
         }
+        self.mem_used += mem;
         Ok(())
     }
 
     /// Clear all entries and reset spill state.
-    pub fn clear(&mut self) -> Result<()> {
-        if self.num_entries == 0 && self.spill_state.is_none() {
-            self.state = HashTableState::Building;
-            self.current_probe_keys = None;
-            self.current_probe_hash = None;
-            self.probe_bucket_idx = 0;
-            self.probe_entry_idx = 0;
-            self.current_spill_partition_idx = 0;
-            self.loaded_partitions_lru.borrow_mut().clear();
-            self.non_empty_buckets.clear();
-            self.probe_spill_state = None;
-            self.grace_state = None;
-            return Ok(());
-        }
-
-        if self.spill_state.is_some() {
-            // Drop spilled partitions and reset buckets.
+    pub fn clear(&mut self) {
+        if self.num_entries != 0 || self.spill_state.is_some() {
+            // Spilled partitions go with the spill state. The rows in memory are
+            // cleared, and keep a first chunk of the usual size, so that a DISTINCT
+            // that runs again, for example in a correlated subquery, does not
+            // allocate it again.
             self.spill_state = None;
-            let bucket_count = self.initial_buckets.max(1);
-            self.buckets = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
-            self.non_empty_buckets.clear();
-        } else {
-            for &idx in &self.non_empty_buckets {
-                self.buckets[idx].entries.clear();
-            }
-            self.non_empty_buckets.clear();
+            self.rows.clear();
+            self.index = BucketIndex::default();
+            self.num_entries = 0;
         }
-
-        self.num_entries = 0;
-        self.mem_used = 0;
+        self.distinct_index.clear();
+        // The cleared rows and DISTINCT index keep memory for the next run.
+        self.mem_used = self.rows.mem_used() + self.distinct_index.mem_used();
+        self.matched = MatchedBits::default();
+        self.begin_unmatched_scan();
         self.state = HashTableState::Building;
-        self.current_probe_keys = None;
-        self.current_probe_hash = None;
-        self.probe_bucket_idx = 0;
-        self.probe_entry_idx = 0;
+        self.reset_probe_cursor();
         self.current_spill_partition_idx = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
-        Ok(())
+        self.probe_spill_state = None;
+        self.grace_state = None;
     }
 
-    /// Redistribute existing bucket entries into partition buffers for grace hash join.
+    /// Redistribute the rows in memory into partition buffers for grace hash join.
     fn redistribute_to_partitions(&mut self) -> Result<()> {
-        let partitioning = {
-            let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-            spill_state.partitioning
-        };
-        for bucket in self.buckets.drain(..) {
-            for entry in bucket.entries {
-                let partition_idx = partitioning.index(entry.hash);
-                self.spill_state
-                    .as_mut()
-                    .expect("spill state must exist")
-                    .partition_buffers[partition_idx]
-                    .insert(entry)?;
-            }
-        }
-        // Clear in-memory matched bits; spilled partitions will have their own.
-        self.matched_bits.clear();
+        // The DISTINCT index points into the moved rows, and the rows carry their
+        // hashes, so it is freed first, before the buffers and the maps of a
+        // spilled DISTINCT take memory.
+        self.distinct_index = DistinctIndex::default();
+        let rows = std::mem::take(&mut self.rows);
+        let spill_state = self.spill_state.as_mut().expect("spill state must exist");
+        let partitioning = spill_state.partitioning;
+        spill_state.buffered_row_bytes = rows.row_bytes;
+        rows.drain(|hash, bytes| {
+            spill_state.partition_buffers[partitioning.index(hash)].push_stored(bytes)?;
+            Ok(())
+        })?;
+        spill_state.buffers_mem = (0..partitioning.count)
+            .map(|partition_idx| spill_state.buffer_mem(partition_idx))
+            .sum();
+        self.mem_used = spill_state.buffers_mem;
         Ok(())
     }
 
@@ -1749,6 +2217,19 @@ impl HashTable {
 
     /// Spill as many whole partitions as needed to keep the incoming entry within budget.
     /// Uses batch spilling to combine multiple partitions into a single I/O operation.
+    ///
+    /// Only the buffers that hold [SpillState::min_spill_bytes] are spilled, so that
+    /// a table whose budget has less than a first chunk per partition does not write
+    /// a few rows on each insert. Such a table goes over its budget by at most a
+    /// first chunk, its spans and its index per partition.
+    ///
+    /// The maps of a spilled DISTINCT, which no spill frees, can take more than the
+    /// budget by themselves. Then every insert is over the budget, so the buffers are
+    /// spilled together, and only when their rows fill 3/4 of a [ROW_CHUNK_BYTES]
+    /// chunk per partition on average. Rows spread evenly over the partitions, so
+    /// few buffers have grown past one chunk by then, and each write moves most of
+    /// a chunk per partition: a later load of a whole partition reads a few large
+    /// chunks, not many small ones. Until then, the entry is added over the budget.
     fn spill_partitions_for_entry(
         &mut self,
         entry_size: usize,
@@ -1758,29 +2239,60 @@ impl HashTable {
             return Ok(None);
         }
 
-        // Collect all partitions that need to be spilled
-        let mut partitions_to_spill = vec![];
-        let mut projected_mem_used = self.mem_used;
-
         let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-
-        // Sort partitions by size (largest first) to minimize number of spills
-        let mut candidates: Vec<(usize, usize)> = spill_state
-            .partition_buffers
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| !p.is_empty())
-            .map(|(idx, p)| (idx, p.mem_used))
-            .try_collect()?;
-        candidates.sort_by(|a, b| b.1.cmp(&a.1)); // Sort descending by mem_used
-
-        for (partition_idx, mem_used) in candidates {
-            if projected_mem_used + entry_size <= self.mem_budget {
-                break;
+        let partition_count = spill_state.partitioning.count;
+        let buffers_mem = spill_state.buffers_mem;
+        turso_debug_assert!(
+            buffers_mem
+                == (0..partition_count)
+                    .map(|partition_idx| spill_state.buffer_mem(partition_idx))
+                    .sum::<usize>()
+                && spill_state.buffered_row_bytes
+                    == spill_state
+                        .partition_buffers
+                        .iter()
+                        .map(|rows| rows.row_bytes)
+                        .sum::<usize>(),
+            "the running totals of the buffers are up to date"
+        );
+        turso_assert!(
+            self.mem_used >= buffers_mem,
+            "the table memory counts the partition buffers"
+        );
+        let partitions_to_spill: Vec<usize> = if self.mem_used - buffers_mem + entry_size
+            > self.mem_budget
+        {
+            // The capacity of the buffers would not do: a buffer takes a whole
+            // chunk as soon as its rows pass a first chunk.
+            if spill_state.buffered_row_bytes < partition_count * ROW_CHUNK_BYTES * 3 / 4 {
+                return Ok(None);
             }
-            partitions_to_spill.try_push(partition_idx)?;
-            projected_mem_used -= mem_used;
-        }
+            (0..partition_count)
+                .filter(|&partition_idx| !spill_state.partition_buffers[partition_idx].is_empty())
+                .try_collect()?
+        } else {
+            let min_bytes = spill_state.min_spill_bytes(self.mem_budget);
+            // Sort partitions by size (largest first) to minimize number of spills
+            let mut candidates: Vec<(usize, usize)> = spill_state
+                .partition_buffers
+                .iter()
+                .enumerate()
+                .filter(|(_, rows)| rows.holds_at_least(min_bytes))
+                .map(|(partition_idx, _)| (partition_idx, spill_state.buffer_mem(partition_idx)))
+                .try_collect()?;
+            candidates.sort_by(|a, b| b.1.cmp(&a.1)); // Sort descending by mem_used
+
+            let mut partitions_to_spill = vec![];
+            let mut projected_mem_used = self.mem_used;
+            for (partition_idx, mem_used) in candidates {
+                if projected_mem_used + entry_size <= self.mem_budget {
+                    break;
+                }
+                partitions_to_spill.try_push(partition_idx)?;
+                projected_mem_used -= mem_used;
+            }
+            partitions_to_spill
+        };
 
         if partitions_to_spill.is_empty() {
             return Ok(None);
@@ -1789,7 +2301,7 @@ impl HashTable {
         self.spill_partitions(&partitions_to_spill, metrics)
     }
 
-    /// Convert a never-spilled partition buffer into in-memory buckets for probing.
+    /// Convert a never-spilled partition buffer into an in-memory partition for probing.
     fn materialize_partition_in_memory(&mut self, partition_idx: usize) -> Result<()> {
         let spill_state = self.spill_state.as_mut().expect("spill state must exist");
         if spill_state.find_partition(partition_idx).is_some() {
@@ -1801,32 +2313,21 @@ impl HashTable {
             return Ok(());
         }
 
-        let entries = std::mem::replace(&mut partition_buffer.entries, vec![]);
-        // we don't change self.mem_used here, as these entries
-        // were always in memory. we’re just changing their layout
-        partition_buffer.mem_used = 0;
-
-        let bucket_count = entries.len().next_power_of_two().max(64);
-        let mut buckets: Vec<_> = (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
-        for entry in entries {
-            let bucket_idx = (entry.hash as usize) % bucket_count;
-            buckets[bucket_idx].insert(entry)?;
-        }
-
-        let matched_bits = if self.track_matched {
-            buckets
-                .iter()
-                .map(|b| vec![false; b.entries.len()])
-                .try_collect()?
-        } else {
-            vec![]
-        };
+        // The rows move to the partition without being copied. We don't change
+        // self.mem_used here: the budget counted the rows and the index that is
+        // built here with the buffer.
+        spill_state.buffers_mem -= spill_state.buffer_mem(partition_idx);
+        let rows = std::mem::take(&mut spill_state.partition_buffers[partition_idx]);
+        spill_state.buffered_row_bytes -= rows.row_bytes;
         let mut partition = SpilledPartition::new(partition_idx);
+        partition.index = BucketIndex::build(&rows)?;
+        if self.track_matched {
+            partition.matched = MatchedBits::new(rows.len())?;
+        }
+        partition.rows = rows;
         partition.state = PartitionState::InMemory;
-        partition.buckets = buckets;
-        partition.matched_bits = matched_bits;
         partition.resident_mem = 0;
-        spill_state.partitions.try_push(partition)?;
+        spill_state.push_partition(partition)?;
         Ok(())
     }
 
@@ -1881,186 +2382,110 @@ impl HashTable {
             for partition_idx in materialize_targets {
                 self.materialize_partition_in_memory(partition_idx)?;
             }
+        } else {
+            self.index = BucketIndex::build(&self.rows)?;
+            if self.track_matched {
+                self.matched = MatchedBits::new(self.rows.len())?;
+            }
         }
         self.current_spill_partition_idx = 0;
         self.state = HashTableState::Probing;
         Ok(IOResult::Done(()))
     }
 
-    /// Probe the hash table with the given keys, returns the first matching entry if found.
-    /// NOTE: Calling `probe` on a spilled table requires the relevant partition to be loaded.
-    /// Returns None immediately if any probe key is NULL since NULL != NULL in SQL.
-    pub fn probe(
+    /// Probe the hash table with `probe_keys`, returning the first matching row.
+    /// On a spilled table, the target partition must already be loaded.
+    pub fn probe<V: AsValueRef>(
         &mut self,
-        probe_keys: Vec<Value>,
+        probe_keys: &[V],
         metrics: Option<&mut HashJoinMetrics>,
-    ) -> Result<Option<&HashEntry>> {
+    ) -> Result<Option<HashRow<'_>>> {
         turso_assert!(
             self.state == HashTableState::Probing,
             "Cannot probe hash table in unexpected state",
             { "state": format!("{:?}", self.state) }
         );
+        self.reset_probe_cursor();
 
-        // Skip probing if any key is NULL - NULL can never match anything in SQL
-        if has_null_key(&probe_keys) {
-            self.current_probe_keys = Some(probe_keys);
-            self.current_probe_hash = None;
+        if unlikely(has_null_key(probe_keys)) {
             return Ok(None);
         }
 
-        // Compute hash of probe keys using collations
-        let hash = hash_join_key(&probe_keys, &self.collations);
-        self.current_probe_keys = Some(probe_keys);
+        let hash = hash_join_key(probe_keys, &self.collations);
         self.current_probe_hash = Some(hash);
+        self.record_probe_call(metrics);
 
-        // Reset probe state
-        self.probe_entry_idx = 0;
-
-        if self.spill_state.is_some() {
-            // In spilled mode, search through loaded entries from spilled partitions
-            // that match this probe key's partition
-            let partitioning = {
-                let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                spill_state.partitioning
-            };
-            let target_partition = partitioning.index(hash);
-            self.record_probe_call(metrics);
-            self.touch_partition_lru(target_partition);
-
-            let bucket_idx = {
-                let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                let Some(partition) = spill_state.find_partition(target_partition) else {
-                    return Ok(None);
-                };
-                if partition.buckets.is_empty() {
-                    return Ok(None);
-                }
-                (hash as usize) % partition.buckets.len()
-            };
-
-            self.probe_bucket_idx = bucket_idx;
-            self.current_spill_partition_idx = target_partition;
-
-            let match_idx = {
-                let probe_keys = self
-                    .current_probe_keys
-                    .as_ref()
-                    .expect("probe keys were set");
-                let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                let Some(partition) = spill_state.find_partition(target_partition) else {
-                    return Ok(None);
-                };
-                let bucket = &partition.buckets[bucket_idx];
-                let mut found = None;
-                for (idx, entry) in bucket.entries.iter().enumerate() {
-                    if entry.hash == hash
-                        && keys_equal(&entry.key_values, probe_keys, &self.collations)
-                    {
-                        found = Some(idx);
-                        break;
-                    }
-                }
-                found
-            };
-
-            if let Some(idx) = match_idx {
-                self.probe_entry_idx = idx + 1;
-                let spill_state = self.spill_state.as_ref().expect("spill state must exist");
-                let Some(partition) = spill_state.find_partition(target_partition) else {
-                    return Ok(None);
-                };
-                let bucket = &partition.buckets[bucket_idx];
-                return Ok(bucket.entries.get(idx));
-            }
-            Ok(None)
+        if let Some(spill_state) = self.spill_state.as_ref() {
+            let target_partition = spill_state.partitioning.index(hash);
+            self.probe_in_partition(target_partition, hash, probe_keys)
         } else {
-            // Normal mode - search in hash buckets
-            self.record_probe_call(metrics);
-            let bucket_idx = (hash as usize) % self.buckets.len();
-            self.probe_bucket_idx = bucket_idx;
-            let match_idx = {
-                let probe_keys = self
-                    .current_probe_keys
-                    .as_ref()
-                    .expect("probe keys were set");
-                let bucket = &self.buckets[bucket_idx];
-                let mut found = None;
-                for (idx, entry) in bucket.entries.iter().enumerate() {
-                    if entry.hash == hash
-                        && keys_equal(&entry.key_values, probe_keys, &self.collations)
-                    {
-                        found = Some(idx);
-                        break;
-                    }
-                }
-                found
-            };
-
-            if let Some(idx) = match_idx {
-                self.probe_entry_idx = idx + 1;
-                return Ok(self.buckets[bucket_idx].entries.get(idx));
-            }
-            Ok(None)
+            self.probe_in_main(hash, probe_keys)
         }
     }
 
-    /// Get the next matching entry for the current probe keys.
-    pub fn next_match(&mut self) -> Result<Option<&HashEntry>> {
+    fn probe_in_main<V: AsValueRef>(
+        &mut self,
+        hash: u64,
+        probe_keys: &[V],
+    ) -> Result<Option<HashRow<'_>>> {
+        let Some((row, remaining, entry)) = probe_rows(
+            &self.rows,
+            &self.index,
+            hash,
+            probe_keys,
+            &self.collations,
+            &mut self.probe_keys,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.probe_slots = remaining;
+        self.probe_match = Some(entry);
+        Ok(Some(row))
+    }
+
+    /// Get the next matching row for the current probe keys.
+    pub fn next_match(&mut self) -> Result<Option<HashRow<'_>>> {
         turso_assert!(
             self.state == HashTableState::Probing || self.state == HashTableState::GraceProcessing,
             "Cannot get next match in unexpected state",
             { "state": format!("{:?}", self.state) }
         );
 
-        turso_assert!(self.current_probe_keys.is_some(), "probe keys must be set");
-        let Some(probe_keys) = self.current_probe_keys.as_ref() else {
+        if self.probe_slots.is_empty() {
+            self.probe_match = None;
+            return Ok(None);
+        }
+        let hash = self
+            .current_probe_hash
+            .expect("a probe with keys to check has a hash");
+        let (rows, index) = match self.spill_state.as_ref() {
+            Some(spill_state) => {
+                let partition_idx = self.current_spill_partition_idx;
+                turso_assert_eq!(partition_idx, spill_state.partitioning.index(hash));
+                let Some(partition) = spill_state.find_partition(partition_idx) else {
+                    return Ok(None);
+                };
+                (&partition.rows, &partition.index)
+            }
+            None => (&self.rows, &self.index),
+        };
+        let Some((position, row)) = index.find_in(rows, self.probe_slots.clone(), hash, |row| {
+            key_records_equal(
+                row.keys_record(),
+                &self.probe_keys,
+                &self.collations,
+                NullKeys::NeverEqual,
+            )
+        })?
+        else {
+            self.probe_slots = 0..0;
+            self.probe_match = None;
             return Ok(None);
         };
-        let hash = match self.current_probe_hash {
-            Some(h) => h,
-            None => {
-                let h = hash_join_key(probe_keys, &self.collations);
-                self.current_probe_hash = Some(h);
-                h
-            }
-        };
-
-        if let Some(spill_state) = self.spill_state.as_ref() {
-            let partition_idx = self.current_spill_partition_idx;
-
-            turso_assert_eq!(partition_idx, self.partition_index(hash));
-            let Some(partition) = spill_state.find_partition(partition_idx) else {
-                return Ok(None);
-            };
-            if partition.buckets.is_empty() {
-                return Ok(None);
-            }
-
-            let bucket = &partition.buckets[self.probe_bucket_idx];
-            // Continue from where we left off
-            for idx in self.probe_entry_idx..bucket.entries.len() {
-                let entry = &bucket.entries[idx];
-                if entry.hash == hash && keys_equal(&entry.key_values, probe_keys, &self.collations)
-                {
-                    self.probe_entry_idx = idx + 1;
-                    return Ok(Some(entry));
-                }
-            }
-            Ok(None)
-        } else {
-            // non-spilled case, seach in main buckets
-            let bucket = &self.buckets[self.probe_bucket_idx];
-            for idx in self.probe_entry_idx..bucket.entries.len() {
-                let entry = &bucket.entries[idx];
-                if entry.hash == hash && keys_equal(&entry.key_values, probe_keys, &self.collations)
-                {
-                    // update probe entry index for next call
-                    self.probe_entry_idx = idx + 1;
-                    return Ok(Some(entry));
-                }
-            }
-            Ok(None)
-        }
+        self.probe_slots.start = position + 1;
+        self.probe_match = Some(index.slots[position].entry as usize);
+        Ok(Some(row))
     }
 
     /// Mark the current matched entry as "matched" for outer join tracking.
@@ -2069,36 +2494,30 @@ impl HashTable {
         if !self.track_matched {
             return;
         }
-        let entry_idx = self
-            .probe_entry_idx
-            .checked_sub(1)
+        let entry = self
+            .probe_match
             .expect("mark_current_matched called without prior probe match");
-        let bucket_idx = self.probe_bucket_idx;
         if let Some(spill_state) = &mut self.spill_state {
             let partition_idx = self.current_spill_partition_idx;
             let partition = spill_state
                 .find_partition_mut(partition_idx)
                 .expect("spilled partition missing during mark_current_matched");
-            partition.matched_bits[bucket_idx][entry_idx] = true;
+            partition.matched.set(entry);
         } else {
-            self.matched_bits[bucket_idx][entry_idx] = true;
+            self.matched.set(entry);
         }
     }
 
-    /// Reset all matched_bits to false. Called at the start of each outer-loop
+    /// Reset all matched bits to false. Called at the start of each outer-loop
     /// iteration so that marks from a previous iteration don't suppress NULL-fill
     /// rows in the current one.
     pub fn reset_matched_bits(&mut self) {
         if let Some(spill_state) = self.spill_state.as_mut() {
             for partition in &mut spill_state.partitions {
-                for bits in &mut partition.matched_bits {
-                    bits.fill(false);
-                }
+                partition.matched.clear();
             }
         }
-        for bits in &mut self.matched_bits {
-            bits.fill(false);
-        }
+        self.matched.clear();
     }
 
     /// Start a new probe pass over the same build side. The build is done once,
@@ -2120,10 +2539,7 @@ impl HashTable {
         self.evict_all_loaded_partitions();
         self.probe_spill_state = None;
         self.grace_state = None;
-        self.current_probe_keys = None;
-        self.current_probe_hash = None;
-        self.probe_bucket_idx = 0;
-        self.probe_entry_idx = 0;
+        self.reset_probe_cursor();
         self.current_spill_partition_idx = 0;
         self.reset_matched_bits();
         self.begin_unmatched_scan();
@@ -2132,7 +2548,6 @@ impl HashTable {
 
     /// Reset the unmatched scan state to the beginning.
     pub fn begin_unmatched_scan(&mut self) {
-        self.unmatched_scan_bucket = 0;
         self.unmatched_scan_entry = 0;
         self.unmatched_scan_partition = 0;
     }
@@ -2140,7 +2555,7 @@ impl HashTable {
     /// Advance to the next unmatched entry in the hash table.
     /// Returns the entry if found, or None when the scan is complete
     /// (or a spilled partition needs loading).
-    pub fn next_unmatched(&mut self) -> Option<&HashEntry> {
+    pub fn next_unmatched(&mut self) -> Option<HashRow<'_>> {
         let has_spill_state = self.spill_state.is_some();
         let in_grace = self.grace_state.is_some();
         let has_pending_grace = !in_grace && self.has_grace_partitions();
@@ -2158,29 +2573,24 @@ impl HashTable {
             }
             return self.next_unmatched_spilled();
         }
-        self.next_unmatched_main_buckets()
+        self.next_unmatched_main_entries()
     }
 
-    fn next_unmatched_main_buckets(&mut self) -> Option<&HashEntry> {
-        while self.unmatched_scan_bucket < self.buckets.len() {
-            let bucket = &self.buckets[self.unmatched_scan_bucket];
-            let matched = &self.matched_bits[self.unmatched_scan_bucket];
-            while self.unmatched_scan_entry < bucket.entries.len() {
-                let idx = self.unmatched_scan_entry;
-                self.unmatched_scan_entry += 1;
-                if !matched[idx] {
-                    return Some(&bucket.entries[idx]);
-                }
-            }
-            self.unmatched_scan_bucket += 1;
-            self.unmatched_scan_entry = 0;
-        }
-        None
+    fn next_unmatched_main_entries(&mut self) -> Option<HashRow<'_>> {
+        let Some(position) = self
+            .matched
+            .first_unmatched(self.rows.len(), self.unmatched_scan_entry)
+        else {
+            self.unmatched_scan_entry = self.rows.len();
+            return None;
+        };
+        self.unmatched_scan_entry = position + 1;
+        Some(self.rows.row(position))
     }
 
     /// Advance to the next unmatched entry across spilled partitions.
     /// Returns None when a partition needs loading (caller must load and retry).
-    fn next_unmatched_spilled(&mut self) -> Option<&HashEntry> {
+    fn next_unmatched_spilled(&mut self) -> Option<HashRow<'_>> {
         let spill_state = self.spill_state.as_ref()?;
         while self.unmatched_scan_partition < spill_state.partitions.len() {
             let partition = &spill_state.partitions[self.unmatched_scan_partition];
@@ -2189,21 +2599,14 @@ impl HashTable {
                 // Return None to signal we need I/O; caller will re-enter.
                 return None;
             }
-            while self.unmatched_scan_bucket < partition.buckets.len() {
-                let bucket = &partition.buckets[self.unmatched_scan_bucket];
-                let matched = &partition.matched_bits[self.unmatched_scan_bucket];
-                while self.unmatched_scan_entry < bucket.entries.len() {
-                    let idx = self.unmatched_scan_entry;
-                    self.unmatched_scan_entry += 1;
-                    if !matched[idx] {
-                        return Some(&bucket.entries[idx]);
-                    }
-                }
-                self.unmatched_scan_bucket += 1;
-                self.unmatched_scan_entry = 0;
+            if let Some(position) = partition
+                .matched
+                .first_unmatched(partition.rows.len(), self.unmatched_scan_entry)
+            {
+                self.unmatched_scan_entry = position + 1;
+                return Some(partition.rows.row(position));
             }
             self.unmatched_scan_partition += 1;
-            self.unmatched_scan_bucket = 0;
             self.unmatched_scan_entry = 0;
         }
         None
@@ -2211,13 +2614,12 @@ impl HashTable {
 
     /// Scan unmatched rows from partitions that stayed resident in memory after spilling.
     /// These partitions have no disk chunks, so grace never revisits them.
-    fn next_unmatched_spilled_in_memory_only(&mut self) -> Option<&HashEntry> {
+    fn next_unmatched_spilled_in_memory_only(&mut self) -> Option<HashRow<'_>> {
         let spill_state = self.spill_state.as_ref()?;
         while self.unmatched_scan_partition < spill_state.partitions.len() {
             let partition = &spill_state.partitions[self.unmatched_scan_partition];
             if !partition.chunks.is_empty() {
                 self.unmatched_scan_partition += 1;
-                self.unmatched_scan_bucket = 0;
                 self.unmatched_scan_entry = 0;
                 continue;
             }
@@ -2228,22 +2630,15 @@ impl HashTable {
                 { "partition_idx": partition.partition_idx }
             );
 
-            while self.unmatched_scan_bucket < partition.buckets.len() {
-                let bucket = &partition.buckets[self.unmatched_scan_bucket];
-                let matched = &partition.matched_bits[self.unmatched_scan_bucket];
-                while self.unmatched_scan_entry < bucket.entries.len() {
-                    let idx = self.unmatched_scan_entry;
-                    self.unmatched_scan_entry += 1;
-                    if !matched[idx] {
-                        return Some(&bucket.entries[idx]);
-                    }
-                }
-                self.unmatched_scan_bucket += 1;
-                self.unmatched_scan_entry = 0;
+            if let Some(position) = partition
+                .matched
+                .first_unmatched(partition.rows.len(), self.unmatched_scan_entry)
+            {
+                self.unmatched_scan_entry = position + 1;
+                return Some(partition.rows.row(position));
             }
 
             self.unmatched_scan_partition += 1;
-            self.unmatched_scan_bucket = 0;
             self.unmatched_scan_entry = 0;
         }
         None
@@ -2252,7 +2647,7 @@ impl HashTable {
     /// Scan unmatched entries only for the active grace partition.
     /// Grace unmatched emission happens partition-by-partition before eviction, so
     /// scanning any other loaded partition can duplicate or suppress rows.
-    fn next_unmatched_current_grace_partition(&mut self) -> Option<&HashEntry> {
+    fn next_unmatched_current_grace_partition(&mut self) -> Option<HashRow<'_>> {
         let partition_idx = self.grace_state.as_ref()?.current_partition_idx()?;
         let spill_state = self.spill_state.as_ref()?;
         let partition = spill_state
@@ -2263,20 +2658,15 @@ impl HashTable {
             return None;
         }
 
-        while self.unmatched_scan_bucket < partition.buckets.len() {
-            let bucket = &partition.buckets[self.unmatched_scan_bucket];
-            let matched = &partition.matched_bits[self.unmatched_scan_bucket];
-            while self.unmatched_scan_entry < bucket.entries.len() {
-                let idx = self.unmatched_scan_entry;
-                self.unmatched_scan_entry += 1;
-                if !matched[idx] {
-                    return Some(&bucket.entries[idx]);
-                }
-            }
-            self.unmatched_scan_bucket += 1;
-            self.unmatched_scan_entry = 0;
-        }
-        None
+        let Some(position) = partition
+            .matched
+            .first_unmatched(partition.rows.len(), self.unmatched_scan_entry)
+        else {
+            self.unmatched_scan_entry = partition.rows.len();
+            return None;
+        };
+        self.unmatched_scan_entry = position + 1;
+        Some(partition.rows.row(position))
     }
 
     /// Get the current partition index for unmatched scan (for spilled partition loading).
@@ -2352,10 +2742,11 @@ impl HashTable {
                             let is_first_load = matches!(spilled.state, PartitionState::OnDisk)
                                 && spilled.current_chunk_idx == 0;
                             if is_first_load {
-                                let total_entries = spilled.total_num_entries();
-                                let bucket_count = total_entries.next_power_of_two().max(64);
-                                spilled.buckets =
-                                    (0..bucket_count).map(|_| HashBucket::new()).try_collect()?;
+                                spilled.rows = RowArena::with_capacity_hint(
+                                    spilled.total_num_entries(),
+                                    spilled.total_size_bytes(),
+                                )?;
+                                spilled.index = BucketIndex::default();
                                 spilled.parsed_entries = 0;
                                 spilled.partial_entry.clear();
                             }
@@ -2422,7 +2813,7 @@ impl HashTable {
         }
     }
 
-    /// Parse entries from the current chunk buffer into buckets for a partition.
+    /// Parse entries from the current chunk buffer into the entries of a partition.
     fn parse_partition_chunk(
         &mut self,
         partition_idx: usize,
@@ -2439,19 +2830,19 @@ impl HashTable {
                 metrics.load_bytes_read = metrics.load_bytes_read.saturating_add(data_len as u64);
             }
 
-            // The read of this chunk is complete, so no completion writes to
-            // the read buffer before the next read. The chunk is parsed where
-            // it is, without a copy, and the empty buffer goes back at the end.
-            let mut chunk = std::mem::replace(&mut *partition.read_buffer.write(), vec![]);
+            // No completion writes to `read_buffer` after `ReadComplete`, so take it directly.
+            let chunk = partition.read_buffer.write().take();
+            let chunk_bytes = chunk
+                .as_ref()
+                .map_or(&[][..], |buf| &buf.as_slice()[..data_len]);
             let combined;
             let parse_buf: &[u8] = if partition.partial_entry.is_empty() {
-                &chunk[..data_len]
+                chunk_bytes
             } else {
-                let data = &chunk[..data_len];
                 let mut buf =
-                    Vec::try_with_capacity_ext(partition.partial_entry.len() + data.len())?;
+                    Vec::try_with_capacity_ext(partition.partial_entry.len() + chunk_bytes.len())?;
                 buf.extend_from_slice(&partition.partial_entry);
-                buf.extend_from_slice(data);
+                buf.extend_from_slice(chunk_bytes);
                 combined = buf;
                 &combined
             };
@@ -2463,6 +2854,9 @@ impl HashTable {
             let mut offset = 0;
             while offset < parse_buf.len() {
                 let Some((entry_len, varint_size)) = read_varint_partial(&parse_buf[offset..])?
+                    .filter(|&(entry_len, varint_size)| {
+                        offset + varint_size + entry_len as usize <= parse_buf.len()
+                    })
                 else {
                     partition
                         .partial_entry
@@ -2473,32 +2867,13 @@ impl HashTable {
                     break;
                 };
 
-                let total_needed = varint_size + entry_len as usize;
-                if offset + total_needed > parse_buf.len() {
-                    partition
-                        .partial_entry
-                        .try_reserve(parse_buf.len() - offset)?;
-                    partition
-                        .partial_entry
-                        .extend_from_slice(&parse_buf[offset..]);
-                    break;
-                }
-
                 let start = offset + varint_size;
                 let end = start + entry_len as usize;
-                let (entry, consumed) = HashEntry::deserialize(&parse_buf[start..end])?;
-                turso_assert!(
-                    consumed == entry_len as usize,
-                    "expected to consume entire entry"
-                );
-
-                let bucket_idx = (entry.hash as usize) % partition.buckets.len();
-                partition.buckets[bucket_idx].insert(entry)?;
+                partition.rows.push_bytes(&parse_buf[start..end])?;
                 partition.parsed_entries += 1;
-                offset += total_needed;
+                offset = end;
             }
-            chunk.clear();
-            *partition.read_buffer.write() = chunk;
+            drop(chunk);
 
             partition.current_chunk_idx += 1;
 
@@ -2506,29 +2881,23 @@ impl HashTable {
                 (true, 0)
             } else {
                 if unlikely(!partition.partial_entry.is_empty()) {
-                    return Err(LimboError::Corrupt("HashEntry: truncated entry".into()));
+                    return Err(LimboError::Corrupt("hash table row: truncated".into()));
                 }
                 let total_num_entries = partition.total_num_entries();
                 turso_assert!(
                     partition.parsed_entries == total_num_entries,
                     "parsed entry count mismatch"
                 );
-                if self.track_matched && partition.matched_bits.is_empty() {
-                    // Only initialize matched_bits on the first load. On subsequent
+                partition.index = BucketIndex::build(&partition.rows)?;
+                if self.track_matched && partition.matched.is_empty() {
+                    // Only initialize the matched bits on the first load. On subsequent
                     // reloads (after eviction), the existing bits are preserved so that
                     // probe marks set during earlier passes are not lost.
-                    partition.matched_bits = partition
-                        .buckets
-                        .iter()
-                        .map(|b| vec![false; b.entries.len()])
-                        .try_collect()?;
+                    partition.matched = MatchedBits::new(partition.rows.len())?;
                 }
                 partition.state = PartitionState::Loaded;
                 // `record_partition_resident` is the only place that sets `resident_mem`.
-                let resident_mem = Self::partition_bucket_mem(&partition.buckets);
-                // Release staging buffer to free memory now that buckets are built.
-                partition.buffer_len.store(0, atomic::Ordering::SeqCst);
-                partition.read_buffer.write().clear();
+                let resident_mem = partition.rows.mem_used() + partition.index.mem_used();
                 (false, resident_mem)
             }
         };
@@ -2540,64 +2909,68 @@ impl HashTable {
         }
     }
 
-    /// Probe a specific partition with the given keys. The partition must be loaded first via `load_spilled_partition`.
-    /// VDBE *must* call load_spilled_partition(partition_idx) and get IOResult::Done before calling probe.
-    /// Returns None immediately if any probe key is NULL since NULL != NULL in SQL.
-    pub fn probe_partition(
+    /// Probe a loaded partition using a precomputed hash from [Self::hash_keys].
+    pub fn probe_partition_with_hash<V: AsValueRef>(
         &mut self,
         partition_idx: usize,
-        probe_keys: &[Value],
+        hash: u64,
+        probe_keys: &[V],
         metrics: Option<&mut HashJoinMetrics>,
-    ) -> Result<Option<&HashEntry>> {
-        // Skip probing if any key is NULL - NULL can never match anything in SQL
-        if has_null_key(probe_keys) {
-            self.current_probe_keys = Some(probe_keys.iter().cloned().try_collect()?);
-            self.current_probe_hash = None;
+    ) -> Result<Option<HashRow<'_>>> {
+        self.reset_probe_cursor();
+
+        if unlikely(has_null_key(probe_keys)) {
             return Ok(None);
         }
 
-        let hash = hash_join_key(probe_keys, &self.collations);
-
-        // Store probe keys for subsequent next_match calls
-        self.current_probe_keys = Some(probe_keys.iter().cloned().try_collect()?);
         self.current_probe_hash = Some(hash);
-
         self.record_probe_call(metrics);
-        self.touch_partition_lru(partition_idx);
-        let Some(spill_state) = self.spill_state.as_ref() else {
-            return Ok(None);
-        };
-        let Some(partition) = spill_state.find_partition(partition_idx) else {
-            return Ok(None);
-        };
-
-        if !partition.is_loaded() || partition.buckets.is_empty() {
-            return Ok(None);
-        }
-
-        let bucket_idx = (hash as usize) % partition.buckets.len();
-        let bucket = &partition.buckets[bucket_idx];
-
-        self.probe_bucket_idx = bucket_idx;
-        self.current_spill_partition_idx = partition_idx;
-
-        for (idx, entry) in bucket.entries.iter().enumerate() {
-            if entry.hash == hash && keys_equal(&entry.key_values, probe_keys, &self.collations) {
-                self.probe_entry_idx = idx + 1;
-                return Ok(Some(entry));
-            }
-        }
-        Ok(None)
+        self.probe_in_partition(partition_idx, hash, probe_keys)
     }
 
-    /// Get the partition index for a given probe key hash.
-    pub fn partition_for_keys(&self, probe_keys: &[Value]) -> Result<usize> {
-        turso_assert!(
-            self.spill_state.is_some(),
-            "partition_for_keys requires spill state"
-        );
-        let hash = hash_join_key(probe_keys, &self.collations);
-        Ok(self.partition_index(hash))
+    fn probe_in_partition<V: AsValueRef>(
+        &mut self,
+        partition_idx: usize,
+        hash: u64,
+        probe_keys: &[V],
+    ) -> Result<Option<HashRow<'_>>> {
+        self.touch_partition_lru(partition_idx);
+        let Some(partition) = self
+            .spill_state
+            .as_ref()
+            .and_then(|s| s.find_partition(partition_idx))
+            .filter(|p| p.is_loaded())
+        else {
+            return Ok(None);
+        };
+        let Some((row, remaining, entry)) = probe_rows(
+            &partition.rows,
+            &partition.index,
+            hash,
+            probe_keys,
+            &self.collations,
+            &mut self.probe_keys,
+        )?
+        else {
+            return Ok(None);
+        };
+        self.probe_slots = remaining;
+        self.current_spill_partition_idx = partition_idx;
+        self.probe_match = Some(entry);
+        Ok(Some(row))
+    }
+
+    #[inline(always)]
+    fn reset_probe_cursor(&mut self) {
+        self.probe_slots = 0..0;
+        self.probe_match = None;
+        self.current_probe_hash = None;
+    }
+
+    /// Computes the hash of `keys` under this table's collations.
+    #[inline]
+    pub fn hash_keys<V: AsValueRef>(&self, keys: &[V]) -> u64 {
+        hash_join_key(keys, &self.collations)
     }
 
     /// Returns true if the hash table has spilled to disk.
@@ -2605,15 +2978,13 @@ impl HashTable {
         self.spill_state.is_some()
     }
 
-    /// Approximate memory used by a partition's buckets.
-    fn partition_bucket_mem(buckets: &[HashBucket]) -> usize {
-        buckets.iter().map(|b| b.size_bytes()).sum()
-    }
-
     /// Touch a resident spilled partition for LRU ordering without changing its
     /// accounted memory.
     fn touch_partition_lru(&self, partition_idx: usize) {
         let mut lru = self.loaded_partitions_lru.borrow_mut();
+        if lru.back() == Some(&partition_idx) {
+            return;
+        }
         if let Some(pos) = lru.iter().position(|p| *p == partition_idx) {
             lru.remove(pos);
         }
@@ -2684,12 +3055,11 @@ impl HashTable {
         None
     }
 
-    /// Buffer a probe row whose target build partition is on disk.
-    /// Called from op_hash_probe when `probe_rowid_reg` is Some and the
-    /// partition is OnDisk.
-    pub fn buffer_probe_row(
+    /// Buffer a probe row using a precomputed key hash from [Self::hash_keys].
+    pub(crate) fn buffer_probe_row<V: AsValueRef>(
         &mut self,
-        key_values: Vec<Value>,
+        hash: u64,
+        key_values: &[V],
         probe_rowid: i64,
         metrics: Option<&mut HashJoinMetrics>,
     ) -> IOResultOr<()> {
@@ -2702,32 +3072,28 @@ impl HashTable {
         // Lazily initialize probe spill state on first call
         if self.probe_spill_state.is_none() {
             self.probe_spill_state = Some(ProbeSpillState {
-                spill: SpillState::new(&self.io, self.temp_store, partitioning)?,
-                mem_used: 0,
+                spill: SpillState::new(&self.io, self.temp_store, partitioning, BufferIndex::None)?,
                 mem_budget: self.mem_budget / 2,
             });
         }
 
-        let hash = hash_join_key(&key_values, &self.collations);
         let partition_idx = partitioning.index(hash);
-
-        let entry = HashEntry::new(hash, key_values, probe_rowid);
-        let entry_size = entry.size_bytes();
+        let row = NewRow::new(hash, probe_rowid, key_values, &[] as &[ValueRef])?;
 
         let probe_state = self
             .probe_spill_state
             .as_mut()
             .expect("probe spill state just initialized");
 
-        probe_state.spill.partition_buffers[partition_idx].insert(entry)?;
-        probe_state.mem_used += entry_size;
+        probe_state.spill.push_to_buffer(partition_idx, &row)?;
 
         if let Some(metrics) = metrics {
             metrics.grace_probe_rows_buffered = metrics.grace_probe_rows_buffered.saturating_add(1);
         }
 
-        // If probe buffers exceed budget, spill the largest one
-        if probe_state.mem_used > probe_state.mem_budget {
+        // If probe buffers exceed budget, spill the largest one that holds
+        // `SpillState::min_spill_bytes`.
+        if probe_state.spill.buffers_mem > probe_state.mem_budget {
             if let Some(c) = self.spill_largest_probe_partition(None)? {
                 if !c.finished() {
                     return Ok(IOResult::IO(IOCompletions(c)));
@@ -2748,13 +3114,14 @@ impl HashTable {
             .as_ref()
             .expect("probe spill state must exist");
 
+        let min_bytes = probe_state.spill.min_spill_bytes(probe_state.mem_budget);
         let largest_idx = probe_state
             .spill
             .partition_buffers
             .iter()
             .enumerate()
-            .filter(|(_, p)| !p.is_empty())
-            .max_by_key(|(_, p)| p.mem_used)
+            .filter(|(_, p)| p.holds_at_least(min_bytes))
+            .max_by_key(|(_, p)| p.mem_used())
             .map(|(idx, _)| idx);
 
         let Some(partition_idx) = largest_idx else {
@@ -2774,24 +3141,22 @@ impl HashTable {
             .probe_spill_state
             .as_mut()
             .expect("probe spill state must exist");
-        let Some((completion, mem_freed)) =
-            probe_state.spill.spill(&[partition_idx], |partition| {
-                if let Some(metrics) = metrics.as_deref_mut() {
-                    let chunk_size = partition
-                        .chunks
-                        .last()
-                        .expect("chunk was just added")
-                        .size_bytes;
-                    metrics.probe_spill_bytes_written = metrics
-                        .probe_spill_bytes_written
-                        .saturating_add(chunk_size as u64);
-                    metrics.probe_spill_chunks = metrics.probe_spill_chunks.saturating_add(1);
-                }
-            })?
+        let Some((completion, _)) = probe_state.spill.spill(&[partition_idx], |partition| {
+            if let Some(metrics) = metrics.as_deref_mut() {
+                let chunk_size = partition
+                    .chunks
+                    .last()
+                    .expect("chunk was just added")
+                    .size_bytes;
+                metrics.probe_spill_bytes_written = metrics
+                    .probe_spill_bytes_written
+                    .saturating_add(chunk_size as u64);
+                metrics.probe_spill_chunks = metrics.probe_spill_chunks.saturating_add(1);
+            }
+        })?
         else {
             return Ok(None);
         };
-        probe_state.mem_used -= mem_freed;
         Ok(Some(completion))
     }
 
@@ -2862,8 +3227,8 @@ impl HashTable {
         }
 
         self.grace_state = Some(GraceState {
-            probe_entries: vec![],
-            probe_entry_cursor: 0,
+            probe_rows: RowArena::default(),
+            probe_row_cursor: 0,
             partitions_to_process,
             partition_list_idx: 0,
             load_state: GracePartitionLoadState::NeedBuildLoad,
@@ -2900,8 +3265,8 @@ impl HashTable {
                     );
 
                     let grace = self.grace_state.as_mut().expect("grace state");
-                    grace.probe_entries.clear();
-                    grace.probe_entry_cursor = 0;
+                    grace.probe_rows.clear();
+                    grace.probe_row_cursor = 0;
                     grace.load_state = GracePartitionLoadState::NeedProbeLoad;
                 }
                 GracePartitionLoadState::NeedProbeLoad => {
@@ -2920,23 +3285,18 @@ impl HashTable {
         }
     }
 
-    /// Advance to next probe entry. Returns keys+rowid or None when exhausted.
-    pub fn grace_next_probe_entry(&mut self) -> IOResultOr<Option<GraceProbeEntry>> {
-        loop {
-            let grace = self.grace_state.as_ref().expect("grace state must exist");
-            if grace.probe_entry_cursor < grace.probe_entries.len() {
-                let entry = &grace.probe_entries[grace.probe_entry_cursor];
-                let result = GraceProbeEntry {
-                    key_values: entry.key_values.clone(),
-                    probe_rowid: entry.rowid,
-                };
-                let grace = self.grace_state.as_mut().expect("grace state");
-                grace.probe_entry_cursor += 1;
-                return Ok(IOResult::Done(Some(result)));
+    /// Advance to the next probe row, with the probe keys and the probe rowid, or
+    /// None when exhausted.
+    pub fn grace_next_probe_entry(&mut self) -> IOResultOr<Option<HashRow<'_>>> {
+        let position = loop {
+            let grace = self.grace_state.as_mut().expect("grace state must exist");
+            if grace.probe_row_cursor < grace.probe_rows.len() {
+                let position = grace.probe_row_cursor;
+                grace.probe_row_cursor += 1;
+                break position;
             }
 
-            // Current probe entries exhausted, try loading more
-            let grace = self.grace_state.as_ref().expect("grace state");
+            // Current probe rows exhausted, try loading more
             let partition_idx = match grace.current_partition_idx() {
                 Some(idx) => idx,
                 None => return Ok(IOResult::Done(None)),
@@ -2946,7 +3306,9 @@ impl HashTable {
                 IOResult::Done(false) => return Ok(IOResult::Done(None)),
                 IOResult::IO(io) => return Ok(IOResult::IO(io)),
             }
-        }
+        };
+        let grace = self.grace_state.as_ref().expect("grace state must exist");
+        Ok(IOResult::Done(Some(grace.probe_rows.row(position))))
     }
 
     /// Try to load the next probe chunk for the given partition.
@@ -2978,8 +3340,8 @@ impl HashTable {
         self.evict_all_loaded_partitions();
         let grace = self.grace_state.as_mut().expect("grace state must exist");
         grace.partition_list_idx += 1;
-        grace.probe_entries.clear();
-        grace.probe_entry_cursor = 0;
+        grace.probe_rows.clear();
+        grace.probe_row_cursor = 0;
         grace.load_state = GracePartitionLoadState::NeedBuildLoad;
         grace.partition_list_idx < grace.partitions_to_process.len()
     }
@@ -2997,24 +3359,26 @@ impl HashTable {
         self.loaded_partitions_lru.borrow_mut().clear();
     }
 
-    /// Load probe entries for a given partition into grace_state.probe_entries.
+    /// Load probe rows for a given partition into grace_state.probe_rows.
     /// Loads from in-memory buffers or from the first spill chunk.
     fn grace_load_probe_entries(&mut self, partition_idx: usize) -> IOResultOr<()> {
         {
             let grace = self.grace_state.as_mut().expect("grace state");
-            grace.probe_entries.clear();
-            grace.probe_entry_cursor = 0;
+            grace.probe_rows.clear();
+            grace.probe_row_cursor = 0;
         }
 
         let Some(probe_state) = self.probe_spill_state.as_ref() else {
             return Ok(IOResult::Done(()));
         };
 
-        // First: check if there are in-memory entries for this partition
+        // First: check if there are in-memory rows for this partition
         let buffer = &probe_state.spill.partition_buffers[partition_idx];
         if !buffer.is_empty() {
             let grace = self.grace_state.as_mut().expect("grace state");
-            grace.probe_entries.clone_from(&buffer.entries);
+            for position in 0..buffer.len() {
+                grace.probe_rows.push_stored(buffer.row_bytes(position))?;
+            }
             return Ok(IOResult::Done(()));
         }
 
@@ -3030,7 +3394,7 @@ impl HashTable {
             .map(|result| result.map(|_| ()))
     }
 
-    /// Load the next probe spill chunk into grace_state.probe_entries.
+    /// Load the next probe spill chunk into `grace_state.probe_rows`.
     fn grace_load_next_probe_chunk(&mut self, partition_idx: usize) -> IOResultOr<bool> {
         loop {
             let action = {
@@ -3083,7 +3447,7 @@ impl HashTable {
     }
 
     fn parse_grace_probe_chunk(&mut self, partition_idx: usize) -> Result<bool> {
-        let entries = {
+        let rows = {
             let probe_state = self.probe_spill_state.as_mut().expect("probe spill state");
             let partition = probe_state
                 .spill
@@ -3095,9 +3459,11 @@ impl HashTable {
             let expected_entries = chunk.num_entries;
             let data_len = partition.buffer_len();
 
-            let data_guard = partition.read_buffer.read();
-            let data = &data_guard[..data_len];
-            let mut entries = Vec::try_with_capacity_ext(expected_entries)?;
+            let chunk_buf = partition.read_buffer.write().take();
+            let data = chunk_buf
+                .as_ref()
+                .map_or(&[][..], |buf| &buf.as_slice()[..data_len]);
+            let mut rows = RowArena::with_capacity_hint(expected_entries, data_len)?;
             let mut offset = 0;
             while offset < data_len {
                 let Some((entry_len, varint_size)) = read_varint_partial(&data[offset..])? else {
@@ -3113,30 +3479,28 @@ impl HashTable {
                 }
                 let start = offset + varint_size;
                 let end = start + entry_len as usize;
-                let (entry, _consumed) = HashEntry::deserialize(&data[start..end])?;
-                entries.try_push(entry)?;
+                rows.push_bytes(&data[start..end])?;
                 offset += total_needed;
             }
-            drop(data_guard);
+            drop(chunk_buf);
 
-            if unlikely(entries.len() != expected_entries) {
+            if unlikely(rows.len() != expected_entries) {
                 return Err(LimboError::InternalError(format!(
                     "grace probe spill chunk entry count mismatch: expected {expected_entries}, got {}",
-                    entries.len()
+                    rows.len()
                 )));
             }
 
             partition.buffer_len.store(0, atomic::Ordering::Release);
-            partition.read_buffer.write().clear();
             partition.io_state.set(SpillIOState::None);
             partition.current_chunk_idx += 1;
-            entries
+            rows
         };
 
         let grace = self.grace_state.as_mut().expect("grace state");
-        grace.probe_entries = entries;
-        grace.probe_entry_cursor = 0;
-        Ok(!grace.probe_entries.is_empty())
+        grace.probe_rows = rows;
+        grace.probe_row_cursor = 0;
+        Ok(!grace.probe_rows.is_empty())
     }
 
     /// Returns true if grace processing has any spilled partitions to process.
@@ -3147,13 +3511,237 @@ impl HashTable {
     /// Close the hash table and free resources.
     pub fn close(&mut self) {
         self.state = HashTableState::Closed;
-        self.buckets.clear();
+        self.rows = RowArena::default();
+        self.index = BucketIndex::default();
+        self.distinct_index = DistinctIndex::default();
         self.num_entries = 0;
         self.mem_used = 0;
         self.loaded_partitions_lru.borrow_mut().clear();
         let _ = self.spill_state.take();
         self.probe_spill_state = None;
         self.grace_state = None;
+    }
+}
+
+#[inline]
+fn probe_rows<'a, V: AsValueRef>(
+    rows: &'a RowArena,
+    index: &BucketIndex,
+    hash: u64,
+    probe_keys: &[V],
+    collations: &[CollationSeq],
+    probe_keys_buf: &mut Vec<u8>,
+) -> Result<Option<(HashRow<'a>, Range<usize>, usize)>> {
+    let slots = index.bucket(hash);
+    if slots.is_empty() {
+        return Ok(None);
+    }
+    let slots_end = slots.end;
+    let Some((position, row)) = index.find_in(rows, slots, hash, |row| {
+        key_record_equals_values(
+            row.keys_record(),
+            probe_keys,
+            collations,
+            NullKeys::NeverEqual,
+        )
+    })?
+    else {
+        return Ok(None);
+    };
+    // `next_match` skips slots whose tag differs from the probe tag without
+    // reading their rows, so start the remaining range at the next slot with
+    // the same tag. Encode the probe keys for `next_match` only when such a
+    // slot exists: most keys are unique, and the encode would be wasted.
+    let tag = BucketSlot::tag(hash);
+    let next_same_tag = index.slots[position + 1..slots_end]
+        .iter()
+        .position(|slot| slot.hash_tag == tag);
+    let remaining = match next_same_tag {
+        Some(offset) => {
+            build_record(probe_keys_buf, probe_keys)?;
+            (position + 1 + offset)..slots_end
+        }
+        None => slots_end..slots_end,
+    };
+    let entry = index.slots[position].entry as usize;
+    Ok(Some((row, remaining, entry)))
+}
+
+/// Makes `record` the record of `values`. `record` keeps its allocation for the
+/// next record.
+fn build_record<V: AsValueRef>(record: &mut Vec<u8>, values: &[V]) -> Result<()> {
+    record.clear();
+    append_record(values, record_size(values)?, record)
+}
+
+/// The header length of a record of 1 value whose serial type is 1 byte: one
+/// byte for the header length and one byte for the serial type.
+const SHORT_SINGLE_KEY_HEADER_LEN: usize = 2;
+
+/// Whether a stored SQLite key record holds keys equal to borrowed `probe`
+/// values under `collations`, without encoding `probe` into a heap record.
+#[inline(always)]
+fn key_record_equals_values<V: AsValueRef>(
+    stored: &[u8],
+    probe: &[V],
+    collations: &[CollationSeq],
+    nulls: NullKeys,
+) -> Result<bool> {
+    turso_assert_eq!(probe.len(), collations.len());
+    if probe.len() == 1
+        && stored.len() >= SHORT_SINGLE_KEY_HEADER_LEN
+        && usize::from(stored[0]) == SHORT_SINGLE_KEY_HEADER_LEN
+    {
+        let probe_val = probe[0].as_value_ref();
+        let collation = &collations[0];
+        if matches!(collation, CollationSeq::Text(_)) {
+            match probe_val {
+                ValueRef::Numeric(Numeric::Integer(p)) => {
+                    let value_bytes = &stored[SHORT_SINGLE_KEY_HEADER_LEN..];
+                    if let Some((s, len)) = try_read_integer(value_bytes, stored[1]) {
+                        if len == value_bytes.len() {
+                            return Ok(s == p);
+                        }
+                    }
+                }
+                ValueRef::Text(probe_text) => {
+                    if let Some(ShortSingleKey::Text(payload)) = decode_short_single_key(stored) {
+                        if *collation == CollationSeq::BINARY {
+                            return Ok(payload == probe_text.as_str().as_bytes());
+                        }
+                        let stored_text = TextRef::new(read_text(payload)?, TextSubtype::Text);
+                        return Ok(collation.values_equal(ValueRef::Text(stored_text), probe_val));
+                    }
+                }
+                ValueRef::Blob(probe_blob) => {
+                    if let Some(ShortSingleKey::Blob(payload)) = decode_short_single_key(stored) {
+                        return Ok(payload == probe_blob);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    key_record_equals_values_slow(stored, probe, collations, nulls)
+}
+
+#[inline(never)]
+fn key_record_equals_values_slow<V: AsValueRef>(
+    stored: &[u8],
+    probe: &[V],
+    collations: &[CollationSeq],
+    nulls: NullKeys,
+) -> Result<bool> {
+    let mut iter = ValueIterator::new(stored)?;
+    for (probe_val, collation) in probe.iter().zip(collations) {
+        let Some(stored_val) = iter.next() else {
+            return Ok(false);
+        };
+        if !nulls.values_equal(stored_val?, probe_val.as_value_ref(), collation) {
+            return Ok(false);
+        }
+    }
+    Ok(iter.next().is_none())
+}
+
+/// Whether two key records hold equal keys. Equal bytes are equal keys: a join
+/// never compares probe keys with a NULL, because a probe with a NULL key stops
+/// before it compares. Keys with different bytes can still be equal, such as 1
+/// and 1.0, or text under NOCASE, so those fall through to decoded comparison.
+#[inline]
+fn key_records_equal(
+    stored: &[u8],
+    probe: &[u8],
+    collations: &[CollationSeq],
+    nulls: NullKeys,
+) -> Result<bool> {
+    if stored == probe {
+        return Ok(true);
+    }
+    if collations.len() == 1 && matches!(collations[0], CollationSeq::Text(_)) {
+        if let (
+            Some(ShortSingleKey::Text(stored_payload)),
+            Some(ShortSingleKey::Text(probe_payload)),
+        ) = (
+            decode_short_single_key(stored),
+            decode_short_single_key(probe),
+        ) {
+            let stored_text = TextRef::new(read_text(stored_payload)?, TextSubtype::Text);
+            let probe_text = TextRef::new(read_text(probe_payload)?, TextSubtype::Text);
+            return Ok(
+                collations[0].values_equal(ValueRef::Text(stored_text), ValueRef::Text(probe_text))
+            );
+        }
+    }
+    key_records_equal_slow(stored, probe, collations, nulls)
+}
+
+enum ShortSingleKey<'a> {
+    Text(&'a [u8]),
+    Blob(&'a [u8]),
+}
+
+/// Decodes a 1-column TEXT or BLOB record whose serial type fits in one varint
+/// byte (`12..=0x7f`, payload `<= 57` bytes).
+#[inline(always)]
+fn decode_short_single_key(record: &[u8]) -> Option<ShortSingleKey<'_>> {
+    if record.len() < SHORT_SINGLE_KEY_HEADER_LEN
+        || usize::from(record[0]) != SHORT_SINGLE_KEY_HEADER_LEN
+    {
+        return None;
+    }
+    let st = record[1];
+    if !(12..=0x7f).contains(&st) {
+        return None;
+    }
+    let payload = &record[SHORT_SINGLE_KEY_HEADER_LEN..];
+    let serial_type = SerialType::try_from(st as u64).ok()?;
+    if serial_type.size() != payload.len() {
+        return None;
+    }
+    match serial_type.kind() {
+        SerialTypeKind::Text => Some(ShortSingleKey::Text(payload)),
+        SerialTypeKind::Blob => Some(ShortSingleKey::Blob(payload)),
+        _ => None,
+    }
+}
+
+#[inline(never)]
+fn key_records_equal_slow(
+    stored: &[u8],
+    probe: &[u8],
+    collations: &[CollationSeq],
+    nulls: NullKeys,
+) -> Result<bool> {
+    let mut stored_iter = ValueIterator::new(stored)?;
+    let mut probe_iter = ValueIterator::new(probe)?;
+    for collation in collations {
+        let (Some(s), Some(p)) = (stored_iter.next(), probe_iter.next()) else {
+            return Ok(false);
+        };
+        if !nulls.values_equal(s?, p?, collation) {
+            return Ok(false);
+        }
+    }
+    Ok(stored_iter.next().is_none() && probe_iter.next().is_none())
+}
+
+/// How NULL keys compare.
+#[derive(Debug, Clone, Copy)]
+enum NullKeys {
+    /// Join: NULL equals nothing.
+    NeverEqual,
+    /// DISTINCT: NULL equals NULL.
+    EqualEachOther,
+}
+
+impl NullKeys {
+    #[inline]
+    fn values_equal(self, v1: ValueRef, v2: ValueRef, collation: &CollationSeq) -> bool {
+        match (self, v1, v2) {
+            (Self::NeverEqual, ValueRef::Null, _) | (Self::NeverEqual, _, ValueRef::Null) => false,
+            _ => collation.values_equal(v1, v2),
+        }
     }
 }
 
@@ -3173,9 +3761,40 @@ fn record_distinct_key_on_disk(
         ),
         "a buffered DISTINCT key cannot share its hash with a key already on disk"
     );
-    if matches!(place.get(), DistinctKeyPlace::InBuffer { .. }) {
+    if matches!(
+        place.get(),
+        DistinctKeyPlace::InBuffer | DistinctKeyPlace::InBufferAt(_)
+    ) {
         *place = PackedDistinctKeyPlace::new(DistinctKeyPlace::OnDisk { offset, len });
     }
+}
+
+/// The memory that `map` grows by when it gets an entry with a new key. A map
+/// grows only when it is full.
+fn hash_map_growth_mem<K, V, S>(map: &HashMap<K, V, S>) -> usize {
+    if map.len() < map.capacity() {
+        return 0;
+    }
+    hash_map_table_mem::<K, V>(map.capacity() + 1) - hash_map_heap_mem(map)
+}
+
+/// The heap memory of the table of `map`.
+fn hash_map_heap_mem<K, V, S>(map: &HashMap<K, V, S>) -> usize {
+    hash_map_table_mem::<K, V>(map.capacity())
+}
+
+/// The heap memory of the table of a hash map with room for `capacity`
+/// entries: a power of two buckets, each with an entry and a control byte. A
+/// table of 4 or 8 buckets holds one entry less than its buckets, and a larger
+/// table holds 7/8 of its buckets.
+fn hash_map_table_mem<K, V>(capacity: usize) -> usize {
+    let buckets = match capacity {
+        0 => 0,
+        1..=3 => 4,
+        4..=7 => 8,
+        _ => (capacity * 8 / 7).next_power_of_two(),
+    };
+    buckets * (std::mem::size_of::<(K, V)>() + 1)
 }
 
 #[cfg(test)]
@@ -3183,7 +3802,11 @@ mod hashtests {
     use super::*;
     use crate::alloc::vec;
     use crate::io::Buffer;
+    use crate::types::Value;
     use crate::MemoryIO;
+    use smallvec::SmallVec;
+
+    const NO_PAYLOAD: &[Value] = &[];
 
     #[test]
     fn test_hash_table_rejects_custom_collations() {
@@ -3272,7 +3895,12 @@ mod hashtests {
 
     #[test]
     fn test_keys_equal() {
-        let key1 = vec![Value::from_i64(42), Value::Text("hello".to_string().into())];
+        let mut stored = vec![];
+        build_record(
+            &mut stored,
+            &[Value::from_i64(42), Value::Text("hello".into())],
+        )
+        .unwrap();
         let key2 = vec![
             ValueRef::from_i64(42),
             ValueRef::Text(crate::types::TextRef::new(
@@ -3289,14 +3917,18 @@ mod hashtests {
         ];
 
         let collations = vec![CollationSeq::BINARY, CollationSeq::BINARY];
-        assert!(keys_equal(&key1, &key2, &collations));
-        assert!(!keys_equal(&key1, &key3, &collations));
+        assert!(
+            key_record_equals_values(&stored, &key2, &collations, NullKeys::NeverEqual).unwrap()
+        );
+        assert!(
+            !key_record_equals_values(&stored, &key3, &collations, NullKeys::NeverEqual).unwrap()
+        );
     }
 
-    /// The keys of `hash_join_key` and the second keys of `keys_equal` can be
-    /// `Value`s or `ValueRef`s, with the same results.
+    /// The keys of `hash_join_key` can be `Value`s or `ValueRef`s, with the same
+    /// hash.
     #[test]
-    fn test_hash_and_keys_equal_same_for_values_and_value_refs() {
+    fn test_hash_same_for_values_and_value_refs() {
         let values = vec![
             Value::from_i64(10),
             Value::from_f64(-0.0),
@@ -3318,8 +3950,6 @@ mod hashtests {
                 hash_join_key(&values, &collations),
                 hash_join_key(&refs, &collations)
             );
-            assert!(keys_equal(&values, &values, &collations));
-            assert!(keys_equal(&values, &refs, &collations));
         }
     }
 
@@ -3327,7 +3957,6 @@ mod hashtests {
     fn test_hash_table_basic() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3339,31 +3968,31 @@ mod hashtests {
 
         // Insert some entries (late materialization - only store rowids)
         let key1 = vec![Value::from_i64(1)];
-        let _ = ht.insert(key1.clone(), 100, vec![], None).unwrap();
+        let _ = ht.insert(&key1, 100, NO_PAYLOAD, None).unwrap();
 
         let key2 = vec![Value::from_i64(2)];
-        let _ = ht.insert(key2.clone(), 200, vec![], None).unwrap();
+        let _ = ht.insert(&key2, 200, NO_PAYLOAD, None).unwrap();
 
         let _ = ht.finalize_build(None);
         let mut metrics = HashJoinMetrics::default();
 
         // Probe for key1
-        let result = ht.probe(key1, Some(&mut metrics)).unwrap();
+        let result = ht.probe(&key1, Some(&mut metrics)).unwrap();
         assert!(result.is_some());
         let entry1 = result.unwrap();
-        assert_eq!(entry1.key_values[0].as_ref(), ValueRef::from_i64(1));
+        assert_eq!(entry1.key_values()[0].as_ref(), ValueRef::from_i64(1));
         assert_eq!(entry1.rowid, 100);
 
         // Probe for key2
-        let result = ht.probe(key2, Some(&mut metrics)).unwrap();
+        let result = ht.probe(&key2, Some(&mut metrics)).unwrap();
         assert!(result.is_some());
         let entry2 = result.unwrap();
-        assert_eq!(entry2.key_values[0].as_ref(), ValueRef::from_i64(2));
+        assert_eq!(entry2.key_values()[0].as_ref(), ValueRef::from_i64(2));
         assert_eq!(entry2.rowid, 200);
 
         // Probe for non-existent key
         let result = ht
-            .probe(vec![Value::from_i64(999)], Some(&mut metrics))
+            .probe(&[Value::from_i64(999)], Some(&mut metrics))
             .unwrap();
         assert!(result.is_none());
         assert_eq!(metrics.probe_calls, 3);
@@ -3371,9 +4000,9 @@ mod hashtests {
 
     #[test]
     fn test_hash_table_collisions() {
+        // Given ten distinct keys forced into full-hash, 32-bit tag, and same-bucket collisions
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 2, // Small number to force collisions
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3382,30 +4011,62 @@ mod hashtests {
             partition_count: None,
         };
         let mut ht = HashTable::new(config, io).unwrap();
-
-        // Insert multiple entries (late materialization - only store rowids)
         for i in 0..10 {
-            let key = vec![Value::from_i64(i)];
-            let _ = ht.insert(key, i * 100, vec![], None).unwrap();
+            let key = [Value::from_i64(i)];
+            let _ = ht.insert(&key, i * 100, NO_PAYLOAD, None).unwrap();
         }
 
-        let _ = ht.finalize_build(None);
-
-        // Verify all entries can be found
-        for i in 0..10 {
-            let result = ht.probe(vec![Value::from_i64(i)], None).unwrap();
-            assert!(result.is_some());
-            let entry = result.unwrap();
-            assert_eq!(entry.key_values[0].as_ref(), ValueRef::from_i64(i));
-            assert_eq!(entry.rowid, i * 100);
+        // When entries 0..4 share the exact 64-bit hash, 4..7 share the same bucket and 32-bit tag
+        // with different middle bits, and 7..10 share only the bucket with different tags
+        const SHARED_HASH: u64 = 0xDEAD_BEEF_0000_0003;
+        for pos in 0..10 {
+            let hash = if pos < 4 {
+                SHARED_HASH
+            } else if pos < 7 {
+                SHARED_HASH ^ ((pos as u64) << 16)
+            } else {
+                (SHARED_HASH & 0xFFFF_FFFF) | ((pos as u64) << 32)
+            };
+            ht.rows.set_hash(pos, hash);
         }
+        ht.index = BucketIndex::build(&ht.rows).unwrap();
+        let collations = [CollationSeq::BINARY];
+
+        // Then BucketIndex::find_in finds every row by its exact hash and rejects tag-only or absent keys
+        for i in 0..10 {
+            let row_hash = ht.rows.hash(i);
+            let (_, row) = ht
+                .index
+                .find_in(&ht.rows, ht.index.bucket(row_hash), row_hash, |row| {
+                    key_record_equals_values(
+                        row.keys_record(),
+                        &[Value::from_i64(i as i64)],
+                        &collations,
+                        NullKeys::NeverEqual,
+                    )
+                })
+                .unwrap()
+                .expect("colliding key must be found");
+            assert_eq!(row.rowid, (i as i64) * 100);
+        }
+        assert!(ht
+            .index
+            .find_in(&ht.rows, ht.index.bucket(SHARED_HASH), SHARED_HASH, |row| {
+                key_record_equals_values(
+                    row.keys_record(),
+                    &[Value::from_i64(999)],
+                    &collations,
+                    NullKeys::NeverEqual,
+                )
+            })
+            .unwrap()
+            .is_none());
     }
 
     #[test]
     fn test_hash_table_duplicate_keys() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3418,13 +4079,13 @@ mod hashtests {
         // Insert multiple entries with the same key
         let key = vec![Value::from_i64(42)];
         for i in 0..3 {
-            let _ = ht.insert(key.clone(), 1000 + i, vec![], None).unwrap();
+            let _ = ht.insert(&key, 1000 + i, NO_PAYLOAD, None).unwrap();
         }
 
         let _ = ht.finalize_build(None);
 
         // Probe should return first match
-        let result = ht.probe(key, None).unwrap();
+        let result = ht.probe(&key, None).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().rowid, 1000);
 
@@ -3442,11 +4103,13 @@ mod hashtests {
         assert!(result4.is_none());
     }
 
+    /// The rows of a key that were inserted far apart, with many rows between
+    /// them, come out in insertion order from a bucket index with about one
+    /// bucket per row.
     #[test]
-    fn test_hash_table_grows_buckets_and_keeps_match_order() {
+    fn test_rows_of_a_key_inserted_far_apart_keep_insertion_order() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 64,
             mem_budget: usize::MAX,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3456,181 +4119,27 @@ mod hashtests {
         };
         let mut ht = HashTable::new(config, io).unwrap();
 
-        // Each key has three rows. The rows of a key are inserted far apart,
-        // so that the buckets grow between them.
         let num_keys = 6000;
         for round in 0..3 {
             for key in 0..num_keys {
                 let rowid = round * num_keys + key;
                 let _ = ht
-                    .insert(vec![Value::from_i64(key)], rowid, vec![], None)
+                    .insert(&[Value::from_i64(key)], rowid, NO_PAYLOAD, None)
                     .unwrap();
             }
         }
-        assert!(ht.buckets.len() > 64, "the buckets should grow");
-        assert!(ht.num_entries <= ht.buckets.len() * MAX_ENTRIES_PER_BUCKET);
-        let mut non_empty_buckets = ht.non_empty_buckets.clone();
-        non_empty_buckets.sort_unstable();
-        let expected_non_empty: Vec<usize> = (0..ht.buckets.len())
-            .filter(|&idx| !ht.buckets[idx].is_empty())
-            .try_collect()
-            .unwrap();
-        assert_eq!(non_empty_buckets, expected_non_empty);
+        let _ = ht.finalize_build(None).unwrap();
+        assert!(!ht.has_spilled());
+        assert_eq!(ht.index.starts.len() - 1, ht.rows.len().next_power_of_two());
 
-        let _ = ht.finalize_build(None);
         for key in 0..num_keys {
-            let first = ht.probe(vec![Value::from_i64(key)], None).unwrap();
+            let first = ht.probe(&[Value::from_i64(key)], None).unwrap();
             let mut rowids = vec![first.expect("key should match").rowid];
             while let Some(entry) = ht.next_match().unwrap() {
                 rowids.push(entry.rowid);
             }
             assert_eq!(rowids, vec![key, num_keys + key, 2 * num_keys + key]);
         }
-    }
-
-    #[test]
-    fn test_hash_table_that_tracks_matches_keeps_its_buckets() {
-        let io = Arc::new(MemoryIO::new());
-        let config = HashTableConfig {
-            initial_buckets: 4,
-            mem_budget: usize::MAX,
-            num_keys: 1,
-            collations: vec![CollationSeq::BINARY],
-            temp_store: crate::TempStore::Default,
-            track_matched: true,
-            partition_count: None,
-        };
-        let mut ht = HashTable::new(config, io).unwrap();
-        for i in 0..(MIN_ENTRIES_TO_GROW as i64 + 100) {
-            let _ = ht
-                .insert(vec![Value::from_i64(i)], i, vec![], None)
-                .unwrap();
-        }
-        assert_eq!(ht.buckets.len(), 4);
-    }
-
-    #[test]
-    fn test_hash_table_distinct_grows_buckets() {
-        let io = Arc::new(MemoryIO::new());
-        let config = HashTableConfig {
-            initial_buckets: DEFAULT_BUCKETS,
-            mem_budget: usize::MAX,
-            num_keys: 1,
-            collations: vec![CollationSeq::NOCASE],
-            temp_store: crate::TempStore::Default,
-            track_matched: false,
-            partition_count: None,
-        };
-        let mut ht = HashTable::new(config, io).unwrap();
-        let mut insert = |text: String| {
-            let key_values = vec![Value::Text(text.into())];
-            let key_refs: Vec<ValueRef> =
-                key_values.iter().map(|v| v.as_ref()).try_collect().unwrap();
-            match ht.insert_distinct(&key_values, &key_refs, None).unwrap() {
-                IOResult::Done(inserted) => inserted,
-                IOResult::IO(_) => panic!("an in-memory table does not do I/O"),
-            }
-        };
-        let num_keys = MIN_ENTRIES_TO_GROW + 1000;
-        for i in 0..num_keys {
-            assert!(insert(format!("key_{i}")));
-        }
-        for i in 0..num_keys {
-            assert!(!insert(format!("KEY_{i}")), "NOCASE duplicate of key_{i}");
-        }
-        assert!(
-            ht.buckets.len() > DEFAULT_BUCKETS,
-            "the buckets should grow"
-        );
-        assert_eq!(ht.num_entries, num_keys);
-    }
-
-    #[test]
-    fn test_hash_entry_serialization() {
-        // Test that entries serialize and deserialize correctly
-        let entry = HashEntry::new(
-            12345,
-            vec![
-                Value::from_i64(42),
-                Value::Text("hello".to_string().into()),
-                Value::Null,
-                Value::from_f64(std::f64::consts::PI),
-            ],
-            100,
-        );
-
-        let mut buf = std::vec::Vec::new();
-        entry.serialize(&mut buf).unwrap();
-
-        let (deserialized, consumed) = HashEntry::deserialize(&buf).unwrap();
-        assert_eq!(consumed, buf.len());
-        assert_eq!(deserialized.hash, entry.hash);
-        assert_eq!(deserialized.rowid, entry.rowid);
-        assert_eq!(deserialized.key_values.len(), entry.key_values.len());
-
-        for (v1, v2) in deserialized.key_values.iter().zip(entry.key_values.iter()) {
-            match (v1, v2) {
-                (Value::Numeric(Numeric::Integer(i1)), Value::Numeric(Numeric::Integer(i2))) => {
-                    assert_eq!(i1, i2)
-                }
-                (Value::Text(t1), Value::Text(t2)) => assert_eq!(t1.as_str(), t2.as_str()),
-                (Value::Numeric(Numeric::Float(f1)), Value::Numeric(Numeric::Float(f2))) => {
-                    assert!((f64::from(*f1) - f64::from(*f2)).abs() < 1e-10)
-                }
-                (Value::Null, Value::Null) => {}
-                _ => panic!("Value type mismatch"),
-            }
-        }
-    }
-
-    #[test]
-    fn test_append_to_matches_serialize() {
-        // The spill paths append entries with append_to after other bytes
-        let entry = HashEntry::new_with_payload(
-            12345,
-            vec![
-                Value::from_i64(42),
-                Value::Text("hello world".to_string().into()),
-                Value::Null,
-                Value::from_f64(std::f64::consts::PI),
-            ],
-            100,
-            vec![
-                Value::from_slice(&[1, 2, 3, 4, 5]).expect(crate::alloc::ALLOC_ERR_MSG),
-                Value::from_i64(-999),
-            ],
-        );
-
-        let mut serialized = std::vec::Vec::new();
-        entry.serialize(&mut serialized).unwrap();
-        let size = entry.serialized_size();
-        assert_eq!(
-            size,
-            serialized.len(),
-            "serialized_size must match actual size"
-        );
-
-        let prefix = [0xAB, 0xCD, 0xEF];
-        let mut appended = prefix.to_vec();
-        appended.reserve_exact(size);
-        entry.append_to(&mut appended);
-        assert_eq!(&appended[..prefix.len()], &prefix);
-        assert_eq!(
-            &appended[prefix.len()..],
-            &serialized[..],
-            "append_to must append the bytes of serialize"
-        );
-
-        // Verify the output is valid by deserializing
-        let (deserialized, consumed) = HashEntry::deserialize(&appended[prefix.len()..]).unwrap();
-        assert_eq!(consumed, size);
-        assert_eq!(deserialized.hash, entry.hash);
-        assert_eq!(deserialized.rowid, entry.rowid);
-        assert_eq!(deserialized.key_values.len(), entry.key_values.len());
-        assert_eq!(
-            deserialized.payload_values.len(),
-            entry.payload_values.len()
-        );
     }
 
     #[test]
@@ -3683,7 +4192,6 @@ mod hashtests {
     fn test_partition_count_override() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3704,7 +4212,6 @@ mod hashtests {
     fn test_adaptive_partition_count_bounds() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3728,7 +4235,6 @@ mod hashtests {
     fn test_spill_streaming_parse_multiple_chunks() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3740,7 +4246,7 @@ mod hashtests {
 
         let key = vec![Value::from_i64(1)];
         for i in 0..2048 {
-            match ht.insert(key.clone(), i, vec![], None).unwrap() {
+            match ht.insert(&key, i, NO_PAYLOAD, None).unwrap() {
                 IOResult::Done(()) => {}
                 IOResult::IO(_) => panic!("memory IO"),
             }
@@ -3781,7 +4287,6 @@ mod hashtests {
     fn test_load_partition_empty_chunk() {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3790,27 +4295,16 @@ mod hashtests {
             partition_count: Some(16),
         };
         let mut ht = HashTable::new(config, io.clone()).unwrap();
-        let partitioning = Partitioning::new(16);
-        let temp_file = TempFile::with_temp_store(&io, crate::TempStore::Default).unwrap();
-
+        let mut spill_state = SpillState::new(
+            &io,
+            crate::TempStore::Default,
+            Partitioning::new(16),
+            BufferIndex::Buckets,
+        )
+        .unwrap();
         let mut partition = SpilledPartition::new(0);
         partition.add_chunk(0, 0, 0).unwrap();
-
-        let spill_state = SpillState {
-            partition_buffers: (0..partitioning.count)
-                .map(|_| PartitionBuffer::new())
-                .try_collect()
-                .unwrap(),
-            partitions: vec![partition],
-            next_spill_offset: 0,
-            temp_file,
-            partitioning,
-            distinct_key_places: (0..partitioning.count)
-                .map(|_| HashMap::default())
-                .try_collect()
-                .unwrap(),
-            distinct_key_read: None,
-        };
+        spill_state.push_partition(partition).unwrap();
         ht.spill_state = Some(spill_state);
         ht.state = HashTableState::Probing;
 
@@ -3822,7 +4316,6 @@ mod hashtests {
     fn test_load_partition_truncated_chunk() {
         let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -3832,40 +4325,37 @@ mod hashtests {
         };
         let mut ht = HashTable::new(config, io.clone()).unwrap();
 
-        let entry = HashEntry::new(1, vec![Value::from_i64(1)], 7);
+        let mut rows = RowArena::default();
+        let key = [Value::from_i64(1)];
+        let row = NewRow::new(1, 7, &key, NO_PAYLOAD).unwrap();
+        rows.push_new(&row, usize::MAX).unwrap();
+        let row = rows.row_bytes(0);
         let mut buf = std::vec::Vec::new();
-        entry.serialize(&mut buf).unwrap();
+        write_varint_to_vec(row.len() as u64, &mut buf);
+        buf.extend_from_slice(row);
         let truncated = &buf[..buf.len() - 1];
 
-        let temp_file = TempFile::with_temp_store(&io, crate::TempStore::Default).unwrap();
+        let mut spill_state = SpillState::new(
+            &io,
+            crate::TempStore::Default,
+            Partitioning::new(16),
+            BufferIndex::Buckets,
+        )
+        .unwrap();
         let write_buf = Buffer::new_temporary(truncated.len());
         write_buf.as_mut_slice().copy_from_slice(truncated);
         let write_buf = Arc::new(write_buf);
-        let completion = temp_file
+        let completion = spill_state
+            .temp_file
             .file
             .pwrite(0, write_buf, Completion::new_write(|_| {}))
             .unwrap();
         assert!(completion.finished(), "memory write should complete");
+        spill_state.next_spill_offset = truncated.len() as u64;
 
-        let partitioning = Partitioning::new(16);
         let mut partition = SpilledPartition::new(0);
         partition.add_chunk(0, truncated.len(), 1).unwrap();
-
-        let spill_state = SpillState {
-            partition_buffers: (0..partitioning.count)
-                .map(|_| PartitionBuffer::new())
-                .try_collect()
-                .unwrap(),
-            partitions: vec![partition],
-            next_spill_offset: truncated.len() as u64,
-            temp_file,
-            partitioning,
-            distinct_key_places: (0..partitioning.count)
-                .map(|_| HashMap::default())
-                .try_collect()
-                .unwrap(),
-            distinct_key_read: None,
-        };
+        spill_state.push_partition(partition).unwrap();
         ht.spill_state = Some(spill_state);
         ht.state = HashTableState::Probing;
 
@@ -3937,13 +4427,13 @@ mod hashtests {
         let keys2 = vec![ValueRef::Text(TextRef::new("a\0y", TextSubtype::Text))];
         let keys3 = vec![ValueRef::Text(TextRef::new("a\0yz", TextSubtype::Text))];
 
-        assert!(values_equal(keys1[0], keys2[0], &CollationSeq::NOCASE));
+        assert!(NullKeys::NeverEqual.values_equal(keys1[0], keys2[0], &CollationSeq::NOCASE));
         assert_eq!(
             hash_join_key(&keys1, &nocase_coll),
             hash_join_key(&keys2, &nocase_coll)
         );
 
-        assert!(!values_equal(keys1[0], keys3[0], &CollationSeq::NOCASE));
+        assert!(!NullKeys::NeverEqual.values_equal(keys1[0], keys3[0], &CollationSeq::NOCASE));
         assert_ne!(
             hash_join_key(&keys1, &nocase_coll),
             hash_join_key(&keys3, &nocase_coll)
@@ -3958,74 +4448,21 @@ mod hashtests {
         let h2 = ValueRef::Text(TextRef::new("hello", TextSubtype::Text));
 
         // Binary: case / trailing spaces matter
-        assert!(!values_equal(h1, h2, &CollationSeq::BINARY));
+        assert!(!NullKeys::NeverEqual.values_equal(h1, h2, &CollationSeq::BINARY));
 
-        // NOCASE: case-insensitive but trailing spaces still matter -> likely false
-        assert!(!values_equal(h1, h2, &CollationSeq::NOCASE));
+        // NOCASE: case-insensitive but trailing spaces still matter
+        assert!(!NullKeys::NeverEqual.values_equal(h1, h2, &CollationSeq::NOCASE));
 
         // RTRIM: ignore trailing spaces, but case is still significant
         let h3 = ValueRef::Text(TextRef::new("Hello", TextSubtype::Text));
-        assert!(values_equal(h1, h3, &CollationSeq::RTRIM));
-    }
-
-    #[test]
-    fn test_keys_equal_with_collations() {
-        use crate::types::{TextRef, TextSubtype};
-
-        let key1 = vec![Value::Text("Hello".into())];
-        let key2 = vec![ValueRef::Text(TextRef::new("hello", TextSubtype::Text))];
-
-        // Binary: not equal
-        assert!(!keys_equal(&key1, &key2, &[CollationSeq::BINARY]));
-
-        // NOCASE: equal
-        assert!(keys_equal(&key1, &key2, &[CollationSeq::NOCASE]));
-    }
-
-    #[test]
-    fn test_hash_entry_deserialization_truncated() {
-        let entry = HashEntry::new(123, vec![Value::from_i64(1), Value::Text("abc".into())], 42);
-
-        let mut buf = std::vec::Vec::new();
-        entry.serialize(&mut buf).unwrap();
-
-        // Cut off the buffer mid-entry
-        let truncated = &buf[..buf.len() - 2];
-
-        let res = HashEntry::deserialize(truncated);
-        assert!(
-            res.is_err(),
-            "truncated buffer should be rejected as corrupt"
-        );
-    }
-
-    #[test]
-    fn test_hash_entry_deserialization_garbage_type_tag() {
-        let entry = HashEntry::new(1, vec![Value::from_i64(10)], 7);
-        let mut buf = std::vec::Vec::new();
-        entry.serialize(&mut buf).unwrap();
-
-        // Compute the exact offset of the *first* type tag.
-        // Layout: [0..8] hash | [8..16] rowid | varint(num_keys) | type | payload...
-        let mut corrupted = buf.clone();
-
-        let mut offset = 16;
-        let (_num_keys, varint_len) = read_varint(&corrupted[offset..]).unwrap();
-        offset += varint_len;
-        corrupted[offset] = 0xFF;
-
-        let res = HashEntry::deserialize(&corrupted);
-        assert!(
-            res.is_err(),
-            "invalid type tag should be rejected as corrupt"
-        );
+        assert!(NullKeys::NeverEqual.values_equal(h1, h3, &CollationSeq::RTRIM));
     }
 
     fn insert_many_force_spill(ht: &mut HashTable, start: i64, count: i64) {
         for i in 0..count {
             let rowid = start + i;
             let key = vec![Value::from_i64(rowid)];
-            let _ = ht.insert(key, rowid, vec![], None);
+            let _ = ht.insert(&key, rowid, NO_PAYLOAD, None);
         }
     }
 
@@ -4033,7 +4470,6 @@ mod hashtests {
     fn test_hash_table_spill_and_load_partition_round_trip() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             // very small budget to force spill
             mem_budget: 1024,
             num_keys: 1,
@@ -4071,11 +4507,74 @@ mod hashtests {
         assert_eq!(entry.unwrap().rowid, 10);
     }
 
+    /// Rows of every value type, and rows larger than an arena chunk, come back
+    /// unchanged after the table moves them to its partitions, spills them and
+    /// loads them again.
+    #[test]
+    fn test_spilled_rows_keep_their_values() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: 256 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            ..Default::default()
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let rows = vec![
+            (
+                vec![Value::from_i64(-5)],
+                vec![Value::Null, Value::from_i64(i64::MIN)],
+            ),
+            (
+                vec![Value::from_f64(-0.5)],
+                vec![Value::from_f64(1e300), Value::from_text("payload")],
+            ),
+            (
+                vec![Value::from_text("text key")],
+                vec![Value::from_blob(vec![0, 255])],
+            ),
+            (
+                vec![Value::from_blob(vec![1, 2, 3])],
+                vec![Value::from_blob(vec![7; 2 * ROW_CHUNK_BYTES])],
+            ),
+            (
+                vec![Value::from_text("x".repeat(ROW_CHUNK_BYTES))],
+                vec![Value::from_i64(1)],
+            ),
+        ];
+        for (rowid, (key, payload)) in rows.iter().enumerate() {
+            while let IOResult::IO(_) = ht.insert(key, rowid as i64, payload, None).unwrap() {}
+        }
+        // More rows than the budget holds, so the rows above move to the
+        // partitions and spill.
+        insert_many_force_spill(&mut ht, 1000, 20_000);
+        let _ = ht.finalize_build(None).unwrap();
+        assert!(ht.has_spilled(), "hash table should have spilled");
+
+        for (rowid, (key, payload)) in rows.iter().enumerate() {
+            let partition_idx = ht.partition_for_keys(key).unwrap();
+            if !ht.is_partition_loaded(partition_idx) {
+                match ht.load_spilled_partition(partition_idx, None).unwrap() {
+                    IOResult::Done(()) => {}
+                    IOResult::IO(_) => panic!("test harness must drive IO completions here"),
+                }
+            }
+            let row = ht
+                .probe_partition(partition_idx, key, None)
+                .unwrap()
+                .unwrap_or_else(|| panic!("row {rowid} was not found"));
+            assert_eq!(row.rowid, rowid as i64);
+            assert_eq!(&row.key_values(), key);
+            assert_eq!(&row.payload_values(), payload);
+        }
+    }
+
     #[test]
     fn test_insert_distinct_finds_keys_spilled_after_partition_load() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4098,13 +4597,107 @@ mod hashtests {
         assert!(ht.has_spilled());
     }
 
+    /// Different keys with the same hash are rare, so the DISTINCT index links
+    /// the entries of one hash. Every key must still be found when all keys
+    /// share a hash, and a new key must still be missing.
+    #[test]
+    fn test_distinct_index_finds_keys_that_share_a_hash() {
+        const HASH: u64 = 42;
+        let collations = [CollationSeq::BINARY];
+        let mut rows = RowArena::default();
+        let mut index = DistinctIndex::default();
+
+        for key in 0..10 {
+            let key_values = [Value::from_i64(key)];
+            assert!(matches!(
+                index
+                    .try_insert(&mut rows, HASH, &key_values, &collations, usize::MAX)
+                    .unwrap(),
+                DistinctInsertOutcome::Inserted(_)
+            ));
+        }
+
+        for key in 0..10 {
+            let key_values = [Value::from_i64(key)];
+            assert!(
+                matches!(
+                    index
+                        .try_insert(&mut rows, HASH, &key_values, &collations, usize::MAX)
+                        .unwrap(),
+                    DistinctInsertOutcome::Duplicate
+                ),
+                "key {key}"
+            );
+        }
+        assert!(matches!(
+            index
+                .try_insert(
+                    &mut rows,
+                    HASH,
+                    &[Value::from_i64(10)],
+                    &collations,
+                    usize::MAX
+                )
+                .unwrap(),
+            DistinctInsertOutcome::Inserted(_)
+        ));
+    }
+
+    /// An outer join keeps the build rows that no probe matched. Each match must
+    /// mark its own row, also when several rows have the same key, and the rows
+    /// of one key must come out in insertion order.
+    #[test]
+    fn test_unmatched_scan_after_matching_half_of_the_keys() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Memory,
+            track_matched: true,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+
+        // Each even key has two build rows: rowid `key` and rowid `key + 10_000`.
+        for key in 0..2000 {
+            let _ = ht
+                .insert(&[Value::from_i64(key)], key, NO_PAYLOAD, None)
+                .unwrap();
+            if key % 2 == 0 {
+                let _ = ht
+                    .insert(&[Value::from_i64(key)], key + 10_000, NO_PAYLOAD, None)
+                    .unwrap();
+            }
+        }
+        let _ = ht.finalize_build(None).unwrap();
+        assert!(!ht.has_spilled());
+
+        for key in (0..2000).step_by(2) {
+            let first = ht.probe(&[Value::from_i64(key)], None).unwrap();
+            assert_eq!(first.map(|entry| entry.rowid), Some(key));
+            ht.mark_current_matched();
+            let second = ht.next_match().unwrap();
+            assert_eq!(second.map(|entry| entry.rowid), Some(key + 10_000));
+            ht.mark_current_matched();
+            assert!(ht.next_match().unwrap().is_none());
+        }
+
+        ht.begin_unmatched_scan();
+        let mut unmatched = vec![];
+        while let Some(entry) = ht.next_unmatched() {
+            unmatched.push(entry.rowid);
+        }
+        unmatched.sort_unstable();
+        let odd_keys: Vec<i64> = (1..2000).step_by(2).try_collect().unwrap();
+        assert_eq!(unmatched, odd_keys);
+    }
+
     fn insert_distinct_i64(ht: &mut HashTable, key: i64) -> bool {
         let key_values = [Value::from_i64(key)];
         let key_refs = [key_values[0].as_ref()];
         loop {
-            if let IOResult::Done(inserted) =
-                ht.insert_distinct(&key_values, &key_refs, None).unwrap()
-            {
+            if let IOResult::Done(inserted) = ht.insert_distinct(&key_refs, None).unwrap() {
                 return inserted;
             }
         }
@@ -4118,7 +4711,6 @@ mod hashtests {
     fn test_insert_distinct_new_keys_do_not_reload_spilled_partitions() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::NOCASE],
@@ -4153,9 +4745,7 @@ mod hashtests {
         let key_values = [Value::build_text(key.to_string())];
         let key_refs = [key_values[0].as_ref()];
         loop {
-            if let IOResult::Done(inserted) = ht
-                .insert_distinct(&key_values, &key_refs, Some(metrics))
-                .unwrap()
+            if let IOResult::Done(inserted) = ht.insert_distinct(&key_refs, Some(metrics)).unwrap()
             {
                 return inserted;
             }
@@ -4166,7 +4756,6 @@ mod hashtests {
     fn test_insert_distinct_duplicate_reads_only_its_own_key_from_disk() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4200,6 +4789,44 @@ mod hashtests {
     }
 
     #[test]
+    fn test_spilled_distinct_finds_long_nocase_keys_in_buffer_and_on_disk() {
+        // Keys longer than 57 bytes miss the short-key fast path, so the
+        // decoded compare decides, both for rows in partition buffers and for
+        // rows read back from disk.
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: 4 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::NOCASE],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let mut metrics = HashJoinMetrics::default();
+        let key = |i: usize| format!("long_key_{i:04}_{}", "p".repeat(80));
+
+        for i in 0..512 {
+            assert!(insert_distinct_text(&mut ht, &key(i), &mut metrics));
+        }
+        assert!(ht.has_spilled());
+
+        for i in (0..512).rev() {
+            assert!(
+                !insert_distinct_text(&mut ht, &key(i).to_uppercase(), &mut metrics),
+                "key {i} inserted twice"
+            );
+        }
+        assert!(metrics.load_bytes_read > 0, "{metrics:?}");
+        assert!(insert_distinct_text(&mut ht, &key(512), &mut metrics));
+        assert!(!insert_distinct_text(
+            &mut ht,
+            &key(512).to_uppercase(),
+            &mut metrics
+        ));
+    }
+
+    #[test]
     fn test_insert_distinct_finds_duplicates_when_different_keys_share_a_hash() {
         assert_duplicates_found_when_every_spilled_key_is(DistinctKeyPlace::SharedByDifferentKeys);
     }
@@ -4212,7 +4839,6 @@ mod hashtests {
     fn assert_duplicates_found_when_every_spilled_key_is(place: DistinctKeyPlace) {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4231,7 +4857,7 @@ mod hashtests {
             ));
         }
         // Only the keys on disk get the place: a key in a buffer always has
-        // the place InBuffer or SharedByDifferentKeys.
+        // the place InBufferAt, InBuffer or SharedByDifferentKeys.
         let mut keys_on_disk = 0;
         for map in ht
             .spill_state
@@ -4258,61 +4884,13 @@ mod hashtests {
         assert!(insert_distinct_text(&mut ht, "new key", &mut metrics));
     }
 
-    #[test]
-    fn test_distinct_key_place_map_entry_takes_two_u64s() {
-        assert_eq!(
-            std::mem::size_of::<(u64, PackedDistinctKeyPlace)>(),
-            2 * std::mem::size_of::<u64>()
-        );
-    }
-
-    #[test]
-    fn test_packed_distinct_key_place_keeps_every_place() {
-        let largest_offset = (1u64 << 40) - 2;
-        let largest_len = (1usize << 24) - 1;
-        let largest_index = (1usize << 24) - 4;
-        for place in [
-            DistinctKeyPlace::InBuffer { index: None },
-            DistinctKeyPlace::InBuffer { index: Some(0) },
-            DistinctKeyPlace::InBuffer { index: Some(12345) },
-            DistinctKeyPlace::InBuffer {
-                index: Some(largest_index),
-            },
-            DistinctKeyPlace::SharedByDifferentKeys,
-            DistinctKeyPlace::OnDiskWithoutOffset,
-            DistinctKeyPlace::OnDisk { offset: 0, len: 0 },
-            DistinctKeyPlace::OnDisk {
-                offset: 12345,
-                len: 678,
-            },
-            DistinctKeyPlace::OnDisk {
-                offset: largest_offset,
-                len: largest_len,
-            },
-        ] {
-            assert_eq!(PackedDistinctKeyPlace::new(place).get(), place);
-        }
-    }
-
-    #[test]
-    fn test_packed_distinct_key_place_without_room_for_buffer_index() {
-        for index in [(1usize << 24) - 3, 1usize << 24, usize::MAX] {
-            assert_eq!(
-                PackedDistinctKeyPlace::new(DistinctKeyPlace::InBuffer { index: Some(index) })
-                    .get(),
-                DistinctKeyPlace::InBuffer { index: None }
-            );
-        }
-    }
-
     /// Each key in a partition buffer of a spilled DISTINCT table has the place
-    /// InBuffer with its index in the buffer, or SharedByDifferentKeys. The
-    /// duplicate check of insert_distinct reads only that entry of the buffer.
+    /// InBufferAt with its position in the buffer, or SharedByDifferentKeys. The
+    /// duplicate check of insert_distinct reads only that row of the buffer.
     #[test]
     fn test_insert_distinct_places_point_to_buffered_keys() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4341,17 +4919,17 @@ mod hashtests {
 
         let spill_state = ht.spill_state.as_ref().unwrap();
         let mut buffered_keys = 0;
-        for (buffer, places) in spill_state
+        for (rows, places) in spill_state
             .partition_buffers
             .iter()
             .zip(&spill_state.distinct_key_places)
         {
-            for (index, entry) in buffer.entries.iter().enumerate() {
-                let place = places[&entry.hash].get();
+            for position in 0..rows.len() {
+                let place = places[&rows.hash(position)].get();
                 assert!(
-                    place == DistinctKeyPlace::InBuffer { index: Some(index) }
+                    place == DistinctKeyPlace::InBufferAt(position)
                         || place == DistinctKeyPlace::SharedByDifferentKeys,
-                    "entry {index} of a buffer has the place {place:?}"
+                    "row {position} of a buffer has the place {place:?}"
                 );
                 buffered_keys += 1;
             }
@@ -4365,6 +4943,128 @@ mod hashtests {
             );
         }
         assert!(insert_distinct_text(&mut ht, "new key", &mut metrics));
+    }
+
+    /// A large in-memory DISTINCT finds the NOCASE duplicate of every key.
+    #[test]
+    fn test_large_nocase_distinct_finds_every_duplicate() {
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::NOCASE],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let mut metrics = HashJoinMetrics::default();
+        let num_keys = 20_000;
+        for i in 0..num_keys {
+            assert!(insert_distinct_text(
+                &mut ht,
+                &format!("key_{i}"),
+                &mut metrics
+            ));
+        }
+        for i in 0..num_keys {
+            assert!(
+                !insert_distinct_text(&mut ht, &format!("KEY_{i}"), &mut metrics),
+                "NOCASE duplicate of key_{i}"
+            );
+        }
+        assert!(!ht.has_spilled());
+        assert_eq!(ht.num_entries, num_keys);
+    }
+
+    #[test]
+    fn test_distinct_key_place_map_entry_takes_two_u64s() {
+        assert_eq!(
+            std::mem::size_of::<(u64, PackedDistinctKeyPlace)>(),
+            2 * std::mem::size_of::<u64>()
+        );
+    }
+
+    #[test]
+    fn test_packed_distinct_key_place_keeps_every_place() {
+        let largest_offset = (1u64 << 40) - 2;
+        let largest_len = (1usize << 24) - 1;
+        let largest_in_buffer_idx = (PackedDistinctKeyPlace::IN_BUFFER_AT_LIMIT - 1) as usize;
+        for place in [
+            DistinctKeyPlace::InBuffer,
+            DistinctKeyPlace::InBufferAt(0),
+            DistinctKeyPlace::InBufferAt(12345),
+            DistinctKeyPlace::InBufferAt(largest_in_buffer_idx),
+            DistinctKeyPlace::SharedByDifferentKeys,
+            DistinctKeyPlace::OnDiskWithoutOffset,
+            DistinctKeyPlace::OnDisk { offset: 0, len: 0 },
+            DistinctKeyPlace::OnDisk {
+                offset: 12345,
+                len: 678,
+            },
+            DistinctKeyPlace::OnDisk {
+                offset: largest_offset,
+                len: largest_len,
+            },
+        ] {
+            assert_eq!(PackedDistinctKeyPlace::new(place).get(), place);
+        }
+        // A position without room in the packed place keeps only InBuffer.
+        for position in [
+            PackedDistinctKeyPlace::IN_BUFFER_AT_LIMIT as usize,
+            1usize << 24,
+            usize::MAX,
+        ] {
+            assert_eq!(
+                PackedDistinctKeyPlace::new(DistinctKeyPlace::InBufferAt(position)).get(),
+                DistinctKeyPlace::InBuffer
+            );
+        }
+    }
+
+    #[test]
+    fn test_loaded_partition_releases_read_buffer() {
+        // Given a spilled hash table with 16 partitions where some partitions spill and others stay in memory
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(16),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for key in 0..400i64 {
+            let k = [Value::from_i64(key)];
+            while let IOResult::IO(_) = ht.insert(&k, key, NO_PAYLOAD, None).unwrap() {}
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+        assert!(ht.has_spilled());
+
+        // When loading every spilled partition from disk
+        let spilled_indices: Vec<usize> = ht
+            .spill_state
+            .as_ref()
+            .unwrap()
+            .partitions
+            .iter()
+            .filter(|p| !p.chunks.is_empty())
+            .map(|p| p.partition_idx)
+            .try_collect()
+            .unwrap();
+        assert!(!spilled_indices.is_empty());
+        for pidx in &spilled_indices {
+            while let IOResult::IO(_) = ht.load_spilled_partition(*pidx, None).unwrap() {}
+        }
+
+        // Then each loaded partition is found under its index and its read buffer is released
+        let spill_state = ht.spill_state.as_ref().unwrap();
+        for &pidx in &spilled_indices {
+            let partition = spill_state.find_partition(pidx).unwrap();
+            assert_eq!(partition.partition_idx, pidx);
+            assert!(partition.read_buffer.read().is_none());
+        }
     }
 
     #[test]
@@ -4395,7 +5095,6 @@ mod hashtests {
         let io = Arc::new(MemoryIO::new());
         // tiny mem_budget so only ~1 partition can stay resident
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 8 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4439,7 +5138,6 @@ mod hashtests {
     fn test_loaded_partitions_mem_counts_every_reloaded_partition() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 8 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4452,7 +5150,7 @@ mod hashtests {
         let _ = ht.finalize_build(None).unwrap();
         assert!(ht.has_spilled());
 
-        let mut partitions = Vec::new();
+        let mut partitions = vec![];
         for k in 0..4096 {
             let p = ht.partition_for_keys(&[Value::from_i64(k)]).unwrap();
             if !partitions.contains(&p) {
@@ -4502,7 +5200,6 @@ mod hashtests {
     fn test_probe_partition_with_duplicate_keys() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 8 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4514,7 +5211,7 @@ mod hashtests {
 
         let key = vec![Value::from_i64(42)];
         for i in 0..1024 {
-            match ht.insert(key.clone(), 1000 + i, vec![], None).unwrap() {
+            match ht.insert(&key, 1000 + i, NO_PAYLOAD, None).unwrap() {
                 IOResult::Done(()) => {}
                 IOResult::IO(_) => panic!("memory IO"),
             }
@@ -4552,7 +5249,6 @@ mod hashtests {
     fn test_hash_table_with_payload() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4569,7 +5265,7 @@ mod hashtests {
             Value::from_i64(30),
             Value::from_f64(1000.50),
         ];
-        let _ = ht.insert(key1.clone(), 100, payload1, None).unwrap();
+        let _ = ht.insert(&key1, 100, &payload1, None).unwrap();
 
         let key2 = vec![Value::from_i64(2)];
         let payload2 = vec![
@@ -4577,36 +5273,35 @@ mod hashtests {
             Value::from_i64(25),
             Value::from_f64(2000.75),
         ];
-        let _ = ht.insert(key2.clone(), 200, payload2, None).unwrap();
+        let _ = ht.insert(&key2, 200, &payload2, None).unwrap();
 
         let _ = ht.finalize_build(None);
 
         // Probe and verify payload is returned correctly
-        let result = ht.probe(key1, None).unwrap();
+        let result = ht.probe(&key1, None).unwrap();
         assert!(result.is_some());
         let entry1 = result.unwrap();
         assert_eq!(entry1.rowid, 100);
-        assert!(entry1.has_payload());
-        assert_eq!(entry1.payload_values.len(), 3);
-        assert_eq!(entry1.payload_values[0], Value::Text("Alice".into()));
-        assert_eq!(entry1.payload_values[1], Value::from_i64(30));
-        assert_eq!(entry1.payload_values[2], Value::from_f64(1000.50));
+        let entry1_payload = entry1.payload_values();
+        assert_eq!(entry1_payload.len(), 3);
+        assert_eq!(entry1_payload[0], Value::Text("Alice".into()));
+        assert_eq!(entry1_payload[1], Value::from_i64(30));
+        assert_eq!(entry1_payload[2], Value::from_f64(1000.50));
 
-        let result = ht.probe(key2, None).unwrap();
+        let result = ht.probe(&key2, None).unwrap();
         assert!(result.is_some());
         let entry2 = result.unwrap();
         assert_eq!(entry2.rowid, 200);
-        assert!(entry2.has_payload());
-        assert_eq!(entry2.payload_values[0], Value::Text("Bob".into()));
-        assert_eq!(entry2.payload_values[1], Value::from_i64(25));
-        assert_eq!(entry2.payload_values[2], Value::from_f64(2000.75));
+        let entry2_payload = entry2.payload_values();
+        assert_eq!(entry2_payload[0], Value::Text("Bob".into()));
+        assert_eq!(entry2_payload[1], Value::from_i64(25));
+        assert_eq!(entry2_payload[2], Value::from_f64(2000.75));
     }
 
     #[test]
     fn test_hash_table_payload_with_nulls() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4619,17 +5314,18 @@ mod hashtests {
         // Insert entry with NULL values in payload
         let key = vec![Value::from_i64(1)];
         let payload = vec![Value::Null, Value::Text("test".into()), Value::Null];
-        let _ = ht.insert(key.clone(), 100, payload, None).unwrap();
+        let _ = ht.insert(&key, 100, &payload, None).unwrap();
 
         let _ = ht.finalize_build(None);
 
-        let result = ht.probe(key, None).unwrap();
+        let result = ht.probe(&key, None).unwrap();
         assert!(result.is_some());
         let entry = result.unwrap();
-        assert_eq!(entry.payload_values.len(), 3);
-        assert_eq!(entry.payload_values[0], Value::Null);
-        assert_eq!(entry.payload_values[1], Value::Text("test".into()));
-        assert_eq!(entry.payload_values[2], Value::Null);
+        let payload_values = entry.payload_values();
+        assert_eq!(payload_values.len(), 3);
+        assert_eq!(payload_values[0], Value::Null);
+        assert_eq!(payload_values[1], Value::Text("test".into()));
+        assert_eq!(payload_values[2], Value::Null);
     }
 
     #[test]
@@ -4638,7 +5334,6 @@ mod hashtests {
         // Hash joins should skip rows with NULL keys during both insert and probe.
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 2,
             collations: vec![CollationSeq::BINARY, CollationSeq::BINARY],
@@ -4650,15 +5345,15 @@ mod hashtests {
 
         // Insert entry with NULL key - should be silently skipped
         let null_key = vec![Value::Null, Value::from_i64(1)];
-        let _ = ht.insert(null_key.clone(), 100, vec![], None).unwrap();
+        let _ = ht.insert(&null_key, 100, NO_PAYLOAD, None).unwrap();
 
         // Insert entry with non-NULL keys
         let valid_key = vec![Value::from_i64(1), Value::from_i64(2)];
-        let _ = ht.insert(valid_key.clone(), 200, vec![], None).unwrap();
+        let _ = ht.insert(&valid_key, 200, NO_PAYLOAD, None).unwrap();
 
         // Insert another entry where second key is NULL
         let null_key2 = vec![Value::from_i64(1), Value::Null];
-        let _ = ht.insert(null_key2.clone(), 300, vec![], None).unwrap();
+        let _ = ht.insert(&null_key2, 300, NO_PAYLOAD, None).unwrap();
 
         let _ = ht.finalize_build(None);
 
@@ -4666,16 +5361,16 @@ mod hashtests {
         assert_eq!(ht.num_entries, 1);
 
         // Probing with NULL key should return None
-        let result = ht.probe(null_key, None).unwrap();
+        let result = ht.probe(&null_key, None).unwrap();
         assert!(result.is_none());
 
         // Probing with valid key should return the entry
-        let result = ht.probe(valid_key, None).unwrap();
+        let result = ht.probe(&valid_key, None).unwrap();
         assert!(result.is_some());
         assert_eq!(result.unwrap().rowid, 200);
 
         // Probing with NULL in second position should also return None
-        let result = ht.probe(null_key2, None).unwrap();
+        let result = ht.probe(&null_key2, None).unwrap();
         assert!(result.is_none());
     }
 
@@ -4683,7 +5378,6 @@ mod hashtests {
     fn test_hash_table_payload_with_blobs() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4700,26 +5394,26 @@ mod hashtests {
             Value::from_slice(&blob_data).expect(crate::alloc::ALLOC_ERR_MSG),
             Value::from_i64(42),
         ];
-        let _ = ht.insert(key.clone(), 100, payload, None).unwrap();
+        let _ = ht.insert(&key, 100, &payload, None).unwrap();
 
         let _ = ht.finalize_build(None);
 
-        let result = ht.probe(key, None).unwrap();
+        let result = ht.probe(&key, None).unwrap();
         assert!(result.is_some());
         let entry = result.unwrap();
-        assert_eq!(entry.payload_values.len(), 2);
+        let payload_values = entry.payload_values();
+        assert_eq!(payload_values.len(), 2);
         assert_eq!(
-            entry.payload_values[0],
+            payload_values[0],
             Value::from_slice(&blob_data).expect(crate::alloc::ALLOC_ERR_MSG)
         );
-        assert_eq!(entry.payload_values[1], Value::from_i64(42));
+        assert_eq!(payload_values[1], Value::from_i64(42));
     }
 
     #[test]
     fn test_hash_table_payload_duplicate_keys() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4733,25 +5427,25 @@ mod hashtests {
         let key = vec![Value::from_i64(42)];
         let _ = ht
             .insert(
-                key.clone(),
+                &key,
                 100,
-                vec![Value::Text("first".into()), Value::from_i64(1)],
+                &[Value::Text("first".into()), Value::from_i64(1)],
                 None,
             )
             .unwrap();
         let _ = ht
             .insert(
-                key.clone(),
+                &key,
                 200,
-                vec![Value::Text("second".into()), Value::from_i64(2)],
+                &[Value::Text("second".into()), Value::from_i64(2)],
                 None,
             )
             .unwrap();
         let _ = ht
             .insert(
-                key.clone(),
+                &key,
                 300,
-                vec![Value::Text("third".into()), Value::from_i64(3)],
+                &[Value::Text("third".into()), Value::from_i64(3)],
                 None,
             )
             .unwrap();
@@ -4759,111 +5453,27 @@ mod hashtests {
         let _ = ht.finalize_build(None);
 
         // First probe should return first match
-        let result = ht.probe(key, None).unwrap();
+        let result = ht.probe(&key, None).unwrap();
         assert!(result.is_some());
         let entry1 = result.unwrap();
         assert_eq!(entry1.rowid, 100);
-        assert_eq!(entry1.payload_values[0], Value::Text("first".into()));
-        assert_eq!(entry1.payload_values[1], Value::from_i64(1));
+        assert_eq!(entry1.payload_values()[0], Value::Text("first".into()));
+        assert_eq!(entry1.payload_values()[1], Value::from_i64(1));
 
         // next_match should return subsequent matches with their payloads
         let entry2 = ht.next_match().unwrap().unwrap();
         assert_eq!(entry2.rowid, 200);
-        assert_eq!(entry2.payload_values[0], Value::Text("second".into()));
-        assert_eq!(entry2.payload_values[1], Value::from_i64(2));
+        assert_eq!(entry2.payload_values()[0], Value::Text("second".into()));
+        assert_eq!(entry2.payload_values()[1], Value::from_i64(2));
 
         let entry3 = ht.next_match().unwrap().unwrap();
         assert_eq!(entry3.rowid, 300);
-        assert_eq!(entry3.payload_values[0], Value::Text("third".into()));
-        assert_eq!(entry3.payload_values[1], Value::from_i64(3));
+        assert_eq!(entry3.payload_values()[0], Value::Text("third".into()));
+        assert_eq!(entry3.payload_values()[1], Value::from_i64(3));
 
         // No more matches
         assert!(ht.next_match().unwrap().is_none());
     }
-
-    #[test]
-    fn test_hash_entry_payload_serialization() {
-        // Test that payload values survive serialization/deserialization
-        let entry = HashEntry::new_with_payload(
-            12345,
-            vec![Value::from_i64(1), Value::Text("key".into())],
-            100,
-            vec![
-                Value::Text("payload_text".into()),
-                Value::from_i64(999),
-                Value::from_f64(std::f64::consts::PI),
-                Value::Null,
-                Value::from_slice(&[1, 2, 3, 4]).expect(crate::alloc::ALLOC_ERR_MSG),
-            ],
-        );
-
-        let mut buf = std::vec::Vec::new();
-        entry.serialize(&mut buf).unwrap();
-
-        let (deserialized, bytes_consumed) = HashEntry::deserialize(&buf).unwrap();
-        assert_eq!(bytes_consumed, buf.len());
-
-        // Verify key values
-        assert_eq!(deserialized.hash, entry.hash);
-        assert_eq!(deserialized.rowid, entry.rowid);
-        assert_eq!(deserialized.key_values.len(), 2);
-        assert_eq!(deserialized.key_values[0], Value::from_i64(1));
-        assert_eq!(deserialized.key_values[1], Value::Text("key".into()));
-
-        // Verify payload values
-        assert_eq!(deserialized.payload_values.len(), 5);
-        assert_eq!(
-            deserialized.payload_values[0],
-            Value::Text("payload_text".into())
-        );
-        assert_eq!(deserialized.payload_values[1], Value::from_i64(999));
-        assert_eq!(
-            deserialized.payload_values[2],
-            Value::from_f64(std::f64::consts::PI)
-        );
-        assert_eq!(deserialized.payload_values[3], Value::Null);
-        assert_eq!(
-            deserialized.payload_values[4],
-            Value::from_slice(&[1, 2, 3, 4]).expect(crate::alloc::ALLOC_ERR_MSG)
-        );
-    }
-
-    #[test]
-    fn test_hash_entry_empty_payload() {
-        // Test that entries without payload work correctly
-        let entry = HashEntry::new(12345, vec![Value::from_i64(1)], 100);
-
-        assert!(!entry.has_payload());
-        assert!(entry.payload_values.is_empty());
-
-        // Serialization should still work
-        let mut buf = std::vec::Vec::new();
-        entry.serialize(&mut buf).unwrap();
-
-        let (deserialized, _) = HashEntry::deserialize(&buf).unwrap();
-        assert!(!deserialized.has_payload());
-        assert!(deserialized.payload_values.is_empty());
-        assert_eq!(deserialized.rowid, 100);
-    }
-
-    #[test]
-    fn test_hash_entry_size_includes_payload() {
-        let entry_no_payload = HashEntry::new(12345, vec![Value::from_i64(1)], 100);
-
-        let entry_with_payload = HashEntry::new_with_payload(
-            12345,
-            vec![Value::from_i64(1)],
-            100,
-            vec![
-                Value::Text("a]long payload string".into()),
-                Value::from_i64(42),
-            ],
-        );
-
-        // Entry with payload should have larger size
-        assert!(entry_with_payload.size_bytes() > entry_no_payload.size_bytes());
-    }
-
     // ── Grace hash join tests ──────────────────────────────────────
 
     /// Helper: build a spilled hash table with given keys and payloads
@@ -4873,7 +5483,6 @@ mod hashtests {
         payload: bool,
     ) -> HashTable {
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024, // tiny, forces spill
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -4888,10 +5497,21 @@ mod hashtests {
             } else {
                 vec![]
             };
-            let _ = ht.insert(keys.clone(), *rowid, payload_values, None);
+            let _ = ht.insert(keys, *rowid, &payload_values, None);
         }
         let _ = ht.finalize_build(None).unwrap();
         ht
+    }
+
+    /// Mirrors the probe loop: a probe row whose partition is on disk is
+    /// buffered for grace processing. Returns whether the row was buffered.
+    fn buffer_probe_row_if_spilled(ht: &mut HashTable, key: &[Value], rowid: i64) -> bool {
+        let hash = ht.hash_keys(key);
+        if ht.is_partition_loaded(ht.partition_index(hash)) {
+            return false;
+        }
+        let _ = ht.buffer_probe_row(hash, key, rowid, None).unwrap();
+        true
     }
 
     /// Helper: run grace processing with the new fine-grained API.
@@ -4923,8 +5543,8 @@ mod hashtests {
                 };
 
                 // Use probe_partition + next_match to find build matches
-                let key_values = entry.key_values;
-                let probe_rowid = entry.probe_rowid;
+                let key_values = entry.key_values();
+                let probe_rowid = entry.rowid();
                 let partition_idx = ht.partition_for_keys(&key_values).unwrap();
 
                 if ht
@@ -4967,10 +5587,7 @@ mod hashtests {
         // Buffer probe rows for keys that map to spilled partitions
         let mut buffered = 0;
         for i in 0..200 {
-            let key = vec![Value::from_i64(i)];
-            let partition_idx = ht.partition_for_keys(&key).unwrap();
-            if !ht.is_partition_loaded(partition_idx) {
-                let _ = ht.buffer_probe_row(key, i + 1000, None).unwrap();
+            if buffer_probe_row_if_spilled(&mut ht, &[Value::from_i64(i)], i + 1000) {
                 buffered += 1;
             }
         }
@@ -4999,7 +5616,6 @@ mod hashtests {
         let io = Arc::new(MemoryIO::new());
         // Use large budget so nothing spills
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024 * 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -5009,7 +5625,7 @@ mod hashtests {
         };
         let mut ht = HashTable::new(config, io).unwrap();
         for i in 0..10 {
-            let _ = ht.insert(vec![Value::from_i64(i)], i, vec![], None);
+            let _ = ht.insert(&[Value::from_i64(i)], i, NO_PAYLOAD, None);
         }
         let _ = ht.finalize_build(None).unwrap();
         assert!(!ht.has_spilled(), "should NOT have spilled");
@@ -5038,10 +5654,7 @@ mod hashtests {
         // Buffer probe rows
         let mut buffered_keys = vec![];
         for i in 0..100 {
-            let key = vec![Value::from_i64(i)];
-            let partition_idx = ht.partition_for_keys(&key).unwrap();
-            if !ht.is_partition_loaded(partition_idx) {
-                let _ = ht.buffer_probe_row(key, i + 500, None).unwrap();
+            if buffer_probe_row_if_spilled(&mut ht, &[Value::from_i64(i)], i + 500) {
                 buffered_keys.push(i);
             }
         }
@@ -5069,11 +5682,7 @@ mod hashtests {
 
         // Buffer probe rows with non-matching keys
         for i in 1000..1050 {
-            let key = vec![Value::from_i64(i)];
-            let partition_idx = ht.partition_for_keys(&key).unwrap();
-            if !ht.is_partition_loaded(partition_idx) {
-                let _ = ht.buffer_probe_row(key, i, None).unwrap();
-            }
+            buffer_probe_row_if_spilled(&mut ht, &[Value::from_i64(i)], i);
         }
 
         let matches = run_grace_processing(&mut ht);
@@ -5097,15 +5706,20 @@ mod hashtests {
         // Buffer a probe row with NULL key - should be skipped
         let null_key = vec![Value::Null];
         // NULL keys can't match, so we just verify no crash
-        let partition_idx = ht.partition_for_keys(&[Value::from_i64(0)]).unwrap();
+        let zero_key = [Value::from_i64(0)];
+        let zero_hash = ht.hash_keys(&zero_key);
+        let partition_idx = ht.partition_index(zero_hash);
         if !ht.is_partition_loaded(partition_idx) {
             // Buffer with a valid key to ensure grace processing runs
             let _ = ht
-                .buffer_probe_row(vec![Value::from_i64(0)], 999, None)
+                .buffer_probe_row(zero_hash, &zero_key, 999, None)
                 .unwrap();
         }
         // Buffer a null key row to the same partition
-        let _ = ht.buffer_probe_row(null_key, 888, None).unwrap();
+        let null_hash = ht.hash_keys(&null_key);
+        let _ = ht
+            .buffer_probe_row(null_hash, &null_key, 888, None)
+            .unwrap();
 
         let _ = ht.finalize_probe_spill(None).unwrap();
         // Should not crash; NULL key entries should return from grace_next_probe_entry
@@ -5149,10 +5763,7 @@ mod hashtests {
         // Buffer some probe rows
         let mut buffered = 0;
         for i in 0..200 {
-            let key = vec![Value::from_i64(i)];
-            let partition_idx = ht.partition_for_keys(&key).unwrap();
-            if !ht.is_partition_loaded(partition_idx) {
-                let _ = ht.buffer_probe_row(key, i + 1000, None).unwrap();
+            if buffer_probe_row_if_spilled(&mut ht, &[Value::from_i64(i)], i + 1000) {
                 buffered += 1;
             }
         }
@@ -5178,7 +5789,7 @@ mod hashtests {
                 let Some(entry) = entry else {
                     break;
                 };
-                let key_values = entry.key_values;
+                let key_values = entry.key_values();
                 let partition_idx = ht.partition_for_keys(&key_values).unwrap();
                 if let Some(build_entry) = ht
                     .probe_partition(partition_idx, &key_values, None)
@@ -5186,8 +5797,9 @@ mod hashtests {
                 {
                     // Check payload was correctly round-tripped
                     let expected_payload = format!("payload_{}", build_entry.rowid);
-                    assert_eq!(build_entry.payload_values.len(), 1);
-                    match &build_entry.payload_values[0] {
+                    let payload_values = build_entry.payload_values();
+                    assert_eq!(payload_values.len(), 1);
+                    match &payload_values[0] {
                         Value::Text(t) => assert_eq!(t.as_str(), expected_payload.as_str()),
                         other => panic!("expected text payload, got {other:?}"),
                     }
@@ -5205,7 +5817,6 @@ mod hashtests {
     fn test_grace_unmatched_scan_uses_current_partition() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 4096,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -5217,7 +5828,7 @@ mod hashtests {
 
         for i in 0..400 {
             let key = vec![Value::from_i64(i)];
-            let _ = ht.insert(key, i, vec![], None);
+            let _ = ht.insert(&key, i, NO_PAYLOAD, None);
         }
         let _ = ht.finalize_build(None).unwrap();
         assert!(ht.has_spilled(), "should have spilled");
@@ -5258,8 +5869,10 @@ mod hashtests {
             .expect("second partition keys");
 
         for key in &first_keys {
+            let probe_key = [Value::from_i64(*key)];
+            let hash = ht.hash_keys(&probe_key);
             let _ = ht
-                .buffer_probe_row(vec![Value::from_i64(*key)], key + 10_000, None)
+                .buffer_probe_row(hash, &probe_key, key + 10_000, None)
                 .unwrap();
         }
         let _ = ht.finalize_probe_spill(None).unwrap();
@@ -5285,9 +5898,10 @@ mod hashtests {
             let Some(entry) = entry else {
                 break;
             };
-            let partition_idx = ht.partition_for_keys(&entry.key_values).unwrap();
+            let key_values = entry.key_values();
+            let partition_idx = ht.partition_for_keys(&key_values).unwrap();
             if ht
-                .probe_partition(partition_idx, &entry.key_values, None)
+                .probe_partition(partition_idx, &key_values, None)
                 .unwrap()
                 .is_some()
             {
@@ -5336,7 +5950,7 @@ mod hashtests {
             other => panic!("unexpected spill load result: {other:?}"),
         }
 
-        let mut unmatched_rowids = Vec::new();
+        let mut unmatched_rowids = vec![];
         while let Some(entry) = ht.next_unmatched() {
             unmatched_rowids.push(entry.rowid);
         }
@@ -5351,7 +5965,6 @@ mod hashtests {
     fn test_unmatched_scan_preserves_in_memory_partitions_before_grace() {
         let io = Arc::new(MemoryIO::new());
         let config = HashTableConfig {
-            initial_buckets: 4,
             mem_budget: 1024,
             num_keys: 1,
             collations: vec![CollationSeq::BINARY],
@@ -5362,9 +5975,15 @@ mod hashtests {
         let mut ht = HashTable::new(config, io).unwrap();
 
         let mut next_rowid = 0i64;
-        while !ht.has_spilled() {
+        // A first chunk takes more than the budget, so the table spills on its
+        // first row, and writes a partition when one holds enough rows.
+        while ht
+            .spill_state
+            .as_ref()
+            .is_none_or(|spill_state| spill_state.partitions.is_empty())
+        {
             let _ = ht
-                .insert(vec![Value::from_i64(next_rowid)], next_rowid, vec![], None)
+                .insert(&[Value::from_i64(next_rowid)], next_rowid, NO_PAYLOAD, None)
                 .unwrap();
             next_rowid += 1;
         }
@@ -5411,13 +6030,13 @@ mod hashtests {
 
         for _ in 0..160 {
             let _ = ht
-                .insert(vec![Value::from_i64(hot_key)], next_rowid, vec![], None)
+                .insert(&[Value::from_i64(hot_key)], next_rowid, NO_PAYLOAD, None)
                 .unwrap();
             next_rowid += 1;
         }
         for _ in 0..6 {
             let _ = ht
-                .insert(vec![Value::from_i64(cold_key)], next_rowid, vec![], None)
+                .insert(&[Value::from_i64(cold_key)], next_rowid, NO_PAYLOAD, None)
                 .unwrap();
             next_rowid += 1;
         }
@@ -5438,10 +6057,7 @@ mod hashtests {
                 .iter()
                 .filter(|partition| partition.chunks.is_empty())
                 .flat_map(|partition| {
-                    partition
-                        .buckets
-                        .iter()
-                        .flat_map(|bucket| bucket.entries.iter().map(|entry| entry.rowid))
+                    (0..partition.rows.len()).map(|position| partition.rows.row(position).rowid)
                 })
                 .try_collect()
                 .unwrap();
@@ -5456,14 +6072,17 @@ mod hashtests {
             .map(|i| vec![Value::from_i64(i)])
             .find(|key| ht.partition_for_keys(key).unwrap() == spilled_partition)
             .expect("spilled partition should have at least one key");
-        let _ = ht.buffer_probe_row(probe_key, 10_000, None).unwrap();
+        let probe_hash = ht.hash_keys(&probe_key);
+        let _ = ht
+            .buffer_probe_row(probe_hash, &probe_key, 10_000, None)
+            .unwrap();
         assert!(
             ht.has_grace_partitions(),
             "probe buffering should enable grace"
         );
 
         ht.begin_unmatched_scan();
-        let mut actual_unmatched = Vec::new();
+        let mut actual_unmatched = vec![];
         while let Some(entry) = ht.next_unmatched() {
             actual_unmatched.push(entry.rowid);
         }
@@ -5484,7 +6103,7 @@ mod hashtests {
         let mut distinct = HashTable::new(config, Arc::new(MemoryIO::new())).unwrap();
         let canonical = Value::from_f64(f64::NAN);
         let _ = join
-            .insert(vec![canonical.clone()], 7, vec![], None)
+            .insert(&[canonical.clone()], 7, NO_PAYLOAD, None)
             .unwrap();
         let _ = join.finalize_build(None).unwrap();
         for (index, bits) in [
@@ -5502,33 +6121,571 @@ mod hashtests {
                 hash_join_key(&[canonical.as_value_ref()], &[CollationSeq::BINARY])
             );
             assert_eq!(
-                join.probe(vec![value.clone()], None)
-                    .unwrap()
-                    .unwrap()
-                    .rowid,
+                join.probe(&[value.clone()], None).unwrap().unwrap().rowid,
                 7
             );
             let inserted = distinct
-                .insert_distinct(&[value.clone()], &[value.as_value_ref()], None)
+                .insert_distinct(&[value.as_value_ref()], None)
                 .unwrap();
             assert!(matches!(inserted, IOResult::Done(v) if v == (index == 0)));
         }
     }
 
     #[test]
+    fn test_clear_resets_grace_and_matched_state_after_spilled_join() {
+        // Given a spilled outer-join hash table in grace processing with buffered probe rows and matched marks
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            // Room for a first chunk, so that the small build after clear stays in memory.
+            mem_budget: 8 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for key in 0..1000 {
+            let k = [Value::from_i64(key)];
+            while let IOResult::IO(_) = ht.insert(&k, key, NO_PAYLOAD, None).unwrap() {}
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+        assert!(ht.has_spilled());
+
+        for key in 0..200 {
+            let probe_key = [Value::from_i64(key)];
+            let hash = ht.hash_keys(&probe_key);
+            let partition_idx = ht.partition_index(hash);
+            if !ht.is_partition_loaded(partition_idx) {
+                while let IOResult::IO(_) =
+                    ht.buffer_probe_row(hash, &probe_key, key, None).unwrap()
+                {}
+            } else if ht
+                .probe_partition_with_hash(partition_idx, hash, &probe_key, None)
+                .unwrap()
+                .is_some()
+            {
+                ht.mark_current_matched();
+            }
+        }
+        while let IOResult::IO(_) = ht.finalize_probe_spill(None).unwrap() {}
+        assert!(ht.grace_begin().unwrap());
+        assert!(ht.has_grace_partitions());
+
+        // When clear resets the table and a small in-memory build is inserted and finalized
+        ht.clear();
+        for key in 10..15 {
+            let k = [Value::from_i64(key)];
+            while let IOResult::IO(_) = ht.insert(&k, key * 10, NO_PAYLOAD, None).unwrap() {}
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+
+        // Then grace state is cleared and unmatched scan emits every new build row in insertion order
+        assert!(!ht.has_spilled());
+        assert!(!ht.has_grace_partitions());
+        assert!(ht.grace_state.is_none());
+        let mut unmatched = vec![];
+        while let Some(row) = ht.next_unmatched() {
+            unmatched.push(row.rowid);
+        }
+        assert_eq!(unmatched, vec![100, 110, 120, 130, 140]);
+    }
+
+    #[test]
+    fn test_probe_nocase_null_miss_unique_and_repeated_duplicate_keys() {
+        // Given a hash table with two rows sharing a duplicate text key, then one unique text key.
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::NOCASE],
+            temp_store: crate::TempStore::Memory,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let _ = ht
+            .insert(&[Value::Text("DupKey".into())], 2, NO_PAYLOAD, None)
+            .unwrap();
+        let _ = ht
+            .insert(&[Value::Text("DUPKEY".into())], 3, NO_PAYLOAD, None)
+            .unwrap();
+        let _ = ht
+            .insert(&[Value::Text("UniqueKey".into())], 1, NO_PAYLOAD, None)
+            .unwrap();
+        let _ = ht.finalize_build(None).unwrap();
+
+        // When probing with a NULL key, a missing key, and the unique key in another case
+        assert!(ht.probe(&[ValueRef::Null], None).unwrap().is_none());
+        assert!(ht
+            .probe(
+                &[ValueRef::Text(TextRef::new("absent", TextSubtype::Text))],
+                None
+            )
+            .unwrap()
+            .is_none());
+        let unique = ht
+            .probe(
+                &[ValueRef::Text(TextRef::new("uniquekey", TextSubtype::Text))],
+                None,
+            )
+            .unwrap()
+            .expect("unique key must match under NOCASE");
+        assert_eq!(unique.rowid(), 1);
+        assert!(ht.next_match().unwrap().is_none());
+
+        // When probing the duplicate key twice in a row
+        let dup_ref = [ValueRef::Text(TextRef::new("dupkey", TextSubtype::Text))];
+        let first = ht.probe(&dup_ref, None).unwrap().unwrap().rowid();
+        let second = ht.next_match().unwrap().unwrap().rowid();
+        assert!(ht.next_match().unwrap().is_none());
+        assert_eq!((first, second), (2, 3));
+
+        let first2 = ht.probe(&dup_ref, None).unwrap().unwrap().rowid();
+        let second2 = ht.next_match().unwrap().unwrap().rowid();
+        assert!(ht.next_match().unwrap().is_none());
+
+        // Then the second duplicate probe finds both rows again
+        assert_eq!((first2, second2), (2, 3));
+    }
+
+    #[test]
+    fn test_row_arena_reads_back_rows_across_chunks() {
+        // Given a fresh RowArena
+        let mut arena = RowArena::default();
+
+        // When inserting 3600 scalar rows, more than one 64 KiB chunk holds
+        for i in 0..3600i64 {
+            let keys = [ValueRef::from_i64(i)];
+            let row = NewRow::new(i as u64, i, &keys, &[] as &[ValueRef]).unwrap();
+            arena.push_new(&row, usize::MAX).unwrap();
+        }
+
+        // Then every row reads back intact
+        for i in 0..3600usize {
+            let row = arena.row(i);
+            assert_eq!(row.hash, i as u64);
+            assert_eq!(row.rowid(), i as i64);
+            assert_eq!(row.key_values(), vec![Value::from_i64(i as i64)]);
+            assert!(row.payload_values().is_empty());
+        }
+    }
+
+    /// A long row gets a chunk of its own size, and the short rows after it go
+    /// to one open chunk, so the chunks hold about the bytes of the rows.
+    #[test]
+    fn test_row_arena_long_rows_leave_no_empty_chunk_ends() {
+        for long_len in [25_000, 34_000, 70_000] {
+            // Given an arena and long rows that alternate with short rows
+            let mut arena = RowArena::default();
+            let long = [Value::from_blob(vec![7; long_len])];
+            let short = [Value::from_i64(1)];
+            let mut row_bytes = 0;
+
+            // When the rows are added
+            for i in 0..40i64 {
+                let keys = [Value::from_i64(i)];
+                let payload = if i % 2 == 0 { &long } else { &short };
+                let row = NewRow::new(i as u64, i, &keys, payload).unwrap();
+                row_bytes += row.len();
+                let push_mem = arena.push_mem(row.len(), usize::MAX);
+                assert_eq!(arena.push_new(&row, usize::MAX).unwrap(), push_mem);
+            }
+
+            // Then the chunks hold the long rows and one first chunk of short rows
+            let capacity = chunk_capacity(&arena);
+            assert!(
+                capacity <= row_bytes + ROW_INITIAL_CHUNK_BYTES,
+                "rows of {long_len} bytes: {row_bytes} bytes of rows take {capacity} bytes"
+            );
+
+            // And drain gives every row back in insertion order
+            let mut rowids = vec![];
+            arena
+                .drain(|hash, bytes| {
+                    let row = HashRow::parse(bytes).unwrap();
+                    assert_eq!(row.hash, hash);
+                    rowids.push(row.rowid());
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(rowids, (0..40).collect::<std::vec::Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn test_single_payload_varint_boundaries_and_spilling() {
+        // Given a 1,000-row table with wide single payloads (>32 KiB total) and edge payload lengths
+        let payloads = [
+            Value::Null,
+            Value::from_i64(0),
+            Value::from_i64(i64::MAX),
+            Value::from_f64(-3.25),
+            Value::Text("a".repeat(57).into()),
+            Value::Text("b".repeat(58).into()),
+            Value::Text("c".repeat(100).into()),
+            Value::from_slice(&vec![0xABu8; 8185]).unwrap(),
+            Value::from_slice(&vec![0xCDu8; 8186]).unwrap(),
+        ];
+
+        // When inserting 1,000 rows (with 2 rows per key) in memory and with a tight budget that forces spilling
+        for mem_budget in [usize::MAX, 32 * 1024] {
+            let io = Arc::new(MemoryIO::new());
+            let config = HashTableConfig {
+                mem_budget,
+                num_keys: 1,
+                collations: vec![CollationSeq::BINARY],
+                temp_store: crate::TempStore::Default,
+                track_matched: false,
+                partition_count: None,
+            };
+            let mut ht = HashTable::new(config, io).unwrap();
+            let wide_payload = Value::Text("p".repeat(100).into());
+            for i in 0..1000i64 {
+                let key = [Value::from_i64(i / 2)];
+                let payload = if (i as usize) < payloads.len() {
+                    payloads[i as usize].try_clone().unwrap()
+                } else {
+                    wide_payload.try_clone().unwrap()
+                };
+                while let IOResult::IO(_) = ht.insert(&key, i, &[payload.as_ref()], None).unwrap() {
+                }
+            }
+            while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+            if mem_budget == usize::MAX {
+                assert!(!ht.has_spilled());
+                assert!(ht.rows.mem_used() > 32 * 1024);
+            } else {
+                assert!(ht.has_spilled());
+            }
+
+            // Then every key returns both matching rows in exact insertion order with intact payloads
+            for k in 0..500i64 {
+                let key = [Value::from_i64(k)];
+                let mut rows: std::vec::Vec<(i64, Value)> = std::vec::Vec::new();
+                if ht.has_spilled() {
+                    let pidx = ht.partition_for_keys(&key).unwrap();
+                    while let IOResult::IO(_) = ht.load_spilled_partition(pidx, None).unwrap() {}
+                    if let Some(first) = ht.probe_partition(pidx, &key, None).unwrap() {
+                        rows.push((
+                            first.rowid(),
+                            first.payload_values()[0].try_clone().unwrap(),
+                        ));
+                        while let Some(next) = ht.next_match().unwrap() {
+                            rows.push((
+                                next.rowid(),
+                                next.payload_values()[0].try_clone().unwrap(),
+                            ));
+                        }
+                    }
+                } else if let Some(first) = ht.probe(&key, None).unwrap() {
+                    rows.push((
+                        first.rowid(),
+                        first.payload_values()[0].try_clone().unwrap(),
+                    ));
+                    while let Some(next) = ht.next_match().unwrap() {
+                        rows.push((next.rowid(), next.payload_values()[0].try_clone().unwrap()));
+                    }
+                }
+                assert_eq!(rows.len(), 2, "budget={mem_budget} k={k}");
+                for (offset, (rowid, payload)) in rows.into_iter().enumerate() {
+                    let expected_rowid = k * 2 + offset as i64;
+                    let expected_payload = if (expected_rowid as usize) < payloads.len() {
+                        &payloads[expected_rowid as usize]
+                    } else {
+                        &wide_payload
+                    };
+                    assert_eq!(rowid, expected_rowid);
+                    assert_eq!(&payload, expected_payload);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_probe_partition_miss_and_null_reset_probe_cursor() {
+        // Given a loaded spilled partition with duplicate keys where probe_partition matched the first row
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for i in 0..200 {
+            let key = if i < 2 { 42 } else { i + 1000 };
+            let k = [Value::from_i64(key)];
+            while let IOResult::IO(_) = ht.insert(&k, i, NO_PAYLOAD, None).unwrap() {}
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+        assert!(ht.has_spilled());
+
+        let dup_key = [Value::from_i64(42)];
+        let dup_partition = ht.partition_for_keys(&dup_key).unwrap();
+        while let IOResult::IO(_) = ht.load_spilled_partition(dup_partition, None).unwrap() {}
+
+        let first = ht
+            .probe_partition(dup_partition, &dup_key, None)
+            .unwrap()
+            .expect("first duplicate row must match");
+        assert_eq!(first.rowid, 0);
+
+        // When probe_partition misses on an absent key in the same partition
+        let missing_key = (10_000i64..20_000)
+            .map(|k| [Value::from_i64(k)])
+            .find(|k| ht.partition_for_keys(k).unwrap() == dup_partition)
+            .expect("found absent key in target partition");
+        assert!(ht
+            .probe_partition(dup_partition, &missing_key, None)
+            .unwrap()
+            .is_none());
+
+        // Then next_match returns None
+        assert!(ht.next_match().unwrap().is_none());
+
+        // When probe_partition matches again and then receives a NULL key
+        assert!(ht
+            .probe_partition(dup_partition, &dup_key, None)
+            .unwrap()
+            .is_some());
+        assert!(ht
+            .probe_partition(dup_partition, &[Value::Null], None)
+            .unwrap()
+            .is_none());
+
+        // Then next_match returns None again
+        assert!(ht.next_match().unwrap().is_none());
+    }
+
+    #[test]
+    fn test_distinct_clear_after_2000_keys_reaccepts_all_keys() {
+        // Given a DISTINCT hash table that holds 2000 keys
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Memory,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        for key in 0..2000 {
+            assert!(insert_distinct_i64(&mut ht, key));
+        }
+
+        // When clear resets the table and the same 2000 keys are inserted twice
+        ht.clear();
+
+        // Then every key is accepted on the first pass and rejected on the second pass
+        for key in 0..2000 {
+            assert!(
+                insert_distinct_i64(&mut ht, key),
+                "key {key} missing after clear"
+            );
+        }
+        for key in 0..2000 {
+            assert!(
+                !insert_distinct_i64(&mut ht, key),
+                "key {key} inserted twice after clear"
+            );
+        }
+
+        // When clear runs once after the full run and again after an empty run
+        ht.clear();
+        ht.clear();
+
+        // Then every key is new again
+        for key in 0..20 {
+            assert!(insert_distinct_i64(&mut ht, key));
+            assert!(!insert_distinct_i64(&mut ht, key));
+        }
+    }
+
+    /// The bytes that the chunks of `rows` hold, used or not.
+    fn chunk_capacity(rows: &RowArena) -> usize {
+        rows.chunks.iter().map(Vec::capacity).sum()
+    }
+
+    #[test]
+    fn test_spill_frees_partition_buffer_memory() {
+        // Given a 1 MiB budget and rows with 256 KiB payloads, so that each
+        // spill writes out partition buffers that hold long rows
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: 1024 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Memory,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let payload = vec![Value::from_blob(vec![7; 256 * 1024])];
+
+        for rowid in 0..64 {
+            // When each row is inserted
+            let key = vec![Value::from_i64(rowid)];
+            while let IOResult::IO(_) = ht.insert(&key, rowid, &payload, None).unwrap() {}
+
+            // Then the partition buffers hold no more memory than the budget,
+            // since the budget stops counting the rows that a spill writes out
+            if let Some(spill_state) = &ht.spill_state {
+                let held: usize = spill_state
+                    .partition_buffers
+                    .iter()
+                    .map(chunk_capacity)
+                    .sum();
+                assert!(
+                    held <= ht.mem_budget,
+                    "partition buffers hold {held} bytes after row {rowid}, budget is {}",
+                    ht.mem_budget
+                );
+            }
+        }
+        assert!(ht.has_spilled(), "hash table should have spilled");
+    }
+
+    #[test]
+    fn test_clear_frees_memory_of_long_rows_and_many_rows() {
+        // Given a DISTINCT whose first run stored one 1 MiB key
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: usize::MAX,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Memory,
+            track_matched: false,
+            partition_count: None,
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let long_key = [Value::from_blob(vec![7; 1024 * 1024])];
+        let long_key_refs = [long_key[0].as_ref()];
+        let insert_long_key = |ht: &mut HashTable| loop {
+            if let IOResult::Done(inserted) = ht.insert_distinct(&long_key_refs, None).unwrap() {
+                return inserted;
+            }
+        };
+        assert!(insert_long_key(&mut ht));
+
+        // When the DISTINCT is cleared for the next run, as HashClear does
+        ht.clear();
+
+        // Then the chunk made for the long row is freed, and the key is new again
+        assert!(
+            chunk_capacity(&ht.rows) <= ROW_CHUNK_BYTES,
+            "cleared rows hold {} bytes",
+            chunk_capacity(&ht.rows)
+        );
+        assert!(insert_long_key(&mut ht));
+        assert!(!insert_long_key(&mut ht));
+
+        // When a run stores many rows, then one run stores a few rows
+        ht.clear();
+        for key in 0..100_000 {
+            assert!(insert_distinct_i64(&mut ht, key));
+        }
+        ht.clear();
+        for key in 0..10 {
+            assert!(insert_distinct_i64(&mut ht, key));
+        }
+        ht.clear();
+
+        // Then the spans of the many rows are freed
+        assert!(
+            ht.rows.spans.capacity() <= 4 * ROW_INITIAL_SPANS_CAP,
+            "cleared rows keep {} spans",
+            ht.rows.spans.capacity()
+        );
+    }
+
+    #[test]
+    fn test_row_arena_and_indexes_boundary_sizes() {
+        // Given row counts at u64 word boundaries (63..65), power-of-two bucket counts (1023..1025), one count past a 64 KiB chunk (3000), and empty or tiny tables
+        let sizes = [0usize, 1, 2, 15, 16, 17, 63, 64, 65, 1023, 1024, 1025, 3000];
+        for &count in &sizes {
+            // When building an outer-join hash table and a DISTINCT hash table of exact size `count`
+            let io = Arc::new(MemoryIO::new());
+            let mut join_ht = HashTable::new(
+                HashTableConfig {
+                    mem_budget: usize::MAX,
+                    num_keys: 1,
+                    collations: vec![CollationSeq::BINARY],
+                    temp_store: crate::TempStore::Memory,
+                    track_matched: true,
+                    partition_count: None,
+                },
+                io.clone(),
+            )
+            .unwrap();
+            let mut distinct_ht = HashTable::new(
+                HashTableConfig {
+                    mem_budget: usize::MAX,
+                    num_keys: 1,
+                    collations: vec![CollationSeq::BINARY],
+                    temp_store: crate::TempStore::Memory,
+                    track_matched: false,
+                    partition_count: None,
+                },
+                io,
+            )
+            .unwrap();
+            for i in 0..count {
+                let k = i as i64;
+                let key = [Value::from_i64(k)];
+                let _ = join_ht.insert(&key, k, NO_PAYLOAD, None).unwrap();
+                assert!(insert_distinct_i64(&mut distinct_ht, k));
+            }
+            let _ = join_ht.finalize_build(None).unwrap();
+
+            // Then every boundary position matches, marks, unmatches, and deduplicates accurately
+            let mut expected_unmatched = vec![];
+            for i in 0..count {
+                let k = i as i64;
+                assert!(!insert_distinct_i64(&mut distinct_ht, k));
+                let matched = join_ht.probe(&[Value::from_i64(k)], None).unwrap();
+                assert_eq!(matched.map(|row| row.rowid), Some(k));
+                // Leave positions at word and bucket-count boundaries unmatched.
+                if matches!(i, 0 | 63 | 64 | 65 | 1023 | 1024 | 1025) || i + 1 == count {
+                    expected_unmatched.push(k);
+                } else {
+                    join_ht.mark_current_matched();
+                }
+                assert!(join_ht.next_match().unwrap().is_none());
+            }
+            assert!(join_ht
+                .probe(&[Value::from_i64(count as i64 + 1)], None)
+                .unwrap()
+                .is_none());
+
+            join_ht.begin_unmatched_scan();
+            let mut actual_unmatched = vec![];
+            while let Some(row) = join_ht.next_unmatched() {
+                actual_unmatched.push(row.rowid);
+            }
+            assert_eq!(actual_unmatched, expected_unmatched, "size={count}");
+        }
+    }
+
+    #[test]
     fn test_hash_join_differential_oracle_in_memory_and_spilled() {
-        // Given adversarial join workloads covering collations, NULLs, numeric equivalence, and payloads
+        // Given adversarial multi-column datasets with skew, NULLs, int/float equivalence, and collations
         let configs = [
-            (usize::MAX, vec![CollationSeq::BINARY], false),
-            (usize::MAX, vec![CollationSeq::NOCASE], true),
+            (usize::MAX, vec![CollationSeq::BINARY], true),
+            (2048, vec![CollationSeq::BINARY], true),
             (
                 usize::MAX,
-                vec![CollationSeq::BINARY, CollationSeq::RTRIM],
+                vec![CollationSeq::BINARY, CollationSeq::NOCASE],
                 true,
             ),
-            (2048, vec![CollationSeq::BINARY], false),
-            (3072, vec![CollationSeq::NOCASE], true),
             (3072, vec![CollationSeq::BINARY, CollationSeq::RTRIM], true),
+            // Single-key NOCASE reaches the short-text NOCASE paths of the key comparators,
+            // and no payload checks rows whose payload record is empty.
+            (usize::MAX, vec![CollationSeq::NOCASE], false),
+            (3072, vec![CollationSeq::NOCASE], false),
         ];
 
         for (case_idx, (mem_budget, collations, with_payload)) in configs.iter().enumerate() {
@@ -5536,7 +6693,6 @@ mod hashtests {
             let io = Arc::new(MemoryIO::new());
             let mut ht = HashTable::new(
                 HashTableConfig {
-                    initial_buckets: 64,
                     mem_budget: *mem_budget,
                     num_keys: collations.len(),
                     collations: collations.clone(),
@@ -5552,84 +6708,89 @@ mod hashtests {
             )
             .unwrap();
 
-            let num_build = 320usize;
-            let mut build_rows: Vec<(Vec<Value>, i64)> = vec![];
-
-            // When inserting build rows, finalizing, probing across two probe passes, and scanning unmatched rows
-            for rowid in 0..num_build as i64 {
-                let keys: Vec<Value> = (0..collations.len())
-                    .map(|k| gen_adversarial_value(&mut rng, k))
-                    .try_collect()
-                    .unwrap();
-                let payload = if *with_payload {
-                    vec![Value::from_i64(rowid * 3)]
-                } else {
-                    vec![]
-                };
-                let keys_for_insert: Vec<Value> = keys
-                    .iter()
-                    .map(|v| v.try_clone().unwrap())
-                    .try_collect()
-                    .unwrap();
-                let mut res = ht
-                    .insert_pending(
-                        PendingHashInsert {
-                            key_values: keys_for_insert,
-                            rowid,
-                            payload_values: payload,
-                        },
-                        None,
-                    )
-                    .unwrap();
-                while let HashInsertResult::IO { pending, .. } = res {
-                    res = ht.insert_pending(pending, None).unwrap();
+            // Run two full build/probe/re-probe cycles separated by clear().
+            for cycle in 0..2 {
+                if cycle > 0 {
+                    ht.clear();
                 }
-                build_rows.push((keys, rowid));
-            }
-            while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+                let num_build = if cycle == 0 { 320 } else { 140 };
+                let mut build_rows: Vec<(Vec<Value>, i64)> = vec![];
 
-            for pass in 0..2 {
-                if pass > 0 {
-                    ht.begin_probe_pass();
-                }
-                let mut oracle_matched = vec![false; build_rows.len()];
-                for _ in 0..200 {
-                    let probe_keys: Vec<Value> = (0..collations.len())
+                // When inserting build rows, finalizing, probing across two probe passes, and scanning unmatched rows
+                for rowid in 0..num_build as i64 {
+                    let keys: Vec<Value> = (0..collations.len())
                         .map(|k| gen_adversarial_value(&mut rng, k))
                         .try_collect()
                         .unwrap();
-                    let actual = probe_all_rowids(&mut ht, &probe_keys, *with_payload);
-                    let mut expected = vec![];
-                    if !has_null_key(&probe_keys) {
-                        for (idx, (bkeys, rowid)) in build_rows.iter().enumerate() {
-                            if keys_equal(bkeys, &probe_keys, collations) {
-                                expected.push(*rowid);
-                                oracle_matched[idx] = true;
+                    let payload = if *with_payload {
+                        vec![Value::from_i64(rowid * 3)]
+                    } else {
+                        vec![]
+                    };
+                    while let IOResult::IO(_) = ht.insert(&keys, rowid, &payload, None).unwrap() {}
+                    build_rows.push((keys, rowid));
+                }
+                while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+
+                for pass in 0..2 {
+                    if pass > 0 {
+                        ht.begin_probe_pass();
+                    }
+                    let mut oracle_matched = vec![false; build_rows.len()];
+                    for _ in 0..200 {
+                        let probe_keys: Vec<Value> = (0..collations.len())
+                            .map(|k| gen_adversarial_value(&mut rng, k))
+                            .try_collect()
+                            .unwrap();
+                        let actual = probe_all_rowids(&mut ht, &probe_keys, *with_payload);
+                        let mut expected = vec![];
+                        if !has_null_key(&probe_keys) {
+                            let probe_refs: SmallVec<[ValueRef; 4]> =
+                                probe_keys.iter().map(Value::as_ref).collect();
+                            for (idx, (bkeys, rowid)) in build_rows.iter().enumerate() {
+                                let build_refs: SmallVec<[ValueRef; 4]> =
+                                    bkeys.iter().map(Value::as_ref).collect();
+                                if keys_match(
+                                    &build_refs,
+                                    &probe_refs,
+                                    collations,
+                                    NullKeys::NeverEqual,
+                                ) {
+                                    expected.push(*rowid);
+                                    oracle_matched[idx] = true;
+                                }
                             }
                         }
+                        // Then every probe matches the exact same rowids in exact insertion order
+                        assert_eq!(
+                            actual, expected,
+                            "case={case_idx} cycle={cycle} pass={pass} probe={probe_keys:?}"
+                        );
                     }
-                    // Then every probe matches the exact same rowids in exact insertion order
-                    assert_eq!(
-                        actual, expected,
-                        "case={case_idx} pass={pass} probe={probe_keys:?}"
-                    );
-                }
 
-                // Then the unmatched scan emits every build row that no probe matched
-                let mut actual_unmatched = collect_all_unmatched_rowids(&mut ht);
-                let mut expected_unmatched: Vec<i64> = build_rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(idx, _)| !oracle_matched[*idx])
-                    .map(|(_, (_, rowid))| *rowid)
-                    .try_collect()
-                    .unwrap();
-                actual_unmatched.sort_unstable();
-                expected_unmatched.sort_unstable();
-                assert_eq!(
-                    actual_unmatched, expected_unmatched,
-                    "unmatched set mismatch case={case_idx} pass={pass}"
-                );
+                    // Then the unmatched scan emits every build row that no probe matched
+                    let mut actual_unmatched = collect_all_unmatched_rowids(&mut ht);
+                    let mut expected_unmatched: Vec<i64> = build_rows
+                        .iter()
+                        .enumerate()
+                        .filter(|(idx, _)| !oracle_matched[*idx])
+                        .map(|(_, (_, rowid))| *rowid)
+                        .try_collect()
+                        .unwrap();
+                    if !ht.has_spilled() {
+                        assert_eq!(
+                            actual_unmatched, expected_unmatched,
+                            "in-memory unmatched order mismatch case={case_idx} cycle={cycle} pass={pass}"
+                        );
+                    } else {
+                        actual_unmatched.sort_unstable();
+                        expected_unmatched.sort_unstable();
+                        assert_eq!(
+                            actual_unmatched, expected_unmatched,
+                            "spilled unmatched set mismatch case={case_idx} cycle={cycle} pass={pass}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -5651,7 +6812,6 @@ mod hashtests {
             let io = Arc::new(MemoryIO::new());
             let mut ht = HashTable::new(
                 HashTableConfig {
-                    initial_buckets: 64,
                     mem_budget: *mem_budget,
                     num_keys: collations.len(),
                     collations: collations.clone(),
@@ -5669,7 +6829,7 @@ mod hashtests {
 
             // When running each burst separated by clear()
             for (burst_idx, &count) in burst_sizes.iter().enumerate() {
-                ht.clear().unwrap();
+                ht.clear();
                 let mut oracle_seen: Vec<Vec<Value>> = vec![];
                 for step in 0..count {
                     let key_values: Vec<Value> = (0..collations.len())
@@ -5686,285 +6846,32 @@ mod hashtests {
                         })
                         .try_collect()
                         .unwrap();
-                    let key_refs: smallvec::SmallVec<[ValueRef; 4]> =
+                    let key_refs: SmallVec<[ValueRef; 4]> =
                         key_values.iter().map(Value::as_ref).collect();
                     let actual = loop {
                         if let IOResult::Done(inserted) =
-                            ht.insert_distinct(&key_values, &key_refs, None).unwrap()
+                            ht.insert_distinct(&key_refs, None).unwrap()
                         {
                             break inserted;
                         }
                     };
-                    let already_seen = oracle_seen
-                        .iter()
-                        .any(|seen| keys_equal_distinct(seen, &key_refs, collations));
+                    let already_seen = oracle_seen.iter().any(|seen| {
+                        let seen_refs: SmallVec<[ValueRef; 4]> =
+                            seen.iter().map(Value::as_ref).collect();
+                        keys_match(&seen_refs, &key_refs, collations, NullKeys::EqualEachOther)
+                    });
                     let expected = !already_seen;
+                    if expected {
+                        oracle_seen.push(key_values.clone());
+                    }
                     // Then insert_distinct agrees with the reference oracle on every single row
                     assert_eq!(
                         actual, expected,
                         "case={case_idx} burst={burst_idx} step={step} keys={key_values:?}"
                     );
-                    drop(key_refs);
-                    if expected {
-                        oracle_seen.push(key_values);
-                    }
                 }
             }
         }
-    }
-
-    #[test]
-    fn test_memory_yield_io_async_spilled_join_grace_and_distinct() {
-        // Given a yield-forcing MemoryYieldIO backend and a tight 1 KiB budget so every spill/load suspends on I/O
-        use crate::io::{MemoryYieldIO, IO};
-        fn step_until_done<T>(
-            io: &Arc<MemoryYieldIO>,
-            yields: &mut usize,
-            mut f: impl FnMut() -> IOResultOr<T>,
-        ) -> T {
-            loop {
-                match f().unwrap() {
-                    IOResult::Done(v) => return v,
-                    IOResult::IO(_) => {
-                        *yields += 1;
-                        io.step().unwrap();
-                    }
-                }
-            }
-        }
-        let io = Arc::new(MemoryYieldIO::new());
-
-        // When running a full spilled Grace outer join (duplicate keys, NULLs, payloads, two probe passes)
-        let config = HashTableConfig {
-            initial_buckets: 64,
-            mem_budget: 1024,
-            num_keys: 1,
-            collations: vec![CollationSeq::NOCASE],
-            temp_store: crate::TempStore::Default,
-            track_matched: true,
-            partition_count: Some(4),
-        };
-        let mut ht = HashTable::new(config.clone(), io.clone()).unwrap();
-        let mut build_rows: std::vec::Vec<(Value, i64, String)> = std::vec::Vec::new();
-        let mut yields = 0usize;
-        for rowid in 0..160i64 {
-            let key = if rowid % 17 == 0 {
-                Value::Null
-            } else {
-                let k = rowid % 50;
-                if rowid % 2 == 0 {
-                    Value::Text(format!("Key_{k:03}").into())
-                } else {
-                    Value::Text(format!("KEY_{k:03}").into())
-                }
-            };
-            let payload = format!(
-                "payload_{rowid:04}_{}",
-                "x".repeat((rowid as usize % 70) + 20)
-            );
-            build_rows.push((key.try_clone().unwrap(), rowid, payload.clone()));
-            let payload_val = Value::Text(payload.into());
-            let mut res = ht
-                .insert_pending(
-                    PendingHashInsert {
-                        key_values: vec![key.try_clone().unwrap()],
-                        rowid,
-                        payload_values: vec![payload_val],
-                    },
-                    None,
-                )
-                .unwrap();
-            while let HashInsertResult::IO { pending, .. } = res {
-                yields += 1;
-                io.step().unwrap();
-                res = ht.insert_pending(pending, None).unwrap();
-            }
-        }
-        step_until_done(&io, &mut yields, || {
-            ht.finalize_build(None).map(|r| match r {
-                IOResult::Done(()) => IOResult::Done(true),
-                IOResult::IO(c) => IOResult::IO(c),
-            })
-        });
-        assert!(ht.has_spilled());
-        assert!(yields > 0, "spilled build must yield on MemoryYieldIO");
-
-        let probe_keys: std::vec::Vec<Value> = (0..70)
-            .map(|i| {
-                if i % 15 == 0 {
-                    Value::Null
-                } else {
-                    Value::Text(format!("key_{:03}", i % 60).into())
-                }
-            })
-            .collect();
-
-        for pass in 0..2 {
-            if pass > 0 {
-                ht.begin_probe_pass();
-            }
-            let mut matched_pairs: std::vec::Vec<(i64, usize)> = std::vec::Vec::new();
-            let mut matched_build: std::collections::HashSet<i64> =
-                std::collections::HashSet::new();
-            for (probe_idx, pkey) in probe_keys.iter().enumerate() {
-                if matches!(pkey, Value::Null) {
-                    continue;
-                }
-                let pidx = ht.partition_for_keys(std::slice::from_ref(pkey)).unwrap();
-                if ht.is_partition_loaded(pidx) {
-                    if let Some(entry) = ht
-                        .probe_partition(pidx, std::slice::from_ref(pkey), None)
-                        .unwrap()
-                    {
-                        assert_eq!(
-                            entry.payload_values[0],
-                            Value::Text(build_rows[entry.rowid as usize].2.clone().into())
-                        );
-                        matched_pairs.push((entry.rowid, probe_idx));
-                        matched_build.insert(entry.rowid);
-                        ht.mark_current_matched();
-                        while let Some(next) = ht.next_match().unwrap() {
-                            matched_pairs.push((next.rowid, probe_idx));
-                            matched_build.insert(next.rowid);
-                            ht.mark_current_matched();
-                        }
-                    }
-                } else {
-                    // Mirror op_hash_probe: buffer_probe_row pushes the row before returning
-                    // IOResult::IO when the probe buffer flushes, so step_io drains the write
-                    // rather than re-calling buffer_probe_row.
-                    if let IOResult::IO(_) = ht
-                        .buffer_probe_row(vec![pkey.try_clone().unwrap()], probe_idx as i64, None)
-                        .unwrap()
-                    {
-                        yields += 1;
-                        io.step().unwrap();
-                    }
-                }
-            }
-            step_until_done(&io, &mut yields, || {
-                ht.finalize_probe_spill(None).map(|r| match r {
-                    IOResult::Done(()) => IOResult::Done(true),
-                    IOResult::IO(c) => IOResult::IO(c),
-                })
-            });
-
-            let mut unmatched: std::vec::Vec<i64> = std::vec::Vec::new();
-            ht.begin_unmatched_scan();
-            while let Some(entry) = ht.next_unmatched() {
-                unmatched.push(entry.rowid);
-            }
-
-            if ht.grace_begin().unwrap() {
-                loop {
-                    let loaded =
-                        step_until_done(&io, &mut yields, || ht.grace_load_current_partition(None));
-                    if !loaded {
-                        break;
-                    }
-                    loop {
-                        let Some(probe) =
-                            step_until_done(&io, &mut yields, || ht.grace_next_probe_entry())
-                        else {
-                            break;
-                        };
-                        let pidx = ht.partition_for_keys(&probe.key_values).unwrap();
-                        if let Some(entry) =
-                            ht.probe_partition(pidx, &probe.key_values, None).unwrap()
-                        {
-                            assert_eq!(
-                                entry.payload_values[0],
-                                Value::Text(build_rows[entry.rowid as usize].2.clone().into())
-                            );
-                            matched_pairs.push((entry.rowid, probe.probe_rowid as usize));
-                            matched_build.insert(entry.rowid);
-                            ht.mark_current_matched();
-                            while let Some(next) = ht.next_match().unwrap() {
-                                matched_pairs.push((next.rowid, probe.probe_rowid as usize));
-                                matched_build.insert(next.rowid);
-                                ht.mark_current_matched();
-                            }
-                        }
-                    }
-                    ht.begin_unmatched_scan();
-                    while let Some(entry) = ht.next_unmatched() {
-                        unmatched.push(entry.rowid);
-                    }
-                    if !ht.grace_advance_partition() {
-                        break;
-                    }
-                }
-            }
-
-            // Then matched pairs and unmatched outer-join build rows match the SQL oracle on both passes
-            let mut expected_pairs: std::vec::Vec<(i64, usize)> = std::vec::Vec::new();
-            let mut expected_matched: std::collections::HashSet<i64> =
-                std::collections::HashSet::new();
-            for (probe_idx, pkey) in probe_keys.iter().enumerate() {
-                if matches!(pkey, Value::Null) {
-                    continue;
-                }
-                for (bkey, rowid, _) in &build_rows {
-                    if !matches!(bkey, Value::Null)
-                        && CollationSeq::NOCASE
-                            .compare(bkey.as_ref(), pkey.as_ref())
-                            .is_eq()
-                    {
-                        expected_pairs.push((*rowid, probe_idx));
-                        expected_matched.insert(*rowid);
-                    }
-                }
-            }
-            matched_pairs.sort_unstable();
-            expected_pairs.sort_unstable();
-            assert_eq!(matched_pairs, expected_pairs, "pass={pass}");
-            assert_eq!(matched_build, expected_matched, "pass={pass}");
-
-            let mut expected_unmatched: std::vec::Vec<i64> = build_rows
-                .iter()
-                .filter(|(_, rowid, _)| !expected_matched.contains(rowid))
-                .map(|(_, rowid, _)| *rowid)
-                .collect();
-            unmatched.sort_unstable();
-            expected_unmatched.sort_unstable();
-            assert_eq!(unmatched, expected_unmatched, "pass={pass}");
-        }
-
-        // When running a spilled NOCASE DISTINCT workload on the same MemoryYieldIO
-        let mut distinct_ht = HashTable::new(config, io.clone()).unwrap();
-        let mut distinct_yields = 0usize;
-        let mut oracle: std::collections::HashSet<Option<String>> =
-            std::collections::HashSet::new();
-        for i in 0..320usize {
-            let key = if i % 23 == 0 {
-                Value::Null
-            } else {
-                let id = i % 95;
-                if i % 2 == 0 {
-                    Value::Text(format!("Item_{id:03}_padding_to_spill").into())
-                } else {
-                    Value::Text(format!("ITEM_{id:03}_PADDING_TO_SPILL").into())
-                }
-            };
-            let key_refs = [key.as_ref()];
-            let inserted = step_until_done(&io, &mut distinct_yields, || {
-                distinct_ht.insert_distinct(std::slice::from_ref(&key), &key_refs, None)
-            });
-            let canonical = match &key {
-                Value::Null => None,
-                Value::Text(t) => Some(t.as_str().to_ascii_lowercase()),
-                _ => unreachable!(),
-            };
-            let expected = oracle.insert(canonical);
-
-            // Then every spilled DISTINCT decision matches the reference set across async yields
-            assert_eq!(inserted, expected, "i={i} key={key:?}");
-        }
-        assert!(distinct_ht.has_spilled());
-        assert!(
-            distinct_yields > 0,
-            "spilled DISTINCT must yield on MemoryYieldIO"
-        );
     }
 
     /// Deterministic PRNG for adversarial randomized differential tests.
@@ -6032,39 +6939,32 @@ mod hashtests {
                 {
                 }
             }
-            if let Some(entry) = ht.probe_partition(partition_idx, probe_keys, None).unwrap() {
+            if let Some(row) = ht.probe_partition(partition_idx, probe_keys, None).unwrap() {
                 if with_payload {
-                    assert_eq!(entry.payload_values, vec![Value::from_i64(entry.rowid * 3)]);
+                    assert_eq!(row.payload_values(), vec![Value::from_i64(row.rowid * 3)]);
                 }
-                rowids.push(entry.rowid);
+                rowids.push(row.rowid);
                 ht.mark_current_matched();
                 while let Some(next) = ht.next_match().unwrap() {
                     if with_payload {
-                        assert_eq!(next.payload_values, vec![Value::from_i64(next.rowid * 3)]);
+                        assert_eq!(next.payload_values(), vec![Value::from_i64(next.rowid * 3)]);
                     }
                     rowids.push(next.rowid);
                     ht.mark_current_matched();
                 }
             }
-        } else {
-            let owned_keys: Vec<Value> = probe_keys
-                .iter()
-                .map(|v| v.try_clone().unwrap())
-                .try_collect()
-                .unwrap();
-            if let Some(entry) = ht.probe(owned_keys, None).unwrap() {
+        } else if let Some(row) = ht.probe(probe_keys, None).unwrap() {
+            if with_payload {
+                assert_eq!(row.payload_values(), vec![Value::from_i64(row.rowid * 3)]);
+            }
+            rowids.push(row.rowid);
+            ht.mark_current_matched();
+            while let Some(next) = ht.next_match().unwrap() {
                 if with_payload {
-                    assert_eq!(entry.payload_values, vec![Value::from_i64(entry.rowid * 3)]);
+                    assert_eq!(next.payload_values(), vec![Value::from_i64(next.rowid * 3)]);
                 }
-                rowids.push(entry.rowid);
+                rowids.push(next.rowid);
                 ht.mark_current_matched();
-                while let Some(next) = ht.next_match().unwrap() {
-                    if with_payload {
-                        assert_eq!(next.payload_values, vec![Value::from_i64(next.rowid * 3)]);
-                    }
-                    rowids.push(next.rowid);
-                    ht.mark_current_matched();
-                }
             }
         }
         rowids
@@ -6074,8 +6974,8 @@ mod hashtests {
         ht.begin_unmatched_scan();
         let mut unmatched = vec![];
         loop {
-            if let Some(entry) = ht.next_unmatched() {
-                unmatched.push(entry.rowid);
+            if let Some(row) = ht.next_unmatched() {
+                unmatched.push(row.rowid);
                 continue;
             }
             if ht.has_spilled() {
@@ -6090,5 +6990,1131 @@ mod hashtests {
             break;
         }
         unmatched
+    }
+
+    fn keys_match(
+        key1: &[ValueRef],
+        key2: &[ValueRef],
+        collations: &[CollationSeq],
+        nulls: NullKeys,
+    ) -> bool {
+        key1.len() == key2.len()
+            && key1
+                .iter()
+                .zip(key2)
+                .zip(collations)
+                .all(|((v1, v2), collation)| nulls.values_equal(*v1, *v2, collation))
+    }
+
+    #[test]
+    fn test_key_record_comparators_match_reference_oracle_all_pairs() {
+        // Given an adversarial corpus of SQLite values across all types, varint boundaries, collations, and NULLs
+        let corpus = [
+            Value::Null,
+            Value::from_i64(0),
+            Value::from_f64(0.0),
+            Value::from_f64(-0.0),
+            Value::from_i64(1),
+            Value::from_f64(1.0),
+            Value::from_i64(-1),
+            Value::from_f64(-1.0),
+            Value::from_i64(1i64 << 53),
+            Value::from_f64((1i64 << 53) as f64),
+            Value::from_i64((1i64 << 53) + 1),
+            Value::from_i64(i64::MIN),
+            Value::from_f64(i64::MIN as f64),
+            Value::from_i64(i64::MAX),
+            Value::from_f64(i64::MAX as f64),
+            Value::from_f64(f64::INFINITY),
+            Value::from_f64(f64::NEG_INFINITY),
+            Value::from_f64(f64::from_bits(0x7ff8_0000_0000_0000)),
+            Value::Text("".into()),
+            Value::Text("   ".into()),
+            Value::Text("abc".into()),
+            Value::Text("ABC".into()),
+            Value::Text("abc  ".into()),
+            Value::Text("aB\0xyz".into()),
+            Value::Text("Ab\0QQQ".into()),
+            Value::Text("aB\0xyzz".into()),
+            Value::Text("Ä".into()),
+            Value::Text("ä".into()),
+            Value::Text("a".repeat(57).into()),
+            Value::Text("A".repeat(57).into()),
+            Value::Text("a".repeat(58).into()),
+            Value::Text("A".repeat(58).into()),
+            Value::Text("z".repeat(8186).into()),
+            Value::from_slice(&[]).unwrap(),
+            Value::from_slice(b"abc").unwrap(),
+            Value::from_slice(&[0x5Au8; 57]).unwrap(),
+            Value::from_slice(&[0x5Au8; 58]).unwrap(),
+        ];
+        let mut encoded: std::vec::Vec<Vec<u8>> = std::vec::Vec::with_capacity(corpus.len());
+        for value in &corpus {
+            let mut rec = vec![];
+            build_record(&mut rec, std::slice::from_ref(value)).unwrap();
+            encoded.push(rec);
+        }
+
+        // When comparing every (stored, probe) pair across BINARY, NOCASE, RTRIM, and both NullKeys modes
+        for collation in [
+            CollationSeq::BINARY,
+            CollationSeq::NOCASE,
+            CollationSeq::RTRIM,
+        ] {
+            let cols = [collation.clone()];
+            for (i, stored_val) in corpus.iter().enumerate() {
+                for (j, probe_val) in corpus.iter().enumerate() {
+                    let cmp_eq = collation
+                        .compare(stored_val.as_ref(), probe_val.as_ref())
+                        .is_eq();
+                    let non_null_pair =
+                        !matches!(stored_val, Value::Null) && !matches!(probe_val, Value::Null);
+
+                    // Then key_record_equals_values matches the reference oracle for both NullKeys modes
+                    let expected_never = non_null_pair && cmp_eq;
+                    let actual_never = key_record_equals_values(
+                        &encoded[i],
+                        std::slice::from_ref(probe_val),
+                        &cols,
+                        NullKeys::NeverEqual,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual_never, expected_never,
+                        "NeverEqual mismatch collation={collation:?} stored={stored_val:?} probe={probe_val:?}"
+                    );
+
+                    let actual_equal = key_record_equals_values(
+                        &encoded[i],
+                        std::slice::from_ref(probe_val),
+                        &cols,
+                        NullKeys::EqualEachOther,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        actual_equal, cmp_eq,
+                        "EqualEachOther mismatch collation={collation:?} stored={stored_val:?} probe={probe_val:?}"
+                    );
+
+                    // Then key_records_equal matches the reference oracle on every valid caller precondition
+                    let rec_equal = key_records_equal(
+                        &encoded[i],
+                        &encoded[j],
+                        &cols,
+                        NullKeys::EqualEachOther,
+                    )
+                    .unwrap();
+                    assert_eq!(
+                        rec_equal, cmp_eq,
+                        "key_records_equal EqualEachOther mismatch collation={collation:?} stored={stored_val:?} probe={probe_val:?}"
+                    );
+                    if !matches!(probe_val, Value::Null) {
+                        let rec_never = key_records_equal(
+                            &encoded[i],
+                            &encoded[j],
+                            &cols,
+                            NullKeys::NeverEqual,
+                        )
+                        .unwrap();
+                        assert_eq!(
+                            rec_never, expected_never,
+                            "key_records_equal NeverEqual mismatch collation={collation:?} stored={stored_val:?} probe={probe_val:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_memory_yield_io_async_spilled_join_grace_and_distinct() {
+        // Given a yield-forcing MemoryYieldIO backend and a tight 1 KiB budget so every spill/load suspends on I/O
+        use crate::io::{MemoryYieldIO, IO};
+        fn step_until_done<T>(
+            io: &Arc<MemoryYieldIO>,
+            yields: &mut usize,
+            mut f: impl FnMut() -> IOResultOr<T>,
+        ) -> T {
+            loop {
+                match f().unwrap() {
+                    IOResult::Done(v) => return v,
+                    IOResult::IO(_) => {
+                        *yields += 1;
+                        io.step().unwrap();
+                    }
+                }
+            }
+        }
+        let io = Arc::new(MemoryYieldIO::new());
+
+        // When running a full spilled Grace outer join (with duplicate keys, NULLs, payloads, two probe passes, and clear)
+        let config = HashTableConfig {
+            mem_budget: 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::NOCASE],
+            temp_store: crate::TempStore::Default,
+            track_matched: true,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io.clone()).unwrap();
+        let mut build_rows: std::vec::Vec<(Value, i64, String)> = std::vec::Vec::new();
+        let mut yields = 0usize;
+        for rowid in 0..160i64 {
+            let key = if rowid % 17 == 0 {
+                Value::Null
+            } else {
+                let k = rowid % 50;
+                if rowid % 2 == 0 {
+                    Value::Text(format!("Key_{k:03}").into())
+                } else {
+                    Value::Text(format!("KEY_{k:03}").into())
+                }
+            };
+            let payload = format!(
+                "payload_{rowid:04}_{}",
+                "x".repeat((rowid as usize % 70) + 20)
+            );
+            build_rows.push((key.try_clone().unwrap(), rowid, payload.clone()));
+            let payload_val = Value::Text(payload.into());
+            step_until_done(&io, &mut yields, || {
+                ht.insert(
+                    std::slice::from_ref(&key),
+                    rowid,
+                    std::slice::from_ref(&payload_val),
+                    None,
+                )
+            });
+        }
+        step_until_done(&io, &mut yields, || {
+            ht.finalize_build(None).map(|r| match r {
+                IOResult::Done(()) => IOResult::Done(true),
+                IOResult::IO(c) => IOResult::IO(c),
+            })
+        });
+        assert!(ht.has_spilled());
+        assert!(yields > 0, "spilled build must yield on MemoryYieldIO");
+
+        let probe_keys: std::vec::Vec<Value> = (0..70)
+            .map(|i| {
+                if i % 15 == 0 {
+                    Value::Null
+                } else {
+                    Value::Text(format!("key_{:03}", i % 60).into())
+                }
+            })
+            .collect();
+
+        for pass in 0..2 {
+            if pass > 0 {
+                ht.begin_probe_pass();
+            }
+            let mut matched_pairs: std::vec::Vec<(i64, usize)> = std::vec::Vec::new();
+            let mut matched_build: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            for (probe_idx, pkey) in probe_keys.iter().enumerate() {
+                if matches!(pkey, Value::Null) {
+                    continue;
+                }
+                let hash = ht.hash_keys(std::slice::from_ref(pkey));
+                let pidx = ht.partition_index(hash);
+                if ht.is_partition_loaded(pidx) {
+                    if let Some(row) = ht
+                        .probe_partition_with_hash(pidx, hash, std::slice::from_ref(pkey), None)
+                        .unwrap()
+                    {
+                        assert_eq!(
+                            row.payload_values()[0],
+                            Value::Text(build_rows[row.rowid() as usize].2.clone().into())
+                        );
+                        matched_pairs.push((row.rowid(), probe_idx));
+                        matched_build.insert(row.rowid());
+                        ht.mark_current_matched();
+                        while let Some(next) = ht.next_match().unwrap() {
+                            matched_pairs.push((next.rowid(), probe_idx));
+                            matched_build.insert(next.rowid());
+                            ht.mark_current_matched();
+                        }
+                    }
+                } else {
+                    // Mirror op_hash_probe: buffer_probe_row pushes the row before returning
+                    // a spill write completion, so await I/O without re-inserting the row.
+                    if let IOResult::IO(_) = ht
+                        .buffer_probe_row(hash, std::slice::from_ref(pkey), probe_idx as i64, None)
+                        .unwrap()
+                    {
+                        yields += 1;
+                        io.step().unwrap();
+                    }
+                }
+            }
+            step_until_done(&io, &mut yields, || {
+                ht.finalize_probe_spill(None).map(|r| match r {
+                    IOResult::Done(()) => IOResult::Done(true),
+                    IOResult::IO(c) => IOResult::IO(c),
+                })
+            });
+
+            // Collect unmatched from in-memory partitions before grace starts
+            ht.begin_unmatched_scan();
+            let mut unmatched: std::vec::Vec<i64> = std::vec::Vec::new();
+            while let Some(row) = ht.next_unmatched() {
+                unmatched.push(row.rowid());
+            }
+
+            if ht.grace_begin().unwrap() {
+                loop {
+                    let has_part =
+                        step_until_done(&io, &mut yields, || ht.grace_load_current_partition(None));
+                    if !has_part {
+                        break;
+                    }
+                    loop {
+                        let maybe_probe: Option<(Vec<Value>, i64)> = loop {
+                            match ht.grace_next_probe_entry().unwrap() {
+                                IOResult::Done(opt) => {
+                                    break opt.map(|r| (r.key_values(), r.rowid()))
+                                }
+                                IOResult::IO(_) => {
+                                    yields += 1;
+                                    io.step().unwrap();
+                                }
+                            }
+                        };
+                        let Some((keys, probe_rowid)) = maybe_probe else {
+                            break;
+                        };
+                        let pidx = ht.partition_for_keys(&keys).unwrap();
+                        if let Some(row) = ht.probe_partition(pidx, &keys, None).unwrap() {
+                            assert_eq!(
+                                row.payload_values()[0],
+                                Value::Text(build_rows[row.rowid() as usize].2.clone().into())
+                            );
+                            matched_pairs.push((row.rowid(), probe_rowid as usize));
+                            matched_build.insert(row.rowid());
+                            ht.mark_current_matched();
+                            while let Some(next) = ht.next_match().unwrap() {
+                                matched_pairs.push((next.rowid(), probe_rowid as usize));
+                                matched_build.insert(next.rowid());
+                                ht.mark_current_matched();
+                            }
+                        }
+                    }
+                    ht.begin_unmatched_scan();
+                    while let Some(row) = ht.next_unmatched() {
+                        unmatched.push(row.rowid());
+                    }
+                    if !ht.grace_advance_partition() {
+                        break;
+                    }
+                }
+            }
+
+            // Then matched pairs and unmatched outer-join build rows match the SQL oracle on both passes
+            let mut expected_pairs: std::vec::Vec<(i64, usize)> = std::vec::Vec::new();
+            let mut expected_matched: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            for (probe_idx, pkey) in probe_keys.iter().enumerate() {
+                if matches!(pkey, Value::Null) {
+                    continue;
+                }
+                for (bkey, rowid, _) in &build_rows {
+                    if !matches!(bkey, Value::Null)
+                        && CollationSeq::NOCASE.values_equal(bkey.as_ref(), pkey.as_ref())
+                    {
+                        expected_pairs.push((*rowid, probe_idx));
+                        expected_matched.insert(*rowid);
+                    }
+                }
+            }
+            matched_pairs.sort_unstable();
+            expected_pairs.sort_unstable();
+            assert_eq!(matched_pairs, expected_pairs, "pass={pass}");
+            assert_eq!(matched_build, expected_matched, "pass={pass}");
+
+            let mut expected_unmatched: std::vec::Vec<i64> = build_rows
+                .iter()
+                .filter(|(_, rowid, _)| !expected_matched.contains(rowid))
+                .map(|(_, rowid, _)| *rowid)
+                .collect();
+            unmatched.sort_unstable();
+            expected_unmatched.sort_unstable();
+            assert_eq!(unmatched, expected_unmatched, "pass={pass}");
+        }
+
+        // When clearing and running a spilled NOCASE DISTINCT workload on the same MemoryYieldIO
+        ht.clear();
+        let mut distinct_yields = 0usize;
+        let mut oracle: std::collections::HashSet<Option<String>> =
+            std::collections::HashSet::new();
+        for i in 0..320usize {
+            let key = if i % 23 == 0 {
+                Value::Null
+            } else {
+                let id = i % 95;
+                if i % 2 == 0 {
+                    Value::Text(format!("Item_{id:03}_padding_to_spill").into())
+                } else {
+                    Value::Text(format!("ITEM_{id:03}_PADDING_TO_SPILL").into())
+                }
+            };
+            let inserted = step_until_done(&io, &mut distinct_yields, || {
+                ht.insert_distinct(std::slice::from_ref(&key), None)
+            });
+            let canonical = match &key {
+                Value::Null => None,
+                Value::Text(t) => Some(t.as_str().to_ascii_lowercase()),
+                _ => unreachable!(),
+            };
+            let expected = oracle.insert(canonical);
+
+            // Then every spilled DISTINCT decision matches the reference set across async yields
+            assert_eq!(inserted, expected, "i={i} key={key:?}");
+        }
+        assert!(ht.has_spilled());
+        assert!(
+            distinct_yields > 0,
+            "spilled DISTINCT must yield on MemoryYieldIO"
+        );
+    }
+
+    #[test]
+    fn test_spilled_distinct_forced_hash_collisions_across_inbuffer_and_ondisk() {
+        // Given a spilled DISTINCT table where distinct keys are forced onto the exact same 64-bit hash
+        let io = Arc::new(MemoryIO::new());
+        let config = HashTableConfig {
+            mem_budget: 2 * 1024,
+            num_keys: 1,
+            collations: vec![CollationSeq::BINARY],
+            temp_store: crate::TempStore::Default,
+            track_matched: false,
+            partition_count: Some(4),
+        };
+        let mut ht = HashTable::new(config, io).unwrap();
+        let mut metrics = HashJoinMetrics::default();
+
+        // Force spill first so subsequent keys enter spilled partition buffers with InBufferAt(idx)
+        for i in 0..200 {
+            assert!(insert_distinct_text(
+                &mut ht,
+                &format!("seed_{i:04}"),
+                &mut metrics
+            ));
+        }
+        assert!(ht.has_spilled());
+
+        // Insert key_a into a spilled partition buffer and find a distinct key_b in the same partition
+        let key_a = "collide_alpha_value";
+        assert!(insert_distinct_text(&mut ht, key_a, &mut metrics));
+        let hash_a = hash_join_key(&[Value::Text(key_a.into())], &[CollationSeq::BINARY]);
+        let pidx = ht.partition_index(hash_a);
+        let (key_b, hash_b) = (0..1000)
+            .map(|n| {
+                let s = format!("collide_beta_{n}");
+                let h = hash_join_key(&[Value::Text(s.clone().into())], &[CollationSeq::BINARY]);
+                (s, h)
+            })
+            .find(|(_, h)| ht.partition_index(*h) == pidx && *h != hash_a)
+            .expect("must find another key in the same partition");
+
+        // When aliasing key_a's buffer entry to hash_b (InBufferAt(idx)) and inserting key_b
+        let spill_state = ht.spill_state.as_mut().unwrap();
+        let DistinctKeyPlace::InBufferAt(idx_a) = spill_state.distinct_key_places[pidx]
+            .get(&hash_a)
+            .unwrap()
+            .get()
+        else {
+            panic!("key_a should be tracked as InBufferAt");
+        };
+        spill_state.partition_buffers[pidx].set_hash(idx_a, hash_b);
+        spill_state.distinct_key_places[pidx]
+            .try_insert(
+                hash_b,
+                PackedDistinctKeyPlace::new(DistinctKeyPlace::InBufferAt(idx_a)),
+            )
+            .unwrap();
+
+        // Then key_b is recognized as distinct (not a false duplicate), transitions to SharedByDifferentKeys, and dedups both before and after spilling to disk
+        assert!(insert_distinct_text(&mut ht, &key_b, &mut metrics));
+        assert_eq!(
+            ht.spill_state.as_ref().unwrap().distinct_key_places[pidx]
+                .get(&hash_b)
+                .unwrap()
+                .get(),
+            DistinctKeyPlace::SharedByDifferentKeys
+        );
+        assert!(!insert_distinct_text(&mut ht, &key_b, &mut metrics));
+
+        for i in 200..600 {
+            assert!(insert_distinct_text(
+                &mut ht,
+                &format!("flush_{i:04}_padding"),
+                &mut metrics
+            ));
+        }
+        assert!(!insert_distinct_text(&mut ht, &key_b, &mut metrics));
+    }
+
+    #[test]
+    fn test_bucket_index_finds_every_row_in_insertion_order_with_tag_collisions() {
+        // Given RowArenas at row counts 1023, 1024, and 1025 with forced 32-bit hash_tag collisions
+        for count in [1023usize, 1024, 1025] {
+            let mut arena = RowArena::default();
+            for i in 0..count {
+                // Rows with the same i / 3 share the tag and the bucket, and differ only in
+                // bits 11 and 12, above the bucket bits. All rows fall into 17 buckets.
+                let tag = ((i / 3) as u64) << 32;
+                let lower = ((i / 3 % 17) as u64) | (((i % 3) as u64) << 11);
+                let key = [ValueRef::from_i64(i as i64)];
+                let row = NewRow::new(tag | lower, i as i64, &key, &[] as &[ValueRef]).unwrap();
+                arena.push_new(&row, usize::MAX).unwrap();
+            }
+
+            // When building the BucketIndex
+            let index = BucketIndex::build(&arena).unwrap();
+
+            // Then find_in finds every row through the bucket of its hash. Hashes are unique,
+            // so a matcher that accepts any row checks that rows with only the same tag are skipped.
+            for pos in 0..count {
+                let hash = arena.hash(pos);
+                let (_, row) = index
+                    .find_in(&arena, index.bucket(hash), hash, |_| Ok(true))
+                    .unwrap()
+                    .unwrap_or_else(|| panic!("count={count} pos={pos} not found"));
+                assert_eq!(row.rowid(), pos as i64, "count={count}");
+            }
+            // Then the entries of each bucket are in insertion order
+            for bucket in index.starts.windows(2) {
+                let slots = &index.slots[bucket[0] as usize..bucket[1] as usize];
+                assert!(
+                    slots.windows(2).all(|pair| pair[0].entry < pair[1].entry),
+                    "count={count}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_probe_rows_keeps_only_slots_with_the_probe_tag() {
+        // Given a bucket whose rows after the first hit have another tag, and a
+        // bucket that also holds a later duplicate of the hit key with the same hash.
+        // All hashes have low bits 0, so all rows of an arena share bucket 0.
+        const KEY_HASH: u64 = 1 << 32;
+        const OTHER_TAG_HASH: u64 = 2 << 32;
+        const THIRD_TAG_HASH: u64 = 3 << 32;
+        let collations = [CollationSeq::BINARY];
+        let build = |rows: &[(u64, i64)]| {
+            let mut arena = RowArena::default();
+            for (rowid, &(hash, key)) in rows.iter().enumerate() {
+                let keys = [ValueRef::from_i64(key)];
+                let row = NewRow::new(hash, rowid as i64, &keys, &[] as &[ValueRef]).unwrap();
+                arena.push_new(&row, usize::MAX).unwrap();
+            }
+            let index = BucketIndex::build(&arena).unwrap();
+            (arena, index)
+        };
+        let probe_keys = [ValueRef::from_i64(10)];
+
+        // When the first row matches and no later slot of the bucket has its tag
+        let (arena, index) = build(&[(KEY_HASH, 10), (OTHER_TAG_HASH, 20), (THIRD_TAG_HASH, 30)]);
+        let mut probe_keys_buf = vec![];
+        let (row, remaining, _) = probe_rows(
+            &arena,
+            &index,
+            KEY_HASH,
+            &probe_keys,
+            &collations,
+            &mut probe_keys_buf,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Then no slot remains for next_match, so the probe keys are not encoded
+        assert_eq!(row.rowid(), 0);
+        assert!(remaining.is_empty());
+        assert!(probe_keys_buf.is_empty());
+
+        // When a later slot with the probe tag follows a slot with another tag
+        let (arena, index) = build(&[(KEY_HASH, 10), (OTHER_TAG_HASH, 20), (KEY_HASH, 10)]);
+        let (row, remaining, _) = probe_rows(
+            &arena,
+            &index,
+            KEY_HASH,
+            &probe_keys,
+            &collations,
+            &mut probe_keys_buf,
+        )
+        .unwrap()
+        .unwrap();
+
+        // Then the remaining slots start at the duplicate, and the encoded probe
+        // keys match it
+        assert_eq!(row.rowid(), 0);
+        assert_eq!(remaining, 2..3);
+        let mut expected_keys = vec![];
+        build_record(&mut expected_keys, &probe_keys).unwrap();
+        assert_eq!(probe_keys_buf, expected_keys);
+        let (_, duplicate) = index
+            .find_in(&arena, remaining, KEY_HASH, |row| {
+                key_records_equal(
+                    row.keys_record(),
+                    &probe_keys_buf,
+                    &collations,
+                    NullKeys::NeverEqual,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(duplicate.rowid(), 2);
+    }
+
+    #[test]
+    fn test_row_arena_push_bytes_rejects_truncated_rows_and_keeps_prior_rows() {
+        // Given a RowArena holding two valid rows
+        let mut arena = RowArena::default();
+        let k0 = [ValueRef::from_i64(10)];
+        let k1 = [ValueRef::from_i64(20)];
+        let r0 = NewRow::new(1, 100, &k0, &[] as &[ValueRef]).unwrap();
+        let r1 = NewRow::new(2, 200, &k1, &[] as &[ValueRef]).unwrap();
+        arena.push_new(&r0, usize::MAX).unwrap();
+        arena.push_new(&r1, usize::MAX).unwrap();
+        let len_before = arena.len();
+        let mem_before = arena.mem_used();
+
+        // When push_bytes gets bytes shorter than a row header, or shorter than the
+        // keys that the header describes, as a corrupt spill file can return
+        assert!(arena.push_bytes(&[0u8; 4]).is_err());
+        let mut bad_header = [0u8; ROW_HEADER_LEN];
+        bad_header[ROW_KEYS_LEN_RANGE].copy_from_slice(&999u32.to_le_bytes());
+        assert!(arena.push_bytes(&bad_header).is_err());
+
+        // Then RowArena keeps its prior rows unchanged and accepts later writes
+        assert_eq!(arena.len(), len_before);
+        assert_eq!(arena.mem_used(), mem_before);
+        assert_eq!(arena.row(0).key_values(), vec![Value::from_i64(10)]);
+        assert_eq!(arena.row(1).key_values(), vec![Value::from_i64(20)]);
+        let k2 = [ValueRef::from_i64(30)];
+        let r2 = NewRow::new(3, 300, &k2, &[] as &[ValueRef]).unwrap();
+        arena.push_new(&r2, usize::MAX).unwrap();
+        assert_eq!(arena.len(), len_before + 1);
+        assert_eq!(arena.row(2).key_values(), vec![Value::from_i64(30)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "the row writer must fill the whole row")]
+    fn test_row_arena_write_row_panics_if_row_is_not_filled() {
+        // Given a RowArena and a row writer that forgets the payload record
+        let mut arena = RowArena::default();
+        let header = encode_row_header(1, 1, 0);
+
+        // When the row length counts the payload but only the header is written,
+        // then write_row panics instead of keeping uninitialized bytes as a row
+        let empty_record_len = record_size(NO_PAYLOAD).unwrap().total();
+        let _ = arena.write_row(ROW_HEADER_LEN + empty_record_len, usize::MAX, |writer| {
+            writer.bytes(&header)
+        });
+    }
+
+    #[test]
+    fn test_distinct_index_needs_spill_leaves_index_unchanged() {
+        // Given a DistinctIndex and RowArena containing one key under forced hash H,
+        // whose row fills the first chunk, so that the next row needs memory
+        const H: u64 = 99;
+        const H2: u64 = 100;
+        let collations = [CollationSeq::BINARY];
+        let mut rows = RowArena::default();
+        let mut index = DistinctIndex::default();
+        let first = Value::Text("x".repeat(4070).into());
+        assert!(matches!(
+            index
+                .try_insert(&mut rows, H, &[first.clone()], &collations, usize::MAX)
+                .unwrap(),
+            DistinctInsertOutcome::Inserted(_)
+        ));
+        assert_eq!(rows.chunks[0].capacity(), ROW_INITIAL_CHUNK_BYTES);
+        assert!(rows.push_mem(ROW_HEADER_LEN + 3, 1) > 1);
+        let mem_after_first = rows.mem_used();
+
+        // When try_insert hits the memory budget on a vacant hash and on an occupied colliding hash (scalar and text)
+        assert!(matches!(
+            index
+                .try_insert(&mut rows, H2, &[Value::from_i64(20)], &collations, 1)
+                .unwrap(),
+            DistinctInsertOutcome::NeedsSpill(_)
+        ));
+        assert!(matches!(
+            index
+                .try_insert(&mut rows, H, &[Value::from_i64(30)], &collations, 1)
+                .unwrap(),
+            DistinctInsertOutcome::NeedsSpill(_)
+        ));
+        assert!(matches!(
+            index
+                .try_insert(
+                    &mut rows,
+                    H,
+                    &[Value::Text("colliding_text".into())],
+                    &collations,
+                    1
+                )
+                .unwrap(),
+            DistinctInsertOutcome::NeedsSpill(_)
+        ));
+
+        // Then neither map nor RowArena is mutated, duplicates still match at zero budget, and retries succeed cleanly
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows.mem_used(), mem_after_first);
+        assert!(!index.last_with_hash.contains_key(&H2));
+        assert_eq!(index.last_with_hash.get(&H), Some(&0));
+        assert!(index.collisions.is_empty());
+        assert!(matches!(
+            index
+                .try_insert(&mut rows, H, &[first.clone()], &collations, 0)
+                .unwrap(),
+            DistinctInsertOutcome::Duplicate
+        ));
+        assert!(matches!(
+            index
+                .try_insert(
+                    &mut rows,
+                    H2,
+                    &[Value::from_i64(20)],
+                    &collations,
+                    usize::MAX
+                )
+                .unwrap(),
+            DistinctInsertOutcome::Inserted(_)
+        ));
+        assert!(matches!(
+            index
+                .try_insert(
+                    &mut rows,
+                    H,
+                    &[Value::from_i64(30)],
+                    &collations,
+                    usize::MAX
+                )
+                .unwrap(),
+            DistinctInsertOutcome::Inserted(_)
+        ));
+        assert_eq!(index.collisions.len(), 1);
+        for key in [first, Value::from_i64(30)] {
+            assert!(matches!(
+                index
+                    .try_insert(&mut rows, H, &[key], &collations, 0)
+                    .unwrap(),
+                DistinctInsertOutcome::Duplicate
+            ));
+        }
+    }
+
+    /// The budget counts the heap memory of the rows and of their index, not
+    /// only their bytes. So the rows that fit in the budget take about as much
+    /// memory as the budget, not twice as much.
+    #[test]
+    fn test_join_rows_within_budget_take_about_the_budget() {
+        const BUDGET: usize = 1024 * 1024;
+        for insert in [
+            insert_small_join_row as fn(&mut HashTable, i64),
+            insert_big_join_row,
+        ] {
+            let mut ht = largest_table_within_budget(BUDGET, insert);
+            while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+            let mem = arena_heap_mem(&ht.rows) + bucket_index_heap_mem(&ht.index);
+            assert!(
+                (BUDGET / 2..=BUDGET * 5 / 4).contains(&mem),
+                "{} rows take {mem} bytes",
+                ht.num_entries
+            );
+        }
+    }
+
+    #[test]
+    fn test_distinct_rows_within_budget_take_about_the_budget() {
+        const BUDGET: usize = 1024 * 1024;
+        let ht = largest_table_within_budget(BUDGET, |ht, i| {
+            insert_distinct_i64(ht, i);
+        });
+        let mem = arena_heap_mem(&ht.rows) + distinct_index_heap_mem(&ht.distinct_index);
+        assert!(
+            (BUDGET / 2..=BUDGET * 5 / 4).contains(&mem),
+            "{} rows take {mem} bytes",
+            ht.num_entries
+        );
+    }
+
+    /// A loaded partition counts the bucket index that the load builds, so that
+    /// loads evict other partitions before the loaded partitions pass the budget.
+    #[test]
+    fn test_loaded_partition_counts_its_index() {
+        let config = HashTableConfig {
+            mem_budget: 64 * 1024,
+            ..Default::default()
+        };
+        let mut ht = HashTable::new(config, Arc::new(MemoryIO::new())).unwrap();
+        for i in 0..20_000 {
+            insert_small_join_row(&mut ht, i);
+        }
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+        let partition_idx = ht.partition_for_keys(&[Value::from_i64(0)]).unwrap();
+        while let IOResult::IO(_) = ht.load_spilled_partition(partition_idx, None).unwrap() {}
+
+        let spill_state = ht.spill_state.as_ref().unwrap();
+        let partition = spill_state.find_partition(partition_idx).unwrap();
+        assert_eq!(partition.state, PartitionState::Loaded);
+        let mem = arena_heap_mem(&partition.rows) + bucket_index_heap_mem(&partition.index);
+        assert!(
+            mem <= partition.resident_mem,
+            "{} rows take {mem} bytes, but count {}",
+            partition.rows.len(),
+            partition.resident_mem
+        );
+    }
+
+    /// The budget counts the memory that a DISTINCT holds, and no more, so a
+    /// DISTINCT whose memory stays below the budget keeps its keys in memory.
+    #[test]
+    fn test_distinct_below_its_budget_does_not_spill() {
+        const BUDGET: usize = 1024 * 1024;
+        let mut ht = table_with_budget(BUDGET);
+        let mut keys = 0;
+        while !ht.has_spilled() && distinct_heap_mem(&ht) < BUDGET * 4 / 5 {
+            assert!(insert_distinct_i64(&mut ht, keys));
+            keys += 1;
+        }
+        assert!(
+            !ht.has_spilled(),
+            "spilled at {keys} keys that take {} bytes",
+            distinct_heap_mem(&ht)
+        );
+    }
+
+    /// A join build counts the bucket index that `finalize_build` builds for its
+    /// rows, and no more, so a build whose memory stays below the budget keeps
+    /// its rows in memory.
+    #[test]
+    fn test_join_build_below_its_budget_does_not_spill() {
+        const BUDGET: usize = 1024 * 1024;
+        // A power of two rows fill their spans and the bucket starts of their
+        // index, so these rows take about 4/5 of the budget.
+        const ROWS: i64 = 16 * 1024;
+        let mut ht = table_with_budget(BUDGET);
+        let mut mem = 0;
+        for row in 0..ROWS {
+            insert_small_join_row(&mut ht, row);
+            assert!(
+                !ht.has_spilled(),
+                "spilled at row {row}, when the rows took {mem} bytes"
+            );
+            mem = join_build_heap_mem(&ht);
+        }
+        assert!(mem > BUDGET * 3 / 4, "{ROWS} rows take {mem} bytes");
+        while let IOResult::IO(_) = ht.finalize_build(None).unwrap() {}
+        assert_eq!(
+            arena_heap_mem(&ht.rows) + bucket_index_heap_mem(&ht.index),
+            mem
+        );
+    }
+
+    /// Full spans grow by an eighth when doubling them does not fit the
+    /// budget, so a join build that fits its budget without the doubling does
+    /// not spill, and the budget counts the spans that it has.
+    #[test]
+    fn test_join_build_near_its_budget_grows_full_spans_by_less() {
+        // A power of two times the first capacity, so the spans are full.
+        const ROWS: usize = ROW_INITIAL_SPANS_CAP * 128;
+        let mut ht = table_with_budget(1 << 30);
+        for row in 0..ROWS {
+            insert_small_join_row(&mut ht, row as i64);
+        }
+        assert_eq!(ht.rows.spans.capacity(), ROWS);
+
+        // Room for the next row with an eighth more spans, a new chunk and the
+        // growth of the bucket index, but not for twice the spans.
+        let span_size = std::mem::size_of::<RowSpan>();
+        let slack = BucketIndex::heap_mem(ROWS + 1) - BucketIndex::heap_mem(ROWS)
+            + ROWS / 8 * span_size
+            + ROW_CHUNK_BYTES
+            + 1024;
+        assert!(slack < ROWS * span_size);
+        ht.mem_budget = join_build_heap_mem(&ht) + slack;
+        insert_small_join_row(&mut ht, ROWS as i64);
+
+        assert!(!ht.has_spilled(), "spilled at row {ROWS}");
+        assert_eq!(ht.rows.spans.capacity(), ROWS + ROWS / 8);
+        assert_eq!(ht.mem_used, join_build_heap_mem(&ht));
+    }
+
+    /// Rows just over half a chunk long take about their bytes, so a join build
+    /// of them does not spill when its rows fit in the budget.
+    #[test]
+    fn test_join_build_of_long_rows_within_its_budget_does_not_spill() {
+        const ROWS: i64 = 1500;
+        const PAYLOAD_BYTES: usize = 34_000;
+        let mut ht = table_with_budget(ROWS as usize * PAYLOAD_BYTES * 11 / 10);
+        let payload = [Value::from_blob(vec![7; PAYLOAD_BYTES])];
+        for row in 0..ROWS {
+            let _ = ht
+                .insert(&[Value::from_i64(row)], row, &payload, None)
+                .unwrap();
+            assert!(
+                !ht.has_spilled(),
+                "spilled at row {row}, when the rows took {} bytes",
+                join_build_heap_mem(&ht)
+            );
+        }
+        assert_eq!(ht.mem_used, join_build_heap_mem(&ht));
+    }
+
+    /// A spilled DISTINCT counts the maps that find its keys. So it writes its
+    /// buffers to disk when the buffers and the maps pass the budget, and its
+    /// memory stays near the budget.
+    #[test]
+    fn test_spilled_distinct_keeps_its_memory_near_the_budget() {
+        const BUDGET: usize = 1024 * 1024;
+        let mut ht = table_with_budget(BUDGET);
+        let mut max_mem = 0;
+        for key in 0..25_000 {
+            assert!(insert_distinct_i64(&mut ht, key));
+            max_mem = max_mem.max(distinct_heap_mem(&ht));
+        }
+        let spill_state = ht.spill_state.as_ref().expect("the DISTINCT spilled");
+        // The maps leave room for the buffers, so a spill can bring the table
+        // within its budget.
+        assert!(distinct_key_places_heap_mem(spill_state) < BUDGET * 3 / 4);
+        assert!(spill_state.next_spill_offset > 0, "nothing was written");
+        assert!(
+            max_mem <= BUDGET * 5 / 4,
+            "the DISTINCT took {max_mem} bytes"
+        );
+    }
+
+    /// Once the maps of a spilled DISTINCT alone take more than the budget,
+    /// every insert is over the budget. The buffers are then written together,
+    /// when they hold many rows, not on each insert, so that a later load of a
+    /// whole partition reads a few large chunks. They wait for rows, not for
+    /// memory, but take only about a chunk each.
+    #[test]
+    fn test_distinct_whose_maps_pass_the_budget_writes_many_rows_at_a_time() {
+        const KEYS: i64 = 100_000;
+        const BUDGET: usize = 4 * 1024;
+        let mut ht = table_with_budget(BUDGET);
+        let mut metrics = HashJoinMetrics::default();
+        let mut insert = |ht: &mut HashTable, key: i64| {
+            let key_refs = [ValueRef::from_i64(key)];
+            loop {
+                if let IOResult::Done(inserted) =
+                    ht.insert_distinct(&key_refs, Some(&mut metrics)).unwrap()
+                {
+                    return inserted;
+                }
+            }
+        };
+        let mut max_buffers_mem = 0;
+        for key in 0..KEYS {
+            assert!(insert(&mut ht, key), "key {key} is new");
+            if let Some(spill_state) = &ht.spill_state {
+                let buffers_mem: usize = spill_state
+                    .partition_buffers
+                    .iter()
+                    .map(arena_heap_mem)
+                    .sum();
+                max_buffers_mem = max_buffers_mem.max(buffers_mem);
+            }
+        }
+        for key in 0..KEYS {
+            assert!(!insert(&mut ht, key), "key {key} is a duplicate");
+        }
+        let spill_state = ht.spill_state.as_ref().expect("the DISTINCT spilled");
+        assert!(distinct_key_places_heap_mem(spill_state) > BUDGET);
+        assert!(metrics.spill_chunks > 0);
+        let average_chunk_bytes = metrics.spill_bytes_written / metrics.spill_chunks;
+        assert!(
+            average_chunk_bytes >= ROW_CHUNK_BYTES as u64 / 2,
+            "{} chunks of {average_chunk_bytes} bytes on average for {KEYS} keys",
+            metrics.spill_chunks
+        );
+        let partition_count = spill_state.partitioning.count;
+        assert!(
+            max_buffers_mem <= partition_count * 2 * ROW_CHUNK_BYTES,
+            "{partition_count} buffers took {max_buffers_mem} bytes"
+        );
+    }
+
+    /// `clear` keeps the first chunk, the spans and the maps of a DISTINCT for
+    /// the next run, so the budget keeps counting them.
+    #[test]
+    fn test_cleared_distinct_counts_the_memory_it_keeps() {
+        let mut ht = table_with_budget(1024 * 1024);
+        for key in 0..100 {
+            assert!(insert_distinct_i64(&mut ht, key));
+        }
+        ht.clear();
+        assert!(ht.mem_used > 0);
+        assert_eq!(ht.mem_used, distinct_heap_mem(&ht));
+        for key in 0..100 {
+            assert!(insert_distinct_i64(&mut ht, key));
+        }
+        assert_eq!(ht.mem_used, distinct_heap_mem(&ht));
+    }
+
+    /// The heap memory of the chunks and the spans of `rows`. The budget tests
+    /// read capacities, because the memory that the table holds is what they
+    /// check.
+    fn arena_heap_mem(rows: &RowArena) -> usize {
+        rows.chunks.iter().map(Vec::capacity).sum::<usize>()
+            + rows.chunks.capacity() * std::mem::size_of::<Vec<u8>>()
+            + rows.spans.capacity() * std::mem::size_of::<RowSpan>()
+    }
+
+    fn bucket_index_heap_mem(index: &BucketIndex) -> usize {
+        index.starts.capacity() * std::mem::size_of::<u32>()
+            + index.slots.capacity() * std::mem::size_of::<BucketSlot>()
+    }
+
+    fn distinct_index_heap_mem(index: &DistinctIndex) -> usize {
+        map_heap_mem(&index.last_with_hash) + map_heap_mem(&index.collisions)
+    }
+
+    /// A hash map has a power of two buckets and fills at most 7/8 of them. Each
+    /// bucket has an entry and a control byte.
+    fn map_heap_mem<K, V>(map: &HashMap<K, V>) -> usize {
+        let capacity = map.capacity();
+        if capacity == 0 {
+            return 0;
+        }
+        (capacity * 8 / 7).next_power_of_two() * (std::mem::size_of::<(K, V)>() + 1)
+    }
+
+    fn distinct_key_places_heap_mem(spill_state: &SpillState) -> usize {
+        spill_state
+            .distinct_key_places
+            .iter()
+            .map(map_heap_mem)
+            .sum()
+    }
+
+    /// The heap memory of the rows, the maps and the partitions of a DISTINCT.
+    fn distinct_heap_mem(ht: &HashTable) -> usize {
+        let mut mem = arena_heap_mem(&ht.rows) + distinct_index_heap_mem(&ht.distinct_index);
+        if let Some(spill_state) = &ht.spill_state {
+            mem += spill_state
+                .partition_buffers
+                .iter()
+                .map(arena_heap_mem)
+                .sum::<usize>()
+                + distinct_key_places_heap_mem(spill_state)
+                + spill_state
+                    .partitions
+                    .iter()
+                    .map(|p| arena_heap_mem(&p.rows) + bucket_index_heap_mem(&p.index))
+                    .sum::<usize>();
+        }
+        mem
+    }
+
+    /// The heap memory of the rows of a join build that has not spilled, and of
+    /// the bucket index that `finalize_build` builds for them: a slot per row,
+    /// and a start per bucket and one more.
+    fn join_build_heap_mem(ht: &HashTable) -> usize {
+        let rows = ht.rows.len();
+        let index = if rows == 0 {
+            0
+        } else {
+            rows * std::mem::size_of::<BucketSlot>()
+                + (rows.next_power_of_two() + 1) * std::mem::size_of::<u32>()
+        };
+        arena_heap_mem(&ht.rows) + index
+    }
+
+    fn table_with_budget(mem_budget: usize) -> HashTable {
+        let config = HashTableConfig {
+            mem_budget,
+            ..Default::default()
+        };
+        HashTable::new(config, Arc::new(MemoryIO::new())).unwrap()
+    }
+
+    /// A table with a budget of `mem_budget` bytes that holds the most rows that
+    /// `insert` adds before the table spills.
+    fn largest_table_within_budget(
+        mem_budget: usize,
+        insert: fn(&mut HashTable, i64),
+    ) -> HashTable {
+        let mut ht = table_with_budget(mem_budget);
+        let mut rows_within_budget = 0;
+        loop {
+            insert(&mut ht, rows_within_budget);
+            if ht.has_spilled() {
+                break;
+            }
+            rows_within_budget += 1;
+        }
+        let mut ht = table_with_budget(mem_budget);
+        for i in 0..rows_within_budget {
+            insert(&mut ht, i);
+        }
+        assert!(!ht.has_spilled());
+        ht
+    }
+
+    fn insert_small_join_row(ht: &mut HashTable, i: i64) {
+        let _ = ht
+            .insert(&[Value::from_i64(i)], i, &[Value::from_i64(i)], None)
+            .unwrap();
+    }
+
+    /// A row of just over half a chunk, so that each row needs a chunk of its own.
+    fn insert_big_join_row(ht: &mut HashTable, i: i64) {
+        let payload = Value::from_slice(&vec![0xABu8; ROW_CHUNK_BYTES / 2 + 1]).unwrap();
+        let _ = ht
+            .insert(&[Value::from_i64(i)], i, &[payload], None)
+            .unwrap();
+    }
+
+    /// Decodes stored records, so that tests can compare rows with values.
+    impl HashRow<'_> {
+        fn key_values(&self) -> Vec<Value> {
+            record_values(self.keys)
+        }
+
+        fn payload_values(&self) -> Vec<Value> {
+            record_values(self.payload)
+        }
+    }
+
+    fn record_values(record: &[u8]) -> Vec<Value> {
+        ValueIterator::new(record)
+            .unwrap()
+            .map(|value| value.unwrap().to_owned().unwrap())
+            .try_collect()
+            .unwrap()
+    }
+
+    impl RowArena {
+        /// Gives row `position` the hash `hash`, for testing bucket/tag/full collisions.
+        fn set_hash(&mut self, position: usize, hash: u64) {
+            let span = self.spans[position];
+            let start = span.start as usize;
+            self.chunks[span.chunk as usize][start..start + ROW_HASH_RANGE.end]
+                .copy_from_slice(&hash.to_le_bytes());
+        }
+    }
+
+    impl HashTable {
+        /// [HashTable::probe_partition_with_hash] with the hash of `probe_keys`.
+        fn probe_partition<V: AsValueRef>(
+            &mut self,
+            partition_idx: usize,
+            probe_keys: &[V],
+            metrics: Option<&mut HashJoinMetrics>,
+        ) -> Result<Option<HashRow<'_>>> {
+            let hash = self.hash_keys(probe_keys);
+            self.probe_partition_with_hash(partition_idx, hash, probe_keys, metrics)
+        }
+
+        /// The partition of `probe_keys`.
+        fn partition_for_keys<V: AsValueRef>(&self, probe_keys: &[V]) -> Result<usize> {
+            Ok(self.partition_index(self.hash_keys(probe_keys)))
+        }
     }
 }
