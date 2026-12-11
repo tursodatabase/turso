@@ -2,6 +2,7 @@ use super::*;
 use crate::alloc::TursoIteratorExt;
 use crate::function::AggFunc;
 use crate::schema::ident::Ident;
+use crate::translate::emitter::delete::indexes_written_by_delete;
 use crate::translate::expr_context::ExprContext;
 
 pub fn init_distinct(
@@ -203,15 +204,13 @@ impl InitLoop {
                                 db: table.namespace.database_id,
                             });
                         }
-                        // For delete, we need to open all the other indexes too for writing
-                        let indices: Vec<_> =
-                            t_ctx
-                                .resolver
-                                .with_schema(table.namespace.database_id, |s| {
-                                    s.get_indices(table.namespace.id, table.table.name())
-                                        .cloned()
-                                        .collect()
-                                });
+                        // Open for writing the other indexes that the DELETE writes.
+                        let indices = indexes_written_by_delete(
+                            program,
+                            &t_ctx.resolver,
+                            table.namespace,
+                            table.table.name(),
+                        );
                         for index in &indices {
                             if table
                                 .op

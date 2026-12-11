@@ -1,7 +1,7 @@
 use crate::ast::{self, Expr, QualifiedName, RefAct, ResultColumn, With};
 use crate::error::SQLITE_ERROR;
 use crate::namespace::NamespaceRef;
-use crate::schema::Table;
+use crate::schema::{BTreeTable, ResolvedFkRef, Table};
 use crate::security::policy::Command;
 use crate::sync::Arc;
 use crate::translate::emitter::delete::{delete_fires_triggers, indexes_written_by_delete};
@@ -21,7 +21,7 @@ use crate::translate::subquery::{
 };
 use crate::translate::{roles, row_security};
 use crate::util::normalize_ident;
-use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
+use crate::vdbe::builder::{DroppedTableIndexes, ProgramBuilder, ProgramBuilderOpts};
 use crate::vdbe::insn::Insn;
 use crate::Result;
 
@@ -256,7 +256,8 @@ pub fn emit_delete_of_dropped_table(
         });
     }
 
-    program.with_deletes_rows_of_dropped_table(|program| {
+    let indexes = dropped_table_indexes(resolver, namespace, &btree)?;
+    program.with_deletes_rows_of_dropped_table(indexes, |program| {
         let mut plan = prepare_delete_plan(
             program,
             resolver,
@@ -290,6 +291,52 @@ pub fn emit_delete_of_dropped_table(
     // table after this point do not count.
     program.emit_insn(Insn::ResetCount);
     Ok(())
+}
+
+/// Whether a program can read the indexes of `table` while the DELETE that
+/// DROP TABLE runs deletes its rows. Two things can read the indexes:
+///
+/// - A key of the table on itself that the DELETE checks. Its checks read the
+///   table as the parent and as the child.
+/// - An ON DELETE CASCADE, SET NULL or SET DEFAULT action. Its program changes
+///   the child rows. That change can fire triggers and key checks, and these
+///   can read any table.
+///
+/// Nothing else reads them: the DELETE fires no trigger of the table, and the
+/// check of a NO ACTION or RESTRICT key reads only the child table. When
+/// neither case exists, the DELETE need not write the indexes. An index entry
+/// of a deleted row can mislead only a program that reads the index, and DROP
+/// TABLE destroys the index next.
+fn dropped_table_indexes(
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    table: &Arc<BTreeTable>,
+) -> Result<DroppedTableIndexes> {
+    resolver.with_schema(namespace.database_id, |s| {
+        let read_as_parent = s
+            .resolved_fks_referencing_dropped_table(namespace.id, table.name.as_str())?
+            .iter()
+            .any(|fk_ref| {
+                fk_ref.is_self_referencing()
+                    || match fk_ref.fk.on_delete {
+                        RefAct::Cascade | RefAct::SetNull | RefAct::SetDefault => true,
+                        RefAct::NoAction | RefAct::Restrict => false,
+                    }
+            });
+        let read_as_child = s
+            .resolved_fks_for_dropped_child(namespace.id, table)?
+            .iter()
+            .any(|(_, fk_ref)| {
+                fk_ref
+                    .as_ref()
+                    .is_some_and(ResolvedFkRef::is_self_referencing)
+            });
+        Ok(if read_as_parent || read_as_child {
+            DroppedTableIndexes::MayBeRead
+        } else {
+            DroppedTableIndexes::Unread
+        })
+    })
 }
 
 /// Whether WHERE or RETURNING reads the columns of the target table, which

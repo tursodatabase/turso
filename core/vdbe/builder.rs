@@ -451,6 +451,7 @@ impl ProgramBuilderFlags {
     const READS_DATABASE_FILE: u16 = 1 << 12;
     const CHECKS_EXISTING_ROWS: u16 = 1 << 13;
     const DELETES_ROWS_OF_DROPPED_TABLE: u16 = 1 << 14;
+    const SKIPS_INDEXES_OF_DROPPED_TABLE: u16 = 1 << 15;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -549,6 +550,19 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
+    /// Whether the DELETE that DROP TABLE runs (see
+    /// [Self::deletes_rows_of_dropped_table]) writes no index of the table,
+    /// because no program reads the indexes before DROP TABLE destroys them
+    /// (see [DroppedTableIndexes]).
+    pub(crate) const fn skips_indexes_of_dropped_table(self) -> bool {
+        self.get(Self::SKIPS_INDEXES_OF_DROPPED_TABLE)
+    }
+    #[inline]
+    const fn set_skips_indexes_of_dropped_table(&mut self, v: bool) {
+        self.set(Self::SKIPS_INDEXES_OF_DROPPED_TABLE, v)
+    }
+
+    #[inline]
     /// Whether this is a subprogram (trigger or FK action). Subprograms skip Transaction instructions.
     pub const fn is_subprogram(self) -> bool {
         self.get(Self::IS_SUBPROGRAM)
@@ -641,6 +655,17 @@ impl ProgramBuilderFlags {
     pub const fn set_skip_expression_index_values(&mut self, value: bool) {
         self.set(Self::SKIP_EXPRESSION_INDEX_VALUES, value)
     }
+}
+
+/// Whether a program can read the indexes of a table while the DELETE that
+/// DROP TABLE runs deletes the rows of the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedTableIndexes {
+    /// A program can read the indexes, so the DELETE writes them.
+    MayBeRead,
+    /// No program reads the indexes before DROP TABLE destroys them, so the
+    /// DELETE does not write them.
+    Unread,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2493,15 +2518,25 @@ impl ProgramBuilder {
     }
 
     /// Runs `body` with [ProgramBuilderFlags::deletes_rows_of_dropped_table]
-    /// set, restoring its previous value afterward.
+    /// set, and with [ProgramBuilderFlags::skips_indexes_of_dropped_table]
+    /// set when `indexes` is [DroppedTableIndexes::Unread]. Restores the
+    /// previous values afterward.
     pub fn with_deletes_rows_of_dropped_table<T>(
         &mut self,
+        indexes: DroppedTableIndexes,
         body: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let prev = self.flags.deletes_rows_of_dropped_table();
+        let prev_deletes = self.flags.deletes_rows_of_dropped_table();
+        let prev_skips = self.flags.skips_indexes_of_dropped_table();
         self.flags.set_deletes_rows_of_dropped_table(true);
+        self.flags
+            .set_skips_indexes_of_dropped_table(match indexes {
+                DroppedTableIndexes::MayBeRead => false,
+                DroppedTableIndexes::Unread => true,
+            });
         let res = body(self);
-        self.flags.set_deletes_rows_of_dropped_table(prev);
+        self.flags.set_deletes_rows_of_dropped_table(prev_deletes);
+        self.flags.set_skips_indexes_of_dropped_table(prev_skips);
         res
     }
 

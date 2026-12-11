@@ -294,10 +294,10 @@ fn emit_delete_rowset(
             db: table_ref.namespace.database_id,
         });
 
-        // Open all indexes for writing. IdxDelete uses the first cursor with the
-        // key of its index, which InitLoop or the RowSet plan already opened, so
-        // reuse that cursor. OpenWrite on an open cursor with the same root page
-        // does not allocate a new cursor.
+        // Open the indexes that the DELETE writes. IdxDelete uses the first
+        // cursor with the key of its index, which InitLoop or the RowSet plan
+        // already opened, so reuse that cursor. OpenWrite on an open cursor
+        // with the same root page does not allocate a new cursor.
         let write_indices = indexes_written_by_delete(
             program,
             resolver,
@@ -773,7 +773,7 @@ fn emit_delete_row_common(
             conflict_action,
         });
     } else {
-        // Delete from all indexes before deleting from the main table.
+        // Delete from the indexes that the DELETE writes, before the main table.
         let delete_namespace = unsafe { (*table_reference).namespace };
         let all_indices =
             indexes_written_by_delete(program, &t_ctx.resolver, delete_namespace, &table_name);
@@ -1125,16 +1125,23 @@ pub fn delete_fires_triggers(
         )
 }
 
-/// The indexes of `table_name` that a DELETE of its rows writes. The DELETE
-/// that DROP TABLE runs leaves out the index methods, because DROP TABLE
-/// destroys them next, and an index method permits one writer per statement,
-/// which a foreign key action of the table on itself needs.
+/// The indexes of `table_name` that a DELETE of its rows writes.
+///
+/// The DELETE that DROP TABLE runs writes no index of the table when no
+/// program reads the indexes before DROP TABLE destroys them (see
+/// [crate::vdbe::builder::DroppedTableIndexes]). When a program can read them,
+/// that DELETE still leaves out the index methods. An index method permits one
+/// writer per statement, and the program of a foreign key action of the table
+/// on itself must be that writer.
 pub fn indexes_written_by_delete(
     program: &ProgramBuilder,
     resolver: &Resolver,
     namespace: NamespaceRef,
     table_name: &str,
 ) -> Vec<Arc<Index>> {
+    if program.flags.skips_indexes_of_dropped_table() {
+        return Vec::new();
+    }
     let skips_index_methods = program.flags.deletes_rows_of_dropped_table();
     resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table_name)

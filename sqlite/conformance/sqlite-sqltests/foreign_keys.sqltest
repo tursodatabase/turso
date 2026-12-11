@@ -5347,6 +5347,103 @@ expect error {
     FOREIGN KEY constraint failed
 }
 
+# GIVEN a parent with UNIQUE, partial and expression indexes over many pages,
+# and a NO ACTION child whose keys are NULL (a NULL key references no row)
+# WHEN DROP TABLE deletes the rows before it destroys the b-trees
+# THEN the drop succeeds, a new table with the same name and index works, and
+# the database passes integrity_check
+@cross-check-integrity
+test fk-drop-parent-no-action-key-with-indexes-and-many-rows {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, u INT UNIQUE, v TEXT);
+    CREATE INDEX pv ON p(v);
+    CREATE INDEX pv_odd ON p(v) WHERE id % 2 = 1;
+    CREATE INDEX pv_len ON p(length(v) + id);
+    CREATE TABLE c(x REFERENCES p(id));
+    CREATE INDEX cx ON c(x);
+    WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 3000)
+        INSERT INTO p SELECT i, i, printf('%0300d', i) FROM s;
+    INSERT INTO c SELECT NULL FROM p WHERE id % 7 = 0;
+    DROP TABLE p;
+    SELECT changes();
+    SELECT count(*), count(x) FROM c;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE INDEX pv ON p(v);
+    INSERT INTO p VALUES (1, 'a'), (2, 'b');
+    SELECT id FROM p INDEXED BY pv WHERE v >= '' ORDER BY v;
+    PRAGMA integrity_check;
+}
+expect {
+    3000
+    428|0
+    1
+    2
+    ok
+}
+
+# GIVEN a table whose NO ACTION key references itself, with an index on the
+# key, and row 1 that references row 2
+# WHEN DROP TABLE deletes row 1 and then row 2
+# THEN the check for row 2 does not see row 1 in the index, and the drop
+# succeeds
+@cross-check-integrity
+test fk-drop-table-self-ref-no-action-with-key-index-succeeds {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE emp(id INTEGER PRIMARY KEY, manager_id REFERENCES emp(id));
+    CREATE INDEX emp_manager ON emp(manager_id);
+    INSERT INTO emp VALUES (1, 2), (2, NULL);
+    DROP TABLE emp;
+    SELECT count(*) FROM sqlite_schema WHERE name = 'emp';
+}
+expect {
+    0
+}
+
+# GIVEN a CASCADE child whose key references the INTEGER PRIMARY KEY of the
+# parent, and a trigger on the child that counts the parent rows through a
+# parent index
+# WHEN DROP TABLE deletes the parent rows
+# THEN the trigger does not see the parent rows that are already deleted
+@cross-check-integrity
+test fk-drop-parent-cascade-trigger-reads-parent-index {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE log(x, n);
+    CREATE TABLE p(id INTEGER PRIMARY KEY, v TEXT);
+    CREATE INDEX pv ON p(v);
+    CREATE TABLE c(x REFERENCES p(id) ON DELETE CASCADE);
+    CREATE TRIGGER cd AFTER DELETE ON c BEGIN
+        INSERT INTO log SELECT old.x, count(*) FROM p INDEXED BY pv WHERE v >= '';
+    END;
+    INSERT INTO p VALUES (1, 'a'), (2, 'b'), (3, 'c');
+    INSERT INTO c VALUES (1), (3);
+    DROP TABLE p;
+    SELECT x, n FROM log ORDER BY x;
+}
+expect {
+    1|2
+    3|0
+}
+
+# GIVEN a SET DEFAULT child of a UNIQUE parent key, whose default is NULL
+# WHEN DROP TABLE deletes the parent row and the action sets the child key to
+# NULL
+# THEN the check of the old child key does not find the deleted row in the
+# UNIQUE index, so the action removes the violation that the delete of the
+# parent row counted, and the drop succeeds
+@cross-check-integrity
+test fk-drop-parent-set-default-reads-parent-unique-index {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY, k TEXT UNIQUE);
+    CREATE TABLE c(x REFERENCES p(k) ON DELETE SET DEFAULT);
+    INSERT INTO p VALUES (1, 'a'), (2, 'b');
+    INSERT INTO c VALUES ('b');
+    DROP TABLE p;
+    SELECT quote(x) FROM c;
+}
+expect {
+    NULL
+}
+
 # DROP COLUMN on child FK column should fail (FK column cannot be dropped)
 @cross-check-integrity
 test fk-drop-column-child-fk-fails {
@@ -6198,6 +6295,23 @@ snapshot fk-upsert-column-no-child-points-at {
 @skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
 snapshot fk-upsert-parent-key-with-cascade-child {
     INSERT INTO parent(id, k, v) VALUES (1, 10, 2) ON CONFLICT(id) DO UPDATE SET k = excluded.k;
+}
+
+setup fk_bytecode_drop_no_action_child {
+    PRAGMA foreign_keys=ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT);
+    CREATE INDEX parent_v ON parent(v);
+    CREATE TABLE child(id INTEGER PRIMARY KEY, pk INTEGER REFERENCES parent(id));
+    CREATE INDEX child_pk ON child(pk);
+}
+
+# Only a NO ACTION key references parent, so no program reads the indexes of
+# parent while DROP TABLE deletes its rows. The DELETE opens no index of parent
+# for writing and has no IdxDelete.
+@setup fk_bytecode_drop_no_action_child
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+snapshot fk-drop-parent-with-no-action-child {
+    DROP TABLE parent;
 }
 
 test fk-delete-mixed-case-parent {
