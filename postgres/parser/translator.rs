@@ -898,6 +898,7 @@ impl PostgreSQLTranslator {
                 min_value: sequence.options.min_value,
                 max_value: sequence.options.max_value,
                 cycle: sequence.options.cycle,
+                data_type: Some(sequence.options.data_type.ast_type()),
             })
             .collect();
         // PostgreSQL links a serial column's sequence to the column once the
@@ -6790,6 +6791,7 @@ impl PostgreSQLTranslator {
             min_value: options.min_value,
             max_value: options.max_value,
             cycle: options.cycle,
+            data_type: Some(options.data_type.ast_type()),
         })
     }
 
@@ -7435,6 +7437,15 @@ impl SequenceDataType {
             Self::Smallint => "smallint",
             Self::Integer => "integer",
             Self::Bigint => "bigint",
+        }
+    }
+
+    /// The type as the statement that makes the sequence names it.
+    fn ast_type(self) -> ast::Type {
+        ast::Type {
+            name: self.name().to_string(),
+            size: None,
+            array_dimensions: 0,
         }
     }
 

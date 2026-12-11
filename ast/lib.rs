@@ -426,6 +426,8 @@ pub enum Stmt {
         max_value: Option<i64>,
         /// cycle on overflow
         cycle: bool,
+        /// the integer type that `AS` names
+        data_type: Option<Type>,
     },
     /// `DROP SEQUENCE`
     DropSequence {
