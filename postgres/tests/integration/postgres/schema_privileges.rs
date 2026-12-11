@@ -88,3 +88,35 @@ fn the_public_schema_keeps_its_privileges_after_reopening_and_can_be_dropped() {
     conn.execute("CREATE SCHEMA public").unwrap();
     assert_eq!(nspacl(&conn, "public"), "null");
 }
+
+/// The owner of a schema has the privileges that the list gives it and no
+/// others, as in PostgreSQL: an owner that revokes USAGE from itself loses
+/// it. `postgres` owns the schema and is a superuser, so a member of
+/// `postgres` that inherits its privileges shows what the owner has. The
+/// conformance tests cannot show it: another test there makes `postgres` a
+/// member of `pg_read_all_data` on the shared PostgreSQL server, which gives
+/// USAGE on every schema.
+#[test]
+fn the_owner_of_a_schema_loses_usage_that_it_revokes_from_itself() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    conn.execute("CREATE SCHEMA app").unwrap();
+    conn.execute("CREATE TABLE app.t (x int)").unwrap();
+    conn.execute("GRANT SELECT ON app.t TO PUBLIC").unwrap();
+    conn.execute("CREATE ROLE owner_member").unwrap();
+    conn.execute("GRANT postgres TO owner_member").unwrap();
+    conn.execute("SET ROLE owner_member").unwrap();
+    conn.execute("SELECT x FROM app.t").unwrap();
+    conn.execute("RESET ROLE").unwrap();
+
+    conn.execute("REVOKE USAGE ON SCHEMA app FROM postgres")
+        .unwrap();
+
+    assert_eq!(nspacl(&conn, "app"), "{postgres=C/postgres}");
+    conn.execute("SET ROLE owner_member").unwrap();
+    let Err(error) = conn.execute("SELECT x FROM app.t") else {
+        panic!("a member of the owner read a table without USAGE on its schema");
+    };
+    assert_eq!(error.to_string(), "permission denied for schema app");
+    assert_eq!(error.sqlstate, "42501");
+}

@@ -28,6 +28,16 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn role_has_namespace_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _role: RoleId,
+        _privilege: ast::Privilege,
+    ) -> bool {
+        true
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }

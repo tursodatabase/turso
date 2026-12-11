@@ -25,7 +25,9 @@ use turso_core::namespace::NamespaceId;
 use turso_core::schema::Schema;
 use turso_core::security::permission::{Action, Object, PermissionDenied};
 use turso_core::security::roles::RoleId;
-use turso_core::{ast, CmdContext, Insn, LimboError, Numeric, ProgramBuilder, Value};
+use turso_core::{
+    ast, CmdContext, Connection, Insn, LimboError, Numeric, ProgramBuilder, Value, MAIN_DB_ID,
+};
 use turso_pg_catalog::{CatalogTable, PgNamespace};
 
 use super::{namespace_oid, open_writer, NAME_COLUMN, OWNER_COLUMN};
@@ -90,6 +92,57 @@ impl NamespaceAcls {
         }
         Ok(Self { stored })
     }
+}
+
+/// Fails with `permission denied for schema` when the current role of
+/// `conn` lacks USAGE on schema `name`, as PostgreSQL's
+/// LookupExplicitNamespace does for a name that a statement qualifies with
+/// the schema. A name that is not a schema of the main database passes: the
+/// caller reports it.
+pub(crate) fn check_schema_usage(conn: &Connection, name: &str) -> turso_core::Result<()> {
+    if has_schema_usage(conn, name) {
+        return Ok(());
+    }
+    Err(LimboError::PermissionDenied(Box::new(
+        PermissionDenied::privilege(Action::Read, Object::Schema(name.to_string())),
+    )))
+}
+
+/// Whether the current role of `conn` can look up the objects of schema
+/// `name`. A schema without a row of its own in the main database, such as
+/// pg_catalog, has the USAGE that PUBLIC has on it, which no statement can
+/// revoke.
+pub(crate) fn has_schema_usage(conn: &Connection, name: &str) -> bool {
+    let Some(qualifier) = conn.qualifier(name) else {
+        return true;
+    };
+    if qualifier.is_database() || qualifier.database_id() != MAIN_DB_ID {
+        return true;
+    }
+    let role = conn.current_role();
+    conn.with_schema(MAIN_DB_ID, |schema| {
+        role_has_namespace_privilege(schema, qualifier.target.id, role, ast::Privilege::Usage)
+    })
+}
+
+/// Whether `role` has `privilege`, USAGE or CREATE, on `namespace`, as
+/// PostgreSQL's `object_aclcheck` decides: a superuser has every privilege,
+/// and any other role has those that the list gives it, PUBLIC, or a role
+/// whose privileges it inherits. The owner has no privilege that the list
+/// does not give it.
+pub(crate) fn role_has_namespace_privilege(
+    schema: &Schema,
+    namespace: NamespaceId,
+    role: RoleId,
+    privilege: ast::Privilege,
+) -> bool {
+    let roles = schema_roles(schema);
+    if roles.is_superuser(role) {
+        return true;
+    }
+    let wanted = Privileges::named_of(Privileges::SCHEMA, &[privilege]);
+    let (_, acl) = owner_and_acl(schema, namespace);
+    !wanted.is_empty() && acl.grants(&acl_roles_of(roles, role), wanted)
 }
 
 /// Emits `GRANT privileges ON SCHEMA schemas TO grantees`, or the REVOKE.

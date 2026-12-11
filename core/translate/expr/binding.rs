@@ -5,7 +5,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
-use crate::translate::catalog::{AggregateClauses, CatalogContext};
+use crate::translate::catalog::{AggregateClauses, CatalogContext, WrittenCall};
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
@@ -15,6 +15,8 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
+use crate::translate::sequence::is_sequence_function;
+use crate::util::dequote;
 use crate::AggregateClause;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
@@ -165,6 +167,9 @@ pub(crate) fn pure_call_place(kind: ast::SchemaExprKind) -> &'static str {
         ast::SchemaExprKind::Check => "a CHECK constraint",
         ast::SchemaExprKind::GeneratedColumn => "a generated column",
         ast::SchemaExprKind::IndexExpression | ast::SchemaExprKind::PartialIndexWhere => "an index",
+        ast::SchemaExprKind::ColumnDefault => {
+            unreachable!("a call in a column default may read the clock")
+        }
     }
 }
 
@@ -841,14 +846,71 @@ fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) 
         return Ok(false);
     }
     let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
-    let Some(inlined) = resolver
-        .catalog
-        .inline_function_call(name.as_str(), args, clauses, 0)?
+    let Some(inlined) = resolver.catalog.inline_function_call(
+        name.as_str(),
+        args,
+        clauses,
+        0,
+        WrittenCall::ByStatement,
+    )?
     else {
         return Ok(false);
     };
     *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
     Ok(true)
+}
+
+/// Fails when `expr`, a call that the statement writes, calls nextval,
+/// currval or setval on a sequence that a qualified name in the text of the
+/// call names, and the role of the statement lacks USAGE on that namespace.
+/// PostgreSQL reads the text as a regclass when it analyzes the statement,
+/// and that lookup needs USAGE. A definition that is stored keeps the
+/// sequence it found, so the call in a column default needs no USAGE: the
+/// caller does not check one, and neither does the call of a DEFAULT that an
+/// INSERT writes into a row. The text may not be the stored name of a
+/// sequence either: PostgreSQL has no such name, and it would get past the
+/// check of USAGE.
+fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_>) -> Result<()> {
+    let Expr::FunctionCall {
+        name,
+        args,
+        schema_expr,
+        ..
+    } = expr
+    else {
+        return Ok(());
+    };
+    if !is_sequence_function(name.as_str())
+        || schema_expr.0 == Some(ast::SchemaExprKind::ColumnDefault)
+    {
+        return Ok(());
+    }
+    let Some(Expr::Literal(ast::Literal::String(text))) = args.first().map(AsRef::as_ref) else {
+        return Ok(());
+    };
+    let rules = resolver.schema().ident_rules();
+    let written = dequote(text);
+    let names = rules.names_in_text(&written);
+    let qualifier = match names.as_deref() {
+        Some([qualifier, _]) => qualifier,
+        Some([name]) => {
+            let name = normalize_ident(rules, name);
+            if resolver.sequence_of_mangled_name(&name).is_some() {
+                return Err(LimboError::ParseError(format!(
+                    "sequence \"{written}\" does not exist"
+                )));
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    let qualifier = normalize_ident(rules, qualifier);
+    match resolver.namespace_named(&qualifier) {
+        Some(namespace) => resolver
+            .catalog
+            .check_namespace_usage(namespace, &qualifier),
+        None => Ok(()),
+    }
 }
 
 /// Binds each expression of a list with [bind_expr], until one stops the
@@ -885,6 +947,9 @@ fn bind_call(
     // The arguments are not bound yet, so a table name is still an Id.
     bind_row_arguments(expr, binding.tables.as_deref_mut(), scope, resolver)?;
     let mut error = function_call_error(expr, scope.stored_schema, resolver);
+    if error.is_none() && !scope.stored_schema {
+        error = check_sequence_namespace_usage(expr, resolver).err();
+    }
     if let (None, Some(kind)) = (&error, scope.self_reference) {
         error = check_schema_expr_node(expr, kind, scope.stored_schema, resolver).err();
     }
@@ -3340,7 +3405,7 @@ fn bind_qualified_name(
 /// validated as `Expr::Literal(Literal::String(_))` during bind-time checks.
 pub(super) fn extract_string_literal(expr: &ast::Expr) -> crate::Result<String> {
     match expr {
-        ast::Expr::Literal(ast::Literal::String(s)) => Ok(crate::util::dequote(s)),
+        ast::Expr::Literal(ast::Literal::String(s)) => Ok(dequote(s)),
         _ => crate::bail_parse_error!("expected a string literal argument"),
     }
 }

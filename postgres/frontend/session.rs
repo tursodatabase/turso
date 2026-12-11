@@ -9,6 +9,7 @@ use crate::catalog::{self, PostgresDialect, TypingMode, BUILTIN_SCHEMA_NAMES};
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
+use crate::namespace::acl::has_schema_usage;
 use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
@@ -2262,7 +2263,10 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
         .search_path()
         .unwrap_or_else(|| vec!["public".to_owned()])
     {
-        if catalog::namespace_exists(conn, &name) && !schemas.contains(&name) {
+        if catalog::namespace_exists(conn, &name)
+            && has_schema_usage(conn, &name)
+            && !schemas.contains(&name)
+        {
             schemas.push(name);
         }
     }

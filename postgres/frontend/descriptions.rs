@@ -40,6 +40,7 @@ use crate::catalog_table::Catalog;
 use crate::catalog_writer::{CatalogWriter, Duplicates};
 use crate::classes::{class_catalog, RelationClass};
 use crate::error::{not_supported, sqlstate_error};
+use crate::namespace::acl::check_schema_usage;
 use crate::namespace::namespace_oid;
 use crate::roles::schema_roles;
 use crate::session::relation_lookup_namespaces;
@@ -226,6 +227,7 @@ fn find_relation<'a>(
         if !crate::catalog::namespace_exists(conn, schema_name) {
             return Err(crate::session::undefined_schema(schema_name));
         }
+        check_schema_usage(conn, schema_name)?;
     }
     let classes = class_catalog(schema);
     let namespaces: Vec<NamespaceId> = relation_lookup_namespaces(conn, schema_name)

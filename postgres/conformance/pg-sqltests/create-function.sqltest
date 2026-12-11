@@ -5972,7 +5972,7 @@ expect @tursopg error {
 }
 
 # PostgreSQL looks for the function in the schema first, which needs the
-# USAGE privilege on the schema. tursopg looks at the owner first.
+# USAGE privilege on the schema.
 test drop-function-of-a-schema-without-the-usage-privilege-errors {
     CREATE SCHEMA app;
     CREATE FUNCTION app.g0() RETURNS int LANGUAGE sql AS 'SELECT 0';
@@ -5983,10 +5983,6 @@ test drop-function-of-a-schema-without-the-usage-privilege-errors {
 @sqlstate 42501
 expect error {
     permission denied for schema app
-}
-@sqlstate 42501
-expect @tursopg error {
-    must be owner of function g0
 }
 
 # A function that does not exist stops the statement before the owner of
