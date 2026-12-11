@@ -1,0 +1,95 @@
+# A `CASE base WHEN <const> THEN <const> ...` with many arms is compiled to a
+# one-time ephemeral-index lookup instead of a linear `Ne` chain (which is
+# O(arms) per row). These tests pin the result semantics of that lookup:
+# matching arms, the ELSE fallback, a NULL base, and first-arm-wins on a
+# duplicate WHEN value.
+
+@database :memory:
+
+setup schema {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, v INTEGER);
+    INSERT INTO t VALUES (1,10),(2,20),(3,30),(4,40),(5,50),(6,60),(7,70),(8,80),(9,90),(10,100),(11,0),(12,0);
+}
+
+@setup schema
+test case-hash-matches-and-else {
+    SELECT id, CASE id
+        WHEN 1 THEN 101 WHEN 2 THEN 102 WHEN 3 THEN 103 WHEN 4 THEN 104 WHEN 5 THEN 105
+        WHEN 6 THEN 106 WHEN 7 THEN 107 WHEN 8 THEN 108 WHEN 9 THEN 109 WHEN 10 THEN 110
+        ELSE -1 END
+    FROM t ORDER BY id;
+}
+expect {
+    1|101
+    2|102
+    3|103
+    4|104
+    5|105
+    6|106
+    7|107
+    8|108
+    9|109
+    10|110
+    11|-1
+    12|-1
+}
+
+# NULL base never equals any WHEN value, so it takes the ELSE branch.
+@setup schema
+test case-hash-null-base-takes-else {
+    SELECT CASE NULL
+        WHEN 1 THEN 'a' WHEN 2 THEN 'b' WHEN 3 THEN 'c' WHEN 4 THEN 'd' WHEN 5 THEN 'e'
+        WHEN 6 THEN 'f' WHEN 7 THEN 'g' WHEN 8 THEN 'h' WHEN 9 THEN 'i' WHEN 10 THEN 'j'
+        ELSE 'z' END;
+}
+expect {
+    z
+}
+
+# The first matching arm wins when a WHEN value is repeated.
+@setup schema
+test case-hash-first-arm-wins {
+    SELECT CASE 2
+        WHEN 1 THEN 'a' WHEN 2 THEN 'b' WHEN 2 THEN 'c' WHEN 3 THEN 'd' WHEN 4 THEN 'e'
+        WHEN 5 THEN 'f' WHEN 6 THEN 'g' WHEN 7 THEN 'h' WHEN 8 THEN 'i' WHEN 9 THEN 'j'
+        ELSE 'z' END;
+}
+expect {
+    b
+}
+
+# A sub-8-arm CASE stays on the linear path but must produce the same results.
+@setup schema
+test case-linear-few-arms {
+    SELECT id, CASE id WHEN 1 THEN 'one' WHEN 2 THEN 'two' WHEN 3 THEN 'three' ELSE 'many' END
+    FROM t WHERE id <= 4 ORDER BY id;
+}
+expect {
+    1|one
+    2|two
+    3|three
+    4|many
+}
+
+# The hash path inside an UPDATE (the shape IntScrape uses for tag counts).
+@setup schema
+test case-hash-in-update {
+    UPDATE t SET v = v + CASE id
+        WHEN 1 THEN 1 WHEN 2 THEN 2 WHEN 3 THEN 3 WHEN 4 THEN 4 WHEN 5 THEN 5
+        WHEN 6 THEN 6 WHEN 7 THEN 7 WHEN 8 THEN 8 WHEN 9 THEN 9 WHEN 10 THEN 10
+        ELSE 0 END
+    WHERE id IN (1,2,3,4,5,6,7,8,9,10);
+    SELECT id, v FROM t WHERE id <= 10 ORDER BY id;
+}
+expect {
+    1|11
+    2|22
+    3|33
+    4|44
+    5|55
+    6|66
+    7|77
+    8|88
+    9|99
+    10|110
+}
