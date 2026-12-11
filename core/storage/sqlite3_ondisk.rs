@@ -1713,7 +1713,7 @@ struct StreamingState {
     /// The frames of each page after the last commit frame. The next commit
     /// frame moves them to the frame cache. Most pages have one frame, which
     /// the list keeps inline, as the frame cache does.
-    pending_frames: FxHashMap<u64, smallvec::SmallVec<[u64; 1]>>,
+    pending_frames: FxHashMap<u64, smallvec::SmallVec<[u64; 2]>>,
     page_size: usize,
     use_native_endian: bool,
     header_valid: bool,
