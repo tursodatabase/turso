@@ -35,7 +35,9 @@ use turso_core::{
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace, PgSequence};
+use turso_pg_catalog::{
+    CatalogTable, PgDescription, PgEnum, PgIndex, PgInitPrivs, PgNamespace, PgSequence,
+};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
@@ -1394,9 +1396,10 @@ macro_rules! builtin_catalogs {
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
             // catalog_table registers the virtual tables for pg_description,
-            // pg_enum, pg_init_privs, pg_namespace and pg_sequence.
+            // pg_enum, pg_index, pg_init_privs, pg_namespace and pg_sequence.
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
+            (PgIndex::OID as i64, PgIndex::NAME, RelationKind::Table, false),
             (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
             (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
             (PgSequence::OID as i64, PgSequence::NAME, RelationKind::Table, false),
@@ -1421,7 +1424,6 @@ builtin_catalogs! {
     (2606, "pg_constraint", PgConstraintTable, Table, false),
     (1262, "pg_database", PgDatabaseTable, Table, true),
     (2608, "pg_depend", PgDependTable, Table, false),
-    (2610, "pg_index", PgIndexTable, Table, false),
     (12043, "pg_indexes", PgIndexesTable, View, false),
     (2612, "pg_language", PgLanguageTable, Table, false),
     (2617, "pg_operator", PgOperatorTable, Table, false),
@@ -3514,80 +3516,6 @@ fn make_type_row(t: &PgTypeInfo) -> Vec<Value> {
 }
 
 // ──────────────────────────────────────────────────────────────────────
-// pg_index
-// ──────────────────────────────────────────────────────────────────────
-
-const PG_INDEX_SQL: &str = "CREATE TABLE pg_index (indexrelid INTEGER, indrelid INTEGER, indnatts INTEGER, indnkeyatts INTEGER, indisunique BOOLEAN, indnullsnotdistinct BOOLEAN, indisprimary BOOLEAN, indisexclusion BOOLEAN, indimmediate BOOLEAN, indisclustered BOOLEAN, indisvalid BOOLEAN, indcheckxmin BOOLEAN, indisready BOOLEAN, indislive BOOLEAN, indisreplident BOOLEAN, indkey INT2VECTOR, indcollation OIDVECTOR, indclass OIDVECTOR, indoption INT2VECTOR, indexprs TEXT, indpred TEXT, tableoid INTEGER HIDDEN)";
-
-#[derive(Debug)]
-struct PgIndexTable;
-
-impl SnapshotRows for PgIndexTable {
-    const SCHEMA: &'static str = PG_INDEX_SQL;
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 50;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        let mut rows = Vec::new();
-
-        for index in catalog_indexes(&schema) {
-            let indnatts = index.columns.len() as i64;
-            let indkey: Vec<i64> = index
-                .key_positions()
-                .map(|position| position.map_or(0, |position| position as i64 + 1))
-                .collect();
-
-            // pg_get_expr prints the text that the row holds, so the row
-            // holds the text that pg_get_expr prints in PostgreSQL.
-            let indpred = index
-                .where_clause
-                .as_deref()
-                .map(|predicate| Value::build_text(index.expression_text(conn, predicate)))
-                .unwrap_or(Value::Null);
-
-            let expressions: Vec<String> = index
-                .columns
-                .iter()
-                .filter_map(|column| column.expression.as_deref())
-                .map(|expression| index.expression_text(conn, expression))
-                .collect();
-            let indexprs = if expressions.is_empty() {
-                Value::Null
-            } else {
-                Value::build_text(expressions.join(", "))
-            };
-
-            rows.push(vec![
-                Value::from_i64(index.oid),               // indexrelid
-                Value::from_i64(index.table_oid),         // indrelid
-                Value::from_i64(indnatts),                // indnatts
-                Value::from_i64(indnatts),                // indnkeyatts
-                Value::from_i64(i64::from(index.unique)), // indisunique
-                Value::from_i64(0),
-                Value::from_i64(i64::from(index.primary)), // indisprimary
-                Value::from_i64(0),                        // indisexclusion
-                Value::from_i64(1),                        // indimmediate
-                Value::from_i64(0),                        // indisclustered
-                Value::from_i64(1),                        // indisvalid
-                Value::from_i64(0),                        // indcheckxmin
-                Value::from_i64(1),                        // indisready
-                Value::from_i64(1),                        // indislive
-                Value::from_i64(0),                        // indisreplident
-                crate::pg_type::int2vector_value(&indkey), // indkey
-                Value::Null,                               // indcollation
-                Value::Null,                               // indclass
-                Value::Null,                               // indoption
-                indexprs,                                  // indexprs
-                indpred,                                   // indpred
-            ]);
-        }
-        rows
-    }
-}
-
-// ──────────────────────────────────────────────────────────────────────
 // pg_constraint
 // ──────────────────────────────────────────────────────────────────────
 
@@ -4556,7 +4484,8 @@ struct ConstraintRow<'a> {
 struct IndexRow {
     oid: i64,
     table_oid: i64,
-    column_numbers: Option<String>,
+    /// `indkey`: the number of each key column, and 0 for an expression.
+    column_numbers: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -4581,8 +4510,8 @@ impl SnapshotRows for PgDependTable {
             .iter()
             .map(Vec::as_slice)
             .map(ConstraintRow::from_row);
-        let index_rows = PgIndexTable::load_rows(conn);
-        let indexes = index_rows.iter().map(Vec::as_slice).map(IndexRow::from_row);
+        let index_rows = catalog_indexes(&conn.current_schema());
+        let indexes = index_rows.iter().map(IndexRow::of);
         let relation_rows = PgClassTable::load_rows(conn);
         let relations = relation_rows
             .iter()
@@ -4615,7 +4544,7 @@ impl SnapshotRows for PgDependTable {
         // Match indexes to their owning PK/UNIQUE constraints for internal dependencies.
         // Other indexes have automatic dependencies on their indexed columns.
         for index in indexes.clone() {
-            let columns = catalog_column_numbers(index.column_numbers.as_deref());
+            let columns = object_column_numbers(index.column_numbers.clone());
             let constraint = constraints.clone().find(|constraint| {
                 matches!(
                     constraint.kind,
@@ -4903,19 +4832,23 @@ const VIEW_RULE_OID_OFFSET: i64 = 3 << 30;
 fn catalog_column_numbers(text: Option<&str>) -> Vec<i64> {
     match text {
         None => vec![WHOLE_OBJECT_COLUMN_NUMBER],
-        Some(text) => {
-            let mut columns: Vec<i64> = text
-                .split_ascii_whitespace()
+        Some(text) => object_column_numbers(
+            text.split_ascii_whitespace()
                 .map(|column| column.parse().expect("catalog column numbers are integers"))
-                .collect();
-            if columns.is_empty() {
-                columns.push(WHOLE_OBJECT_COLUMN_NUMBER);
-            }
-            columns.sort_unstable();
-            columns.dedup();
-            columns
-        }
+                .collect(),
+        ),
     }
+}
+
+/// The column numbers that the dependencies of an object name: each number
+/// of `columns` once, in order, or the whole object when there is none.
+fn object_column_numbers(mut columns: Vec<i64>) -> Vec<i64> {
+    if columns.is_empty() {
+        columns.push(WHOLE_OBJECT_COLUMN_NUMBER);
+    }
+    columns.sort_unstable();
+    columns.dedup();
+    columns
 }
 
 fn dependency_row(
@@ -5034,31 +4967,12 @@ impl<'a> ConstraintRow<'a> {
 }
 
 impl IndexRow {
-    // Zero-based positions in PgIndexTable's SQL column order.
-    const OID_COLUMN: usize = 0;
-    const TABLE_OID_COLUMN: usize = 1;
-    const COLUMN_NUMBERS_COLUMN: usize = 15;
-
-    fn from_row(row: &[Value]) -> Self {
+    fn of(index: &CatalogIndex) -> Self {
         Self {
-            oid: row[Self::OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            table_oid: row[Self::TABLE_OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            column_numbers: catalog_vector_text(&row[Self::COLUMN_NUMBERS_COLUMN]),
+            oid: index.oid,
+            table_oid: index.table_oid,
+            column_numbers: crate::indexes::indkey(index.key_positions()),
         }
-    }
-}
-
-fn catalog_vector_text(value: &Value) -> Option<String> {
-    match value {
-        Value::Null => None,
-        Value::Blob(blob) => Some(
-            crate::pg_type::vector_text(blob).expect("a catalog column list is a stored vector"),
-        ),
-        _ => unreachable!("catalog column lists are vectors or null"),
     }
 }
 
@@ -6216,7 +6130,7 @@ impl SchemaFunctionCallWriter<'_> {
 }
 
 /// Look up an index by OID and return its definition (CREATE INDEX ...).
-/// Uses the same OID assignment as [PgIndexTable] / [PgClassTable].
+/// Uses the same OID assignment as [PgClassTable].
 pub(crate) fn pg_get_indexdef(conn: &Connection, target_oid: i64) -> Option<String> {
     let schema = conn.current_schema();
     let index = catalog_index_by_oid(&schema, target_oid)?;
@@ -6314,8 +6228,8 @@ impl Display for IndexDefinition<'_> {
 }
 
 /// An index of a user table, from its class row and the engine's index.
-struct CatalogIndex {
-    oid: i64,
+pub(crate) struct CatalogIndex {
+    pub(crate) oid: i64,
     table_oid: i64,
     namespace: NamespaceId,
     table: Arc<BTreeTable>,
@@ -6332,7 +6246,7 @@ struct CatalogIndex {
 impl CatalogIndex {
     /// The position in the table of each key column, None for an
     /// expression.
-    fn key_positions(&self) -> impl Iterator<Item = Option<usize>> + '_ {
+    pub(crate) fn key_positions(&self) -> impl Iterator<Item = Option<usize>> + '_ {
         self.columns
             .iter()
             .map(|column| column.expression.is_none().then_some(column.position))
@@ -6344,6 +6258,38 @@ impl CatalogIndex {
     fn expression_text(&self, conn: &Connection, expression: &ast::Expr) -> String {
         crate::deparse::condition_text(conn, expression, &self.table)
             .unwrap_or_else(|| crate::deparse::name_reg_constants(conn, expression).to_string())
+    }
+}
+
+/// PostgreSQL's text of what `expression` stands for: the expressions of an
+/// index separated by commas, or its predicate. None when the index has
+/// none, is not an index of a user table, or is not on the table with the
+/// oid `relation`.
+pub(crate) fn index_expression_text(
+    conn: &Connection,
+    expression: crate::indexes::IndexExpression,
+    relation: i64,
+) -> Option<String> {
+    use crate::indexes::IndexExpression;
+    let (IndexExpression::Expressions(oid) | IndexExpression::Predicate(oid)) = expression;
+    let index = catalog_index_by_oid(&conn.current_schema(), oid)?;
+    if index.table_oid != relation {
+        return None;
+    }
+    match expression {
+        IndexExpression::Predicate(_) => index
+            .where_clause
+            .as_deref()
+            .map(|predicate| index.expression_text(conn, predicate)),
+        IndexExpression::Expressions(_) => {
+            let expressions: Vec<String> = index
+                .columns
+                .iter()
+                .filter_map(|column| column.expression.as_deref())
+                .map(|expression| index.expression_text(conn, expression))
+                .collect();
+            (!expressions.is_empty()).then(|| expressions.join(", "))
+        }
     }
 }
 
@@ -6381,7 +6327,7 @@ fn catalog_index_by_oid(schema: &Schema, oid: i64) -> Option<CatalogIndex> {
 }
 
 /// The indexes of `table`, the table with the oid `table_oid`.
-fn catalog_indexes_of(
+pub(crate) fn catalog_indexes_of(
     schema: &Schema,
     namespace: NamespaceId,
     table: &Arc<BTreeTable>,
@@ -6607,7 +6553,14 @@ mod tests {
             panic!("pg_am is virtual")
         };
         Arc::make_mut(table).columns[0].set_hidden(true);
-        let catalog = crate::classes::ClassCatalog::build(&schema, &rows).unwrap();
+        let index_rows = conn
+            .prepare_engine_schema_statement(&crate::indexes::schema_state_query(&schema).unwrap())
+            .unwrap()
+            .run_collect_rows()
+            .unwrap();
+        let mut catalog = crate::classes::ClassCatalog::from_rows(&rows).unwrap();
+        catalog.set_index_tables(&index_rows).unwrap();
+        let catalog = catalog.complete(&schema).unwrap();
         assert_eq!(catalog.get_by_oid(oid).unwrap().relname, "kept");
         let am = catalog
             .rows(&schema)
@@ -6910,7 +6863,6 @@ mod tests {
             "pg_tables",
             "pg_indexes",
             "pg_get_tabledef",
-            "pg_index",
             "pg_constraint",
             "pg_type",
             "pg_attrdef",
