@@ -751,7 +751,6 @@ expect {
 }
 
 # E-51: pg_get_indexdef
-@compat-gap "function:pg_get_indexdef"
 test pg-get-indexdef {
     CREATE TABLE t (id int, s text);
     CREATE UNIQUE INDEX t_s_idx ON t (s) WHERE id > 0;
@@ -759,9 +758,6 @@ test pg-get-indexdef {
 }
 expect {
     CREATE UNIQUE INDEX t_s_idx ON public.t USING btree (s) WHERE (id > 0)
-}
-expect @tursopg {
-    CREATE UNIQUE INDEX t_s_idx ON public.t USING btree (s) WHERE id > 0
 }
 
 # E-52: pg_get_constraintdef FK

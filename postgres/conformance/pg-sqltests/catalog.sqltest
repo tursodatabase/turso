@@ -1404,6 +1404,20 @@ expect {
     public|items|items_price_idx||CREATE UNIQUE INDEX items_price_idx ON items USING btree (price) WHERE price > 0
 }
 
+# pg_get_indexdef and pg_indexes print the expressions and the predicate of
+# an index as pg_get_expr does. A key that is not a function call is in
+# parentheses.
+test pg-get-indexdef-prints-expressions-and-predicate-as-postgresql {
+    CREATE TABLE t (a int, name text);
+    CREATE INDEX t_expr_idx ON t (lower(name), (a + 1)) WHERE a > 0 AND name IS NOT NULL;
+    SELECT pg_get_indexdef(i.indexrelid), pg_get_expr(i.indexprs, i.indrelid), pg_get_expr(i.indpred, i.indrelid), x.indexdef = pg_get_indexdef(i.indexrelid)
+    FROM pg_index i JOIN pg_indexes x ON x.indexname = 't_expr_idx'
+    WHERE i.indexrelid = 't_expr_idx'::regclass;
+}
+expect {
+    CREATE INDEX t_expr_idx ON public.t USING btree (lower(name), ((a + 1))) WHERE ((a > 0) AND (name IS NOT NULL))|lower(name), (a + 1)|((a > 0) AND (name IS NOT NULL))|t
+}
+
 test pg-indexes-and-pg-get-indexdef-name-the-schema-of-the-table {
     CREATE TABLE items (id int, name text);
     CREATE INDEX items_name_idx ON items (name);

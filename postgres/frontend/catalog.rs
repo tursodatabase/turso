@@ -2247,7 +2247,7 @@ impl SnapshotRows for PgAttributeTable {
                 ));
             }
         }
-        for index in catalog_indexes(conn, &schema) {
+        for index in catalog_indexes(&schema) {
             let classes = crate::classes::class_catalog(&schema).expect("indexes have classes");
             let class = classes
                 .get_by_oid(index.table_oid)
@@ -2257,6 +2257,7 @@ impl SnapshotRows for PgAttributeTable {
                 .expect("an index has a table");
             for (position, indexed) in index.columns.iter().enumerate() {
                 let mut column = if let Some(expression) = &indexed.expression {
+                    let expression = crate::deparse::name_reg_constants(conn, expression);
                     let sql = format!(
                         "SELECT {expression} FROM {}",
                         quote_identifier(&class.relname)
@@ -3163,13 +3164,13 @@ impl SnapshotRows for PgIndexesTable {
         let schema = conn.current_schema();
         let mut rows = Vec::new();
 
-        for index in catalog_indexes(conn, &schema) {
+        for index in catalog_indexes(&schema) {
             rows.push(vec![
                 Value::build_text(schema_name_of(&schema, index.namespace).to_string()),
-                Value::build_text(index.table_name.clone()),
+                Value::build_text(index.table.name.as_str().to_string()),
                 Value::build_text(index.name.clone()),
                 Value::Null,
-                Value::build_text(index_definition(&schema, &index)),
+                Value::build_text(index_definition(conn, &schema, &index)),
             ]);
         }
 
@@ -3531,39 +3532,31 @@ impl SnapshotRows for PgIndexTable {
         let schema = conn.current_schema();
         let mut rows = Vec::new();
 
-        for index in catalog_indexes(conn, &schema) {
+        for index in catalog_indexes(&schema) {
             let indnatts = index.columns.len() as i64;
             let indkey: Vec<i64> = index
-                .columns
-                .iter()
-                .map(|column| {
-                    if column.expression.is_some() {
-                        0
-                    } else {
-                        column.position as i64 + 1
-                    }
-                })
+                .key_positions()
+                .map(|position| position.map_or(0, |position| position as i64 + 1))
                 .collect();
 
+            // pg_get_expr prints the text that the row holds, so the row
+            // holds the text that pg_get_expr prints in PostgreSQL.
             let indpred = index
                 .where_clause
-                .as_ref()
-                .map(|e| Value::build_text(e.clone()))
+                .as_deref()
+                .map(|predicate| Value::build_text(index.expression_text(conn, predicate)))
                 .unwrap_or(Value::Null);
 
-            let indexprs = if index
+            let expressions: Vec<String> = index
                 .columns
                 .iter()
-                .any(|column| column.expression.is_some())
-            {
-                let exprs: Vec<String> = index
-                    .columns
-                    .iter()
-                    .filter_map(|column| column.expression.clone())
-                    .collect();
-                Value::build_text(exprs.join(", "))
-            } else {
+                .filter_map(|column| column.expression.as_deref())
+                .map(|expression| index.expression_text(conn, expression))
+                .collect();
+            let indexprs = if expressions.is_empty() {
                 Value::Null
+            } else {
+                Value::build_text(expressions.join(", "))
             };
 
             rows.push(vec![
@@ -3627,7 +3620,7 @@ impl SnapshotRows for PgConstraintTable {
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
         let schema = conn.current_schema();
         let tbl_oid_map = table_oid_map(&schema);
-        let indexes = catalog_indexes(conn, &schema);
+        let indexes = catalog_indexes(&schema);
 
         catalog_constraints(&schema)
             .map(|constraint| {
@@ -6226,22 +6219,51 @@ impl SchemaFunctionCallWriter<'_> {
 /// Uses the same OID assignment as [PgIndexTable] / [PgClassTable].
 pub(crate) fn pg_get_indexdef(conn: &Connection, target_oid: i64) -> Option<String> {
     let schema = conn.current_schema();
-    catalog_indexes(conn, &schema)
-        .iter()
-        .find(|index| index.oid == target_oid)
-        .map(|index| index_definition(&schema, index))
+    let index = catalog_index_by_oid(&schema, target_oid)?;
+    Some(index_definition(conn, &schema, &index))
 }
 
-fn index_definition(schema: &Schema, index: &CatalogIndex) -> String {
+fn index_definition(conn: &Connection, schema: &Schema, index: &CatalogIndex) -> String {
+    let keys = index
+        .columns
+        .iter()
+        .map(|column| {
+            let key = match column.expression.as_deref() {
+                // FIXME(pg-catalog): PostgreSQL decides this on the node of
+                // the key (looks_like_function in ruleutils.c): a function
+                // call is printed as it is, and any other expression in
+                // parentheses. An expression tree with PostgreSQL's nodes
+                // would replace this test on the engine's syntax tree.
+                Some(expression) if is_function_call(expression) => {
+                    index.expression_text(conn, expression)
+                }
+                Some(expression) => format!("({})", index.expression_text(conn, expression)),
+                None => quote_identifier(&column.name),
+            };
+            (key, column.order, column.nulls_order)
+        })
+        .collect();
     IndexDefinition {
         name: &index.name,
         schema_name: schema_name_of(schema, index.namespace),
-        table_name: &index.table_name,
+        table_name: index.table.name.as_str(),
         unique: index.unique,
-        columns: &index.columns,
-        where_clause: index.where_clause.as_deref(),
+        keys,
+        where_clause: index
+            .where_clause
+            .as_deref()
+            .map(|predicate| index.expression_text(conn, predicate)),
     }
     .to_string()
+}
+
+/// Whether `expression` is a call of a function, in parentheses or not.
+fn is_function_call(expression: &ast::Expr) -> bool {
+    match expression {
+        ast::Expr::FunctionCall { .. } | ast::Expr::FunctionCallStar { .. } => true,
+        ast::Expr::Parenthesized(inner) if inner.len() == 1 => is_function_call(&inner[0]),
+        _ => false,
+    }
 }
 
 struct IndexDefinition<'a> {
@@ -6249,8 +6271,9 @@ struct IndexDefinition<'a> {
     schema_name: &'a str,
     table_name: &'a str,
     unique: bool,
-    columns: &'a [CatalogIndexColumn],
-    where_clause: Option<&'a str>,
+    /// The text of each key, with its order.
+    keys: Vec<(String, SortOrder, NullsOrder)>,
+    where_clause: Option<String>,
 }
 
 impl Display for IndexDefinition<'_> {
@@ -6266,138 +6289,195 @@ impl Display for IndexDefinition<'_> {
             quote_identifier(self.schema_name),
             quote_identifier(self.table_name),
         )?;
-        for (position, column) in self.columns.iter().enumerate() {
+        for (position, (key, order, nulls_order)) in self.keys.iter().enumerate() {
             if position != 0 {
                 f.write_str(", ")?;
             }
-            match column.expression.as_deref() {
-                Some(expression) => f.write_str(expression)?,
-                None => f.write_str(&quote_identifier(&column.name))?,
-            }
-            match column.order {
-                SortOrder::Asc => match column.nulls_order {
+            f.write_str(key)?;
+            match order {
+                SortOrder::Asc => match nulls_order {
                     NullsOrder::First => f.write_str(" NULLS FIRST")?,
                     NullsOrder::Last => {}
                 },
-                SortOrder::Desc => match column.nulls_order {
+                SortOrder::Desc => match nulls_order {
                     NullsOrder::First => f.write_str(" DESC")?,
                     NullsOrder::Last => f.write_str(" DESC NULLS LAST")?,
                 },
             }
         }
         f.write_str(")")?;
-        if let Some(where_clause) = self.where_clause {
+        if let Some(where_clause) = &self.where_clause {
             write!(f, " WHERE {where_clause}")?;
         }
         Ok(())
     }
 }
 
+/// An index of a user table, from its class row and the engine's index.
 struct CatalogIndex {
     oid: i64,
     table_oid: i64,
     namespace: NamespaceId,
-    table_name: String,
+    table: Arc<BTreeTable>,
     name: String,
     columns: Vec<CatalogIndexColumn>,
     unique: bool,
     primary: bool,
     /// Whether the index belongs to a PRIMARY KEY or UNIQUE constraint.
     for_constraint: bool,
-    where_clause: Option<String>,
+    /// The predicate, as the engine keeps it.
+    where_clause: Option<Box<ast::Expr>>,
+}
+
+impl CatalogIndex {
+    /// The position in the table of each key column, None for an
+    /// expression.
+    fn key_positions(&self) -> impl Iterator<Item = Option<usize>> + '_ {
+        self.columns
+            .iter()
+            .map(|column| column.expression.is_none().then_some(column.position))
+    }
+
+    /// PostgreSQL's text of `expression`, an expression or the predicate of
+    /// this index, as pg_get_expr prints it. An expression that the printer
+    /// cannot print in that form is shown as the engine prints it.
+    fn expression_text(&self, conn: &Connection, expression: &ast::Expr) -> String {
+        crate::deparse::condition_text(conn, expression, &self.table)
+            .unwrap_or_else(|| crate::deparse::name_reg_constants(conn, expression).to_string())
+    }
 }
 
 /// The indexes of the user tables, from their class rows, in the order of
 /// the tables. An index is named as its class row names it.
-fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
-    let Some(classes) = crate::classes::class_catalog(schema) else {
-        return Vec::new();
-    };
+fn catalog_indexes(schema: &Schema) -> Vec<CatalogIndex> {
     let mut indexes = Vec::new();
-    for (namespace, table_name, table, table_oid) in user_tables_with_oids(schema) {
+    for (namespace, _, table, table_oid) in user_tables_with_oids(schema) {
         let Table::BTree(btree) = table.as_ref() else {
             continue;
         };
-        for class in classes.indexes_of(table_oid) {
-            let Some(engine_name) = &class.engine_name else {
-                let (position, column) = btree
-                    .get_rowid_alias_column()
-                    .expect("an index without a schema object belongs to a rowid table");
-                indexes.push(CatalogIndex {
-                    oid: class.oid,
-                    table_oid,
-                    namespace,
-                    table_name: btree.name.as_str().to_string(),
-                    name: class.relname.clone(),
-                    columns: vec![CatalogIndexColumn {
-                        name: column.name.clone().expect("primary key columns have names"),
-                        position,
-                        expression: None,
-                        order: SortOrder::Asc,
-                        nulls_order: NullsOrder::Last,
-                    }],
-                    unique: true,
-                    primary: true,
-                    for_constraint: true,
-                    where_clause: None,
-                });
-                continue;
-            };
-            let index = schema
-                .get_indices(namespace, &table_name)
-                .find(|index| index.name.is(engine_name))
-                .expect("every index class row has an index in the schema");
-            let for_constraint = index
-                .name
-                .as_str()
-                .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX);
-            let primary = btree.get_rowid_alias_column().is_none()
-                && for_constraint
-                && index
-                    .columns
-                    .iter()
-                    .map(|column| column.pos_in_table)
-                    .eq(btree.primary_key_columns.iter().map(|(name, _)| {
-                        btree.get_column(name).expect("primary key columns exist").0
-                    }));
-            indexes.push(CatalogIndex {
-                oid: class.oid,
-                table_oid,
-                namespace,
-                table_name: btree.name.as_str().to_string(),
-                name: class.relname.clone(),
-                columns: index
-                    .columns
-                    .iter()
-                    .map(|column| CatalogIndexColumn {
-                        name: if column.expr.is_some() {
-                            column.name.clone()
-                        } else {
-                            btree.columns()[column.pos_in_table]
-                                .name
-                                .clone()
-                                .expect("index columns have names")
-                        },
-                        position: column.pos_in_table,
-                        expression: column
-                            .expr
-                            .as_ref()
-                            .map(|expr| crate::deparse::name_reg_constants(conn, expr).to_string()),
-                        order: column.order,
-                        nulls_order: index_columns_nulls_order(column, btree, for_constraint),
-                    })
-                    .collect(),
-                unique: index.unique,
-                primary,
-                for_constraint,
-                where_clause: index
-                    .where_clause
-                    .as_ref()
-                    .map(|expr| crate::deparse::name_reg_constants(conn, expr).to_string()),
-            });
-        }
+        indexes.extend(catalog_indexes_of(schema, namespace, btree, table_oid));
     }
     indexes
+}
+
+/// The index with the oid `oid`, None when it is not an index of a user
+/// table.
+fn catalog_index_by_oid(schema: &Schema, oid: i64) -> Option<CatalogIndex> {
+    let classes = crate::classes::class_catalog(schema)?;
+    let class = classes.get_by_oid(oid)?;
+    if class.relkind != RelationKind::Index {
+        return None;
+    }
+    let table_class = classes.get_by_oid(class.relindrelid)?;
+    let table =
+        schema.get_btree_table(table_class.relnamespace, table_class.engine_name.as_ref()?)?;
+    Some(catalog_index(
+        schema,
+        class,
+        table_class.relnamespace,
+        &table,
+        table_class.oid,
+    ))
+}
+
+/// The indexes of `table`, the table with the oid `table_oid`.
+fn catalog_indexes_of(
+    schema: &Schema,
+    namespace: NamespaceId,
+    table: &Arc<BTreeTable>,
+    table_oid: i64,
+) -> Vec<CatalogIndex> {
+    let Some(classes) = crate::classes::class_catalog(schema) else {
+        return Vec::new();
+    };
+    classes
+        .indexes_of(table_oid)
+        .map(|class| catalog_index(schema, class, namespace, table, table_oid))
+        .collect()
+}
+
+/// The index of the class row `class`, an index on `btree`, the table with
+/// the oid `table_oid`.
+fn catalog_index(
+    schema: &Schema,
+    class: &crate::classes::RelationClass,
+    namespace: NamespaceId,
+    btree: &Arc<BTreeTable>,
+    table_oid: i64,
+) -> CatalogIndex {
+    let Some(engine_name) = &class.engine_name else {
+        let (position, column) = btree
+            .get_rowid_alias_column()
+            .expect("an index without a schema object belongs to a rowid table");
+        return CatalogIndex {
+            oid: class.oid,
+            table_oid,
+            namespace,
+            table: btree.clone(),
+            name: class.relname.clone(),
+            columns: vec![CatalogIndexColumn {
+                name: column.name.clone().expect("primary key columns have names"),
+                position,
+                expression: None,
+                order: SortOrder::Asc,
+                nulls_order: NullsOrder::Last,
+            }],
+            unique: true,
+            primary: true,
+            for_constraint: true,
+            where_clause: None,
+        };
+    };
+    let index = schema
+        .get_indices(namespace, btree.name.as_str())
+        .find(|index| index.name.is(engine_name))
+        .expect("every index class row has an index in the schema");
+    let for_constraint = index
+        .name
+        .as_str()
+        .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX);
+    let primary = btree.get_rowid_alias_column().is_none()
+        && for_constraint
+        && index
+            .columns
+            .iter()
+            .map(|column| column.pos_in_table)
+            .eq(btree
+                .primary_key_columns
+                .iter()
+                .map(|(name, _)| btree.get_column(name).expect("primary key columns exist").0));
+    CatalogIndex {
+        oid: class.oid,
+        table_oid,
+        namespace,
+        table: btree.clone(),
+        name: class.relname.clone(),
+        columns: index
+            .columns
+            .iter()
+            .map(|column| {
+                let expression = column.expression();
+                CatalogIndexColumn {
+                    name: if expression.is_some() {
+                        column.name.clone()
+                    } else {
+                        btree.columns()[column.pos_in_table]
+                            .name
+                            .clone()
+                            .expect("index columns have names")
+                    },
+                    position: column.pos_in_table,
+                    expression: expression.cloned().map(Box::new),
+                    order: column.order,
+                    nulls_order: index_columns_nulls_order(column, btree, for_constraint),
+                }
+            })
+            .collect(),
+        unique: index.unique,
+        primary,
+        for_constraint,
+        where_clause: index.where_clause.clone(),
+    }
 }
 
 /// An index column with no NULL order in its SQL keeps NULLs in SQLite's default order. A NOT NULL
@@ -6426,7 +6506,8 @@ fn index_columns_nulls_order(
 struct CatalogIndexColumn {
     name: String,
     position: usize,
-    expression: Option<String>,
+    /// The expression of the key, as the engine keeps it. None for a column.
+    expression: Option<Box<ast::Expr>>,
     order: SortOrder,
     nulls_order: NullsOrder,
 }
