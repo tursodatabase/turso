@@ -9,6 +9,7 @@ mod value;
 
 pub use functions::{numeric_function, NumericFunction};
 pub use order::{numeric_check_stored, numeric_compare, numeric_compare_operands, numeric_hash};
+pub use typmod::numeric_typmod_error;
 pub use value::Decimal;
 
 /// The text of the numeric that `text` reads as, such as `0.002` for `2e-3`.

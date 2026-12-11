@@ -86,7 +86,7 @@ type ScalarFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// Says whether the type with this name takes no modifier: its `typmodin` in
 /// `pg_type` is 0.
-type TypeTakesNoModifierCheck = Box<dyn Fn(&str) -> bool>;
+type TypeModifierCheck = Box<dyn Fn(&str, &[i64]) -> Result<(), ParseError>>;
 type InternalFunctionCheck = Box<dyn Fn(&str) -> bool>;
 
 /// A function that returns what the schema of a table uses a name for. Its
@@ -123,7 +123,7 @@ pub struct PostgreSQLTranslator {
     /// stored in the schema is translated again.
     is_scalar_function: Option<ScalarFunctionCheck>,
     /// None when nothing is known about the types, as in tests.
-    type_takes_no_modifier: Option<TypeTakesNoModifierCheck>,
+    type_modifier_check: Option<TypeModifierCheck>,
     /// None when nothing is known about the functions, as in tests.
     is_internal_function: Option<InternalFunctionCheck>,
     /// Table name in scope while a generation expression is being translated.
@@ -185,32 +185,19 @@ impl PostgreSQLTranslator {
     /// modifier. For any other type, a modifier is refused as not supported.
     pub fn with_type_modifier_check(
         mut self,
-        takes_no_modifier: impl Fn(&str) -> bool + 'static,
+        check: impl Fn(&str, &[i64]) -> Result<(), ParseError> + 'static,
     ) -> Self {
-        self.type_takes_no_modifier = Some(Box::new(takes_no_modifier));
+        self.type_modifier_check = Some(Box::new(check));
         self
     }
 
-    /// The error for a modifier written after the type `pg_type`, which is
-    /// `otherwise` when the type may take a modifier.
-    fn type_modifier_error(&self, pg_type: &str, otherwise: ParseError) -> ParseError {
-        let takes_none = self
-            .type_takes_no_modifier
-            .as_ref()
-            .is_some_and(|takes_no_modifier| takes_no_modifier(pg_type));
-        if takes_none {
-            let element = pg_type.trim_end_matches("[]");
-            let written = if element.len() == pg_type.len() {
-                element.to_string()
-            } else {
-                format!("{element}[]")
-            };
-            return ParseError::sqlstate(
-                crate::sqlstate::SQLSTATE_SYNTAX_ERROR,
-                format!("type modifier is not allowed for type \"{written}\""),
-            );
+    /// Fails when the type `pg_type` does not allow the modifiers written
+    /// after it.
+    fn check_type_modifiers(&self, pg_type: &str, typmods: &[i64]) -> Result<(), ParseError> {
+        match &self.type_modifier_check {
+            Some(check) if !typmods.is_empty() => check(pg_type, typmods),
+            _ => Ok(()),
         }
-        otherwise
     }
 
     fn map_column_type(&self, pg_type: &str, typmods: &[i64]) -> Result<PgTypeMapping, ParseError> {
@@ -221,10 +208,9 @@ impl PostgreSQLTranslator {
             )
         })?;
         if !typmods.is_empty() && mapping.type_params.is_empty() {
-            return Err(self.type_modifier_error(
-                pg_type,
-                ParseError::not_supported(format!("a type modifier on {pg_type}")),
-            ));
+            return Err(ParseError::not_supported(format!(
+                "a type modifier on {pg_type}"
+            )));
         }
         check_array_dimensions(mapping.array_dimensions)?;
         Ok(mapping)
@@ -4175,10 +4161,7 @@ impl PostgreSQLTranslator {
                 Some(hint) => error.with_hint(hint),
                 None => error,
             };
-            return Err(match written {
-                Some(name) => self.type_modifier_error(&name, error),
-                None => error,
-            });
+            return Err(error);
         }
         let written = written?;
         if written.sql_name().eq_ignore_ascii_case("int8") {
@@ -6825,7 +6808,7 @@ impl PostgreSQLTranslator {
             } else {
                 error
             };
-            return Err(self.type_modifier_error(&pg_type, error));
+            return Err(error);
         }
         if !type_name_node.array_bounds.is_empty() {
             return Err(ParseError::not_supported(
@@ -11341,6 +11324,8 @@ pub struct SqlFunctionDefinition {
     pub parameters: Vec<SqlFunctionParameter>,
     /// The return type as PostgreSQL names it, such as `uuid` or `int4`.
     pub return_type: String,
+    /// The modifiers written after the return type.
+    pub return_type_modifiers: Vec<i64>,
     pub volatility: FunctionVolatility,
     /// The body as written, PostgreSQL's `pg_proc.prosrc`.
     pub source: String,
@@ -11385,6 +11370,9 @@ pub struct SqlFunctionParameter {
     pub name: Option<String>,
     /// The type as PostgreSQL names it, such as `text` or `int4`.
     pub type_name: String,
+    /// The modifiers written after the type. PostgreSQL checks them and then
+    /// ignores them.
+    pub type_modifiers: Vec<i64>,
     /// What the body reads for the parameter: the argument, which is the
     /// variable with the parameter's number in this expression, cast to the
     /// parameter's type.
@@ -11507,6 +11495,7 @@ fn sql_function_definition(
     // PostgreSQL ignores a type modifier of the return type, as it does for
     // a parameter: a function that returns varchar(2) can return a longer
     // text, and one that returns numeric(5,1) does not round its result.
+    let return_type_modifiers = type_name_integer_typmods(return_type)?;
     let return_type = &pg_query::protobuf::TypeName {
         typmods: Vec::new(),
         ..return_type.clone()
@@ -11558,6 +11547,7 @@ fn sql_function_definition(
     Ok(SqlFunctionDefinition {
         parameters,
         return_type: return_type_name,
+        return_type_modifiers,
         volatility,
         source,
         body,
@@ -11577,7 +11567,11 @@ fn sql_function_parameter(
         .arg_type
         .as_ref()
         .ok_or_else(|| ParseError::internal_error("function parameter has no type"))?;
-    let type_name_text = written_type_name(type_name)?;
+    let type_modifiers = type_name_integer_typmods(type_name)?;
+    let type_name_text = written_type_name(&pg_query::protobuf::TypeName {
+        typmods: Vec::new(),
+        ..type_name.clone()
+    })?;
     let argument = pg_query::protobuf::Node {
         node: Some(Node::ParamRef(pg_query::protobuf::ParamRef {
             number,
@@ -11600,6 +11594,7 @@ fn sql_function_parameter(
     Ok(SqlFunctionParameter {
         name: (!parameter.name.is_empty()).then(|| parameter.name.clone()),
         type_name: type_name_text,
+        type_modifiers,
         value,
     })
 }
