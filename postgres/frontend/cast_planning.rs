@@ -15,7 +15,6 @@ use crate::text::output_function_call;
 use std::sync::Arc;
 use turso_core::ast;
 use turso_core::dialect::{CastContext, CastDecision, CastSource, TypeIdentity, TypeRef};
-use turso_core::schema::TypeDef;
 use turso_core::{Connection, DialectError, LimboError, Register, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_CANNOT_COERCE, SQLSTATE_DATATYPE_MISMATCH, SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -133,7 +132,7 @@ fn check_enum_cast(
     let CastSource::Typed(source, _) = source() else {
         return Ok(());
     };
-    let (source_enum, target_enum) = (enum_type(&source), enum_type(target));
+    let (source_enum, target_enum) = (source.enum_type(), target.enum_type());
     if source_enum.is_none() && target_enum.is_none() {
         return Ok(());
     }
@@ -175,20 +174,6 @@ fn cannot_cast(source: String, target: String, context: CastContext) -> LimboErr
             format!("cannot cast type {source} to {target}"),
             None,
         ),
-    }
-}
-
-/// The enum type that `ty` is, when it is one and not an array of one.
-fn enum_type(ty: &TypeRef) -> Option<&Arc<TypeDef>> {
-    match &ty.identity {
-        TypeIdentity::Registered(type_def)
-            if ty.array_dimensions == 0
-                && !type_def.is_builtin
-                && type_def.enum_values().is_some() =>
-        {
-            Some(type_def)
-        }
-        _ => None,
     }
 }
 

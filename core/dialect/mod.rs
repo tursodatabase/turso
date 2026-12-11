@@ -1150,6 +1150,21 @@ impl TypeRef {
             TypeIdentity::Name(name) => name,
         }
     }
+
+    /// The enum type that this type names. None for any other type, and for
+    /// an array of an enum.
+    pub fn enum_type(&self) -> Option<&TypeDef> {
+        match &self.identity {
+            TypeIdentity::Registered(type_def)
+                if self.array_dimensions == 0
+                    && !type_def.is_builtin
+                    && type_def.enum_values().is_some() =>
+            {
+                Some(type_def)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// What `Dialect::apply_cast` decides about a cast.

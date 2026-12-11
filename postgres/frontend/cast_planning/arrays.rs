@@ -2,8 +2,7 @@
 
 use super::{
     cannot_cast, cast_rule, check_enum_cast, coerce_to_modifier, conversion_call_by_name,
-    default_type_mismatch, enum_type, modifier_typmod, needs_conversion, type_in_message, CastRule,
-    NamePlace,
+    default_type_mismatch, modifier_typmod, needs_conversion, type_in_message, CastRule, NamePlace,
 };
 use crate::casts::{convert, resolve, CastType, Resolution};
 use crate::error::not_supported;
@@ -165,7 +164,7 @@ fn between_arrays(
     if enum_cast.is_err() {
         return Err(no_cast(source, target, context));
     }
-    if enum_type(&source_element).is_some() || enum_type(&target_element).is_some() {
+    if source_element.enum_type().is_some() || target_element.enum_type().is_some() {
         return Ok(None);
     }
     let (CastRule::Table(source_type), CastRule::Table(target_type)) = (
