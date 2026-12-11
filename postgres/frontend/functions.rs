@@ -1,6 +1,9 @@
 use crate::acl::{acl_role_name, Privileges as AclPrivileges};
-use crate::catalog::{regclass_text, role_name_by_oid};
+use crate::catalog::{regclass_text, role_name_by_oid, role_oid, role_oid_by_name};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
+use crate::namespace::acl::{
+    role_has_schema_privileges, schema_named, schema_of_oid, SchemaPrivilegeQuery,
+};
 use crate::pg_type::StoredInterval;
 use crate::pg_type::{
     built_in_type_named, char_text, lookup_type_name, regtype_text, type_input, NamedTypeKind,
@@ -59,6 +62,11 @@ macro_rules! scalar_functions {
 
 pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = register_scalar_functions(options);
+    let options = options.extension_function(resolved_function(
+        "has_schema_privilege",
+        FunctionArity::OneOf(&[2, 3]),
+        false,
+    ));
     let options = crate::pg_type::register_integer_operator_functions(options);
     let options = crate::pg_type::register_integer_cast_functions(options);
     let options = crate::pg_type::register_integer_comparison_functions(options);
@@ -66,6 +74,7 @@ pub(crate) fn register_functions(options: OpenOptions) -> OpenOptions {
     let options = crate::pg_type::register_numeric_operator_functions(options);
     let options = crate::pg_type::register_date_operator_functions(options);
     let options = crate::pg_type::register_datetime_functions(options);
+    let options = crate::pg_type::register_number_format_functions(options);
     let options = crate::pg_type::register_interval_operator_functions(options);
     let options = crate::pg_type::register_interval_aggregates(options);
     let options = crate::pg_type::register_bytea_functions(options);
@@ -362,30 +371,6 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             .and_then(|oid| crate::catalog::pg_get_indexdef(connection, oid)),
         "pg_get_triggerdef"(FunctionArity::OneOf(&[1, 2]), false) => None::<String>,
         "pg_get_expr"(FunctionArity::OneOf(&[2, 3]), true) => exec_pg_get_expr(args)?,
-        "to_char"(FunctionArity::Exact(2), true) => {
-            // to_char is strict: a NULL argument gives NULL for every argument type.
-            if args.iter().any(|arg| matches!(arg.get_value(), Value::Null)) {
-                None
-            } else {
-                exec_to_char(args[0].get_value(), &text_arg(args, 1))?
-            }
-        },
-        // Registered so that the core time extension's to_timestamp, which
-        // returns a blob, never answers a PostgreSQL query.
-        "to_timestamp"(FunctionArity::OneOf(&[1, 2]), true) => Err::<Timestamptz, _>(
-            sqlstate_error(
-                SQLSTATE_FEATURE_NOT_SUPPORTED,
-                "to_timestamp is not supported", None,
-            )
-        )?,
-        // FIXME(pg-catalog): `to_char` writes numbers only. The function that function_choice.rs names for a date or a timestamp stands for PostgreSQL's `to_char(timestamp, text)`, which is not ported.
-        "to_char_of_time_type"(FunctionArity::Exact(2), true) => {
-            if args.iter().any(|arg| matches!(arg.get_value(), Value::Null)) {
-                None::<String>
-            } else {
-                return Err(to_char_not_supported());
-            }
-        },
         "pg_input_is_valid"(FunctionArity::Exact(2), true) => {
             exec_pg_input_is_valid(connection, args[0].get_value(), args[1].get_value())?
         },
@@ -413,6 +398,24 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
         },
         "current_schemas"(FunctionArity::Exact(1), false) => {
             exec_current_schemas(connection, args[0].get_value())?
+        },
+        "has_schema_privilege_name_name"(FunctionArity::Exact(3), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_name_id"(FunctionArity::Exact(3), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_id_name"(FunctionArity::Exact(3), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_id_id"(FunctionArity::Exact(3), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_name"(FunctionArity::Exact(2), false) => {
+            exec_has_schema_privilege(connection, args)?
+        },
+        "has_schema_privilege_id"(FunctionArity::Exact(2), false) => {
+            exec_has_schema_privilege(connection, args)?
         },
         "current_user"(FunctionArity::Exact(0), false) => {
             role_keyword_name(connection, RoleKeyword::CurrentUser)?
@@ -476,9 +479,39 @@ pub(crate) fn pg_scalar_function<O: ScalarReturn + 'static>(
     native_scalar_function(name, arity, deterministic, step, true)
 }
 
-/// A PostgreSQL function that takes the stored form of a registered type
-/// that is not numeric. A blob that it gets is never a stored numeric, so the
-/// function does not look for one.
+/// The public name of a function that the resolver chooses the row of. The
+/// engine looks up the name and the number of arguments when it binds a
+/// statement, and the resolver then renames the call to the `prosrc` of its
+/// row, so this function runs only for a call that the resolver did not choose.
+pub(crate) fn resolved_function(
+    name: &'static str,
+    arity: FunctionArity,
+    deterministic: bool,
+) -> ExternalFunc {
+    native_scalar_function(name, arity, deterministic, not_resolved, false)
+}
+
+fn not_resolved(_: &ScalarFuncContext<'_>, _: &[Register]) -> Result<Value> {
+    Err(LimboError::InternalError(
+        "the call was not resolved to a row of pg_proc".to_string(),
+    ))
+}
+
+/// The value and the format of a call of `to_char`, which is strict: `None`
+/// when an argument is NULL.
+pub(crate) fn to_char_arguments(args: &[Register]) -> Result<Option<(&Value, &str)>> {
+    let (value, format) = (args[0].get_value(), args[1].get_value());
+    match (value, format) {
+        (Value::Null, _) | (_, Value::Null) => Ok(None),
+        (value, Value::Text(format)) => Ok(Some((value, format.as_str()))),
+        (_, other) => Err(LimboError::InternalError(format!(
+            "to_char got {other}, which is not a format"
+        ))),
+    }
+}
+
+/// A PostgreSQL function that takes the stored form of a registered type, a
+/// numeric included. A blob argument reaches the function whatever it holds.
 pub(crate) fn pg_stored_value_function<O: ScalarReturn + 'static>(
     name: &'static str,
     arity: FunctionArity,
@@ -495,6 +528,10 @@ fn native_scalar_function<O: ScalarReturn + 'static>(
     step: fn(&ScalarFuncContext<'_>, &[Register]) -> Result<O>,
     rejects_stored_numeric: bool,
 ) -> ExternalFunc {
+    assert!(
+        crate::procs::may_register(name),
+        "{name} is not a resolved function. Add its rows of pg_proc to PROCS and resolve it; see procs.rs"
+    );
     ExternalFunc::new_native_scalar(
         name.to_string(),
         arity,
@@ -625,6 +662,60 @@ impl ScalarReturn for Uuid {
     fn into_value(self) -> Value {
         Value::from_slice(&self.0).expect("16 bytes fit in memory")
     }
+}
+
+/// `has_schema_privilege([role,] schema, privilege)`, with each of the six
+/// forms of PostgreSQL: the role and the schema are each a name or an oid,
+/// and without the role it is the current role. NULL when an argument is
+/// NULL, or when no schema has the oid and the role is not a superuser.
+fn exec_has_schema_privilege(conn: &Connection, args: &[Register]) -> Result<Option<Boolean>> {
+    if args
+        .iter()
+        .any(|arg| matches!(arg.get_value(), Value::Null))
+    {
+        return Ok(None);
+    }
+    let (role, schema, privilege) = match args {
+        [schema, privilege] => (role_oid(conn.current_role()), schema, privilege),
+        [role, schema, privilege] => (
+            role_oid_of_argument(conn, role.get_value())?,
+            schema,
+            privilege,
+        ),
+        _ => unreachable!("has_schema_privilege takes 2 or 3 arguments"),
+    };
+    let namespace = match schema.get_value() {
+        Value::Text(name) => Some(schema_named(conn, name.as_str())?),
+        value => schema_of_oid(conn, oid_value(value)?),
+    };
+    let privileges = SchemaPrivilegeQuery::parse(&privilege.get_value().to_string())?;
+    let schema = conn.current_schema();
+    Ok(role_has_schema_privileges(&schema, namespace, role, &privileges).map(Boolean))
+}
+
+/// The oid of the role that an argument of a has_*_privilege function
+/// names: an oid, or a role name, where `public` is PUBLIC. As in
+/// PostgreSQL, the name is not folded to lowercase.
+fn role_oid_of_argument(conn: &Connection, value: &Value) -> Result<i64> {
+    let Value::Text(name) = value else {
+        return oid_value(value);
+    };
+    if name.as_str() == "public" {
+        return Ok(role_oid(RoleId::PUBLIC));
+    }
+    role_oid_by_name(&connection_roles(conn), name.as_str()).ok_or_else(|| {
+        sqlstate_error(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("role \"{}\" does not exist", name.as_str()),
+            None,
+        )
+    })
+}
+
+fn oid_value(value: &Value) -> Result<i64> {
+    value.as_int().ok_or_else(|| {
+        LimboError::ConversionError(format!("invalid input syntax for type oid: \"{value}\""))
+    })
 }
 
 fn exec_current_schemas(conn: &Connection, argument: &Value) -> Result<Option<String>> {
@@ -990,7 +1081,7 @@ pub(crate) fn role_name_in(roles: &RoleCatalog, role: RoleId) -> Result<String> 
         Some(role) => Ok(role.name),
         None => Err(sqlstate_error(
             SQLSTATE_UNDEFINED_OBJECT,
-            format!("invalid role OID: {}", crate::catalog::role_oid(role)),
+            format!("invalid role OID: {}", role_oid(role)),
             None,
         )),
     }
@@ -2774,38 +2865,6 @@ pub(crate) fn format_type(type_oid: i64, typemod: Option<i64>) -> String {
     crate::pg_type::type_format_name(type_oid, typemod).unwrap_or_else(|| "???".to_string())
 }
 
-/// Simplified to_char: formats a number with the given format pattern.
-/// Supports basic PG numeric format patterns (9, 0, S, MI, FM, D, G, PR, TH, L).
-/// Any other argument, such as a timestamp, fails with 0A000 instead of
-/// returning NULL.
-fn exec_to_char(value: &Value, format: &str) -> Result<Option<String>> {
-    let num = match value {
-        Value::Null => return Ok(None),
-        Value::Numeric(_) => value.as_float(),
-        Value::Text(t) => match t.as_str().parse::<f64>() {
-            Ok(num) => num,
-            Err(_) => return Err(to_char_not_supported()),
-        },
-        _ => return Err(to_char_not_supported()),
-    };
-    if num.is_nan() {
-        return Err(sqlstate_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "to_char does not support NaN",
-            None,
-        ));
-    }
-    Ok(Some(pg_to_char_numeric(num, format)))
-}
-
-fn to_char_not_supported() -> LimboError {
-    sqlstate_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "to_char is supported only for numbers",
-        None,
-    )
-}
-
 /// pg_input_is_valid(text, type) → boolean
 /// Returns true if the text is valid input for the given type.
 fn exec_pg_input_is_valid(
@@ -3119,113 +3178,6 @@ fn validate_json_braces(s: &str) -> bool {
         }
     }
     stack.is_empty() && !in_string
-}
-
-/// Format a number using PG's to_char numeric format patterns.
-fn pg_to_char_numeric(num: f64, format: &str) -> String {
-    let is_negative = num < 0.0;
-    let abs_num = num.abs();
-
-    // Parse format string for flags
-    let upper_fmt = format.to_uppercase();
-    let fm = upper_fmt.contains("FM"); // fill mode (suppress padding)
-    let has_pr = upper_fmt.contains("PR"); // angle brackets for negative
-    let has_s = upper_fmt.contains('S'); // sign
-    let has_mi = upper_fmt.starts_with("MI") || upper_fmt.ends_with("MI");
-
-    // Count digit positions
-    let mut integer_digits = 0;
-    let mut decimal_digits = 0;
-    let mut leading_zeros = 0;
-    let mut seen_dot = false;
-
-    for ch in upper_fmt.chars() {
-        match ch {
-            '9' => {
-                if seen_dot {
-                    decimal_digits += 1;
-                } else {
-                    integer_digits += 1;
-                }
-            }
-            '0' => {
-                if seen_dot {
-                    decimal_digits += 1;
-                } else {
-                    integer_digits += 1;
-                    leading_zeros += 1;
-                }
-            }
-            'D' | '.' => seen_dot = true,
-            _ => {}
-        }
-    }
-
-    if integer_digits == 0 && decimal_digits == 0 {
-        return format!("{num}");
-    }
-
-    // Format the number
-    let formatted = if decimal_digits > 0 {
-        let prec = decimal_digits;
-        format!("{abs_num:.prec$}")
-    } else {
-        let int_val = abs_num as i64;
-        format!("{int_val}")
-    };
-
-    // Split into integer and decimal parts
-    let parts: Vec<&str> = formatted.split('.').collect();
-    let int_part = parts[0];
-    let dec_part = if parts.len() > 1 { parts[1] } else { "" };
-
-    // Pad integer part
-    let padded_int = if !fm {
-        let width = integer_digits.max(int_part.len());
-        if leading_zeros > 0 {
-            format!("{int_part:0>width$}")
-        } else {
-            format!("{int_part:>width$}")
-        }
-    } else {
-        int_part.to_string()
-    };
-
-    // Build result
-    let mut result = if decimal_digits > 0 {
-        format!("{padded_int}.{dec_part}")
-    } else {
-        padded_int
-    };
-
-    // Add sign
-    if has_pr {
-        result = if is_negative {
-            format!("<{result}>")
-        } else {
-            format!(" {result} ")
-        };
-    } else if has_s {
-        let sign_pos = upper_fmt.find('S').unwrap_or(0);
-        let sign = if is_negative { "-" } else { "+" };
-        if sign_pos == 0 {
-            result = format!("{sign}{result}");
-        } else {
-            result = format!("{result}{sign}");
-        }
-    } else if has_mi {
-        if is_negative {
-            result = format!("{result}-");
-        } else {
-            result = format!("{result} ");
-        }
-    } else if is_negative {
-        result = format!("-{result}");
-    } else {
-        result = format!(" {result}");
-    }
-
-    result
 }
 
 #[cfg(test)]

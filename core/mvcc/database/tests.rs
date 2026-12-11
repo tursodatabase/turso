@@ -16,7 +16,7 @@ use crate::storage::sqlite3_ondisk::DatabaseHeader;
 use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::sync::Mutex;
 use crate::sync::RwLock;
-use crate::{Completion, ConnectOpts, DatabaseOpts, LimboError, OpenFlags};
+use crate::{ConnectOpts, DatabaseOpts, LimboError, OpenFlags};
 use quickcheck::{Arbitrary, Gen};
 use quickcheck_macros::quickcheck;
 use rand::SeedableRng;
@@ -1014,6 +1014,47 @@ fn test_lazy_scan_cursor_basic() {
     assert!(matches!(res, IOResult::Done(())));
     assert!(!cursor.has_record());
     assert!(cursor.is_empty());
+}
+
+/// What this test checks: a cursor that forgets its position gives no row and no rowid, and a
+/// rewind positions it again.
+/// Why this matters: OpenRead uses an open cursor again for the next run of a subquery, and a
+/// read before the next seek must not see the row of the last run.
+#[test]
+fn test_lazy_cursor_clear_position() {
+    let (db, tx_id, table_id, btree_root_page) = setup_lazy_db(&[1, 2, 3, 4, 5]);
+
+    let mut cursor = MvccLazyCursor::new(
+        db.mvcc_store.clone(),
+        &db.conn,
+        tx_id,
+        i64::from(table_id),
+        MvccCursorType::Table,
+        Box::new(BTreeCursor::new(
+            db.conn.pager.load().clone(),
+            btree_root_page,
+            1,
+        )),
+    )
+    .unwrap();
+
+    let res = cursor
+        .seek(
+            crate::types::SeekKey::TableRowId(3),
+            crate::types::SeekOp::GE { eq_only: true },
+        )
+        .unwrap();
+    assert!(matches!(res, IOResult::Done(_)));
+    assert!(matches!(cursor.rowid().unwrap(), IOResult::Done(Some(3))));
+
+    cursor.clear_position();
+
+    assert!(!cursor.has_record());
+    assert!(matches!(cursor.rowid().unwrap(), IOResult::Done(None)));
+    assert!(matches!(cursor.record().unwrap(), IOResult::Done(None)));
+    let res = cursor.rewind().unwrap();
+    assert!(matches!(res, IOResult::Done(())));
+    assert!(matches!(cursor.rowid().unwrap(), IOResult::Done(Some(1))));
 }
 
 /// What this test checks: Cursor traversal and seek operations honor MVCC visibility and key ordering under updates/deletes.
@@ -3995,15 +4036,10 @@ fn test_begin_tx_schema_generation_gate() {
 /// Unlocking before `on_checkpoint_end` races writers and the next checkpoint.
 #[test]
 fn on_checkpoint_end_runs_before_blocking_checkpoint_unlock() {
-    use crate::io::FileSyncType;
     use crate::mvcc;
-    use crate::mvcc::database::{LogRecord, RowVersion};
-    use crate::mvcc::persistent_storage::logical_log::{LogHeader, OnSerializationComplete};
     use crate::mvcc::persistent_storage::DurableStorage;
-    use crate::storage::encryption::EncryptionContext;
-    use crate::storage::sqlite3_ondisk::DatabaseHeader;
     use crate::storage::wal::{CheckpointMode, TursoRwLock};
-    use crate::{CheckpointResult, File, Result, IO};
+    use crate::{CheckpointResult, Result, IO};
 
     #[derive(Debug)]
     struct ObserveCheckpointEndStorage {
@@ -4029,85 +4065,14 @@ fn on_checkpoint_end_runs_before_blocking_checkpoint_unlock() {
         }
     }
 
+    #[turso_macros::delegate(to = *self.inner)]
     impl DurableStorage for ObserveCheckpointEndStorage {
-        fn serialize_row_version(
-            &self,
-            log_record: &mut LogRecord,
-            row_id: &RowID,
-            row_version: &RowVersion,
-            portable_extension: Option<&[u8]>,
-        ) -> Result<()> {
-            self.inner
-                .serialize_row_version(log_record, row_id, row_version, portable_extension)
+        // This wrapper does not own the physical log, so it must not forward
+        // the inner storage's native writer to the caller.
+        fn native_storage(&self) -> Option<&crate::mvcc::persistent_storage::Storage> {
+            None
         }
-        fn serialize_database_header(
-            &self,
-            log_record: &mut LogRecord,
-            header: &DatabaseHeader,
-        ) -> Result<()> {
-            self.inner.serialize_database_header(log_record, header)
-        }
-        fn log_tx(
-            &self,
-            m: LogRecord,
-            c: OnSerializationComplete<'_>,
-        ) -> Result<(Completion, u64)> {
-            self.inner.log_tx(m, c)
-        }
-        fn upgrade_header_for_log_tx(&self, m: &LogRecord) -> Result<Option<Completion>> {
-            self.inner.upgrade_header_for_log_tx(m)
-        }
-        fn sync(&self, t: FileSyncType) -> Result<Completion> {
-            self.inner.sync(t)
-        }
-        fn update_header(&self) -> Result<Completion> {
-            self.inner.update_header()
-        }
-        fn truncate(
-            &self,
-            checkpointed_through_ts: u64,
-        ) -> Result<(
-            Completion,
-            crate::mvcc::persistent_storage::LogicalLogTruncateOutcome,
-        )> {
-            self.inner.truncate(checkpointed_through_ts)
-        }
-        fn finish_truncate(&self) {
-            self.inner.finish_truncate()
-        }
-        fn reset_to_fresh_header(&self) -> Result<Completion> {
-            self.inner.reset_to_fresh_header()
-        }
-        fn get_logical_log_file(&self) -> Arc<dyn File> {
-            self.inner.get_logical_log_file()
-        }
-        fn logical_log_offset(&self) -> u64 {
-            self.inner.logical_log_offset()
-        }
-        fn should_checkpoint(&self) -> bool {
-            self.inner.should_checkpoint()
-        }
-        fn set_checkpoint_threshold(&self, t: i64) {
-            self.inner.set_checkpoint_threshold(t)
-        }
-        fn checkpoint_threshold(&self) -> i64 {
-            self.inner.checkpoint_threshold()
-        }
-        fn advance_logical_log_offset_after_success(&self, b: u64) -> Result<()> {
-            self.inner.advance_logical_log_offset_after_success(b)
-        }
-        fn discard_pending_log_write(&self) -> Result<()> {
-            self.inner.discard_pending_log_write()
-        }
-        fn restore_logical_log_state_after_recovery(&self, o: u64, c: u32) {
-            self.inner.restore_logical_log_state_after_recovery(o, c)
-        }
-        fn set_header(&self, h: LogHeader) {
-            self.inner.set_header(h)
-        }
-        fn on_checkpoint_start(&self) -> Result<()> {
-            self.inner.on_checkpoint_start()
-        }
+
         fn on_checkpoint_end(&self, r: Result<&CheckpointResult>) -> Result<()> {
             self.end_called.store(true, Ordering::Release);
             let held = match self.lock.lock().as_ref() {
@@ -4124,9 +4089,6 @@ fn on_checkpoint_end_runs_before_blocking_checkpoint_unlock() {
             };
             self.lock_held_during_end.store(held, Ordering::Release);
             self.inner.on_checkpoint_end(r)
-        }
-        fn encryption_ctx(&self) -> Option<EncryptionContext> {
-            self.inner.encryption_ctx()
         }
     }
 

@@ -648,6 +648,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test array-contains-of-cte-and-view-of-values-list {
     CREATE VIEW jc_tag_view AS SELECT * FROM (VALUES (ARRAY['a','b'])) v(x);
     WITH tags(x) AS (VALUES (ARRAY['a','b'])) SELECT count(*) FROM tags WHERE '{b}' <@ x;
@@ -657,6 +658,8 @@ expect {
     1
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test array-contains-of-create-table-as-column {
     CREATE TABLE jc_tag_copy AS SELECT ARRAY['a','b'] AS tags, ARRAY[1,2] AS ids;

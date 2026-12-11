@@ -128,6 +128,7 @@ expect error {
     must be owner of sequence sr_sequence_commented
 }
 
+@compat-gap "syntax:create-view"
 test role-without-privileges-cannot-comment-on-view {
     CREATE TABLE sr_view_commented_base (x int);
     CREATE VIEW sr_view_commented AS SELECT x FROM sr_view_commented_base;
@@ -139,6 +140,8 @@ test role-without-privileges-cannot-comment-on-view {
 expect error {
     must be owner of view sr_view_commented
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test role-without-privileges-cannot-comment-on-schema {
     CREATE SCHEMA sr_schema_commented;
@@ -247,6 +250,7 @@ expect error {
     must be owner of sequence ow_dropped_sequence
 }
 
+@compat-gap "syntax:create-view"
 test non-owner-may-not-drop-the-view {
     CREATE TABLE ow_view_base (id INT);
     CREATE VIEW ow_dropped_view AS SELECT id FROM ow_view_base;
@@ -258,6 +262,8 @@ test non-owner-may-not-drop-the-view {
 expect error {
     must be owner of view ow_dropped_view
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test owner-may-truncate-its-table {
     CREATE ROLE ow_truncater;
@@ -310,6 +316,7 @@ expect {
 
 # ALTER INDEX ... OWNER TO changes nothing, as in PostgreSQL, so the count
 # checks only the sequence.
+@compat-gap "syntax:create-view"
 test owner-to-works-on-views-and-sequences {
     CREATE ROLE ro_kinds;
     CREATE TABLE ro_base (x int);
@@ -328,6 +335,8 @@ test owner-to-works-on-views-and-sequences {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-tables-and-pg-sequences-report-the-owner {
     CREATE ROLE ro_reporter;
@@ -599,6 +608,7 @@ expect error {
 
 # ALTER TABLE rewrites the table's definition in the schema, which needs no
 # privilege besides owning the table.
+@compat-gap "syntax:create-view"
 test owner-alters-the-columns-of-its-own-table {
     CREATE ROLE gw_alter_owner;
     CREATE TABLE gw_altered (id INT);
@@ -617,6 +627,8 @@ test owner-alters-the-columns-of-its-own-table {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # ALTER ... OWNER TO needs the current role to be able to SET ROLE to the new
 # owner, which a member of the new owner can.

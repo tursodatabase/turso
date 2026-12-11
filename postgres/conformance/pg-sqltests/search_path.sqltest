@@ -532,6 +532,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test drop-column-checks-the-views-of-the-table-schema {
     CREATE SCHEMA IF NOT EXISTS sp_dc;
     DROP VIEW IF EXISTS sp_dc.v;
@@ -549,6 +550,8 @@ test drop-column-checks-the-views-of-the-table-schema {
 expect error {
     cannot drop column
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test default-search-path-skips-a-schema-named-user {
     CREATE SCHEMA IF NOT EXISTS "$user";
@@ -573,6 +576,7 @@ expect {
     1|1
 }
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-sequence-when-search-path-changes {
     CREATE SCHEMA IF NOT EXISTS sp_bind_view;
     DROP VIEW IF EXISTS public.sp_bind_v;
@@ -585,7 +589,10 @@ test view-keeps-its-sequence-when-search-path-changes {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-sequences-in-ctes-arms-and-from-subqueries {
     CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
     DROP VIEW IF EXISTS public.sp_bind_arms_v;
@@ -614,7 +621,10 @@ expect {
     1
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-sequences-in-join-on-having-and-order-by {
     CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
     DROP VIEW IF EXISTS public.sp_bind_clauses_v;
@@ -636,7 +646,10 @@ test view-keeps-its-sequences-in-join-on-having-and-order-by {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-sequence-in-a-scalar-subquery {
     CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
     DROP VIEW IF EXISTS public.sp_bind_scalar_v;
@@ -649,6 +662,8 @@ test view-keeps-its-sequence-in-a-scalar-subquery {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test policy-keeps-its-sequence-in-a-nested-subquery {
     CREATE SCHEMA IF NOT EXISTS sp_bind_parts;
@@ -718,6 +733,7 @@ expect {
     6
 }
 
+@compat-gap "syntax:create-view"
 test drop-view-ignores-relations-outside-the-search-path {
     CREATE SCHEMA IF NOT EXISTS sp_drop_view;
     DROP VIEW IF EXISTS sp_drop_view.t;
@@ -734,6 +750,8 @@ test drop-view-ignores-relations-outside-the-search-path {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test current-schemas-default-and-null {
     SELECT pg_catalog.current_schemas(false), current_schemas(true);
@@ -806,6 +824,7 @@ expect {
     2
 }
 
+@compat-gap "syntax:create-view"
 test view-keeps-its-table-when-search-path-changes {
     CREATE SCHEMA IF NOT EXISTS sp_vt;
     DROP VIEW IF EXISTS public.sp_vt_v;
@@ -820,7 +839,10 @@ test view-keeps-its-table-when-search-path-changes {
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-keeps-the-table-of-a-subquery-when-search-path-changes {
     CREATE SCHEMA IF NOT EXISTS sp_vs;
     DROP VIEW IF EXISTS public.sp_vs_v;
@@ -838,7 +860,10 @@ test view-keeps-the-table-of-a-subquery-when-search-path-changes {
 expect {
     4
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-reads-the-table-it-was-created-on-not-a-later-table-of-its-own-schema {
     CREATE SCHEMA IF NOT EXISTS sp_vl;
     DROP VIEW IF EXISTS public.sp_vl_v;
@@ -855,7 +880,10 @@ test view-reads-the-table-it-was-created-on-not-a-later-table-of-its-own-schema 
 expect {
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test view-cte-is-not-bound-to-a-table-of-the-search-path {
     CREATE SCHEMA IF NOT EXISTS sp_vc;
     DROP VIEW IF EXISTS public.sp_vc_v;
@@ -870,7 +898,10 @@ test view-cte-is-not-bound-to-a-table-of-the-search-path {
 expect {
     2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-found-it-through-the-search-path {
     CREATE SCHEMA IF NOT EXISTS sp_vd;
     DROP VIEW IF EXISTS public.sp_vd_v;
@@ -885,7 +916,10 @@ test drop-table-refuses-when-a-view-found-it-through-the-search-path {
 expect error {
     cannot drop table sp_vd.t because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-reads-it-by-schema-next-to-a-cte-of-its-name {
     DROP VIEW IF EXISTS sp_vq_v;
     DROP TABLE IF EXISTS sp_vq;
@@ -899,3 +933,5 @@ test drop-table-refuses-when-a-view-reads-it-by-schema-next-to-a-cte-of-its-name
 expect error {
     cannot drop table sp_vq because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}

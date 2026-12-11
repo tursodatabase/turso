@@ -90,12 +90,15 @@ expect {
     2
 }
 
+@compat-gap "syntax:create-view"
 test fk-references-view {
     CREATE VIEW v AS SELECT 1 AS id;
     CREATE TABLE child (pid int REFERENCES v(id));
 }
 @sqlstate 42809
 expect error {referenced relation "v" is not a table}
+@sqlstate 0A000
+expect @tursopg error {}
 
 test fk-references-sequence {
     CREATE SEQUENCE s;

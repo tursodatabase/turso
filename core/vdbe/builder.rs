@@ -450,6 +450,7 @@ impl ProgramBuilderFlags {
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
     const CHECKS_EXISTING_ROWS: u16 = 1 << 13;
+    const DELETES_ROWS_OF_DROPPED_TABLE: u16 = 1 << 14;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -532,6 +533,19 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_reads_database_file(&mut self, v: bool) {
         self.set(Self::READS_DATABASE_FILE, v)
+    }
+
+    #[inline]
+    /// Whether the builder is emitting the DELETE of the rows of a table that
+    /// DROP TABLE runs when foreign keys are on, like SQLite's
+    /// `Parse.disableTriggers`. Trigger and foreign key action programs have
+    /// their own builders, so their statements do not see the flag.
+    pub(crate) const fn deletes_rows_of_dropped_table(self) -> bool {
+        self.get(Self::DELETES_ROWS_OF_DROPPED_TABLE)
+    }
+    #[inline]
+    const fn set_deletes_rows_of_dropped_table(&mut self, v: bool) {
+        self.set(Self::DELETES_ROWS_OF_DROPPED_TABLE, v)
     }
 
     #[inline]
@@ -2478,6 +2492,19 @@ impl ProgramBuilder {
         res
     }
 
+    /// Runs `body` with [ProgramBuilderFlags::deletes_rows_of_dropped_table]
+    /// set, restoring its previous value afterward.
+    pub fn with_deletes_rows_of_dropped_table<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prev = self.flags.deletes_rows_of_dropped_table();
+        self.flags.set_deletes_rows_of_dropped_table(true);
+        let res = body(self);
+        self.flags.set_deletes_rows_of_dropped_table(prev);
+        res
+    }
+
     #[inline]
     const fn incr_nesting(&mut self) {
         self.nested_level += 1;
@@ -2886,12 +2913,17 @@ impl ProgramBuilder {
 
         // The estimates of the translation reserve room for more instructions
         // than most programs have. A prepared program can stay in a statement
-        // cache for a long time, so free the room that it does not use when
-        // that room is more than half of the list. A shrink is a `realloc`,
-        // which copies the list with allocators such as mimalloc. Thus only a
-        // list of at most 128 instructions (8 KiB) shrinks: the copy of a
-        // longer list made the prepare of large queries 5% slower.
-        if self.insns.len() <= 128 && self.insns.capacity() > 2 * self.insns.len() {
+        // cache for a long time, so free the room that it does not use. A
+        // shrink is a `realloc`. glibc shrinks the block in place. mimalloc
+        // keeps the block when the list uses at least half of it, and else
+        // copies the list into a smaller block. Thus a list of more than 128
+        // instructions (8 KiB) that uses less than half of its block does not
+        // shrink: the copy of such a list made the prepare of large queries
+        // 5% slower.
+        let insns_len = self.insns.len();
+        if self.insns.capacity() > insns_len
+            && (insns_len <= 128 || self.insns.capacity() <= 2 * insns_len)
+        {
             self.insns.shrink_to_fit();
         }
 

@@ -197,6 +197,8 @@ jobs:
           echo "/usr/lib/postgresql/$pg_version/bin" >> "$GITHUB_PATH"
       - name: Check fuzzer and comparison logic
         run: cargo test --locked --profile pg-dump-fuzzer -p turso_pg_dump_fuzzer
+      - name: Run pg_dump against Turso and restore the dumps into PostgreSQL
+        run: make -C postgres/conformance test-pgdump-integration
       - name: Compare generated PostgreSQL and Turso dumps
         run: make -C postgres/conformance fuzz-pgdump FUZZ_ARGS='--cases 100 --fail-fast'
       - name: Upload generation report and failure artifacts

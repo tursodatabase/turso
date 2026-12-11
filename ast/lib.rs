@@ -1901,12 +1901,17 @@ pub enum GrantObjects {
         on_sequences: bool,
         relations: Vec<QualifiedName>,
     },
+    /// `privileges ON SCHEMA schemas`.
+    Schemas {
+        privileges: Vec<Privilege>,
+        schemas: Vec<Name>,
+    },
     /// `roles`: each grantee becomes a member of each of the roles, which
     /// are named.
     Roles(Vec<String>),
 }
 
-/// A privilege on a relation.
+/// A privilege on a relation or a schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Privilege {
@@ -1919,7 +1924,9 @@ pub enum Privilege {
     Trigger,
     Maintain,
     Usage,
-    /// `ALL [PRIVILEGES]`: every privilege that the kind of relation has.
+    /// `CREATE`, which a schema has.
+    Create,
+    /// `ALL [PRIVILEGES]`: every privilege that the kind of object has.
     All,
 }
 
@@ -2868,10 +2875,11 @@ pub enum UpsertDo {
 }
 
 /// The kind of schema expression that holds a function call: a CHECK
-/// constraint, an index or a generated column. Name binding records it, as
-/// SQLite's resolveExprStep records the NC_SelfRef flags in `op2` of a
-/// TK_FUNCTION node. A date and time function in the call then fails when it
-/// reads the clock or the local time zone, as SQLite's OP_PureFunc does.
+/// constraint, an index, a generated column or a column default. Name binding
+/// records the first four, as SQLite's resolveExprStep records the
+/// NC_SelfRef flags in `op2` of a TK_FUNCTION node. A date and time function
+/// in such a call then fails when it reads the clock or the local time zone,
+/// as SQLite's OP_PureFunc does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SchemaExprKind {
@@ -2879,6 +2887,10 @@ pub enum SchemaExprKind {
     PartialIndexWhere,
     IndexExpression,
     GeneratedColumn,
+    /// The DEFAULT of a column, which an INSERT writes into a row for the
+    /// keyword DEFAULT. The definition was checked when it was created, so
+    /// the call needs no check of the names it uses. It may read the clock.
+    ColumnDefault,
 }
 
 /// The [SchemaExprKind] of a function call, or None for a call that is not in

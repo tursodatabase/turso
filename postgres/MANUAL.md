@@ -21,7 +21,7 @@ A table with row-level security shows a role that is neither a superuser nor
 the table's owner only the rows that the table's policies allow it, which
 `CREATE POLICY` defines. Without policies, the role sees no rows, as in
 PostgreSQL. The policies apply wherever the table appears in a query: in
-joins, subqueries, common table expressions, views and `COPY ... TO STDOUT`.
+joins, subqueries, common table expressions and `COPY ... TO STDOUT`.
 In a `LEFT JOIN`, the columns of a row the role may not see read as NULL.
 The policies also limit which rows the role may insert, update and delete.
 Superusers and the table's owner see and write every row.
@@ -31,13 +31,6 @@ Superusers and the table's owner see and write every row.
 - `name`: The name of an existing table, optionally qualified with its schema.
 
 **Notes:**
-
-A view reads its tables as the view's owner, as in PostgreSQL, so it shows its
-readers the rows its owner sees. A view that a superuser or the table's owner
-owns shows every row; a view that another role owns shows the rows the
-policies allow that role. Unlike
-PostgreSQL, a superuser reading a view sees every row, whoever owns the
-view.
 
 Virtual tables that show the database file itself can only be read by a
 superuser.
@@ -126,7 +119,7 @@ role may not read.
 
 - `name`: The name of the policy, unique among the policies of the table.
 - `table_name`: The name of an existing table, optionally qualified with its
-  schema. Views and materialized views cannot have policies.
+  schema. Materialized views cannot have policies.
 - `PERMISSIVE`, `RESTRICTIVE`: How the policy combines with the others, as
   described above. The default is `PERMISSIVE`.
 - `FOR`: The command the policy applies to. The default is `ALL`.
@@ -377,9 +370,11 @@ A function is created in the schema that its name gives, or else in the
 first schema of the search path. A call without a schema finds a built-in
 function of that name first, then looks in the schemas of the search path.
 `CREATE OR REPLACE` keeps the function's oid and cannot change its return
-type or the name of a parameter. Only a superuser creates, replaces or drops
-a function. Every role may call a function, and the body runs with the
-privileges of the caller.
+type or the name of a parameter. A role needs `CREATE` on the schema to
+create a function, and the function belongs to that role. Only its owner, a
+role with the owner's privileges, or a superuser replaces or drops a function.
+Every role may call a function, and the body runs with the privileges of the
+caller.
 
 Functions are listed in `pg_proc`. Creating a function can be rolled back.
 
@@ -401,9 +396,9 @@ dropped: the statement fails with `2BP01`, as in PostgreSQL, also with
 checked, as in PostgreSQL.
 
 `DROP FUNCTION` fails with `2BP01` while a default, a `CHECK` constraint or
-a view calls the function, as in PostgreSQL. The error names each object
+a default or a `CHECK` constraint calls the function, as in PostgreSQL. The error names each object
 that calls it. With `CASCADE`, PostgreSQL
-drops that default, constraint or view too; tursopg fails with `0A000`.
+drops that default or constraint too; tursopg fails with `0A000`.
 Drop the object that calls the function first. The body of another function
 that calls the function does not keep it: as in PostgreSQL, the function is
 dropped, and a call of the other function then fails.
@@ -521,8 +516,9 @@ The statement fails, and drops none of its roles, when a role:
   `pg_database_owner` or `pg_monitor`, which the database needs (SQLSTATE
   2BP01). This is so even with `IF EXISTS`, though Turso has no role but
   `pg_database_owner` of these;
-- owns a table, view, materialized view or sequence, has privileges on one,
-  or is a role of a row-level security policy (SQLSTATE 2BP01). A policy
+- owns a table, view, materialized view or sequence, has privileges on one
+  or on a schema, or is a role of a row-level security policy (SQLSTATE
+  2BP01). A policy
   that also names `PUBLIC` applies to `PUBLIC` alone, as in PostgreSQL, so
   its other roles may be dropped. The DETAIL of the error lists these
   objects. PostgreSQL lists them in the order it recorded them; Turso lists
@@ -546,7 +542,7 @@ DROP ROLE temp_role;
 DROP ROLE IF EXISTS temp_role;
 ```
 
-### `GRANT` — give roles privileges on tables
+### `GRANT` — give roles privileges on tables and schemas
 
 **Synopsis:**
 
@@ -560,6 +556,10 @@ GRANT { { USAGE | SELECT | UPDATE } [, ...] | ALL [ PRIVILEGES ] }
     ON { SEQUENCE sequence_name [, ...] | ALL SEQUENCES IN SCHEMA schema_name [, ...] }
     TO role_specification [, ...]
 
+GRANT { { USAGE | CREATE } [, ...] | ALL [ PRIVILEGES ] }
+    ON SCHEMA schema_name [, ...]
+    TO role_specification [, ...]
+
 where role_specification is:
     role_name | PUBLIC | CURRENT_ROLE | CURRENT_USER | SESSION_USER
 ```
@@ -568,13 +568,11 @@ where role_specification is:
 
 `GRANT` gives roles privileges on tables and sequences. `GRANT SELECT`
 lets roles read tables. A role that is not a superuser reads
-a table, view or materialized view only when it owns it or `SELECT` on it
+a table or materialized view only when it owns it or `SELECT` on it
 was granted to it or to `PUBLIC`, and an owner that revoked `SELECT` from
 itself with `REVOKE` no longer reads it; otherwise reading it, directly or through
 a join, subquery or CTE, fails with `permission denied for table` (SQLSTATE
-42501). As in PostgreSQL, a view's tables are read as the view's owner, so
-`SELECT` on a view is enough when its owner may read its tables. The
-engine's own tables, which have no row in `pg_class`, can only be read and
+42501). The engine's own tables, which have no row in `pg_class`, can only be read and
 written by a superuser: the `__turso_internal_*` tables, which hold catalogs
 such as the roles and the privileges of each table, and the counter that
 gives the oids.
@@ -587,8 +585,7 @@ control list, which `pg_class.relacl` shows in PostgreSQL's form: after
 `GRANT SELECT ON accounts TO reader` by the owner `postgres`, it reads
 `{postgres=arwdDxtm/postgres,reader=r/postgres}`. The list is `NULL` until
 the first `GRANT` or `REVOKE`, when the owner has every privilege and nobody
-else has any, as in PostgreSQL. `pg_class` does not list views yet, so a view's list
-is stored but not shown.
+else has any, as in PostgreSQL.
 
 **Parameters:**
 
@@ -599,11 +596,13 @@ is stored but not shown.
   with its schema. A relation that is not a sequence fails with `is not a
   sequence` (SQLSTATE 42809).
 - `schema_name`: The name of an existing schema. `ALL TABLES IN SCHEMA` names
-  every table in it, and `ALL SEQUENCES IN SCHEMA` every sequence.
-- `ALL [ PRIVILEGES ]`: Every privilege of the relation's kind: `arwdDxtm`
-  for a table, and `rwU` (`SELECT`, `UPDATE`, `USAGE`) for a sequence. As in
-  PostgreSQL, a privilege that a sequence does not have, such as `INSERT`, is
-  left out when it is granted on one.
+  every table in it, and `ALL SEQUENCES IN SCHEMA` every sequence. `ON
+  SCHEMA` names the schema itself.
+- `ALL [ PRIVILEGES ]`: Every privilege of the object's kind: `arwdDxtm`
+  for a table, `rwU` (`SELECT`, `UPDATE`, `USAGE`) for a sequence, and `UC`
+  (`USAGE`, `CREATE`) for a schema. As in PostgreSQL, a privilege that a
+  sequence does not have, such as `INSERT`, is left out when it is granted
+  on one.
 - `role_name`: The name of an existing role.
 
 **Notes:**
@@ -659,6 +658,49 @@ privileges away again. A role also has the privileges of the roles it
 inherits from (see `GRANT` of roles), and a role with the owner's privileges
 grants as the owner.
 
+`GRANT ... ON SCHEMA` gives roles privileges on schemas. The privileges are
+stored in the schema's access control list, which `pg_namespace.nspacl`
+shows: after `GRANT USAGE ON SCHEMA auth TO PUBLIC` by `postgres`, it reads
+`{postgres=UC/postgres,=U/postgres}`. The list is `NULL` while the schema
+has the default privileges: its owner has `USAGE` and `CREATE`, and no other
+role has any. A schema that `CREATE SCHEMA` makes belongs to `postgres`. As
+in PostgreSQL 15 and later, `public` belongs to `pg_database_owner`, whose
+member is the owner of the database, `postgres`, and `PUBLIC` has `USAGE` on
+it but not `CREATE`: its list is
+`{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}`. A privilege
+other than `USAGE` and `CREATE`, such as `SELECT`, fails with `invalid
+privilege type` (SQLSTATE 0LP01), and so do column privileges. As for a
+table, the schema's owner, or a role with its privileges, grants as the
+owner, a superuser too, and any other role gets `permission denied for
+schema` (SQLSTATE 42501) unless the list gives it a privilege on the
+schema, when the statement changes nothing. `GRANT` on `pg_catalog`,
+`information_schema` or `pg_toast` fails as not supported (SQLSTATE 0A000).
+A role that a schema's list names cannot be dropped.
+
+As in PostgreSQL, a role that is not a superuser needs `USAGE` on a schema to
+look up an object in it: a table, sequence, function or type. A name
+that the statement qualifies with a schema without `USAGE` fails with
+`permission denied for schema` (SQLSTATE 42501). A name without a schema is
+not looked up in such a schema, and `current_schema()` and
+`current_schemas()` leave it out. `has_schema_privilege([role,] schema,
+privilege)` reports whether a role has `USAGE` or `CREATE` on a schema, as in
+PostgreSQL. The owner of a schema has no privilege that
+the list does not give it, so an owner that revokes `USAGE` from itself loses
+it. A column default, a `CHECK` constraint and a policy keep the objects that
+they name, so a statement that uses them needs no `USAGE` on the schemas of
+those objects.
+
+A role that is not a superuser needs `CREATE` on a schema to create an
+object in it, also without `USAGE`, or to rename an object of the schema or
+index one of its tables. Without it, the statement fails with `permission
+denied for schema` (SQLSTATE 42501). The statement still needs `USAGE` on the
+schemas of the objects that it names, such as the table that a foreign key
+references or a function that a column default calls. As in PostgreSQL, the
+check of what the statement creates or alters comes first: `CREATE TABLE
+public.t (m auth.mood)` by a role without `CREATE` on `public` fails for
+`public`, also when the role has no `USAGE` on `auth`, and `ALTER TABLE` of a
+table that the role does not own fails with `must be owner of table`.
+
 **Examples:**
 
 ```sql
@@ -666,9 +708,10 @@ CREATE ROLE reader;
 CREATE TABLE accounts (id int);
 GRANT SELECT ON accounts TO reader;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO PUBLIC;
+GRANT USAGE ON SCHEMA auth TO PUBLIC;
 ```
 
-### `REVOKE` — take privileges on tables away from roles
+### `REVOKE` — take privileges on tables and schemas away from roles
 
 **Synopsis:**
 
@@ -684,6 +727,11 @@ REVOKE { { USAGE | SELECT | UPDATE } [, ...] | ALL [ PRIVILEGES ] }
     FROM role_specification [, ...]
     [ CASCADE | RESTRICT ]
 
+REVOKE { { USAGE | CREATE } [, ...] | ALL [ PRIVILEGES ] }
+    ON SCHEMA schema_name [, ...]
+    FROM role_specification [, ...]
+    [ CASCADE | RESTRICT ]
+
 where role_specification is:
     role_name | PUBLIC | CURRENT_ROLE | CURRENT_USER | SESSION_USER
 ```
@@ -692,8 +740,8 @@ where role_specification is:
 
 `REVOKE` takes privileges that `GRANT` gave away from roles. It names the
 same tables, sequences, schemas and roles as `GRANT`, with the same errors,
-and changes the same access control list, which `pg_class.relacl` shows. As
-in PostgreSQL:
+and changes the same access control list, which `pg_class.relacl` shows for
+a relation and `pg_namespace.nspacl` for a schema. As in PostgreSQL:
 
 - Privileges that a role was never given are left alone, without an error.
 - An entry left without privileges is dropped from the list, so revoking
@@ -735,6 +783,7 @@ list that a `REVOKE` could change.
 REVOKE INSERT, UPDATE ON accounts FROM reader;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 REVOKE USAGE ON SEQUENCE accounts_id_seq FROM reader;
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 ```
 
 ### `GRANT` and `REVOKE` of roles — make roles members of other roles
@@ -853,14 +902,14 @@ Ownership is supported (see `ALTER TABLE ... OWNER TO`), and `GRANT` and
 `REVOKE` on tables (see `GRANT` and `REVOKE`). A role that is not a superuser may read and write the
 tables it owns or was granted privileges on, and it may alter and drop the
 relations it owns, except that renaming a relation or creating an index on
-it also needs CREATE on the schema, which only a superuser has; it may call
-`nextval` and `setval` on the sequences it owns or was granted privileges
-on; it cannot create objects or roles, or `COPY FROM` a file. A role with
-`INHERIT` may also do all of this with what the roles it is a member of own
-or were granted.
-Creating objects stays superuser-only because PostgreSQL gates it on the
-schema's CREATE privilege, which does not exist yet. Catalog tables and
-sequences read as tables are not checked.
+it also needs CREATE on the schema; it may call `nextval` and `setval` on the
+sequences it owns or was granted privileges on; with CREATE on a schema, it
+may create tables, sequences, indexes and functions there, which it
+then owns; it cannot create types, domains or roles, or `COPY FROM` a file.
+A role with `INHERIT` may also do all of this with what the roles it is a
+member of own or were granted. A type or a domain keeps no owner, so creating
+one as a role that is not a superuser fails as not supported (SQLSTATE
+0A000). Catalog tables and sequences read as tables are not checked.
 
 **Examples:**
 
@@ -945,10 +994,9 @@ of another kind, for example `"t" is not a sequence` (SQLSTATE `42809`).
 A superuser may give a relation to any role. The relation's owner, or a
 role with the owner's privileges, may give it to a role it may `SET ROLE`
 to, such as a role it is a member of. As in PostgreSQL, the new owner also
-needs `CREATE` on the relation's schema, which only a superuser has, so
-anyone else gets `permission denied for schema public` (SQLSTATE 42501)
-unless it gives the relation to a superuser role or to the role that
-already owns it.
+needs `CREATE` on the relation's schema, or else the statement fails with
+`permission denied for schema` (SQLSTATE 42501), unless the new owner is a
+superuser or already owns the relation.
 
 **Examples:**
 
@@ -958,4 +1006,16 @@ CREATE ROLE jonathan;
 ALTER TABLE accounts OWNER TO jonathan;
 SET ROLE jonathan;
 DROP TABLE accounts;
+```
+
+### `CREATE VIEW` — not supported
+
+`CREATE VIEW` fails with `0A000` in every form: `OR REPLACE`, `TEMP`,
+`UNLOGGED`, column lists, `WITH (...)` and `WITH CHECK OPTION`. The hint says
+to write the query out where you would use the view. A common table expression
+or a subquery in the `FROM` clause does the same job inside one statement.
+
+```sql
+WITH active AS (SELECT id FROM users WHERE active)
+SELECT count(*) FROM active;
 ```

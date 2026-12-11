@@ -1,0 +1,195 @@
+@database :memory:
+@requires-file trigger "trigger tests require trigger support"
+
+# The bytecode of statements that fire triggers, with the subprogram of each
+# trigger. A change to the way core compiles a trigger body shows up here.
+
+setup before_insert_logs_row {
+    CREATE TABLE t (a INTEGER, b TEXT);
+    CREATE TABLE log (x INTEGER, y TEXT);
+    CREATE TRIGGER t_bi BEFORE INSERT ON t BEGIN INSERT INTO log VALUES (NEW.a, NEW.b); END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup before_insert_logs_row
+snapshot before-insert-trigger-inserts-row {
+    INSERT INTO t VALUES (1, 'x');
+}
+
+setup after_update_with_when {
+    CREATE TABLE t (a INTEGER, b INTEGER);
+    CREATE TABLE log (x INTEGER, y INTEGER);
+    CREATE TRIGGER t_au AFTER UPDATE ON t WHEN NEW.b > OLD.b BEGIN
+        UPDATE log SET y = NEW.b WHERE x = OLD.a;
+    END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup after_update_with_when
+snapshot after-update-trigger-with-when-updates-row {
+    UPDATE t SET b = b + 1;
+}
+
+setup before_delete_deletes_rows {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b TEXT);
+    CREATE TABLE child (parent INTEGER, c TEXT);
+    CREATE TRIGGER t_bd BEFORE DELETE ON t BEGIN DELETE FROM child WHERE parent = OLD.a; END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup before_delete_deletes_rows
+snapshot before-delete-trigger-deletes-rows {
+    DELETE FROM t WHERE a = 1;
+}
+
+setup raise_in_select {
+    CREATE TABLE t (a INTEGER, b TEXT);
+    CREATE TRIGGER t_ignore BEFORE INSERT ON t BEGIN SELECT RAISE(IGNORE) WHERE NEW.a < 0; END;
+    CREATE TRIGGER t_abort BEFORE INSERT ON t BEGIN SELECT RAISE(ABORT, 'too large') WHERE NEW.a > 100; END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup raise_in_select
+snapshot trigger-raise-ignore-and-abort {
+    INSERT INTO t VALUES (1, 'x');
+}
+
+setup update_of_column {
+    CREATE TABLE t (a INTEGER, b INTEGER, c INTEGER);
+    CREATE TABLE log (x INTEGER);
+    CREATE TRIGGER t_au_b AFTER UPDATE OF b ON t BEGIN INSERT INTO log VALUES (NEW.b - OLD.b); END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup update_of_column
+snapshot update-of-trigger-fires-for-its-column {
+    UPDATE t SET b = 2, c = 3;
+}
+
+setup several_commands {
+    CREATE TABLE t (a INTEGER, b TEXT);
+    CREATE TABLE log (x INTEGER, y TEXT);
+    CREATE TABLE seen (x INTEGER);
+    CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN
+        INSERT INTO log VALUES (NEW.a, NEW.b);
+        UPDATE log SET y = upper(y) WHERE x = NEW.a;
+        DELETE FROM seen WHERE x = NEW.a;
+        SELECT count(*) FROM log;
+    END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup several_commands
+snapshot trigger-with-several-commands {
+    INSERT INTO t VALUES (1, 'x');
+}
+
+setup upsert_in_body {
+    CREATE TABLE t (a INTEGER, b TEXT);
+    CREATE TABLE counts (k TEXT PRIMARY KEY, n INTEGER);
+    CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN
+        INSERT INTO counts VALUES (NEW.b, 1) ON CONFLICT (k) DO UPDATE SET n = n + 1 WHERE n < NEW.a;
+    END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup upsert_in_body
+snapshot trigger-with-upsert {
+    INSERT INTO t VALUES (5, 'x');
+}
+
+setup conflict_override {
+    CREATE TABLE t (a INTEGER PRIMARY KEY, b INTEGER);
+    CREATE TABLE log (x INTEGER UNIQUE);
+    CREATE TRIGGER t_bu BEFORE UPDATE ON t BEGIN INSERT OR IGNORE INTO log VALUES (NEW.b); END;
+}
+
+# An UPSERT that updates a row overrides the conflict clauses of the
+# statements of its triggers.
+@skip-if mvcc "mvcc has different root pages"
+@setup conflict_override
+snapshot upsert-overrides-conflict-clause-of-trigger {
+    INSERT INTO t VALUES (1, 2) ON CONFLICT (a) DO UPDATE SET b = excluded.b;
+}
+
+setup nested_triggers {
+    CREATE TABLE t (a INTEGER);
+    CREATE TABLE u (b INTEGER);
+    CREATE TABLE log (c INTEGER);
+    CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO u VALUES (NEW.a * 2); END;
+    CREATE TRIGGER u_ai AFTER INSERT ON u BEGIN INSERT INTO log VALUES (NEW.b + 1); END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup nested_triggers
+snapshot nested-triggers {
+    INSERT INTO t VALUES (1);
+}
+
+setup update_from_in_body {
+    CREATE TABLE t (a INTEGER, b INTEGER);
+    CREATE TABLE prices (id INTEGER PRIMARY KEY, price INTEGER);
+    CREATE TABLE totals (id INTEGER PRIMARY KEY, total INTEGER);
+    CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN
+        UPDATE totals SET total = total + p.price * NEW.b FROM prices AS p WHERE p.id = NEW.a AND totals.id = p.id;
+    END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup update_from_in_body
+snapshot trigger-with-update-from {
+    INSERT INTO t VALUES (1, 3);
+}
+
+setup rowid_references {
+    CREATE TABLE t (id INTEGER PRIMARY KEY, b TEXT);
+    CREATE TABLE log (x INTEGER, y INTEGER, z INTEGER);
+    CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN INSERT INTO log VALUES (NEW.rowid, OLD.id, NEW.oid); END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup rowid_references
+snapshot trigger-reads-rowid-and-its-alias {
+    UPDATE t SET b = 'y' WHERE id = 1;
+}
+
+setup subquery_in_when_and_body {
+    CREATE TABLE t (a INTEGER);
+    CREATE TABLE allowed (a INTEGER);
+    CREATE TABLE log (a INTEGER, n INTEGER);
+    CREATE TRIGGER t_ai AFTER INSERT ON t WHEN NEW.a IN (SELECT a FROM allowed) BEGIN
+        INSERT INTO log VALUES (NEW.a, (SELECT count(*) FROM t WHERE a <= NEW.a));
+    END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup subquery_in_when_and_body
+snapshot trigger-with-subqueries-in-when-and-body {
+    INSERT INTO t VALUES (1);
+}
+
+setup trigger_in_attached_database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t (a INTEGER);
+    CREATE TABLE aux.log (x INTEGER);
+    CREATE TRIGGER aux.t_ai AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.a); END;
+}
+
+# The unqualified table of the body is in the database of the trigger.
+@skip-if mvcc "mvcc has different root pages"
+@setup trigger_in_attached_database
+snapshot trigger-in-attached-database {
+    INSERT INTO aux.t VALUES (1);
+}
+
+setup temp_trigger {
+    CREATE TABLE t (a INTEGER);
+    CREATE TABLE log (x INTEGER);
+    CREATE TEMP TRIGGER t_ai AFTER INSERT ON t BEGIN INSERT INTO log VALUES (NEW.a); END;
+}
+
+@skip-if mvcc "mvcc has different root pages"
+@setup temp_trigger
+snapshot temp-trigger {
+    INSERT INTO t VALUES (1);
+}

@@ -5,8 +5,8 @@ use std::sync::{
 
 use crate::common::ExecRows;
 use turso_core::{
-    Clock, Completion, ConnectOpts, Database, File, MemoryIO, MonotonicInstant, OpenFlags,
-    SessionRole, WallClockInstant, IO,
+    Clock, Completion, ConnectOpts, Database, File, MemoryIO, OpenFlags, SessionRole,
+    WallClockInstant, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -16,11 +16,8 @@ struct TestClockIo {
     secs_added_per_read: i64,
 }
 
+#[turso_macros::delegate(to = self.inner)]
 impl Clock for TestClockIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
     fn current_time_wall_clock(&self) -> WallClockInstant {
         WallClockInstant {
             secs: self

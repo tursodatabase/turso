@@ -41,11 +41,20 @@ pub(super) fn row(tc: TestCase, columns: Vec<Column>, index: usize) -> Row {
 }
 
 pub(super) fn value(column: &Column, row: usize) -> gs::BoxedGenerator<'static, Value> {
+    if column.is_serial() {
+        if column.is_primary_key() {
+            return gs::just(Value::Default).boxed();
+        }
+        return gs::optional(gs::integers::<i32>())
+            .map(|n| n.map_or(Value::Default, |n| Value::Integer(i64::from(n))))
+            .boxed();
+    }
     if column.is_primary_key() {
         return gs::just(match column.data_type {
             DataType::Integer | DataType::BigInt => Value::Integer(row as i64),
             DataType::Text => Value::Text(row.to_string()),
             DataType::Boolean => Value::Boolean(row != 0),
+            DataType::Serial | DataType::BigSerial => unreachable!("serial keys use DEFAULT"),
         })
         .boxed();
     }
@@ -59,6 +68,7 @@ pub(super) fn value(column: &Column, row: usize) -> gs::BoxedGenerator<'static, 
             .map(|text| Value::Text(text.replace('\0', "")))
             .boxed(),
         DataType::Boolean => gs::booleans().map(Value::Boolean).boxed(),
+        DataType::Serial | DataType::BigSerial => unreachable!("serial columns return early"),
     };
     if column.is_nullable() {
         gs::optional(scalar)

@@ -5,8 +5,7 @@ use turso_core::io::{File, FileId, FileSyncType};
 use turso_core::mvcc::replication::{MvccLogCursor, MvccLogRead};
 use turso_core::{
     Buffer, Clock, Completion, CompletionError, ConnectOpts, Connection, Database, DatabaseOpts,
-    MemoryIO, MonotonicInstant, OpenFlags, OpenOptions, Result, SessionRole, StepResult, SyncMode,
-    WallClockInstant, IO,
+    MemoryIO, OpenFlags, OpenOptions, Result, SessionRole, StepResult, SyncMode, IO,
 };
 use turso_sqlite::SqliteDialect;
 
@@ -853,14 +852,8 @@ pub(super) struct SyncCountingIo {
     next_log_sync: Arc<Mutex<Option<LogSync>>>,
 }
 
-impl Clock for SyncCountingIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = self.inner)]
+impl Clock for SyncCountingIo {}
 
 impl IO for SyncCountingIo {
     fn open_file(&self, path: &str, flags: OpenFlags, direct: bool) -> Result<Arc<dyn File>> {

@@ -1681,11 +1681,130 @@ fn parse_table(
         );
     }
 
+    let sequence = resolver.with_schema(database_id, |schema| {
+        schema
+            .get_sequence(namespace.id, table_name.as_str())
+            .cloned()
+    });
+    if let Some(sequence) = sequence {
+        return parse_sequence_table(
+            table_references,
+            resolver,
+            program,
+            &sequence,
+            namespace,
+            table_name,
+            maybe_alias,
+            connection,
+        );
+    }
+
     unknown_table_error(
         resolver,
         namespace,
         qualified_name,
         &normalized_qualified_name,
+    )
+}
+
+/// Adds the state of `sequence` to `table_references` as the one-row relation
+/// `(last_value, log_cnt, is_called)` that a sequence is in PostgreSQL.
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn parse_sequence_table(
+    table_references: &mut TableReferences,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    sequence: &crate::schema::Sequence,
+    namespace: NamespaceRef,
+    table_name: &ast::Name,
+    maybe_alias: Option<&As>,
+    connection: &Arc<crate::Connection>,
+) -> Result<()> {
+    roles::check_privilege(
+        resolver,
+        connection,
+        namespace,
+        &sequence.name,
+        ast::Privilege::Select,
+        || Object::Sequence(sequence.name.clone()),
+    )?;
+    let value_reg = program.alloc_register();
+    let is_called_reg = program.alloc_register();
+    crate::translate::sequence::emit_sequence_state_read(
+        program,
+        resolver,
+        namespace,
+        &sequence.name,
+        sequence,
+        value_reg,
+        is_called_reg,
+    )?;
+    let column = |expr: ast::Expr, type_name: &str, alias: &str| {
+        ast::ResultColumn::Expr(
+            Box::new(ast::Expr::Cast {
+                expr: Box::new(expr),
+                type_name: Some(ast::Type {
+                    name: type_name.to_string(),
+                    size: None,
+                    array_dimensions: 0,
+                }),
+            }),
+            Some(ast::As::As(ast::Name::exact(alias.to_string()))),
+        )
+    };
+    let register = |register| ast::Expr::Register {
+        register,
+        custom_type: None,
+    };
+    let select = ast::Select {
+        with: None,
+        body: ast::SelectBody {
+            select: ast::OneSelect::Select {
+                distinctness: None,
+                columns: vec![
+                    column(register(value_reg), "BIGINT", "last_value"),
+                    column(
+                        ast::Expr::Literal(ast::Literal::Numeric("0".to_string())),
+                        "BIGINT",
+                        "log_cnt",
+                    ),
+                    column(register(is_called_reg), "BOOLEAN", "is_called"),
+                ],
+                from: None,
+                where_clause: None,
+                group_by: None,
+                window_clause: vec![],
+            },
+            compounds: vec![],
+        },
+        order_by: vec![],
+        limit: None,
+    };
+    let view = View {
+        name: sequence.name.clone(),
+        sql: select.to_string(),
+        select_stmt: select.clone(),
+        columns: crate::alloc::vec![],
+        explicit_columns: crate::alloc::vec![],
+    };
+    let view_plan = bind_select_plan(
+        select,
+        resolver,
+        program,
+        table_references.outer_query_refs(),
+        &BindScope::default(),
+        QueryDestination::placeholder_for_subquery(),
+        connection,
+    )?;
+    add_view_table(
+        table_references,
+        resolver,
+        program,
+        &view,
+        view_plan,
+        table_name,
+        maybe_alias,
     )
 }
 

@@ -8762,6 +8762,7 @@ expect {
     {true,false}
 }
 
+@compat-gap "syntax:create-view"
 test array-cast-in-view {
     CREATE TABLE s (a boolean[]);
     INSERT INTO s VALUES ('{t,f}');
@@ -8771,6 +8772,8 @@ test array-cast-in-view {
 expect {
     {true,false}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test array-cast-in-default {
     CREATE TABLE s (a text[] DEFAULT ARRAY[1,2]::text[]);

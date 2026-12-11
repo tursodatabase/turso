@@ -103,8 +103,8 @@ fn refusal_hint_reaches_the_client() {
     for (sql, hint) in [
         (
             // Refused by the translator.
-            "CREATE OR REPLACE VIEW v AS SELECT 1 AS a",
-            "Run DROP VIEW and CREATE VIEW in one transaction.",
+            "CREATE VIEW v AS SELECT 1 AS a",
+            "Write the query out where you would use the view.",
         ),
         (
             // Refused by the frontend, after translation.

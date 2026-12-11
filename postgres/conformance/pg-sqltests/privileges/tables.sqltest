@@ -106,6 +106,7 @@ expect error {
     permission denied for table gs_closed_cte
 }
 
+@compat-gap "syntax:create-view"
 test role-without-select-cannot-read-the-view {
     CREATE ROLE gs_denied_view;
     CREATE TABLE gs_view_closed_base (id INT);
@@ -117,7 +118,10 @@ test role-without-select-cannot-read-the-view {
 expect error {
     permission denied for view gs_closed_view
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test select-on-the-view-is-enough-when-its-owner-reads-the-table {
     CREATE ROLE gs_view_only;
     CREATE TABLE gs_view_only_base (id INT);
@@ -130,7 +134,10 @@ test select-on-the-view-is-enough-when-its-owner-reads-the-table {
 expect {
     7
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test select-on-the-view-is-not-enough-when-its-owner-cannot-read-the-table {
     CREATE ROLE gs_view_owner;
     CREATE ROLE gs_view_reader2;
@@ -145,6 +152,8 @@ test select-on-the-view-is-not-enough-when-its-owner-cannot-read-the-table {
 expect error {
     permission denied for table gs_view_private_base
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test the-owner-reads-its-table-without-a-grant {
     CREATE ROLE gs_owner_reads;

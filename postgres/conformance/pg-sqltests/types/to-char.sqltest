@@ -1,0 +1,1981 @@
+# to_char() of timestamps, timestamptz and intervals, for the keywords of a
+# date and time format. The expected rows are PostgreSQL 18's, with the session
+# time zone at UTC and the C locale.
+
+@database :memory:
+
+test to-char-timestamp-format-1 {
+    SELECT '[' || to_char(v, 'YYYY-MM-DD HH24:MI:SS') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026-08-19 13:45:56]
+    [0001-01-01 00:00:00]
+    [0044-03-15 12:30:00]
+    [2021-01-03 23:59:59]
+    [2024-12-30 01:02:03]
+    [2020-12-31 12:00:00]
+    [1969-07-20 20:17:40]
+    [12345-06-07 08:09:10]
+    
+    
+}
+
+test to-char-timestamp-format-2 {
+    SELECT '[' || to_char(v, 'Month DD, YYYY') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [August    19, 2026]
+    [January   01, 0001]
+    [March     15, 0044]
+    [January   03, 2021]
+    [December  30, 2024]
+    [December  31, 2020]
+    [July      20, 1969]
+    [June      07, 12345]
+    
+    
+}
+
+test to-char-timestamp-format-3 {
+    SELECT '[' || to_char(v, 'FMMonth FMDD, YYYY') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [August 19, 2026]
+    [January 1, 0001]
+    [March 15, 0044]
+    [January 3, 2021]
+    [December 30, 2024]
+    [December 31, 2020]
+    [July 20, 1969]
+    [June 7, 12345]
+    
+    
+}
+
+test to-char-timestamp-format-4 {
+    SELECT '[' || to_char(v, 'DAY Day day DY Dy dy') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [WEDNESDAY Wednesday wednesday WED Wed wed]
+    [MONDAY    Monday    monday    MON Mon mon]
+    [FRIDAY    Friday    friday    FRI Fri fri]
+    [SUNDAY    Sunday    sunday    SUN Sun sun]
+    [MONDAY    Monday    monday    MON Mon mon]
+    [THURSDAY  Thursday  thursday  THU Thu thu]
+    [SUNDAY    Sunday    sunday    SUN Sun sun]
+    [THURSDAY  Thursday  thursday  THU Thu thu]
+    
+    
+}
+
+test to-char-timestamp-format-5 {
+    SELECT '[' || to_char(v, 'MON Mon mon') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [AUG Aug aug]
+    [JAN Jan jan]
+    [MAR Mar mar]
+    [JAN Jan jan]
+    [DEC Dec dec]
+    [DEC Dec dec]
+    [JUL Jul jul]
+    [JUN Jun jun]
+    
+    
+}
+
+test to-char-timestamp-format-6 {
+    SELECT '[' || to_char(v, 'HH12:MI:SS AM') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [01:45:56 PM]
+    [12:00:00 AM]
+    [12:30:00 PM]
+    [11:59:59 PM]
+    [01:02:03 AM]
+    [12:00:00 PM]
+    [08:17:40 PM]
+    [08:09:10 AM]
+    
+    
+}
+
+test to-char-timestamp-format-7 {
+    SELECT '[' || to_char(v, 'HH:MI pm') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [01:45 pm]
+    [12:00 am]
+    [12:30 pm]
+    [11:59 pm]
+    [01:02 am]
+    [12:00 pm]
+    [08:17 pm]
+    [08:09 am]
+    
+    
+}
+
+test to-char-timestamp-format-8 {
+    SELECT '[' || to_char(v, 'a.m. P.M.') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [p.m. P.M.]
+    [a.m. A.M.]
+    [p.m. P.M.]
+    [p.m. P.M.]
+    [a.m. A.M.]
+    [p.m. P.M.]
+    [p.m. P.M.]
+    [a.m. A.M.]
+    
+    
+}
+
+test to-char-timestamp-format-9 {
+    SELECT '[' || to_char(v, 'Y,YYY YYYY YYY YY Y') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2,026 2026 026 26 6]
+    [0,001 0001 001 01 1]
+    [0,044 0044 044 44 4]
+    [2,021 2021 021 21 1]
+    [2,024 2024 024 24 4]
+    [2,020 2020 020 20 0]
+    [1,969 1969 969 69 9]
+    [12,345 12345 345 45 5]
+    
+    
+}
+
+test to-char-timestamp-format-10 {
+    SELECT '[' || to_char(v, 'IYYY IYY IY I IW IDDD ID') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026 026 26 6 34 234 3]
+    [0001 001 01 1 01 001 1]
+    [0044 044 44 4 11 075 5]
+    [2020 020 20 0 53 371 7]
+    [2025 025 25 5 01 001 1]
+    [2020 020 20 0 53 368 4]
+    [1969 969 69 9 29 203 7]
+    [12345 345 45 5 23 158 4]
+    
+    
+}
+
+test to-char-timestamp-format-11 {
+    SELECT '[' || to_char(v, 'DDD DD D WW W Q CC J') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [231 19 4 33 3 3 21 2461272]
+    [001 01 2 01 1 1 01 1721426]
+    [074 15 6 11 3 1 -01 1705428]
+    [003 03 1 01 1 1 21 2459218]
+    [365 30 2 53 5 4 21 2460675]
+    [366 31 5 53 5 4 21 2459215]
+    [201 20 1 29 3 3 20 2440423]
+    [158 07 5 23 1 2 124 6230136]
+    
+    
+}
+
+test to-char-timestamp-format-12 {
+    SELECT '[' || to_char(v, 'MS US FF1 FF2 FF3 FF4 FF5 FF6') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [789 789012 7 78 789 7890 78901 789012]
+    [000 000000 0 00 000 0000 00000 000000]
+    [500 500000 5 50 500 5000 50000 500000]
+    [999 999999 9 99 999 9999 99999 999999]
+    [000 000000 0 00 000 0000 00000 000000]
+    [000 000000 0 00 000 0000 00000 000000]
+    [000 000000 0 00 000 0000 00000 000000]
+    [000 000000 0 00 000 0000 00000 000000]
+    
+    
+}
+
+test to-char-timestamp-format-13 {
+    SELECT '[' || to_char(v, 'SSSS SSSSS') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [49556 49556]
+    [0 0]
+    [45000 45000]
+    [86399 86399]
+    [3723 3723]
+    [43200 43200]
+    [73060 73060]
+    [29350 29350]
+    
+    
+}
+
+test to-char-timestamp-format-14 {
+    SELECT '[' || to_char(v, 'RM rm') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [VIII viii]
+    [I    i   ]
+    [III  iii ]
+    [I    i   ]
+    [XII  xii ]
+    [XII  xii ]
+    [VII  vii ]
+    [VI   vi  ]
+    
+    
+}
+
+test to-char-timestamp-format-15 {
+    SELECT '[' || to_char(v, 'TZ tz TZH TZM OF') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [  +00 00 +00]
+    [  +00 00 +00]
+    [  +00 00 +00]
+    [  +00 00 +00]
+    [  +00 00 +00]
+    [  +00 00 +00]
+    [  +00 00 +00]
+    [  +00 00 +00]
+    
+    
+}
+
+test to-char-timestamp-format-16 {
+    SELECT '[' || to_char(v, 'AD BC A.D. B.C. ad bc') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    [BC BC B.C. B.C. bc bc]
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    
+    
+}
+
+test to-char-timestamp-format-17 {
+    SELECT '[' || to_char(v, 'DDth DDTH ddth') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [19th 19TH 19th]
+    [01st 01ST 01st]
+    [15th 15TH 15th]
+    [03rd 03RD 03rd]
+    [30th 30TH 30th]
+    [31st 31ST 31st]
+    [20th 20TH 20th]
+    [07th 07TH 07th]
+    
+    
+}
+
+test to-char-timestamp-format-18 {
+    SELECT '[' || to_char(v, 'FMDDth FMHH12') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [19th 1]
+    [1st 12]
+    [15th 12]
+    [3rd 11]
+    [30th 1]
+    [31st 12]
+    [20th 8]
+    [7th 8]
+    
+    
+}
+
+test to-char-timestamp-format-19 {
+    SELECT '[' || to_char(v, '"quoted text" YYYY \"x\"') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [quoted text 2026 "x"]
+    [quoted text 0001 "x"]
+    [quoted text 0044 "x"]
+    [quoted text 2021 "x"]
+    [quoted text 2024 "x"]
+    [quoted text 2020 "x"]
+    [quoted text 1969 "x"]
+    [quoted text 12345 "x"]
+    
+    
+}
+
+test to-char-timestamp-format-20 {
+    SELECT '[' || to_char(v, 'YYYY/MM/DD-HH24.MI;SS') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026/08/19-13.45;56]
+    [0001/01/01-00.00;00]
+    [0044/03/15-12.30;00]
+    [2021/01/03-23.59;59]
+    [2024/12/30-01.02;03]
+    [2020/12/31-12.00;00]
+    [1969/07/20-20.17;40]
+    [12345/06/07-08.09;10]
+    
+    
+}
+
+test to-char-timestamp-format-21 {
+    SELECT '[' || to_char(v, 'TMMonth TMDay TMmon TMDY') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [August Wednesday aug WED]
+    [January Monday jan MON]
+    [March Friday mar FRI]
+    [January Sunday jan SUN]
+    [December Monday dec MON]
+    [December Thursday dec THU]
+    [July Sunday jul SUN]
+    [June Thursday jun THU]
+    
+    
+}
+
+test to-char-timestamp-format-22 {
+    SELECT '[' || to_char(v, 'FXYYYY') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026]
+    [0001]
+    [0044]
+    [2021]
+    [2024]
+    [2020]
+    [1969]
+    [12345]
+    
+    
+}
+
+test to-char-timestamp-format-23 {
+    SELECT '[' || to_char(v, '') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+}
+
+test to-char-timestamp-format-24 {
+    SELECT '[' || to_char(v, 'Mmm xyz 123') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [M08 x6z 123]
+    [M01 x1z 123]
+    [M03 x4z 123]
+    [M01 x1z 123]
+    [M12 x4z 123]
+    [M12 x0z 123]
+    [M07 x9z 123]
+    [M06 x5z 123]
+    
+    
+}
+
+test to-char-timestamp-format-25 {
+    SELECT '[' || to_char(v, 'HH24:MI:SS.MS') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [13:45:56.789]
+    [00:00:00.000]
+    [12:30:00.500]
+    [23:59:59.999]
+    [01:02:03.000]
+    [12:00:00.000]
+    [20:17:40.000]
+    [08:09:10.000]
+    
+    
+}
+
+test to-char-timestamp-format-26 {
+    SELECT '[' || to_char(v, 'Y,YYY') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2,026]
+    [0,001]
+    [0,044]
+    [2,021]
+    [2,024]
+    [2,020]
+    [1,969]
+    [12,345]
+    
+    
+}
+
+test to-char-timestamp-format-27 {
+    SELECT '[' || to_char(v, 'SP') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    
+    
+}
+
+test to-char-timestamp-format-28 {
+    SELECT '[' || to_char(v, 'YYYYth MMth') || ']' FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp '12345-06-07 08:09:10'),
+      (9, timestamp 'infinity'),
+      (10, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026th 08th]
+    [0001st 01st]
+    [0044th 03rd]
+    [2021st 01st]
+    [2024th 12th]
+    [2020th 12th]
+    [1969th 07th]
+    [12345th 06th]
+    
+    
+}
+
+test to-char-timestamptz-format-1 {
+    SELECT '[' || to_char(v, 'YYYY-MM-DD HH24:MI:SS') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026-08-19 13:45:56]
+    [0001-01-01 00:00:00]
+    [0044-03-15 12:30:00]
+    [2021-01-03 23:59:59]
+    [2024-12-30 01:02:03]
+    [2020-12-31 12:00:00]
+    [1969-07-20 20:17:40]
+    [12345-06-07 08:09:10]
+    
+    
+}
+
+test to-char-timestamptz-format-2 {
+    SELECT '[' || to_char(v, 'Month DD, YYYY') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [August    19, 2026]
+    [January   01, 0001]
+    [March     15, 0044]
+    [January   03, 2021]
+    [December  30, 2024]
+    [December  31, 2020]
+    [July      20, 1969]
+    [June      07, 12345]
+    
+    
+}
+
+test to-char-timestamptz-format-3 {
+    SELECT '[' || to_char(v, 'FMMonth FMDD, YYYY') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [August 19, 2026]
+    [January 1, 0001]
+    [March 15, 0044]
+    [January 3, 2021]
+    [December 30, 2024]
+    [December 31, 2020]
+    [July 20, 1969]
+    [June 7, 12345]
+    
+    
+}
+
+test to-char-timestamptz-format-4 {
+    SELECT '[' || to_char(v, 'DAY Day day DY Dy dy') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [WEDNESDAY Wednesday wednesday WED Wed wed]
+    [MONDAY    Monday    monday    MON Mon mon]
+    [FRIDAY    Friday    friday    FRI Fri fri]
+    [SUNDAY    Sunday    sunday    SUN Sun sun]
+    [MONDAY    Monday    monday    MON Mon mon]
+    [THURSDAY  Thursday  thursday  THU Thu thu]
+    [SUNDAY    Sunday    sunday    SUN Sun sun]
+    [THURSDAY  Thursday  thursday  THU Thu thu]
+    
+    
+}
+
+test to-char-timestamptz-format-5 {
+    SELECT '[' || to_char(v, 'MON Mon mon') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [AUG Aug aug]
+    [JAN Jan jan]
+    [MAR Mar mar]
+    [JAN Jan jan]
+    [DEC Dec dec]
+    [DEC Dec dec]
+    [JUL Jul jul]
+    [JUN Jun jun]
+    
+    
+}
+
+test to-char-timestamptz-format-6 {
+    SELECT '[' || to_char(v, 'HH12:MI:SS AM') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [01:45:56 PM]
+    [12:00:00 AM]
+    [12:30:00 PM]
+    [11:59:59 PM]
+    [01:02:03 AM]
+    [12:00:00 PM]
+    [08:17:40 PM]
+    [08:09:10 AM]
+    
+    
+}
+
+test to-char-timestamptz-format-7 {
+    SELECT '[' || to_char(v, 'HH:MI pm') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [01:45 pm]
+    [12:00 am]
+    [12:30 pm]
+    [11:59 pm]
+    [01:02 am]
+    [12:00 pm]
+    [08:17 pm]
+    [08:09 am]
+    
+    
+}
+
+test to-char-timestamptz-format-8 {
+    SELECT '[' || to_char(v, 'a.m. P.M.') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [p.m. P.M.]
+    [a.m. A.M.]
+    [p.m. P.M.]
+    [p.m. P.M.]
+    [a.m. A.M.]
+    [p.m. P.M.]
+    [p.m. P.M.]
+    [a.m. A.M.]
+    
+    
+}
+
+test to-char-timestamptz-format-9 {
+    SELECT '[' || to_char(v, 'Y,YYY YYYY YYY YY Y') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2,026 2026 026 26 6]
+    [0,001 0001 001 01 1]
+    [0,044 0044 044 44 4]
+    [2,021 2021 021 21 1]
+    [2,024 2024 024 24 4]
+    [2,020 2020 020 20 0]
+    [1,969 1969 969 69 9]
+    [12,345 12345 345 45 5]
+    
+    
+}
+
+test to-char-timestamptz-format-10 {
+    SELECT '[' || to_char(v, 'IYYY IYY IY I IW IDDD ID') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026 026 26 6 34 234 3]
+    [0001 001 01 1 01 001 1]
+    [0044 044 44 4 11 075 5]
+    [2020 020 20 0 53 371 7]
+    [2025 025 25 5 01 001 1]
+    [2020 020 20 0 53 368 4]
+    [1969 969 69 9 29 203 7]
+    [12345 345 45 5 23 158 4]
+    
+    
+}
+
+test to-char-timestamptz-format-11 {
+    SELECT '[' || to_char(v, 'DDD DD D WW W Q CC J') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [231 19 4 33 3 3 21 2461272]
+    [001 01 2 01 1 1 01 1721426]
+    [074 15 6 11 3 1 -01 1705428]
+    [003 03 1 01 1 1 21 2459218]
+    [365 30 2 53 5 4 21 2460675]
+    [366 31 5 53 5 4 21 2459215]
+    [201 20 1 29 3 3 20 2440423]
+    [158 07 5 23 1 2 124 6230136]
+    
+    
+}
+
+test to-char-timestamptz-format-12 {
+    SELECT '[' || to_char(v, 'MS US FF1 FF2 FF3 FF4 FF5 FF6') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [789 789012 7 78 789 7890 78901 789012]
+    [000 000000 0 00 000 0000 00000 000000]
+    [500 500000 5 50 500 5000 50000 500000]
+    [999 999999 9 99 999 9999 99999 999999]
+    [000 000000 0 00 000 0000 00000 000000]
+    [000 000000 0 00 000 0000 00000 000000]
+    [000 000000 0 00 000 0000 00000 000000]
+    [000 000000 0 00 000 0000 00000 000000]
+    
+    
+}
+
+test to-char-timestamptz-format-13 {
+    SELECT '[' || to_char(v, 'SSSS SSSSS') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [49556 49556]
+    [0 0]
+    [45000 45000]
+    [86399 86399]
+    [3723 3723]
+    [43200 43200]
+    [73060 73060]
+    [29350 29350]
+    
+    
+}
+
+test to-char-timestamptz-format-14 {
+    SELECT '[' || to_char(v, 'RM rm') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [VIII viii]
+    [I    i   ]
+    [III  iii ]
+    [I    i   ]
+    [XII  xii ]
+    [XII  xii ]
+    [VII  vii ]
+    [VI   vi  ]
+    
+    
+}
+
+test to-char-timestamptz-format-15 {
+    SELECT '[' || to_char(v, 'TZ tz TZH TZM OF') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [UTC utc +00 00 +00]
+    [UTC utc +00 00 +00]
+    [UTC utc +00 00 +00]
+    [UTC utc +00 00 +00]
+    [UTC utc +00 00 +00]
+    [UTC utc +00 00 +00]
+    [UTC utc +00 00 +00]
+    [UTC utc +00 00 +00]
+    
+    
+}
+
+test to-char-timestamptz-format-16 {
+    SELECT '[' || to_char(v, 'AD BC A.D. B.C. ad bc') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    [BC BC B.C. B.C. bc bc]
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    [AD AD A.D. A.D. ad ad]
+    
+    
+}
+
+test to-char-timestamptz-format-17 {
+    SELECT '[' || to_char(v, 'DDth DDTH ddth') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [19th 19TH 19th]
+    [01st 01ST 01st]
+    [15th 15TH 15th]
+    [03rd 03RD 03rd]
+    [30th 30TH 30th]
+    [31st 31ST 31st]
+    [20th 20TH 20th]
+    [07th 07TH 07th]
+    
+    
+}
+
+test to-char-timestamptz-format-18 {
+    SELECT '[' || to_char(v, 'FMDDth FMHH12') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [19th 1]
+    [1st 12]
+    [15th 12]
+    [3rd 11]
+    [30th 1]
+    [31st 12]
+    [20th 8]
+    [7th 8]
+    
+    
+}
+
+test to-char-timestamptz-format-19 {
+    SELECT '[' || to_char(v, '"quoted text" YYYY \"x\"') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [quoted text 2026 "x"]
+    [quoted text 0001 "x"]
+    [quoted text 0044 "x"]
+    [quoted text 2021 "x"]
+    [quoted text 2024 "x"]
+    [quoted text 2020 "x"]
+    [quoted text 1969 "x"]
+    [quoted text 12345 "x"]
+    
+    
+}
+
+test to-char-timestamptz-format-20 {
+    SELECT '[' || to_char(v, 'YYYY/MM/DD-HH24.MI;SS') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026/08/19-13.45;56]
+    [0001/01/01-00.00;00]
+    [0044/03/15-12.30;00]
+    [2021/01/03-23.59;59]
+    [2024/12/30-01.02;03]
+    [2020/12/31-12.00;00]
+    [1969/07/20-20.17;40]
+    [12345/06/07-08.09;10]
+    
+    
+}
+
+test to-char-timestamptz-format-21 {
+    SELECT '[' || to_char(v, 'TMMonth TMDay TMmon TMDY') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [August Wednesday aug WED]
+    [January Monday jan MON]
+    [March Friday mar FRI]
+    [January Sunday jan SUN]
+    [December Monday dec MON]
+    [December Thursday dec THU]
+    [July Sunday jul SUN]
+    [June Thursday jun THU]
+    
+    
+}
+
+test to-char-timestamptz-format-22 {
+    SELECT '[' || to_char(v, 'FXYYYY') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026]
+    [0001]
+    [0044]
+    [2021]
+    [2024]
+    [2020]
+    [1969]
+    [12345]
+    
+    
+}
+
+test to-char-timestamptz-format-23 {
+    SELECT '[' || to_char(v, '') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    
+    
+    
+    
+    
+    
+    
+    
+    
+    
+}
+
+test to-char-timestamptz-format-24 {
+    SELECT '[' || to_char(v, 'Mmm xyz 123') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [M08 x6z 123]
+    [M01 x1z 123]
+    [M03 x4z 123]
+    [M01 x1z 123]
+    [M12 x4z 123]
+    [M12 x0z 123]
+    [M07 x9z 123]
+    [M06 x5z 123]
+    
+    
+}
+
+test to-char-timestamptz-format-25 {
+    SELECT '[' || to_char(v, 'HH24:MI:SS.MS') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [13:45:56.789]
+    [00:00:00.000]
+    [12:30:00.500]
+    [23:59:59.999]
+    [01:02:03.000]
+    [12:00:00.000]
+    [20:17:40.000]
+    [08:09:10.000]
+    
+    
+}
+
+test to-char-timestamptz-format-26 {
+    SELECT '[' || to_char(v, 'Y,YYY') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2,026]
+    [0,001]
+    [0,044]
+    [2,021]
+    [2,024]
+    [2,020]
+    [1,969]
+    [12,345]
+    
+    
+}
+
+test to-char-timestamptz-format-27 {
+    SELECT '[' || to_char(v, 'SP') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    [SP]
+    
+    
+}
+
+test to-char-timestamptz-format-28 {
+    SELECT '[' || to_char(v, 'YYYYth MMth') || ']' FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz '12345-06-07 08:09:10+00'),
+      (9, timestamptz 'infinity'),
+      (10, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [2026th 08th]
+    [0001st 01st]
+    [0044th 03rd]
+    [2021st 01st]
+    [2024th 12th]
+    [2020th 12th]
+    [1969th 07th]
+    [12345th 06th]
+    
+    
+}
+
+test to-char-interval-format-1 {
+    SELECT '[' || to_char(v, 'HH24:MI:SS') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [04:05:06]
+    [-04:-05:-06]
+    [00:00:00]
+    [00:00:00]
+    [00:00:00]
+    [100:00:00]
+    
+}
+
+test to-char-interval-format-2 {
+    SELECT '[' || to_char(v, 'HH12:MI:SS') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [04:05:06]
+    [-04:-05:-06]
+    [12:00:00]
+    [12:00:00]
+    [12:00:00]
+    [04:00:00]
+    
+}
+
+test to-char-interval-format-3 {
+    SELECT '[' || to_char(v, 'YYYY-MM-DD') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0001-02-03]
+    [-0001--02--3]
+    [0100-00-00]
+    [0002-01-00]
+    [0000-00-00]
+    [0001-01-40]
+    
+}
+
+test to-char-interval-format-4 {
+    SELECT '[' || to_char(v, 'MM DD') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [02 03]
+    [-02 -3]
+    [00 00]
+    [01 00]
+    [00 00]
+    [01 40]
+    
+}
+
+test to-char-interval-format-5 {
+    SELECT '[' || to_char(v, 'MS US FF3') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [789 789012 789]
+    [-789 -789012 -789]
+    [000 000000 000]
+    [000 000000 000]
+    [000 000000 000]
+    [000 000000 000]
+    
+}
+
+test to-char-interval-format-6 {
+    SELECT '[' || to_char(v, 'SSSS') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [14706]
+    [-14706]
+    [0]
+    [0]
+    [0]
+    [360000]
+    
+}
+
+test to-char-interval-format-7 {
+    SELECT '[' || to_char(v, 'CC Y,YYY YYYY YY Y') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [00 0,001 0001 01 1]
+    [00 0,-01 -0001 -01 -1]
+    [01 0,100 0100 00 0]
+    [00 0,002 0002 02 2]
+    [00 0,000 0000 00 0]
+    [00 0,001 0001 01 1]
+    
+}
+
+test to-char-interval-format-8 {
+    SELECT '[' || to_char(v, 'RM rm') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [II   ii  ]
+    [XI   xi  ]
+    [XII  xii ]
+    [I    i   ]
+    [ ]
+    [I    i   ]
+    
+}
+
+test to-char-interval-format-9 {
+    SELECT '[' || to_char(v, 'DDD DD WW W Q') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [423 03 61 1 1]
+    [-423 -3 -59 1 0]
+    [36000 00 5143 1 ]
+    [750 00 108 1 1]
+    [000 00 01 1 ]
+    [430 40 62 6 1]
+    
+}
+
+test to-char-interval-format-10 {
+    SELECT '[' || to_char(v, 'IYYY') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [0001]
+    [-0002]
+    [0099]
+    [0002]
+    [-001]
+    [0001]
+    
+}
+
+test to-char-interval-format-11 {
+    SELECT '[' || to_char(v, 'Month') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22007
+expect error {}
+
+test to-char-interval-format-12 {
+    SELECT '[' || to_char(v, 'DDth HH24th') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [03rd 04th]
+    [-3rd -04th]
+    [00th 00th]
+    [00th 00th]
+    [00th 00th]
+    [40th 100th]
+    
+}
+
+test to-char-interval-format-13 {
+    SELECT '[' || to_char(v, 'FMHH24:FMMI') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [4:5]
+    [-4:-5]
+    [0:0]
+    [0:0]
+    [0:0]
+    [100:0]
+    
+}
+
+test to-char-interval-format-14 {
+    SELECT '[' || to_char(v, 'TZ') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22007
+expect error {}
+
+test to-char-interval-format-15 {
+    SELECT '[' || to_char(v, 'D') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22007
+expect error {}
+
+test to-char-interval-format-16 {
+    SELECT '[' || to_char(v, 'DAY') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22007
+expect error {}
+
+test to-char-interval-format-17 {
+    SELECT '[' || to_char(v, 'J') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [1721459]
+    [1720599]
+    [1757553]
+    [1721790]
+    [1721028]
+    [1721465]
+    
+}
+
+test to-char-interval-format-18 {
+    SELECT '[' || to_char(v, 'AD') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22007
+expect error {}
+
+test to-char-interval-format-19 {
+    SELECT '[' || to_char(v, 'tzh') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 22007
+expect error {}
+
+test to-char-interval-format-20 {
+    SELECT '[' || to_char(v, '') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    
+    
+    
+    
+    
+    
+    
+}
+
+test to-char-interval-format-21 {
+    SELECT '[' || to_char(v, '"x" HH') || ']' FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '25 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    [x 04]
+    [x -04]
+    [x 12]
+    [x 12]
+    [x 12]
+    [x 04]
+    
+}
+
+test to-char-date {
+    SELECT to_char(date '2026-08-19', 'YYYY-MM-DD Day'), to_char(date '0044-03-15 BC', 'YYYY AD'), to_char(date 'infinity', 'YYYY') IS NULL;
+}
+expect {
+    2026-08-19 Wednesday|0044 BC|t
+}
+
+test to-char-null {
+    SELECT to_char(NULL::timestamptz, 'YYYY') IS NULL, to_char(timestamptz '2026-01-01+00', NULL::text) IS NULL, to_char(NULL::interval, 'HH') IS NULL;
+}
+expect {
+    t|t|t
+}
+
+
+test to-char-of-an-interval-with-huge-fields {
+    SELECT to_char(interval '5965233 years', 'YYYY'),
+           to_char(interval '5965233 years', 'DDD'),
+           to_char(interval '5965233 years', 'J'),
+           to_char(interval '178000000 years', 'YYYY'),
+           to_char(interval '-178000000 years', 'J');
+}
+expect {
+    5965233|-2147483416|-2114489653|178000000|-586934531
+}
+
+test to-char-of-an-interval-of-the-most-days {
+    SELECT to_char(interval '2147483647 days', 'IDDD'),
+           to_char(interval '2147483647 days', 'J'),
+           to_char(interval '-2147483648 days', 'W');
+}
+expect {
+    -2147483318|-2145762621|306783379
+}
+
+test to-char-with-a-bare-null {
+    SELECT to_char(12, NULL) IS NULL, to_char(12.5::numeric, NULL) IS NULL, to_char(timestamp '2024-01-01', NULL) IS NULL, to_char(interval '1 day', NULL) IS NULL, to_timestamp(NULL) IS NULL;
+}
+expect {
+    t|t|t|t|t
+}
+
+test to-char-of-a-bare-null-is-ambiguous {
+    SELECT to_char(NULL, '9');
+}
+@sqlstate 42725
+expect error {
+    function to_char\(unknown, unknown\) is not unique
+}
+
+test to-char-of-coalesce-of-nulls {
+    SELECT to_char(coalesce(NULL, NULL), '9');
+}
+@sqlstate 42883
+expect error {
+    function to_char\(text, unknown\) does not exist
+}
+
+test to-char-with-a-null-in-parentheses {
+    SELECT to_char(1, (NULL)) IS NULL, to_char(1, coalesce(NULL, NULL)) IS NULL;
+}
+expect {
+    t|t
+}

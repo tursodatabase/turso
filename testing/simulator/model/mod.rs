@@ -9,7 +9,7 @@ use sql_generation::model::query::predicate::expr_to_value;
 use sql_generation::model::query::select::SelectTable;
 use sql_generation::model::{
     query::{
-        Create, CreateIndex, Delete, Drop, DropIndex, Insert, Select,
+        Create, CreateIndex, CreateTrigger, Delete, Drop, DropIndex, Insert, Select,
         alter_table::{AlterTable, AlterTableType},
         pragma::Pragma,
         select::{CompoundOperator, FromClause, ResultColumn, SelectInner},
@@ -379,6 +379,7 @@ pub enum Query {
     Pragma(Pragma),
     /// Placeholder query that still needs to be generated
     Placeholder,
+    CreateTrigger(CreateTrigger),
 }
 
 impl Query {
@@ -425,6 +426,9 @@ impl Query {
             })
             | Query::DropIndex(DropIndex {
                 table_name: table, ..
+            })
+            | Query::CreateTrigger(CreateTrigger {
+                table_name: table, ..
             }) => IndexSet::from_iter([table.clone()]),
             Query::CreateSequence(_)
             | Query::DropSequence(_)
@@ -461,6 +465,9 @@ impl Query {
             })
             | Query::DropIndex(DropIndex {
                 table_name: table, ..
+            })
+            | Query::CreateTrigger(CreateTrigger {
+                table_name: table, ..
             }) => vec![table.clone()],
             Query::CreateSequence(_)
             | Query::DropSequence(_)
@@ -494,6 +501,7 @@ impl Query {
             self,
             Self::Create(..)
                 | Self::CreateIndex(..)
+                | Self::CreateTrigger(..)
                 | Self::Drop(..)
                 | Self::AlterTable(..)
                 | Self::DropIndex(..)
@@ -542,6 +550,7 @@ impl Display for Query {
             Self::Update(update) => write!(f, "{update}"),
             Self::Drop(drop) => write!(f, "{drop}"),
             Self::CreateIndex(create_index) => write!(f, "{create_index}"),
+            Self::CreateTrigger(create_trigger) => write!(f, "{create_trigger}"),
             Self::AlterTable(alter_table) => write!(f, "{alter_table}"),
             Self::DropIndex(drop_index) => write!(f, "{drop_index}"),
             Self::CreateSequence(cs) => write!(f, "{cs}"),
@@ -576,6 +585,7 @@ impl Shadow for Query {
             Query::Update(update) => update.shadow(env),
             Query::Drop(drop) => drop.shadow(env),
             Query::CreateIndex(create_index) => Ok(create_index.shadow(env)),
+            Query::CreateTrigger(_) => Ok(vec![]),
             Query::AlterTable(alter_table) => alter_table.shadow(env),
             Query::DropIndex(drop_index) => drop_index.shadow(env),
             Query::CreateSequence(cs) => cs.shadow(env),
@@ -657,7 +667,9 @@ impl From<QueryDiscriminants> for QueryCapabilities {
             QueryDiscriminants::Placeholder => {
                 unreachable!("QueryCapabilities do not apply to query Placeholder")
             }
-            QueryDiscriminants::Pragma => QueryCapabilities::NONE,
+            QueryDiscriminants::Pragma | QueryDiscriminants::CreateTrigger => {
+                QueryCapabilities::NONE
+            }
         }
     }
 }
@@ -678,6 +690,7 @@ impl QueryDiscriminants {
         QueryDiscriminants::DropSequence,
         QueryDiscriminants::Nextval,
         QueryDiscriminants::Setval,
+        QueryDiscriminants::CreateTrigger,
     ];
 }
 

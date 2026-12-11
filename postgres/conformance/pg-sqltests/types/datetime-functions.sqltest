@@ -653,3 +653,208 @@ test interval-functions-give-an-interval {
 expect {
     1 mon 6 days|2 days 02:00:00|29 days 22:00:00|1 year 2 mons 1 day
 }
+
+test to-timestamp-from-epoch-seconds {
+    SELECT to_timestamp(0)::text, to_timestamp(1767261600)::text, to_timestamp(1767261600.5)::text,
+           to_timestamp(-1)::text, to_timestamp(-62135596800)::text, to_timestamp(10000000000)::text;
+}
+expect {
+    1970-01-01 00:00:00+00|2026-01-01 10:00:00+00|2026-01-01 10:00:00.5+00|1969-12-31 23:59:59+00|0001-01-01 00:00:00+00|2286-11-20 17:46:40+00
+}
+
+test to-timestamp-rounds-to-microseconds {
+    SELECT to_timestamp(0.0000005)::text, to_timestamp(0.0000015)::text, to_timestamp(1.1234565)::text, to_timestamp(-0.0000005)::text;
+}
+expect {
+    1970-01-01 00:00:00+00|1970-01-01 00:00:00.000002+00|1970-01-01 00:00:01.123456+00|1970-01-01 00:00:00+00
+}
+
+test to-timestamp-infinity {
+    SELECT to_timestamp('Infinity'::float8)::text, to_timestamp('-Infinity'::float8)::text;
+}
+expect {
+    infinity|-infinity
+}
+
+test to-timestamp-nan {
+    SELECT to_timestamp('NaN'::float8);
+}
+@sqlstate 22008
+expect error {}
+
+test to-timestamp-too-late {
+    SELECT to_timestamp(1e15);
+}
+@sqlstate 22008
+expect error {}
+
+test to-timestamp-too-early {
+    SELECT to_timestamp(-1e15);
+}
+@sqlstate 22008
+expect error {}
+
+test to-timestamp-last-second {
+    SELECT to_timestamp(9223371331200)::text;
+}
+expect {
+    294247-01-02 00:00:00+00
+}
+
+test to-timestamp-past-the-last-second {
+    SELECT to_timestamp(9223371331200.5);
+}
+expect {
+    294247-01-02 00:00:00.499712+00
+}
+
+test to-timestamp-is-a-timestamptz {
+    SELECT to_timestamp(0) - timestamptz '1970-01-01+00' = interval '0', to_timestamp(86400) > timestamptz '1970-01-01+00';
+}
+expect {
+    t|t
+}
+
+test to-timestamp-null {
+    SELECT to_timestamp(NULL::float8) IS NULL, to_timestamp(NULL::int) IS NULL;
+}
+expect {
+    t|t
+}
+
+test to-timestamp-of-columns {
+    CREATE TABLE t (i int, b bigint, n numeric, f float8);
+    INSERT INTO t VALUES (1, 2, 3.25, 4.5), (NULL, NULL, NULL, NULL);
+    SELECT to_timestamp(i)::text, to_timestamp(b)::text, to_timestamp(n)::text, to_timestamp(f)::text FROM t ORDER BY i;
+}
+expect {
+    1970-01-01 00:00:01+00|1970-01-01 00:00:02+00|1970-01-01 00:00:03.25+00|1970-01-01 00:00:04.5+00
+    |||
+}
+
+test to-timestamp-of-text {
+    SELECT to_timestamp('2026');
+}
+expect {
+    1970-01-01 00:33:46+00
+}
+
+test to-timestamp-of-timestamp {
+    SELECT to_timestamp(timestamp '2026-01-01');
+}
+@sqlstate 42883
+expect error {}
+
+test now-minus-untyped-literal {
+    CREATE TABLE t (ts timestamptz);
+    INSERT INTO t VALUES ('2026-01-31 10:00Z');
+    SELECT CASE WHEN now() - '7 days' < now() THEN 'past' ELSE 'not' END FROM t;
+}
+@sqlstate 22007
+expect error {}
+
+test operator-reads-a-literal-as-timestamptz {
+    SELECT timestamptz '2026-01-01+00' - 'not a time';
+}
+@sqlstate 22007
+expect error {}
+
+test operator-reads-a-literal-as-date {
+    SELECT date '2026-01-01' = 'not a date';
+}
+@sqlstate 22007
+expect error {}
+
+test operator-reads-a-literal-as-integer {
+    SELECT 1 = 'abc';
+}
+@sqlstate 22P02
+expect error {}
+
+test timestamp-minus-a-date-literal {
+    SELECT timestamp '2026-01-02' - '2026-01-01' = interval '1 day';
+}
+expect {
+    t
+}
+
+test operator-reads-a-literal-on-the-left {
+    SELECT 'not a time' - timestamptz '2026-01-01+00';
+}
+@sqlstate 22007
+expect error {}
+
+test operator-leaves-now-to-the-engine {
+    SELECT 'now'::timestamptz - 'now' < interval '1 minute';
+}
+expect {
+    t
+}
+
+test percentile-disc-timestamptz {
+    CREATE TABLE t (id int, ts timestamptz);
+    INSERT INTO t VALUES (1, '2026-01-01 10:00+02'), (2, '2026-01-01 09:00Z'), (3, NULL), (4, '2026-01-02Z');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ts) FROM t;
+}
+expect {
+    2026-01-01 09:00:00+00
+}
+
+test percentile-disc-of-timestamps {
+    CREATE TABLE t (g int, ts timestamp, tz timestamptz, d date, i interval);
+    INSERT INTO t VALUES (1, '2026-01-01 10:00', '2026-01-01 10:00+02', '2026-01-01', '1 day'),
+      (1, '2026-01-01 09:00', '2026-01-01 09:00+00', '2026-01-03', '2 days'),
+      (1, NULL, NULL, NULL, NULL),
+      (2, '2026-01-02', '2026-01-02+00', '2026-01-02', '3 days'),
+      (2, '2026-01-05', '2026-01-05+00', '2026-01-05', '25:00:00');
+    SELECT g, percentile_disc(0.5) WITHIN GROUP (ORDER BY ts), percentile_disc(0.5) WITHIN GROUP (ORDER BY tz), percentile_disc(0.5) WITHIN GROUP (ORDER BY d), percentile_disc(0.5) WITHIN GROUP (ORDER BY i) FROM t GROUP BY g ORDER BY g;
+}
+expect {
+    1|2026-01-01 09:00:00|2026-01-01 08:00:00+00|2026-01-01|1 day
+    2|2026-01-02 00:00:00|2026-01-02 00:00:00+00|2026-01-02|25:00:00
+}
+
+test percentile-disc-extremes {
+    CREATE TABLE t (tz timestamptz);
+    INSERT INTO t VALUES ('2026-01-03+00'), ('2026-01-01+00'), ('2026-01-02+00');
+    SELECT percentile_disc(0) WITHIN GROUP (ORDER BY tz), percentile_disc(1) WITHIN GROUP (ORDER BY tz), percentile_disc(0.34) WITHIN GROUP (ORDER BY tz) FROM t;
+}
+expect {
+    2026-01-01 00:00:00+00|2026-01-03 00:00:00+00|2026-01-02 00:00:00+00
+}
+
+test percentile-disc-of-no-rows {
+    CREATE TABLE t (tz timestamptz);
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY tz) IS NULL FROM t;
+}
+expect {
+    t
+}
+
+test percentile-disc-result-is-a-timestamptz {
+    CREATE TABLE t (tz timestamptz);
+    INSERT INTO t VALUES ('2026-01-03+00'), ('2026-01-01+00');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY tz) + interval '1 day' FROM t;
+}
+expect {
+    2026-01-02 00:00:00+00
+}
+
+test mode-of-timestamptz {
+    CREATE TABLE t (tz timestamptz, d date);
+    INSERT INTO t VALUES ('2026-01-03+00', '2026-01-03'), ('2026-01-01+00', '2026-01-01'), ('2026-01-03+00', '2026-01-03');
+    SELECT mode() WITHIN GROUP (ORDER BY tz), mode() WITHIN GROUP (ORDER BY d) FROM t;
+}
+expect {
+    2026-01-03 00:00:00+00|2026-01-03
+}
+
+test percentile-disc-of-a-domain-over-timestamptz {
+    CREATE DOMAIN stamp AS timestamptz;
+    CREATE TABLE t (d stamp);
+    INSERT INTO t VALUES ('2026-01-03+00'), ('2026-01-01+00'), ('2026-01-02+00');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY d), percentile_disc(0.5) WITHIN GROUP (ORDER BY d) + interval '1 day', mode() WITHIN GROUP (ORDER BY d) FROM t;
+}
+expect {
+    2026-01-02 00:00:00+00|2026-01-03 00:00:00+00|2026-01-01 00:00:00+00
+}

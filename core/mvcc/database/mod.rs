@@ -2057,7 +2057,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         }
     }
 
-    fn new(
+    /// The state machine is large, so it is written into its box. A returned
+    /// `Result<Self>` was copied out of this function, out of the `Result` and
+    /// into the box.
+    fn new_boxed(
         state: CommitState<Clock, A>,
         tx_id: TxID,
         mvcc_store: Arc<MvStore<Clock, A>>,
@@ -2065,7 +2068,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         db_id: usize,
         commit_coordinator: Arc<CommitCoordinator>,
         header: Arc<RwLock<Option<DatabaseHeader>>>,
-    ) -> Result<Self> {
+    ) -> Result<Box<Self>> {
         let pager = connection.get_pager_from_database_index(&db_id)?;
         let sync_mode = connection.get_sync_mode_for_database(db_id)?;
         // Use the connection's tx-level schema_did_change flag as the
@@ -2099,26 +2102,29 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         connection
             .n_active_mvcc_commits
             .fetch_add(1, Ordering::SeqCst);
-        Ok(Self {
-            state,
-            is_finalized: false,
-            #[cfg(any(test, injected_yields))]
-            yield_instance_id: connection.next_yield_instance_id(),
-            did_commit_schema_change: schema_did_change_from_tx,
-            tx_id,
-            tx_entry,
-            mvcc_store,
-            connection,
-            db_id,
-            commit_coordinator,
-            pager,
-            header,
-            pending_log_append_bytes: None,
-            group_batch: None,
-            wrote_logical_log: false,
-            sync_mode,
-            _phantom: PhantomData,
-        })
+        Ok(Box::write(
+            Box::new_uninit(),
+            Self {
+                state,
+                is_finalized: false,
+                #[cfg(any(test, injected_yields))]
+                yield_instance_id: connection.next_yield_instance_id(),
+                did_commit_schema_change: schema_did_change_from_tx,
+                tx_id,
+                tx_entry,
+                mvcc_store,
+                connection,
+                db_id,
+                commit_coordinator,
+                pager,
+                header,
+                pending_log_append_bytes: None,
+                group_batch: None,
+                wrote_logical_log: false,
+                sync_mode,
+                _phantom: PhantomData,
+            },
+        ))
     }
 
     /// The committing transaction, or `None` if it is not (or no longer) in
@@ -2296,6 +2302,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         drop(tx);
         mvcc_store.rewrite_live_versions_for_committed_tx(owner_tx, end_ts);
         if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
+            // Release transactions that read this waiter speculatively while
+            // it was Preparing, as `FinalizeCommit` and
+            // `cleanup_dropped_commit` do. Without this, `remove_tx` drops a
+            // non-empty `commit_dep_set` and its dependents wait forever.
+            mvcc_store.notify_committed_dependents(tx.value());
             mvcc_store.unlock_commit_lock_if_held(tx.value());
             mvcc_store.publish_committed_tx(tx.value(), end_ts);
         }
@@ -6315,8 +6326,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ///
     /// Passive never falls through: it reclaims a chain only when no snapshot
     /// is open, so a live passive reader always finds its row in the SkipMap.
-    /// Truncate may fall through for a sole materialized current when no
-    /// checkpoint is in progress.
     fn btree_covers_chain_for_tx(
         &self,
         tx: &Transaction<A>,
@@ -6333,9 +6342,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         versions: &[RowVersion],
     ) -> bool {
         if self.experimental_mvcc_passive_checkpoint {
-            return false;
-        }
-        if self.checkpoint_in_progress.load(Ordering::Acquire) {
             return false;
         }
         let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
@@ -6759,10 +6765,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     .global_header
                     .read()
                     .expect("global_header initialized above");
-                self.txs.insert(
-                    tx_id,
-                    Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
-                );
+                self.insert_new_tx(tx_id, ts, || {
+                    Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
+                });
             });
             if schema_stale {
                 unlock_checkpoint_guard();
@@ -6999,10 +7004,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 schema_change_unpublished = true;
                 return;
             }
-            self.txs.insert(
-                tx_id,
-                Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes),
-            );
+            self.insert_new_tx(tx_id, ts, || {
+                Transaction::new(tx_id, ts, header, read_mark, portable_logical_changes)
+            });
         });
         if schema_stale || schema_change_unpublished {
             if !passive {
@@ -7024,6 +7028,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         tracing::trace!("begin_tx(tx_id={}, begin_ts={})", tx_id, begin_ts);
 
         Ok(tx_id)
+    }
+
+    /// Inserts the new transaction `tx_id` that began at `begin_ts`. The map runs `new_tx`
+    /// during the insert, so the large `Transaction` is not moved several times, as a value
+    /// given to `SkipMap::insert` is.
+    fn insert_new_tx(&self, tx_id: TxID, begin_ts: u64, new_tx: impl FnOnce() -> Transaction<A>) {
+        let entry = self.txs.get_or_insert_with(tx_id, new_tx);
+        // Unlike `insert`, `get_or_insert_with` keeps a transaction that has the same id.
+        // The ids come from a counter, so no transaction has the id of a new one.
+        turso_assert!(
+            entry.value().begin_ts == begin_ts,
+            "transaction id {tx_id} is already in use"
+        );
     }
 
     pub fn remove_tx(&self, tx_id: TxID) {
@@ -7328,7 +7345,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         connection: &Arc<Connection>,
         db_id: usize,
     ) -> Result<StateMachine<Box<CommitStateMachine<Clock, A>>>> {
-        let state = Box::new(CommitStateMachine::new(
+        let state = CommitStateMachine::new_boxed(
             CommitState::Initial,
             tx_id,
             self.clone(),
@@ -7336,7 +7353,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             db_id,
             self.commit_coordinator.clone(),
             self.global_header.clone(),
-        )?);
+        )?;
         let state_machine = StateMachine::new(state);
         Ok(state_machine)
     }

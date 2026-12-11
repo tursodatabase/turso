@@ -1,5 +1,6 @@
 use crate::functions::validate_pg_input;
-use crate::namespaces::namespace_oid;
+use crate::namespace::acl::{check_schema_usage, role_has_namespace_privilege};
+use crate::namespace::namespace_oid;
 use crate::pg_type::{
     built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
     InformationSchemaFacts, BUILT_IN_TYPES,
@@ -675,6 +676,16 @@ impl Dialect for PostgresDialect {
         crate::classes::role_has_privilege(schema, namespace, name, role, privilege)
     }
 
+    fn role_has_namespace_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        role: RoleId,
+        privilege: ast::Privilege,
+    ) -> bool {
+        role_has_namespace_privilege(schema, namespace, role, privilege)
+    }
+
     fn table_rls_enabled(&self, schema: &Schema, namespace: NamespaceId, name: &str) -> bool {
         crate::classes::table_rls_enabled(schema, namespace, name)
     }
@@ -689,7 +700,7 @@ impl Dialect for PostgresDialect {
     }
 
     fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
-        &[(crate::namespaces::PUBLIC_NAMESPACE, "public")]
+        &[(crate::namespace::PUBLIC_NAMESPACE, "public")]
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
@@ -1201,7 +1212,11 @@ pub(crate) fn registered_type_oid(name: &str) -> Option<i64> {
 /// Every relation has one: the frontend refuses a database whose relations
 /// predate the catalog, so None means the schema and the catalog are out of
 /// step, and the caller serves 0 rather than inventing an oid.
-fn stored_relation_oid(schema: &Schema, namespace: NamespaceId, name: &str) -> Option<i64> {
+pub(crate) fn stored_relation_oid(
+    schema: &Schema,
+    namespace: NamespaceId,
+    name: &str,
+) -> Option<i64> {
     Some(
         crate::classes::class_catalog(schema)?
             .get_by_name(namespace, name)?
@@ -1245,6 +1260,9 @@ pub(crate) fn regclass_oid(
     schema: Option<&str>,
     name: &str,
 ) -> Result<i64> {
+    if let Some(schema) = schema {
+        check_schema_usage(conn, schema)?;
+    }
     if schema.is_none_or(|schema| schema == "pg_catalog") {
         let listed = conn.with_schema(MAIN_DB_ID, |schema| {
             crate::classes::class_catalog(schema)?
@@ -1414,22 +1432,20 @@ pub(crate) fn builtin_catalog_columns(
     schema: &Schema,
     name: &str,
 ) -> Vec<turso_core::schema::Column> {
+    // A catalog with a stored table has the columns of its overlay, which
+    // a statement reads. The stored table declares another type for some.
+    if let Some(columns) = crate::catalog_table::overlay_columns(name) {
+        return columns;
+    }
     let table = schema.get_table(NamespaceId::ROOT, name);
     let fallback;
     let columns = if let Some(table) = table.as_ref() {
         table.columns()
     } else {
-        // Stored catalogs do not exist when bootstrap statements are built.
-        let sql = match name {
-            PgDescription::NAME => PgDescription::CREATE_SQL,
-            PgEnum::NAME => PgEnum::CREATE_SQL,
-            PgInitPrivs::NAME => PgInitPrivs::CREATE_SQL,
-            PgNamespace::NAME => PgNamespace::CREATE_SQL,
-            "pg_class" => PgClassTable::SCHEMA,
-            _ => panic!("a registered catalog has a schema: {name}"),
-        };
+        // pg_class is not registered when bootstrap statements are built.
+        assert_eq!(name, "pg_class", "a registered catalog has a schema");
         fallback = PostgresDialect::default()
-            .parse_table_sql(sql, 0)
+            .parse_table_sql(PgClassTable::SCHEMA, 0)
             .expect("catalog DDL is valid");
         fallback.columns()
     };
@@ -1437,17 +1453,6 @@ pub(crate) fn builtin_catalog_columns(
         .iter()
         .filter(|column| !column.hidden())
         .cloned()
-        .map(|mut column| {
-            let declared = column
-                .name
-                .as_deref()
-                .and_then(|c| crate::catalog_table::declared_column_type(name, c));
-            if let Some(ty) = declared {
-                column.ty_str = ty.to_string();
-                column.written_ty_str = None;
-            }
-            column
-        })
         .collect()
 }
 
@@ -1514,7 +1519,7 @@ fn schema_names(conn: &Connection) -> impl Iterator<Item = (i64, String)> {
     // so the built-in schemas have it already.
     let mut stored: Vec<_> = schema
         .namespaces()
-        .filter(|(id, _)| *id != crate::namespaces::PUBLIC_NAMESPACE)
+        .filter(|(id, _)| *id != crate::namespace::PUBLIC_NAMESPACE)
         .map(|(id, name)| (name.to_string(), id))
         .collect();
     stored.sort();
@@ -1532,15 +1537,15 @@ fn builtin_schema_names(schema: &Schema) -> impl Iterator<Item = (i64, String)> 
     // The namespace 2200 has no name after DROP SCHEMA public, also when a
     // statement created another schema with that name.
     let has_public = schema
-        .namespace_name(crate::namespaces::PUBLIC_NAMESPACE)
+        .namespace_name(crate::namespace::PUBLIC_NAMESPACE)
         .is_some();
     turso_pg_catalog::PG_NAMESPACE
         .iter()
         .map(|schema| (i64::from(schema.oid), schema.nspname.to_string()))
-        .filter(move |(oid, _)| has_public || *oid != crate::namespaces::PUBLIC_NAMESPACE_OID)
+        .filter(move |(oid, _)| has_public || *oid != crate::namespace::PUBLIC_NAMESPACE_OID)
 }
 
-const BUILTIN_SCHEMA_NAMES: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
+pub(crate) const BUILTIN_SCHEMA_NAMES: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
 
 /// The built-in schemas that hold no relations of users, with their OIDs in
 /// `PG_NAMESPACE`.
@@ -3813,43 +3818,68 @@ impl SnapshotRows for PgAttrdefTable {
     const ESTIMATED_ROWS: u32 = 50;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        let mut rows = Vec::new();
-
-        // OID counter for pg_attrdef rows — start after constraint OIDs
-        // Use a high base to avoid collisions
-        let mut attrdef_oid: i64 = 50000;
-
-        for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
-            let btree = match table.as_ref() {
-                Table::BTree(bt) => bt,
-                _ => continue,
-            };
-
-            for (col_idx, col) in btree.columns().iter().enumerate() {
-                if col.identity.is_some() {
-                    continue;
-                }
-                let default = match (&col.default, col.generated_type()) {
-                    (Some(default_expr), _) => default_expr.as_ref().clone(),
-                    (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
-                    (None, _) => continue,
-                };
+        attrdef_entries(conn)
+            .into_iter()
+            .map(|entry| {
+                let btree = entry.table.as_ref();
                 // A default with a form the printer does not know is shown
                 // as the engine's SQL.
-                let adbin = crate::deparse::default_text(conn, &default, btree, &col.ty_str)
-                    .unwrap_or_else(|| render_expr(conn, &default));
-                rows.push(vec![
-                    Value::from_i64(attrdef_oid),        // oid
-                    Value::from_i64(table_oid),          // adrelid
-                    Value::from_i64(col_idx as i64 + 1), // adnum (1-based)
-                    Value::build_text(adbin),            // adbin
-                ]);
-                attrdef_oid += 1;
-            }
-        }
-        rows
+                let adbin =
+                    crate::deparse::default_text(conn, &entry.default, btree, &entry.declared_type)
+                        .unwrap_or_else(|| render_expr(conn, &entry.default));
+                vec![
+                    Value::from_i64(entry.oid),
+                    Value::from_i64(entry.table_oid),
+                    Value::from_i64(entry.column_number),
+                    Value::build_text(adbin),
+                ]
+            })
+            .collect()
     }
+}
+
+/// A column default or generation expression, with the oid that its
+/// pg_attrdef row has.
+struct AttrdefEntry {
+    oid: i64,
+    table_oid: i64,
+    column_number: i64,
+    default: ast::Expr,
+    table: Arc<BTreeTable>,
+    declared_type: String,
+}
+
+/// The entries of pg_attrdef, in the order of their oids. The oids count up
+/// from a base above the constraint oids.
+fn attrdef_entries(conn: &Connection) -> Vec<AttrdefEntry> {
+    let schema = conn.current_schema();
+    let mut entries = Vec::new();
+    let mut oid: i64 = 50000;
+    for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
+        let Table::BTree(btree) = table.as_ref() else {
+            continue;
+        };
+        for (position, column) in btree.columns().iter().enumerate() {
+            if column.identity.is_some() {
+                continue;
+            }
+            let default = match (&column.default, column.generated_type()) {
+                (Some(default), _) => default.as_ref().clone(),
+                (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
+                (None, _) => continue,
+            };
+            entries.push(AttrdefEntry {
+                oid,
+                table_oid,
+                column_number: position as i64 + 1,
+                default,
+                table: Arc::clone(btree),
+                declared_type: column.ty_str.clone(),
+            });
+            oid += 1;
+        }
+    }
+    entries
 }
 
 #[derive(Debug)]
@@ -3946,24 +3976,7 @@ impl SnapshotRows for PgSequencesTable {
                     continue;
                 };
                 let seq_name = seq.name.clone();
-                // currval is per-connection; expose this connection's last
-                // value via the connection currval map, falling back to start.
-                let last_val = conn
-                    .get_sequence_currval(MAIN_DB_ID, &mangle_name(namespace, &seq_name))
-                    .unwrap_or(seq.start_value);
                 let owner_name = relation_owner_name(conn, &schema, namespace, &seq_name);
-                let may_read = conn.may_read_sequence(
-                    NamespaceRef {
-                        database_id: MAIN_DB_ID,
-                        id: namespace,
-                    },
-                    &seq_name,
-                );
-                let last_value = if may_read {
-                    Value::from_i64(last_val)
-                } else {
-                    Value::Null
-                };
                 rows.push(vec![
                     Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
                     Value::build_text(seq_name),           // sequencename
@@ -3975,11 +3988,45 @@ impl SnapshotRows for PgSequencesTable {
                     Value::from_i64(seq.increment_by),     // increment_by
                     Value::from_i64(i64::from(seq.cycle)), // cycle
                     Value::from_i64(1), // cache_size (PG default; Turso doesn't cache)
-                    last_value,
+                    Value::Null,        // last_value, read by `row_queries`
                 ]);
             }
         }
         rows
+    }
+
+    fn row_queries(conn: &Connection, rows: &[Vec<Value>]) -> Vec<Option<RowQuery>> {
+        const LAST_VALUE: usize = 10;
+        rows.iter()
+            .map(|row| {
+                let (Value::Text(schema), Value::Text(sequence)) = (&row[0], &row[1]) else {
+                    return None;
+                };
+                let namespace = conn.qualifier(schema.as_str())?.target.id;
+                let readable = conn.may_read_sequence(
+                    NamespaceRef {
+                        database_id: MAIN_DB_ID,
+                        id: namespace,
+                    },
+                    sequence.as_str(),
+                );
+                readable.then(|| RowQuery {
+                    column: LAST_VALUE,
+                    sql: format!(
+                        "SELECT last_value, is_called FROM {}.{}",
+                        quote_identifier(schema.as_str()),
+                        quote_identifier(sequence.as_str())
+                    ),
+                    value: |row| {
+                        Ok(if row.get::<i64>(1)? != 0 {
+                            Value::from_i64(row.get::<i64>(0)?)
+                        } else {
+                            Value::Null
+                        })
+                    },
+                })
+            })
+            .collect()
     }
 }
 
@@ -4494,12 +4541,6 @@ struct IndexRow {
     column_numbers: Option<String>,
 }
 
-struct ColumnDefaultRow {
-    oid: i64,
-    table_oid: i64,
-    column_number: i64,
-}
-
 #[derive(Debug)]
 struct PgDependTable;
 
@@ -4612,18 +4653,20 @@ impl SnapshotRows for PgDependTable {
             }
         }
 
-        let default_rows = PgAttrdefTable::load_rows(conn);
-        let defaults = default_rows
-            .iter()
-            .map(Vec::as_slice)
-            .map(ColumnDefaultRow::from_row);
-        // Default expressions automatically depend on the column that owns them.
-        for default in defaults {
+        for default in attrdef_entries(conn) {
+            // Default expressions automatically depend on the column that owns them.
             rows.push(dependency_row(
                 ObjectAddress::whole::<PgAttrdefTable>(default.oid),
                 ObjectAddress::column(default.table_oid, default.column_number),
                 DependencyKind::Auto,
             ));
+            for relation_oid in crate::deparse::relations_referenced(conn, &default.default) {
+                rows.push(dependency_row(
+                    ObjectAddress::whole::<PgAttrdefTable>(default.oid),
+                    ObjectAddress::whole::<PgClassTable>(relation_oid),
+                    DependencyKind::Normal,
+                ));
+            }
         }
 
         // A sequence owned by a column depends on it: internally for identity columns, automatically otherwise.
@@ -4991,27 +5034,6 @@ impl IndexRow {
     }
 }
 
-impl ColumnDefaultRow {
-    // Zero-based positions in PgAttrdefTable's SQL column order.
-    const OID_COLUMN: usize = 0;
-    const TABLE_OID_COLUMN: usize = 1;
-    const COLUMN_NUMBER_COLUMN: usize = 2;
-
-    fn from_row(row: &[Value]) -> Self {
-        Self {
-            oid: row[Self::OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            table_oid: row[Self::TABLE_OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            column_number: row[Self::COLUMN_NUMBER_COLUMN]
-                .as_int()
-                .expect("catalog column numbers are integers"),
-        }
-    }
-}
-
 fn catalog_vector_text(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
@@ -5037,6 +5059,24 @@ trait SnapshotRows: Debug + Send + Sync + 'static {
     const ESTIMATED_ROWS: u32;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>>;
+
+    /// For each of `rows`, the statement that gives a value which the rows
+    /// cannot hold, or none. The cursor runs the statements without
+    /// blocking, so that a statement may wait for I/O.
+    fn row_queries(_conn: &Connection, _rows: &[Vec<Value>]) -> Vec<Option<RowQuery>> {
+        Vec::new()
+    }
+}
+
+/// The function of a snapshot catalog table that gives the statements of its rows.
+type RowQueries = fn(&Connection, &[Vec<Value>]) -> Vec<Option<RowQuery>>;
+
+/// A statement that gives the value of one column of a row of a snapshot
+/// catalog table, from the first row that it returns.
+struct RowQuery {
+    column: usize,
+    sql: String,
+    value: fn(&turso_core::Row) -> turso_core::Result<Value>,
 }
 
 /// A catalog whose rows are made in memory on each read. The rows hold the
@@ -5090,10 +5130,15 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
         Ok(SnapshotCursor {
             conn,
             load_rows: T::load_rows,
+            row_queries: T::row_queries,
             table_oid: T::TABLE_OID,
             char_columns: self.char_columns.clone(),
             rows: Vec::new(),
             current_row: 0,
+            queries: Vec::new(),
+            next_query: 0,
+            statement: None,
+            found: None,
         })
     }
 
@@ -5124,10 +5169,15 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
 struct SnapshotCursor {
     conn: Arc<Connection>,
     load_rows: fn(&Connection) -> Vec<Vec<Value>>,
+    row_queries: RowQueries,
     table_oid: Option<i64>,
     char_columns: Vec<usize>,
     rows: Vec<Vec<Value>>,
     current_row: usize,
+    queries: Vec<Option<RowQuery>>,
+    next_query: usize,
+    statement: Option<turso_core::Statement>,
+    found: Option<Value>,
 }
 
 impl VirtualTableCursor for SnapshotCursor {
@@ -5160,16 +5210,46 @@ impl VirtualTableCursor for SnapshotCursor {
         _idx_str: Option<&str>,
         _idx_num: i32,
     ) -> turso_core::types::IOResultOr<bool> {
-        self.current_row = 0;
-        self.rows = (self.load_rows)(&self.conn);
-        for row in &mut self.rows {
-            for &column in &self.char_columns {
-                if let Some(Value::Text(text)) = row.get(column) {
-                    row[column] =
-                        Value::from_i64(i64::from(crate::pg_type::char_input(text.as_str())));
+        if self.next_query == 0 && self.statement.is_none() {
+            self.current_row = 0;
+            self.rows = (self.load_rows)(&self.conn);
+            self.queries = (self.row_queries)(&self.conn, &self.rows);
+            for row in &mut self.rows {
+                for &column in &self.char_columns {
+                    if let Some(Value::Text(text)) = row.get(column) {
+                        row[column] =
+                            Value::from_i64(i64::from(crate::pg_type::char_input(text.as_str())));
+                    }
                 }
             }
         }
+        while self.next_query < self.queries.len() {
+            let Some(query) = &self.queries[self.next_query] else {
+                self.next_query += 1;
+                continue;
+            };
+            if self.statement.is_none() {
+                self.statement = Some(self.conn.prepare_internal(&query.sql)?);
+                self.found = None;
+            }
+            let statement = self.statement.as_mut().expect("the statement is prepared");
+            let found = &mut self.found;
+            let result = statement.run_with_row_callback_nonblock(|row| {
+                if found.is_none() {
+                    *found = Some((query.value)(row)?);
+                }
+                Ok(())
+            })?;
+            if let IOResult::IO(completions) = result {
+                return Ok(IOResult::IO(completions));
+            }
+            if let Some(value) = self.found.take() {
+                self.rows[self.next_query][query.column] = value;
+            }
+            self.statement = None;
+            self.next_query += 1;
+        }
+        self.next_query = 0;
         Ok(IOResult::Done(!self.rows.is_empty()))
     }
 }

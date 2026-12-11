@@ -2101,6 +2101,7 @@ pub fn insn_to_row(
                 db,
                 path_kind_reg,
                 saved_outer_reg,
+                ..
             } => (
                 "SequenceBeginInnerTx",
                 *db as i64,
@@ -2117,6 +2118,7 @@ pub fn insn_to_row(
                 path_kind_reg,
                 saved_outer_reg,
                 status_reg,
+                ..
             } => (
                 "SequenceCommitInnerTx",
                 *db as i64,

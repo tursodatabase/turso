@@ -850,6 +850,7 @@ expect {
 }
 
 @setup auth_functions
+@compat-gap "syntax:create-view"
 test auth-uid-in-a-view {
     CREATE TABLE todos (user_id uuid, task text);
     INSERT INTO todos VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', 'mine'), ('11111111-1111-1111-1111-111111111111', 'theirs');
@@ -861,6 +862,8 @@ expect {
     11111111-1111-1111-1111-111111111111
     theirs
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup auth_functions
 test auth-uid-finds-the-user-in-a-table-of-the-auth-schema {

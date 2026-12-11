@@ -3,9 +3,9 @@
 //! PostgreSQL, the checks and the actions of a foreign key read and change
 //! the other table without the privileges and the policies of the role.
 //!
-//! In PostgreSQL, alice also needs `GRANT USAGE ON SCHEMA auth TO alice` for
-//! each statement of hers that names a table of `auth`. tursopg has no
-//! schema privileges and refuses that GRANT, so the tests do not run it.
+//! As in PostgreSQL, alice needs `GRANT USAGE ON SCHEMA auth TO alice` for
+//! each statement of hers that names a table of `auth`. The checks and the
+//! actions of a foreign key need no USAGE on the schema of the other table.
 
 use super::{connect_to_users_and_profiles, connect_with_foreign_keys, rows};
 use crate::common::TempDatabase;
@@ -133,6 +133,7 @@ fn row_security_on_the_parent_does_not_hide_its_rows_from_the_check(db: TempData
     conn.execute(
         "ALTER TABLE auth.users ENABLE ROW LEVEL SECURITY;
          CREATE ROLE alice;
+         GRANT USAGE ON SCHEMA auth TO alice;
          GRANT SELECT ON auth.users TO alice;
          GRANT INSERT ON profiles TO alice;
          SET ROLE alice;",
@@ -160,6 +161,7 @@ fn row_security_on_the_child_does_not_hide_its_rows_from_the_check(db: TempDatab
     conn.execute(
         "ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
          CREATE ROLE alice;
+         GRANT USAGE ON SCHEMA auth TO alice;
          GRANT SELECT, DELETE ON auth.users TO alice;
          GRANT SELECT ON profiles TO alice;
          SET ROLE alice;",
@@ -199,6 +201,7 @@ fn cascade_deletes_rows_of_another_schema_that_row_security_hides(db: TempDataba
          INSERT INTO profiles VALUES (10, 1);
          ALTER TABLE profiles ENABLE ROW LEVEL SECURITY;
          CREATE ROLE alice;
+         GRANT USAGE ON SCHEMA auth TO alice;
          GRANT SELECT, DELETE ON auth.users TO alice;
          GRANT SELECT ON profiles TO alice;
          SET ROLE alice;",

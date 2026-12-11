@@ -1301,6 +1301,7 @@ expect {
 }
 
 @setup array_items
+@compat-gap "syntax:create-view"
 test array-subquery-view-survives-column-rename {
     CREATE VIEW array_view AS SELECT ARRAY(SELECT v FROM array_items ORDER BY v NULLS LAST) AS vals;
     ALTER TABLE array_items RENAME COLUMN v TO number;
@@ -1309,6 +1310,8 @@ test array-subquery-view-survives-column-rename {
 expect {
     {2,9,9,17,NULL}
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup array_items
 test array-subquery-as-a-group-key {
@@ -2312,14 +2315,6 @@ expect error {
 
 test recursive-cte-limit-is-not-implemented-when-a-derived-table-has-its-name {
     WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) SELECT n FROM (SELECT 5) AS r(n);
-}
-@sqlstate 0A000
-expect error {
-    LIMIT in a recursive query is not implemented
-}
-
-test create-view-with-recursive-cte-limit-is-not-implemented {
-    CREATE VIEW recursive_cte_limit_view AS WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 5 LIMIT 2) SELECT n FROM r;
 }
 @sqlstate 0A000
 expect error {

@@ -1144,6 +1144,8 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             // PostgreSQL resolves such an expression to text too.
             _ => engine(EngineType::Text),
         },
+        // PostgreSQL resolves a CASE, coalesce or nullif of only NULLs to text.
+        ExprType::Null => engine(EngineType::Text),
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
         ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
             OperandType::Enum(ast::Type {

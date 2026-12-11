@@ -76,8 +76,8 @@ use crate::{
         insn::{IdxInsertFlags, Insn, SavepointOp},
     },
     CaptureDataChangesInfo, CdcVersion, CheckpointMode, Clock, Completion, ConnectOpts, Connection,
-    Database, DatabaseStorage, Double, IOExt, MonotonicInstant, MvCursor, OpenFlags, QueryMode,
-    Statement, TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
+    Database, DatabaseStorage, Double, IOExt, MvCursor, OpenFlags, QueryMode, Statement,
+    TransactionState, ValueRef, WalAutoActions, WallClockInstant, MAIN_DB_ID,
 };
 use crate::{
     error::{
@@ -1312,6 +1312,21 @@ pub fn op_open_read(
 
     invalidate_deferred_seeks_for_cursor(state, *cursor_id);
 
+    // A subquery that runs once for each row of the outer query opens its
+    // cursors again each time. As op_open_write does, the cursor that is
+    // still open on the same b-tree is used again. It forgets its position,
+    // as OP_ReopenIdx of SQLite does with sqlite3BtreeClearCursor, so that it
+    // gives no row until the next Rewind, Last or seek, as a new cursor.
+    if open_read_can_reuse_cursor(program, state, *cursor_id, *root_page, *db) {
+        match state.cursors[*cursor_id].as_mut() {
+            Some(Cursor::BTree(cursor, ..)) => cursor.clear_position(),
+            Some(Cursor::Dyn(cursor, ..)) => cursor.clear_position(),
+            _ => unreachable!("only a b-tree cursor is used again"),
+        }
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
+
     let pager = pager_for_db(connection, pager, *db)?;
     let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
@@ -1494,6 +1509,29 @@ pub fn op_open_read(
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Whether the cursor in slot `cursor_id` is a b-tree cursor that is still
+/// open on `root_page` of database `db`, so that an OpenRead of this b-tree
+/// can use it again. The schema table is not reused: a new cursor on it reads
+/// whether the database is initialized, and a statement can initialize it.
+fn open_read_can_reuse_cursor(
+    program: &Program,
+    state: &ProgramState,
+    cursor_id: crate::vdbe::CursorID,
+    root_page: i64,
+    db: usize,
+) -> bool {
+    if root_page == 1 || state.cursor_databases[cursor_id] != Some(db) {
+        return false;
+    }
+    if !matches!(
+        program.cursor_ref[cursor_id].1,
+        CursorType::BTreeTable(_) | CursorType::BTreeIndex(_)
+    ) {
+        return false;
+    }
+    is_btree_cursor_on_root_page(state.cursors[cursor_id].as_ref(), root_page)
 }
 
 pub fn op_vopen(
@@ -11816,11 +11854,8 @@ impl<'a> StatementClock<'a> {
     }
 }
 
+#[turso_macros::delegate(to = *self.io)]
 impl Clock for StatementClock<'_> {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.io.current_time_monotonic()
-    }
-
     fn current_time_wall_clock(&self) -> WallClockInstant {
         let now = self
             .now
@@ -13686,7 +13721,7 @@ pub fn op_open_write(
     state: &mut ProgramState,
     insn: &Insn,
     connection: &Arc<Connection>,
-    _pager: &Arc<Pager>,
+    pager: &Arc<Pager>,
 ) -> InsnResult {
     load_insn!(
         OpenWrite {
@@ -13700,8 +13735,10 @@ pub fn op_open_write(
     if connection.is_readonly(*db) {
         return Err(LimboError::ReadOnly.into());
     }
-    let pager = connection.get_pager_from_database_index(db)?;
-    let mv_store = connection.mv_store_for_db(*db);
+    // A multi-row INSERT runs OpenWrite on its indexes for each row, so the
+    // main database takes the fast paths that op_open_read also uses.
+    let pager = pager_for_db(connection, pager, *db)?;
+    let mv_store = mv_store_for_db(connection, state, *db);
     state.cursor_databases[*cursor_id] = Some(*db);
 
     if let (_, CursorType::IndexMethod(module)) = &program.cursor_ref[*cursor_id] {
@@ -13763,11 +13800,8 @@ pub fn op_open_write(
     };
 
     // Reuse the existing cursor if the root_page matches (same table/index)
-    let can_reuse_cursor = match cursors.get(*cursor_id) {
-        Some(Some(Cursor::BTree(btree_cursor, ..))) => btree_cursor.root_page() == root_page,
-        Some(Some(Cursor::Dyn(btree_cursor, ..))) => btree_cursor.root_page() == root_page,
-        _ => false,
-    };
+    let can_reuse_cursor =
+        is_btree_cursor_on_root_page(cursors.get(*cursor_id).and_then(Option::as_ref), root_page);
 
     if !can_reuse_cursor {
         let cursor_work = state.cursor_work.clone();
@@ -13867,6 +13901,17 @@ pub fn op_open_write(
     }
     state.pc += 1;
     Ok(InsnFunctionStepResult::Step)
+}
+
+/// Whether `cursor` is a b-tree cursor on `root_page`: a [Cursor::BTree], or a cursor behind a
+/// trait object such as the MVCC cursor. An OpenRead or an OpenWrite of this b-tree can use the
+/// cursor again.
+fn is_btree_cursor_on_root_page(cursor: Option<&Cursor>, root_page: i64) -> bool {
+    match cursor {
+        Some(Cursor::BTree(cursor, ..)) => cursor.root_page() == root_page,
+        Some(Cursor::Dyn(cursor, ..)) => cursor.root_page() == root_page,
+        _ => false,
+    }
 }
 
 pub fn op_copy(
@@ -14859,12 +14904,13 @@ pub fn op_sequence_begin_inner_tx(
             db,
             path_kind_reg,
             saved_outer_reg,
+            read_only,
         },
         insn
     );
 
     let conn = connection.clone();
-    if conn.is_tx_read_only() {
+    if !read_only && conn.is_tx_read_only() {
         return Err(LimboError::ReadOnly.into());
     }
     let Some(mv_store) = conn.mv_store_for_db(*db) else {
@@ -14955,6 +15001,7 @@ pub fn op_sequence_commit_inner_tx(
             path_kind_reg,
             saved_outer_reg,
             status_reg,
+            read_only,
         },
         insn
     );
@@ -14993,6 +15040,21 @@ pub fn op_sequence_commit_inner_tx(
             .into());
         }
     };
+
+    if *read_only {
+        if let Some((inner_tx_id, _)) = conn.get_mv_tx_for_db(*db) {
+            if mv_store.is_tx_rollbackable(inner_tx_id) {
+                mv_store.rollback_tx(inner_tx_id, pager.clone(), &conn, *db);
+            }
+        }
+        state.sequence_inner_tx_pending = None;
+        conn.set_mv_tx_for_db(*db, saved_outer);
+        state
+            .registers
+            .set_value(*status_reg, Value::from_i64(SEQ_COMMIT_STATUS_OK));
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
 
     // First entry for this opcode invocation: build the
     // CommitStateMachine. On subsequent re-entries (after a yielded

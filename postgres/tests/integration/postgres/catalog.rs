@@ -486,6 +486,7 @@ fn a_schema_a_role_and_a_table_are_present_after_open() {
             conn.execute("CREATE TABLE app.docs (id int PRIMARY KEY)")
                 .unwrap();
             conn.execute("ALTER TABLE app.docs OWNER TO alice").unwrap();
+            conn.execute("GRANT USAGE ON SCHEMA app TO alice").unwrap();
             if matches!(stored_as, StoredAs::MvccCheckpointed) {
                 conn.inner()
                     .execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -618,4 +619,27 @@ fn index_stored_without_a_null_order_keeps_sqlite_null_order_after_reopen() {
             vec![Value::Null],
         ]
     );
+}
+
+/// The engine accepts the SQL that the generator writes for the stored table
+/// of every catalog: each column type is one that the engine knows, and an
+/// array column is one that a STRICT table can have. The tables are created
+/// under other names, because a catalog that has no stored table yet has a
+/// virtual table with its name.
+#[test]
+fn the_engine_creates_the_stored_table_of_every_catalog() {
+    let db = TempDatabase::builder().build();
+    let conn = db.connect_postgres();
+    for catalog in &turso_pg_catalog::BUILTIN_CATALOGS {
+        let create_table = format!("CREATE TABLE {}(", catalog.name);
+        let columns = catalog
+            .create_sql
+            .strip_prefix(&create_table)
+            .unwrap_or_else(|| panic!("the SQL of {} creates it", catalog.name));
+        let sql = format!("CREATE TABLE stored_{}({columns}", catalog.name);
+        conn.inner()
+            .prepare_engine_schema_statement(&sql)
+            .and_then(|mut statement| statement.run_ignore_rows())
+            .unwrap_or_else(|error| panic!("{}: {error}", catalog.name));
+    }
 }

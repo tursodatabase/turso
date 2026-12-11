@@ -298,7 +298,7 @@ pub(super) fn array_type_of_name(name: &str) -> Option<CastType> {
 pub(super) type ElementModifier = (i64, bool);
 
 /// `array` cast element by element, as `ArrayCoerceExpr` does.
-pub(super) fn convert_array(
+pub(crate) fn convert_array(
     connection: &Arc<Connection>,
     array: &Value,
     source: CastType,

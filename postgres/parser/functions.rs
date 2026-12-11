@@ -278,7 +278,6 @@ static PG_FUNCS: phf::Map<&'static str, PgFunc> = phf_map! {
     "substr" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "substring" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "timeofday" => PgFunc { immutability: Immutability::Never, set_returning: false, aggregate: false },
-    "to_char" => PgFunc { immutability: Immutability::Never, set_returning: false, aggregate: false },
     "to_date" => PgFunc { immutability: Immutability::Never, set_returning: false, aggregate: false },
     "to_hex" => PgFunc { immutability: Immutability::Always, set_returning: false, aggregate: false },
     "to_number" => PgFunc { immutability: Immutability::Never, set_returning: false, aggregate: false },

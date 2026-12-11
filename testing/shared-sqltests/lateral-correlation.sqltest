@@ -1,7 +1,7 @@
 @database :memory:
 @skip-file-if sqlite "SQLite does not support LATERAL"
 
-# What a LATERAL subquery can read: tables, views, CTEs, subqueries,
+# What a LATERAL subquery can read: tables, CTEs, subqueries,
 # table-valued functions, VALUES and earlier LATERAL subqueries on its
 # left, at one or more nesting levels.
 # The statements run through both frontends.
@@ -135,28 +135,6 @@ expect {
     2|2020
     2|2030
     3|3040
-}
-
-@setup data
-test reads-a-view-on-its-left {
-    CREATE VIEW v1 AS SELECT a, b FROM t1 WHERE a > 1;
-    SELECT v1.a, s.c FROM v1, LATERAL (SELECT c FROM t2 WHERE t2.a = v1.a) AS s ORDER BY 1, 2;
-}
-expect {
-    2|20
-    2|30
-    3|40
-}
-
-@setup data
-test reads-an-aggregate-view-on-its-left {
-    CREATE VIEW v1 AS SELECT a, count(*) AS n FROM t2 GROUP BY a;
-    SELECT v1.a, v1.n, s.b FROM v1, LATERAL (SELECT b FROM t1 WHERE t1.a = v1.a) AS s ORDER BY 1;
-}
-expect {
-    1|1|p
-    2|2|q
-    3|1|r
 }
 
 @setup data

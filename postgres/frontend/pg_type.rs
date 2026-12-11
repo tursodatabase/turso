@@ -11,6 +11,7 @@ mod bytea_functions;
 mod datetime;
 mod float;
 mod float_operators;
+mod format_parser;
 mod integer;
 mod integer_casts;
 mod integer_comparisons;
@@ -21,11 +22,13 @@ mod macaddr;
 mod name;
 mod network;
 mod network_functions;
+mod number_format;
 mod numeric;
 mod numeric_operators;
 mod oid;
 mod oid_alias;
 mod operator_function;
+mod ordinal;
 mod pseudo;
 mod regclass;
 mod regtype;
@@ -62,6 +65,7 @@ pub(crate) use macaddr::mac_address_text;
 pub(crate) use name::name_input;
 pub(crate) use network::{inet_to_cidr, network_text};
 pub(crate) use network_functions::register_network_functions;
+pub(crate) use number_format::register_number_format_functions;
 pub(crate) use numeric::numeric_modifier_coercion;
 pub use numeric::NumericType;
 pub(crate) use numeric_operators::{
@@ -380,6 +384,16 @@ pub(crate) fn register_builtin_types(builder: SchemaBuilder) -> Result<SchemaBui
 /// yet.
 pub fn type_input(oid: i64) -> Option<TextInput> {
     built_in_type(oid)?.support.input()
+}
+
+/// The INPUT of the built-in type that a column declared as `declared_type`
+/// has, when the type does not store its values as text. None for a type
+/// that stores text, such as `name`, and for a name of no built-in type.
+pub(crate) fn input_of_type_that_stores_no_text(declared_type: &str) -> Option<TextInput> {
+    let ty = built_in_type(crate::catalog::pg_type_oid(declared_type)?)?;
+    (!ty.support.base().eq_ignore_ascii_case("text"))
+        .then(|| ty.support.input())
+        .flatten()
 }
 
 // FIXME(pg-catalog): `lookup_type_name` is the one place that says what a type name written as text is. The names written in a statement do not come here yet: the translator of turso_pg_parser maps them by its own lists (`map_pg_type`, `cast_target_type`, and `BASE_TYPES`, `PSEUDO_TYPES` and `POLYMORPHIC_TYPES` in create_function.rs) and passes a name it does not know on. A cast is the exception: the translator asks `resolve_user_type` what the name of its type means, which refuses `1::nosuchtype`. `pg_type_oid` of catalog.rs is not a lookup of a written name: it reads the type of a stored column, and knows names of SQLite such as `tinyint`. When casts, column types and function signatures resolve their type names here, those lists go away.

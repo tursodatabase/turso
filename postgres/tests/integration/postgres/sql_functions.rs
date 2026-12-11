@@ -93,19 +93,17 @@ fn functions_are_stored_in_the_database_file() {
          AS $$ SELECT name || '''#''' || id::text $$",
     )
     .unwrap();
-    conn.execute("CREATE VIEW labels AS SELECT app.label(id, 'row') AS label FROM t")
-        .unwrap();
     conn.execute("INSERT INTO t VALUES (7)").unwrap();
     let oid = query(&conn, "SELECT oid FROM pg_proc WHERE proname = 'label'");
     // The schema, the table and the index of its primary key took the first
-    // three oids, and the view the one after the function's.
+    // three oids.
     assert_eq!(oid, [[Value::from_i64(16387)]]);
     drop(conn);
 
     let db = db.reopen();
     let conn = db.connect_postgres();
     assert_eq!(
-        query(&conn, "SELECT label FROM labels"),
+        query(&conn, "SELECT app.label(id, 'row') AS label FROM t"),
         [[Value::build_text("row'#'7")]]
     );
     assert_eq!(
@@ -116,7 +114,7 @@ fn functions_are_stored_in_the_database_file() {
     conn.execute("CREATE TABLE u (id int)").unwrap();
     assert_eq!(
         query(&conn, "SELECT oid FROM pg_class WHERE relname = 'u'"),
-        [[Value::from_i64(16389)]]
+        [[Value::from_i64(16388)]]
     );
 }
 
@@ -400,13 +398,11 @@ fn drop_function_names_each_object_that_calls_the_function() {
         "CREATE FUNCTION dep(a int) RETURNS int LANGUAGE sql AS 'SELECT a + 1'",
         "CREATE FUNCTION other() RETURNS int LANGUAGE sql AS 'SELECT 1'",
         "CREATE TABLE d (v int DEFAULT dep(1), w int CHECK (dep(w) > 0), x int DEFAULT other())",
-        "CREATE VIEW dv AS SELECT dep(v) FROM d",
     ] {
         conn.execute(sql).unwrap();
     }
     let of_dep = "the default of column v in table d depends on function dep(integer)\n\
-                  a CHECK constraint in table d depends on function dep(integer)\n\
-                  view dv depends on function dep(integer)";
+                  a CHECK constraint in table d depends on function dep(integer)";
     let error = conn.execute("DROP FUNCTION dep(int)").unwrap_err();
     assert_eq!(error.sqlstate.to_string(), "2BP01");
     assert_eq!(error.detail.as_deref(), Some(of_dep));

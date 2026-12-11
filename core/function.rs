@@ -1127,6 +1127,13 @@ pub enum ScalarFunc {
     // Sequence functions
     NextVal,
     CurrVal,
+    /// currval of a name that the statement computes when it runs. The
+    /// translator makes it from a call of currval whose argument is not a
+    /// string literal. PostgreSQL looks such a name up when the statement
+    /// runs, as the current role, so the lookup needs USAGE on the namespace
+    /// that the name gives. A string literal is looked up when the statement
+    /// is analyzed.
+    CurrValOfComputedName,
     SetVal,
 }
 
@@ -1239,7 +1246,10 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::UnionValueFunc
             | ScalarFunc::UnionTagFunc
             | ScalarFunc::UnionExtractFunc => true,
-            ScalarFunc::NextVal | ScalarFunc::CurrVal | ScalarFunc::SetVal => false,
+            ScalarFunc::NextVal
+            | ScalarFunc::CurrVal
+            | ScalarFunc::CurrValOfComputedName
+            | ScalarFunc::SetVal => false,
         }
     }
 }
@@ -1302,6 +1312,7 @@ impl ScalarFunc {
             | Self::ArrayPosition
             | Self::NextVal
             | Self::CurrVal
+            | Self::CurrValOfComputedName
             | Self::SetVal => ResultType::Declared(ReturnType::Integer),
             Self::Glob
             | Self::Like
@@ -1477,6 +1488,7 @@ impl ScalarFunc {
             | Self::UnionExtractFunc
             | Self::NextVal
             | Self::CurrVal
+            | Self::CurrValOfComputedName
             | Self::SetVal => false,
             #[cfg(feature = "fs")]
             #[cfg(not(target_family = "wasm"))]
@@ -1611,7 +1623,7 @@ impl Display for ScalarFunc {
             Self::UnionTagFunc => "union_tag",
             Self::UnionExtractFunc => "union_extract",
             Self::NextVal => "nextval",
-            Self::CurrVal => "currval",
+            Self::CurrVal | Self::CurrValOfComputedName => "currval",
             Self::SetVal => "setval",
         };
         write!(f, "{str}")
@@ -1780,7 +1792,7 @@ impl ScalarFunc {
             Self::UnionTagFunc => &[1],      // union_tag(col)
             Self::UnionExtractFunc => &[2],  // union_extract(col, 'tag')
             // Sequence functions
-            Self::NextVal | Self::CurrVal => &[1],
+            Self::NextVal | Self::CurrVal | Self::CurrValOfComputedName => &[1],
             Self::SetVal => &[2, 3],
         }
     }

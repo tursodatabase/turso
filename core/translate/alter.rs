@@ -8,9 +8,8 @@ use crate::dialect::{
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ident::IdentRules;
 use crate::schema::RelationKind;
-use crate::security::permission::Object;
 use crate::sync::Arc;
-use crate::translate::{roles, row_security};
+use crate::translate::row_security;
 use crate::types::StrictType;
 use crate::{turso_assert, turso_assert_eq, turso_assert_ne, SymbolTable};
 
@@ -2019,24 +2018,7 @@ fn translate_add_constraint(
             dialect.checks().check_foreign_key_target(&|| {
                 schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
             })?;
-            // The check of the rows reads the parent table, so the role needs
-            // the REFERENCES privilege on it, as in PostgreSQL.
-            let parent = resolver.with_schema(database_id, |s| {
-                s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
-            });
-            if let Some(parent) = parent {
-                roles::check_privilege(
-                    resolver,
-                    connection,
-                    NamespaceRef {
-                        database_id,
-                        id: fk.parent_namespace,
-                    },
-                    parent.name.as_str(),
-                    ast::Privilege::References,
-                    || Object::Table(parent.name.as_str().to_string()),
-                )?;
-            }
+            schema::check_references_privilege(&fk, database_id, resolver, connection)?;
             // The check uses a copy of the table with only the new foreign key,
             // so that it finds the parent rows of that key only. The statement
             // checks the rows also when writes do not check foreign keys. A row

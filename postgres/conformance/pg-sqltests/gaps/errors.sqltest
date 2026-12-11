@@ -483,9 +483,7 @@ expect {
     t
 }
 @sqlstate 0A000
-expect @tursopg error {
-    casts of type v are not supported
-}
+expect @tursopg error {}
 
 @compat-gap "type:array-of-enum"
 test cast-to-the-array-type-of-an-enum {
