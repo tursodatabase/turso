@@ -1543,6 +1543,22 @@ expect {
     parent|u|1|1
 }
 
+test pg-dump-table-name-lookup {
+    CREATE TABLE t (id integer PRIMARY KEY);
+    CREATE TABLE t2 (id integer);
+    SELECT c.relname
+    FROM pg_catalog.pg_class c
+         LEFT JOIN pg_catalog.pg_namespace n
+         ON n.oid OPERATOR(pg_catalog.=) c.relnamespace
+    WHERE c.relkind OPERATOR(pg_catalog.=) ANY
+        (array['r', 'S', 'v', 'm', 'f', 'p'])
+      AND c.relname OPERATOR(pg_catalog.~) '^(t)$' COLLATE pg_catalog.default
+      AND pg_catalog.pg_table_is_visible(c.oid);
+}
+expect {
+    t
+}
+
 test pg-get-indexdef {
     CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT, price REAL);
     CREATE INDEX idx_items_name ON items(name);
