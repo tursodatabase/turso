@@ -152,7 +152,7 @@ pub fn plan_delete(
         }
         let reads_target_columns = delete_reads_target_columns(delete_plan_inner)?;
         let target = &delete_plan_inner.table_references.joined_tables()[0];
-        let lowercase_name = target.table.legacy_name();
+        let lowercase_name = target.table.legacy_name_ref();
         roles::check_write_privileges(
             resolver,
             connection,

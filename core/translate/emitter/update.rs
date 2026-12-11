@@ -505,7 +505,7 @@ fn prepare_update_write_phase(
     let returning_buffer = match plan.returning.as_deref() {
         Some(returning) if !returning.is_empty() => Some(ReturningBufferCtx::open(
             program,
-            &plan.target_table.table.legacy_name(),
+            &plan.target_table.table.legacy_name_ref(),
             returning,
             &target_tables,
         )?),
@@ -1315,7 +1315,7 @@ fn emit_update_insns<'a>(
         } else {
             None
         };
-    let table_name = target_table.table.legacy_name();
+    let table_name = target_table.table.legacy_name_ref();
     let start = if is_virtual_table { beg + 2 } else { beg + 1 };
     let target_btree = target_table.table.btree();
     let affected_columns = match target_btree.as_deref() {
