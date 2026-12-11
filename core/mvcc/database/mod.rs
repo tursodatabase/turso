@@ -2279,7 +2279,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
     fn mark_log_record_written(
         &mut self,
         mvcc_store: &Arc<MvStore<Clock, A>>,
-        ticket: Option<u64>,
         owner_tx: TxID,
     ) -> Result<()> {
         let append_bytes = self.pending_log_append_bytes.take().ok_or_else(|| {
@@ -2290,15 +2289,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         mvcc_store
             .storage
             .advance_logical_log_offset_after_success(append_bytes)?;
-        if let Some(ticket) = ticket {
-            self.commit_coordinator.note_written(ticket);
-            if let Some(batch) = self.group_batch.as_mut() {
-                batch.advanced_through = Some(ticket);
-                if batch.writing.sync_mode == SyncMode::Full {
-                    self.commit_coordinator.note_full_sync_written(ticket);
-                }
-            }
-        }
         if owner_tx == self.tx_id {
             if let Some(tx) = self.committing_tx(mvcc_store) {
                 tx.log_appended.store(true, Ordering::Release);
@@ -2306,7 +2296,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         } else if let Some(tx) = mvcc_store.txs.get(&owner_tx) {
             tx.value().log_appended.store(true, Ordering::Release);
         }
-        self.commit_coordinator.clear_issued();
+        if let Some(batch) = self.group_batch.as_mut() {
+            batch.advanced_through = Some(batch.writing.ticket);
+            self.commit_coordinator
+                .finish_write(batch.writing.ticket, batch.writing.sync_mode);
+        } else {
+            self.commit_coordinator.clear_issued();
+        }
         if owner_tx != self.tx_id && self.commit_coordinator.take_abandoned(owner_tx) {
             self.finish_abandoned_group_waiter(mvcc_store, owner_tx)?;
         }
@@ -3796,16 +3792,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
             CommitState::BeginCommitLogicalLog { end_ts, .. } => {
                 let is_exclusive = mvcc_store.is_exclusive_tx(&self.tx_id);
                 if !is_exclusive && self.commit_coordinator.group_commit_enabled() {
+                    let tx = self
+                        .committing_tx(mvcc_store)
+                        .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
                     let end_ts = *end_ts;
                     let log_record = match std::mem::replace(&mut self.state, CommitState::Initial)
                     {
                         CommitState::BeginCommitLogicalLog { log_record, .. } => log_record,
                         _ => unreachable!(),
                     };
-                    let ticket =
-                        self.commit_coordinator
-                            .enqueue(self.tx_id, log_record, self.sync_mode);
-                    self.state = CommitState::AwaitGroupCommit { end_ts, ticket };
+                    let (ticket, work) = self.commit_coordinator.enqueue_and_try_lead(
+                        self.tx_id,
+                        log_record,
+                        self.sync_mode,
+                    );
+                    self.start_group_work(mvcc_store, tx, end_ts, ticket, work);
                     return Ok(TransitionResult::Continue);
                 }
                 if !is_exclusive {
@@ -3915,11 +3916,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
             }
             CommitState::MarkLogRecordWritten { end_ts } => {
                 let end_ts = *end_ts;
-                let (ticket, owner_tx) = match self.group_batch.as_ref() {
-                    Some(batch) => (Some(batch.writing.ticket), batch.writing.tx_id),
-                    None => (None, self.tx_id),
-                };
-                self.mark_log_record_written(mvcc_store, ticket, owner_tx)?;
+                let owner_tx = self
+                    .group_batch
+                    .as_ref()
+                    .map_or(self.tx_id, |batch| batch.writing.tx_id);
+                self.mark_log_record_written(mvcc_store, owner_tx)?;
                 self.state = self.advance_group_or_sync(end_ts, mvcc_store.logical_log_allocator());
                 if owner_tx == self.tx_id {
                     inject_transition_yield!(self, CommitYieldPoint::LogRecordMarkedWritten);
@@ -3959,8 +3960,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 }
             }
             CommitState::GroupPrefixSynced { end_ts, ticket } => {
-                self.commit_coordinator
-                    .mark_durable(self.commit_coordinator.written_through());
+                self.commit_coordinator.mark_written_durable();
                 if let Some(tx) = self.committing_tx(mvcc_store) {
                     mvcc_store.unlock_commit_lock_if_held(tx);
                 } else {
@@ -3977,8 +3977,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     .committing_tx(mvcc_store)
                     .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
                 if self.group_batch.take().is_some() {
-                    self.commit_coordinator
-                        .mark_durable(self.commit_coordinator.written_through());
+                    self.commit_coordinator.mark_written_durable();
                 }
                 let tx_header = *tx_unlocked.header.read();
                 let schema_did_change = self.did_commit_schema_change

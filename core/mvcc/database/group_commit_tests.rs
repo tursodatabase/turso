@@ -46,19 +46,10 @@ fn drop_pending_only_removes_queued_records() {
 }
 
 #[test]
-fn durability_watermark_only_moves_forward() {
-    let coordinator = CommitCoordinator::new();
-    coordinator.note_written(7);
-    coordinator.mark_durable(7);
-    coordinator.mark_durable(3);
-    assert_eq!(coordinator.durable_through(), 7);
-}
-
-#[test]
 fn failed_leader_does_not_publish_unsynced_prefix() {
     let coordinator = CommitCoordinator::new();
     let first = coordinator.enqueue(1, empty_record(10), SyncMode::Full);
-    let second = coordinator.enqueue(2, empty_record(20), SyncMode::Full);
+    coordinator.enqueue(2, empty_record(20), SyncMode::Full);
     let mut batch = coordinator.take_pending();
     let writing = batch.pop_front().unwrap();
     assert_eq!(writing.ticket, first);
@@ -72,7 +63,7 @@ fn failed_leader_does_not_publish_unsynced_prefix() {
     );
     assert_eq!(coordinator.written_through(), first);
 
-    coordinator.mark_durable(second);
+    coordinator.mark_written_durable();
     assert_eq!(
         coordinator.durable_through(),
         first,
@@ -96,7 +87,7 @@ fn failed_mid_batch_leader_does_not_cover_retry_hole() {
     coordinator.request_retry(t3);
     coordinator.requeue(std::iter::once(later));
     coordinator.note_written(t4);
-    coordinator.mark_durable(coordinator.written_through());
+    coordinator.mark_written_durable();
 
     assert!(
         coordinator.durable_through() < t3,
@@ -186,6 +177,58 @@ fn drop_after_retry_does_not_leave_a_hole() {
         GroupWork::SyncPrefix => panic!("sync without a written record"),
         GroupWork::None => panic!("drop after retry left a hole"),
     }
+}
+
+#[test]
+fn free_commit_lock_makes_the_committer_lead() {
+    let coordinator = CommitCoordinator::new();
+    let (first, work) = coordinator.enqueue_and_try_lead(1, empty_record(10), SyncMode::Full);
+    let GroupWork::Lead { writing, rest } = work else {
+        panic!("the commit lock was free");
+    };
+    assert_eq!((first, writing.ticket), (1, 1));
+    assert!(rest.is_empty());
+
+    let (second, work) = coordinator.enqueue_and_try_lead(2, empty_record(20), SyncMode::Full);
+    assert_eq!(second, 2);
+    assert!(
+        matches!(work, GroupWork::None),
+        "the first commit still holds the commit lock"
+    );
+    assert!(!coordinator.park(second).finished());
+}
+
+#[test]
+fn retry_hole_does_not_leave_the_commit_lock_held() {
+    let coordinator = CommitCoordinator::new();
+    let hole = coordinator.enqueue(1, empty_record(10), SyncMode::Full);
+    coordinator.take_pending();
+    coordinator.request_retry(hole);
+
+    let (_, work) = coordinator.enqueue_and_try_lead(2, empty_record(20), SyncMode::Full);
+    assert!(matches!(work, GroupWork::None));
+    assert!(!coordinator.pager_commit_lock.is_write_locked());
+}
+
+#[test]
+fn full_sync_need_passes_to_the_next_leader() {
+    let coordinator = CommitCoordinator::new();
+    let normal = coordinator.enqueue(1, empty_record(10), SyncMode::Normal);
+    let full = coordinator.enqueue(2, empty_record(20), SyncMode::Full);
+    coordinator.take_pending();
+
+    coordinator.finish_write(normal, SyncMode::Normal);
+    assert!(!coordinator.needs_full_sync());
+    coordinator.finish_write(full, SyncMode::Full);
+
+    // The leader drops before it syncs the log, and another commit takes over.
+    let (_, work) = coordinator.enqueue_and_try_lead(3, empty_record(30), SyncMode::Normal);
+    assert!(matches!(work, GroupWork::Lead { .. }));
+    assert!(coordinator.needs_full_sync());
+
+    coordinator.mark_written_durable();
+    assert_eq!(coordinator.durable_through(), full);
+    assert!(!coordinator.needs_full_sync());
 }
 
 #[test]
