@@ -1249,9 +1249,9 @@ struct ReferencingKey<'a> {
     fk: &'a Arc<ForeignKey>,
 }
 
-/// The foreign keys that reference the table `table` of `namespace`, in the
-/// order in which PostgreSQL reports them: by the creation order of the child
-/// table (`pg_class.oid`), then by the place of the key in the child table.
+/// The foreign keys that reference the table `table` of `namespace`, sorted
+/// by the creation order of the child table (`pg_class.oid`), then by the
+/// place of the key in the child table.
 fn foreign_keys_referencing<'a>(
     schema: &'a Schema,
     namespace: NamespaceId,
@@ -1274,6 +1274,13 @@ fn foreign_keys_referencing<'a>(
             }
         }
     }
+    // FIXME(pg-constraint): PostgreSQL reports the keys in the order in which
+    // it made them (the oids of their pg_constraint rows). That order is
+    // different for a key that ALTER TABLE ADD CONSTRAINT adds to an older
+    // table, and for a REFERENCES column constraint that comes after a
+    // FOREIGN KEY table constraint, because Turso numbers the column
+    // constraints first. A pg_constraint oid stored with each key would
+    // replace this sort.
     let class_oid =
         |ns: NamespaceId, name: &str| stored_relation_oid(schema, ns, name).unwrap_or(i64::MAX);
     referencing.sort_by(|a, b| {
