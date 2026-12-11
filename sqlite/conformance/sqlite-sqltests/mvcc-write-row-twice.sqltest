@@ -1,0 +1,95 @@
+@database :temp:
+@skip-file-if sqlite "MVCC is not supported in SQLite"
+
+# A transaction that writes the same row more than once, with the row in the B-tree or only
+# in the MvStore. Each test reads the row again after a checkpoint, from the B-tree.
+
+test mvcc-delete-and-insert-of-a-row-in-memory {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+    CREATE INDEX t_x ON t(x);
+    BEGIN;
+    INSERT INTO t VALUES (1,'a'),(2,'b');
+    DELETE FROM t WHERE id=1;
+    INSERT INTO t VALUES (1,'c');
+    UPDATE t SET x='d' WHERE id=1;
+    COMMIT;
+    SELECT id, x FROM t ORDER BY id;
+    PRAGMA wal_checkpoint(TRUNCATE);
+    SELECT id, x FROM t ORDER BY id;
+    SELECT x FROM t INDEXED BY t_x WHERE x>='a';
+    PRAGMA integrity_check;
+}
+expect {
+    mvcc
+    1|d
+    2|b
+    0|0|0
+    1|d
+    2|b
+    b
+    d
+    ok
+}
+
+test mvcc-insert-after-delete-of-btree-row {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+    CREATE INDEX t_x ON t(x);
+    INSERT INTO t VALUES (1,'a'),(2,'b');
+    PRAGMA wal_checkpoint(TRUNCATE);
+    BEGIN;
+    DELETE FROM t WHERE id=1;
+    INSERT INTO t VALUES (1,'a');
+    COMMIT;
+    SELECT id, x FROM t ORDER BY id;
+    DELETE FROM t WHERE id=1;
+    PRAGMA wal_checkpoint(TRUNCATE);
+    SELECT id, x FROM t ORDER BY id;
+    SELECT x FROM t INDEXED BY t_x WHERE x>='a';
+    PRAGMA integrity_check;
+}
+expect {
+    mvcc
+    0|0|0
+    1|a
+    2|b
+    0|0|0
+    2|b
+    b
+    ok
+}
+
+test mvcc-rollback-to-savepoint-restores-updated-btree-row {
+    PRAGMA journal_mode='MVCC';
+    CREATE TABLE t(id INTEGER PRIMARY KEY, x);
+    CREATE INDEX t_x ON t(x);
+    INSERT INTO t VALUES (1,'a'),(2,'b');
+    PRAGMA wal_checkpoint(TRUNCATE);
+    BEGIN;
+    UPDATE t SET x='c' WHERE id=1;
+    SAVEPOINT s;
+    UPDATE t SET x='d' WHERE id=1;
+    DELETE FROM t WHERE id=1;
+    INSERT INTO t VALUES (1,'e');
+    INSERT OR REPLACE INTO t VALUES (2,'f');
+    ROLLBACK TO s;
+    SELECT id, x FROM t ORDER BY id;
+    COMMIT;
+    PRAGMA wal_checkpoint(TRUNCATE);
+    SELECT id, x FROM t ORDER BY id;
+    SELECT x FROM t INDEXED BY t_x WHERE x>='a';
+    PRAGMA integrity_check;
+}
+expect {
+    mvcc
+    0|0|0
+    1|c
+    2|b
+    0|0|0
+    1|c
+    2|b
+    b
+    c
+    ok
+}
