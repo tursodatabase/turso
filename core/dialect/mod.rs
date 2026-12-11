@@ -1014,6 +1014,11 @@ pub use crate::translate::expr::expr_type::{
 #[derive(Debug, Clone)]
 pub enum FunctionChoice {
     /// The engine's own rules run the call. SQLite always gives this.
+    ///
+    /// FIXME(pg-proc-only): The PostgreSQL frontend must not give this. It runs
+    /// a SQLite function on the stored form of the arguments. Every call of the
+    /// PostgreSQL frontend is resolved through pg_proc and runs the function of
+    /// the `prosrc` of its row. It is to be removed from that frontend.
     LeftToTheEngine,
     /// The call runs with the changes of the choice.
     Chosen(ChosenFunction),

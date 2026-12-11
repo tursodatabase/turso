@@ -255,6 +255,13 @@ pub(crate) fn choose_function(
         "min" | "max" if args.len() > 1 => common_type_choice(&name, args)?,
         "min" | "max" => aggregate_of_floats(args, None),
         "coalesce" | "ifnull" | "greatest" | "least" => common_type_choice(&name, args)?,
+        // FIXME(pg-proc-only): Do not use this. The engine runs the call as a
+        // SQLite function on the stored form of the arguments, whatever their
+        // types are. PostgreSQL refuses most of these calls, and runs the others
+        // with other results (`round(2.5::float8)`, `greatest(NULL, 2)`). Every
+        // call must be resolved through pg_proc and run the function of the
+        // `prosrc` of its row. Do not add a rule, a name or a function that
+        // leaves a call here. This arm is to be removed.
         _ => FunctionChoice::LeftToTheEngine,
     })
 }
