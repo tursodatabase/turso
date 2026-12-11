@@ -5,14 +5,14 @@
 //! microseconds, so the engine converts a key value to the stored form of the
 //! other column before it looks for the rows of that column.
 
+use super::super::operator_function::{evaluate, native_function, Step};
 use super::arithmetic::{date_to_timestamp, is_infinite_timestamp, timestamp_to_date};
 use super::calendar::{is_valid_date, DATE_NOBEGIN, DATE_NOEND, USECS_PER_DAY};
 use super::{not_stored, DateTime};
 use std::sync::{Arc, LazyLock};
-use turso_core::dialect::{ForeignKeyConversion, ScalarFuncContext};
-use turso_core::native_ext::{FunctionArity, ScalarCall, ScalarFunction};
-use turso_core::types::IOResultOr;
-use turso_core::{ExternalFunc, Func, IOResult, LimboError, Numeric, Register, Value};
+use turso_core::dialect::ForeignKeyConversion;
+use turso_core::native_ext::FunctionArity;
+use turso_core::{Func, Numeric, Value};
 
 /// The conversion of a foreign key whose child key column has the type
 /// `child` and whose parent key column has the type `parent`, or None when
@@ -43,13 +43,22 @@ static CONVERSION_FUNCTIONS: LazyLock<[Func; 2]> = LazyLock::new(|| {
         KeyConversion::TimestampToDate,
     ]
     .map(|conversion| {
-        let function = ExternalFunc::new_native_scalar(
+        let step: Step<Option<i64>> = Arc::new(move |args| {
+            let stored = |value: &Value| match value {
+                Value::Numeric(Numeric::Integer(stored)) => Some(*stored),
+                _ => None,
+            };
+            let converted = evaluate(conversion.name(), args, "a stored key", stored, |_, key| {
+                conversion.run(key)
+            })?;
+            Ok(converted.flatten())
+        });
+        let function = native_function(
             conversion.name().to_string(),
             FunctionArity::Exact(1),
             true,
-            conversion,
-        )
-        .expect("a key conversion takes one argument");
+            step,
+        );
         Func::External(Arc::new(function))
     })
 });
@@ -60,35 +69,6 @@ static CONVERSION_FUNCTIONS: LazyLock<[Func; 2]> = LazyLock::new(|| {
 enum KeyConversion {
     DateToTimestamp,
     TimestampToDate,
-}
-
-impl ScalarFunction for KeyConversion {
-    type Call = Self;
-
-    fn create_call(&self) -> turso_core::Result<Self::Call> {
-        Ok(*self)
-    }
-}
-
-impl ScalarCall for KeyConversion {
-    type Output = Option<i64>;
-
-    fn step(
-        &mut self,
-        _context: &ScalarFuncContext<'_>,
-        args: &[Register],
-    ) -> IOResultOr<Option<i64>> {
-        match args.first().map(Register::get_value) {
-            Some(Value::Numeric(Numeric::Integer(stored))) => {
-                Ok(IOResult::Done(self.run(*stored)?))
-            }
-            Some(Value::Null) => Ok(IOResult::Done(None)),
-            other => Err(Box::new(LimboError::InternalError(format!(
-                "{} got {other:?}, which is not a stored key",
-                self.name()
-            )))),
-        }
-    }
 }
 
 impl KeyConversion {

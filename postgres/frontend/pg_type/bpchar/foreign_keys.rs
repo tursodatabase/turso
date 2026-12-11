@@ -5,11 +5,11 @@
 //! a key value to the form of the other column before it looks for the rows
 //! of that column.
 
+use super::super::operator_function::{native_function, Step};
 use std::sync::{Arc, LazyLock};
-use turso_core::dialect::{ForeignKeyConversion, ScalarFuncContext};
-use turso_core::native_ext::{FunctionArity, ScalarCall, ScalarFunction};
-use turso_core::types::IOResultOr;
-use turso_core::{ExternalFunc, Func, IOResult, LimboError, Register, Value};
+use turso_core::dialect::ForeignKeyConversion;
+use turso_core::native_ext::FunctionArity;
+use turso_core::{Func, LimboError, Register, Value};
 
 /// The conversion of a foreign key whose child key column has the type
 /// `child` and whose parent key column has the type `parent`, or None when
@@ -36,13 +36,21 @@ pub(crate) fn foreign_key_conversion(child: &str, parent: &str) -> Option<Foreig
 /// cannot call them.
 static CONVERSION_FUNCTIONS: LazyLock<[Func; 2]> = LazyLock::new(|| {
     [KeyConversion::BpCharToText, KeyConversion::TextToBpChar].map(|conversion| {
-        let function = ExternalFunc::new_native_scalar(
+        let step: Step<Option<String>> =
+            Arc::new(move |args| match args.first().map(Register::get_value) {
+                Some(Value::Text(stored)) => Ok(conversion.run(stored.as_str())),
+                Some(Value::Null) => Ok(None),
+                other => Err(LimboError::InternalError(format!(
+                    "{} got {other:?}, which is not a stored key",
+                    conversion.name()
+                ))),
+            });
+        let function = native_function(
             conversion.name().to_string(),
             FunctionArity::Exact(1),
             true,
-            conversion,
-        )
-        .expect("a key conversion takes one argument");
+            step,
+        );
         Func::External(Arc::new(function))
     })
 });
@@ -52,33 +60,6 @@ static CONVERSION_FUNCTIONS: LazyLock<[Func; 2]> = LazyLock::new(|| {
 enum KeyConversion {
     BpCharToText,
     TextToBpChar,
-}
-
-impl ScalarFunction for KeyConversion {
-    type Call = Self;
-
-    fn create_call(&self) -> turso_core::Result<Self::Call> {
-        Ok(*self)
-    }
-}
-
-impl ScalarCall for KeyConversion {
-    type Output = Option<String>;
-
-    fn step(
-        &mut self,
-        _context: &ScalarFuncContext<'_>,
-        args: &[Register],
-    ) -> IOResultOr<Option<String>> {
-        match args.first().map(Register::get_value) {
-            Some(Value::Text(stored)) => Ok(IOResult::Done(self.run(stored.as_str()))),
-            Some(Value::Null) => Ok(IOResult::Done(None)),
-            other => Err(Box::new(LimboError::InternalError(format!(
-                "{} got {other:?}, which is not a stored key",
-                self.name()
-            )))),
-        }
-    }
 }
 
 impl KeyConversion {
