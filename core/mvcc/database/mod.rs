@@ -1305,7 +1305,7 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     commit_dep_set: Mutex<HashSet<TxID>>,
     /// True when this transaction holds `blocking_checkpoint_lock` in read mode
     /// (truncate / flag-off path only). Passive `begin_tx` does not pin the lock.
-    holds_blocking_checkpoint_read: AtomicBool,
+    holds_blocking_checkpoint_read: bool,
     /// This transaction's frozen WAL read mark `(checkpoint_seq, max_frame)`, captured when it
     /// pinned its read transaction at begin. A checkpoint-materialized B-tree is physically
     /// reachable by this transaction only if `materialized_at <= read_mark` — i.e. the
@@ -1355,6 +1355,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         header: DatabaseHeader,
         read_mark: WalPos,
         portable_logical_changes: bool,
+        holds_blocking_checkpoint_read: bool,
     ) -> Transaction<A> {
         Transaction {
             state: TransactionState::Active.into(),
@@ -1370,7 +1371,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             log_appended: AtomicBool::new(false),
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
-            holds_blocking_checkpoint_read: AtomicBool::new(false),
+            holds_blocking_checkpoint_read,
             shared: Arc::new(TxSharedState::new()),
             created_table_ids: Mutex::new(Vec::new()),
             removed: AtomicBool::new(false),
@@ -6884,19 +6885,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     header,
                     read_mark,
                     portable_logical_changes,
+                    acquires_checkpoint_guard,
                 ));
             });
             if schema_stale {
                 unlock_checkpoint_guard();
                 return Err(LimboError::SchemaUpdated);
-            }
-            if acquires_checkpoint_guard {
-                if let Some(entry) = self.txs.get(&tx_id) {
-                    entry
-                        .value()
-                        .holds_blocking_checkpoint_read
-                        .store(true, Ordering::Release);
-                }
             }
             begin_ts
         };
@@ -7127,6 +7121,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 header,
                 read_mark,
                 portable_logical_changes,
+                !passive,
             ));
         });
         if schema_stale || schema_change_unpublished {
@@ -7138,14 +7133,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             return Err(LimboError::SchemaUpdated);
         }
-        if !passive {
-            if let Some(entry) = self.txs.get(&tx_id) {
-                entry
-                    .value()
-                    .holds_blocking_checkpoint_read
-                    .store(true, Ordering::Release);
-            }
-        }
         tracing::trace!("begin_tx(tx_id={}, begin_ts={})", tx_id, begin_ts);
 
         Ok(tx_id)
@@ -7155,7 +7142,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.remove_sequence_allocations(tx_id);
         if let Some(entry) = self.txs.get(&tx_id) {
             let tx = entry.value();
-            let held_checkpoint_read = tx.holds_blocking_checkpoint_read.load(Ordering::Acquire);
+            let held_checkpoint_read = tx.holds_blocking_checkpoint_read;
             if let TransactionState::Committed(commit_ts) = tx.state.load() {
                 // Read-only transactions cannot leave row versions with stale TxID
                 // references, so they do not need finalized-state caching.
