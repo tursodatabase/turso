@@ -448,7 +448,11 @@ pub(crate) fn is_internal_name(name: &str) -> bool {
 /// Whether every row of `PROCS` named `name` has one of `RESOLVED_SOURCES`.
 pub(crate) fn is_resolved(name: &str) -> bool {
     let mut rows = PROCS.iter().filter(|proc| proc.name == name).peekable();
-    rows.peek().is_some() && rows.all(|proc| RESOLVED_SOURCES.contains(&proc.source))
+    rows.peek().is_some()
+        && rows.all(|proc| {
+            RESOLVED_SOURCES.contains(&proc.source)
+                || crate::proc_functions::proc_function(proc.source).is_some()
+        })
 }
 
 /// Whether the function `name` has a row in `PROCS` whose implementation is a
