@@ -566,7 +566,7 @@ pub(crate) struct UnopenedBTree {
 
 /// The B-tree cursor of an MVCC cursor. It opens at the first read of the B-tree, because a
 /// statement that finds its rows in the MvStore does not need it.
-pub(crate) enum LazyBTreeCursor {
+enum LazyBTreeCursor {
     Unopened(UnopenedBTree),
     Opened(Box<dyn CursorTrait>),
     /// Set only by [CursorTrait::recycle], which took the B-tree cursor for the pool of its
@@ -729,7 +729,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     /// As [Self::new], for a cursor on the keys of `index`. When the keys of
     /// the index have an IndexInfo that describes `index`, the cursor shares
     /// it. Thus the open builds an IndexInfo only for an index with no keys.
-    pub(crate) fn new_on_index(
+    fn new_on_index(
         db: Arc<MvStore<Clock, A>>,
         connection: &Arc<Connection>,
         tx_id: u64,
