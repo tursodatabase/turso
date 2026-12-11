@@ -1239,7 +1239,7 @@ mod tests {
             SQLITE_SEQUENCE_TABLE_NAME.to_string(),
             crate::alloc::vec![],
             crate::alloc::vec![Column::new(
-                Some("name".to_string()),
+                "name".to_string(),
                 String::new(),
                 None,
                 None,
@@ -1332,7 +1332,7 @@ mod tests {
     /// `CREATE TABLE t(id INTEGER PRIMARY KEY AUTOINCREMENT, v TEXT)`
     fn autoincrement_table_t() -> BTreeTable {
         let id = Column::new(
-            Some("id".to_string()),
+            "id".to_string(),
             "INTEGER".to_string(),
             None,
             None,
@@ -1343,7 +1343,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let v = Column::new_default_text(Some("v".to_string()), "TEXT".to_string(), None);
+        let v = Column::new_default_text("v".to_string(), "TEXT".to_string(), None);
         BTreeTable::new(
             crate::schema::ident::SqliteIdentRules::get(),
             2,

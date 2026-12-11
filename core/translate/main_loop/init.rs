@@ -595,11 +595,8 @@ fn right_join_metadata(
             .iter()
             .enumerate()
             .map(|(key_position, &column_position)| {
-                let name = table.table.columns()[column_position]
-                    .name
-                    .clone()
-                    .unwrap_or_default();
-                IndexColumn::new(&name, key_position, CollationSeq::BINARY)
+                let name = &table.table.columns()[column_position].name;
+                IndexColumn::new(name, key_position, CollationSeq::BINARY)
             })
             .try_collect::<crate::alloc::Vec<_>>()?,
         None => crate::alloc::vec![IndexColumn::new("rowid", 0, CollationSeq::BINARY)],

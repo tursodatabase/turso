@@ -418,8 +418,7 @@ mod rename_column_view {
                             let columns_before = view
                                 .columns
                                 .iter()
-                                .filter_map(|col| col.name.clone())
-                                .map(|name| normalize_ident(self.schema.ident_rules(), &name))
+                                .map(|col| normalize_ident(self.schema.ident_rules(), &col.name))
                                 .collect();
 
                             let rename_map = match self.rewrite_view_sql(&view.sql)? {
@@ -559,7 +558,7 @@ mod rename_column_view {
                 .output_columns(select, explicit, apply_rename)?
                 .columns
                 .into_iter()
-                .map(|vc| vc.column.name.unwrap_or_else(|| "?".to_string()))
+                .map(|vc| vc.column.name)
                 .collect())
         }
 
@@ -579,16 +578,14 @@ mod rename_column_view {
                         continue;
                     }
                     let table = &view_columns.tables[view_column.table_index];
-                    if self.is_target(&table.name, table.db_name.as_deref()) {
-                        if let Some(ref mut name) = view_column.column.name {
-                            if crate::schema::ident::same(
-                                self.schema.ident_rules(),
-                                name.as_str(),
-                                self.old_column,
-                            ) {
-                                *name = self.new_column.to_string();
-                            }
-                        }
+                    if self.is_target(&table.name, table.db_name.as_deref())
+                        && crate::schema::ident::same(
+                            self.schema.ident_rules(),
+                            &view_column.column.name,
+                            self.old_column,
+                        )
+                    {
+                        view_column.column.name = self.new_column.to_string();
                     }
                 }
             }
@@ -768,8 +765,8 @@ mod rename_column_view {
             return false;
         }
         left.iter().zip(right.iter()).all(|(l, r)| {
-            let l_name = l.name.as_deref().unwrap_or("");
-            let r_name = r.name.as_deref().unwrap_or("");
+            let l_name = l.name.as_str();
+            let r_name = r.name.as_str();
             same(rules, l_name, r_name)
         })
     }
@@ -800,14 +797,9 @@ mod rename_column_view {
         }
         let mut map = HashMap::default();
         for (before, after) in before_cols.iter().zip(after_cols.iter()) {
-            let Some(before_name) = before.name.as_ref() else {
-                continue;
-            };
-            let Some(after_name) = after.name.as_ref() else {
-                continue;
-            };
-            if same(rules, before_name, old_column_norm) && !same(rules, after_name, before_name) {
-                map.insert(old_column_norm.to_string(), after_name.to_string());
+            if same(rules, &before.name, old_column_norm) && !same(rules, &after.name, &before.name)
+            {
+                map.insert(old_column_norm.to_string(), after.name.clone());
             }
         }
         map
@@ -819,22 +811,11 @@ mod rename_column_view {
         table_name: &str,
     ) -> Option<Vec<String>> {
         if let Some(table) = schema.get_table(namespace, table_name) {
-            return Some(
-                table
-                    .columns()
-                    .iter()
-                    .filter_map(|col| col.name.clone())
-                    .collect(),
-            );
+            return Some(table.columns().iter().map(|col| col.name.clone()).collect());
         }
         let table_norm = normalize_ident(schema.ident_rules(), table_name);
         if let Some(view) = schema.get_view(namespace, &table_norm) {
-            return Some(
-                view.columns
-                    .iter()
-                    .filter_map(|col| col.name.clone())
-                    .collect(),
-            );
+            return Some(view.columns.iter().map(|col| col.name.clone()).collect());
         }
         None
     }

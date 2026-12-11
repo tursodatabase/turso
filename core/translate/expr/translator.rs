@@ -951,7 +951,7 @@ fn translate_cast_expr(
             // emit_array_encode_as() reads the type of the elements from a
             // column. No code reads the name of this column.
             let mut column = Column::new(
-                Some("cast".to_string()),
+                "cast".to_string(),
                 element_type_name,
                 None,
                 None,
@@ -2303,11 +2303,7 @@ fn translate_function_call_star_expr(
                     // Add column name as a string literal
                     // Note: ast::Literal::String values must be wrapped in single quotes
                     // because sanitize_string() strips the first and last character
-                    let col_name = col
-                        .name
-                        .clone()
-                        .unwrap_or_else(|| format!("column{}", col_idx + 1));
-                    let quoted_col_name = format!("'{col_name}'");
+                    let quoted_col_name = format!("'{}'", col.name);
                     args.push(Box::new(ast::Expr::Literal(ast::Literal::String(
                         quoted_col_name,
                     ))));

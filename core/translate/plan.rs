@@ -213,16 +213,18 @@ impl ResultSetColumn {
                             return None;
                         }
                     }
-                    joined_table_ref
-                        .table
-                        .get_column_at(*column)
-                        .unwrap()
-                        .name
-                        .as_deref()
+                    Some(
+                        joined_table_ref
+                            .table
+                            .get_column_at(*column)
+                            .unwrap()
+                            .name
+                            .as_str(),
+                    )
                 } else {
                     // Column references an outer query table (correlated subquery).
                     let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
-                    table_ref.get_column_at(*column)?.name.as_deref()
+                    Some(table_ref.get_column_at(*column)?.name.as_str())
                 }
             }
             (
@@ -308,13 +310,9 @@ fn column_name_of(table: &Table, column: Option<usize>) -> Option<&str> {
             Table::BTree(table) => table.get_rowid_alias_column(),
             _ => None,
         };
-        return Some(
-            rowid_alias
-                .and_then(|(_, column)| column.name.as_deref())
-                .unwrap_or("rowid"),
-        );
+        return Some(rowid_alias.map_or("rowid", |(_, column)| column.name.as_str()));
     };
-    table.get_column_at(column)?.name.as_deref()
+    Some(table.get_column_at(column)?.name.as_str())
 }
 
 #[derive(Debug, Clone)]
@@ -3333,7 +3331,7 @@ pub(super) fn query_output_columns(
                 });
             let column_type = affinity.to_type();
             let mut column = Column::new(
-                Some(name),
+                name,
                 column_type.to_string(),
                 None,
                 None,
@@ -3389,18 +3387,16 @@ fn subquery_output_columns(
     let names_in_query = output_column_names_in_query(plan, explicit_columns, &columns);
     make_column_names_unique(
         resolver.schema().ident_rules(),
-        columns.iter_mut().filter_map(|column| column.name.as_mut()),
+        columns.iter_mut().map(|column| &mut column.name),
     );
     let renamed_columns = names_in_query
         .into_iter()
         .zip(&columns)
         .enumerate()
         .filter(|(_, (name_in_query, column))| *name_in_query != column.name)
-        .filter_map(|(index, (name_in_query, _))| {
-            Some(RenamedColumn {
-                index,
-                name_in_query: name_in_query?,
-            })
+        .map(|(index, (name_in_query, _))| RenamedColumn {
+            index,
+            name_in_query,
         })
         .try_collect::<alloc::Vec<_>>()?;
     Ok((columns, column_types, renamed_columns))
@@ -3415,7 +3411,7 @@ fn output_column_names_in_query(
     plan: &Plan,
     explicit_columns: Option<&[String]>,
     columns: &[Column],
-) -> Vec<Option<String>> {
+) -> Vec<String> {
     let (result_columns, table_references) = naming_select(plan);
     columns
         .iter()
@@ -3437,7 +3433,7 @@ fn output_column_names_in_query(
                 return column.name.clone();
             };
             if source.columns()[*source_index].name == column.name {
-                source.column_name_in_query(*source_index).map(String::from)
+                source.column_name_in_query(*source_index).to_string()
             } else {
                 column.name.clone()
             }

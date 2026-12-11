@@ -1103,8 +1103,7 @@ pub fn emit_upsert(
                     .columns()
                     .iter()
                     .find(|c| c.is_rowid_alias())
-                    .and_then(|c| c.name.as_deref())
-                    .unwrap_or("rowid")
+                    .map_or("rowid", |c| c.name.as_str())
             ),
             on_error: constraint_on_error,
             description_reg: None,
@@ -1714,7 +1713,7 @@ fn emit_set_value_notnull_check(
             constraint_info: None,
             target_reg: set_value_reg,
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: table.name().to_string() + "." + column.name.as_ref().unwrap(),
+            description: table.name().to_string() + "." + column.name.as_str(),
             on_error,
         });
     }
@@ -1764,11 +1763,7 @@ fn emit_generated_column_notnull_checks(
             constraint_info: None,
             target_reg: layout.to_register(new_start, idx),
             err_code: SQLITE_CONSTRAINT_NOTNULL,
-            description: format!(
-                "{}.{}",
-                ctx.table.name.as_str(),
-                column.name.as_deref().expect("table columns have names")
-            ),
+            description: format!("{}.{}", ctx.table.name.as_str(), column.name.as_str()),
             on_error,
         });
     }
@@ -1790,7 +1785,7 @@ fn collect_set_clauses_for_upsert(
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, c)| c.name.as_ref().map(|n| (rules.key(n).into_owned(), i)))
+        .map(|(i, c)| (rules.key(&c.name).into_owned(), i))
         .collect();
 
     let mut out: Vec<(usize, Box<ast::Expr>)> = vec![];

@@ -408,10 +408,7 @@ fn emit_column_constraints_validation(
     let mut resolved_table = table.clone();
     resolved_table.prepare_generated_columns()?;
     resolved_table.bind_expressions(namespace, resolver)?;
-    let new_column_name = column
-        .name
-        .as_deref()
-        .ok_or_else(|| LimboError::ParseError("generated column name is missing".to_string()))?;
+    let new_column_name = column.name.as_str();
     let (new_column_idx, _) = resolved_table.get_column(new_column_name).ok_or_else(|| {
         LimboError::ParseError(format!(
             "new generated column unexpectedly missing from table {}",
@@ -1019,11 +1016,7 @@ pub fn translate_alter_table(
                 )));
             }
 
-            let new_column_name = column.name.clone().ok_or_else(|| {
-                LimboError::ParseError(
-                    "column name is missing in ALTER TABLE ADD COLUMN".to_string(),
-                )
-            })?;
+            let new_column_name = column.name.clone();
             if btree.get_column(&new_column_name).is_some() {
                 return Err(LimboError::ParseError(
                     "duplicate column name: ".to_string() + &new_column_name,
@@ -1431,10 +1424,7 @@ pub fn translate_alter_table(
             };
 
             // Built here so a name an index method cannot use fails before anything is written
-            let old_column_name = btree.columns()[column_index]
-                .name
-                .as_deref()
-                .expect("column being ALTERed should be named");
+            let old_column_name = btree.columns()[column_index].name.as_str();
             let mut renamed_index_methods = Vec::new();
             for index in &table_indexes {
                 let Some(index_method) = &index.index_method else {
@@ -1607,12 +1597,10 @@ pub fn translate_alter_table(
 
             let altered_table = if let Some(replacement_column) = &replacement_column {
                 let mut table = btree.clone();
-                if let (Some(old_name), Some(new_name)) = (
-                    btree.columns()[column_index].name.as_deref(),
-                    replacement_column.name.as_deref(),
-                ) {
-                    table.rename_column_in_keys(old_name, new_name);
-                }
+                table.rename_column_in_keys(
+                    &btree.columns()[column_index].name,
+                    &replacement_column.name,
+                );
                 table.columns_mut()[column_index] = replacement_column.clone();
                 // An inline REFERENCES in the new definition is a new FOREIGN KEY
                 // of the table, so the key checks below see it.
@@ -2288,7 +2276,7 @@ fn column_checks(
                     c.name.as_ref(),
                     expr,
                     source.as_deref(),
-                    column.name.as_deref(),
+                    Some(column.name.as_str()),
                 ))
             } else {
                 None
@@ -2671,10 +2659,7 @@ fn reject_change_of_indexed_column_order(
     syms: &SymbolTable,
     dialect: &dyn Dialect,
 ) -> Result<()> {
-    let column_name = original_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN target must be named");
+    let column_name = original_table.columns()[column_index].name.as_str();
     let new_column = &rewritten_table.columns()[column_index];
     for index in indexes {
         for (pos, index_column) in index.columns.iter().enumerate() {
@@ -2733,14 +2718,8 @@ fn indexes_affected_by_column_rewrite(
     let mut affected_columns = original_table.columns_affected_by_update([column_index])?;
     affected_columns.union_with(&rewritten_table.columns_affected_by_update([column_index])?)?;
     let affected_names = affected_column_names(original_table, rewritten_table, &affected_columns);
-    let old_column_name = original_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN target must be named");
-    let new_column_name = rewritten_table.columns()[column_index]
-        .name
-        .as_deref()
-        .expect("ALTER COLUMN replacement must be named");
+    let old_column_name = original_table.columns()[column_index].name.as_str();
+    let new_column_name = rewritten_table.columns()[column_index].name.as_str();
 
     Ok(indexes
         .iter()
@@ -2767,9 +2746,7 @@ fn affected_column_names(
     for table in [original_table, rewritten_table] {
         for (idx, column) in table.columns().iter().enumerate() {
             if affected_columns.get(idx) {
-                if let Some(name) = &column.name {
-                    names.insert(normalize_ident(original_table.name.rules(), name));
-                }
+                names.insert(normalize_ident(original_table.name.rules(), &column.name));
             }
         }
     }
@@ -2841,9 +2818,7 @@ fn rewrite_index_for_column_rewrite(
 
         if column.pos_in_table != EXPR_INDEX_SENTINEL {
             let table_column = &rewritten_table.columns()[column.pos_in_table];
-            if let Some(name) = &table_column.name {
-                column.name = normalize_ident(rewritten_table.name.rules(), name);
-            }
+            column.name = normalize_ident(rewritten_table.name.rules(), &table_column.name);
             column.default.clone_from(&table_column.default);
             column.expr = table_column
                 .generated_expr()
@@ -3675,9 +3650,11 @@ fn trigger_from_table_has_column(
             .get_view(namespace.id, &table_name_norm)
             .is_some_and(|view| {
                 view.columns.iter().any(|column| {
-                    column.name.as_deref().is_some_and(|name| {
-                        crate::schema::ident::same(resolver.schema().ident_rules(), name, col_norm)
-                    })
+                    crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        &column.name,
+                        col_norm,
+                    )
                 })
             })
     })
@@ -5224,11 +5201,7 @@ fn referenceable_column_names(table: &BTreeTable) -> Vec<String> {
     let mut names: Vec<String> = table
         .columns()
         .iter()
-        .filter_map(|c| {
-            c.name
-                .as_deref()
-                .map(|name| normalize_ident(table.name.rules(), name))
-        })
+        .map(|c| normalize_ident(table.name.rules(), &c.name))
         .collect();
     if table.has_rowid {
         for rowid_name in ROWID_STRS {

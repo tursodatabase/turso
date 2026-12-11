@@ -187,7 +187,7 @@ pub fn process_returning_clause(
 
                     result_columns.push(ResultSetColumn {
                         expr: column_expr,
-                        alias: column.name.clone(),
+                        alias: Some(column.name.clone()),
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
@@ -234,7 +234,7 @@ impl ReturningBufferCtx {
                     || crate::translate::plan::default_column_name(index),
                     String::from,
                 );
-                Column::new_default_text(Some(name), String::new(), None)
+                Column::new_default_text(name, String::new(), None)
             })
             .try_collect()?;
         let buffer_table = Arc::new(BTreeTable::new(

@@ -749,7 +749,7 @@ fn build_update_from_select(
     let columns = (0..set_clauses.len())
         .map(|idx| {
             Column::new(
-                Some(format!("__update_from_{idx}")),
+                format!("__update_from_{idx}"),
                 "BLOB".to_string(),
                 None,
                 None,
@@ -839,11 +839,7 @@ fn collect_update_set_clauses(
         .columns()
         .iter()
         .enumerate()
-        .filter_map(|(i, col)| {
-            col.name
-                .as_ref()
-                .map(|name| (rules.key(name).into_owned(), i))
-        })
+        .map(|(i, col)| (rules.key(&col.name).into_owned(), i))
         .collect();
     let mut set_clauses: Vec<UpdateSetClause> = Vec::with_capacity(sets.len());
 
@@ -1087,9 +1083,7 @@ fn check_update_from_column_ambiguity(
                     continue;
                 }
                 let has_col = other.columns().iter().any(|c| {
-                    c.name.as_ref().is_some_and(|n| {
-                        crate::schema::ident::same(connection.ident_rules(), n, &col_name)
-                    })
+                    crate::schema::ident::same(connection.ident_rules(), &c.name, &col_name)
                 });
                 if !has_col {
                     continue;

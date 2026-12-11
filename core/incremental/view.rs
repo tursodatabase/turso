@@ -93,7 +93,7 @@ pub fn create_dbsp_state_index(
         let pos_in_table = state_table
             .columns()
             .iter()
-            .position(|c| c.name.as_deref() == Some(name.as_str()))
+            .position(|c| c.name == *name)
             .ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "state table {} primary key column {name} not found",
@@ -1081,7 +1081,7 @@ mod tests {
         // Create customers table
         let columns = vec![
             SchemaColumn::new(
-                Some("id".to_string()),
+                "id".to_string(),
                 "INTEGER".to_string(),
                 None,
                 None,
@@ -1092,7 +1092,7 @@ mod tests {
                     ..Default::default()
                 },
             ),
-            SchemaColumn::new_default_text(Some("name".to_string()), "TEXT".to_string(), None),
+            SchemaColumn::new_default_text("name".to_string(), "TEXT".to_string(), None),
         ];
         let customers_table = BTreeTable::new(
             crate::schema::ident::SqliteIdentRules::get(),
@@ -1110,7 +1110,7 @@ mod tests {
         // Create orders table
         let columns = vec![
             SchemaColumn::new(
-                Some("id".to_string()),
+                "id".to_string(),
                 "INTEGER".to_string(),
                 None,
                 None,
@@ -1122,7 +1122,7 @@ mod tests {
                 },
             ),
             SchemaColumn::new(
-                Some("customer_id".to_string()),
+                "customer_id".to_string(),
                 "INTEGER".to_string(),
                 None,
                 None,
@@ -1130,11 +1130,7 @@ mod tests {
                 None,
                 ColDef::default(),
             ),
-            SchemaColumn::new_default_integer(
-                Some("total".to_string()),
-                "INTEGER".to_string(),
-                None,
-            ),
+            SchemaColumn::new_default_integer("total".to_string(), "INTEGER".to_string(), None),
         ];
         let orders_table = BTreeTable::new(
             crate::schema::ident::SqliteIdentRules::get(),
@@ -1152,7 +1148,7 @@ mod tests {
         // Create products table
         let columns = vec![
             SchemaColumn::new(
-                Some("id".to_string()),
+                "id".to_string(),
                 "INTEGER".to_string(),
                 None,
                 None,
@@ -1163,9 +1159,9 @@ mod tests {
                     ..Default::default()
                 },
             ),
-            SchemaColumn::new_default_text(Some("name".to_string()), "TEXT".to_string(), None),
+            SchemaColumn::new_default_text("name".to_string(), "TEXT".to_string(), None),
             SchemaColumn::new(
-                Some("price".to_string()),
+                "price".to_string(),
                 "REAL".to_string(),
                 None,
                 None,
@@ -1190,7 +1186,7 @@ mod tests {
         // Create logs table - without a rowid alias (no INTEGER PRIMARY KEY)
         let columns = vec![
             SchemaColumn::new(
-                Some("message".to_string()),
+                "message".to_string(),
                 "TEXT".to_string(),
                 None,
                 None,
@@ -1198,16 +1194,8 @@ mod tests {
                 None,
                 ColDef::default(),
             ),
-            SchemaColumn::new_default_integer(
-                Some("level".to_string()),
-                "INTEGER".to_string(),
-                None,
-            ),
-            SchemaColumn::new_default_integer(
-                Some("timestamp".to_string()),
-                "INTEGER".to_string(),
-                None,
-            ),
+            SchemaColumn::new_default_integer("level".to_string(), "INTEGER".to_string(), None),
+            SchemaColumn::new_default_integer("timestamp".to_string(), "INTEGER".to_string(), None),
         ];
         // logs has no primary key (no rowid alias) but does have an implicit rowid.
         let logs_table = BTreeTable::new(

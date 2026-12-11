@@ -229,7 +229,7 @@ fn check_column_writable(
             table.name.key()
         )));
     }
-    let col_name = col.name.as_deref().unwrap_or("");
+    let col_name = col.name.as_str();
     let indexed = schema
         .get_indices(NamespaceId::ROOT, table.name.as_str())
         .any(|index| {

@@ -1327,11 +1327,7 @@ fn resolve_index_column<'a>(
         } => table.get_rowid_alias_column()?,
         _ => return None,
     };
-    let column_name = column
-        .name
-        .as_ref()
-        .expect("column name must exist for indexed column")
-        .clone();
+    let column_name = column.name.clone();
     Some((pos, column_name, column))
 }
 

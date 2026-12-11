@@ -2296,7 +2296,7 @@ impl Schema {
         {
             crate::bail_parse_error!(
                 "column '{}' of type '{}[]' cannot be a key: the elements of an array of an enum type compare as their ids, not in the order of the enum",
-                column.name.as_deref().unwrap_or_default(),
+                column.name.as_str(),
                 type_key::display_name_of_key(&column.ty_str)
             );
         }
@@ -2304,7 +2304,7 @@ impl Schema {
             return Ok(());
         }
         let brackets = "[]".repeat(column.array_dimensions() as usize);
-        let name = column.name.as_deref().unwrap_or_default();
+        let name = column.name.as_str();
         // A type that cannot be resolved counts as lossy and has no primitive,
         // so the hint falls back to the type's name.
         let primitive = match self.resolve_type_unchecked(&column.ty_str) {
@@ -2511,7 +2511,7 @@ impl Schema {
         if !resolved.is_domain() {
             return Ok((false, checks));
         }
-        let col_name = column.name.as_deref().unwrap_or("").to_string();
+        let col_name = column.name.clone();
         for td in &resolved.chain {
             for (i, dc) in td.domain_checks.iter().enumerate() {
                 let rewritten = rewrite_value_to_column(&dc.check, &col_name);
@@ -4600,7 +4600,7 @@ impl Schema {
                 return Err(LimboError::ParseError(format!(
                     "column {}.{} has a custom type. {CUSTOM_TYPES_REMOVED_ADVICE}",
                     btree.name.key(),
-                    column.name.as_deref().unwrap_or_default()
+                    column.name.as_str()
                 )));
             }
         }
@@ -6061,32 +6061,28 @@ impl Table {
     pub fn get_column_by_name(&self, name: &str) -> Option<(usize, &Column)> {
         match self {
             Self::BTree(table) => table.get_column(name),
-            Self::Virtual(table) => table.columns.iter().enumerate().find(|(_, col)| {
-                col.name
-                    .as_ref()
-                    .is_some_and(|n| crate::schema::ident::same(self.ident_rules(), n, name))
-            }),
+            Self::Virtual(table) => {
+                table.columns.iter().enumerate().find(|(_, col)| {
+                    crate::schema::ident::same(self.ident_rules(), &col.name, name)
+                })
+            }
             Self::FromClauseSubquery(from_clause_subquery) => from_clause_subquery
                 .columns
                 .iter()
                 .enumerate()
-                .find(|(_, col)| {
-                    col.name
-                        .as_ref()
-                        .is_some_and(|n| crate::schema::ident::same(self.ident_rules(), n, name))
-                }),
-            Self::RecursiveCteInput(input) => input.columns.iter().enumerate().find(|(_, col)| {
-                col.name
-                    .as_ref()
-                    .is_some_and(|n| crate::schema::ident::same(self.ident_rules(), n, name))
-            }),
+                .find(|(_, col)| crate::schema::ident::same(self.ident_rules(), &col.name, name)),
+            Self::RecursiveCteInput(input) => {
+                input.columns.iter().enumerate().find(|(_, col)| {
+                    crate::schema::ident::same(self.ident_rules(), &col.name, name)
+                })
+            }
         }
     }
 
     /// The name that the query gave column `index`. It differs from the name
     /// of the column when the column is one of two columns of a subquery with
     /// the same name: the later one is renamed, to `a:1` for `a`.
-    pub(crate) fn column_name_in_query(&self, index: usize) -> Option<&str> {
+    pub(crate) fn column_name_in_query(&self, index: usize) -> &str {
         let renamed_columns = match self {
             Self::FromClauseSubquery(subquery) => subquery.renamed_columns.as_slice(),
             Self::RecursiveCteInput(input) => input.renamed_columns.as_slice(),
@@ -6095,8 +6091,10 @@ impl Table {
         renamed_columns
             .iter()
             .find(|renamed| renamed.index == index)
-            .map(|renamed| renamed.name_in_query.as_str())
-            .or_else(|| self.columns()[index].name.as_deref())
+            .map_or_else(
+                || self.columns()[index].name.as_str(),
+                |renamed| renamed.name_in_query.as_str(),
+            )
     }
 
     pub(crate) fn parenthesized_join_columns(&self) -> Option<&[ParenthesizedJoinColumn]> {
@@ -6320,7 +6318,7 @@ impl GeneratedColGraph {
             if direct.get(j) {
                 bail_parse_error!(
                     "generated column \"{}\" cannot reference itself",
-                    col.name.as_deref().unwrap_or("?")
+                    col.name.as_str()
                 );
             }
             let direct_mask: ColumnMask = ColumnMask::try_from_iter(direct.iter())?;
@@ -6354,7 +6352,7 @@ impl GeneratedColGraph {
         if topological_sort.len() != n {
             let cycle_names: Vec<&str> = (0..n)
                 .filter(|i| in_degree[*i] > 0)
-                .filter_map(|i| columns[i].name.as_deref())
+                .map(|i| columns[i].name.as_str())
                 .try_collect()?;
             bail_parse_error!(
                 "circular dependency in generated columns: {}",
@@ -6649,9 +6647,7 @@ impl BTreeTable {
     /// Whether `column` is part of a UNIQUE, PRIMARY KEY or FOREIGN KEY of the
     /// table.
     pub(crate) fn is_key_column(&self, column: &Column) -> bool {
-        let Some(name) = column.name.as_deref() else {
-            return false;
-        };
+        let name = column.name.as_str();
         let unique_columns = self
             .unique_sets
             .iter()
@@ -6727,11 +6723,11 @@ impl BTreeTable {
             return Ok(());
         }
         let key_name = key_name.clone();
-        let Some(column) = self.columns.iter_mut().find(|col| {
-            col.name
-                .as_deref()
-                .is_some_and(|name| crate::schema::ident::same(self.name.rules(), name, &key_name))
-        }) else {
+        let Some(column) = self
+            .columns
+            .iter_mut()
+            .find(|col| crate::schema::ident::same(self.name.rules(), &col.name, &key_name))
+        else {
             return Ok(());
         };
         if column.is_rowid_alias() || column.is_array() {
@@ -6855,12 +6851,10 @@ impl BTreeTable {
     /// E.g. if table is CREATE TABLE t (a, b, c)
     /// then get_column("b") returns (1, &Column { .. })
     pub fn get_column(&self, name: &str) -> Option<(usize, &Column)> {
-        self.columns.iter().enumerate().find(|(_, column)| {
-            column
-                .name
-                .as_ref()
-                .is_some_and(|n| crate::schema::ident::same(self.name.rules(), n, name))
-        })
+        self.columns
+            .iter()
+            .enumerate()
+            .find(|(_, column)| crate::schema::ident::same(self.name.rules(), &column.name, name))
     }
 
     /// Builds a table from the SQLite text of its `CREATE TABLE`.
@@ -6949,7 +6943,7 @@ impl BTreeTable {
                 sql.push_str(", ");
             }
 
-            let column_name = column.name.as_ref().expect("column name is None");
+            let column_name = column.name.as_str();
             sql.push_str(&quote_ident(column_name));
 
             let written_ty_str = column.written_ty_str.as_deref().unwrap_or(&column.ty_str);
@@ -7256,11 +7250,11 @@ impl BTreeTable {
 
         if !has_rowid {
             for (pk_name, _) in primary_key_columns {
-                let Some((pk_idx, col)) = columns.iter().enumerate().find(|(_, col)| {
-                    col.name
-                        .as_ref()
-                        .is_some_and(|name| crate::schema::ident::same(rules, name, pk_name))
-                }) else {
+                let Some((pk_idx, col)) = columns
+                    .iter()
+                    .enumerate()
+                    .find(|(_, col)| crate::schema::ident::same(rules, &col.name, pk_name))
+                else {
                     continue;
                 };
                 if col.is_virtual_generated() || map[pk_idx] != usize::MAX {
@@ -7829,12 +7823,9 @@ fn find_column_index_by_name(
     columns: &[Column],
     col_name: &str,
 ) -> Option<usize> {
-    columns.iter().enumerate().find_map(|(i, col)| {
-        col.name
-            .as_ref()
-            .filter(|name| ident::same(rules, name, col_name))
-            .map(|_| i)
-    })
+    columns
+        .iter()
+        .position(|col| ident::same(rules, &col.name, col_name))
 }
 
 /// Peel an optional `COLLATE` wrapper off a PRIMARY KEY / UNIQUE table
@@ -8197,7 +8188,7 @@ pub fn create_table(
 
                 let gen_type = generated.map(|expr| GeneratedType::new(expr, generated_stored));
                 let mut col = Column::new(
-                    Some(name),
+                    name,
                     ty_str,
                     default,
                     gen_type,
@@ -8245,11 +8236,9 @@ pub fn create_table(
         }
 
         let pk_col_name = &primary_key_columns[0].0;
-        let pk_col = cols.iter().find(|c| {
-            c.name
-                .as_deref()
-                .is_some_and(|n| ident::same(rules, n, pk_col_name))
-        });
+        let pk_col = cols
+            .iter()
+            .find(|c| ident::same(rules, &c.name, pk_col_name));
 
         if let Some(col) = pk_col {
             if col.ty() != Type::Integer {
@@ -8283,7 +8272,7 @@ pub fn create_table(
                     && crate::schema::ident::same(
                         rules,
                         &us.columns.first().unwrap().name,
-                        col.name.as_ref().unwrap(),
+                        col.name.as_str(),
                     )
             });
             if let Some(u) = unique_set_w_only_rowid_alias {
@@ -8806,7 +8795,7 @@ impl ResolvedFkRef {
 
 #[derive(Debug, Clone)]
 pub struct Column {
-    pub name: Option<String>,
+    pub name: String,
     pub ty_str: String,
     /// The type name as written in the CREATE TABLE statement, when it is not
     /// the same as `ty_str`, which has its quotes removed and may not be
@@ -8926,11 +8915,7 @@ impl Column {
         self.info.affinity()
     }
 
-    pub fn new_default_text(
-        name: Option<String>,
-        ty_str: String,
-        default: Option<Box<Expr>>,
-    ) -> Self {
+    pub fn new_default_text(name: String, ty_str: String, default: Option<Box<Expr>>) -> Self {
         Self::new(
             name,
             ty_str,
@@ -8941,11 +8926,7 @@ impl Column {
             Default::default(),
         )
     }
-    pub fn new_default_integer(
-        name: Option<String>,
-        ty_str: String,
-        default: Option<Box<Expr>>,
-    ) -> Self {
+    pub fn new_default_integer(name: String, ty_str: String, default: Option<Box<Expr>>) -> Self {
         Self::new(
             name,
             ty_str,
@@ -8958,7 +8939,7 @@ impl Column {
     }
     #[inline]
     pub fn new(
-        name: Option<String>,
+        name: String,
         ty_str: String,
         default: Option<Box<Expr>>,
         generated: Option<GeneratedType>,
@@ -9088,7 +9069,7 @@ impl Column {
 
         let gen_type = generated.map(|expr| GeneratedType::new(expr, generated_stored));
         let mut col = Column::new(
-            Some(name.to_string()),
+            name.to_string(),
             ty_str,
             default,
             gen_type,
@@ -9154,7 +9135,7 @@ impl Column {
         if self.identity == Some(ast::IdentityKind::Always) {
             bail_parse_error!(
                 "cannot insert a non-DEFAULT value into column \"{}\"",
-                self.name.as_deref().unwrap_or_default()
+                self.name.as_str()
             );
         }
         Ok(())
@@ -9442,7 +9423,7 @@ impl Column {
             LimboError::InternalError(format!(
                 "STRICT column {}.{} has type {}, which is not INTEGER, REAL, TEXT, BLOB or ANY",
                 table_name.key(),
-                self.name.as_deref().unwrap_or(""),
+                self.name.as_str(),
                 self.ty_str
             ))
         })
@@ -9516,11 +9497,11 @@ fn shared_schema_table() -> Result<&'static (Arc<str>, Arc<Table>)> {
 
 pub fn sqlite_schema_table() -> Result<BTreeTable> {
     let columns = try_vec![
-        Column::new_default_text(Some("type".to_string()), "TEXT".to_string(), None),
-        Column::new_default_text(Some("name".to_string()), "TEXT".to_string(), None),
-        Column::new_default_text(Some("tbl_name".to_string()), "TEXT".to_string(), None),
-        Column::new_default_integer(Some("rootpage".to_string()), "INT".to_string(), None),
-        Column::new_default_text(Some("sql".to_string()), "TEXT".to_string(), None),
+        Column::new_default_text("type".to_string(), "TEXT".to_string(), None),
+        Column::new_default_text("name".to_string(), "TEXT".to_string(), None),
+        Column::new_default_text("tbl_name".to_string(), "TEXT".to_string(), None),
+        Column::new_default_integer("rootpage".to_string(), "INT".to_string(), None),
+        Column::new_default_text("sql".to_string(), "TEXT".to_string(), None),
     ]?;
     let logical_to_physical_map = BTreeTable::try_build_logical_to_physical_map(
         SqliteIdentRules::get(),
@@ -9937,7 +9918,7 @@ impl Index {
             let explicit_collation = constraint_columns.get(i).and_then(|c| c.collation);
             unique_cols
                 .push_within_capacity(IndexColumn {
-                    name: normalize_ident(table.name.rules(), col.name.as_ref().unwrap()),
+                    name: normalize_ident(table.name.rules(), col.name.as_str()),
                     order: *sort_order,
                     nulls_order: constraint_columns.get(i).and_then(|c| c.nulls_order),
                     pos_in_table,
@@ -10209,11 +10190,8 @@ mod tests {
     #[test]
     fn stateless_materialized_view_requires_current_version_marker() -> Result<()> {
         fn add_marker(schema: &mut Schema, name: &str, root_page: i64) -> Result<()> {
-            let version = Column::new_default_integer(
-                Some("version".to_string()),
-                "INTEGER".to_string(),
-                None,
-            );
+            let version =
+                Column::new_default_integer("version".to_string(), "INTEGER".to_string(), None);
             schema.add_btree_table(
                 NamespaceId::ROOT,
                 Arc::new(BTreeTable::new(
@@ -10316,7 +10294,7 @@ mod tests {
                 continue;
             };
             let column = Column::new(
-                Some("a".to_string()),
+                "a".to_string(),
                 "ANY".to_string(),
                 None,
                 None,
@@ -10373,7 +10351,7 @@ mod tests {
     fn test_automatic_index_nonexistent_column() {
         // Create a table with a primary key column that doesn't exist in the table
         let columns = vec![Column::new_default_integer(
-            Some("a".to_string()),
+            "a".to_string(),
             "INT".to_string(),
             None,
         )];
@@ -10708,7 +10686,7 @@ mod tests {
     /// A column without a declared type, like `a` in `CREATE TABLE t(a)`.
     fn stored_column(name: &str) -> Column {
         Column::new(
-            Some(name.to_string()),
+            name.to_string(),
             String::new(),
             None,
             None,
@@ -10727,7 +10705,7 @@ mod tests {
             .reduce(|sum, next| Expr::Binary(Box::new(sum), ast::Operator::Add, Box::new(next)))
             .expect("a generated column needs at least one source column");
         Column::new(
-            Some(name.to_string()),
+            name.to_string(),
             String::new(),
             None,
             Some(GeneratedType::new(Box::new(expr), false)),
@@ -10792,7 +10770,7 @@ mod tests {
             Affinity::None,
         ] {
             let mut col = Column::new(
-                Some("x".to_string()),
+                "x".to_string(),
                 "BLOB".to_string(),
                 None,
                 None,
@@ -10821,7 +10799,7 @@ mod tests {
             Affinity::None,
         ] {
             let mut col = Column::new(
-                Some("x".to_string()),
+                "x".to_string(),
                 "BLOB".to_string(),
                 None,
                 None,

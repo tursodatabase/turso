@@ -546,12 +546,7 @@ fn column_names(table: &BTreeTable) -> Vec<&str> {
     table
         .columns()
         .iter()
-        .map(|column| {
-            column
-                .name
-                .as_deref()
-                .expect("a column of a catalog has a name")
-        })
+        .map(|column| column.name.as_str())
         .collect()
 }
 

@@ -362,11 +362,11 @@ pub(super) fn resolve_qualified_on_ref(
     internal_id: TableInternalId,
     normalized_id: &str,
 ) -> Result<Option<QualifiedMatch>> {
-    if let Some(col_idx) = table.columns().iter().position(|c| {
-        c.name.as_ref().is_some_and(|name| {
-            crate::schema::ident::same(table.ident_rules(), name, normalized_id)
-        })
-    }) {
+    if let Some(col_idx) = table
+        .columns()
+        .iter()
+        .position(|c| crate::schema::ident::same(table.ident_rules(), &c.name, normalized_id))
+    {
         let col = table.columns().get(col_idx).unwrap();
         return Ok(Some(QualifiedMatch::Column {
             col_idx,
@@ -1712,13 +1712,11 @@ fn bind_doubly_qualified(
 
         if let Some(table) = table {
             let col_idx = table.columns().iter().position(|c| {
-                c.name.as_ref().is_some_and(|name| {
-                    crate::schema::ident::same(
-                        resolver.schema().ident_rules(),
-                        name,
-                        &normalized_col_name,
-                    )
-                })
+                crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    &c.name,
+                    &normalized_col_name,
+                )
             });
 
             if let Some(col_idx) = col_idx {
@@ -1759,9 +1757,11 @@ fn bind_doubly_qualified(
             .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
         if let Some((tbl_id, tbl)) = matching_tbl {
             let col_idx = tbl.columns().iter().position(|c| {
-                c.name.as_ref().is_some_and(|n| {
-                    crate::schema::ident::same(resolver.schema().ident_rules(), n, &normalized_col)
-                })
+                crate::schema::ident::same(
+                    resolver.schema().ident_rules(),
+                    &c.name,
+                    &normalized_col,
+                )
             });
             if let Some(col_idx) = col_idx {
                 let col = &tbl.columns()[col_idx];
@@ -2714,10 +2714,7 @@ fn record_of_named_row(
         if column.hidden() {
             continue;
         }
-        let name = table
-            .column_name_in_query(index)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("column{}", index + 1));
+        let name = table.column_name_in_query(index).to_string();
         fields.push((
             name,
             Box::new(Expr::Column {
@@ -2738,8 +2735,8 @@ fn name_in_query(table: &Table, name: &str) -> Option<String> {
     let index = table
         .columns()
         .iter()
-        .position(|column| column.name.as_deref() == Some(name))?;
-    table.column_name_in_query(index).map(str::to_string)
+        .position(|column| column.name == name)?;
+    Some(table.column_name_in_query(index).to_string())
 }
 
 /// An expression that is NULL exactly when an outer join left out the row of
@@ -3289,10 +3286,10 @@ fn outer_ref_merges_column(outer_ref: &OuterQueryReference, column_index: usize)
     let Some(join_info) = outer_ref.join_info.as_ref() else {
         return false;
     };
-    outer_ref.table.columns()[column_index]
-        .name
-        .as_deref()
-        .is_some_and(|name| join_info.merges_column(outer_ref.table.ident_rules(), name))
+    join_info.merges_column(
+        outer_ref.table.ident_rules(),
+        &outer_ref.table.columns()[column_index].name,
+    )
 }
 
 /// Match a qualified name against one table reference.
@@ -3555,9 +3552,7 @@ pub(super) fn find_custom_type_column<'a>(
         }
         let cols = joined_table.table.columns();
         if let Some(col_idx) = cols.iter().position(|c| {
-            c.name.as_ref().is_some_and(|n| {
-                crate::schema::ident::same(resolver.schema().ident_rules(), n, col_name)
-            })
+            crate::schema::ident::same(resolver.schema().ident_rules(), &c.name, col_name)
         }) {
             let col = &cols[col_idx];
             let type_def = resolver.schema().get_type_def_unchecked(&col.ty_str);

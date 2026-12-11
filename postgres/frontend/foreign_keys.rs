@@ -72,8 +72,8 @@ pub(crate) fn check_foreign_key_column_types(
             format!("foreign key constraint \"{constraint}\" cannot be implemented"),
             Some(format!(
                 "Key columns \"{}\" of the referencing table and \"{}\" of the referenced table are of incompatible types: {} and {}.",
-                referencing.name.as_deref().expect("table columns have names"),
-                referenced.name.as_deref().expect("table columns have names"),
+                referencing.name,
+                referenced.name,
                 type_in_message(&referencing_type),
                 type_in_message(&referenced_type),
             )),
