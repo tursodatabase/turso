@@ -1824,6 +1824,10 @@ impl<const N: usize> std::fmt::Write for StackText<N> {
 /// length of `source` first. `str::replace` starts with an empty `String`,
 /// which grows a few times for a short text. A short source is searched with
 /// `find_text`, which costs less than the setup of the general search.
+// Not inlined: when the compiler inlines this loop into `exec_replace`, its
+// one caller, it can stop inlining the `push_str` calls of the loop, and the
+// function then makes a call to grow the string for each part it copies.
+#[inline(never)]
 fn replace_all(source: &str, pattern: &str, replacement: &str) -> String {
     turso_assert!(
         !pattern.is_empty(),
