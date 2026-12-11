@@ -1,0 +1,157 @@
+# pg_attribute is a stored catalog. A statement that makes, changes or drops
+# a relation writes the rows of its columns.
+
+@database :memory:
+
+test pg-attribute-has-a-row-for-each-column-of-a-new-table {
+    CREATE TABLE t (id int PRIMARY KEY, name varchar(10) NOT NULL, tags text[], price numeric(8,2) DEFAULT 1, g int GENERATED ALWAYS AS IDENTITY, s int GENERATED ALWAYS AS (id * 2) STORED);
+    SELECT attnum, attname, format_type(atttypid, atttypmod), attnotnull, atthasdef, attndims, attidentity, attgenerated, attisdropped
+    FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    1|id|integer|t|f|0|||f
+    2|name|character varying(10)|t|f|0|||f
+    3|tags|text[]|f|f|1|||f
+    4|price|numeric(8,2)|f|t|0|||f
+    5|g|integer|t|f|0|a||f
+    6|s|integer|f|t|0||s|f
+}
+
+test pg-attribute-has-the-columns-of-an-index {
+    CREATE TABLE t (id int PRIMARY KEY, name varchar(10) NOT NULL);
+    CREATE INDEX t_idx ON t (name, id, name);
+    SELECT c.relname, a.attnum, a.attname, format_type(a.atttypid, a.atttypmod), a.attnotnull
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname IN ('t_idx', 't_pkey') ORDER BY c.relname, a.attnum;
+}
+expect {
+    t_idx|1|name|character varying(10)|f
+    t_idx|2|id|integer|f
+    t_idx|3|name1|character varying(10)|f
+    t_pkey|1|id|integer|f
+}
+
+test pg-attribute-has-the-columns-of-a-sequence {
+    CREATE SEQUENCE sq;
+    SELECT attnum, attname, format_type(atttypid, atttypmod), attnotnull
+    FROM pg_attribute WHERE attrelid = 'sq'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    1|last_value|bigint|t
+    2|log_cnt|bigint|t
+    3|is_called|boolean|t
+}
+
+# The attributes of an index keep their names.
+test pg-attribute-follows-a-renamed-column {
+    CREATE TABLE t (a int, b text);
+    CREATE INDEX t_b_idx ON t (b);
+    ALTER TABLE t RENAME COLUMN b TO c;
+    SELECT c.relname, a.attnum, a.attname
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname IN ('t', 't_b_idx') AND a.attnum > 0 ORDER BY c.relname, a.attnum;
+}
+expect {
+    t|1|a
+    t|2|c
+    t_b_idx|1|b
+}
+
+test pg-attribute-follows-an-added-column {
+    CREATE TABLE t (a int);
+    ALTER TABLE t ADD COLUMN b varchar(5) DEFAULT 'x';
+    SELECT attnum, attname, format_type(atttypid, atttypmod), atthasdef
+    FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    1|a|integer|f
+    2|b|character varying(5)|t
+}
+
+# PostgreSQL keeps the row of a dropped column, with attisdropped, and the
+# numbers of the later columns. Turso deletes the row and gives the later
+# columns new numbers.
+@compat-gap "syntax:alter-table"
+test pg-attribute-keeps-the-numbers-after-a-dropped-column {
+    CREATE TABLE t (a int, b int, c int);
+    ALTER TABLE t DROP COLUMN b;
+    ALTER TABLE t ADD COLUMN d int;
+    SELECT attnum, attname, attisdropped
+    FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    1|a|f
+    2|........pg.dropped.2........|t
+    3|c|f
+    4|d|f
+}
+expect @tursopg {
+    1|a|f
+    2|c|f
+    3|d|f
+}
+
+test pg-attribute-rows-go-with-a-dropped-relation {
+    CREATE TABLE t (a int PRIMARY KEY, b int);
+    CREATE INDEX t_b_idx ON t (b);
+    CREATE TABLE keep (x int);
+    DROP TABLE t;
+    SELECT c.relname, a.attname
+    FROM pg_attribute a LEFT JOIN pg_class c ON c.oid = a.attrelid
+    WHERE a.attrelid >= 16384 AND a.attnum > 0 ORDER BY 1, 2;
+}
+expect {
+    keep|x
+}
+
+test pg-attribute-rows-are-rolled-back-with-their-transaction {
+    CREATE TABLE t (a int);
+    BEGIN;
+    ALTER TABLE t ADD COLUMN b int;
+    CREATE TABLE u (x int);
+    ROLLBACK;
+    SELECT c.relname, a.attname
+    FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE a.attrelid >= 16384 AND a.attnum > 0 ORDER BY 1, 2;
+}
+expect {
+    t|a
+}
+
+# The rows of a catalog include its system columns, which have negative
+# numbers.
+test pg-attribute-has-the-columns-of-a-catalog {
+    SELECT attnum, attname, atttypid
+    FROM pg_attribute WHERE attrelid = 'pg_namespace'::regclass ORDER BY attnum;
+}
+expect {
+    -6|tableoid|26
+    -5|cmax|29
+    -4|xmax|28
+    -3|cmin|29
+    -2|xmin|28
+    -1|ctid|27
+    1|oid|26
+    2|nspname|19
+    3|nspowner|26
+    4|nspacl|1034
+}
+
+# attlen, attbyval, attalign and attstorage are those of the type of the
+# column. Turso holds the same attlen, attbyval and attalign for each type.
+@compat-gap "syntax:catalog"
+test pg-attribute-has-the-storage-facts-of-the-type {
+    CREATE TABLE t (i int, v varchar(10), n numeric(8,2));
+    SELECT attname, attlen, attbyval, attalign, attstorage
+    FROM pg_attribute WHERE attrelid = 't'::regclass AND attnum > 0 ORDER BY attnum;
+}
+expect {
+    i|4|t|i|p
+    v|-1|f|i|x
+    n|-1|f|i|m
+}
+expect @tursopg {
+    i|-1|t|i|p
+    v|-1|t|i|x
+    n|-1|t|i|m
+}

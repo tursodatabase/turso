@@ -32,7 +32,8 @@ use turso_core::security::roles::RoleId;
 use turso_core::{
     AccessStatement, Catalog, CatalogApply, CatalogCmd, CmdContext, CmdOrigin, CmpInsFlags,
     CollationSeq, Connection, CreateIndex, CreateTable, DropColumn, Insn, LimboError, LoadStep,
-    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName, SqliteCatalog, Value,
+    NewOwner, Numeric, OwnerColumn, ProgramBuilder, RelationName, RenameColumn, SqliteCatalog,
+    Value,
 };
 
 use turso_core::MAIN_DB_ID;
@@ -44,7 +45,7 @@ use turso_pg_parser::sqlstate::{
 
 use crate::acl::{Acl, Privileges, PUBLIC_OID};
 use crate::auth_members::role_does_not_exist;
-use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
+use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name, Attribute};
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
@@ -948,6 +949,7 @@ impl Catalog for PostgresCatalog {
                             table: Some(index.table),
                             indexed_table: IndexedTable::Oid(table_oid),
                             index: Some(new_index_of_statement(index)),
+                            attributes: crate::catalog::new_index_attributes(ctx, index),
                         },
                     )?;
                 }
@@ -965,6 +967,7 @@ impl Catalog for PostgresCatalog {
                             sequence.namespace,
                             sequence.name,
                             RelationKind::Sequence,
+                            crate::catalog::sequence_attributes(ctx.schema),
                         ),
                     )?;
                     if let Some(oid_reg) = oid_reg {
@@ -1009,6 +1012,12 @@ impl Catalog for PostgresCatalog {
                                 view.namespace,
                                 view.name,
                                 RelationKind::View,
+                                crate::catalog::new_view_attributes(
+                                    ctx.schema,
+                                    view.namespace,
+                                    view.select,
+                                    view.columns,
+                                )?,
                             )
                         },
                     )?;
@@ -1024,6 +1033,12 @@ impl Catalog for PostgresCatalog {
                                 view.namespace,
                                 view.name,
                                 RelationKind::MaterializedView,
+                                crate::catalog::new_view_attributes(
+                                    ctx.schema,
+                                    view.namespace,
+                                    view.select,
+                                    view.columns,
+                                )?,
                             )
                         },
                     )?;
@@ -1053,6 +1068,7 @@ impl Catalog for PostgresCatalog {
                 }
             }
             CatalogCmd::RenameColumn(column) => {
+                emit_renamed_column_attributes(program, ctx, column)?;
                 rename_owner_column(
                     program,
                     ctx,
@@ -1063,6 +1079,20 @@ impl Catalog for PostgresCatalog {
                 )?;
             }
             CatalogCmd::AlterColumn(column) => {
+                // The rows of the table in pg_attribute need the column as
+                // it is after the statement, which the command does not
+                // have. The PostgreSQL parser refuses each ALTER COLUMN, so
+                // only a statement in the syntax of the engine gets here.
+                let has_class_row = class_catalog(ctx.schema).is_some_and(|catalog| {
+                    catalog
+                        .get_by_name(column.namespace, column.table)
+                        .is_some()
+                });
+                if writes_class_rows(ctx)? && has_class_row {
+                    return Err(not_supported(
+                        "ALTER TABLE ... ALTER COLUMN on a table of a PostgreSQL database",
+                    ));
+                }
                 rename_owner_column(
                     program,
                     ctx,
@@ -1084,6 +1114,7 @@ impl Catalog for PostgresCatalog {
                         let set = constraint
                             .unique_set
                             .expect("a new UNIQUE constraint with an index has its set");
+                        let new_index = new_index_of_unique_set(constraint.table, set);
                         rows.new_relation(
                             program,
                             NewRelation {
@@ -1093,7 +1124,12 @@ impl Catalog for PostgresCatalog {
                                 kind: RelationKind::Index,
                                 table: Some(constraint.name),
                                 indexed_table: IndexedTable::Oid(table_oid),
-                                index: Some(new_index_of_unique_set(constraint.table, set)),
+                                attributes: crate::catalog::constraint_index_attributes(
+                                    ctx.schema,
+                                    constraint.table,
+                                    &new_index,
+                                ),
+                                index: Some(new_index),
                             },
                         )?;
                     }
@@ -1102,7 +1138,6 @@ impl Catalog for PostgresCatalog {
                 // index name.
                 refuse_constraint_name_of_table(ctx, constraint.namespace, constraint.table, name)?;
             }
-            // Column metadata is derived from the schema by the virtual catalog.
             CatalogCmd::AddColumn(column) => {
                 if ctx.database_id == MAIN_DB_ID {
                     refuse_changed_view_width(
@@ -1112,6 +1147,7 @@ impl Catalog for PostgresCatalog {
                         column.table,
                     )?;
                 }
+                emit_table_attributes(program, ctx, column.namespace, column.name, column.table)?;
             }
             // The statement drops the sequences that the column owns
             // itself, each with its class row.
@@ -1124,6 +1160,7 @@ impl Catalog for PostgresCatalog {
                     emit_dropped_column_comments(program, ctx, column)?;
                 }
                 emit_indkey_after_dropped_column(program, ctx, column)?;
+                emit_table_attributes(program, ctx, column.namespace, column.name, column.table)?;
             }
             CatalogCmd::DropType(ty) => {
                 let registered = ctx.schema.get_type_def_unchecked(ty.name).map_or_else(
@@ -1323,12 +1360,20 @@ struct NewRelation<'a> {
     /// What the row of an index in `pg_index` says. None for a relation
     /// that is not an index.
     index: Option<NewIndex>,
+    /// The columns of the relation, in order, for its rows in
+    /// `pg_attribute`.
+    attributes: Vec<Attribute>,
 }
 
 impl<'a> NewRelation<'a> {
     /// A relation that is not an index, named the same in PostgreSQL and in
     /// the schema.
-    fn of_relation(namespace: NamespaceId, name: &'a str, kind: RelationKind) -> Self {
+    fn of_relation(
+        namespace: NamespaceId,
+        name: &'a str,
+        kind: RelationKind,
+        attributes: Vec<Attribute>,
+    ) -> Self {
         Self {
             namespace,
             name,
@@ -1337,6 +1382,7 @@ impl<'a> NewRelation<'a> {
             table: None,
             indexed_table: IndexedTable::None,
             index: None,
+            attributes,
         }
     }
 }
@@ -1364,7 +1410,16 @@ fn emit_new_table_rows(
         program,
         NewRelation {
             name: table.written_name.as_str(),
-            ..NewRelation::of_relation(table.namespace, table.name, RelationKind::Table)
+            ..NewRelation::of_relation(
+                table.namespace,
+                table.name,
+                RelationKind::Table,
+                crate::catalog::table_attributes(
+                    rows.schema,
+                    table.table.columns(),
+                    table.table.is_strict,
+                ),
+            )
         },
     )?
     else {
@@ -1389,6 +1444,7 @@ fn emit_new_table_rows(
                 kind: RelationKind::Index,
                 table: Some(table.name),
                 indexed_table: IndexedTable::Register(table_oid_reg),
+                attributes: crate::catalog::constraint_index_attributes(rows.schema, btree, &index),
                 index: Some(index),
             },
         )?;
@@ -1566,6 +1622,54 @@ fn constraint_index_name(
     available_object_name(table_name, columns.as_deref(), label, |name| {
         Ok(is_taken(name))
     })
+}
+
+/// Writes the rows in `pg_attribute` of the table that the schema calls
+/// `name`, which has the columns of `table` after the statement. A table
+/// without a class row has no rows.
+fn emit_table_attributes(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    namespace: NamespaceId,
+    name: &str,
+    table: &BTreeTable,
+) -> turso_core::Result<()> {
+    if !writes_class_rows(ctx)? {
+        return Ok(());
+    }
+    let Some(class) =
+        class_catalog(ctx.schema).and_then(|catalog| catalog.get_by_name(namespace, name))
+    else {
+        return Ok(());
+    };
+    crate::attributes::emit_replace_attributes(
+        program,
+        ctx.schema,
+        class.oid,
+        &crate::catalog::table_attributes(ctx.schema, table.columns(), table.is_strict),
+    )
+}
+
+/// Writes the rows in `pg_attribute` of the table whose column gets a new
+/// name.
+fn emit_renamed_column_attributes(
+    program: &mut ProgramBuilder,
+    ctx: &CmdContext<'_>,
+    column: &RenameColumn<'_>,
+) -> turso_core::Result<()> {
+    if !writes_class_rows(ctx)? {
+        return Ok(());
+    }
+    let Some((oid, attributes)) = crate::catalog::table_attributes_after_renamed_column(
+        ctx.schema,
+        column.namespace,
+        column.table,
+        column.old_name,
+        column.new_name.as_str(),
+    ) else {
+        return Ok(());
+    };
+    crate::attributes::emit_replace_attributes(program, ctx.schema, oid, &attributes)
 }
 
 /// Writes the new `indkey` of each index of the table that loses a column.
@@ -1755,6 +1859,7 @@ impl<'a> ClassRowWriter<'a> {
         if class.relkind == RelationKind::Index {
             crate::indexes::emit_drop_index(program, self.schema, class.oid)?;
         }
+        crate::attributes::emit_delete_attributes(program, self.schema, class.oid)?;
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
     }
@@ -1775,6 +1880,7 @@ impl<'a> ClassRowWriter<'a> {
         };
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
         crate::indexes::emit_drop_index(program, self.schema, class.oid)?;
+        crate::attributes::emit_delete_attributes(program, self.schema, class.oid)?;
         emit_class_row_delete_rowid_primary_key_index(program, &self.cursors, table_oid, class.oid);
         Ok(())
     }
@@ -2353,6 +2459,7 @@ fn emit_class_row_insert(
     if let Some(index) = &new.index {
         crate::indexes::emit_new_index(program, ctx.schema, oid_reg, indexed_table_reg, index)?;
     }
+    crate::attributes::emit_new_attributes(program, ctx.schema, oid_reg, &new.attributes)?;
 
     let engine_owner_reg = program.alloc_register();
     program.emit_insn(Insn::Integer {

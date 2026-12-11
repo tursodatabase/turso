@@ -1,4 +1,5 @@
 mod alter_table_add_constraint;
+mod attributes;
 mod catalog;
 mod classes;
 mod copy;
