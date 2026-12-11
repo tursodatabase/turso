@@ -9,6 +9,10 @@ on:
       - v*
   pull_request:
 
+# No job writes with GITHUB_TOKEN. publish asks for id-token itself.
+permissions:
+  contents: read
+
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_NET_RETRY: 10
