@@ -206,20 +206,26 @@ jobs:
         run: npm install
         working-directory: examples/react-native
 
-      # The download cache keeps the pods that pod install fetched before,
-      # such as the prebuilt React Native and Hermes tarballs from Maven
-      # Central, and the spec repo keeps the cdn.cocoapods.org source. Both
-      # only hold downloads, so an entry from an older Podfile.lock is safe:
-      # pod install fetches what it lacks.
-      - name: Cache CocoaPods downloads
-        uses: actions/cache@v4
+      # React Native 0.83.1 downloads its prebuilt core, dependencies and
+      # Hermes tarballs (debug and release, about 206 MB) from Maven Central
+      # into Pods/*-artifacts with curl, and skips a file that exists
+      # (scripts/cocoapods/rncore.rb, rndependencies.rb and
+      # sdks/hermes-engine/hermes-utils.rb). CocoaPods downloads the Hermes
+      # debug tarball once more into its own cache. The rest of Pods is
+      # build input and is not cached. Only main saves, as for the Rust
+      # caches: pull requests do not add their own copies, and no entry that
+      # main or a tag restores comes from a pull request, even on a cache
+      # backend that does not keep branches apart.
+      - name: Restore React Native tarballs
+        id: rn-tarballs
+        uses: actions/cache/restore@v4
         with:
           path: |
+            examples/react-native/ios/Pods/ReactNativeCore-artifacts
+            examples/react-native/ios/Pods/ReactNativeDependencies-artifacts
+            examples/react-native/ios/Pods/hermes-engine-artifacts
             ~/Library/Caches/CocoaPods
-            ~/.cocoapods/repos
-          key: ${{ runner.os }}-cocoapods-${{ hashFiles('examples/react-native/ios/Podfile.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cocoapods-
+          key: ${{ runner.os }}-rn-tarballs-v1-${{ hashFiles('examples/react-native/package.json', 'examples/react-native/ios/Podfile.lock') }}
 
       # pod install contacts Maven Central even when the cache holds every
       # tarball, because React Native's podspecs check that the artifacts of
@@ -259,6 +265,17 @@ jobs:
             ARCHS=arm64 \
             ONLY_ACTIVE_ARCH=YES
         working-directory: examples/react-native/ios
+
+      - name: Save React Native tarballs
+        if: github.ref == 'refs/heads/main' && steps.rn-tarballs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            examples/react-native/ios/Pods/ReactNativeCore-artifacts
+            examples/react-native/ios/Pods/ReactNativeDependencies-artifacts
+            examples/react-native/ios/Pods/hermes-engine-artifacts
+            ~/Library/Caches/CocoaPods
+          key: ${{ steps.rn-tarballs.outputs.cache-primary-key }}
 
   publish:
     name: Publish to npm
