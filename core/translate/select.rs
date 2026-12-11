@@ -1,9 +1,9 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    result_column_name_from_subquery, Distinctness, InSeekSource, JoinOrderMember,
-    NamedWindowBound, NamedWindowDef, Operation, OuterQueryReference, QueryDestination, Search,
-    TableReferences, Window,
+    default_column_name, result_column_name_from_subquery, Distinctness, InSeekSource,
+    JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation, OuterQueryReference,
+    QueryDestination, Search, TableReferences, Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
@@ -1798,7 +1798,7 @@ fn prepare_values_plan(
         result_columns.push(ResultSetColumn {
             // these result_columns work as placeholders for the values, so the expr doesn't matter
             expr: ast::Expr::Literal(ast::Literal::Numeric(i.to_string())),
-            alias: Some(format!("column{}", i + 1)),
+            alias: Some(default_column_name(i)),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
