@@ -29,7 +29,7 @@ use crate::{
         Resolver,
     },
     types::Value,
-    util::{exprs_are_equivalent, parse_numeric_literal},
+    util::{exprs_are_equivalent, parse_numeric_literal, predicate_terms_are_equivalent},
     vdbe::affinity::Affinity,
     Result,
 };
@@ -1636,13 +1636,18 @@ pub fn ordered_ephemeral_key_columns(constraints: &[&Constraint]) -> SmallVec<[u
     ordered
 }
 
-fn query_term_implies_predicate(query: &ast::Expr, predicate: &ast::Expr) -> bool {
-    if exprs_are_equivalent(query, predicate) {
+fn query_term_implies_predicate(
+    query: &ast::Expr,
+    predicate: &ast::Expr,
+    columns: &[Column],
+) -> bool {
+    if predicate_terms_are_equivalent(query, predicate, None, columns) {
         return true;
     }
     let implied = match unwrap_parens(predicate).unwrap_or(predicate) {
         ast::Expr::Binary(left, ast::Operator::Or, right) => {
-            query_term_implies_predicate(query, left) || query_term_implies_predicate(query, right)
+            query_term_implies_predicate(query, left, columns)
+                || query_term_implies_predicate(query, right, columns)
         }
         predicate => null_test(predicate).is_some_and(|(operand, is_null)| {
             // SQLite parses `x ISNULL` like `x IS NULL`, and `x NOTNULL` like
@@ -1656,7 +1661,7 @@ fn query_term_implies_predicate(query: &ast::Expr, predicate: &ast::Expr) -> boo
     // `iif(x, y)` is TRUE only when `x` is TRUE, so it implies what `x` implies.
     implied
         || iif_condition(query)
-            .is_some_and(|condition| query_term_implies_predicate(condition, predicate))
+            .is_some_and(|condition| query_term_implies_predicate(condition, predicate, columns))
 }
 
 /// Returns `(x, true)` for `x IS NULL` and `x ISNULL`, and `(x, false)` for
@@ -1859,29 +1864,39 @@ pub(super) fn partial_index_predicate_terms(
     rewrite_between_exprs(&mut bound, None).ok()?;
     let mut index_conjuncts: Vec<ast::Expr> = Vec::new();
     break_predicate_at_and_boundaries(bound, &mut index_conjuncts);
+    let columns = table_reference.columns();
     let mut matched_terms = SmallVec::<[usize; 4]>::new();
     for index_conjunct in index_conjuncts.iter() {
         // As in SQLite's whereUsablePartialIndex(), a term must not prove the
         // conjunct when the conjunct's columns belong to no table: then the
         // proof does not depend on the rows of this table.
         let unbound_conjunct = without_table_columns(index_conjunct);
-        let proves_from_table =
-            |term: &WhereTerm| !query_term_implies_predicate(&term.expr, &unbound_conjunct);
+        let proves_from_table = |term: &WhereTerm| {
+            !query_term_implies_predicate(&term.expr, &unbound_conjunct, columns)
+        };
         // A term that is the conjunct is true for every row in the index, so
-        // it is consumed. Look for one first: a covering index read relies on
-        // it (see `JoinedTable::apply_expression_index_coverage`).
-        if let Some((term_idx, _)) = usable_terms().find(|(_, term)| {
-            exprs_are_equivalent(index_conjunct, &term.expr) && proves_from_table(term)
+        // it is consumed. Consume every such term, such as both `x = 0` and
+        // `x = FALSE`: a covering index read relies on it (see
+        // `JoinedTable::apply_expression_index_coverage`), and the index may
+        // not store the columns of a term that stays a filter.
+        let mut found = false;
+        for (term_idx, _) in usable_terms().filter(|(_, term)| {
+            predicate_terms_are_equivalent(index_conjunct, &term.expr, None, columns)
+                && proves_from_table(term)
         }) {
+            found = true;
             if !matched_terms.contains(&term_idx) {
                 matched_terms.push(term_idx);
             }
+        }
+        if found {
             continue;
         }
         // A term that only implies the conjunct, such as one that proves one
         // branch of an OR, makes the index usable but stays a filter.
         usable_terms().find(|(_, term)| {
-            query_term_implies_predicate(&term.expr, index_conjunct) && proves_from_table(term)
+            query_term_implies_predicate(&term.expr, index_conjunct, columns)
+                && proves_from_table(term)
         })?;
     }
     Some(matched_terms)
