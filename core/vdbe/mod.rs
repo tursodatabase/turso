@@ -1212,6 +1212,8 @@ pub struct ProgramState {
     extension_state: crate::native_ext::ExtensionState,
     pub pc: InsnReference,
     cursors: Vec<Option<Cursor>>,
+    /// The MVCC cursors that the last run of the statement closed, by cursor id.
+    idle_mvcc_cursors: Vec<Option<Box<crate::MvCursor>>>,
     /// Database id associated with each opened cursor. Ephemeral and pseudo
     /// cursors have no database id. Most statements have one cursor, which
     /// the list keeps inline with no allocation, in the size of a Vec.
@@ -1449,6 +1451,7 @@ impl ProgramState {
             extension_state: crate::native_ext::ExtensionState::None,
             pc: 0,
             cursors,
+            idle_mvcc_cursors: Vec::new(),
             cursor_databases,
             index_methods: None,
             cursor_seqs: Vec::new(),
@@ -1634,6 +1637,41 @@ impl ProgramState {
             )
     }
 
+    /// Keeps an MVCC cursor of the main database for the next run of the statement, if the
+    /// cursor did not open its B-tree. Gives any other cursor to
+    /// [recycle](crate::storage::btree::CursorTrait::recycle). A kept cursor of an attached
+    /// database would keep the database open after a DETACH.
+    fn keep_idle_mvcc_cursor(
+        &mut self,
+        cursor_id: usize,
+        cursor: Box<dyn crate::storage::btree::CursorTrait>,
+    ) {
+        let any: &dyn std::any::Any = &*cursor;
+        if self.cursor_databases[cursor_id] != Some(crate::MAIN_DB_ID)
+            || !any.is::<crate::MvCursor>()
+        {
+            cursor.recycle();
+            return;
+        }
+        let cursor: Box<dyn std::any::Any> = cursor;
+        let cursor = cursor
+            .downcast::<crate::MvCursor>()
+            .expect("the type was checked above");
+        match cursor.into_idle() {
+            Ok(idle) => {
+                if self.idle_mvcc_cursors.len() <= cursor_id {
+                    self.idle_mvcc_cursors.resize_with(cursor_id + 1, || None);
+                }
+                self.idle_mvcc_cursors[cursor_id] = Some(idle);
+            }
+            Err(opened) => crate::storage::btree::CursorTrait::recycle(opened),
+        }
+    }
+
+    fn take_idle_mvcc_cursor(&mut self, cursor_id: usize) -> Option<Box<crate::MvCursor>> {
+        self.idle_mvcc_cursors.get_mut(cursor_id)?.take()
+    }
+
     pub fn reset(&mut self, max_registers: Option<usize>, max_cursors: Option<usize>) {
         turso_assert!(
             !self.is_active_read && !self.is_active_destroy,
@@ -1661,6 +1699,7 @@ impl ProgramState {
             if !self.deferred_seeks.is_empty() {
                 self.deferred_seeks.resize(max_cursors, None);
             }
+            self.idle_mvcc_cursors.truncate(max_cursors);
         }
         self.result_row = None;
         if let Some(max_registers) = max_registers {
@@ -1668,12 +1707,14 @@ impl ProgramState {
             self.registers.resize(max_registers);
         }
         // reset cursors as they can have cached information which will be no longer relevant on next program execution
-        self.cursor_databases.fill(None);
-        for (cursor_id, cursor) in self.cursors.iter_mut().enumerate() {
+        // The loop reads `cursor_databases` to choose the cursors to keep, so it is cleared
+        // after the loop.
+        for id in 0..self.cursors.len() {
+            let cursor = &mut self.cursors[id];
             let context = self
                 .index_methods
                 .as_deref_mut()
-                .and_then(|index_methods| index_methods.contexts.get_mut(cursor_id))
+                .and_then(|index_methods| index_methods.contexts.get_mut(id))
                 .and_then(Option::take);
             if let (Some(Cursor::IndexMethod(cursor)), Some(context)) =
                 (cursor.as_mut(), context.as_ref())
@@ -1684,10 +1725,11 @@ impl ProgramState {
                 Some(Cursor::BTree(cursor, ..)) => {
                     crate::storage::btree::CursorTrait::recycle(cursor)
                 }
-                Some(Cursor::Dyn(cursor, ..)) => cursor.recycle(),
+                Some(Cursor::Dyn(cursor, ..)) => self.keep_idle_mvcc_cursor(id, cursor),
                 _ => {}
             }
         }
+        self.cursor_databases.fill(None);
         if let Some(index_methods) = self.index_methods.as_deref_mut() {
             for (mut cursor, context) in index_methods.closed_cursors.drain(..) {
                 cursor.close(&context);
