@@ -245,6 +245,22 @@ impl Constraint {
         }
     }
 
+    /// Whether this is `x IN (value, ...)` on a column of the table, which an
+    /// index search can use as one key column: it seeks once for each value.
+    /// The values must not read a table of the query, because the search reads
+    /// them into a temporary index before its loop starts.
+    fn is_in_list_seek_key(&self, where_clause: &[WhereTerm]) -> bool {
+        matches!(self.operator, ConstraintOperator::In { not: false, .. })
+            && !self.is_rowid
+            && self.table_col_pos.is_some()
+            && self.lhs_mask.is_empty()
+            && !self.constraining_expr_is_volatile
+            && matches!(
+                where_clause[self.where_clause_pos.0].expr,
+                ast::Expr::InList { .. }
+            )
+    }
+
     /// Whether this constraint can drive an index seek on its target column.
     /// Whether the term can drive a seek in a temporary index built over
     /// `columns`, whose key columns have the collation of their table column.
@@ -1081,7 +1097,7 @@ pub fn table_constraints_from_where_clause(
                     constraining_expr: None,
                     lhs_mask: rhs_mask,
                     selectivity,
-                    usable: false, // IN uses a separate seek path, not the range-seek model
+                    usable: false, // `is_in_list_seek_key` decides if an IN is a seek key column
                     outer_join_compatible: can_use_before_null_extension(false),
                     is_rowid,
                     comparison_affinity: cmp_aff,
@@ -1191,13 +1207,16 @@ pub fn table_constraints_from_where_clause(
 
     // For each constraint we found, add a reference to it for each index that may be able to use it.
     for (i, constraint) in cs.constraints.iter_mut().enumerate() {
+        let is_in_key = constraint.is_in_list_seek_key(where_clause);
         // Skip constraints that don't participate in range-seek matching (IN, collation mismatches)
-        if !constraint.usable || !constraint.outer_join_compatible {
+        if !(constraint.usable || is_in_key) || !constraint.outer_join_compatible {
             continue;
         }
 
-        if constraint.is_rowid
-            || rowid_alias_column.is_some_and(|p| constraint.table_col_pos == Some(p))
+        // An IN on the rowid uses [crate::translate::plan::Search::InSeek].
+        if !is_in_key
+            && (constraint.is_rowid
+                || rowid_alias_column.is_some_and(|p| constraint.table_col_pos == Some(p)))
         {
             let rowid_candidate = cs
                 .candidates
@@ -1230,6 +1249,11 @@ pub fn table_constraints_from_where_clause(
                     .as_ref()
                     .and_then(|e| index_expression_position(index, e, table_reference)),
             } {
+                // FIXME: An IN on the first index column still uses
+                // [crate::translate::plan::Search::InSeek].
+                if is_in_key && (position_in_index == 0 || index.ephemeral) {
+                    continue;
+                }
                 // An index seek compares keys with the index column's
                 // collation, so the index serves the term only when that
                 // is the collation the term compares with.
@@ -1608,6 +1632,12 @@ pub fn fill_usable_constraints_for_lhs_mask(
             // can participate in the seek key.
             break;
         }
+        if usable.last().is_some_and(RangeConstraintRef::is_in_key) {
+            // FIXME: SQLite also uses the key columns after an IN column. The
+            // seek key stops at the IN column until the loop code supports
+            // more than one IN column and a range after an IN column.
+            break;
+        }
         let operator = constraints[cref.constraint_vec_pos].operator;
         let table_col_pos = constraints[cref.constraint_vec_pos].table_col_pos;
         if is_equality_operator(operator)
@@ -1632,6 +1662,26 @@ pub fn fill_usable_constraints_for_lhs_mask(
                 }),
                 lower_bound: None,
                 upper_bound: None,
+            },
+            None => match operator {
+                ConstraintOperator::In {
+                    not: false,
+                    estimated_values,
+                    ..
+                } => RangeConstraintRef {
+                    table_col_pos,
+                    index_col_pos: cref.index_col_pos,
+                    sort_order: cref.sort_order,
+                    nulls_order: cref.nulls_order,
+                    eq: Some(EqConstraintRef {
+                        constraint_pos: cref.constraint_vec_pos,
+                        null_matching: false,
+                        in_values: Some(estimated_values),
+                    }),
+                    lower_bound: None,
+                    upper_bound: None,
+                },
+                _ => continue,
             },
             Some(ast::Operator::Greater) | Some(ast::Operator::GreaterEquals) => {
                 RangeConstraintRef {
