@@ -5115,18 +5115,23 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .unwrap_or(u64::MAX)
     }
 
-    pub(crate) fn read_snapshot(&self, tx_id: TxID) -> Result<MvccReadSnapshot> {
+    /// The snapshot and the [`TxSharedState`] that a cursor of transaction `tx_id` uses.
+    pub(crate) fn cursor_tx_state(
+        &self,
+        tx_id: TxID,
+    ) -> Result<(MvccReadSnapshot, Arc<TxSharedState>)> {
         let tx = self
             .txs
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
         turso_assert_eq!(tx.state, TransactionState::Active);
-        Ok(MvccReadSnapshot {
+        let snapshot = MvccReadSnapshot {
             tx_id,
             begin_ts: tx.begin_ts,
             read_mark: tx.read_mark,
-        })
+        };
+        Ok((snapshot, tx.shared.clone()))
     }
 
     /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
@@ -9113,14 +9118,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.index_rows_epoch.fetch_add(1, Ordering::SeqCst);
         #[cfg(shuttle)]
         crate::thread::yield_now();
-    }
-
-    /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
-    pub(crate) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
-        self.txs
-            .get(&tx_id)
-            .map(|tx| tx.value().shared.clone())
-            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
     }
 
     /// Current epoch of table version changes; see the field docs.
