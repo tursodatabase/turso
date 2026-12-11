@@ -75,12 +75,10 @@ mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
 
 #[cfg(feature = "conn_raw_api")]
-use super::persistent_storage::logical_log::{
-    parse_ops_from_plaintext, LogSerializer, LOG_RECORD_PREFIX_SIZE,
-};
+use super::persistent_storage::logical_log::{parse_ops_from_plaintext, LogSerializer};
 use super::persistent_storage::logical_log::{
     HeaderReadResult, IndexOpKind, ParsedOp, StreamingLogicalLogReader, StreamingResult,
-    LOG_HDR_SIZE,
+    LOG_HDR_SIZE, LOG_RECORD_PREFIX_SIZE,
 };
 #[cfg(feature = "conn_raw_api")]
 use super::portable_logical::{
@@ -825,16 +823,23 @@ pub struct LogRecord {
 }
 
 impl LogRecord {
+    #[cfg(any(test, feature = "test_helper", feature = "aristo-instr"))]
     #[cfg_attr(
         feature = "aristo-instr",
         aristo::instrument::expose_pub(as = "new_for_test")
     )]
     pub(crate) fn new(tx_timestamp: TxID, alloc: DynAllocator) -> Result<Self> {
-        let buf: DynVec<u8> = crate::alloc::try_vec![
-            0;
-            crate::mvcc::persistent_storage::logical_log::LOG_RECORD_PREFIX_SIZE;
-            alloc
-        ]?;
+        Self::with_payload_capacity(tx_timestamp, 0, alloc)
+    }
+
+    fn with_payload_capacity(
+        tx_timestamp: TxID,
+        payload_capacity: usize,
+        alloc: DynAllocator,
+    ) -> Result<Self> {
+        let mut buf =
+            DynVec::try_with_capacity_in(LOG_RECORD_PREFIX_SIZE + payload_capacity, alloc)?;
+        buf.resize(LOG_RECORD_PREFIX_SIZE, 0);
         Ok(Self {
             tx_timestamp,
             // Pre-reserve the framing prefix at the front of buf:
@@ -1868,6 +1873,10 @@ pub struct RewriteLiveVersionsCtx {
     pub cursor: usize,
 }
 
+/// Guess of the bytes that one row takes in the log record, used to reserve
+/// space for the record.
+const EXPECTED_LOG_OP_SIZE: usize = 64;
+
 /// How many rowids `BuildLogRecord` / `RewriteLiveVersions` process before
 /// yielding to the executor. Picked to amortize state-machine overhead
 /// while keeping a CREATE INDEX on a 2M-row table responsive.
@@ -2348,9 +2357,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         } else {
             None
         };
+        // The two extra ops make room for the database header and the trailer.
+        // The cap keeps a wrong guess cheap for a large write set.
+        let expected_ops = tx.write_set.lock().len().min(MVCC_COMMIT_BATCH_SIZE) + 2;
+        let payload_capacity = expected_ops * EXPECTED_LOG_OP_SIZE;
         self.state = CommitState::BuildLogRecord(BuildLogRecordCtx {
             end_ts,
-            log_record: LogRecord::new(end_ts, mvcc_store.logical_log_allocator())?,
+            log_record: LogRecord::with_payload_capacity(
+                end_ts,
+                payload_capacity,
+                mvcc_store.logical_log_allocator(),
+            )?,
             cursor: 0,
             schema_process: true,
             pending_header,
