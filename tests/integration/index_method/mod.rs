@@ -2680,6 +2680,205 @@ fn fts_dropped_connection_mid_transaction_releases_locks(tmp_db: TempDatabase) {
     );
 }
 
+/// An MVCC database with FTS indexes and VACUUM, and a `docs` table with an FTS index on
+/// `body` that holds one row that matches "hello".
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+fn fts_mvcc_db_with_vacuum(name: &str) -> TempDatabase {
+    let tmp_db = TempDatabase::builder()
+        .with_db_name(name)
+        .with_opts(
+            turso_core::DatabaseOpts::new()
+                .with_index_method(true)
+                .with_vacuum(true),
+        )
+        .with_mvcc(true)
+        .build();
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE docs(id INTEGER PRIMARY KEY, body TEXT)")
+        .unwrap();
+    conn.execute("CREATE INDEX docs_fts ON docs USING fts(body)")
+        .unwrap();
+    conn.execute("INSERT INTO docs VALUES (1, 'hello'), (2, 'hello')")
+        .unwrap();
+    tmp_db
+}
+
+/// Steps `statement` until it gives a row, is done or fails, and runs its IO.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+fn fts_step(statement: &mut turso_core::Statement) -> Result<turso_core::StepResult> {
+    loop {
+        match statement.step()? {
+            turso_core::StepResult::IO => statement.get_pager().io.step()?,
+            result => return Ok(result),
+        }
+    }
+}
+
+/// Runs a TRUNCATE checkpoint and then VACUUM on a new connection, and returns the result
+/// of VACUUM.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+fn fts_checkpoint_and_vacuum(tmp_db: &TempDatabase) -> turso_core::StepResult {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+    let mut vacuum = conn.prepare("VACUUM").unwrap();
+    fts_step(&mut vacuum).unwrap()
+}
+
+/// An FTS SELECT that is done but not reset reads no more rows, so it must not keep the
+/// row versions of its snapshot. VACUUM then runs, as on a database without MVCC.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[test]
+fn fts_select_done_but_not_reset_does_not_block_vacuum_mvcc() {
+    let tmp_db = fts_mvcc_db_with_vacuum("fts-select-done-vacuum.db");
+    let conn = tmp_db.connect_limbo();
+    let mut select = conn
+        .prepare("SELECT id FROM docs WHERE fts_match(body, 'hello')")
+        .unwrap();
+    let mut rows = 0;
+    while let turso_core::StepResult::Row = fts_step(&mut select).unwrap() {
+        rows += 1;
+    }
+    assert_eq!(rows, 2);
+    assert!(matches!(
+        fts_checkpoint_and_vacuum(&tmp_db),
+        turso_core::StepResult::Done
+    ));
+    drop(select);
+}
+
+/// A SELECT through an index method that failed and is not reset reads no more rows, so
+/// the MVCC cursors of the index method must not keep the row versions of its snapshot.
+/// Each later step returns the same error. The FTS index method closes its MVCC cursor
+/// when the statement fails, but the toy vector index method keeps its cursors open.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[test]
+fn index_method_select_failed_but_not_reset_does_not_block_vacuum_mvcc() {
+    let tmp_db = fts_mvcc_db_with_vacuum("index-method-select-failed-vacuum.db");
+    let conn = tmp_db.connect_limbo();
+    conn.execute("CREATE TABLE vectors(id INTEGER PRIMARY KEY, embedding)")
+        .unwrap();
+    conn.execute("CREATE INDEX vectors_idx ON vectors USING toy_vector_sparse_ivf (embedding)")
+        .unwrap();
+    conn.execute(
+        "INSERT INTO vectors VALUES \
+         (1, vector32_sparse('[1, 0, 0]')), \
+         (2, vector32_sparse('[0, 1, 0]'))",
+    )
+    .unwrap();
+    let mut select = conn
+        .prepare(
+            "SELECT id, json('x' || id) FROM vectors \
+             ORDER BY vector_distance_jaccard(embedding, vector32_sparse('[1, 0, 0]')) \
+             LIMIT 2",
+        )
+        .unwrap();
+    let error = loop {
+        match fts_step(&mut select) {
+            Ok(turso_core::StepResult::Row) => {}
+            Ok(result) => panic!("expected an error, got {result:?}"),
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(
+        fts_step(&mut select).unwrap_err().to_string(),
+        error.to_string()
+    );
+    assert!(matches!(
+        fts_checkpoint_and_vacuum(&tmp_db),
+        turso_core::StepResult::Done
+    ));
+    drop(select);
+}
+
+/// A commit that writes an FTS index runs the automatic checkpoint, so the logical log
+/// stays short. The FTS cursor of the statement holds an MVCC cursor inside, and that
+/// cursor must not block the checkpoint, in autocommit mode and after `COMMIT`.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[test]
+fn fts_commits_run_the_automatic_checkpoint_mvcc() {
+    for explicit in [false, true] {
+        let tmp_db = fts_mvcc_db_with_vacuum(&format!("fts-auto-checkpoint-{explicit}.db"));
+        let conn = tmp_db.connect_limbo();
+        conn.execute("PRAGMA mvcc_checkpoint_threshold = 1")
+            .unwrap();
+        for id in 3..40 {
+            if explicit {
+                conn.execute("BEGIN").unwrap();
+            }
+            conn.execute(format!("INSERT INTO docs VALUES ({id}, 'hello')"))
+                .unwrap();
+            if explicit {
+                conn.execute("COMMIT").unwrap();
+            }
+        }
+        let log_size = conn
+            .mv_store()
+            .as_ref()
+            .unwrap()
+            .debug_gc_snapshot()
+            .logical_log_size;
+        assert!(log_size < 4096, "explicit {explicit}: log size {log_size}");
+        assert_eq!(fts_ids(&conn, "hello"), (1..40).collect::<Vec<_>>());
+    }
+}
+
+/// The FTS cursor of an INSERT that is done but not reset closes. The transaction still
+/// publishes the FTS changes of the INSERT at COMMIT and discards them at ROLLBACK.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[test]
+fn fts_insert_done_but_not_reset_in_transaction_mvcc() {
+    for (end, ids) in [("COMMIT", vec![1, 2, 3]), ("ROLLBACK", vec![1, 2])] {
+        let tmp_db = fts_mvcc_db_with_vacuum(&format!("fts-insert-done-{end}.db"));
+        let conn = tmp_db.connect_limbo();
+        conn.execute("BEGIN").unwrap();
+        let mut insert = conn
+            .prepare("INSERT INTO docs VALUES (3, 'hello')")
+            .unwrap();
+        assert!(matches!(
+            fts_step(&mut insert).unwrap(),
+            turso_core::StepResult::Done
+        ));
+        assert_eq!(fts_ids(&conn, "hello"), vec![1, 2, 3]);
+        conn.execute(end).unwrap();
+        assert_eq!(fts_ids(&conn, "hello"), ids, "after {end}");
+        assert_eq!(
+            fts_ids(&tmp_db.connect_limbo(), "hello"),
+            ids,
+            "after {end}"
+        );
+        drop(insert);
+    }
+}
+
+/// The FTS cursor of an INSERT that failed and is not reset closes. A failed INSERT with
+/// ABORT undoes all its rows, and one with FAIL keeps the rows before the error. COMMIT
+/// publishes the FTS changes of the other statements of the transaction.
+#[cfg(all(feature = "fts", not(target_family = "wasm")))]
+#[test]
+fn fts_insert_failed_but_not_reset_in_transaction_mvcc() {
+    for (conflict, ids) in [("ABORT", vec![1, 2, 3]), ("FAIL", vec![1, 2, 3, 4])] {
+        let tmp_db = fts_mvcc_db_with_vacuum(&format!("fts-insert-failed-{conflict}.db"));
+        let conn = tmp_db.connect_limbo();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("INSERT INTO docs VALUES (3, 'hello')")
+            .unwrap();
+        let mut insert = conn
+            .prepare(format!(
+                "INSERT OR {conflict} INTO docs VALUES (4, 'hello'), (1, 'hello')"
+            ))
+            .unwrap();
+        let error = fts_step(&mut insert).unwrap_err();
+        assert!(
+            matches!(error, turso_core::LimboError::Constraint(_)),
+            "{conflict}: {error:?}"
+        );
+        conn.execute("COMMIT").unwrap();
+        assert_eq!(fts_ids(&conn, "hello"), ids, "{conflict}");
+        assert_eq!(fts_ids(&tmp_db.connect_limbo(), "hello"), ids, "{conflict}");
+        drop(insert);
+    }
+}
+
 /// One statement driving two FTS write cursors over the same index — here a
 /// trigger inserting into the table it fired on — used to let both cursors
 /// flush divergent Tantivy directories over one backing store, killing the
