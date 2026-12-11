@@ -6,8 +6,8 @@ use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TxSharedState,
+    create_seek_range, ChainHandle, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot,
+    Row, RowID, RowKey, RowVersions, SortableIndexKey, TableRowEntry, TxSharedState,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -43,7 +43,7 @@ enum CursorPosition<A: ConcurrentAllocator = TursoAllocator> {
         /// iterator so `read_mvcc_current_row` can skip a second `self.rows.get`.
         /// `Some` only for MVCC table rows reached via the scan path; `None`
         /// (btree rows, index rows, seek/insert positions) falls back to a lookup.
-        versions: Option<RowVersions<A>>,
+        versions: Option<ChainHandle<A>>,
     },
     /// We have reached the end of the table.
     End,
@@ -221,7 +221,7 @@ fn cursor_yield_key(tx_id: u64, table_id: MVTableId) -> u64 {
 #[derive(Debug, Clone)]
 struct DualCursorPeek<A: ConcurrentAllocator = TursoAllocator> {
     /// Head of the MvStore
-    mvcc_peek: CursorPeek<RowVersions<A>>,
+    mvcc_peek: CursorPeek<ChainHandle<A>>,
     /// Head of the B-tree
     btree_peek: CursorPeek<()>,
 }
@@ -326,6 +326,8 @@ pub(crate) type MvccEntry<'l, T, A = TursoAllocator> =
 pub(crate) type MvccIterator<'l, T, A = TursoAllocator> =
     Box<dyn Iterator<Item = MvccEntry<'l, T, A>> + Send + Sync>;
 
+type TableIterator<A> = Box<dyn Iterator<Item = TableRowEntry<A>> + Send + Sync>;
+
 /// Extends the lifetime of a SkipMap iterator to `'static`.
 ///
 /// # Why a macro instead of a function?
@@ -342,8 +344,6 @@ pub(crate) type MvccIterator<'l, T, A = TursoAllocator> =
 ///
 /// The caller must ensure that the underlying `SkipMap` from which the iterator was created
 /// outlives the returned iterator. This is guaranteed when:
-/// - For table iterators: The `MvStore.rows` SkipMap is held in an `Arc<MvStore>` that
-///   outlives the cursor.
 /// - For index iterators: The `MvStore.index_rows` SkipMap is held in an `Arc<MvStore>`
 ///   that outlives the cursor.
 macro_rules! static_iterator_hack {
@@ -375,10 +375,10 @@ pub(crate) use static_iterator_hack;
 /// and one examined entry for each entry that it returns. All MvStore iterators of
 /// cursors go through this function, so the counts do not depend on each call site.
 /// In release builds it returns `iter` unchanged.
-pub(crate) fn counted_mvcc_iterator<T: 'static, A: ConcurrentAllocator>(
-    iter: MvccIterator<'static, T, A>,
+fn counted_mvcc_iterator<E: 'static>(
+    iter: Box<dyn Iterator<Item = E> + Send + Sync>,
     work: CursorWorkRef<'_>,
-) -> MvccIterator<'static, T, A> {
+) -> Box<dyn Iterator<Item = E> + Send + Sync> {
     work.mvcc_seek();
     #[cfg(debug_assertions)]
     {
@@ -561,7 +561,7 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     yield_instance_id: u64,
     current_pos: CursorPosition<A>,
     /// Stateful MVCC table iterator if this is a table cursor.
-    table_iterator: Option<MvccIterator<'static, RowID, A>>,
+    table_iterator: Option<TableIterator<A>>,
     /// Stateful MVCC index iterator if this is an index cursor.
     index_iterator: Option<MvccIterator<'static, Arc<SortableIndexKey>, A>>,
     mv_cursor_type: MvccCursorType,
@@ -1351,22 +1351,15 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     #[inline(always)]
     fn skip_hidden_table_entries(
         db: &MvStore<Clock, A>,
-        iter: &mut MvccIterator<'static, RowID, A>,
+        iter: &mut TableIterator<A>,
         snapshot: MvccReadSnapshot,
         table_id: MVTableId,
         take_payload: bool,
         work: CursorWorkRef<'_>,
         comes_first: impl Fn(&RowKey) -> bool,
-    ) -> Result<Option<(RowKey, RowVersions<A>, Option<Option<Row>>)>> {
+    ) -> Result<Option<(RowKey, ChainHandle<A>, Option<Option<Row>>)>> {
         for entry in iter {
-            let RowID {
-                table_id: entry_table_id,
-                row_id: key,
-            } = entry.key();
-            // All tables share one map, so an entry of another table ends this one.
-            if *entry_table_id != table_id {
-                break;
-            }
+            let key = &entry.key().row_id;
             let row = if comes_first(key) {
                 work.visibility_check();
                 let versions = entry.value().read();
@@ -1399,7 +1392,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         snapshot: MvccReadSnapshot,
         work: CursorWorkRef<'_>,
         comes_first: impl Fn(&SortableIndexKey) -> bool,
-    ) -> Result<Option<(RowKey, RowVersions<A>, Option<Option<Row>>)>> {
+    ) -> Result<Option<(RowKey, ChainHandle<A>, Option<Option<Row>>)>> {
         for entry in iter {
             let key = entry.key();
             let row = if comes_first(key) {
@@ -1416,7 +1409,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             };
             return Ok(Some((
                 RowKey::Record(key.clone()),
-                entry.value().clone(),
+                ChainHandle::Index(entry.value().clone()),
                 row,
             )));
         }
@@ -1517,7 +1510,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         &mut self,
         key: RowKey,
         in_btree: bool,
-        versions: Option<RowVersions<A>>,
+        versions: Option<ChainHandle<A>>,
         dir: IterationDirection,
     ) {
         self.current_pos = CursorPosition::Loaded {
@@ -1557,25 +1550,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         }
         match &self.mv_cursor_type {
             MvccCursorType::Table => {
-                let table_id = self.table_id;
-                let row_id = |row_id| RowID { table_id, row_id };
-                let start = match start {
-                    Bound::Included(key) => Bound::Included(row_id(key)),
-                    Bound::Excluded(key) => Bound::Excluded(row_id(key)),
-                    // All tables share one map, so the range starts at the edge of this table.
-                    Bound::Unbounded => Bound::Included(row_id(RowKey::Int(match dir {
-                        IterationDirection::Forwards => i64::MIN,
-                        IterationDirection::Backwards => i64::MAX,
-                    }))),
-                };
-                let range = range(start, end.map(row_id), dir);
-                let iter_box: Box<dyn Iterator<Item = MvccEntry<'_, RowID, A>> + Send + Sync> =
-                    match dir {
-                        IterationDirection::Forwards => Box::new(self.db.rows.range(range)),
-                        IterationDirection::Backwards => Box::new(self.db.rows.range(range).rev()),
-                    };
+                let start = start.map(|key| key.to_int_or_panic());
+                let end = end.map(|key| key.to_int_or_panic());
+                let (start, end) = range(start, end, dir);
+                let iter = self.db.rows.table_range(self.table_id, start, end, dir)?;
                 self.table_iterator = Some(counted_mvcc_iterator(
-                    static_iterator_hack!(iter_box, RowID, A),
+                    Box::new(iter),
                     cursor_work(&self.work),
                 ));
             }
@@ -1628,7 +1608,6 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
 
     /// Sets the MvStore head to the next entry of the MvStore iterator.
     fn step_mvcc_head(&mut self) {
-        let table_id = self.table_id;
         let end = match &self.mvcc_range_end {
             Some(key) => CursorPeek::SeekPast(key.clone()),
             None => CursorPeek::Exhausted,
@@ -1640,12 +1619,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                     .as_mut()
                     .expect("the MvStore iterator is positioned");
                 match iter.next() {
-                    // All tables share one map, so an entry of another table ends this one.
-                    Some(entry) if entry.key().table_id == table_id => CursorPeek::Raw {
+                    Some(entry) => CursorPeek::Raw {
                         key: entry.key().row_id.clone(),
                         versions: entry.value().clone(),
                     },
-                    _ => end,
+                    None => end,
                 }
             }
             MvccCursorType::Index(_) => {
@@ -1656,7 +1634,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 match iter.next() {
                     Some(entry) => CursorPeek::Raw {
                         key: RowKey::Record(entry.key().clone()),
-                        versions: entry.value().clone(),
+                        versions: ChainHandle::Index(entry.value().clone()),
                     },
                     None => end,
                 }
@@ -2282,34 +2260,35 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 Value::Numeric(crate::numeric::Numeric::Integer(i)) => i,
                 _ => unreachable!("btree tables are indexed by integers!"),
             };
-            let inclusive = true;
 
             // Check MVCC first. This is a point existence probe, so it is
-            // eq-only: bound the skiplist walk to the single rowid instead of
+            // eq-only: bound the walk to the single rowid instead of
             // scanning forward over invisible concurrent rows.
-            let rowid = self.db.seek_rowid(
-                RowID {
-                    table_id: self.table_id,
-                    row_id: RowKey::Int(*int_key),
-                },
-                inclusive,
-                true,
-                false,
-                IterationDirection::Forwards,
-                self.snapshot,
-                &mut self.table_iterator,
+            let rowid = Bound::Included(*int_key);
+            let mut rows = counted_mvcc_iterator(
+                Box::new(self.db.rows.table_range(
+                    self.table_id,
+                    rowid,
+                    rowid,
+                    IterationDirection::Forwards,
+                )?),
                 cursor_work(&self.work),
             );
-
-            let mvcc_versions = match rowid {
-                Some((rowid, versions, _)) => {
-                    let RowKey::Int(rowid) = rowid.row_id else {
-                        panic!("Rowid is not an integer in mvcc table cursor");
-                    };
-                    (rowid == *int_key).then_some(versions)
+            let mut mvcc_versions = None;
+            if let Some(row) = rows.next() {
+                cursor_work(&self.work).visibility_check();
+                let view = self.db.cursor_view_of_chain(
+                    self.snapshot,
+                    self.table_id,
+                    &row.key().row_id,
+                    row.value(),
+                    false,
+                )?;
+                if matches!(view, ChainView::Visible(_)) {
+                    mvcc_versions = Some(row.value().clone());
                 }
-                None => None,
-            };
+            }
+            self.table_iterator = Some(rows);
 
             tracing::trace!(
                 "MVCC exists check: mvcc_exists={} find={int_key}",

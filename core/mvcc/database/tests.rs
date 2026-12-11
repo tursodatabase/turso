@@ -68,7 +68,7 @@ fn write_set_take_transfers_entries_without_cloning() {
     let row_versions: RowVersions<TursoAllocator> = Arc::new(RwLock::new(empty_version_chain()));
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
 
-    write_set.push(row_id, Arc::clone(&row_versions));
+    write_set.push(row_id, ChainHandle::Index(Arc::clone(&row_versions)));
     let entries_ptr = write_set.entries.as_ptr();
     let entries_capacity = write_set.entries.capacity();
     let strong_count = Arc::strong_count(&row_versions);
@@ -79,7 +79,10 @@ fn write_set_take_transfers_entries_without_cloning() {
     assert_eq!(transferred.entries.as_ptr(), entries_ptr);
     assert_eq!(transferred.entries.capacity(), entries_capacity);
     assert_eq!(Arc::strong_count(&row_versions), strong_count);
-    assert!(Arc::ptr_eq(&transferred.entries[0].1, &row_versions));
+    let ChainHandle::Index(transferred_versions) = &transferred.entries[0].1 else {
+        panic!("the write set changed the kind of the chain");
+    };
+    assert!(Arc::ptr_eq(transferred_versions, &row_versions));
 }
 
 #[test]
@@ -89,7 +92,7 @@ fn aborted_transaction_rejects_write_set_insert() {
     let row_versions: RowVersions<TursoAllocator> = Arc::new(RwLock::new(empty_version_chain()));
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
 
-    tx.add_to_write_set(row_id, row_versions);
+    tx.add_to_write_set(row_id, ChainHandle::Index(row_versions));
 }
 
 #[test]
@@ -217,7 +220,7 @@ fn mv_store_skiplist_allocations_are_fallible() {
 /// The writer must then put its version into a new chain that the map holds. A version in the
 /// unlinked chain is lost, because no search finds that chain again.
 #[test]
-fn insert_version_retries_when_gc_unlinks_the_chain_during_the_lock_wait() {
+fn insert_version_keeps_the_version_when_gc_removes_the_empty_row() {
     let store = MvStore::new_in(
         MvccClock::new(),
         test_mvcc_storage("mv-store-unlinked-chain.db-log"),
@@ -226,15 +229,14 @@ fn insert_version_retries_when_gc_unlinks_the_chain_during_the_lock_wait() {
     )
     .unwrap();
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
-    let unlinked = store
-        .get_or_create_table_row_entry(row_id.clone())
-        .unwrap()
-        .value()
-        .clone();
+    // The row has no version, so GC can remove it. Another row keeps its leaf.
+    let other_row = RowID::new(MVTableId::from(-2), RowKey::Int(2));
+    drop(store.rows.write_or_insert(&other_row).unwrap());
+    drop(store.rows.write_or_insert(&row_id).unwrap());
 
-    let inserted_into = std::thread::scope(|scope| {
-        // GC locks an empty chain, and unlinks it while it holds the lock.
-        let gc_lock = unlinked.write();
+    std::thread::scope(|scope| {
+        let leaf_lock = store.rows.write(&other_row).unwrap();
+        let gc = scope.spawn(|| store.rows.remove_if_empty(&row_id));
         let writer = scope.spawn(|| {
             let row_version = RowVersion {
                 id: 1,
@@ -246,19 +248,14 @@ fn insert_version_retries_when_gc_unlinks_the_chain_during_the_lock_wait() {
             };
             store.insert_version(row_id.clone(), row_version).unwrap().0
         });
-        // The writer finds the chain and then waits for its lock. If the writer is slower and
-        // finds no chain, it creates a new one, and the assertions also hold.
+        // GC and the writer wait for the lock of the leaf, and take it in either order.
         std::thread::sleep(std::time::Duration::from_millis(100));
-        assert!(store.rows.get(&row_id).unwrap().remove());
-        drop(gc_lock);
-        writer.join().unwrap()
+        drop(leaf_lock);
+        gc.join().unwrap();
+        assert_eq!(writer.join().unwrap().read().len(), 1);
     });
 
-    assert!(!Arc::ptr_eq(&inserted_into, &unlinked));
-    assert!(unlinked.read().is_empty());
-    let mapped = store.rows.get(&row_id).unwrap();
-    assert!(Arc::ptr_eq(mapped.value(), &inserted_into));
-    assert_eq!(mapped.value().read().len(), 1);
+    assert_eq!(store.rows.read(&row_id).unwrap().len(), 1);
 }
 
 #[cfg(nightly)]
@@ -533,12 +530,12 @@ fn seqcompact_tombstone_payload_uses_store_allocator() {
     )
     .unwrap();
     let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
-    let versions = store
-        .get_or_create_table_row_entry(row_id.clone())
+    store
+        .rows
+        .write_or_insert(&row_id)
         .unwrap()
-        .value()
-        .clone();
-    versions.write().try_reserve(1).unwrap();
+        .try_reserve(1)
+        .unwrap();
 
     alloc.fail_allocations(true);
     store.seqcompact_commit_delete(row_id, 10);
@@ -2480,7 +2477,7 @@ fn commit_dep_finish_writer_commit(mvcc_store: &Arc<crate::MvStore>, writer_tx_i
         panic!("writer should be preparing");
     };
     for entry in mvcc_store.rows.iter() {
-        let mut rvs = entry.value().write();
+        let mut rvs = entry.value().write().unwrap();
         for rv in rvs.iter_mut() {
             if rv.begin() == Some(TxTimestampOrID::TxID(writer_tx_id)) {
                 rv.set_begin(Some(TxTimestampOrID::Timestamp(end_ts)));
@@ -2522,7 +2519,7 @@ fn transaction_display() {
     let tx_id = 42;
     let begin_ts = 20250914;
 
-    let empty_versions = || Arc::new(RwLock::new(empty_version_chain()));
+    let empty_versions = || ChainHandle::Index(Arc::new(RwLock::new(empty_version_chain())));
     let write_set = Mutex::new({
         let mut write_set: WriteSet = WriteSet::new();
         write_set.push(RowID::new((-2).into(), RowKey::Int(11)), empty_versions());
@@ -3438,8 +3435,7 @@ fn test_one_version_is_stored_inside_its_chain() {
     store
         .insert(tx, generate_simple_string_row(table_id, 1, "version_0"))
         .unwrap();
-    let entry = store.rows.get(&row_id).unwrap();
-    let versions = entry.value().read();
+    let versions = store.rows.read(&row_id).unwrap();
     let chain_start = std::ptr::addr_of!(*versions) as usize;
     let chain = chain_start..chain_start + std::mem::size_of_val(&*versions);
     assert!(chain.contains(&(versions.as_ptr() as usize)));
@@ -4187,7 +4183,7 @@ fn commit_validation_reports_conflict_for_evicted_tombstone_writer() {
         row_id: RowKey::Int(1),
     };
     let entry = db.mvcc_store.rows.get(&row_id).unwrap();
-    entry.value().write().push(RowVersion {
+    entry.value().write().unwrap().push(RowVersion {
         id: 0,
         begin: PackedTs::pack(None),
         end: PackedTs::pack(Some(TxTimestampOrID::TxID(evicted_writer))),
@@ -4200,7 +4196,7 @@ fn commit_validation_reports_conflict_for_evicted_tombstone_writer() {
     // The evicted writer committed, so T2 must lose with a write-write
     // conflict — not a panic.
     assert!(matches!(
-        commit_tx(db.mvcc_store.clone(), &conn2, tx2),
+        commit_tx(db.mvcc_store, &conn2, tx2),
         Err(LimboError::WriteWriteConflict)
     ));
 }

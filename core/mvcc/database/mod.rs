@@ -4,7 +4,6 @@ use crate::alloc::{
 };
 use crate::ast::SortOrder;
 use crate::mvcc::clock::LogicalClock;
-use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
 use crate::mvcc::sqlite_schema_row::{types_table_root_page, SqliteSchemaRow};
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -41,7 +40,6 @@ use crate::types::ImmutableRecord;
 use crate::types::ImmutableRecordRef;
 use crate::types::IndexInfo;
 use crate::types::SeekResult;
-use crate::vdbe::metrics::CursorWorkRef;
 use crate::Completion;
 use crate::File;
 use crate::IOExt;
@@ -73,6 +71,9 @@ pub use checkpoint::{sqlite_schema_btree_identity, CheckpointState, CheckpointSt
 
 mod group_commit;
 pub(crate) use group_commit::{CommitCoordinator, GroupBatch, GroupWork};
+
+mod row_store;
+pub use row_store::{ChainHandle, TableRowEntry, TableRowStore};
 
 #[cfg(feature = "conn_raw_api")]
 use super::persistent_storage::logical_log::{
@@ -156,14 +157,11 @@ impl<A: ConcurrentAllocator> RowVersionAllocator for A {
 
 pub type RowVersionChain<A = TursoAllocator> = <A as RowVersionAllocator>::RowVersionChain;
 pub type RowVersions<A = TursoAllocator> = Arc<RwLock<RowVersionChain<A>>>;
-type TableRowEntry<'a, A = TursoAllocator> = Entry<'a, RowID, RowVersions<A>, BasicComparator, A>;
 type TxEntry<'a, A = TursoAllocator> = Entry<'a, TxID, Transaction<A>, BasicComparator, A>;
 type IndexRowEntry<'a, A = TursoAllocator> =
     Entry<'a, Arc<SortableIndexKey>, RowVersions<A>, BasicComparator, A>;
 type IndexRowsEntry<'a, A = TursoAllocator> =
     Entry<'a, MVTableId, IndexRowsMap<A>, BasicComparator, A>;
-type TableRowIterator<'a, A = TursoAllocator> =
-    Box<dyn Iterator<Item = TableRowEntry<'a, A>> + Send + Sync + 'a>;
 
 /// Per-index map of sortable keys to their version chains, stored as the
 /// values of [`MvStore::index_rows`].
@@ -991,10 +989,18 @@ fn table_name_for_rootpage_in_mvcc_schema<Clock: LogicalClock, A: ConcurrentAllo
         return None;
     }
     let alternate_rootpage = -rootpage;
-    for entry in mvcc_store.rows.iter() {
-        if entry.key().table_id != SQLITE_SCHEMA_MVCC_TABLE_ID {
-            continue;
-        }
+    // The caller holds the lock of a row, so this must not read the rows of other tables.
+    let schema_rows = (
+        Bound::Included(RowID::new(
+            SQLITE_SCHEMA_MVCC_TABLE_ID,
+            RowKey::Int(i64::MIN),
+        )),
+        Bound::Included(RowID::new(
+            SQLITE_SCHEMA_MVCC_TABLE_ID,
+            RowKey::Int(i64::MAX),
+        )),
+    );
+    for entry in mvcc_store.rows.range(schema_rows) {
         let row_versions = entry.value().read();
         for row_version in row_versions.iter().rev() {
             if row_version.end().is_some() {
@@ -1228,7 +1234,7 @@ struct SavepointRollbackResult {
 /// chain had no such version before the write. Thus each chain appears once.
 #[derive(Debug)]
 struct WriteSet<A: RowVersionAllocator = TursoAllocator> {
-    entries: Vec<(RowID, RowVersions<A>)>,
+    entries: Vec<(RowID, ChainHandle<A>)>,
 }
 
 impl<A: RowVersionAllocator> Default for WriteSet<A> {
@@ -1246,9 +1252,9 @@ impl<A: RowVersionAllocator> WriteSet<A> {
 
     #[spec(
         requires: self.entries.len() > 4096
-            || !self.entries.iter().any(|(_, chain)| Arc::ptr_eq(chain, &row_versions)),
+            || !self.entries.iter().any(|(other, _)| *other == id),
     )]
-    fn push(&mut self, id: RowID, row_versions: RowVersions<A>) {
+    fn push(&mut self, id: RowID, row_versions: ChainHandle<A>) {
         self.entries.push((id, row_versions));
     }
 
@@ -1260,7 +1266,7 @@ impl<A: RowVersionAllocator> WriteSet<A> {
         self.entries.is_empty()
     }
 
-    fn iter(&self) -> std::slice::Iter<'_, (RowID, RowVersions<A>)> {
+    fn iter(&self) -> std::slice::Iter<'_, (RowID, ChainHandle<A>)> {
         self.entries.iter()
     }
 
@@ -1377,7 +1383,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
     /// Adds a chain that this transaction just wrote for the first time. The caller
     /// must make sure that the chain had no version of this transaction before the
     /// write, because the write set does not check for duplicates.
-    fn add_to_write_set(&self, id: RowID, row_versions: RowVersions<A>) {
+    fn add_to_write_set(&self, id: RowID, row_versions: ChainHandle<A>) {
         turso_assert_eq!(
             self.state,
             TransactionState::Active,
@@ -2433,14 +2439,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         tx: &Transaction<A>,
         mvcc_store: &Arc<MvStore<Clock, A>>,
     ) -> Result<()> {
-        let row_versions = mvcc_store.rows.get(rowid);
-        if row_versions.is_none() {
+        let Some(row_versions) = mvcc_store.rows.read(rowid) else {
             return Ok(());
-        }
-
-        let row_versions = row_versions.unwrap();
-        let row_versions = row_versions.value();
-        let row_versions = row_versions.read();
+        };
 
         self.check_version_conflicts(end_ts, tx, mvcc_store, &row_versions)?;
         Ok(())
@@ -2802,7 +2803,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         // large transaction does not allocate one vector for each entry.
         let mut entry_versions: Vec<RowVersion> = Vec::new();
         let mut collect_versions = |id: &RowID,
-                                    row_versions: &RowVersions<A>,
+                                    row_versions: &ChainHandle<A>,
                                     log_record: &mut LogRecord|
          -> Result<()> {
             // `log_record.row_versions` is the logical transaction log. Recovery
@@ -3387,12 +3388,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         let mut iterations = 0;
         while ctx.cursor < write_set_len && iterations < MVCC_COMMIT_BATCH_SIZE {
             let (_id, row_versions) = &write_set.entries[ctx.cursor];
-            let mut row_versions = row_versions.write();
+            ctx.cursor += 1;
+            iterations += 1;
+            let Some(mut row_versions) = row_versions.write() else {
+                continue;
+            };
             for row_version in row_versions.iter_mut() {
                 row_version.rewrite_txid_to_timestamp(tx_id, end_ts);
             }
-            ctx.cursor += 1;
-            iterations += 1;
         }
         if ctx.cursor < write_set_len {
             return Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())));
@@ -4743,7 +4746,7 @@ pub struct GcDebugSnapshot {
 /// A multi-version concurrency control database.
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
-    pub rows: SkipMap<RowID, RowVersions<A>, BasicComparator, A>,
+    pub rows: TableRowStore<A>,
     /// Table ID is an opaque identifier that is only meaningful to the MV store.
     /// Each checkpointed MVCC table corresponds to a single B-tree on the pager,
     /// which naturally has a root page.
@@ -5004,7 +5007,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         // table id 1 / root page 1 is always sqlite_schema.
         table_id_to_rootpage.try_insert(SQLITE_SCHEMA_MVCC_TABLE_ID, RootEntry::live(Some(1)))?;
         Ok(Self {
-            rows: SkipMap::new_in(alloc.clone()),
+            rows: TableRowStore::new_in(alloc.clone()),
             table_id_to_rootpage,
             index_rows: SkipMap::new_in(alloc.clone()),
             index_rows_epoch: AtomicU64::new(0),
@@ -5858,7 +5861,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 if !chain_in_write_set {
                     tx.add_to_write_set(
                         RowID::new(id.table_id, RowKey::Record(canonical_key.clone())),
-                        row_versions,
+                        ChainHandle::Index(row_versions),
                     );
                 }
                 tx.record_created_index_version((index_id, canonical_key), version_id);
@@ -5998,7 +6001,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     let arc_key = row_versions_entry.key().clone();
                     let row_versions = row_versions_entry.value().clone();
                     let mut locked_row_versions = row_versions.write();
-                    // See `get_or_create_table_row_entry`.
+                    // GC unlinked the chain while this thread waited for its lock.
                     if row_versions_entry.is_removed() {
                         continue;
                     }
@@ -6010,7 +6013,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         drop(locked_row_versions);
                         self.bump_index_rows_epoch();
                         if !chain_in_write_set {
-                            tx.add_to_write_set(id, row_versions);
+                            tx.add_to_write_set(id, ChainHandle::Index(row_versions));
                         }
                         tx.record_deleted_index_version((index_id, arc_key), version_id);
                         return Ok(true);
@@ -6024,26 +6027,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     drop(locked_row_versions);
                     self.bump_index_rows_epoch();
                     if !chain_in_write_set {
-                        tx.add_to_write_set(id, row_versions);
+                        tx.add_to_write_set(id, ChainHandle::Index(row_versions));
                     }
                     tx.record_created_index_version((index_id, arc_key), version_id);
                     return Ok(true);
                 }
             }
-            None => loop {
-                let entry = if let Some(entry) = self.rows.get(&id) {
-                    entry
-                } else if btree_record.is_some() {
-                    self.get_or_create_table_row_entry(id.clone())?
+            None => {
+                let mut locked_row_versions = if btree_record.is_some() {
+                    self.rows.write_or_insert(&id)?
                 } else {
-                    return Ok(false);
+                    let Some(row_versions) = self.rows.write(&id) else {
+                        return Ok(false);
+                    };
+                    row_versions
                 };
-                let row_versions = entry.value().clone();
-                let mut locked_row_versions = row_versions.write();
-                // See `get_or_create_table_row_entry`.
-                if entry.is_removed() {
-                    continue;
-                }
+                let row_versions = locked_row_versions.handle();
                 let chain_in_write_set = chain_has_version_written_by(&locked_row_versions, tx_id);
                 if let Some(version_id) = self.end_visible_version(tx, &mut locked_row_versions)? {
                     drop(locked_row_versions);
@@ -6074,8 +6073,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 if !chain_in_write_set {
                     tx.add_to_write_set(id, row_versions);
                 }
-                return Ok(true);
-            },
+                Ok(true)
+            }
         }
     }
 
@@ -6206,8 +6205,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 Ok(None)
             }
             None => {
-                if let Some(row_versions) = self.rows.get(id) {
-                    let row_versions = row_versions.value().read();
+                if let Some(row_versions) = self.rows.read(id) {
                     if let Some(row) = self.skipmap_row_while_uncovered(tx, id, &row_versions) {
                         return Ok(Some(row));
                     }
@@ -6240,12 +6238,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Like the table branch of [`read_from_table_or_index`], but reads from an
     /// already-resolved version chain instead of looking the row up in
     /// `self.rows`. Used on the scan path where the cursor's range iterator
-    /// already located the `Arc`, so the second skiplist traversal is avoided.
+    /// already located the chain, so the second search is avoided.
     pub(crate) fn read_visible_from_versions(
         &self,
         snapshot: MvccReadSnapshot,
         id: &RowID,
-        versions: &RowVersions<A>,
+        versions: &ChainHandle<A>,
     ) -> Result<Option<Row>> {
         let versions = versions.read();
         if let Some(rv) = self.find_visible_version(snapshot, &versions)? {
@@ -6263,7 +6261,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         &self,
         snapshot: MvccReadSnapshot,
         id: &RowID,
-        versions: &RowVersions<A>,
+        versions: &ChainHandle<A>,
         record: &mut ImmutableRecord,
     ) -> Result<bool> {
         let versions = versions.read();
@@ -6389,11 +6387,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     table_id,
                     row_id: row_id.clone(),
                 };
-                let Some(versions) = self.rows.get(&row_id_full) else {
+                let Some(versions) = self.rows.read(&row_id_full) else {
                     // No MVCC version -> B-tree is valid
                     return Ok(true);
                 };
-                let versions = versions.value().read();
                 self.chain_leaves_btree_row_valid(tx_id, table_id, &versions)
             }
             RowKey::Record(record) => {
@@ -6460,27 +6457,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(None)
     }
 
-    fn find_last_visible_version(
-        &self,
-        snapshot: MvccReadSnapshot,
-        row: &TableRowEntry<'_, A>,
-        take_payload: bool,
-    ) -> Option<(RowID, RowVersions<A>, Option<Row>)> {
-        let view = self
-            .cursor_view_of_chain(
-                snapshot,
-                row.key().table_id,
-                &row.key().row_id,
-                row.value(),
-                take_payload,
-            )
-            .expect("transaction should exist while its cursor is active");
-        match view {
-            ChainView::Visible(payload) => Some((row.key().clone(), row.value().clone(), payload)),
-            ChainView::Hidden | ChainView::BtreeCovers => None,
-        }
-    }
-
     /// What a cursor with `snapshot` sees in the MvStore chain `versions` of the row `key` of
     /// `table_id`. For a table row, `take_payload` copies the visible version under the chain
     /// lock, because passive GC can empty the chain before the cursor reads the row.
@@ -6492,7 +6468,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         snapshot: MvccReadSnapshot,
         table_id: MVTableId,
         key: &RowKey,
-        versions: &RowVersions<A>,
+        versions: &ChainHandle<A>,
         take_payload: bool,
     ) -> Result<ChainView> {
         let versions = versions.read();
@@ -6530,82 +6506,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             Some(version) => ChainView::Visible(version),
             None => ChainView::Hidden,
         })
-    }
-
-    fn find_next_visible_table_row<'a, I>(
-        &self,
-        snapshot: MvccReadSnapshot,
-        mut rows: I,
-        table_id: MVTableId,
-        take_payload: bool,
-        work: CursorWorkRef<'_>,
-    ) -> Option<(RowID, RowVersions<A>, Option<Row>)>
-    where
-        I: Iterator<Item = TableRowEntry<'a, A>>,
-    {
-        loop {
-            let row = rows.next()?;
-            if row.key().table_id != table_id {
-                return None;
-            }
-            work.visibility_check();
-            if let Some(visible_row) = self.find_last_visible_version(snapshot, &row, take_payload)
-            {
-                return Some(visible_row);
-            }
-        }
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn seek_rowid(
-        &self,
-        start: RowID,
-        inclusive: bool,
-        eq_only: bool,
-        take_payload: bool,
-        direction: IterationDirection,
-        snapshot: MvccReadSnapshot,
-        table_iterator: &mut Option<MvccIterator<'static, RowID, A>>,
-        work: CursorWorkRef<'_>,
-    ) -> Option<(RowID, RowVersions<A>, Option<Row>)> {
-        let table_id = start.table_id;
-        let iter_box = {
-            let range = if eq_only {
-                // An eq-only rowid seek (point lookup, NotExists / rowid-uniqueness
-                // probe) only cares about the single key `start`. Bound BOTH ends of
-                // the range to that key so the skiplist walk stops immediately instead
-                // of scanning forward over every invisible neighbor until it happens to
-                // find the next visible row. Without this bound a single probe costs
-                // O(pending invisible versions), which compounds into quadratic work
-                // when each row of a concurrent batch insert pays it.
-                (Bound::Included(start.clone()), Bound::Included(start))
-            } else {
-                let start = if inclusive {
-                    Bound::Included(start)
-                } else {
-                    Bound::Excluded(start)
-                };
-                create_seek_range(start, direction)
-            };
-            match direction {
-                IterationDirection::Forwards => {
-                    Box::new(self.rows.range(range)) as TableRowIterator<'_, A>
-                }
-                IterationDirection::Backwards => {
-                    Box::new(self.rows.range(range).rev()) as TableRowIterator<'_, A>
-                }
-            }
-        };
-        *table_iterator = Some(counted_mvcc_iterator(
-            static_iterator_hack!(iter_box, RowID, A),
-            work,
-        ));
-
-        let mv_store_iterator = table_iterator
-            .as_mut()
-            .expect("table_iterator was assigned above if it was None");
-
-        self.find_next_visible_table_row(snapshot, mv_store_iterator, table_id, take_payload, work)
     }
 
     /// Begins an exclusive write transaction that prevents concurrent writes.
@@ -7436,7 +7336,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         let write_set = tx.write_set.lock().take();
         let mut removed_versions = 0;
         for (rowid, row_versions) in write_set.entries {
-            let mut versions = row_versions.write();
+            let Some(mut versions) = row_versions.write() else {
+                continue;
+            };
             let (removed, restores_rowid) = Self::rollback_version_chain(tx_id, &mut versions);
             removed_versions += removed;
             // Rollback made this row visible again. For example, if rowid 3 is restored,
@@ -7485,11 +7387,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         crate::without_allocation_faults!(self.remove_tx(tx_id));
     }
 
-    /// Removes the slots of a table or index created by a transaction that rolled back.
-    /// Writers retry when their slot is unlinked, and no other transaction can write to an
-    /// object that only existed in the aborted transaction's schema. The index's own map
-    /// stays in `index_rows`: open cursors iterate it through `static_iterator_hack!`, which
-    /// is only sound while that map lives as long as the store.
+    /// Removes the rows of a table or index created by a transaction that rolled back.
+    /// No other transaction can write to an object that only existed in the aborted
+    /// transaction's schema. The index's own map stays in `index_rows`: open cursors
+    /// iterate it through `static_iterator_hack!`, which is only sound while that map
+    /// lives as long as the store.
     fn drop_created_btree(&self, table_id: MVTableId) {
         if let Some(index) = self.index_rows.get(&table_id) {
             self.bump_index_rows_epoch();
@@ -7497,11 +7399,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 entry.remove();
             }
         }
-        let start = RowID::new(table_id, RowKey::Int(i64::MIN));
-        let end = RowID::new(table_id, RowKey::Int(i64::MAX));
-        for entry in self.rows.range(start..=end) {
-            entry.remove();
-        }
+        self.rows.remove_table(table_id);
     }
 
     #[spec(
@@ -7641,7 +7539,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         );
         let write_set = tx_entry.value().write_set.lock();
         for (_id, row_versions) in write_set.iter() {
-            let mut row_versions = row_versions.write();
+            let Some(mut row_versions) = row_versions.write() else {
+                continue;
+            };
             for row_version in row_versions.iter_mut() {
                 row_version.rewrite_txid_to_timestamp(tx_id, end_ts);
             }
@@ -7805,8 +7705,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
         for (rowid, version_id) in created_table_versions {
             let mut restored_rowid = false;
-            if let Some(entry) = self.rows.get(&rowid) {
-                let mut versions = entry.value().write();
+            if let Some(mut versions) = self.rows.write(&rowid) {
                 let before = versions.len();
                 restored_rowid = versions
                     .iter()
@@ -7843,8 +7742,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
         for (rowid, version_id) in deleted_table_versions {
             let mut restored_rowid = false;
-            if let Some(entry) = self.rows.get(&rowid) {
-                let mut versions = entry.value().write();
+            if let Some(mut versions) = self.rows.write(&rowid) {
                 for rv in versions.iter_mut() {
                     if rv.id == version_id {
                         restored_rowid = rollback_restores_rowid(tx_id, rv);
@@ -8430,10 +8328,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     pub fn write_set_counts_for_testing(&self, tx_id: TxID) -> (usize, usize) {
         let tx = self.txs.get(&tx_id).expect("transaction should exist");
         let write_set = tx.value().write_set.lock();
-        let distinct_chains: HashSet<usize> = write_set
-            .iter()
-            .map(|(_, row_versions)| Arc::as_ptr(row_versions) as usize)
-            .collect();
+        let distinct_chains: std::collections::BTreeSet<&RowID> =
+            write_set.iter().map(|(id, _)| id).collect();
         (write_set.len(), distinct_chains.len())
     }
 
@@ -8509,7 +8405,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     /// Incremental GC on the commit path: reclaim up to `max_chains` table chains
-    /// (resuming via `gc_table_cursor`). Truncate mode unlinks empty SkipMap slots;
+    /// (resuming via `gc_table_cursor`). Truncate mode unlinks empty rows;
     /// Passive leaves them for Finalize `unlink_empty`. Skips `finalized_tx_states`
     /// pruning (checkpoint still does that).
     pub fn gc_incremental(&self, max_chains: usize) -> usize {
@@ -8591,10 +8487,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             }
             // GC floor: retain rows of a freshly-materialized btree not yet visible to all readers.
             if !self.rootpage_gc_protected(&entry.key().table_id, min_reader_mark) {
-                let mut versions = entry.value().write();
-                dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
-                if !passive && versions.is_empty() {
-                    entry.remove();
+                if let Some(mut versions) = entry.value().write() {
+                    dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
+                }
+                if !passive {
+                    self.rows.remove_if_empty(entry.key());
                 }
             }
             last_key = Some(entry.key().clone());
@@ -8755,21 +8652,19 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .min(*self.backfill_floor.read())
             .min(reader_mark_floor);
 
-        let mut next_entry = self.rows.front();
-        while let Some(entry) = next_entry {
-            // The next entry is read before `entry` can be unlinked below: the
-            // next entry of an unlinked entry takes a search from the head of
-            // the list, and this loop unlinks most entries in a checkpoint.
-            next_entry = entry.next();
+        for entry in self.rows.iter() {
             // GC floor: retain rows of a freshly-materialized btree not yet visible to all readers.
             if self.rootpage_gc_protected(&entry.key().table_id, min_reader_mark) {
                 continue;
             }
-            let mut versions = entry.value().write();
+            let Some(mut versions) = entry.value().write() else {
+                continue;
+            };
             dropped += self.gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
             Self::collect_referenced_txids(&versions, referenced_tx_ids);
-            if remove_empty_slots && versions.is_empty() {
-                entry.remove();
+            drop(versions);
+            if remove_empty_slots {
+                self.rows.remove_if_empty(entry.key());
             }
         }
         dropped
@@ -9021,42 +8916,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         &self,
         id: RowID,
         row_version: RowVersion,
-    ) -> Result<(RowVersions<A>, bool), TryReserveError> {
-        // Retry if GC unlinked this slot while we waited for the write lock.
-        loop {
-            let entry = self.get_or_create_table_row_entry(id.clone())?;
-            let row_versions = entry.value().clone();
-            let mut versions = row_versions.write();
-            if entry.is_removed() {
-                continue;
-            }
-            let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
-            self.insert_version_raw(&mut versions, row_version)?;
-            drop(versions);
-            self.bump_table_rows_epoch();
-            return Ok((row_versions, chain_in_write_set));
-        }
-    }
-
-    /// Returns the entry of the version chain of `id`, and creates an empty chain if `id` has
-    /// none.
-    ///
-    /// A writer that locks the chain must then retry if [`TableRowEntry::is_removed`] is true.
-    /// GC unlinks an empty chain only while it holds the write lock of the chain, so after the
-    /// writer gets the lock, the removed mark of the entry tells whether GC unlinked it. This
-    /// check needs no second search of the map.
-    #[turso_macros::allocation_site(crate::alloc::MvStoreAllocationSite::TableRowsEntry)]
-    fn get_or_create_table_row_entry(
-        &self,
-        id: RowID,
-    ) -> Result<TableRowEntry<'_, A>, TryReserveError> {
-        let alloc = self.alloc.clone();
-        self.rows.try_get_or_insert_with(id, move || {
-            Arc::new(RwLock::new(<RowVersionChain<A> as TursoVecInExt<
-                RowVersion,
-                A,
-            >>::new_in(alloc)))
-        })
+    ) -> Result<(ChainHandle<A>, bool), TryReserveError> {
+        let mut versions = self.rows.write_or_insert(&id)?;
+        let row_versions = versions.handle();
+        let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
+        self.insert_version_raw(&mut versions, row_version)?;
+        drop(versions);
+        self.bump_table_rows_epoch();
+        Ok((row_versions, chain_in_write_set))
     }
 
     /// Gets an existing Arc<SortableIndexKey> from the index if the key exists,
@@ -9083,7 +8950,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     ) -> Result<(Arc<SortableIndexKey>, RowVersions<A>, bool)> {
         let index = self.get_or_create_index_rows(index_id)?;
         let index = index.value();
-        // Same drain-retry as `insert_version`.
+        // Retry if GC unlinks the slot before this thread gets its lock.
         loop {
             let entry = self.get_or_create_index_key_entry(index, key.clone())?;
             // SkipMap may keep our Arc (miss) or a pre-existing one (hit); return that
@@ -9091,8 +8958,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             let canonical_key = entry.key().clone();
             let row_versions = entry.value().clone();
             let mut versions = row_versions.write();
-            // See `get_or_create_table_row_entry`: GC unlinks an index chain only while it
-            // holds the write lock of the chain.
+            // GC unlinks an index chain only while it holds the write lock of the chain.
             if entry.is_removed() {
                 continue;
             }
@@ -9279,10 +9145,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// purged state. Callers without that guarantee must add proper
     /// tombstones via the normal write path instead.
     ///
-    /// Clears the chain but keeps the empty SkipMap slot (write-set GC still looks it up).
+    /// Clears the chain but keeps the empty row (write-set GC still looks it up).
     pub fn purge_row_versions_during_checkpoint(&self, rowid: RowID) {
-        if let Some(entry) = self.rows.get(&rowid) {
-            let mut versions = entry.value().write();
+        if let Some(mut versions) = self.rows.write(&rowid) {
             self.dec_live_version_count_approx(versions.len());
             versions.clear();
             Self::shrink_version_chain_allocation(&mut versions);
@@ -9300,17 +9165,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     fn seqcompact_stamp_delete(&self, rowid: &RowID, end_ts: u64) -> bool {
-        loop {
-            let Ok(entry) = self.get_or_create_table_row_entry(rowid.clone()) else {
-                return false;
-            };
-            let mut versions = entry.value().write();
-            // See `get_or_create_table_row_entry`.
-            if entry.is_removed() {
-                continue;
-            }
-            return self.seqcompact_stamp_delete_in_chain(&mut versions, end_ts);
-        }
+        let Ok(mut versions) = self.rows.write_or_insert(rowid) else {
+            return false;
+        };
+        self.seqcompact_stamp_delete_in_chain(&mut versions, end_ts)
     }
 
     fn seqcompact_stamp_delete_in_chain(
@@ -10011,8 +9869,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 || !replayed
                 || table_rowids.iter().all(|rowid| {
                     self.rows
-                        .get(rowid)
-                        .is_none_or(|entry| version_chain_well_formed(&entry.value().read()))
+                        .read(rowid)
+                        .is_none_or(|versions| version_chain_well_formed(&versions))
                 }),
         ],
     )]
@@ -10391,8 +10249,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                 materialized_at: crate::mvcc::database::WalPos::ORIGIN,
                             };
                             {
-                                let entry = self.get_or_create_table_row_entry(rowid.clone())?;
-                                let mut versions = entry.value().write();
+                                let mut versions = self.rows.write_or_insert(&rowid)?;
                                 self.insert_version_raw(&mut versions, row_version)?;
                             }
                             let allocator = self.get_rowid_allocator(&rowid.table_id);
@@ -10433,12 +10290,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                     Row::new_table_row_in(rowid.clone(), &[], self.alloc.clone())?
                                 }
                             );
-                            if let Some(versions) = self.rows.get(&rowid) {
+                            if let Some(mut versions) = self.rows.write(&rowid) {
                                 // Row exists in memory — try to find the current (non-ended) version
                                 // that was committed before this delete, and mark it as ended. If no
                                 // such version exists (e.g. it was already GC'd or this is a B-tree
                                 // resident row not yet in memory), insert a tombstone instead.
-                                let mut versions = versions.value().write();
                                 if let Some(existing) = versions.iter_mut().rev().find(|rv| {
                                     rv.end().is_none()
                                         && matches!(rv.begin(), Some(TxTimestampOrID::Timestamp(b)) if b < commit_ts)
@@ -10477,8 +10333,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                                     btree_resident: true,
                                     materialized_at: crate::mvcc::database::WalPos::ORIGIN,
                                 };
-                                let entry = self.get_or_create_table_row_entry(rowid.clone())?;
-                                let mut versions = entry.value().write();
+                                let mut versions = self.rows.write_or_insert(&rowid)?;
                                 self.insert_version_raw(&mut versions, row_version)?;
                             }
                             if rowid.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
@@ -10718,7 +10573,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// on each commit and rollback, so a larger scan limit makes the tests that
     /// commit many times on a big store quadratic.
     #[cfg(anodized_panic)]
-    fn store_has_txid_ref(&self, tx_id: TxID, write_set: &[RowVersions<A>]) -> bool {
+    fn store_has_txid_ref(&self, tx_id: TxID, write_set: &[ChainHandle<A>]) -> bool {
         const SPEC_TXID_SCAN_LIMIT: usize = 1024;
         let table_chains = self.rows.iter().map(|entry| entry.value().clone());
         let index_chains = self.index_rows.iter().flat_map(|index| {
@@ -10726,7 +10581,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .value()
                 .iter()
                 .take(SPEC_TXID_SCAN_LIMIT)
-                .map(|entry| entry.value().clone())
+                .map(|entry| ChainHandle::Index(entry.value().clone()))
                 .collect::<Vec<_>>()
         });
         let store_chains = table_chains.chain(index_chains).take(SPEC_TXID_SCAN_LIMIT);
@@ -10740,7 +10595,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Spec helper: the version chains in the write set of `tx_id`, or none
     /// when the transaction is not in the store.
     #[cfg(anodized_panic)]
-    fn spec_write_set_chains(&self, tx_id: TxID) -> Vec<RowVersions<A>> {
+    fn spec_write_set_chains(&self, tx_id: TxID) -> Vec<ChainHandle<A>> {
         self.txs.get(&tx_id).map_or_else(Vec::new, |tx| {
             tx.value()
                 .write_set
@@ -10754,7 +10609,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Spec helper: up to `SPEC_STORE_SCAN_LIMIT` version chains of the store.
     /// The row id is `Some` for a table row and `None` for an index entry.
     #[cfg(anodized_panic)]
-    fn spec_store_chains(&self) -> Vec<(Option<RowID>, RowVersions<A>)> {
+    fn spec_store_chains(&self) -> Vec<(Option<RowID>, ChainHandle<A>)> {
         const SPEC_STORE_SCAN_LIMIT: usize = 100_000;
         let table_chains = self
             .rows
@@ -10764,7 +10619,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             index
                 .value()
                 .iter()
-                .map(|entry| (None, entry.value().clone()))
+                .map(|entry| (None, ChainHandle::Index(entry.value().clone())))
                 .collect::<Vec<_>>()
         });
         table_chains
@@ -10848,11 +10703,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     #[cfg(anodized_panic)]
     pub(crate) fn table_rowid_has_live_version(&self, table_id: MVTableId, rowid: i64) -> bool {
         self.rows
-            .get(&RowID::new(table_id, RowKey::Int(rowid)))
-            .is_some_and(|entry| {
-                entry
-                    .value()
-                    .read()
+            .read(&RowID::new(table_id, RowKey::Int(rowid)))
+            .is_some_and(|versions| {
+                versions
                     .iter()
                     .any(|rv| rv.begin().is_some() && rv.end().is_none())
             })
