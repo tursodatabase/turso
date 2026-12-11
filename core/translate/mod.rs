@@ -1012,6 +1012,7 @@ fn translate_other_statement(
             min_value,
             max_value,
             cycle,
+            data_type,
         } => {
             sequence::translate_create_sequence(
                 &seq_name,
@@ -1021,6 +1022,7 @@ fn translate_other_statement(
                 &min_value,
                 &max_value,
                 cycle,
+                data_type.as_ref(),
                 resolver,
                 connection,
                 program,

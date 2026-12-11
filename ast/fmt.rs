@@ -887,6 +887,7 @@ impl WriteSql for Stmt {
                 min_value,
                 max_value,
                 cycle,
+                data_type,
             } => {
                 s.keyword("CREATE")?;
                 s.text("SEQUENCE")?;
@@ -896,6 +897,10 @@ impl WriteSql for Stmt {
                     s.keyword("EXISTS")?;
                 }
                 seq_name.write_sql(s, context)?;
+                if let Some(data_type) = data_type {
+                    s.keyword("AS")?;
+                    data_type.write_sql(s, context)?;
+                }
                 if let Some(v) = start {
                     s.text("START")?;
                     s.text("WITH")?;

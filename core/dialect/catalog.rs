@@ -350,6 +350,10 @@ pub struct CreateSequence<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub root_reg: usize,
+    /// The sequence as the engine runs it.
+    pub sequence: &'a crate::schema::Sequence,
+    /// The integer type that the statement names.
+    pub data_type: Option<&'a ast::Type>,
 }
 
 /// A sequence that is dropped, by `DROP SEQUENCE` or with the column that

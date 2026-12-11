@@ -33,7 +33,7 @@ pub(super) struct Config {
     pub disabled: Vec<Feature>,
 }
 
-const DISABLED_BY_DEFAULT: [Feature; 8] = [
+const DISABLED_BY_DEFAULT: [Feature; 7] = [
     Feature::Defaults,
     Feature::MixedCaseIdentifiers,
     Feature::DescendingIndexes,
@@ -41,7 +41,6 @@ const DISABLED_BY_DEFAULT: [Feature; 8] = [
     Feature::Policies,
     Feature::Grants,
     Feature::DefaultPrivileges,
-    Feature::Serial,
 ];
 
 pub fn disabled_features(enable: &[Feature], disable: &[Feature]) -> Result<Vec<Feature>> {

@@ -14626,10 +14626,16 @@ pub fn op_sequence_compute_next(
                     // autoinc path.
                     return Err(crate::LimboError::DatabaseFull.into());
                 } else {
-                    return Err(crate::LimboError::SequenceExhausted {
-                        name: seq.name.clone(),
-                        ascending: seq.increment_by > 0,
-                    }
+                    let ascending = seq.increment_by > 0;
+                    return Err(crate::LimboError::sequence_exhausted(
+                        seq.name.clone(),
+                        ascending,
+                        if ascending {
+                            seq.max_value
+                        } else {
+                            seq.min_value
+                        },
+                    )
                     .into());
                 }
             } else {

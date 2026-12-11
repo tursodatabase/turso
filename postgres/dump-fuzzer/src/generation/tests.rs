@@ -571,6 +571,7 @@ fn schema_rendering_preserves_columns_and_constraints(tc: TestCase) {
                 DataType::BigInt => "int8",
                 DataType::Text => "text",
                 DataType::Boolean => "bool",
+                DataType::SmallSerial => "smallserial",
                 DataType::Serial => "serial",
                 DataType::BigSerial => "bigserial",
             }
@@ -886,6 +887,7 @@ fn policies_only_reference_compatible_generated_columns(tc: TestCase) {
                         column.data_type,
                         DataType::Integer
                             | DataType::BigInt
+                            | DataType::SmallSerial
                             | DataType::Serial
                             | DataType::BigSerial
                     ));
@@ -995,6 +997,7 @@ fn seeded_campaign_exercises_schema_and_index_variants() {
             "BIGINT",
             "TEXT",
             "BOOLEAN",
+            "SMALLSERIAL",
             "SERIAL",
             "BIGSERIAL"
         ]
@@ -1071,23 +1074,38 @@ fn serial_columns_render_and_use_default_for_keys() {
                 data_type: DataType::Serial,
                 constraints: vec![],
             },
+            Column {
+                name: Identifier::new("s"),
+                data_type: DataType::SmallSerial,
+                constraints: vec![],
+            },
         ],
     };
     assert!(!table.columns[1].is_nullable());
     let sql = Statement::CreateTable(table).to_string();
     assert_eq!(
         sql,
-        "CREATE TABLE \"t\" (\"id\" BIGSERIAL PRIMARY KEY, \"n\" SERIAL)"
+        "CREATE TABLE \"t\" (\"id\" BIGSERIAL PRIMARY KEY, \"n\" SERIAL, \"s\" SMALLSERIAL)"
     );
 }
 
 #[test]
 fn sequence_statements_render() {
-    use model::{Identifier, Sequence, SequenceOptions};
+    use model::{Identifier, Sequence, SequenceOptions, SequenceType};
     let name = Identifier::new("a'b\"c");
     assert_eq!(
         Statement::CreateSequence(Sequence {
             name: name.clone(),
+            data_type: Some(SequenceType::SmallInt),
+            options: None,
+        })
+        .to_string(),
+        "CREATE SEQUENCE \"a'b\"\"c\" AS SMALLINT"
+    );
+    assert_eq!(
+        Statement::CreateSequence(Sequence {
+            name: name.clone(),
+            data_type: None,
             options: None,
         })
         .to_string(),
@@ -1096,6 +1114,7 @@ fn sequence_statements_render() {
     assert_eq!(
         Statement::CreateSequence(Sequence {
             name: name.clone(),
+            data_type: Some(SequenceType::Integer),
             options: Some(SequenceOptions {
                 start: 5,
                 increment: -2,
@@ -1105,7 +1124,7 @@ fn sequence_statements_render() {
             }),
         })
         .to_string(),
-        "CREATE SEQUENCE \"a'b\"\"c\" START 5 INCREMENT -2 MINVALUE -10 MAXVALUE 5 CYCLE"
+        "CREATE SEQUENCE \"a'b\"\"c\" AS INTEGER START 5 INCREMENT -2 MINVALUE -10 MAXVALUE 5 CYCLE"
     );
     assert_eq!(
         Statement::SequenceSetval {

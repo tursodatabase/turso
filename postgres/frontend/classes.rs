@@ -938,7 +938,7 @@ impl Catalog for PostgresCatalog {
             }
             CatalogCmd::CreateSequence(sequence) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-                    rows.new_relation(
+                    let oid_reg = rows.new_relation(
                         program,
                         NewRelation::of_relation(
                             sequence.namespace,
@@ -946,6 +946,15 @@ impl Catalog for PostgresCatalog {
                             RelationKind::Sequence,
                         ),
                     )?;
+                    if let Some(oid_reg) = oid_reg {
+                        crate::sequence_rows::emit_insert_sequence_row(
+                            program,
+                            ctx.schema,
+                            oid_reg,
+                            sequence.sequence,
+                            sequence.data_type,
+                        )?;
+                    }
                 }
             }
             CatalogCmd::DropSequence(sequence) => {
@@ -1580,6 +1589,9 @@ impl<'a> ClassRowWriter<'a> {
             return Ok(());
         };
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
+        if class.relkind == RelationKind::Sequence {
+            crate::sequence_rows::emit_delete_sequence_row(program, self.schema, class.oid)?;
+        }
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
     }

@@ -107,12 +107,14 @@ impl WorkerResponse {
 /// inner-string variants would prepend the Display prefix
 /// (e.g. `"Corrupt database: {0}"`); the receiver would then
 /// reconstruct `LimboError::Corrupt("Corrupt database: ...")`. A
-/// `SequenceExhausted` sends its sequence name; the direction rides in
-/// the error kind. `DependentObjects` sends what was dropped and then each
+/// `SequenceExhausted` sends its sequence name and its limit, on two lines;
+/// the direction rides in the error kind. `DependentObjects` sends what was dropped and then each
 /// dependent object, one per line.
 pub fn limbo_error_to_message(err: &LimboError) -> String {
     match err {
-        LimboError::SequenceExhausted { name, .. } => name.clone(),
+        LimboError::SequenceExhausted(exhausted) => {
+            format!("{}\n{}", exhausted.name, exhausted.limit)
+        }
         LimboError::DependentObjects(refusal) => std::iter::once(&refusal.dropped)
             .chain(&refusal.dependents)
             .map(String::as_str)
@@ -155,12 +157,8 @@ pub fn limbo_error_to_kind(err: &LimboError) -> &'static str {
         LimboError::NoActiveTransaction { op: "commit" } => "NoActiveTransactionCommit",
         LimboError::NoActiveTransaction { .. } => "NoActiveTransactionRollback",
         LimboError::DatabaseFull => "DatabaseFull",
-        LimboError::SequenceExhausted {
-            ascending: true, ..
-        } => "SequenceExhaustedMax",
-        LimboError::SequenceExhausted {
-            ascending: false, ..
-        } => "SequenceExhaustedMin",
+        LimboError::SequenceExhausted(exhausted) if exhausted.ascending => "SequenceExhaustedMax",
+        LimboError::SequenceExhausted(_) => "SequenceExhaustedMin",
         LimboError::OutOfMemory => "OutOfMemory",
         _ => "Other",
     }
@@ -195,14 +193,14 @@ fn error_kind_to_limbo_error(kind: &str, message: &str) -> LimboError {
         "NoActiveTransactionCommit" => LimboError::NoActiveTransaction { op: "commit" },
         "NoActiveTransactionRollback" => LimboError::NoActiveTransaction { op: "rollback" },
         "DatabaseFull" => LimboError::DatabaseFull,
-        "SequenceExhaustedMax" => LimboError::SequenceExhausted {
-            name: message.to_string(),
-            ascending: true,
-        },
-        "SequenceExhaustedMin" => LimboError::SequenceExhausted {
-            name: message.to_string(),
-            ascending: false,
-        },
+        "SequenceExhaustedMax" | "SequenceExhaustedMin" => {
+            let (name, limit) = message.rsplit_once('\n').unwrap_or((message, "0"));
+            LimboError::sequence_exhausted(
+                name.to_string(),
+                kind == "SequenceExhaustedMax",
+                limit.parse().unwrap_or_default(),
+            )
+        }
         "OutOfMemory" => LimboError::OutOfMemory,
         _ => LimboError::InternalError(format!("{kind}: {message}")),
     }
@@ -248,13 +246,10 @@ mod tests {
                 LimboError::TxError("y".into()),
                 |e| matches!(e, LimboError::TxError(m) if m == "y"),
             ),
-            (
-                LimboError::SequenceExhausted {
-                    name: "s".into(),
-                    ascending: false,
-                },
-                |e| matches!(e, LimboError::SequenceExhausted { name, ascending: false } if name == "s"),
-            ),
+            (LimboError::sequence_exhausted("s".into(), false, -5), |e| {
+                matches!(e, LimboError::SequenceExhausted(exhausted)
+                        if exhausted.name == "s" && !exhausted.ascending && exhausted.limit == -5)
+            }),
             (LimboError::DatabaseFull, |e| {
                 matches!(e, LimboError::DatabaseFull)
             }),
@@ -276,7 +271,9 @@ mod tests {
                 LimboError::ParseError(s) | LimboError::TxError(s) | LimboError::Corrupt(s) => {
                     s.clone()
                 }
-                LimboError::SequenceExhausted { name, .. } => name.clone(),
+                LimboError::SequenceExhausted(exhausted) => {
+                    format!("{}\n{}", exhausted.name, exhausted.limit)
+                }
                 _ => String::new(),
             };
             let reconstructed = error_kind_to_limbo_error(kind, &msg);

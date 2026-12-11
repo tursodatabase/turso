@@ -1110,6 +1110,7 @@ pub fn translate_create_sequence(
     min_value: &Option<i64>,
     max_value: &Option<i64>,
     cycle: bool,
+    data_type: Option<&ast::Type>,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -1191,6 +1192,8 @@ pub fn translate_create_sequence(
             namespace: namespace.id,
             name: &normalized_name,
             root_reg,
+            sequence: &seq,
+            data_type,
         }),
     )?;
     emit_sequence_initial_row(
