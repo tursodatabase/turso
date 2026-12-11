@@ -97,6 +97,9 @@ pub(crate) struct CommitCoordinator {
     group: Mutex<GroupState>,
     /// Shadowed from GroupState::parked so that an unlock with no waiters skips the group lock.
     has_parked: AtomicBool,
+    /// Whether a commit that needs a full fsync is in the log but not yet durable. Shadowed from
+    /// GroupState so that a leader that does not need a full fsync itself skips the group lock.
+    has_unsynced_full_sync: AtomicBool,
     #[cfg(any(test, feature = "test_helper"))]
     last_group_size: AtomicUsize,
     #[cfg(any(test, feature = "test_helper"))]
@@ -121,6 +124,7 @@ impl CommitCoordinator {
                 parked: BTreeMap::new(),
             }),
             has_parked: AtomicBool::new(false),
+            has_unsynced_full_sync: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             last_group_size: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test_helper"))]
@@ -174,8 +178,31 @@ impl CommitCoordinator {
         self.group_commit_enabled.store(enabled, Ordering::Release);
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue(&self, tx_id: TxID, log_record: LogRecord, sync_mode: SyncMode) -> u64 {
         self.lock_group().enqueue(tx_id, log_record, sync_mode)
+    }
+
+    /// Queues a commit and returns its ticket. If the commit lock is free, also takes it and
+    /// claims the work of the leader. With `GroupWork::None` the caller does not hold the lock.
+    pub(crate) fn enqueue_and_try_lead(
+        &self,
+        tx_id: TxID,
+        log_record: LogRecord,
+        sync_mode: SyncMode,
+    ) -> (u64, GroupWork) {
+        let locked = self.pager_commit_lock.write();
+        let mut group = self.lock_group();
+        let ticket = group.enqueue(tx_id, log_record, sync_mode);
+        if !locked {
+            return (ticket, GroupWork::None);
+        }
+        let work = self.claim_work(&mut group);
+        drop(group);
+        if matches!(work, GroupWork::None) {
+            self.unlock_pager_commit_lock();
+        }
+        (ticket, work)
     }
 
     #[cfg(test)]
@@ -203,7 +230,12 @@ impl CommitCoordinator {
         }
         match group.pending.pop_front() {
             Some(writing) => {
-                let rest = std::mem::take(&mut group.pending);
+                // An empty queue stays in place, so that the next commit reuses its allocation.
+                let rest = if group.pending.is_empty() {
+                    VecDeque::new()
+                } else {
+                    std::mem::take(&mut group.pending)
+                };
                 #[cfg(any(test, feature = "test_helper"))]
                 {
                     self.last_group_size
@@ -223,10 +255,11 @@ impl CommitCoordinator {
         }
     }
 
-    pub(crate) fn mark_durable(&self, ticket: u64) {
+    /// Marks every written commit before the first retry hole as durable.
+    pub(crate) fn mark_written_durable(&self) {
         let woken = {
             let mut group = self.lock_group();
-            let ticket = dense_prefix_cap(ticket, group.written_through, &group.retry);
+            let ticket = dense_prefix_cap(group.written_through, &group.retry);
             group.durable_through = group.durable_through.max(ticket);
             let durable_through = group.durable_through;
             // request_retry runs before a later commit is marked durable.
@@ -246,16 +279,21 @@ impl CommitCoordinator {
         self.lock_group().note_written(ticket);
     }
 
-    pub(crate) fn note_full_sync_written(&self, ticket: u64) {
+    /// Records that the write that `note_write_issued` announced is in the log.
+    pub(crate) fn finish_write(&self, ticket: u64, sync_mode: SyncMode) {
         let mut group = self.lock_group();
-        group.full_sync_written_through = group.full_sync_written_through.max(ticket);
+        group.note_written(ticket);
+        if sync_mode == SyncMode::Full {
+            group.full_sync_written_through = group.full_sync_written_through.max(ticket);
+        }
+        group.issued = None;
     }
 
     pub(crate) fn needs_full_sync(&self) -> bool {
-        let group = self.lock_group();
-        group.full_sync_written_through > group.durable_through
+        self.has_unsynced_full_sync.load(Ordering::Acquire)
     }
 
+    #[cfg(test)]
     pub(crate) fn written_through(&self) -> u64 {
         self.lock_group().written_through
     }
@@ -363,6 +401,10 @@ impl Drop for GroupGuard<'_> {
         self.coordinator
             .has_parked
             .store(!self.group.parked.is_empty(), Ordering::Relaxed);
+        self.coordinator.has_unsynced_full_sync.store(
+            self.group.full_sync_written_through > self.group.durable_through,
+            Ordering::Release,
+        );
     }
 }
 
@@ -393,8 +435,8 @@ fn wake(parked: impl IntoIterator<Item = Completion>) {
     }
 }
 
-fn dense_prefix_cap(ticket: u64, written_through: u64, retry: &HashSet<u64>) -> u64 {
-    let mut cap = ticket.min(written_through);
+fn dense_prefix_cap(written_through: u64, retry: &HashSet<u64>) -> u64 {
+    let mut cap = written_through;
     if let Some(hole) = retry.iter().copied().filter(|&t| t <= cap).min() {
         cap = hole.saturating_sub(1);
     }
