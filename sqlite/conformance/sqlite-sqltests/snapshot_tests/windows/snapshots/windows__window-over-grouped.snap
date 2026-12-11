@@ -93,8 +93,8 @@ addr  opcode          p1  p2  p3  p4                     p5  comment
   67    AggStep        0   0  25  row_number              0  accum=r[25] step(r[0])
   68    Next           6  69   0                          0
   69    AggValue       0  25  26  row_number              0  accum=r[25] dest=r[26]
-  70    ColumnRange    4   1  27  2                       0  r[27..28]=ephemeral(buffer_table_window_0).department..column 2
-  71    Column         4   0  29                          0  r[29]=ephemeral(buffer_table_window_0).column 0
+  70    ColumnRange    4   1  27  2                       0  r[27..28]=ephemeral(buffer_table_window_0).department..column3
+  71    Column         4   0  29                          0  r[29]=ephemeral(buffer_table_window_0).column1
   72    Gosub         33  91   0                          0
   73    Delete         4   0   0  buffer_table_window_0   0
   74    Next           4  75   0                          0
@@ -104,8 +104,8 @@ addr  opcode          p1  p2  p3  p4                     p5  comment
   78  AggStep          0   0  25  row_number              0  accum=r[25] step(r[0])
   79  Next             6  80   0                          0
   80  AggValue         0  25  26  row_number              0  accum=r[25] dest=r[26]
-  81  ColumnRange      4   1  27  2                       0  r[27..28]=ephemeral(buffer_table_window_0).department..column 2
-  82  Column           4   0  29                          0  r[29]=ephemeral(buffer_table_window_0).column 0
+  81  ColumnRange      4   1  27  2                       0  r[27..28]=ephemeral(buffer_table_window_0).department..column3
+  82  Column           4   0  29                          0  r[29]=ephemeral(buffer_table_window_0).column1
   83  Gosub           33  91   0                          0
   84  Delete           4   0   0  buffer_table_window_0   0
   85  Next             4  87   0                          0

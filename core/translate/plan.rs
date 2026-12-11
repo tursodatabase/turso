@@ -213,24 +213,16 @@ impl ResultSetColumn {
                             return None;
                         }
                     }
-                    // Fall back to `implicit_column_name` when an expression
-                    // (such as an inner window function or aggregate) was
-                    // pushed into an unnamed internal subquery column.
                     joined_table_ref
                         .table
                         .get_column_at(*column)
                         .unwrap()
                         .name
                         .as_deref()
-                        .or(self.implicit_column_name.as_deref())
                 } else {
                     // Column references an outer query table (correlated subquery).
                     let (_, table_ref) = tables.find_table_by_internal_id(*table)?;
-                    table_ref
-                        .get_column_at(*column)?
-                        .name
-                        .as_deref()
-                        .or(self.implicit_column_name.as_deref())
+                    table_ref.get_column_at(*column)?.name.as_deref()
                 }
             }
             (
@@ -3331,7 +3323,8 @@ pub(super) fn query_output_columns(
                         }
                     }
                     .map(String::from)
-                });
+                })
+                .unwrap_or_else(|| default_column_name(column_index));
             let affinity = compound_arms
                 .as_ref()
                 .map(|arms| compound_column_affinity(arms, column_index, resolver))
@@ -3340,7 +3333,7 @@ pub(super) fn query_output_columns(
                 });
             let column_type = affinity.to_type();
             let mut column = Column::new(
-                name,
+                Some(name),
                 column_type.to_string(),
                 None,
                 None,
@@ -3498,6 +3491,13 @@ pub(crate) fn make_column_names_unique<'a>(
 fn strip_numbered_suffix(name: &str) -> &str {
     let without_digits = name.trim_end_matches(|c: char| c.is_ascii_digit());
     without_digits.strip_suffix(':').unwrap_or(name)
+}
+
+/// The name that SQLite gives a result column that has no name: `column` and
+/// the position of the column, counted from 1. sqlite3ColumnsFromExprList()
+/// and sqlite3GenerateColumnNames() name such a column this way.
+pub(crate) fn default_column_name(index: usize) -> String {
+    format!("column{}", index + 1)
 }
 
 impl JoinedTable {

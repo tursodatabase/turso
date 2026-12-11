@@ -129,7 +129,7 @@ addr  opcode          p1   p2  p3  p4                     p5  comment
  102    Goto           0  104   0                          0
  103    Goto           0   99   0                          0
  104    AggValue       0   32  33  sum                     0  accum=r[32] dest=r[33]
- 105    ColumnRange    5    0  34  5                       0  r[34..38]=ephemeral(buffer_table_window_0).emp_id..column 4
+ 105    ColumnRange    5    0  34  5                       0  r[34..38]=ephemeral(buffer_table_window_0).emp_id..column5
  106    Gosub         41  130   0                          0
  107    Delete         5    0   0  buffer_table_window_0   0
  108    Next           5  110   0                          0
@@ -144,7 +144,7 @@ addr  opcode          p1   p2  p3  p4                     p5  comment
  117  Goto             0  119   0                          0
  118  Goto             0  114   0                          0
  119  AggValue         0   32  33  sum                     0  accum=r[32] dest=r[33]
- 120  ColumnRange      5    0  34  5                       0  r[34..38]=ephemeral(buffer_table_window_0).emp_id..column 4
+ 120  ColumnRange      5    0  34  5                       0  r[34..38]=ephemeral(buffer_table_window_0).emp_id..column5
  121  Gosub           41  130   0                          0
  122  Delete           5    0   0  buffer_table_window_0   0
  123  Next             5  125   0                          0
