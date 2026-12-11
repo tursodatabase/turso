@@ -26,7 +26,7 @@ use crate::{
     },
     Connection, LimboError, Result,
 };
-use std::{cell::RefCell, num::NonZeroUsize, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, num::NonZeroUsize, rc::Rc};
 
 /// Tracks foreign-key action programs that are currently being compiled.
 ///
@@ -373,17 +373,19 @@ pub(super) fn emit_skip_if_any_null(
 }
 
 /// Iterate a table and call `on_match` when all child columns equal the
-/// non-NULL key at `parent_key_start`.
+/// non-NULL key at `parent_key_start`, compared with `collations`.
 ///
 /// Rows with any NULL FK column do not reference a parent and are ignored. For
 /// self-referential keys, `self_exclude_rowid` skips the row whose rowid is in
 /// this register: the row that the statement deletes or updates. A deleted row
 /// needs no parent, and the child-side checks of an UPDATE decide about the
 /// row's own references.
+#[expect(clippy::too_many_arguments)]
 pub fn table_scan_match_any<F>(
     program: &mut ProgramBuilder,
     fk_ref: &ResolvedFkRef,
     parent_key_start: usize,
+    collations: &[CollationSeq],
     self_exclude_rowid: Option<usize>,
     database_id: usize,
     resolver: &Resolver,
@@ -460,7 +462,7 @@ where
             rhs: parent_key_start + i,
             target_pc: cont,
             flags: CmpInsFlags::default().with_affinity(fk_ref.key_affinities[i]),
-            collation: fk_ref.parent_collations[i].clone(),
+            collation: collations[i].clone(),
         });
         program.emit_insn(Insn::Goto {
             target_pc: next_row,
@@ -1115,15 +1117,15 @@ fn emit_fk_parent_key_probe(
 }
 
 /// An index on exactly the child key columns that can find the child rows of
-/// a parent key: its key columns must compare with the parent key's
-/// collations, otherwise a seek would miss or wrongly find child rows. A
-/// partial index cannot find them all, because it has no entries for the
-/// child rows that fail its WHERE clause. An index method, such as an FTS
-/// index, has no B-tree to seek.
+/// a parent key: its key columns must compare with `collations`, otherwise a
+/// seek would miss or wrongly find child rows. A partial index cannot find
+/// them all, because it has no entries for the child rows that fail its WHERE
+/// clause. An index method, such as an FTS index, has no B-tree to seek.
 pub(super) fn child_index_for_fk(
     resolver: &Resolver,
     database_id: usize,
     fk_ref: &ResolvedFkRef,
+    collations: &[CollationSeq],
 ) -> Option<Arc<Index>> {
     let child_cols = &fk_ref.fk.child_columns;
     resolver.with_schema(database_id, |s| {
@@ -1136,7 +1138,7 @@ pub(super) fn child_index_for_fk(
                         .columns
                         .iter()
                         .zip(child_cols.iter())
-                        .zip(fk_ref.parent_collations.iter())
+                        .zip(collations)
                         .all(|((ic, cc), collation)| {
                             crate::schema::ident::same(
                                 resolver.schema().ident_rules(),
@@ -1840,8 +1842,8 @@ fn fire_fk_action(
             description,
         );
     }
-    // The action compares the OLD key with the child key in the stored form
-    // of the child, as the child scans of the parent-side checks do, so that
+    // The action compares the OLD key with the child key as a value of the
+    // child type, as the child scans of the parent-side checks do, so that
     // it can seek an index of the child key and needs no cast that can fail.
     // When no child value is equal to the OLD key, no child row has it.
     let no_child = program.allocate_label();
@@ -2379,8 +2381,9 @@ where
     emit_skip_if_any_null(program, parent_key_start, ncols, skip_check);
     let parent_key_start =
         parent_key_in_child_form(program, conversions, ncols, parent_key_start, skip_check);
+    let collations = conversions.child_form_collations(fk_ref);
 
-    if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref) {
+    if let Some(idx) = child_index_for_fk(resolver, database_id, fk_ref, &collations) {
         let icur = open_read_index(program, &idx, database_id);
         let probe = copy_with_affinity(program, parent_key_start, ncols, &idx, &fk_ref.child_table);
         index_scan_match_any(program, icur, probe, ncols, skip_child_rowid, on_match)?;
@@ -2389,6 +2392,7 @@ where
             program,
             fk_ref,
             parent_key_start,
+            &collations,
             skip_child_rowid,
             database_id,
             resolver,
@@ -2400,10 +2404,10 @@ where
     Ok(())
 }
 
-/// The parent key of `fk_ref` in the registers from `parent_key_start`, in the
-/// stored form of the child key columns: those registers when no key column
-/// needs a conversion, or a converted copy. Jumps to `no_match` when no child
-/// key is equal to the parent key.
+/// The parent key of `fk_ref` in the registers from `parent_key_start`, as
+/// values of the types of the child key columns: those registers when no key
+/// column needs a conversion, or a converted copy. Jumps to `no_match` when no
+/// child key is equal to the parent key.
 fn parent_key_in_child_form(
     program: &mut ProgramBuilder,
     conversions: &KeyConversions,
@@ -2472,7 +2476,7 @@ pub(crate) enum KeySide {
 /// key columns have types that store equal values differently, such as a
 /// PostgreSQL date that references a timestamp (see
 /// [crate::dialect::Dialect::foreign_key_conversion]). A key value that looks
-/// for the rows of one side must have the stored form of that side.
+/// for the rows of one side must be a value of the type of that side.
 pub(crate) struct KeyConversions {
     /// For each key column up to the last one that needs a conversion, its
     /// conversion, or None. Empty when no key column needs one.
@@ -2482,7 +2486,7 @@ pub(crate) struct KeyConversions {
 /// The conversion of one key column, and the types of the parameters of an
 /// action program for that column.
 ///
-/// The OLD key is converted to the stored form of the child before the call,
+/// The OLD key is converted to a value of the child type before the call,
 /// so its parameter has the type of the child column, and the action compares
 /// two values of one type. The NEW key of ON UPDATE CASCADE has the type of
 /// the parent column, so the action assigns it to the child column with the
@@ -2608,6 +2612,32 @@ impl KeyConversions {
     /// program, or None for a column without a conversion.
     fn new_key_type(&self, column: usize) -> Option<ast::Type> {
         Some(self.column(column)?.parent_type.clone())
+    }
+
+    /// The collations that compare the child key of `fk_ref` with a parent key
+    /// converted to the child type. A converted key column holds a value of
+    /// the child type, so it compares as the child column does: a PostgreSQL
+    /// bpchar ignores spaces at the end, which the text that it references
+    /// does not. Any other key column compares with the collation of its
+    /// parent column, as in SQLite.
+    fn child_form_collations<'a>(&self, fk_ref: &'a ResolvedFkRef) -> Cow<'a, [CollationSeq]> {
+        if self.is_empty() {
+            return Cow::Borrowed(&fk_ref.parent_collations);
+        }
+        let columns = fk_ref.child_table.columns();
+        fk_ref
+            .parent_collations
+            .iter()
+            .zip(&fk_ref.child_pos)
+            .enumerate()
+            .map(|(column, (parent_collation, &child_pos))| {
+                if self.column(column).is_some() {
+                    columns[child_pos].collation()
+                } else {
+                    parent_collation.clone()
+                }
+            })
+            .collect()
     }
 
     /// The register that holds the value of key column `column` in `src` in
