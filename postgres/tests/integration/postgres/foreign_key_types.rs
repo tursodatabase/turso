@@ -603,3 +603,98 @@ fn char_key_of_a_row_that_references_its_own_text_key(db: TempDatabase) {
     assert_eq!(texts(&conn, "SELECT k FROM t"), ["ab"]);
     assert_eq!(error.sqlstate, "23503");
 }
+
+#[turso_macros::test]
+fn delete_cascade_from_a_char_parent_row_reaches_its_text_child_rows(db: TempDatabase) {
+    // GIVEN: text child rows of the char(5) key 'ab', one with a space at
+    // the end, which PostgreSQL compares as a bpchar.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
+         INSERT INTO p VALUES ('ab'), ('cd');
+         INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');",
+    )
+    .unwrap();
+
+    // WHEN: the parent row 'ab' is deleted.
+    conn.execute("DELETE FROM p WHERE k = 'ab'").unwrap();
+
+    // THEN: both of its child rows are gone.
+    assert_eq!(texts(&conn, "SELECT id FROM c"), ["3"]);
+}
+
+#[turso_macros::test]
+fn set_null_from_a_char_parent_row_reaches_its_varchar_child_rows(db: TempDatabase) {
+    // GIVEN: varchar(5) child rows of the char(5) key 'ab'.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k varchar(5) REFERENCES p (k) ON DELETE SET NULL);
+         INSERT INTO p VALUES ('ab'), ('cd');
+         INSERT INTO c VALUES (1, 'ab'), (2, 'ab  '), (3, 'cd');",
+    )
+    .unwrap();
+
+    // WHEN: the parent row 'ab' is deleted.
+    conn.execute("DELETE FROM p WHERE k = 'ab'").unwrap();
+
+    // THEN: both of its child rows lose their key.
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT id || ' ' || coalesce(k, 'NULL') FROM c ORDER BY id"
+        ),
+        ["1 NULL", "2 NULL", "3 cd"]
+    );
+}
+
+#[turso_macros::test]
+fn update_cascade_from_a_char_parent_row_gives_its_text_child_rows_the_new_text(db: TempDatabase) {
+    // GIVEN: text child rows of the char(5) key 'ab'.
+    let conn = connect_with_foreign_keys(&db);
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON UPDATE CASCADE);
+         INSERT INTO p VALUES ('ab'), ('cd');
+         INSERT INTO c VALUES (1, 'ab'), (2, 'ab '), (3, 'cd');",
+    )
+    .unwrap();
+
+    // WHEN: the parent key 'ab' moves to 'xy'.
+    conn.execute("UPDATE p SET k = 'xy' WHERE k = 'ab'")
+        .unwrap();
+
+    // THEN: both child rows get 'xy' without the spaces of the char(5)
+    // value, as the cast of a bpchar to text removes them.
+    assert_eq!(
+        texts(
+            &conn,
+            "SELECT id || ' [' || k || ']' || octet_length(k) FROM c ORDER BY id"
+        ),
+        ["1 [xy]2", "2 [xy]2", "3 [cd]2"]
+    );
+}
+
+#[turso_macros::test]
+fn delete_cascade_from_a_char_parent_row_keeps_a_longer_text_child_row(db: TempDatabase) {
+    // GIVEN: a char(5) parent key 'abcde', its text child row, and a text
+    // child row 'abcdefg' that references no parent row. The rows are
+    // inserted before the checks are on.
+    let conn = db.connect_postgres();
+    conn.execute(
+        "CREATE TABLE p (k char(5) PRIMARY KEY);
+         CREATE TABLE c (id int PRIMARY KEY, k text REFERENCES p (k) ON DELETE CASCADE);
+         INSERT INTO p VALUES ('abcde');
+         INSERT INTO c VALUES (1, 'abcde'), (2, 'abcdefg');",
+    )
+    .unwrap();
+    conn.inner().set_foreign_keys_enabled(true);
+
+    // WHEN: the parent row is deleted.
+    conn.execute("DELETE FROM p WHERE k = 'abcde'").unwrap();
+
+    // THEN: only the child row of 'abcde' is gone, as in PostgreSQL, which
+    // compares 'abcdefg'::bpchar and does not cut it to five characters.
+    assert_eq!(texts(&conn, "SELECT id FROM c"), ["2"]);
+}

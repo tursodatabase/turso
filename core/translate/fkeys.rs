@@ -1682,7 +1682,7 @@ fn generate_fk_action_stmt(
         child_cols,
         &fk_ref.parent_collations,
         &fk_ref.parent_is_rowid,
-        |i| conversions.old_key_type(i),
+        conversions,
     )));
     let description = match (action, parent_change) {
         (RefAct::Cascade, FkActionParentChange::Delete) => {
@@ -1747,28 +1747,48 @@ fn generate_fk_action_stmt(
 ///
 /// As in SQLite's `fkActionTrigger`, the parent key value is the left operand
 /// and has the parent column's collation, so the comparison uses it. A rowid
-/// parent key value also has INTEGER affinity. `key_type(i)` gives the type
-/// of the parameter of key column `i`, if it has one.
+/// parent key value also has INTEGER affinity. `conversions` give the type of
+/// the parameter of each key column, if it has one, and the key columns that
+/// compare as their parent type.
 fn build_fk_match_where_clause(
     child_cols: &[String],
     parent_collations: &[CollationSeq],
     parent_is_rowid: &[bool],
-    key_type: impl Fn(usize) -> Option<ast::Type>,
+    conversions: &KeyConversions,
 ) -> Expr {
     turso_assert!(child_cols.len() == parent_collations.len());
     let mut conditions: Vec<Expr> = Vec::with_capacity(child_cols.len());
 
     for (i, (col, collation)) in child_cols.iter().zip(parent_collations).enumerate() {
+        // The order of a type is not a collation that SQL can name. The type
+        // of the parameter, or of the child column, brings it.
+        let collation = match collation {
+            CollationSeq::Text(collation) => Some(collation.name()),
+            CollationSeq::Type(_) => None,
+        };
+        let mut child_key = Expr::Id(Name::from_string(col));
+        if let Some(parent_type) = conversions.parent_type(i) {
+            // As in PostgreSQL's query of the action (`$1 = k::bpchar`), the
+            // child key is cast to the parent type without its size, because
+            // a cast to `char(n)` cuts a longer value.
+            child_key = Expr::Cast {
+                expr: Box::new(child_key),
+                type_name: Some(ast::Type {
+                    size: None,
+                    ..parent_type.clone()
+                }),
+            };
+        }
         let parent_key = ast::Parameter::for_column(
             fk_param(i + 1),
-            key_type(i),
-            Some(&collation.name()),
+            conversions.old_key_type(i),
+            collation.as_deref(),
             parent_is_rowid[i],
         );
         let cond = Expr::Binary(
             Box::new(Expr::Parameter(parent_key)),
             ast::Operator::Equals,
-            Box::new(Expr::Id(Name::from_string(col))),
+            Box::new(child_key),
         );
         conditions.push(cond);
     }
@@ -2481,6 +2501,13 @@ pub(crate) struct KeyConversions {
     /// For each key column up to the last one that needs a conversion, its
     /// conversion, or None. Empty when no key column needs one.
     columns: Vec<Option<KeyColumnConversion>>,
+    /// For each key column up to the last one that compares as the type of
+    /// its parent column, that type, or None. A key column without a
+    /// conversion compares so when its parent column compares in the order of
+    /// its type and its child column does not, such as a PostgreSQL text that
+    /// references a bpchar. Only the type of an operand brings such an order
+    /// to the comparison of an action program.
+    parent_types: Vec<Option<ast::Type>>,
 }
 
 /// The conversion of one key column, and the types of the parameters of an
@@ -2545,22 +2572,23 @@ impl KeyConversions {
                 return Ok(Self::none());
             }
             // A parameter with a custom type holds a value as the type reads
-            // it. An action gets stored keys, so a converted key type must
-            // read its stored values unchanged.
+            // it. An action gets stored keys, so the type of a key parameter
+            // must read its stored values unchanged.
             let parameter_type = |table: &BTreeTable, pos: usize| -> Result<ast::Type> {
                 let column = &table.columns()[pos];
                 let resolved = schema
                     .resolve_type(&column.ty_str, table.is_strict)?
-                    .expect("a converted key column has a custom type");
+                    .expect("a key column with a parameter type has a custom type");
                 turso_assert!(
                     resolved.reads_stored_values_unchanged(),
-                    "a converted key type must read its stored values unchanged"
+                    "the type of a key parameter must read its stored values unchanged"
                 );
                 Ok(column_custom_type_of(column, table.is_strict, schema)
-                    .expect("a converted key column has a custom type")
+                    .expect("a key column with a parameter type has a custom type")
                     .type_name())
             };
             let mut columns = Vec::new();
+            let mut parent_types = Vec::new();
             for (column, (&child, &parent)) in pairs() {
                 let (Some(child_type), Some(parent_type)) = (
                     key_column_type(schema, child_table, child)?,
@@ -2573,6 +2601,24 @@ impl KeyConversions {
                     .dialect
                     .foreign_key_conversion(child_type.stored_name(), parent_type.stored_name())
                 else {
+                    // FIXME(pg-catalog): This hand-codes the equality that
+                    // PostgreSQL chooses for a foreign key when the btree
+                    // operator family of the parent key has no operator for
+                    // the child type: the equality of the parent type
+                    // (pg_constraint.conpfeqop, `=(character,character)` for
+                    // a text key that references a bpchar key), with the
+                    // child key cast to that type. The SQL of an action cannot
+                    // name that operator, and the dialect compares `bpchar =
+                    // text` as text, so the action compares as the parent
+                    // type. A comparison with the conpfeqop of the foreign key
+                    // replaces this.
+                    let parent_collation = parent_table.columns()[parent].collation();
+                    if matches!(parent_collation, CollationSeq::Type(_))
+                        && child_table.columns()[child].collation() != parent_collation
+                    {
+                        parent_types.resize_with(column, || None);
+                        parent_types.push(Some(parameter_type(parent_table, parent)?));
+                    }
                     continue;
                 };
                 columns.resize_with(column, || None);
@@ -2582,7 +2628,10 @@ impl KeyConversions {
                     parent_type: parameter_type(parent_table, parent)?,
                 }));
             }
-            Ok(Self { columns })
+            Ok(Self {
+                columns,
+                parent_types,
+            })
         })
     }
 
@@ -2590,6 +2639,7 @@ impl KeyConversions {
     pub(crate) fn none() -> Self {
         Self {
             columns: Vec::new(),
+            parent_types: Vec::new(),
         }
     }
 
@@ -2603,15 +2653,31 @@ impl KeyConversions {
     }
 
     /// The type of the OLD key parameter of key column `column` of an action
-    /// program, or None for a column without a conversion.
+    /// program: the child type for a column with a conversion, the parent
+    /// type for a column that compares as its parent type, or None.
     fn old_key_type(&self, column: usize) -> Option<ast::Type> {
-        Some(self.column(column)?.child_type.clone())
+        match self.column(column) {
+            Some(converted) => Some(converted.child_type.clone()),
+            None => self.parent_type(column).cloned(),
+        }
     }
 
     /// The type of the NEW key parameter of key column `column` of an action
-    /// program, or None for a column without a conversion.
+    /// program: the parent type for a column with a conversion or one that
+    /// compares as its parent type, or None. ON UPDATE CASCADE assigns the
+    /// NEW key to the child column with the dialect's cast, as PostgreSQL
+    /// does.
     fn new_key_type(&self, column: usize) -> Option<ast::Type> {
-        Some(self.column(column)?.parent_type.clone())
+        match self.column(column) {
+            Some(converted) => Some(converted.parent_type.clone()),
+            None => self.parent_type(column).cloned(),
+        }
+    }
+
+    /// The type of the parent column of key column `column` when the column
+    /// compares as that type (see [KeyConversions::parent_types]).
+    fn parent_type(&self, column: usize) -> Option<&ast::Type> {
+        self.parent_types.get(column)?.as_ref()
     }
 
     /// The collations that compare the child key of `fk_ref` with a parent key
