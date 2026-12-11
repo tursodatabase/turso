@@ -2272,34 +2272,15 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                 Value::Numeric(crate::numeric::Numeric::Integer(i)) => i,
                 _ => unreachable!("btree tables are indexed by integers!"),
             };
-            let inclusive = true;
-
-            // Check MVCC first. This is a point existence probe, so it is
-            // eq-only: bound the skiplist walk to the single rowid instead of
-            // scanning forward over invisible concurrent rows.
-            let rowid = self.db.seek_rowid(
-                RowID {
-                    table_id: self.table_id,
-                    row_id: RowKey::Int(*int_key),
-                },
-                inclusive,
-                true,
-                false,
-                IterationDirection::Forwards,
-                self.snapshot,
-                &mut self.table_iterator,
-                cursor_work(&self.work),
-            );
-
-            let mvcc_versions = match rowid {
-                Some((rowid, versions, _)) => {
-                    let RowKey::Int(rowid) = rowid.row_id else {
-                        panic!("Rowid is not an integer in mvcc table cursor");
-                    };
-                    (rowid == *int_key).then_some(versions)
-                }
-                None => None,
+            let row_id = RowID {
+                table_id: self.table_id,
+                row_id: RowKey::Int(*int_key),
             };
+
+            // Check MVCC first.
+            let mvcc_versions =
+                self.db
+                    .visible_table_chain(self.snapshot, &row_id, cursor_work(&self.work))?;
 
             tracing::trace!(
                 "MVCC exists check: mvcc_exists={} find={int_key}",
@@ -2313,10 +2294,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
                     versions: versions.clone(),
                 };
                 self.current_pos = CursorPosition::Loaded {
-                    row_id: RowID {
-                        table_id: self.table_id,
-                        row_id: RowKey::Int(*int_key),
-                    },
+                    row_id,
                     in_btree: false,
                     versions: Some(versions),
                 };

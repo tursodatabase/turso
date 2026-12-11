@@ -4,7 +4,6 @@ use crate::alloc::{
 };
 use crate::ast::SortOrder;
 use crate::mvcc::clock::LogicalClock;
-use crate::mvcc::cursor::{counted_mvcc_iterator, static_iterator_hack, MvccIterator};
 use crate::mvcc::sqlite_schema_row::{types_table_root_page, SqliteSchemaRow};
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -162,8 +161,6 @@ type IndexRowEntry<'a, A = TursoAllocator> =
     Entry<'a, Arc<SortableIndexKey>, RowVersions<A>, BasicComparator, A>;
 type IndexRowsEntry<'a, A = TursoAllocator> =
     Entry<'a, MVTableId, IndexRowsMap<A>, BasicComparator, A>;
-type TableRowIterator<'a, A = TursoAllocator> =
-    Box<dyn Iterator<Item = TableRowEntry<'a, A>> + Send + Sync + 'a>;
 
 /// Per-index map of sortable keys to their version chains, stored as the
 /// values of [`MvStore::index_rows`].
@@ -6638,25 +6635,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(None)
     }
 
-    fn find_last_visible_version(
+    /// The version chain of the table row `id`, if a cursor with `snapshot` sees a version in it.
+    pub(crate) fn visible_table_chain(
         &self,
         snapshot: MvccReadSnapshot,
-        row: &TableRowEntry<'_, A>,
-        take_payload: bool,
-    ) -> Option<(RowID, RowVersions<A>, Option<Row>)> {
-        let view = self
-            .cursor_view_of_chain(
-                snapshot,
-                row.key().table_id,
-                &row.key().row_id,
-                row.value(),
-                take_payload,
-            )
-            .expect("transaction should exist while its cursor is active");
-        match view {
-            ChainView::Visible(payload) => Some((row.key().clone(), row.value().clone(), payload)),
-            ChainView::Hidden | ChainView::BtreeCovers => None,
-        }
+        id: &RowID,
+        work: CursorWorkRef<'_>,
+    ) -> Result<Option<RowVersions<A>>> {
+        work.mvcc_seek();
+        let Some(entry) = self.rows.get(id) else {
+            return Ok(None);
+        };
+        work.mvcc_entry_examined();
+        work.visibility_check();
+        let versions = entry.value();
+        let view = self.cursor_view_of_chain(snapshot, id.table_id, &id.row_id, versions, false)?;
+        Ok(matches!(view, ChainView::Visible(_)).then(|| versions.clone()))
     }
 
     /// What a cursor with `snapshot` sees in the MvStore chain `versions` of the row `key` of
@@ -6708,82 +6702,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             Some(version) => ChainView::Visible(version),
             None => ChainView::Hidden,
         })
-    }
-
-    fn find_next_visible_table_row<'a, I>(
-        &self,
-        snapshot: MvccReadSnapshot,
-        mut rows: I,
-        table_id: MVTableId,
-        take_payload: bool,
-        work: CursorWorkRef<'_>,
-    ) -> Option<(RowID, RowVersions<A>, Option<Row>)>
-    where
-        I: Iterator<Item = TableRowEntry<'a, A>>,
-    {
-        loop {
-            let row = rows.next()?;
-            if row.key().table_id != table_id {
-                return None;
-            }
-            work.visibility_check();
-            if let Some(visible_row) = self.find_last_visible_version(snapshot, &row, take_payload)
-            {
-                return Some(visible_row);
-            }
-        }
-    }
-
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn seek_rowid(
-        &self,
-        start: RowID,
-        inclusive: bool,
-        eq_only: bool,
-        take_payload: bool,
-        direction: IterationDirection,
-        snapshot: MvccReadSnapshot,
-        table_iterator: &mut Option<MvccIterator<'static, RowID, A>>,
-        work: CursorWorkRef<'_>,
-    ) -> Option<(RowID, RowVersions<A>, Option<Row>)> {
-        let table_id = start.table_id;
-        let iter_box = {
-            let range = if eq_only {
-                // An eq-only rowid seek (point lookup, NotExists / rowid-uniqueness
-                // probe) only cares about the single key `start`. Bound BOTH ends of
-                // the range to that key so the skiplist walk stops immediately instead
-                // of scanning forward over every invisible neighbor until it happens to
-                // find the next visible row. Without this bound a single probe costs
-                // O(pending invisible versions), which compounds into quadratic work
-                // when each row of a concurrent batch insert pays it.
-                (Bound::Included(start.clone()), Bound::Included(start))
-            } else {
-                let start = if inclusive {
-                    Bound::Included(start)
-                } else {
-                    Bound::Excluded(start)
-                };
-                create_seek_range(start, direction)
-            };
-            match direction {
-                IterationDirection::Forwards => {
-                    Box::new(self.rows.range(range)) as TableRowIterator<'_, A>
-                }
-                IterationDirection::Backwards => {
-                    Box::new(self.rows.range(range).rev()) as TableRowIterator<'_, A>
-                }
-            }
-        };
-        *table_iterator = Some(counted_mvcc_iterator(
-            static_iterator_hack!(iter_box, RowID, A),
-            work,
-        ));
-
-        let mv_store_iterator = table_iterator
-            .as_mut()
-            .expect("table_iterator was assigned above if it was None");
-
-        self.find_next_visible_table_row(snapshot, mv_store_iterator, table_id, take_payload, work)
     }
 
     /// Begins an exclusive write transaction that prevents concurrent writes.
