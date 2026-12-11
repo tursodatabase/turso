@@ -62,7 +62,7 @@ use turso_macros::{turso_assert_ne, AtomicEnum};
 
 mod mv_tx;
 mod reparse;
-use mv_tx::AtomicMvTx;
+use mv_tx::{AtomicMvTx, AttachedMvTxs};
 pub use reparse::{ReparseSchemaInner, ReparseSchemaState};
 
 #[cfg(feature = "simulator")]
@@ -495,9 +495,6 @@ pub(crate) enum CompiledSetting {
     WritesStoredValues,
 }
 
-/// The MVCC transaction of each attached database, by database id.
-type AttachedMvTxs = HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>;
-
 /// The last value that each sequence gave to a connection, by the database
 /// and the normalized name of the sequence.
 type SequenceCurrvals = HashMap<(usize, String), i64>;
@@ -621,10 +618,8 @@ pub struct Connection {
     pub(crate) test_nondet_counter: AtomicI64,
     mv_tx: AtomicMvTx,
     /// Per-attached-database MVCC transactions.
-    /// Main DB uses `mv_tx` above for zero-cost hot path access. None until
-    /// the first transaction on an attached database, because most
-    /// connections attach no MVCC database.
-    attached_mv_txs: RwLock<Option<Box<AttachedMvTxs>>>,
+    /// Main DB uses `mv_tx` above for zero-cost hot path access.
+    attached_mv_txs: AttachedMvTxs,
     #[cfg(any(test, injected_yields))]
     yield_injector: RwLock<Option<Arc<dyn YieldInjector>>>,
     #[cfg(any(test, injected_yields))]
@@ -896,7 +891,7 @@ impl Connection {
             #[cfg(feature = "test_helper")]
             test_nondet_counter: AtomicI64::new(0),
             mv_tx: AtomicMvTx::none(),
-            attached_mv_txs: RwLock::new(None),
+            attached_mv_txs: AttachedMvTxs::new(),
             #[cfg(any(test, injected_yields))]
             yield_injector: RwLock::new(None),
             #[cfg(any(test, injected_yields))]
@@ -5124,24 +5119,22 @@ impl Connection {
 
     /// Get MVCC transaction ID for a specific database.
     /// Uses fast path for main DB, O(1) HashMap lookup for attached DBs.
+    #[inline(always)]
     pub(crate) fn get_mv_tx_id_for_db(&self, db: usize) -> Option<u64> {
         if db == crate::MAIN_DB_ID {
             self.get_mv_tx_id()
         } else {
-            self.attached_mv_txs
-                .read()
-                .as_deref()?
-                .get(&db)
-                .map(|(tx_id, _)| *tx_id)
+            self.attached_mv_txs.get(db).map(|(tx_id, _)| tx_id)
         }
     }
 
     /// Get MVCC transaction ID and mode for a specific database.
+    #[inline(always)]
     pub fn get_mv_tx_for_db(&self, db: usize) -> Option<(u64, TransactionMode)> {
         if db == crate::MAIN_DB_ID {
             self.get_mv_tx()
         } else {
-            self.attached_mv_txs.read().as_deref()?.get(&db).copied()
+            self.attached_mv_txs.get(db)
         }
     }
 
@@ -5150,8 +5143,7 @@ impl Connection {
         if db == crate::MAIN_DB_ID {
             self.set_mv_tx(val);
         } else {
-            let mut txs = self.attached_mv_txs.write();
-            match val {
+            self.attached_mv_txs.update(|txs| match val {
                 Some(v) => {
                     txs.get_or_insert_with(Box::default).insert(db, v);
                 }
@@ -5160,7 +5152,7 @@ impl Connection {
                         txs.remove(&db);
                     }
                 }
-            }
+            });
         }
     }
 
@@ -5173,12 +5165,9 @@ impl Connection {
     /// callers in `close()`, `rollback_current_txn()`, and `op_auto_commit`
     /// should all delegate here.
     pub(crate) fn rollback_attached_mvcc_txs(&self, clear_schemas: bool) {
-        let txs: AttachedMvTxs = self
-            .attached_mv_txs
-            .read()
-            .as_deref()
-            .cloned()
-            .unwrap_or_default();
+        let Some(txs) = self.attached_mv_txs.read(|txs| txs.clone()) else {
+            return;
+        };
         let mut cleared_any_schema = false;
         for (&db_id, &(tx_id, _mode)) in &txs {
             if let Some(attached_mv_store) = self.mv_store_for_db(db_id) {
@@ -5197,9 +5186,11 @@ impl Connection {
                 attached_pager.end_read_tx();
             }
         }
-        if let Some(txs) = self.attached_mv_txs.write().as_deref_mut() {
-            txs.clear();
-        }
+        self.attached_mv_txs.update(|txs| {
+            if let Some(txs) = txs.as_deref_mut() {
+                txs.clear();
+            }
+        });
         if cleared_any_schema {
             self.bump_prepare_context_generation();
         }
@@ -5496,9 +5487,7 @@ impl Connection {
         if main_has_implicit_state {
             self.rollback_current_txn_state(pager, clear_attached_schemas);
         } else {
-            if self.next_attached_mv_tx().is_some() {
-                self.rollback_attached_mvcc_txs(clear_attached_schemas);
-            }
+            self.rollback_attached_mvcc_txs(clear_attached_schemas);
             self.rollback_attached_wal_txns();
             self.rollback_temp_schema();
             self.index_methods_on_transaction_rolled_back();
@@ -5549,21 +5538,23 @@ impl Connection {
 
     /// Iterate over all attached MVCC transactions, calling `f(db_id, tx_id)` for each.
     pub(crate) fn for_each_attached_mv_tx(&self, mut f: impl FnMut(usize, u64)) {
-        let txs = self.attached_mv_txs.read();
-        for (&db_id, &(tx_id, _)) in txs.iter().flat_map(|txs| txs.iter()) {
-            f(db_id, tx_id);
-        }
+        self.attached_mv_txs.read(|txs| {
+            for (&db_id, &(tx_id, _)) in txs {
+                f(db_id, tx_id);
+            }
+        });
     }
 
     /// Get the next attached MVCC transaction.
     /// Returns an arbitrary entry from `attached_mv_txs`, or `None` if empty.
     pub(crate) fn next_attached_mv_tx(&self) -> Option<(usize, u64, TransactionMode)> {
         self.attached_mv_txs
-            .read()
-            .as_deref()?
-            .iter()
-            .next()
-            .map(|(&db_id, &(tx_id, mode))| (db_id, tx_id, mode))
+            .read(|txs| {
+                txs.iter()
+                    .next()
+                    .map(|(&db_id, &(tx_id, mode))| (db_id, tx_id, mode))
+            })
+            .flatten()
     }
 
     /// Get the MvStore for a specific database.
