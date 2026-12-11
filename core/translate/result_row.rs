@@ -583,20 +583,22 @@ pub(crate) fn array_decode_for_results(
 ) -> Vec<Option<Option<crate::types::TextOutput>>> {
     let env = TypeEnv::new(Some(table_references), resolver);
     let width = branches.first().map_or(0, |columns| columns.len());
-    let decode: Vec<_> = (0..width)
-        .map(|column| {
-            branches.iter().find_map(|columns| {
-                let rc = columns.get(column)?;
-                let ty = rc
-                    .values_type
-                    .clone()
-                    .unwrap_or_else(|| type_of(&rc.expr, &env));
-                ty.is_array().then(|| ty.element_output(resolver.schema()))
-            })
+    let decode_of = |column: usize| {
+        branches.iter().find_map(|columns| {
+            let rc = columns.get(column)?;
+            let ty = rc
+                .values_type
+                .clone()
+                .unwrap_or_else(|| type_of(&rc.expr, &env));
+            ty.is_array().then(|| ty.element_output(resolver.schema()))
         })
-        .collect();
-    if decode.iter().all(Option::is_none) {
+    };
+    // Most results have no array column. They get an empty list, which needs
+    // no allocation.
+    let Some(first_array) = (0..width).find(|&column| decode_of(column).is_some()) else {
         return Vec::new();
-    }
+    };
+    let mut decode = vec![None; first_array];
+    decode.extend((first_array..width).map(decode_of));
     decode
 }
