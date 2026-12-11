@@ -46,7 +46,7 @@ use turso_pg_parser::translator::{
     unnamed_index_name, unqualified_create_table_name_location, unsupported_alter_enum,
     FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
     PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
-    PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
+    PgShowStmt, PgTruncateStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
@@ -996,10 +996,19 @@ enum CommandContext {
     DropSchema {
         schema: String,
     },
-    /// One statement of a DROP of tables or views with CASCADE.
-    Cascade,
+    /// One statement of a DROP of tables or views with CASCADE. `relations`
+    /// are all the relations that the DROP removes.
+    Cascade {
+        relations: Arc<[Relation]>,
+    },
     /// One statement of a DROP of several tables or views without CASCADE.
-    DropSeveral,
+    DropSeveral {
+        relations: Arc<[Relation]>,
+    },
+    /// One statement of a TRUNCATE of several tables.
+    TruncateSeveral {
+        relations: Arc<[Relation]>,
+    },
 }
 
 enum DeferredWork {
@@ -1134,13 +1143,47 @@ impl DeferredExecution {
                 }
                 result.map_err(|error| unsupported_cascade_to_other_schemas(&schema, error))
             }
-            CommandContext::Cascade => self
-                .run_phase_inner(inner)
-                .map_err(unsupported_cascade_to_other_objects),
-            CommandContext::DropSeveral => self
-                .run_phase_inner(inner)
-                .map_err(crate::error::several_dropped_objects_have_dependents),
+            CommandContext::Cascade { relations } => {
+                let relations = Arc::clone(relations);
+                self.run_removing_together(inner, relations)
+                    .map_err(unsupported_cascade_to_other_objects)
+            }
+            CommandContext::DropSeveral { relations } => {
+                let relations = Arc::clone(relations);
+                self.run_removing_together(inner, relations)
+                    .map_err(crate::error::several_dropped_objects_have_dependents)
+            }
+            CommandContext::TruncateSeveral { relations } => {
+                let relations = Arc::clone(relations);
+                self.run_removing_together(inner, relations)
+            }
         }
+    }
+
+    /// Runs one statement of a DROP or TRUNCATE that removes `relations`
+    /// together. As in PostgreSQL, a foreign key between two of them does not
+    /// stop the removal, even in a cycle, so the statement runs without
+    /// foreign key enforcement. `check_table_removal` refuses foreign keys
+    /// from tables outside `relations`, and the savepoint around the
+    /// statements undoes the ones that ran before a refusal.
+    fn run_removing_together(
+        &mut self,
+        inner: &mut Statement,
+        relations: Arc<[Relation]>,
+    ) -> Result<IOResult<()>> {
+        let conn = Arc::clone(&self.pg_conn.conn);
+        let state = session_state(&conn)?;
+        state.set_removed_together(Some(relations));
+        let foreign_keys_enabled = conn.foreign_keys_enabled();
+        if foreign_keys_enabled {
+            conn.set_foreign_keys_enabled(false);
+        }
+        let result = self.run_phase_inner(inner);
+        if foreign_keys_enabled {
+            conn.set_foreign_keys_enabled(true);
+        }
+        state.set_removed_together(None);
+        result
     }
 
     fn run_phase_inner(&mut self, inner: &mut Statement) -> Result<IOResult<()>> {
@@ -1522,6 +1565,12 @@ impl DeferredOperation {
                             .map(ast_statement)
                             .into_iter()
                             .collect()
+                    }
+                    FrontendStmt::Truncate(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        truncate_commands(conn, stmt)?
                     }
                     FrontendStmt::CopyFrom(stmt) => {
                         *active = Some(crate::Statement::new(prepare_copy_columns(
@@ -2432,6 +2481,7 @@ fn try_prepare_special(
         | FrontendStmt::DropRelations(_)
         | FrontendStmt::CreateFunction(_)
         | FrontendStmt::DropFunction(_)
+        | FrontendStmt::Truncate(_)
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
@@ -2549,8 +2599,8 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::Grant(_) => return Ok(()),
         // Who may comment on an object is decided when the object is found.
         FrontendStmt::CommentOn(_) => return Ok(()),
-        // Core checks each DROP statement that the frontend runs for it.
-        FrontendStmt::DropRelations(_) => return Ok(()),
+        // Core checks each DROP or TRUNCATE statement that the frontend runs for it.
+        FrontendStmt::DropRelations(_) | FrontendStmt::Truncate(_) => return Ok(()),
         FrontendStmt::CreateSchema(_) => PermissionDenied::privilege(
             Action::Create,
             Object::Database(catalog::db_name_from_path(conn.db_file_path())),
@@ -3133,22 +3183,9 @@ fn drop_relations_commands(
 ) -> Result<Vec<DeferredStatement>> {
     let schema = conn.current_schema();
     let if_exists = if stmt.if_exists { "IF EXISTS " } else { "" };
-    let mut statements = Vec::new();
-    let mut targets: Vec<(Relation, String)> = Vec::new();
-    for name in &stmt.names {
-        let quoted: Vec<String> = name
-            .iter()
-            .map(|part| turso_pg_parser::quote_identifier(part))
-            .collect();
-        let sql = format!("DROP {} {if_exists}{}", stmt.kind, quoted.join("."));
-        match find_relation(conn, name) {
-            Some(relation) if targets.iter().any(|(target, _)| *target == relation) => {}
-            Some(relation) => targets.push((relation, sql)),
-            // The statement reports the missing relation, or does nothing
-            // with IF EXISTS.
-            None => statements.push(sql),
-        }
-    }
+    let (mut statements, targets) = resolve_relation_targets(conn, &stmt.names, |quoted| {
+        format!("DROP {} {if_exists}{quoted}", stmt.kind)
+    });
     let relations: Vec<Relation> = targets.iter().map(|(target, _)| target.clone()).collect();
     let dropped = in_drop_order(&schema, &relations, stmt.cascade);
     if stmt.cascade {
@@ -3164,24 +3201,74 @@ fn drop_relations_commands(
             ));
         }
     }
-    for relation in dropped {
+    for relation in &dropped {
         let target_sql = targets
             .iter()
-            .find(|(target, _)| *target == relation)
+            .find(|(target, _)| target == relation)
             .map(|(_, sql)| sql.clone());
-        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, &relation)));
+        statements.extend(target_sql.or_else(|| drop_view_sql(&schema, relation)));
     }
+    let relations: Arc<[Relation]> = dropped.into();
     Ok(statements
         .into_iter()
         .map(|sql| DeferredStatement {
             command: DeferredCommand::Postgres(sql),
             context: if stmt.cascade {
-                CommandContext::Cascade
+                CommandContext::Cascade {
+                    relations: Arc::clone(&relations),
+                }
             } else {
-                CommandContext::DropSeveral
+                CommandContext::DropSeveral {
+                    relations: Arc::clone(&relations),
+                }
             },
         })
         .collect())
+}
+
+/// The TRUNCATE statements that `stmt` runs, one for each table.
+fn truncate_commands(
+    conn: &Arc<Connection>,
+    stmt: &PgTruncateStmt,
+) -> Result<Vec<DeferredStatement>> {
+    let (mut statements, targets) =
+        resolve_relation_targets(conn, &stmt.names, |quoted| format!("TRUNCATE {quoted}"));
+    let relations: Arc<[Relation]> = targets.iter().map(|(target, _)| target.clone()).collect();
+    statements.extend(targets.into_iter().map(|(_, sql)| sql));
+    Ok(statements
+        .into_iter()
+        .map(|sql| DeferredStatement {
+            command: DeferredCommand::Postgres(sql),
+            context: CommandContext::TruncateSeveral {
+                relations: Arc::clone(&relations),
+            },
+        })
+        .collect())
+}
+
+/// Splits `names` into the SQL for each name that finds no relation, which
+/// runs first to report the error or do nothing with IF EXISTS, and each
+/// relation found, once, with its SQL.
+fn resolve_relation_targets(
+    conn: &Arc<Connection>,
+    names: &[Vec<String>],
+    sql_for: impl Fn(&str) -> String,
+) -> (Vec<String>, Vec<(Relation, String)>) {
+    let mut missing = Vec::new();
+    let mut targets: Vec<(Relation, String)> = Vec::new();
+    for name in names {
+        let quoted: Vec<String> = name
+            .iter()
+            .map(|part| turso_pg_parser::quote_identifier(part))
+            .collect();
+        let sql = sql_for(&quoted.join("."));
+        match find_relation(conn, name) {
+            Some(relation) if targets.iter().any(|(target, _)| *target == relation) => {}
+            Some(relation) => targets.push((relation, sql)),
+            None => missing.push(sql),
+        }
+    }
+    (missing, targets)
 }
 
 /// A table or view: its namespace and its name.

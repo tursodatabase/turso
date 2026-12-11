@@ -2,13 +2,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use turso_core::security::roles::RoleId;
-use turso_core::{Connection, ConnectionHooks, SavepointMemo};
+use turso_core::{Connection, ConnectionHooks, NamespaceId, SavepointMemo};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SettingScope {
     Session,
     Transaction,
 }
+
+pub(crate) type RemovedTogether = Arc<[(NamespaceId, String)]>;
 
 #[derive(Default)]
 pub(crate) struct PgSessionState {
@@ -19,6 +21,9 @@ pub(crate) struct PgSessionState {
     /// text back when it stores the function, and with this the frontend
     /// does not parse the text a second time.
     created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
+    /// The relations that the running DROP or TRUNCATE removes together.
+    /// `check_table_removal` ignores the foreign keys among them.
+    removed_together: Mutex<Option<RemovedTogether>>,
 }
 
 impl PgSessionState {
@@ -43,6 +48,14 @@ impl PgSessionState {
             Some((kept, definition)) if kept == sql => Some(definition),
             _ => None,
         }
+    }
+
+    pub(crate) fn set_removed_together(&self, relations: Option<RemovedTogether>) {
+        *self.removed_together.lock().unwrap() = relations;
+    }
+
+    pub(crate) fn removed_together(&self) -> Option<RemovedTogether> {
+        self.removed_together.lock().unwrap().clone()
     }
 
     /// Keeps a statement of `PREPARE`. Fails when the session has one with
