@@ -143,6 +143,11 @@ mod shuttle_adapter {
             RwLockReadGuard(self.0.read().unwrap())
         }
 
+        /// Shuttle has no recursive read lock, so this is a plain read lock.
+        pub fn read_recursive(&self) -> RwLockReadGuard<'_, T> {
+            self.read()
+        }
+
         pub fn write(&self) -> RwLockWriteGuard<'_, T> {
             RwLockWriteGuard(self.0.write().unwrap())
         }
@@ -157,6 +162,40 @@ mod shuttle_adapter {
 
         pub fn get_mut(&mut self) -> &mut T {
             self.0.get_mut().unwrap()
+        }
+    }
+
+    impl<T: 'static> RwLock<T> {
+        pub fn write_arc(self: &Arc<Self>) -> ArcRwLockWriteGuard<T> {
+            let lock = Arc::clone(self);
+            // Safety: the new guard keeps the Arc, so the lock outlives the inner guard.
+            let guard = unsafe {
+                std::mem::transmute::<
+                    shuttle::sync::RwLockWriteGuard<'_, T>,
+                    shuttle::sync::RwLockWriteGuard<'static, T>,
+                >(lock.0.write().unwrap())
+            };
+            ArcRwLockWriteGuard { guard, _lock: lock }
+        }
+    }
+
+    /// An owned write guard that holds an Arc to the RwLock.
+    pub struct ArcRwLockWriteGuard<T: 'static> {
+        // Rust drops the fields in order, so the guard unlocks before the Arc goes away.
+        guard: shuttle::sync::RwLockWriteGuard<'static, T>,
+        _lock: Arc<RwLock<T>>,
+    }
+
+    impl<T> Deref for ArcRwLockWriteGuard<T> {
+        type Target = T;
+        fn deref(&self) -> &T {
+            &self.guard
+        }
+    }
+
+    impl<T> DerefMut for ArcRwLockWriteGuard<T> {
+        fn deref_mut(&mut self) -> &mut T {
+            &mut self.guard
         }
     }
 
@@ -222,4 +261,6 @@ mod std_adapter {
 
     /// Type alias for ArcMutexGuard that hides the RawMutex type parameter
     pub type ArcMutexGuard<T> = parking_lot::ArcMutexGuard<parking_lot::RawMutex, T>;
+
+    pub type ArcRwLockWriteGuard<T> = parking_lot::ArcRwLockWriteGuard<parking_lot::RawRwLock, T>;
 }
