@@ -660,6 +660,13 @@ pub(super) fn estimate_seek_cost(
         analyze_ctx,
     );
 
+    // An IN column makes one seek for each IN value. `rows_per_seek` counts
+    // the rows of all of these seeks. The IN values of one search have the
+    // same key before the IN column, so their seeks read the pages that the
+    // first seek read. These pages are in the cache, and a seek after the
+    // first one costs only the comparisons of a binary search in each page.
+    let in_seeks = in_seeks_per_search(usable_constraint_refs);
+    let comparisons_per_seek = tree_depth * index_info.rows_per_leaf_page.max(2.0).log2();
     let base_cost = estimate_index_cost(
         base_row_count,
         tree_depth,
@@ -667,6 +674,8 @@ pub(super) fn estimate_seek_cost(
         input_cardinality, // num_seeks = outer cardinality
         rows_per_seek,
         params,
+    ) + Cost(
+        input_cardinality * (in_seeks - 1.0) * comparisons_per_seek * params.cpu_cost_per_seek,
     );
 
     let is_full_scan = usable_constraint_refs.is_empty();
