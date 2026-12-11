@@ -7144,18 +7144,18 @@ struct RewrittenFunction {
     columns: fn(usize) -> Vec<(ast::Expr, String)>,
 }
 
-fn is_cast_to_interval_or_time(expr: &ast::Expr) -> bool {
+fn is_interval_or_time(expr: &ast::Expr) -> bool {
+    let is_such_type = |ty: &ast::Type| {
+        ty.array_dimensions == 0
+            && matches!(ty.name.to_ascii_lowercase().as_str(), "interval" | "time")
+    };
     match expr {
         ast::Expr::Cast {
             type_name: Some(ty),
             ..
-        } => {
-            ty.array_dimensions == 0
-                && matches!(ty.name.to_ascii_lowercase().as_str(), "interval" | "time")
-        }
-        ast::Expr::Parenthesized(inner) => {
-            inner.iter().any(|expr| is_cast_to_interval_or_time(expr))
-        }
+        } => is_such_type(ty),
+        ast::Expr::Parameter(parameter) => parameter.custom_type().is_some_and(is_such_type),
+        ast::Expr::Parenthesized(inner) => inner.iter().any(|expr| is_interval_or_time(expr)),
         _ => false,
     }
 }
@@ -7295,10 +7295,10 @@ fn translate_rewritten_function(
     (function.check_call)(call)?;
     // FIXME(pg-catalog): The engine's generate_series reads an interval as a step
     // of 1 and never ends. A call is refused only when an argument is written as
-    // an interval or a time: the types of a column or a function result are not
-    // known here. Resolving the call by the pg_proc rows of generate_series replaces this.
-    if function.name == "generate_series" && args.iter().any(|arg| is_cast_to_interval_or_time(arg))
-    {
+    // an interval or a time, or is a parameter declared as one: the types of a
+    // column or a function result are not known here. Resolving the call by the
+    // pg_proc rows of generate_series replaces this.
+    if function.name == "generate_series" && args.iter().any(|arg| is_interval_or_time(arg)) {
         return Err(ParseError::not_supported(
             "generate_series with an interval or time argument",
         ));
