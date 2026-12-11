@@ -19,3 +19,4 @@ pub mod wal_commit;
 pub mod wal_read;
 pub mod wal_recovery;
 pub mod wal_rollback;
+pub mod wal_sync;

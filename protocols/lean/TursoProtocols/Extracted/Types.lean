@@ -949,4 +949,21 @@ inductive wal_rollback.Impossible where
 | StaleGeneration : wal_rollback.Impossible
 | BehindCommitted : wal_rollback.Impossible
 
+/-- [turso_protocols::wal_sync::SubmitDecision]
+    Source: 'protocols/src/wal_sync.rs', lines 11:0-16:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_sync.SubmitDecision where
+| Refuse : wal_sync.SubmitDecision
+| Start : wal_sync.SubmitDecision
+
+/-- [turso_protocols::wal_sync::SyncResult]
+    Source: 'protocols/src/wal_sync.rs', lines 20:0-26:1
+    Visibility: public -/
+@[discriminant isize]
+inductive wal_sync.SyncResult where
+| Ok : wal_sync.SyncResult
+| Err : wal_sync.SyncResult
+| Aborted : wal_sync.SyncResult
+
 end turso_protocols

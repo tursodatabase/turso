@@ -421,16 +421,16 @@ theorem step_keeps_np_of {sc : List (List Tx)} {z : List Nat} (hgd : GoodScripts
         · simp [he] at hx
       · by_cases hgf : (s.ops.all fun x => x.res.isNone) = true
         · by_cases hsf : s.syncFailed = true
-          · simp only [hgf, hsf, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+          · simp only [syncRefused_eq, hgf, hsf, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
               List.mem_singleton] at hx
             subst hx
             exact NP_dlv false hG hN hj hop
           · by_cases hep : s.errPending = true
-            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+            · simp only [syncRefused_eq, hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
                 List.mem_singleton] at hx
               subst hx
               exact NP_same hN rfl rfl rfl rfl hN.rd
-            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+            · simp only [syncRefused_eq, hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
                 List.mem_singleton] at hx
               subst hx
               exact NP_same hN rfl rfl rfl rfl hN.rd

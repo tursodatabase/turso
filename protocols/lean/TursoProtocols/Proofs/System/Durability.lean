@@ -17,6 +17,20 @@ its end durable. Not proved: that each reachable state has the shape
 open Aeneas Aeneas.Std Result
 open turso_protocols turso_protocols.wal_commit
 
+namespace TursoProtocols.System
+
+/-- The extracted `wal_sync.on_submit` refuses a WAL fsync exactly when
+`sync_failed` is set. -/
+@[simp] theorem syncRefused_eq (b : Bool) : syncRefused b = b := by
+  cases b <;> rfl
+
+/-- The extracted `wal_sync.on_complete` sets `sync_failed` exactly for a failed
+WAL fsync. -/
+@[simp] theorem syncMarks_eq (ok : Bool) : syncMarks ok = !ok := by
+  cases ok <;> rfl
+
+end TursoProtocols.System
+
 namespace TursoProtocols.System.Durability
 open TursoProtocols.System
 

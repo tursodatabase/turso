@@ -517,7 +517,7 @@ def dlvTail (s : Sys) (w : Nat) (ok : Bool) : Sys :=
 /-- The delivery step of `succs gateOpts` for the op at `j`. -/
 def dlv (s : Sys) (j : Nat) (op : Op) (ok : Bool) : Sys :=
   dlvTail (let s := { s with ops := s.ops.eraseIdx j }
-    if !ok && (gateOpts.ckptMarks || !(s.conn op.owner).job.isCkpt) then { s with syncFailed := true }
+    if syncMarks ok && (gateOpts.ckptMarks || !(s.conn op.owner).job.isCkpt) then { s with syncFailed := true }
     else s) op.owner ok
 
 theorem wckInv_complete {s : Sys} {k j : Nat} {c : WalCkptCore} {r} (h : WckInv s k j c true) :

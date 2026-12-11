@@ -11900,4 +11900,181 @@ def wal_rollback.must_discard_on_rollback
         | some frame => ok (frame > committed_max_frame)
     else ok true
 
+/-- [turso_protocols::wal_sync::{impl core::clone::Clone for turso_protocols::wal_sync::SubmitDecision}::clone]:
+    Source: 'protocols/src/wal_sync.rs', lines 10:9-10:14
+    Visibility: public -/
+def wal_sync.SubmitDecision.Insts.CoreCloneClone.clone
+  (self : wal_sync.SubmitDecision) : Result wal_sync.SubmitDecision := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::clone::Clone for turso_protocols::wal_sync::SubmitDecision}]
+    Source: 'protocols/src/wal_sync.rs', lines 10:9-10:14 -/
+@[reducible]
+def wal_sync.SubmitDecision.Insts.CoreCloneClone : core.clone.Clone
+  wal_sync.SubmitDecision := {
+  clone := wal_sync.SubmitDecision.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::marker::Copy for turso_protocols::wal_sync::SubmitDecision}]
+    Source: 'protocols/src/wal_sync.rs', lines 10:16-10:20 -/
+@[reducible]
+def wal_sync.SubmitDecision.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_sync.SubmitDecision := {
+  cloneInst := wal_sync.SubmitDecision.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_sync::{impl core::fmt::Debug for turso_protocols::wal_sync::SubmitDecision}::fmt]:
+    Source: 'protocols/src/wal_sync.rs', lines 10:22-10:27
+    Visibility: public -/
+def wal_sync.SubmitDecision.Insts.CoreFmtDebug.fmt
+  (self : wal_sync.SubmitDecision) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_sync.SubmitDecision.Refuse =>
+    core.fmt.Formatter.write_str f (toStr "Refuse")
+  | wal_sync.SubmitDecision.Start =>
+    core.fmt.Formatter.write_str f (toStr "Start")
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::fmt::Debug for turso_protocols::wal_sync::SubmitDecision}]
+    Source: 'protocols/src/wal_sync.rs', lines 10:22-10:27 -/
+@[reducible]
+def wal_sync.SubmitDecision.Insts.CoreFmtDebug : core.fmt.Debug
+  wal_sync.SubmitDecision := {
+  fmt := wal_sync.SubmitDecision.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_sync::{impl core::cmp::PartialEq<turso_protocols::wal_sync::SubmitDecision> for turso_protocols::wal_sync::SubmitDecision}::eq]:
+    Source: 'protocols/src/wal_sync.rs', lines 10:29-10:38
+    Visibility: public -/
+def wal_sync.SubmitDecision.Insts.CoreCmpPartialEqSubmitDecision.eq
+  (self : wal_sync.SubmitDecision) (other : wal_sync.SubmitDecision) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::cmp::PartialEq<turso_protocols::wal_sync::SubmitDecision> for turso_protocols::wal_sync::SubmitDecision}]
+    Source: 'protocols/src/wal_sync.rs', lines 10:29-10:38 -/
+@[reducible]
+def wal_sync.SubmitDecision.Insts.CoreCmpPartialEqSubmitDecision :
+  core.cmp.PartialEq wal_sync.SubmitDecision wal_sync.SubmitDecision := {
+  eq := wal_sync.SubmitDecision.Insts.CoreCmpPartialEqSubmitDecision.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::marker::StructuralPartialEq for turso_protocols::wal_sync::SubmitDecision}]
+    Source: 'protocols/src/wal_sync.rs', lines 10:29-10:38 -/
+@[reducible]
+def wal_sync.SubmitDecision.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_sync.SubmitDecision := {
+}
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::cmp::Eq for turso_protocols::wal_sync::SubmitDecision}]
+    Source: 'protocols/src/wal_sync.rs', lines 10:40-10:42 -/
+@[reducible]
+impl_def wal_sync.SubmitDecision.Insts.CoreCmpEq : core.cmp.Eq
+  wal_sync.SubmitDecision := {
+  partialEqInst := wal_sync.SubmitDecision.Insts.CoreCmpPartialEqSubmitDecision
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    wal_sync.SubmitDecision.Insts.CoreCmpEq
+}
+
+/-- [turso_protocols::wal_sync::{impl core::clone::Clone for turso_protocols::wal_sync::SyncResult}::clone]:
+    Source: 'protocols/src/wal_sync.rs', lines 19:9-19:14
+    Visibility: public -/
+def wal_sync.SyncResult.Insts.CoreCloneClone.clone
+  (self : wal_sync.SyncResult) : Result wal_sync.SyncResult := do
+  ok self
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::clone::Clone for turso_protocols::wal_sync::SyncResult}]
+    Source: 'protocols/src/wal_sync.rs', lines 19:9-19:14 -/
+@[reducible]
+def wal_sync.SyncResult.Insts.CoreCloneClone : core.clone.Clone
+  wal_sync.SyncResult := {
+  clone := wal_sync.SyncResult.Insts.CoreCloneClone.clone
+}
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::marker::Copy for turso_protocols::wal_sync::SyncResult}]
+    Source: 'protocols/src/wal_sync.rs', lines 19:16-19:20 -/
+@[reducible]
+def wal_sync.SyncResult.Insts.CoreMarkerCopy : core.marker.Copy
+  wal_sync.SyncResult := {
+  cloneInst := wal_sync.SyncResult.Insts.CoreCloneClone
+}
+
+/-- [turso_protocols::wal_sync::{impl core::fmt::Debug for turso_protocols::wal_sync::SyncResult}::fmt]:
+    Source: 'protocols/src/wal_sync.rs', lines 19:22-19:27
+    Visibility: public -/
+def wal_sync.SyncResult.Insts.CoreFmtDebug.fmt
+  (self : wal_sync.SyncResult) (f : core.fmt.Formatter) :
+  Result ((core.result.Result Unit core.fmt.Error) × core.fmt.Formatter)
+  := do
+  match self with
+  | wal_sync.SyncResult.Ok => core.fmt.Formatter.write_str f (toStr "Ok")
+  | wal_sync.SyncResult.Err => core.fmt.Formatter.write_str f (toStr "Err")
+  | wal_sync.SyncResult.Aborted =>
+    core.fmt.Formatter.write_str f (toStr "Aborted")
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::fmt::Debug for turso_protocols::wal_sync::SyncResult}]
+    Source: 'protocols/src/wal_sync.rs', lines 19:22-19:27 -/
+@[reducible]
+def wal_sync.SyncResult.Insts.CoreFmtDebug : core.fmt.Debug wal_sync.SyncResult
+  := {
+  fmt := wal_sync.SyncResult.Insts.CoreFmtDebug.fmt
+}
+
+/-- [turso_protocols::wal_sync::{impl core::cmp::PartialEq<turso_protocols::wal_sync::SyncResult> for turso_protocols::wal_sync::SyncResult}::eq]:
+    Source: 'protocols/src/wal_sync.rs', lines 19:29-19:38
+    Visibility: public -/
+def wal_sync.SyncResult.Insts.CoreCmpPartialEqSyncResult.eq
+  (self : wal_sync.SyncResult) (other : wal_sync.SyncResult) :
+  Result Bool
+  := do
+  let self1 := read_discriminant self
+  let other1 := read_discriminant other
+  ok (self1 = other1)
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::cmp::PartialEq<turso_protocols::wal_sync::SyncResult> for turso_protocols::wal_sync::SyncResult}]
+    Source: 'protocols/src/wal_sync.rs', lines 19:29-19:38 -/
+@[reducible]
+def wal_sync.SyncResult.Insts.CoreCmpPartialEqSyncResult : core.cmp.PartialEq
+  wal_sync.SyncResult wal_sync.SyncResult := {
+  eq := wal_sync.SyncResult.Insts.CoreCmpPartialEqSyncResult.eq
+}
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::marker::StructuralPartialEq for turso_protocols::wal_sync::SyncResult}]
+    Source: 'protocols/src/wal_sync.rs', lines 19:29-19:38 -/
+@[reducible]
+def wal_sync.SyncResult.Insts.CoreMarkerStructuralPartialEq :
+  core.marker.StructuralPartialEq wal_sync.SyncResult := {
+}
+
+/-- Trait implementation: [turso_protocols::wal_sync::{impl core::cmp::Eq for turso_protocols::wal_sync::SyncResult}]
+    Source: 'protocols/src/wal_sync.rs', lines 19:40-19:42 -/
+@[reducible]
+impl_def wal_sync.SyncResult.Insts.CoreCmpEq : core.cmp.Eq wal_sync.SyncResult
+  := {
+  partialEqInst := wal_sync.SyncResult.Insts.CoreCmpPartialEqSyncResult
+  assert_fields_are_eq := core.cmp.Eq.assert_fields_are_eq.default
+    wal_sync.SyncResult.Insts.CoreCmpEq
+}
+
+/-- [turso_protocols::wal_sync::on_submit]:
+    Source: 'protocols/src/wal_sync.rs', lines 31:0-37:1
+    Visibility: public -/
+def wal_sync.on_submit (poisoned : Bool) : Result wal_sync.SubmitDecision := do
+  if poisoned
+  then ok wal_sync.SubmitDecision.Refuse
+  else ok wal_sync.SubmitDecision.Start
+
+/-- [turso_protocols::wal_sync::on_complete]:
+    Source: 'protocols/src/wal_sync.rs', lines 42:0-47:1
+    Visibility: public -/
+def wal_sync.on_complete (result : wal_sync.SyncResult) : Result Bool := do
+  match result with
+  | wal_sync.SyncResult.Ok => ok false
+  | wal_sync.SyncResult.Err => ok true
+  | wal_sync.SyncResult.Aborted => ok false
+
 end turso_protocols

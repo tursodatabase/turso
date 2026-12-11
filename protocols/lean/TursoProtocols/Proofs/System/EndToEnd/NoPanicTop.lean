@@ -164,14 +164,14 @@ theorem no_panic_step {s s' : Sys} {l : Label} (hW : s.slotW.length = 5) (hok : 
         · simp [he] at hx
       · by_cases hgf : (s.ops.all fun x => x.res.isNone) = true
         · by_cases hsf : s.syncFailed = true
-          · simp only [hgf, hsf, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+          · simp only [syncRefused_eq, hgf, hsf, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
               List.mem_singleton] at hx
             subst hx; simp
           · by_cases hep : s.errPending = true
-            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+            · simp only [syncRefused_eq, hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
                 List.mem_singleton] at hx
               subst hx; simp
-            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+            · simp only [syncRefused_eq, hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
                 List.mem_singleton] at hx
               subst hx; simp
         · simp [hgf] at hx

@@ -343,15 +343,15 @@ theorem cache_step {sc z} {s : Sys} {B g P} (hgd : GoodScripts sc) (hG : G sc z 
         · simp [he] at hx
       · by_cases hgf : (s.ops.all fun x => x.res.isNone) = true
         · by_cases hsf : s.syncFailed = true
-          · simp only [hgf, hsf, Bool.not_true, Bool.false_eq_true, ite_false, ite_true, List.mem_singleton] at hx
+          · simp only [syncRefused_eq, hgf, hsf, Bool.not_true, Bool.false_eq_true, ite_false, ite_true, List.mem_singleton] at hx
             subst hx
             exact cache_dlv h j op false
           · by_cases hep : s.errPending = true
-            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+            · simp only [syncRefused_eq, hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
                 List.mem_singleton] at hx
               subst hx
               exact h.same_conn rfl rfl rfl rfl rfl fun _ _ => rfl
-            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+            · simp only [syncRefused_eq, hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
                 List.mem_singleton] at hx
               subst hx
               exact h.same_conn (page_sameF (sameF_makeDurable s.wal op.upto)) rfl rfl rfl rfl fun _ _ => rfl

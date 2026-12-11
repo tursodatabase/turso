@@ -256,18 +256,18 @@ theorem step_keeps_gh {sc : List (List Tx)} {z : List Nat} (hgd : GoodScripts sc
         · simp [he] at hx
       · by_cases hgf : (s.ops.all fun x => x.res.isNone) = true
         · by_cases hsf : s.syncFailed = true
-          · simp only [hgf, hsf, Bool.not_true, Bool.false_eq_true, ite_false, ite_true, List.mem_singleton] at hx
+          · simp only [syncRefused_eq, hgf, hsf, Bool.not_true, Bool.false_eq_true, ite_false, ite_true, List.mem_singleton] at hx
             subst hx
             exact ⟨B, g, P, .inl ⟨rfl, List.prefix_refl _⟩, G_deliver false hG hj hop (by simp)⟩
           · by_cases hep : s.errPending = true
-            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+            · simp only [syncRefused_eq, hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
                 List.mem_singleton] at hx
               subst hx
               have hsf' : s.syncFailed = false := by simpa using hsf
               have h := G_kcheck_err hG hj hop
               simp only [hsf'] at h
               exact ⟨B, g, P, .inl ⟨rfl, List.prefix_refl _⟩, h⟩
-            · simp only [hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
+            · simp only [syncRefused_eq, hgf, hsf, hep, Bool.not_true, Bool.false_eq_true, ite_false, ite_true,
                 List.mem_singleton] at hx
               subst hx
               have hnl : ¬ Lost s := fun hl => by

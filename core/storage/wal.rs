@@ -62,6 +62,7 @@ use turso_protocols::wal_read::{
     claim_read_slot, retry_action, ReadSlot, ReadSlotsShared, RetryAction,
 };
 use turso_protocols::wal_rollback::{self, Impossible, WalPos};
+use turso_protocols::wal_sync::{self, SubmitDecision, SyncResult};
 
 /// this contains the frame to rollback to and its associated checksum.
 #[derive(Debug, Clone)]
@@ -5048,13 +5049,11 @@ impl WalFile {
         let coordination = self.coordination.clone();
         let completion = Completion::new_sync(move |result| {
             tracing::debug!("wal_sync finish");
+            if wal_sync::on_complete(sync_result(&result)) {
+                coordination.mark_sync_failed();
+            }
             if let Err(err) = result {
                 tracing::debug!("wal_sync failed: {err}");
-                // An aborted fsync comes from IO::cancel, not from the
-                // kernel, so it does not fail the later fsyncs.
-                if err != CompletionError::Aborted {
-                    coordination.mark_sync_failed();
-                }
             } else if clear_dirty {
                 dirty.store(false, Ordering::Release);
             }
@@ -5610,7 +5609,7 @@ impl WalFile {
         // A failed fsync can drop the dirty pages and mark them clean, so a later
         // successful fsync does not prove that the data is on disk. Fail every WAL fsync
         // until the database is opened again and recovered from the file.
-        if self.coordination.sync_failed() {
+        if wal_sync::on_submit(self.coordination.sync_failed()) == SubmitDecision::Refuse {
             self.coordination.release_sync_gate();
             c.error(CompletionError::IOError(std::io::ErrorKind::Other, "sync"));
             return Ok(WalSync::Started(c));
@@ -5626,9 +5625,7 @@ impl WalFile {
         let outer = c.clone();
         let inner_released = released.clone();
         let inner = Completion::new_sync(move |res| {
-            // An aborted fsync comes from IO::cancel, not from the kernel,
-            // so it does not fail the later fsyncs.
-            if res.is_err_and(|err| err != CompletionError::Aborted) {
+            if wal_sync::on_complete(sync_result(&res)) {
                 coordination.mark_sync_failed();
             }
             if !inner_released.swap(true, Ordering::AcqRel) {
@@ -5643,7 +5640,9 @@ impl WalFile {
             // An fsync that returns an error is a failed fsync. The poison is set
             // before the gate is released, so a WAL fsync that takes the gate later
             // fails without a sync, even if this fsync still runs.
-            self.coordination.mark_sync_failed();
+            if wal_sync::on_complete(SyncResult::Err) {
+                self.coordination.mark_sync_failed();
+            }
             if !released.swap(true, Ordering::AcqRel) {
                 self.coordination.release_sync_gate();
             }
@@ -5732,6 +5731,15 @@ impl WalFile {
             self.install_connection_state(local_state.with_snapshot(snapshot));
         }
         changed
+    }
+}
+
+/// The result of a WAL fsync completion, as `turso_protocols::wal_sync` sees it.
+fn sync_result<T>(res: &std::result::Result<T, CompletionError>) -> SyncResult {
+    match res {
+        Ok(_) => SyncResult::Ok,
+        Err(CompletionError::Aborted) => SyncResult::Aborted,
+        Err(_) => SyncResult::Err,
     }
 }
 

@@ -42,7 +42,7 @@ atomic.
   `collect` takes the records of these transactions.
 - A begin whose `try_read` fails, because a checkpoint holds the write lock or
   the reader count is full, returns `Busy` and changes no state
-  (core/storage/wal.rs:583-607 `TursoRwLock::read`). The model has no step
+  (core/storage/wal.rs:584-608 `TursoRwLock::read`). The model has no step
   for it: the transaction stays in `init`.
 - Group commit: a leader writes the records of other transactions and does one
   sync for all of them. The model lets each transaction append its own record.
