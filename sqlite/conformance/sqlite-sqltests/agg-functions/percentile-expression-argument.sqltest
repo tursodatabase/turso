@@ -245,3 +245,43 @@ expect {
 expect @js {
     a|1.75|2.5|4
 }
+
+# Text fractions allow leading/trailing ASCII whitespace (matching SQLite numeric conversion),
+# while trailing non-numeric text is rejected.
+
+test percentile-text-fraction-whitespace {
+    SELECT percentile_disc(1, '0.5 '), percentile_disc(1, ' 0.5'), percentile(1, ' 50');
+}
+expect {
+    1.0|1.0|1.0
+}
+expect @js {
+    1|1|1
+}
+
+test percentile-disc-text-fraction-trailing-garbage {
+    SELECT percentile_disc(1, '0.5abc');
+}
+expect error {
+    the fraction argument to percentile_disc\(\) is not between 0.0 and 1.0
+}
+
+# Same-fraction tolerance compares normalized fractions against 0.001, matching SQLite.
+
+test percentile-fraction-tolerance-boundary-rejected {
+    CREATE TABLE t(a, p);
+    INSERT INTO t VALUES(1, 12.345), (2, 12.445);
+    SELECT percentile(a, p) FROM t;
+}
+expect error {
+    the fraction argument to percentile\(\) is not the same for all input rows
+}
+
+test percentile-fraction-within-tolerance-accepted {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES(1), (2), (3);
+    SELECT percentile(a, 50 + a * 0.01) FROM t;
+}
+expect {
+    2.0002
+}
