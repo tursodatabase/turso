@@ -162,7 +162,7 @@ impl Kind {
 /// (src/include/utils/float.h), and the same for float8.
 macro_rules! float_arithmetic {
     ($float:ty, $pl:ident, $mi:ident, $mul:ident, $div:ident) => {
-        fn $pl(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $pl(val1: $float, val2: $float) -> Result<$float> {
             let result = val1 + val2;
             if result.is_infinite() && !val1.is_infinite() && !val2.is_infinite() {
                 return Err(float_overflow_error());
@@ -170,7 +170,7 @@ macro_rules! float_arithmetic {
             Ok(result)
         }
 
-        fn $mi(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $mi(val1: $float, val2: $float) -> Result<$float> {
             let result = val1 - val2;
             if result.is_infinite() && !val1.is_infinite() && !val2.is_infinite() {
                 return Err(float_overflow_error());
@@ -178,7 +178,7 @@ macro_rules! float_arithmetic {
             Ok(result)
         }
 
-        fn $mul(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $mul(val1: $float, val2: $float) -> Result<$float> {
             let result = val1 * val2;
             if result.is_infinite() && !val1.is_infinite() && !val2.is_infinite() {
                 return Err(float_overflow_error());
@@ -189,7 +189,7 @@ macro_rules! float_arithmetic {
             Ok(result)
         }
 
-        fn $div(val1: $float, val2: $float) -> Result<$float> {
+        pub(super) fn $div(val1: $float, val2: $float) -> Result<$float> {
             if val2 == 0.0 && !val1.is_nan() {
                 return Err(division_by_zero());
             }
