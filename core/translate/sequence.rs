@@ -1470,7 +1470,7 @@ pub fn translate_alter_sequence_owned_by(
             }
             let Some(column_name) = table
                 .get_column(column.as_str())
-                .and_then(|(_, column)| column.name.clone())
+                .map(|(_, column)| column.name.clone())
             else {
                 bail_parse_error!(
                     "column \"{}\" of relation \"{normalized_table}\" does not exist",
@@ -1525,17 +1525,15 @@ fn is_identity_sequence(resolver: &Resolver, namespace: NamespaceRef, sequence: 
             .any(|table| {
                 table.columns().iter().any(|column| {
                     column.identity.is_some()
-                        && column.name.as_deref().is_some_and(|column_name| {
-                            dialect
-                                .owned_sequences(
-                                    schema,
-                                    namespace.id,
-                                    &table.name.key(),
-                                    Some(column_name),
-                                )
-                                .iter()
-                                .any(|owned| owned == sequence)
-                        })
+                        && dialect
+                            .owned_sequences(
+                                schema,
+                                namespace.id,
+                                &table.name.key(),
+                                Some(column.name.as_str()),
+                            )
+                            .iter()
+                            .any(|owned| owned == sequence)
                 })
             })
     })

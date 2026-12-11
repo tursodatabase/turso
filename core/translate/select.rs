@@ -1,8 +1,9 @@
 use super::emitter::{emit_program, TranslateCtx};
 use super::expr_context::ExprContext;
 use super::plan::{
-    Distinctness, InSeekSource, JoinOrderMember, NamedWindowBound, NamedWindowDef, Operation,
-    OuterQueryReference, QueryDestination, Search, TableReferences, Window,
+    default_column_name, Distinctness, InSeekSource, JoinOrderMember, NamedWindowBound,
+    NamedWindowDef, Operation, OuterQueryReference, QueryDestination, Search, TableReferences,
+    Window,
 };
 use crate::ast::ResultColumn;
 use crate::ast::SortOrder;
@@ -25,7 +26,7 @@ use crate::translate::insert::expr_contains_subquery;
 use crate::translate::optimizer::{optimize_plan, Optimizable};
 use crate::translate::plan::SubqueryOrigin;
 use crate::translate::plan::{
-    GroupBy, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
+    GroupBy, NameSource, Plan, ResultSetColumn, SelectPlan, SubqueryState, WhereTerm,
 };
 use crate::translate::planner::{
     append_vtab_predicates_to_where_clause, bind_join_conditions,
@@ -1543,6 +1544,7 @@ fn bind_result_columns(
                     alias,
                     implicit_column_name,
                     written_name,
+                    name_source: NameSource::of(&expr, Some(&plan.table_references)),
                     expr: *expr,
                     contains_aggregates,
                     values_type: None,
@@ -1778,11 +1780,12 @@ fn prepare_values_plan(
         result_columns.push(ResultSetColumn {
             // these result_columns work as placeholders for the values, so the expr doesn't matter
             expr: ast::Expr::Literal(ast::Literal::Numeric(i.to_string())),
-            alias: Some(format!("column{}", i + 1)),
+            alias: Some(default_column_name(i)),
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 

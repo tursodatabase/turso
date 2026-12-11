@@ -165,6 +165,7 @@ pub fn process_returning_clause(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    name_source: NameSource::of(expr, Some(&*table_references)),
                 });
             }
             ast::ResultColumn::Star => {
@@ -186,11 +187,12 @@ pub fn process_returning_clause(
 
                     result_columns.push(ResultSetColumn {
                         expr: column_expr,
-                        alias: column.name.clone(),
+                        alias: Some(column.name.clone()),
                         implicit_column_name: None,
                         written_name: None,
                         contains_aggregates: false,
                         values_type: None,
+                        name_source: NameSource::Expression,
                     });
                 }
             }
@@ -226,8 +228,12 @@ impl ReturningBufferCtx {
     ) -> Result<Self> {
         let columns = result_columns
             .iter()
-            .map(|column| {
-                let name = column.name(table_references).map(String::from);
+            .enumerate()
+            .map(|(index, column)| {
+                let name = column.name(table_references).map_or_else(
+                    || crate::translate::plan::default_column_name(index),
+                    String::from,
+                );
                 Column::new_default_text(name, String::new(), None)
             })
             .try_collect()?;

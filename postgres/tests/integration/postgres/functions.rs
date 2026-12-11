@@ -531,7 +531,8 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
     // coalesce/greatest/least/nullif after the keyword, CASE after its ELSE
     // expression or else `case`, ARRAY[] after the keyword, COLLATE and
     // subscripts after the expression they wrap, and other unaliased
-    // expressions `?column?`
+    // expressions `?column?`. A scalar subquery is named after the column
+    // that it gives, EXISTS after the keyword, and ARRAY(SELECT ...) `array`.
     for (sql, expected) in [
         ("SELECT version()", "version"),
         ("SELECT pg_catalog.version()", "version"),
@@ -584,6 +585,20 @@ fn test_pg_derived_result_column_names(db: TempDatabase) {
         ("SELECT lower('a') COLLATE \"C\"", "lower"),
         ("SELECT 'a'::text COLLATE \"C\"", "text"),
         ("SELECT 'a' COLLATE \"C\"", "?column?"),
+        ("SELECT (SELECT max(a) FROM t)", "max"),
+        ("SELECT (SELECT max(a) AS mx FROM t)", "mx"),
+        (
+            "SELECT (SELECT max(a) FROM t u WHERE u.a = t.a) FROM t",
+            "max",
+        ),
+        ("SELECT (SELECT a FROM t UNION SELECT 1)", "a"),
+        ("SELECT (SELECT max(a) FROM t)::text", "max"),
+        ("SELECT (SELECT 1)", "?column?"),
+        ("SELECT (SELECT 1)::text", "?column?"),
+        ("SELECT (VALUES (1))", "column1"),
+        ("SELECT EXISTS (SELECT 1)", "exists"),
+        ("SELECT ARRAY(SELECT a FROM t)", "array"),
+        ("SELECT 1 IN (SELECT a FROM t)", "?column?"),
     ] {
         let stmt = conn.prepare(sql).unwrap();
         assert_eq!(stmt.get_column_name(0), expected, "{sql}");

@@ -1,6 +1,6 @@
 //! Known tursopg gaps against PostgreSQL that `.sqltest` files cannot
 //! express: bound parameters, a database reopen, two commands in one prepared
-//! statement, MVCC, and a query after a failed statement.
+//! statement, MVCC, a query after a failed statement, and result column names.
 //!
 //! A test of a gap that matches PostgreSQL asserts the PostgreSQL result. A
 //! test of an open gap has `tursopg_returns_wrong_result` in its name and
@@ -574,6 +574,19 @@ fn gap_d_43_statement_after_error_in_tx_25p02(db: TempDatabase) {
     }
     .run(db);
     assert_eq!(out, "[SETUP-ERR 23505] ERROR 25P02");
+}
+
+// C-46: name of a scalar subquery with a star target
+// tursopg: the column is named ?column?.
+// PostgreSQL: the column is named a, after the first column of the star.
+#[turso_macros::test(mvcc)]
+fn gap_c_46_tursopg_returns_wrong_result_scalar_subquery_star_column_name(db: TempDatabase) {
+    let conn = db.connect_postgres();
+    conn.execute("CREATE TABLE t (a integer)").unwrap();
+    for sql in ["SELECT (SELECT * FROM t)", "SELECT (SELECT t.* FROM t)"] {
+        let stmt = conn.prepare(sql).unwrap();
+        assert_eq!(stmt.get_column_name(0), "?column?", "{sql}");
+    }
 }
 
 // D-50 (S1): prepared statement with two commands

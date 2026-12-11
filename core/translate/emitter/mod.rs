@@ -1281,7 +1281,7 @@ fn emit_boxed_select(
 
 /// Returns the single-column schema used by rowid-only hash build inputs.
 fn build_rowid_column() -> Column {
-    Column::new_default_integer(Some("build_rowid".to_string()), "INTEGER".to_string(), None)
+    Column::new_default_integer("build_rowid".to_string(), "INTEGER".to_string(), None)
 }
 
 pub fn prepare_cdc_if_necessary(
@@ -2469,10 +2469,7 @@ pub(crate) fn with_columns_in_registers<'a>(
     let mut column_mappings = Vec::new();
     for (idx, (column, stored_reg)) in stored_columns.enumerate() {
         turso_assert!(column.name == target.columns()[idx].name);
-        let Some(col_name) = column.name.as_deref() else {
-            continue;
-        };
-        stored_column_mappings.push((col_name, stored_reg));
+        stored_column_mappings.push((column.name.as_str(), stored_reg));
         column_mappings.push((idx, column.is_rowid_alias(), stored_reg));
     }
     let initial_cache_size = resolver.expr_to_reg_cache.len();

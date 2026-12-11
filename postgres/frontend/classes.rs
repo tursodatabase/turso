@@ -773,7 +773,7 @@ pub(crate) fn schema_state_query(schema: &Schema) -> turso_core::Result<Option<S
             .columns()
             .iter()
             .zip(CLASS_COLUMNS)
-            .any(|(column, name)| column.name.as_deref() != Some(name))
+            .any(|(column, name)| column.name != name)
     {
         return Err(not_supported("the database has a relation catalog from an earlier version of tursopg; this version does not open it"));
     }
@@ -1428,8 +1428,7 @@ fn constraint_index_name(
                         .expect("constraint columns exist")
                         .1
                         .name
-                        .as_deref()
-                        .expect("table columns have names")
+                        .as_str()
                 })
                 .collect();
             (set.constraint_name.clone(), Some(columns.join("_")), "key")

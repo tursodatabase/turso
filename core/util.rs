@@ -1678,7 +1678,7 @@ pub enum SchemaExprOwner<'a> {
 
 impl std::fmt::Display for SchemaExprOwner<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let column_name = |column: &Column| column.name.as_deref().unwrap_or("?").to_string();
+        let column_name = |column: &Column| column.name.clone();
         match self {
             Self::ColumnDefault { table, column } => write!(
                 f,

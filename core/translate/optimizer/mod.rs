@@ -44,7 +44,7 @@ use crate::{
             order::OrderTarget,
         },
         plan::{
-            DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery,
+            DmlSafetyReason, EphemeralRowidMode, HashJoinOp, IndexMethodQuery, NameSource,
             NonFromClauseSubquery, QueryDestination, ResultSetColumn, Scan, SeekKeyComponent,
             SubqueryOrigin, SubqueryState, WriteSetPlan,
         },
@@ -400,6 +400,7 @@ fn try_match_index_method_pattern(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
         }
@@ -1989,6 +1990,7 @@ pub(crate) fn write_set_plan(
         written_name: None,
         contains_aggregates: false,
         values_type: None,
+        name_source: NameSource::Expression,
     });
     let select = SelectPlan {
         join_order: default_join_order(&table_references),
@@ -4619,7 +4621,7 @@ fn ephemeral_index_build(
             GeneratedType::Stored { .. } | GeneratedType::NotGenerated => None,
         };
         IndexColumn {
-            name: c.name.clone().unwrap(),
+            name: c.name.clone(),
             order: SortOrder::Asc,
             nulls_order: None,
             pos_in_table: i,

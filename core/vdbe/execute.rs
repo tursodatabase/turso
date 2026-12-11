@@ -2746,7 +2746,7 @@ pub fn op_type_check(
                             value_type,
                             col.ty_str,
                             table_reference.name.as_str(),
-                            col.name.as_deref().unwrap_or("")
+                            col.name.as_str()
                         )));
                     }
                 }
@@ -17525,8 +17525,6 @@ pub fn op_drop_column(
             .get_column_at(*column_index)
             .expect("column being ALTERed should be in schema")
             .name
-            .as_ref()
-            .expect("column being ALTERed should be named")
             .clone()
     });
 
@@ -17752,8 +17750,6 @@ pub fn op_alter_column(
             .get_column_at(*column_index)
             .expect("column being ALTERed should be in schema")
             .name
-            .as_ref()
-            .expect("column being ALTERed should be named")
             .clone();
         let new_column = table
             .btree()
@@ -17868,7 +17864,9 @@ pub fn op_alter_column(
                     }
                 }
                 if *rename {
-                    btree.columns_mut()[*column_index].name = Some(new_name.clone());
+                    btree.columns_mut()[*column_index]
+                        .name
+                        .clone_from(&new_name);
                 } else {
                     btree.columns_mut()[*column_index] = new_column.clone();
                 }
@@ -17895,9 +17893,7 @@ pub fn op_alter_column(
                                 .columns()
                                 .get(ic.pos_in_table)
                                 .expect("indexed column position should exist");
-                            if let Some(name) = &table_column.name {
-                                ic.name.clone_from(name);
-                            }
+                            ic.name.clone_from(&table_column.name);
                             ic.default.clone_from(&table_column.default);
                             ic.expr = table_column
                                 .generated_expr()

@@ -102,7 +102,7 @@ pub(crate) fn prepare_copy_to_stdout(
             .columns()
             .iter()
             .filter(|column| !column.hidden() && !column.is_generated())
-            .map(|column| column.name.as_ref().expect("table columns have names"))
+            .map(|column| &column.name)
             .collect::<Vec<_>>()
     } else {
         for name in &spec.columns {

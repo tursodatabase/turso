@@ -438,7 +438,7 @@ fn table_stream_columns(
         .iter()
         .enumerate()
         .map(|(column_index, column)| {
-            column.name.as_ref().map(|_| ast::Expr::Column {
+            Some(ast::Expr::Column {
                 database: None,
                 table: logical_id,
                 column: column_index,

@@ -640,7 +640,7 @@ fn translate_statement<'a>(
                             t.columns()
                                 .iter()
                                 .filter(|c| c.is_generated())
-                                .filter_map(|c| c.name.clone())
+                                .map(|c| c.name.clone())
                                 .collect::<Vec<_>>()
                         })
                     })

@@ -2032,6 +2032,14 @@ snapshot gencol_explain_insert_select_temp_table_names_insert_columns {
     INSERT INTO t(d, c) SELECT a, c FROM t;
 }
 
+# A value for the rowid has no column in the table. Its column of the
+# ephemeral table has the name that the column list gives it.
+@skip-if mvcc "mvcc has different root pages"
+@setup gencol_stored_columns_after_virtual
+snapshot gencol_explain_insert_select_temp_table_names_rowid {
+    INSERT INTO t(rowid, d) SELECT rowid + 10, a FROM t;
+}
+
 # A WITHOUT ROWID table stores its primary key columns first.
 setup gencol_without_rowid_primary_key_last {
     CREATE TABLE w(x INT, v AS (x + 1), y INT, z INT PRIMARY KEY) WITHOUT ROWID;

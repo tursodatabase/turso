@@ -7867,6 +7867,7 @@ fn expression_name(node: &pg_query::protobuf::Node) -> Option<String> {
             return last_string(&indirection.indirection)
                 .or_else(|| expression_name(indirection.arg.as_deref()?))
         }
+        Some(Node::SubLink(sub_link)) => return sub_link_name(sub_link),
         Some(Node::AArrayExpr(_)) => "array",
         Some(Node::CoalesceExpr(_)) => "coalesce",
         Some(Node::MinMaxExpr(min_max)) => {
@@ -7902,6 +7903,60 @@ fn expression_name(node: &pg_query::protobuf::Node) -> Option<String> {
         _ => return None,
     };
     Some(name.to_string())
+}
+
+/// The name of a subquery in an expression, as PostgreSQL's
+/// FigureColnameInternal() gives it: `exists` for EXISTS, `array` for
+/// ARRAY(SELECT ...), and for a scalar subquery the name of the column that
+/// the subquery gives, which is `?column?` when the column has no name. A
+/// subquery that compares values, as IN does, has no name.
+fn sub_link_name(sub_link: &pg_query::protobuf::SubLink) -> Option<String> {
+    use pg_query::protobuf::{node::Node, SubLinkType};
+    match sub_link.sub_link_type() {
+        SubLinkType::ExistsSublink => Some("exists".to_string()),
+        SubLinkType::ArraySublink => Some("array".to_string()),
+        SubLinkType::ExprSublink => {
+            let Some(Node::SelectStmt(select)) = &sub_link.subselect.as_deref()?.node else {
+                return None;
+            };
+            // A set operation names its columns after its leftmost SELECT.
+            let mut leftmost: &pg_query::protobuf::SelectStmt = select;
+            while is_set_operation(leftmost) {
+                leftmost = leftmost.larg.as_deref()?;
+            }
+            // VALUES names its columns column1, column2, and so on.
+            if leftmost.target_list.is_empty() && !leftmost.values_lists.is_empty() {
+                return Some("column1".to_string());
+            }
+            let Some(Node::ResTarget(target)) = &leftmost.target_list.first()?.node else {
+                return None;
+            };
+            if !target.name.is_empty() {
+                return Some(target.name.clone());
+            }
+            let value = target.val.as_deref()?;
+            let is_star = match &value.node {
+                Some(Node::AStar(_)) => true,
+                Some(Node::ColumnRef(col_ref)) => col_ref
+                    .fields
+                    .last()
+                    .is_some_and(|f| matches!(f.node, Some(Node::AStar(_)))),
+                _ => false,
+            };
+            // FIXME(pg-catalog): PostgreSQL expands `*` and `t.*` before it
+            // names the subquery, so it names the subquery after the first
+            // column of the star. The translator does not know the columns of
+            // the table, so the subquery gets the name `?column?`. A lookup of
+            // the columns of the table in pg_attribute replaces this.
+            let name = if is_star {
+                None
+            } else {
+                derived_column_name(value)
+            };
+            Some(name.unwrap_or_else(|| "?column?".to_string()))
+        }
+        _ => None,
+    }
 }
 
 fn cast_or_case_name(node: &pg_query::protobuf::Node) -> Option<String> {

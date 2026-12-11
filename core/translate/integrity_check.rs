@@ -368,7 +368,7 @@ fn translate_integrity_check_for_schema(
                 *idx,
             )?;
 
-            let col_name = col.name.as_deref().unwrap_or("");
+            let col_name = col.name.as_str();
             // As in SQLite, a NULL in a NOT NULL column is reported once and
             // skips the type check: a stored NaN reads as NULL but has the
             // REAL serial type, so the type check would report it again.

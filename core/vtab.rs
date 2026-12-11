@@ -156,10 +156,7 @@ impl VirtualTable {
                 .columns
                 .iter()
                 .zip(stored_columns)
-                .all(|(overlay, stored)| match (&overlay.name, &stored.name) {
-                    (Some(overlay), Some(stored)) => overlay.eq_ignore_ascii_case(stored),
-                    _ => false,
-                })
+                .all(|(overlay, stored)| overlay.name.eq_ignore_ascii_case(&stored.name))
             && self.columns[stored_columns.len()..]
                 .iter()
                 .all(|column| column.hidden())
