@@ -1076,6 +1076,21 @@ setup in_key_join {
     INSERT INTO lk VALUES (1), (3);
 }
 
+setup in_key_stat_analyzed {
+    CREATE TABLE st(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
+    CREATE INDEX st_ab ON st(a, b);
+    WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+    INSERT INTO st SELECT i, i / 5, i % 7, i FROM n;
+    CREATE TABLE sw(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
+    CREATE INDEX sw_ab ON sw(a, b);
+    WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 1999)
+    INSERT INTO sw SELECT i, i / 500, i % 500, i FROM n;
+    CREATE TABLE so(id INTEGER PRIMARY KEY, a INT);
+    WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 99)
+    INSERT INTO so SELECT i, i * 37 % 400 FROM n;
+    ANALYZE;
+}
+
 setup in_key_dml {
     CREATE TABLE m(id INTEGER PRIMARY KEY, a INT, b INT, c INT);
     CREATE INDEX m_ab ON m(a, b);
@@ -1441,4 +1456,160 @@ expect {
     1
     3
     4
+}
+
+# The seek key holds the IN column after an equality prefix.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-after-eq-prefix {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a = 'x' AND b = 'q' AND c IN ('c1', 'c3', 'c9');
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=? AND c=?)
+}
+
+# The IN column is the second key column, and the values are parameters.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-on-second-column {
+    EXPLAIN QUERY PLAN SELECT d FROM pk4 WHERE a = ? AND b IN (?, ?);
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
+}
+
+# The IN column is nullable, and the list holds a NULL.
+@setup in_key_nulls
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-nullable-column {
+    EXPLAIN QUERY PLAN SELECT id FROM n3 WHERE a = 1 AND b IN (1, 2, NULL);
+}
+expect {
+    1|0|0|SEARCH n3 USING COVERING INDEX n3_abc (a=? AND b=?)
+}
+
+# The IN column is a DESC index column.
+@setup in_key_desc
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-desc-index-column {
+    EXPLAIN QUERY PLAN SELECT id, c FROM ds WHERE a = 1 AND b IN (3, 1);
+}
+expect {
+    1|0|0|SEARCH ds USING COVERING INDEX ds_abc (a=? AND b=?)
+}
+
+# The IN values are read in ascending order, so the IN column gives the order
+# of ORDER BY and no sort is needed.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-order-by-in-column-asc {
+    EXPLAIN QUERY PLAN SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN ('r', 'p', 'z') ORDER BY b, c LIMIT 6;
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=? AND b=?)
+}
+
+@setup in_key_pk4
+test in-key-order-by-in-column-asc {
+    SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN ('r', 'p', 'z') ORDER BY b, c LIMIT 6;
+}
+expect {
+    p|c1|d0
+    p|c2|d1
+    p|c3|d2
+    p|c4|d3
+    r|c1|d8
+    r|c2|d9
+}
+
+# The loop of an IN column cannot read its values in descending order yet.
+# Thus the seek stops before the IN column, and a backward scan of the index
+# gives the order without a sort.
+@setup in_key_pk4
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-order-by-in-column-desc-limit {
+    EXPLAIN QUERY PLAN SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN ('r', 'p', 'z') ORDER BY b DESC, c DESC LIMIT 6;
+}
+expect {
+    1|0|0|SEARCH pk4 USING COVERING INDEX sqlite_autoindex_pk4_1 (a=?)
+}
+
+@setup in_key_pk4
+test in-key-order-by-in-column-desc-limit {
+    SELECT b, c, d FROM pk4 WHERE a = 'x' AND b IN ('r', 'p', 'z') ORDER BY b DESC, c DESC LIMIT 6;
+}
+expect {
+    r|c4|d11
+    r|c3|d10
+    r|c2|d9
+    r|c1|d8
+    p|c4|d3
+    p|c3|d2
+}
+
+# After ANALYZE, a seek for each of 50 IN values costs more than a table scan
+# when the WHERE terms are not counted. With the work of the IN filter counted,
+# a seek is cheaper. Each value of `a` has 5 rows, so one seek on `a` with the
+# IN as a filter costs less than 50 seeks. SQLite seeks on (a, b) here, but it
+# uses SeekScan, which steps from one IN value to the next without a seek.
+@setup in_key_stat_analyzed
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-analyze-long-in-list {
+    EXPLAIN QUERY PLAN SELECT c FROM st WHERE a = 7 AND b IN (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49);
+}
+expect {
+    1|0|0|SEARCH st USING INDEX st_ab (a=?)
+}
+
+# The same in a correlated EXISTS. The subquery runs once for each row of `so`,
+# so 50 seeks for each row cost much more than one seek and 5 rows.
+@setup in_key_stat_analyzed
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-analyze-long-in-list-exists {
+    EXPLAIN QUERY PLAN SELECT count(*) FROM so WHERE EXISTS (SELECT 1 FROM st WHERE st.a = so.a AND st.b IN (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49));
+}
+expect {
+    1|0|0|SCAN so
+    2|0|0|SEARCH st USING COVERING INDEX st_ab (a=?)
+}
+
+@setup in_key_stat_analyzed
+test in-key-analyze-long-in-list-exists {
+    SELECT count(*) FROM so WHERE EXISTS (SELECT 1 FROM st WHERE st.a = so.a AND st.b IN (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49));
+}
+expect {
+    100
+}
+
+# Each value of `a` has 500 rows, so a seek for each of 3 IN values costs less
+# than a read of 500 rows.
+@setup in_key_stat_analyzed
+@skip-if sqlite "query plan explanation output is different in sqlite"
+test in-key-plan-analyze-many-rows-per-prefix {
+    EXPLAIN QUERY PLAN SELECT c FROM sw WHERE a = 2 AND b IN (7, 70, 300);
+}
+expect {
+    1|0|0|SEARCH sw USING INDEX sw_ab (a=? AND b=?)
+}
+
+@setup in_key_stat_analyzed
+test in-key-analyze-many-rows-per-prefix {
+    SELECT c FROM sw WHERE a = 2 AND b IN (7, 70, 300) ORDER BY c;
+}
+expect {
+    1007
+    1070
+    1300
+}
+
+@setup in_key_stat_analyzed
+test in-key-analyze-long-in-list {
+    SELECT c FROM st WHERE a = 7 AND b IN (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49) ORDER BY c;
+}
+expect {
+    35
+    36
+    37
+    38
+    39
 }
