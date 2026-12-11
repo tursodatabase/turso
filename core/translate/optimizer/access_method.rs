@@ -316,6 +316,12 @@ impl AccessMethodSearch<'_, '_> {
                 false,
                 params,
                 None,
+            ) + in_filter_cost(
+                &rhs_constraints.constraints,
+                &[],
+                lhs_mask,
+                input_cardinality * *table_rows.rows,
+                params,
             )
         } else {
             Cost(f64::MAX)
@@ -340,7 +346,23 @@ impl AccessMethodSearch<'_, '_> {
         let mut usable_constraint_refs = SmallVec::new();
         // Estimate cost for each candidate index (including the rowid index) and
         // keep the best candidate.
-        for candidate in rhs_constraints.candidates.iter() {
+        //
+        // The search also tries each index with its key cut before each IN
+        // column, as SQLite tries an index with each key length. The cost of
+        // each candidate counts the IN terms that it leaves as filters. When
+        // the rows of the key before an IN column are few, one seek and a
+        // filter cost less than a seek for each IN value. The cut key can
+        // also give an order that the IN loop cannot give, for example a DESC
+        // order on the IN column.
+        let candidates = rhs_constraints.candidates.iter().flat_map(|candidate| {
+            // `None` is the full key. `Some(n)` cuts the key before its IN
+            // column number `n`, counted from 0.
+            std::iter::once(None)
+                .chain((0..candidate.refs.len()).map(Some))
+                .map(move |cut| (candidate, cut))
+        });
+        let mut full_key_is_ordered = false;
+        for (candidate, cut) in candidates {
             usable_constraint_refs.clear();
             fill_usable_constraints_for_lhs_mask(
                 &rhs_constraints.constraints,
@@ -349,6 +371,34 @@ impl AccessMethodSearch<'_, '_> {
                 rhs_table_idx,
                 &mut usable_constraint_refs,
             );
+            if let Some(nth_in_key) = cut {
+                // Without ANALYZE stats, the row count of the key before the
+                // IN column is a guess, and the costs cannot show which key
+                // reads fewer rows. Then a seek for each IN value has the
+                // better worst case, and the cut key is tried only for an
+                // order that the full key cannot give. SQLite also keeps the
+                // IN column in the key without stats.
+                let has_stats = candidate.index.as_ref().is_some_and(|index| {
+                    analyze_stats
+                        .table_stats(rhs_table.namespace.id, rhs_table.table.name())
+                        .and_then(|table_stats| table_stats.index_stat(&index.name))
+                        .is_some()
+                });
+                let for_order = maybe_order_target.is_some() && !full_key_is_ordered;
+                if !has_stats && !for_order {
+                    continue;
+                }
+                let Some(cut_pos) = usable_constraint_refs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, cref)| cref.is_in_key())
+                    .map(|(pos, _)| pos)
+                    .nth(nth_in_key)
+                else {
+                    continue;
+                };
+                usable_constraint_refs.truncate(cut_pos);
+            }
             // The unmatched-row pass reads expressions from the table cursor after
             // a full index scan ends. An expression-index cursor cannot supply
             // values to that pass. A constrained seek remains safe because the
@@ -442,6 +492,9 @@ impl AccessMethodSearch<'_, '_> {
                     (IterationDirection::Forwards, false, Cost(0.0))
                 };
 
+            if cut.is_none() {
+                full_key_is_ordered = is_index_ordered;
+            }
             if index_info.is_none() && !is_index_ordered {
                 continue;
             }
@@ -501,6 +554,24 @@ impl AccessMethodSearch<'_, '_> {
                     Some(&analyze_ctx),
                 ),
             };
+            let rows_read = match index_info {
+                Some(index_info) if !usable_constraint_refs.is_empty() => estimate_rows_per_seek(
+                    index_info,
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    candidate_base_row_count,
+                    Some(&analyze_ctx),
+                ),
+                _ => *candidate_base_row_count,
+            };
+            let cost = cost
+                + in_filter_cost(
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    lhs_mask,
+                    input_cardinality * rows_read,
+                    params,
+                );
 
             // Only apply the order bonus when this candidate satisfies order but
             // the current best does not. When both satisfy order, switching saves
@@ -636,7 +707,7 @@ impl AccessMethodSearch<'_, '_> {
                 },
             };
 
-            for constraint in &rhs_constraints.constraints {
+            for (constraint_pos, constraint) in rhs_constraints.constraints.iter().enumerate() {
                 let ConstraintOperator::In {
                     not,
                     estimated_values,
@@ -671,6 +742,17 @@ impl AccessMethodSearch<'_, '_> {
                         && constraint.table_col_pos == first_col_pos
                 };
                 if !matches {
+                    continue;
+                }
+                // When the IN is a key column of this index, a seek on the
+                // index reads the IN values in its own loop, and its key can
+                // also hold the columns after the IN column.
+                if candidate.index.is_some()
+                    && candidate
+                        .refs
+                        .iter()
+                        .any(|cref| cref.constraint_vec_pos == constraint_pos)
+                {
                     continue;
                 }
 
@@ -1245,6 +1327,51 @@ pub(super) fn has_in_seek_constraint(constraints: &TableConstraints) -> bool {
         .constraints
         .iter()
         .any(|c| matches!(c.operator, ConstraintOperator::In { not: false, .. }))
+}
+
+/// The cost to test, on `rows_read` rows, the IN list terms that the seek key
+/// `usable_constraint_refs` does not use. The test of an IN list compares the
+/// value with each IN value in turn.
+///
+/// The candidate search compares candidates without the work of the terms
+/// that they leave as filters. An IN list is the term with the most work, and
+/// a candidate with the IN column in its seek key does no such work. Without
+/// this cost, a key without the IN column, or a table scan, looks cheaper than
+/// it is.
+fn in_filter_cost(
+    constraints: &[Constraint],
+    usable_constraint_refs: &[RangeConstraintRef],
+    lhs_mask: &TableMask,
+    rows_read: f64,
+    params: &CostModelParams,
+) -> Cost {
+    let key_terms = || {
+        usable_constraint_refs
+            .iter()
+            .filter_map(|cref| cref.eq.as_ref())
+            .map(|eq| constraints[eq.constraint_pos].where_clause_pos.0)
+    };
+    let mut filter_terms: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut steps = 0.0;
+    for constraint in constraints {
+        let ConstraintOperator::In {
+            not: false,
+            estimated_values,
+        } = constraint.operator
+        else {
+            continue;
+        };
+        let term = constraint.where_clause_pos.0;
+        if !lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask)
+            || filter_terms.contains(&term)
+            || key_terms().any(|key_term| key_term == term)
+        {
+            continue;
+        }
+        filter_terms.push(term);
+        steps += estimated_values.max(1.0);
+    }
+    Cost(rows_read * steps * params.cpu_cost_per_where_step)
 }
 
 /// Add the cost of ready `WHERE` conditions.
