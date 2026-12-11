@@ -2711,6 +2711,50 @@ fn test_cdc_fk_cascade_delete_autocommit_single_commit(db: TempDatabase) {
     assert_single_trailing_commit(&conn);
 }
 
+#[turso_macros::test(mvcc)]
+fn test_cdc_drop_table_with_foreign_keys_captures_deleted_rows(db: TempDatabase) {
+    // GIVEN CDC on, and a parent row 1 that a CASCADE child row references
+    let conn = db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON").unwrap();
+    conn.execute("CREATE TABLE parent(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    conn.execute(
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id) ON DELETE CASCADE)",
+    )
+    .unwrap();
+    conn.execute("INSERT INTO parent VALUES (1), (2)").unwrap();
+    conn.execute("INSERT INTO child VALUES (10, 1)").unwrap();
+    conn.execute("PRAGMA capture_data_changes_conn('full')")
+        .unwrap();
+
+    // WHEN DROP TABLE deletes the parent rows before it drops the table
+    conn.execute("DROP TABLE parent").unwrap();
+
+    // THEN CDC records the deleted rows in write order, the schema row, and one COMMIT
+    let rows = limbo_exec_rows(
+        &conn,
+        "SELECT change_type, table_name, id FROM turso_cdc ORDER BY change_id",
+    );
+    let delete = |table: &str, id: i64| {
+        vec![
+            Value::Integer(-1),
+            Value::Text(table.to_string()),
+            Value::Integer(id),
+        ]
+    };
+    assert_eq!(
+        rows[..3],
+        [delete("parent", 1), delete("child", 10), delete("parent", 2)],
+        "expected the rows of parent, and the cascade DELETE on child after its parent row, got {rows:?}"
+    );
+    assert_eq!(
+        rows[3][..2],
+        [Value::Integer(-1), Value::Text("sqlite_schema".to_string())],
+        "expected the row of parent in sqlite_schema after its rows, got {rows:?}"
+    );
+    assert_single_trailing_commit(&conn);
+}
+
 /// Guard, not a regression test for the TEMP-root fix below: `t` is itself captured, so
 /// `cdc_cursor_id` is always `Some` here and the TEMP-root fallback path never runs. This
 /// passes with or without that fix; it only checks the single-commit invariant still holds
