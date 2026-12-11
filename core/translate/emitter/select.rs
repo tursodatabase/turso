@@ -16,6 +16,7 @@ use crate::{
         main_loop::{init_distinct, CloseLoop, InitLoop, LoopBodyEmitter, OpenLoop},
         optimizer::{constraints::partial_index, mark_partial_index_predicate_terms_consumed},
         order_by::EmitOrderBy,
+        plan::NameSource,
         plan::{
             BitSet, DistinctOnRegisters, Distinctness, EphemeralRowidMode, EvalAt,
             IndexMethodQuery, JoinOrderMember, NonFromClauseSubquery, Operation, QueryDestination,
@@ -1123,6 +1124,7 @@ fn build_materialized_build_input_plan(
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         }],
         MaterializedBuildInputMode::KeyPayload { num_keys, .. } => {
             turso_assert!(
@@ -1138,6 +1140,7 @@ fn build_materialized_build_input_plan(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
             for payload in payload_columns.iter() {
@@ -1164,6 +1167,7 @@ fn build_materialized_build_input_plan(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    name_source: NameSource::Expression,
                 });
             }
             result_columns

@@ -30,9 +30,9 @@ use super::insert::column_default_expr;
 use super::optimizer::optimize_plan;
 use super::optimizer::write_set_plan;
 use super::plan::{
-    Aggregate, ColumnUsedMask, DmlSafety, JoinInfo, JoinType, JoinedTable, NonFromClauseSubquery,
-    Plan, ResultSetColumn, SubqueryOrigin, TableReferences, UpdatePlan, UpdateSetClause, WhereTerm,
-    WriteSetPlan,
+    Aggregate, ColumnUsedMask, DmlSafety, JoinInfo, JoinType, JoinedTable, NameSource,
+    NonFromClauseSubquery, Plan, ResultSetColumn, SubqueryOrigin, TableReferences, UpdatePlan,
+    UpdateSetClause, WhereTerm, WriteSetPlan,
 };
 use super::planner::{append_vtab_predicates_to_where_clause, bind_join_conditions, parse_where};
 use super::select::first_aggregate_without_over_clause;
@@ -775,6 +775,7 @@ fn build_update_from_select(
             implicit_column_name: None,
             written_name: None,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 
