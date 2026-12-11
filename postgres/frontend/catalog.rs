@@ -3962,24 +3962,7 @@ impl SnapshotRows for PgSequencesTable {
                     continue;
                 };
                 let seq_name = seq.name.clone();
-                // currval is per-connection; expose this connection's last
-                // value via the connection currval map, falling back to start.
-                let last_val = conn
-                    .get_sequence_currval(MAIN_DB_ID, &mangle_name(namespace, &seq_name))
-                    .unwrap_or(seq.start_value);
                 let owner_name = relation_owner_name(conn, &schema, namespace, &seq_name);
-                let may_read = conn.may_read_sequence(
-                    NamespaceRef {
-                        database_id: MAIN_DB_ID,
-                        id: namespace,
-                    },
-                    &seq_name,
-                );
-                let last_value = if may_read {
-                    Value::from_i64(last_val)
-                } else {
-                    Value::Null
-                };
                 rows.push(vec![
                     Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
                     Value::build_text(seq_name),           // sequencename
@@ -3991,11 +3974,45 @@ impl SnapshotRows for PgSequencesTable {
                     Value::from_i64(seq.increment_by),     // increment_by
                     Value::from_i64(i64::from(seq.cycle)), // cycle
                     Value::from_i64(1), // cache_size (PG default; Turso doesn't cache)
-                    last_value,
+                    Value::Null,        // last_value, read by `row_queries`
                 ]);
             }
         }
         rows
+    }
+
+    fn row_queries(conn: &Connection, rows: &[Vec<Value>]) -> Vec<Option<RowQuery>> {
+        const LAST_VALUE: usize = 10;
+        rows.iter()
+            .map(|row| {
+                let (Value::Text(schema), Value::Text(sequence)) = (&row[0], &row[1]) else {
+                    return None;
+                };
+                let namespace = conn.qualifier(schema.as_str())?.target.id;
+                let readable = conn.may_read_sequence(
+                    NamespaceRef {
+                        database_id: MAIN_DB_ID,
+                        id: namespace,
+                    },
+                    sequence.as_str(),
+                );
+                readable.then(|| RowQuery {
+                    column: LAST_VALUE,
+                    sql: format!(
+                        "SELECT last_value, is_called FROM {}.{}",
+                        quote_identifier(schema.as_str()),
+                        quote_identifier(sequence.as_str())
+                    ),
+                    value: |row| {
+                        Ok(if row.get::<i64>(1)? != 0 {
+                            Value::from_i64(row.get::<i64>(0)?)
+                        } else {
+                            Value::Null
+                        })
+                    },
+                })
+            })
+            .collect()
     }
 }
 
@@ -5028,6 +5045,24 @@ trait SnapshotRows: Debug + Send + Sync + 'static {
     const ESTIMATED_ROWS: u32;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>>;
+
+    /// For each of `rows`, the statement that gives a value which the rows
+    /// cannot hold, or none. The cursor runs the statements without
+    /// blocking, so that a statement may wait for I/O.
+    fn row_queries(_conn: &Connection, _rows: &[Vec<Value>]) -> Vec<Option<RowQuery>> {
+        Vec::new()
+    }
+}
+
+/// The function of a snapshot catalog table that gives the statements of its rows.
+type RowQueries = fn(&Connection, &[Vec<Value>]) -> Vec<Option<RowQuery>>;
+
+/// A statement that gives the value of one column of a row of a snapshot
+/// catalog table, from the first row that it returns.
+struct RowQuery {
+    column: usize,
+    sql: String,
+    value: fn(&turso_core::Row) -> turso_core::Result<Value>,
 }
 
 /// A catalog whose rows are made in memory on each read. The rows hold the
@@ -5081,10 +5116,15 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
         Ok(SnapshotCursor {
             conn,
             load_rows: T::load_rows,
+            row_queries: T::row_queries,
             table_oid: T::TABLE_OID,
             char_columns: self.char_columns.clone(),
             rows: Vec::new(),
             current_row: 0,
+            queries: Vec::new(),
+            next_query: 0,
+            statement: None,
+            found: None,
         })
     }
 
@@ -5115,10 +5155,15 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
 struct SnapshotCursor {
     conn: Arc<Connection>,
     load_rows: fn(&Connection) -> Vec<Vec<Value>>,
+    row_queries: RowQueries,
     table_oid: Option<i64>,
     char_columns: Vec<usize>,
     rows: Vec<Vec<Value>>,
     current_row: usize,
+    queries: Vec<Option<RowQuery>>,
+    next_query: usize,
+    statement: Option<turso_core::Statement>,
+    found: Option<Value>,
 }
 
 impl VirtualTableCursor for SnapshotCursor {
@@ -5151,16 +5196,46 @@ impl VirtualTableCursor for SnapshotCursor {
         _idx_str: Option<&str>,
         _idx_num: i32,
     ) -> turso_core::types::IOResultOr<bool> {
-        self.current_row = 0;
-        self.rows = (self.load_rows)(&self.conn);
-        for row in &mut self.rows {
-            for &column in &self.char_columns {
-                if let Some(Value::Text(text)) = row.get(column) {
-                    row[column] =
-                        Value::from_i64(i64::from(crate::pg_type::char_input(text.as_str())));
+        if self.next_query == 0 && self.statement.is_none() {
+            self.current_row = 0;
+            self.rows = (self.load_rows)(&self.conn);
+            self.queries = (self.row_queries)(&self.conn, &self.rows);
+            for row in &mut self.rows {
+                for &column in &self.char_columns {
+                    if let Some(Value::Text(text)) = row.get(column) {
+                        row[column] =
+                            Value::from_i64(i64::from(crate::pg_type::char_input(text.as_str())));
+                    }
                 }
             }
         }
+        while self.next_query < self.queries.len() {
+            let Some(query) = &self.queries[self.next_query] else {
+                self.next_query += 1;
+                continue;
+            };
+            if self.statement.is_none() {
+                self.statement = Some(self.conn.prepare_internal(&query.sql)?);
+                self.found = None;
+            }
+            let statement = self.statement.as_mut().expect("the statement is prepared");
+            let found = &mut self.found;
+            let result = statement.run_with_row_callback_nonblock(|row| {
+                if found.is_none() {
+                    *found = Some((query.value)(row)?);
+                }
+                Ok(())
+            })?;
+            if let IOResult::IO(completions) = result {
+                return Ok(IOResult::IO(completions));
+            }
+            if let Some(value) = self.found.take() {
+                self.rows[self.next_query][query.column] = value;
+            }
+            self.statement = None;
+            self.next_query += 1;
+        }
+        self.next_query = 0;
         Ok(IOResult::Done(!self.rows.is_empty()))
     }
 }

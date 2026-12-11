@@ -823,3 +823,19 @@ test default-with-a-regclass-constant-depends-on-the-relation {
 expect {
     dep_const_target|n
 }
+
+test pg-sequences-last-value-is-null-until-the-sequence-is-called {
+    CREATE SEQUENCE pgs_last_seq START 5;
+    SELECT coalesce(last_value::text, 'null') FROM pg_sequences WHERE sequencename = 'pgs_last_seq';
+    SELECT setval('pgs_last_seq', 9, false);
+    SELECT coalesce(last_value::text, 'null') FROM pg_sequences WHERE sequencename = 'pgs_last_seq';
+    SELECT nextval('pgs_last_seq');
+    SELECT coalesce(last_value::text, 'null') FROM pg_sequences WHERE sequencename = 'pgs_last_seq';
+}
+expect {
+    null
+    9
+    null
+    9
+    9
+}
