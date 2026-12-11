@@ -2,7 +2,7 @@
 
 use super::catalog::{
     get_base_type, get_element_type, get_type_category_preferred, is_complex, is_polymorphic_type,
-    typeid_type_is_composite, CastMethod, Catalog, ANYARRAYOID, ANYCOMPATIBLEARRAYOID,
+    typeid_type_is_composite, CastMethod, Catalog, TypeKind, ANYARRAYOID, ANYCOMPATIBLEARRAYOID,
     ANYCOMPATIBLEMULTIRANGEOID, ANYCOMPATIBLENONARRAYOID, ANYCOMPATIBLEOID, ANYCOMPATIBLERANGEOID,
     ANYELEMENTOID, ANYENUMOID, ANYMULTIRANGEOID, ANYNONARRAYOID, ANYOID, ANYRANGEOID,
     INT2VECTOROID, INTERNALOID, INVALID_OID, OIDVECTOROID, RECORDARRAYOID, RECORDOID,
@@ -104,6 +104,7 @@ pub(crate) fn can_coerce_type(
         target_typeids.len(),
         "every input type has a target type"
     );
+    let mut have_generics = false;
     for (&input_type_id, &target_type_id) in input_typeids.iter().zip(target_typeids) {
         if input_type_id == target_type_id {
             continue;
@@ -114,6 +115,11 @@ pub(crate) fn can_coerce_type(
         }
 
         if target_type_id == ANYOID {
+            continue;
+        }
+
+        if is_element_polymorphic_type(target_type_id) {
+            have_generics = true;
             continue;
         }
 
@@ -151,6 +157,57 @@ pub(crate) fn can_coerce_type(
         return Ok(false);
     }
 
+    if have_generics && !check_generic_type_consistency(catalog, input_typeids, target_typeids)? {
+        return Ok(false);
+    }
+
+    Ok(true)
+}
+
+fn is_element_polymorphic_type(type_id: i64) -> bool {
+    [ANYELEMENTOID, ANYNONARRAYOID, ANYENUMOID].contains(&type_id)
+}
+
+/// Whether the arguments that the row declares `anyelement`, `anynonarray` or
+/// `anyenum` have one type, and the type is not an array for `anynonarray` and
+/// is an enum for `anyenum`. The other polymorphic types are not handled.
+fn check_generic_type_consistency(
+    catalog: &dyn Catalog,
+    actual_arg_types: &[i64],
+    declared_arg_types: &[i64],
+) -> Result<bool, Reason> {
+    let mut elem_typeid = INVALID_OID;
+    let mut have_anynonarray = false;
+    let mut have_anyenum = false;
+    for (&actual, &declared) in actual_arg_types.iter().zip(declared_arg_types) {
+        if !is_element_polymorphic_type(declared) {
+            continue;
+        }
+        have_anynonarray |= declared == ANYNONARRAYOID;
+        have_anyenum |= declared == ANYENUMOID;
+        if actual == UNKNOWNOID {
+            continue;
+        }
+        if elem_typeid == INVALID_OID {
+            elem_typeid = actual;
+        } else if elem_typeid != actual {
+            return Ok(false);
+        }
+    }
+    if elem_typeid != INVALID_OID {
+        if have_anynonarray && get_element_type(catalog, elem_typeid) != INVALID_OID {
+            return Ok(false);
+        }
+        if have_anyenum
+            && catalog
+                .pg_type(elem_typeid)
+                .ok_or(Reason::MissingType)?
+                .kind
+                != TypeKind::Enum
+        {
+            return Ok(false);
+        }
+    }
     Ok(true)
 }
 

@@ -197,6 +197,20 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_an_anyelement_parameter_is_chosen_by_the_type_of_the_argument() {
+        const FLOAT8: i64 = 701;
+        for argument in [DATE, TIMESTAMPTZ, INTERVAL] {
+            assert!(matches!(
+                resolve(
+                    "percentile_disc",
+                    &[ArgType::Known(FLOAT8), ArgType::Known(argument)]
+                ),
+                Resolution::Unsupported(Reason::Aggregate)
+            ));
+        }
+    }
+
+    #[test]
     fn a_variadic_function_is_left_to_the_engine() {
         assert!(matches!(
             resolve("concat", &[ArgType::Known(TEXT)]),
