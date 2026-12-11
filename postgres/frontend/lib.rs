@@ -2,6 +2,7 @@
 
 mod acl;
 mod auth_members;
+mod cast_functions;
 mod cast_planning;
 mod casts;
 mod catalog;

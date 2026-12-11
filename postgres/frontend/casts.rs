@@ -256,9 +256,9 @@ const CASTS: &[Cast] = &[
     cast(Int2, Float8, I),
     cast(Int4, Float8, I),
     cast(Int8, Float8, I),
-    cast(Int2, Numeric, I),
-    cast(Int4, Numeric, I),
-    cast(Int8, Numeric, I),
+    cast_by(Int2, Numeric, I, 1782),
+    cast_by(Int4, Numeric, I, 1740),
+    cast_by(Int8, Numeric, I, 1781),
     cast(Int2, Oid, I),
     cast(Int4, Oid, I),
     cast(Int8, Oid, I),
@@ -296,8 +296,8 @@ const CASTS: &[Cast] = &[
     cast(Float8, Int2, A),
     cast(Float8, Int4, A),
     cast(Float8, Int8, A),
-    cast(Float4, Numeric, A),
-    cast(Float8, Numeric, A),
+    cast_by(Float4, Numeric, A, 1742),
+    cast_by(Float8, Numeric, A, 1743),
     cast(Numeric, Int2, A),
     cast(Numeric, Int4, A),
     cast(Numeric, Int8, A),
@@ -321,7 +321,7 @@ const CASTS: &[Cast] = &[
     cast(Jsonb, Int8, E),
     cast(Jsonb, Float4, E),
     cast(Jsonb, Float8, E),
-    cast(Jsonb, Numeric, E),
+    cast_by(Jsonb, Numeric, E, 3449),
     cast(Cidr, Inet, I),
     cast_by(Inet, Cidr, A, 1715),
 ];
@@ -370,6 +370,15 @@ pub(crate) fn cast_proc_function(
 
 /// The `oid` of the first row of `pg_cast`.
 pub(crate) const FIRST_CAST_OID: i64 = 10_000;
+
+/// The casts whose conversion is a function of `pg_proc` that takes the value
+/// of the source type: the oid of the function, and the types.
+pub(crate) fn cast_functions() -> impl Iterator<Item = (i64, CastType, CastType)> {
+    CASTS
+        .iter()
+        .filter(|cast| cast.function != 0 && cast.source != cast.target)
+        .map(|cast| (cast.function, cast.source, cast.target))
+}
 
 /// A row of `pg_cast`.
 pub(crate) struct CastRow {
