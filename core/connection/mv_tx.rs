@@ -1,6 +1,8 @@
 use crate::mvcc::database::TxID;
-use crate::sync::atomic::{AtomicU64, Ordering};
+use crate::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::sync::{RwLock, RwLockReadGuard};
 use crate::{turso_assert, TransactionMode};
+use rustc_hash::FxHashMap as HashMap;
 
 /// The MVCC transaction of a connection on one database, readable without a lock.
 ///
@@ -56,6 +58,44 @@ impl AtomicMvTx {
     }
 }
 
+type MvTxByDatabase = HashMap<usize, (TxID, TransactionMode)>;
+
+/// The MVCC transactions of a connection on its attached databases.
+pub(super) struct AttachedMvTxs {
+    by_database: RwLock<MvTxByDatabase>,
+    /// Lets a connection with no attached transaction skip the lock.
+    has_any: AtomicBool,
+}
+
+impl AttachedMvTxs {
+    pub(super) fn new() -> Self {
+        Self {
+            by_database: RwLock::new(HashMap::default()),
+            has_any: AtomicBool::new(false),
+        }
+    }
+
+    /// Returns `None` when there is no attached transaction.
+    #[inline(always)]
+    pub(super) fn read(&self) -> Option<RwLockReadGuard<'_, MvTxByDatabase>> {
+        self.has_any
+            .load(Ordering::Acquire)
+            .then(|| self.by_database.read())
+    }
+
+    /// Out of line, so that the callers inline only the path of the main database.
+    #[inline(never)]
+    pub(super) fn get(&self, db: usize) -> Option<(TxID, TransactionMode)> {
+        self.read()?.get(&db).copied()
+    }
+
+    pub(super) fn update(&self, change: impl FnOnce(&mut MvTxByDatabase)) {
+        let mut txs = self.by_database.write();
+        change(&mut txs);
+        self.has_any.store(!txs.is_empty(), Ordering::Release);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,5 +123,24 @@ mod tests {
     #[should_panic(expected = "MVCC transaction ID must leave room for the mode")]
     fn refuses_an_id_that_overwrites_the_mode() {
         AtomicMvTx::none().set(Some((0x2000_0000_0000_0000, TransactionMode::Read)));
+    }
+
+    #[test]
+    fn attached_transactions_are_visible_until_the_last_one_ends() {
+        let txs = AttachedMvTxs::new();
+        assert!(txs.read().is_none());
+
+        txs.update(|txs| {
+            txs.insert(2, (7, TransactionMode::Read));
+            txs.insert(3, (8, TransactionMode::Concurrent));
+        });
+        txs.update(|txs| {
+            txs.remove(&2);
+        });
+        assert_eq!(txs.get(2), None);
+        assert_eq!(txs.get(3), Some((8, TransactionMode::Concurrent)));
+
+        txs.update(|txs| txs.clear());
+        assert!(txs.read().is_none());
     }
 }
