@@ -41,6 +41,7 @@ mod sql_functions;
 mod statement;
 mod text;
 mod text_functions;
+mod type_catalog;
 mod typing;
 mod typing_hook;
 mod unnest;
