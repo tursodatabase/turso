@@ -9309,35 +9309,43 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             if entry.is_removed() {
                 continue;
             }
-            // End-stamp the live committed version, if any — collection then
-            // materializes the B-tree delete (begin <= durable_max => exists_in_db_file).
-            if let Some(rv) = versions.iter_mut().find(|rv| {
-                matches!(rv.begin(), Some(TxTimestampOrID::Timestamp(_))) && rv.end().is_none()
-            }) {
-                rv.set_end(Some(TxTimestampOrID::Timestamp(end_ts)));
-                return true;
-            }
-            // Already tombstoned / no live version: nothing to delete again.
-            if versions.iter().any(|rv| rv.end().is_some()) {
-                return false;
-            }
-            // B-tree-only row: btree-resident tombstone so collection materializes the delete.
-            let version_id = self.get_version_id();
-            let data = crate::alloc::try_arc_slice_from_slice_in(&[], self.alloc.clone())
-                .expect("empty tombstone row");
-            let _ = self.insert_version_raw(
-                &mut versions,
-                RowVersion {
-                    id: version_id,
-                    begin: PackedTs::pack(None),
-                    end: PackedTs::pack(Some(TxTimestampOrID::Timestamp(end_ts))),
-                    data: Some(data),
-                    btree_resident: true,
-                    materialized_at: WalPos::ORIGIN,
-                },
-            );
+            return self.seqcompact_stamp_delete_in_chain(&mut versions, end_ts);
+        }
+    }
+
+    fn seqcompact_stamp_delete_in_chain(
+        &self,
+        versions: &mut RowVersionChain<A>,
+        end_ts: u64,
+    ) -> bool {
+        // End-stamp the live committed version, if any — collection then
+        // materializes the B-tree delete (begin <= durable_max => exists_in_db_file).
+        if let Some(rv) = versions.iter_mut().find(|rv| {
+            matches!(rv.begin(), Some(TxTimestampOrID::Timestamp(_))) && rv.end().is_none()
+        }) {
+            rv.set_end(Some(TxTimestampOrID::Timestamp(end_ts)));
             return true;
         }
+        // Already tombstoned / no live version: nothing to delete again.
+        if versions.iter().any(|rv| rv.end().is_some()) {
+            return false;
+        }
+        // B-tree-only row: btree-resident tombstone so collection materializes the delete.
+        let version_id = self.get_version_id();
+        let data = crate::alloc::try_arc_slice_from_slice_in(&[], self.alloc.clone())
+            .expect("empty tombstone row");
+        let _ = self.insert_version_raw(
+            versions,
+            RowVersion {
+                id: version_id,
+                begin: PackedTs::pack(None),
+                end: PackedTs::pack(Some(TxTimestampOrID::Timestamp(end_ts))),
+                data: Some(data),
+                btree_resident: true,
+                materialized_at: WalPos::ORIGIN,
+            },
+        );
+        true
     }
 
     pub fn get_logical_log_file(&self) -> Arc<dyn File> {
