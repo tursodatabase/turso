@@ -306,8 +306,11 @@ impl AccessMethodSearch<'_, '_> {
         // so the forced index candidate always wins.
         let has_rowid_candidate = rhs_constraints.candidates.iter().any(|c| c.index.is_none());
         let mut has_valid_candidate = false;
-        let mut best_cost = if has_rowid_candidate {
-            estimate_cost_for_scan_or_seek(
+        // The candidates are compared by their cost plus their IN filter
+        // cost. A candidate keeps only its cost: the caller adds the work of
+        // all the WHERE terms that it leaves as filters, the IN terms too.
+        let (scan_cost, mut best_cost) = if has_rowid_candidate {
+            let scan_cost = estimate_cost_for_scan_or_seek(
                 None,
                 &[],
                 &[],
@@ -316,12 +319,20 @@ impl AccessMethodSearch<'_, '_> {
                 false,
                 params,
                 None,
-            )
+            );
+            let filter_cost = in_filter_cost(
+                &rhs_constraints.constraints,
+                &[],
+                lhs_mask,
+                input_cardinality * *table_rows.rows,
+                params,
+            );
+            (scan_cost, scan_cost + filter_cost)
         } else {
-            Cost(f64::MAX)
+            (Cost(f64::MAX), Cost(f64::MAX))
         };
         *best_choice = ChosenBtreeCandidate {
-            cost: best_cost,
+            cost: scan_cost,
             ..ChosenBtreeCandidate::table_scan(table_rows.rows)
         };
         // The residual selectivity of the best candidate. Only a tie of costs
@@ -501,6 +512,24 @@ impl AccessMethodSearch<'_, '_> {
                     Some(&analyze_ctx),
                 ),
             };
+            let rows_read = match index_info {
+                Some(index_info) if !usable_constraint_refs.is_empty() => estimate_rows_per_seek(
+                    index_info,
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    candidate_base_row_count,
+                    Some(&analyze_ctx),
+                ),
+                _ => *candidate_base_row_count,
+            };
+            let ranked_cost = cost
+                + in_filter_cost(
+                    &rhs_constraints.constraints,
+                    &usable_constraint_refs,
+                    lhs_mask,
+                    input_cardinality * rows_read,
+                    params,
+                );
 
             // Only apply the order bonus when this candidate satisfies order but
             // the current best does not. When both satisfy order, switching saves
@@ -511,8 +540,8 @@ impl AccessMethodSearch<'_, '_> {
                 Cost(0.0)
             };
             let adjusted_best = best_cost + effective_bonus;
-            let is_cheaper = cost < adjusted_best;
-            let costs_equal = (cost.0 - adjusted_best.0).abs() < 1e-9;
+            let is_cheaper = ranked_cost < adjusted_best;
+            let costs_equal = (ranked_cost.0 - adjusted_best.0).abs() < 1e-9;
             // The adjusted output only breaks a tie of costs. Most candidates cost
             // more than the best one, and they do not need it.
             if !is_cheaper && !costs_equal {
@@ -542,7 +571,7 @@ impl AccessMethodSearch<'_, '_> {
                     continue;
                 }
             };
-            best_cost = cost;
+            best_cost = ranked_cost;
             best_is_ordered = is_index_ordered;
             *best_choice = ChosenBtreeCandidate {
                 iter_dir,
@@ -1246,6 +1275,52 @@ pub(super) fn has_in_seek_constraint(constraints: &TableConstraints) -> bool {
         .constraints
         .iter()
         .any(|c| matches!(c.operator, ConstraintOperator::In { not: false, .. }))
+}
+
+/// The cost to test, on `rows_read` rows, the IN list terms that the seek key
+/// `usable_constraint_refs` does not use. The test of an IN list compares the
+/// value with each IN value in turn.
+///
+/// The candidate search compares candidates without the work of the terms
+/// that they leave as filters. An IN list is the term with the most work, and
+/// a candidate with the IN column in its seek key does no such work. Without
+/// this cost, a key without the IN column, or a table scan, looks cheaper than
+/// it is.
+fn in_filter_cost(
+    constraints: &[Constraint],
+    usable_constraint_refs: &[RangeConstraintRef],
+    lhs_mask: &TableMask,
+    rows_read: f64,
+    params: &CostModelParams,
+) -> Cost {
+    let key_terms = || {
+        usable_constraint_refs
+            .iter()
+            .filter_map(|cref| cref.eq.as_ref())
+            .map(|eq| constraints[eq.constraint_pos].where_clause_pos.0)
+    };
+    let mut filter_terms: SmallVec<[usize; 4]> = SmallVec::new();
+    let mut steps = 0.0;
+    for constraint in constraints {
+        let ConstraintOperator::In {
+            not: false,
+            estimated_values,
+            ..
+        } = constraint.operator
+        else {
+            continue;
+        };
+        let term = constraint.where_clause_pos.0;
+        if !lhs_mask.contains_all_set_bits_of(&constraint.lhs_mask)
+            || filter_terms.contains(&term)
+            || key_terms().any(|key_term| key_term == term)
+        {
+            continue;
+        }
+        filter_terms.push(term);
+        steps += estimated_values.max(1.0);
+    }
+    Cost(rows_read * steps * params.cpu_cost_per_where_step)
 }
 
 /// Add the cost of ready `WHERE` conditions.
