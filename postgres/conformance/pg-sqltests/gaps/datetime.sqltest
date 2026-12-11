@@ -344,19 +344,6 @@ test avg-timestamptz {
 @sqlstate 42883
 expect error {}
 
-@compat-gap "function:percentile_disc"
-test percentile-disc-timestamptz {
-    CREATE TABLE t (id int, ts timestamptz);
-    INSERT INTO t VALUES (1, '2026-01-01 10:00+02'), (2, '2026-01-01 09:00Z'), (3, NULL), (4, '2026-01-02Z');
-    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ts) FROM t;
-}
-expect {
-    2026-01-01 09:00:00+00
-}
-expect @tursopg {
-    820573200000000
-}
-
 test date-trunc-day {
     SELECT date_trunc('day', timestamptz '2026-08-19 13:45:56.789012+00');
 }

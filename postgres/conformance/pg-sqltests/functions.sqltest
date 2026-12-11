@@ -4045,3 +4045,21 @@ test to-char-null-timestamptz-row {
 expect {
     t
 }
+
+test ordered-set-aggregates-keep-the-type-of-an-array {
+    CREATE TABLE demo (a int[], t text[]);
+    INSERT INTO demo VALUES ('{1,2}', '{a,b}'), ('{3}', '{c}'), ('{1,2}', '{a,b}');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY a), mode() WITHIN GROUP (ORDER BY a), percentile_disc(1) WITHIN GROUP (ORDER BY t), mode() WITHIN GROUP (ORDER BY t) FROM demo;
+}
+expect {
+    {1,2}|{1,2}|{c}|{a,b}
+}
+
+test ordered-set-aggregates-keep-the-type-of-a-boolean {
+    CREATE TABLE demo (b boolean);
+    INSERT INTO demo VALUES (true), (true), (false);
+    SELECT mode() WITHIN GROUP (ORDER BY b), percentile_disc(1) WITHIN GROUP (ORDER BY b) FROM demo;
+}
+expect {
+    t|t
+}

@@ -61,7 +61,12 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
                 .chain(else_expr.as_deref()),
             typer,
         ),
-        ast::Expr::FunctionCall { name, args, .. } => function_type(name, args, typer),
+        ast::Expr::FunctionCall {
+            name,
+            args,
+            within_group,
+            ..
+        } => function_type(name, args, within_group, typer),
         ast::Expr::AggregateOfEnclosingQuery { call, .. } => typer.type_of(call),
         ast::Expr::SubqueryResult {
             subquery_id,
@@ -108,6 +113,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         } => function_type(
             &ast::Name::exact(String::from("regexp")),
             &[rhs.clone(), lhs.clone()],
+            &[],
             typer,
         ),
         // MATCH is only allowed as an FTS index query, which gives no value.
@@ -279,16 +285,27 @@ fn custom_operator_type(
     }
 }
 
-fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -> ExprType {
+fn function_type(
+    name: &ast::Name,
+    args: &[Box<ast::Expr>],
+    within_group: &[ast::SortedColumn],
+    typer: &ExprTyper,
+) -> ExprType {
     let ty = declared_function_type(name, args, typer);
     if !matches!(ty, ExprType::Builtin(BuiltinType::Any)) {
         return ty;
     }
-    pg_proc_type(name.as_str(), args, typer).unwrap_or(ty)
+    let arguments: Vec<&ast::Expr> = args
+        .iter()
+        .map(|arg| arg.as_ref())
+        .chain(within_group.iter().map(|sorted| sorted.expr.as_ref()))
+        .collect();
+    pg_proc_type(name.as_str(), &arguments, typer).unwrap_or(ty)
 }
 
 /// The type that the row of `pg_proc` for the call gives the result, when the
-/// type of every argument is known.
+/// type of every argument is known. The arguments of an ordered-set aggregate
+/// are its arguments and then the sorted expressions, as in `pg_proc`.
 ///
 /// FIXME(pg-numeric-wire): the engine's functions return an integer or a real
 /// where pg_proc says numeric, and the server describes numeric as float8.
@@ -297,18 +314,18 @@ fn function_type(name: &ast::Name, args: &[Box<ast::Expr>], typer: &ExprTyper) -
 /// functions. It is asked first, and this answers for every call that it
 /// leaves untyped. A rule of `declared_function_type` goes away when this
 /// gives the same type.
-fn pg_proc_type(name: &str, args: &[Box<ast::Expr>], typer: &ExprTyper) -> Option<ExprType> {
+fn pg_proc_type(name: &str, args: &[&ast::Expr], typer: &ExprTyper) -> Option<ExprType> {
     let types = args
         .iter()
         .map(|arg| pg_proc_argument_type(arg, typer))
         .collect::<Option<Vec<_>>>()?;
-    let CallResult::Type(result) =
-        resolve_call_result(&PgCatalog, &name.to_ascii_lowercase(), &types)?
-    else {
-        return None;
-    };
-    let row = turso_pg_catalog::PgType::by_oid(u32::try_from(result).ok()?)?;
-    typer.registered_type(row.typname)
+    match resolve_call_result(&PgCatalog, &name.to_ascii_lowercase(), &types)? {
+        CallResult::Argument(index) => Some(argument_without_domain(args[index], typer)),
+        CallResult::Type(result) => {
+            let row = turso_pg_catalog::PgType::by_oid(u32::try_from(result).ok()?)?;
+            typer.registered_type(row.typname)
+        }
+    }
 }
 
 /// The type of `arg`, as its base type when it is a domain: PostgreSQL
