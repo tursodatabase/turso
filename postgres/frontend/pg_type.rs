@@ -90,6 +90,7 @@ fn is_c_space(byte: u8) -> bool {
 }
 
 use crate::error::sqlstate_error;
+use crate::type_catalog::TypeCatalog;
 use std::sync::Arc;
 use turso_core::schema::SchemaBuilder;
 use turso_core::types::{Order, TextInput, Type};
@@ -474,7 +475,7 @@ pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<Nam
 /// function that reads the modifiers written after the name of the type, such
 /// as the 10 of `varchar(10)`. None for a type that takes no modifier.
 pub(crate) fn type_modifier_input(oid: i64) -> Option<&'static str> {
-    let row = turso_pg_catalog::PgType::by_oid(u32::try_from(oid).ok()?)?;
+    let row = TypeCatalog::by_oid(u32::try_from(oid).ok()?)?;
     turso_pg_catalog::PgProc::by_oid(row.typmodin).map(|function| function.proname)
 }
 
@@ -505,9 +506,7 @@ pub(crate) fn takes_no_type_modifier(name: &str) -> bool {
 
 /// Whether PostgreSQL 18 has a type named `typname` in the schema `namespace`.
 pub(crate) fn pg_catalog_has_type(namespace: turso_pg_catalog::Oid, typname: &str) -> bool {
-    turso_pg_catalog::PG_TYPE
-        .iter()
-        .any(|row| row.typnamespace == namespace && row.typname == typname)
+    TypeCatalog::by_name(namespace, typname).is_some()
 }
 
 fn lookup_type(conn: &Arc<Connection>, written: &WrittenTypeName) -> Option<(NamedTypeKind, u32)> {
