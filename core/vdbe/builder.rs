@@ -540,7 +540,7 @@ impl ProgramBuilderFlags {
     /// DROP TABLE runs when foreign keys are on, like SQLite's
     /// `Parse.disableTriggers`. Trigger and foreign key action programs have
     /// their own builders, so their statements do not see the flag.
-    pub const fn deletes_rows_of_dropped_table(self) -> bool {
+    pub(crate) const fn deletes_rows_of_dropped_table(self) -> bool {
         self.get(Self::DELETES_ROWS_OF_DROPPED_TABLE)
     }
     #[inline]
