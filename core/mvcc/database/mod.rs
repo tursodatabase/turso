@@ -2810,6 +2810,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             log_id
         };
 
+        // Only DDL makes the log leave out a version that this transaction
+        // began and did not end.
+        let logs_every_insert = btree_ids_created_and_dropped_in_tx.is_empty()
+            && btree_ids_removed_from_schema_by_tx.is_empty();
+
         // The closure clears and reuses this buffer for each write-set entry, so that a
         // large transaction does not allocate one vector for each entry.
         let mut entry_versions: Vec<RowVersion> = Vec::new();
@@ -2878,6 +2883,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
 
             entry_versions.clear();
             let row_versions = row_versions.read();
+
+            let log_id = canonical_log_id(id);
+
+            // The log does not hold the begin of a version, so a row whose only
+            // version this transaction inserted is logged as it is.
+            if let [row_version] = row_versions.as_slice() {
+                if logs_every_insert && is_our_begin(row_version) && row_version.end().is_none() {
+                    return mvcc_store.storage.serialize_row_version(
+                        log_record,
+                        &log_id,
+                        row_version,
+                        None,
+                    );
+                }
+            }
 
             // A tombstone over a row that was already in the B-tree before this
             // tx (begin=None, end=tx_id, btree_resident=true) is the canonical
@@ -2999,7 +3019,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 }
                 entry_versions.push(committed_version);
             }
-            let log_id = canonical_log_id(id);
             for committed_version in &entry_versions {
                 #[cfg(feature = "conn_raw_api")]
                 let portable_extension = portable_delete_op_extension_for_row_version(
