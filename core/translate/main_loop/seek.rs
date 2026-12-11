@@ -435,14 +435,21 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             }
         }
 
+        // To skip IN values, a seek that misses must stop on the row after
+        // the key, so it is not an `=` seek. When no row comes after the key,
+        // no value that is left can match.
+        let (seek_end, eq_only_allowed) = match &self.in_values_skip {
+            Some(skip) => (skip.values_end, false),
+            None => (self.loop_end, true),
+        };
         match self.seek_def.start.op {
             SeekOp::GE { eq_only } => self.program.emit_insn(Insn::SeekGE {
                 is_index: self.is_index,
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
-                eq_only,
+                target_pc: seek_end,
+                eq_only: eq_only && eq_only_allowed,
                 null_matching_mask,
             }),
             SeekOp::GT => self.program.emit_insn(Insn::SeekGT {
@@ -457,8 +464,8 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
-                eq_only,
+                target_pc: seek_end,
+                eq_only: eq_only && eq_only_allowed,
                 null_matching_mask,
             }),
             SeekOp::LT => self.program.emit_insn(Insn::SeekLT {
