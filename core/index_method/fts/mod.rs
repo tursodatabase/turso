@@ -600,12 +600,27 @@ impl SearcherCache {
     }
 }
 
+/// The fields of the documents of one FTS index.
+struct FtsFields {
+    /// The user-visible index name, for error messages.
+    index_name: String,
+    /// The Tantivy field of each indexed column.
+    indexed: Vec<(IndexColumn, Field)>,
+    /// The fields that the query parser searches.
+    default: Vec<Field>,
+    /// The boost of each field that has a weight in the WITH clause.
+    boosts: Vec<(Field, f32)>,
+}
+
 /// Attachment-level shared state.
 struct FtsShared {
     /// The schema objects of the index. They are here, and not in each cursor,
     /// because each query opens a cursor and the names in the objects do not
     /// change.
     store: FtsStore,
+    /// The fields of the documents of the index. They are here for the same
+    /// reason as `store`.
+    fields: FtsFields,
     segment_bytes: Mutex<SegmentByteCache>,
     searchers: Mutex<SearcherCache>,
     /// The one cursor currently allowed to flush this index per connection.
@@ -630,9 +645,10 @@ impl std::fmt::Debug for FtsShared {
 }
 
 impl FtsShared {
-    fn new(index_name: &str) -> Self {
+    fn new(fields: FtsFields) -> Self {
         Self {
-            store: FtsStore::new(index_name),
+            store: FtsStore::new(&fields.index_name),
+            fields,
             segment_bytes: Mutex::default(),
             searchers: Mutex::default(),
             writer_slot: Mutex::default(),
@@ -677,12 +693,8 @@ pub struct FtsIndexAttachment {
     /// Tantivy fields for the document identity
     identity_hi_field: Field,
     identity_lo_field: Field,
-    /// Schema fields for each indexed column
-    indexed_fields: Vec<(IndexColumn, Field)>,
     /// Parsed query patterns for FTS queries
     patterns: Vec<Select>,
-    /// Weights for each field in FTS scoring, from the WITH clause.
-    field_weights: HashMap<String, f32>,
     /// (min_gram, max_gram) for the ngram tokenizer, from the WITH clause
     /// `min_gram`/`max_gram` keys. [DEFAULT_NGRAM_WINDOW] unless configured.
     ngram_window: (usize, usize),
@@ -911,7 +923,17 @@ impl FtsIndexAttachment {
         }
 
         let schema = schema_builder.build();
-        let shared = Arc::new(FtsShared::new(&cfg.index_name));
+        let default = indexed_fields.iter().map(|(_, f)| *f).collect();
+        let boosts = indexed_fields
+            .iter()
+            .filter_map(|(col, field)| field_weights.get(&col.name).map(|&boost| (*field, boost)))
+            .collect();
+        let shared = Arc::new(FtsShared::new(FtsFields {
+            index_name: cfg.index_name.clone(),
+            indexed: indexed_fields,
+            default,
+            boosts,
+        }));
 
         Ok(Self {
             cfg,
@@ -919,9 +941,7 @@ impl FtsIndexAttachment {
             rowid_field,
             identity_hi_field,
             identity_lo_field,
-            indexed_fields,
             patterns,
-            field_weights,
             ngram_window,
             shared,
         })
@@ -1252,13 +1272,6 @@ pub struct FtsCursor {
     identity_lo_field: Field,
     /// (min_gram, max_gram) window for the ngram tokenizer
     ngram_window: (usize, usize),
-    indexed_fields: Vec<(IndexColumn, Field)>,
-    /// The user-visible index name, for error messages.
-    index_name: String,
-    /// Pre-computed default fields for QueryParser (avoids rebuilding Vec per query)
-    default_fields: Vec<Field>,
-    /// Pre-computed (Field, boost) pairs for QueryParser (avoids re-iterating per query)
-    field_boosts: Vec<(Field, f32)>,
     shared: Arc<FtsShared>,
     /// This cursor's identity in [`FtsWriterSlot`] claims.
     cursor_instance_id: u64,
@@ -1327,17 +1340,6 @@ pub struct FtsCursor {
 impl FtsCursor {
     /// Creates a new FTS cursor with the given configuration.
     fn new(attachment: &FtsIndexAttachment) -> Self {
-        let indexed_fields = attachment.indexed_fields.clone();
-        let default_fields: Vec<Field> = indexed_fields.iter().map(|(_, f)| *f).collect();
-        let field_boosts: Vec<(Field, f32)> = indexed_fields
-            .iter()
-            .filter_map(|(col, field)| {
-                attachment
-                    .field_weights
-                    .get(&col.name)
-                    .map(|&boost| (*field, boost))
-            })
-            .collect();
         Self {
             allocator: DynAllocator::default(),
             schema: attachment.schema.clone(),
@@ -1345,10 +1347,6 @@ impl FtsCursor {
             identity_hi_field: attachment.identity_hi_field,
             identity_lo_field: attachment.identity_lo_field,
             ngram_window: attachment.ngram_window,
-            indexed_fields,
-            index_name: attachment.cfg.index_name.clone(),
-            default_fields,
-            field_boosts,
             shared: Arc::clone(&attachment.shared),
             cursor_instance_id: NEXT_FTS_CURSOR_INSTANCE.fetch_add(1, Ordering::Relaxed),
             connection: None,
@@ -1491,8 +1489,9 @@ impl FtsCursor {
     }
 
     fn build_query_parser(&self, index: &Index) -> Arc<tantivy::query::QueryParser> {
-        let mut parser = tantivy::query::QueryParser::for_index(index, self.default_fields.clone());
-        for &(field, boost) in &self.field_boosts {
+        let mut parser =
+            tantivy::query::QueryParser::for_index(index, self.shared.fields.default.clone());
+        for &(field, boost) in &self.shared.fields.boosts {
             parser.set_field_boost(field, boost);
         }
         Arc::new(parser)
@@ -1726,7 +1725,7 @@ impl FtsCursor {
                                 "FTS index {name} has a backing store with no control row \
                                  and cannot be written; rebuild it with `DROP INDEX {name}` \
                                  followed by `CREATE INDEX ... USING fts`",
-                                name = self.index_name
+                                name = self.shared.fields.index_name
                             ))
                             .into());
                         }
@@ -1758,7 +1757,7 @@ impl FtsCursor {
                         "FTS index {name} was created by an older version of Turso \
                          and its storage format is no longer supported; rebuild it \
                          with `DROP INDEX {name}` followed by `CREATE INDEX ... USING fts`",
-                        name = self.index_name
+                        name = self.shared.fields.index_name
                     ))
                     .into());
                 }
@@ -2085,7 +2084,7 @@ impl FtsCursor {
              {format_version}, this version reads format {FTS_STORAGE_FORMAT_VERSION}) \
              and its storage format is not supported; rebuild it with \
              `DROP INDEX {name}` followed by `CREATE INDEX ... USING fts`",
-            name = self.index_name
+            name = self.shared.fields.index_name
         ))
     }
 
@@ -3209,7 +3208,13 @@ impl IndexMethodCursor for FtsCursor {
         let mut doc = TantivyDocument::default();
         doc.add_i64(self.rowid_field, rowid);
 
-        for ((col, field), reg) in self.indexed_fields.iter().zip(&values[..values.len() - 1]) {
+        for ((col, field), reg) in self
+            .shared
+            .fields
+            .indexed
+            .iter()
+            .zip(&values[..values.len() - 1])
+        {
             if matches!(
                 self.schema.get_field_entry(*field).field_type(),
                 FieldType::JsonObject(_)
@@ -3381,13 +3386,13 @@ impl IndexMethodCursor for FtsCursor {
                 field
                     .parse::<usize>()
                     .ok()
-                    .and_then(|i| self.default_fields.get(i).copied())
+                    .and_then(|i| self.shared.fields.default.get(i).copied())
                     .ok_or_else(|| {
                         LimboError::InternalError("FTS query_start: invalid field".into())
                     })
             })
             .collect::<Result<Vec<_>>>()?;
-        let parser = if selected_fields.len() == self.default_fields.len() {
+        let parser = if selected_fields.len() == self.shared.fields.default.len() {
             Arc::clone(
                 self.cached_parser
                     .as_ref()
@@ -3398,7 +3403,7 @@ impl IndexMethodCursor for FtsCursor {
                 self.index.as_ref().expect("index built with the searcher"),
                 selected_fields,
             );
-            for &(field, boost) in &self.field_boosts {
+            for &(field, boost) in &self.shared.fields.boosts {
                 parser.set_field_boost(field, boost);
             }
             Arc::new(parser)
