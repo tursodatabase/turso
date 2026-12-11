@@ -1134,7 +1134,10 @@ enum FtsState {
         pos: usize,
         /// file_ord -> (chunk_no -> bytes) for the segment at `queue[pos]`.
         chunks: HashMap<u32, HashMap<i64, Vec<u8>>>,
-        seeked: bool,
+        /// The chunk prefix of the segment at `queue[pos]`, which each chunk
+        /// row of the segment starts with. The seek to the first chunk row
+        /// sets it, so `None` means that this seek did not finish.
+        prefix: Option<String>,
         advance_pending: bool,
     },
     /// Assembling the Tantivy view over the loaded segment set.
@@ -1892,7 +1895,7 @@ impl FtsCursor {
                     queue,
                     pos,
                     chunks,
-                    seeked,
+                    prefix,
                     advance_pending,
                 } => {
                     let Some(descriptor_idx) = queue.get(*pos).copied() else {
@@ -1900,17 +1903,17 @@ impl FtsCursor {
                         continue;
                     };
                     let segment_id = self.scan_descriptors[descriptor_idx].segment_id;
-                    let prefix = segment_chunk_prefix(&segment_id);
                     let cursor = self.fts_dir_cursor.as_mut().ok_or_else(|| {
                         LimboError::InternalError("cursor not initialized".into())
                     })?;
-                    if !*seeked {
-                        let seek_key = seek_key_for_path(&prefix)?;
+                    if prefix.is_none() {
+                        let segment_prefix = segment_chunk_prefix(&segment_id);
+                        let seek_key = seek_key_for_path(&segment_prefix)?;
                         let seek_result = return_if_io!(cursor.seek(
                             SeekKey::IndexKey(seek_key.as_record_ref()),
                             SeekOp::GE { eq_only: false },
                         ));
-                        *seeked = true;
+                        *prefix = Some(segment_prefix);
                         if matches!(seek_result, SeekResult::TryAdvance) {
                             *advance_pending = true;
                         }
@@ -1925,7 +1928,10 @@ impl FtsCursor {
                             LimboError::Corrupt("FTS cursor has no record payload".into())
                         })?;
                         let (path, chunk_no, bytes) = row_fields(record)?;
-                        match path.strip_prefix(prefix.as_str()) {
+                        let segment_prefix = prefix
+                            .as_deref()
+                            .expect("the seek to the first chunk row sets the prefix");
+                        match path.strip_prefix(segment_prefix) {
                             Some(file_ord) => {
                                 let file_ord: u32 = file_ord.parse().map_err(|_| {
                                     LimboError::Corrupt(format!(
@@ -1974,7 +1980,7 @@ impl FtsCursor {
                         );
                         self.scan_data.insert(descriptor.segment_id, data);
                         *pos += 1;
-                        *seeked = false;
+                        *prefix = None;
                         *advance_pending = false;
                     }
                 }
@@ -2053,7 +2059,7 @@ impl FtsCursor {
             queue,
             pos: 0,
             chunks: HashMap::default(),
-            seeked: false,
+            prefix: None,
             advance_pending: false,
         }
     }
