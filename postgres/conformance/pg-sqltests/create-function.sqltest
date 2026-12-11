@@ -3634,7 +3634,6 @@ expect {
 
 # The role postgres owns the function. A member of postgres has the
 # privileges of postgres, so it can drop the function.
-@compat-gap "syntax:drop-function"
 test drop-function-by-a-member-of-the-role-that-owns-it {
     CREATE FUNCTION bf() RETURNS int LANGUAGE sql AS 'SELECT 1';
     CREATE ROLE cf_owner_member;
@@ -3645,10 +3644,6 @@ test drop-function-by-a-member-of-the-role-that-owns-it {
 }
 expect {
     0
-}
-@sqlstate 42501
-expect @tursopg error {
-    must be owner of function bf
 }
 
 test drop-function-with-a-list-by-a-role-that-owns-none-of-them-errors {
@@ -3677,7 +3672,7 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    REVOKE on objects other than tables and sequences is not supported
+    REVOKE on objects other than tables, sequences and schemas is not supported
 }
 
 @compat-gap "syntax:grant"
@@ -3694,7 +3689,7 @@ expect error {
 }
 @sqlstate 0A000
 expect @tursopg error {
-    REVOKE on objects other than tables and sequences is not supported
+    REVOKE on objects other than tables, sequences and schemas is not supported
 }
 
 @compat-gap "function:has_function_privilege"
@@ -5972,7 +5967,7 @@ expect @tursopg error {
 }
 
 # PostgreSQL looks for the function in the schema first, which needs the
-# USAGE privilege on the schema. tursopg looks at the owner first.
+# USAGE privilege on the schema.
 test drop-function-of-a-schema-without-the-usage-privilege-errors {
     CREATE SCHEMA app;
     CREATE FUNCTION app.g0() RETURNS int LANGUAGE sql AS 'SELECT 0';
@@ -5983,10 +5978,6 @@ test drop-function-of-a-schema-without-the-usage-privilege-errors {
 @sqlstate 42501
 expect error {
     permission denied for schema app
-}
-@sqlstate 42501
-expect @tursopg error {
-    must be owner of function g0
 }
 
 # A function that does not exist stops the statement before the owner of

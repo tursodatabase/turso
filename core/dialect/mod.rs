@@ -64,6 +64,10 @@ pub struct FunctionScope<'a> {
     /// The namespaces that a function name without a qualifier is looked up
     /// in, in order.
     pub search_order: &'a [NamespaceRef],
+    /// The role that needs USAGE on the namespace that qualifies the name,
+    /// or None when the call needs no privilege: a definition that is stored
+    /// makes the call, or the role is a superuser.
+    pub usage_role: Option<RoleId>,
 }
 
 /// A function that a user defined with an SQL expression, as a dialect
@@ -546,6 +550,17 @@ pub trait Dialect: Send + Sync + 'static {
         schema: &Schema,
         namespace: NamespaceId,
         name: &str,
+        role: RoleId,
+        privilege: Privilege,
+    ) -> bool;
+
+    /// Whether `role` has `privilege`, USAGE or CREATE, on `namespace` of the
+    /// main database, from the privileges the dialect stores. A dialect
+    /// without privileges on namespaces gives every role both.
+    fn role_has_namespace_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
         role: RoleId,
         privilege: Privilege,
     ) -> bool;

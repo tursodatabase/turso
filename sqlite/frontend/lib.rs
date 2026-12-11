@@ -36,6 +36,17 @@ impl Dialect for SqliteDialect {
         false
     }
 
+    fn role_has_namespace_privilege(
+        &self,
+        _schema: &Schema,
+        _namespace: NamespaceId,
+        _role: RoleId,
+        _privilege: ast::Privilege,
+    ) -> bool {
+        // SQLite has no namespaces that a role could be kept out of.
+        true
+    }
+
     fn trigger_assign_function(&self) -> Option<&'static str> {
         None
     }

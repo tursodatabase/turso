@@ -626,6 +626,14 @@ pub enum AccessStatement<'a> {
         privileges: &'a [Privilege],
         grantees: &'a [Grantee],
     },
+    /// `GRANT privileges ON SCHEMA schemas TO grantees`, or `REVOKE` when
+    /// `revoke` is set. The schemas are namespaces of the main database.
+    GrantSchemas {
+        revoke: bool,
+        schemas: &'a [NamespaceId],
+        privileges: &'a [Privilege],
+        grantees: &'a [Grantee],
+    },
     /// `ALTER TABLE ... ENABLE ROW LEVEL SECURITY`, or `DISABLE` when
     /// `enabled` is false.
     SetRowSecurity {
@@ -682,6 +690,9 @@ impl AccessStatement<'_> {
             } => "ALTER SEQUENCE ... OWNED BY is not supported".to_string(),
             Self::Grant { revoke, .. } => {
                 format!("{} is not supported", grant_or_revoke(*revoke))
+            }
+            Self::GrantSchemas { revoke, .. } => {
+                format!("{} on schemas is not supported", grant_or_revoke(*revoke))
             }
             Self::SetRowSecurity { .. } | Self::CreatePolicy { .. } | Self::DropPolicy { .. } => {
                 "row-level security is not supported".to_string()

@@ -256,6 +256,19 @@ fn new_resolver<'a>(
         row_security_role,
         origin,
     );
+    // As in PostgreSQL, a role that is not a superuser looks names up only
+    // in the namespaces it has USAGE on. The engine's statements look names
+    // up in every namespace.
+    if matches!(origin, crate::statement::StatementOrigin::Root)
+        && !resolver
+            .catalog
+            .dialect
+            .role_is_superuser(schema, connection.current_role())
+    {
+        resolver
+            .catalog
+            .limit_to_usable_namespaces(connection.current_role());
+    }
     resolver.automatic_index = connection.automatic_index();
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
     #[cfg(feature = "simulator")]

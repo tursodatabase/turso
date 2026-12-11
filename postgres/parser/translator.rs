@@ -10472,10 +10472,10 @@ pub fn is_drop_matview(parse_result: &ParseResult) -> bool {
     )
 }
 
-/// A GRANT or REVOKE statement on tables or sequences. The frontend checks
-/// that its relations and roles exist, expands `ALL TABLES IN SCHEMA` and
-/// `ALL SEQUENCES IN SCHEMA`, and hands the engine a statement that changes
-/// the privileges stored with each relation.
+/// A GRANT or REVOKE statement on tables, sequences or schemas. The
+/// frontend checks that its objects and roles exist, expands `ALL TABLES IN
+/// SCHEMA` and `ALL SEQUENCES IN SCHEMA`, and hands the engine a statement
+/// that changes the privileges stored with each relation or schema.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PgGrantStmt {
     /// `REVOKE ... FROM roles` rather than `GRANT ... TO roles`.
@@ -10496,6 +10496,8 @@ pub enum PgGrantTables {
     Named(Vec<ast::QualifiedName>),
     /// `ON ALL TABLES IN SCHEMA s, ...`: the schemas.
     AllInSchemas(Vec<String>),
+    /// `ON SCHEMA s, ...`: the schemas themselves.
+    Schemas(Vec<String>),
 }
 
 /// A role that a GRANT gives privileges to or a REVOKE takes them from.
@@ -10523,10 +10525,10 @@ impl PgGrantee {
     }
 }
 
-/// Extracts a GRANT or REVOKE statement on tables or sequences. Only
-/// privileges on whole relations are stored, so column privileges, other
-/// objects, grant options and `GRANTED BY` are rejected rather than reported
-/// as done. `RESTRICT` and `CASCADE` are accepted: without grant options no
+/// Extracts a GRANT or REVOKE statement on tables, sequences or schemas.
+/// Only privileges on whole relations and on schemas are stored, so column
+/// privileges, other objects, grant options and `GRANTED BY` are rejected
+/// rather than reported as done. `RESTRICT` and `CASCADE` are accepted: without grant options no
 /// privilege depends on another, so both revoke the same.
 pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStmt>, ParseError> {
     use pg_query::protobuf::node::Node;
@@ -10538,13 +10540,14 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
         return Ok(None);
     };
     let statement = if grant.is_grant { "GRANT" } else { "REVOKE" };
+    let on_schemas = grant.objtype == ObjectType::ObjectSchema as i32;
     let on_sequences = if grant.objtype == ObjectType::ObjectSequence as i32 {
         true
-    } else if grant.objtype == ObjectType::ObjectTable as i32 {
+    } else if grant.objtype == ObjectType::ObjectTable as i32 || on_schemas {
         false
     } else {
         return Err(ParseError::not_supported(format!(
-            "{statement} on objects other than tables and sequences"
+            "{statement} on objects other than tables, sequences and schemas"
         )));
     };
     // pg_query gives `ALL [PRIVILEGES]` as no privileges.
@@ -10560,6 +10563,15 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
                         "{statement}: unexpected privilege node"
                     )));
                 };
+                if on_schemas {
+                    if !privilege.cols.is_empty() {
+                        return Err(ParseError::sqlstate(
+                            SQLSTATE_INVALID_GRANT_OPERATION,
+                            "column privileges are only valid for relations",
+                        ));
+                    }
+                    return schema_privilege(&privilege.priv_name);
+                }
                 if !privilege.cols.is_empty() {
                     return Err(ParseError::not_supported(format!(
                         "{statement} of column privileges"
@@ -10582,6 +10594,18 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
         )));
     }
     let tables = match GrantTargetType::try_from(grant.targtype) {
+        Ok(GrantTargetType::AclTargetObject) if on_schemas => PgGrantTables::Schemas(
+            grant
+                .objects
+                .iter()
+                .map(|object| match &object.node {
+                    Some(Node::String(schema)) => Ok(schema.sval.clone()),
+                    _ => Err(ParseError::internal_error(format!(
+                        "{statement}: unexpected schema node"
+                    ))),
+                })
+                .collect::<Result<_, _>>()?,
+        ),
         Ok(GrantTargetType::AclTargetObject) => PgGrantTables::Named(
             grant
                 .objects
@@ -10610,7 +10634,7 @@ pub fn try_extract_grant(parse_result: &ParseResult) -> Result<Option<PgGrantStm
         ),
         _ => {
             return Err(ParseError::not_supported(format!(
-                "{statement} on objects other than tables and sequences"
+                "{statement} on objects other than tables, sequences and schemas"
             )))
         }
     };
@@ -10672,6 +10696,26 @@ fn relation_privilege(name: &str, on_sequences: bool) -> Result<ast::Privilege, 
             ),
         )
     })
+}
+
+/// The privilege on schemas that `name` names, which pg_query gives in
+/// lower case. A schema has USAGE and CREATE only, and PostgreSQL names
+/// TEMPORARY `TEMP` in the error.
+fn schema_privilege(name: &str) -> Result<ast::Privilege, ParseError> {
+    match name {
+        "usage" => Ok(ast::Privilege::Usage),
+        "create" => Ok(ast::Privilege::Create),
+        _ => Err(ParseError::sqlstate(
+            SQLSTATE_INVALID_GRANT_OPERATION,
+            format!(
+                "invalid privilege type {} for schema",
+                match name {
+                    "temporary" | "temp" => "TEMP".to_string(),
+                    other => other.to_uppercase(),
+                }
+            ),
+        )),
+    }
 }
 
 /// Whether one of `args` calls an aggregate or window function that is not
@@ -17226,6 +17270,32 @@ mod tests {
     }
 
     #[test]
+    fn grant_on_schemas_names_its_privileges_and_schemas() {
+        let grant = |sql: &str| try_extract_grant(&crate::parse(sql).unwrap()).unwrap();
+
+        assert_eq!(
+            grant("GRANT USAGE, CREATE ON SCHEMA auth, \"App\" TO PUBLIC, alice"),
+            Some(PgGrantStmt {
+                revoke: false,
+                privileges: vec![ast::Privilege::Usage, ast::Privilege::Create],
+                on_sequences: false,
+                tables: PgGrantTables::Schemas(vec!["auth".to_string(), "App".to_string()]),
+                roles: vec![PgGrantee::Public, PgGrantee::Role("alice".to_string())],
+            })
+        );
+        assert_eq!(
+            grant("REVOKE ALL PRIVILEGES ON SCHEMA auth FROM alice CASCADE"),
+            Some(PgGrantStmt {
+                revoke: true,
+                privileges: vec![ast::Privilege::All],
+                on_sequences: false,
+                tables: PgGrantTables::Schemas(vec!["auth".to_string()]),
+                roles: vec![PgGrantee::Role("alice".to_string())],
+            })
+        );
+    }
+
+    #[test]
     fn grant_select_names_catalog_tables_as_other_statements_do() {
         let grant = |sql: &str| try_extract_grant(&crate::parse(sql).unwrap()).unwrap();
         let names = |sql: &str| match grant(sql).unwrap().tables {
@@ -17233,7 +17303,9 @@ mod tests {
                 .into_iter()
                 .map(|table| table.to_string())
                 .collect::<Vec<_>>(),
-            PgGrantTables::AllInSchemas(_) => unreachable!("tables are named"),
+            PgGrantTables::AllInSchemas(_) | PgGrantTables::Schemas(_) => {
+                unreachable!("tables are named")
+            }
         };
 
         assert_eq!(
@@ -17264,8 +17336,24 @@ mod tests {
                 "invalid privilege type INSERT for sequence",
             ),
             (
-                "GRANT USAGE ON SCHEMA public TO alice",
-                "GRANT on objects other than tables and sequences is not supported",
+                "GRANT EXECUTE ON FUNCTION f() TO alice",
+                "GRANT on objects other than tables, sequences and schemas is not supported",
+            ),
+            (
+                "GRANT SELECT ON SCHEMA public TO alice",
+                "invalid privilege type SELECT for schema",
+            ),
+            (
+                "GRANT TEMPORARY ON SCHEMA public TO alice",
+                "invalid privilege type TEMP for schema",
+            ),
+            (
+                "GRANT USAGE (a) ON SCHEMA public TO alice",
+                "column privileges are only valid for relations",
+            ),
+            (
+                "GRANT USAGE ON SCHEMA public TO alice WITH GRANT OPTION",
+                "GRANT ... WITH GRANT OPTION is not supported",
             ),
             (
                 "GRANT SELECT ON t TO alice WITH GRANT OPTION",
@@ -17292,8 +17380,12 @@ mod tests {
                 "REVOKE of column privileges is not supported",
             ),
             (
-                "REVOKE USAGE ON SCHEMA public FROM alice",
-                "REVOKE on objects other than tables and sequences is not supported",
+                "REVOKE EXECUTE ON FUNCTION f() FROM alice",
+                "REVOKE on objects other than tables, sequences and schemas is not supported",
+            ),
+            (
+                "REVOKE GRANT OPTION FOR USAGE ON SCHEMA public FROM alice",
+                "REVOKE GRANT OPTION FOR is not supported",
             ),
             (
                 "REVOKE INSERT ON SEQUENCE s FROM alice",
