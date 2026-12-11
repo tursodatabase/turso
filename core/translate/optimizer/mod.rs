@@ -3844,76 +3844,84 @@ fn apply_table_access_plan(
         table.unmatched_right_rows_plan = unmatched_right_rows_plans.next().flatten().map(Box::new);
     }
 
-    let mut probe_pos_by_table: Vec<Option<usize>> =
-        vec![None; table_references.joined_tables().len()];
-    let mut hash_build_by_probe: Vec<Option<usize>> =
-        vec![None; table_references.joined_tables().len()];
-    for (pos, member) in best_join_order.iter().enumerate() {
-        let table = &table_references.joined_tables()[member.original_idx];
-        if let Operation::HashJoin(hash_join_op) = &table.op {
-            probe_pos_by_table[member.original_idx] = Some(pos);
-            hash_build_by_probe[member.original_idx] = Some(hash_join_op.build_table_idx);
-        }
-    }
-    let selected_build_searches: Vec<bool> = table_references
+    // Only a plan with a hash join needs the positions of its probe and build
+    // tables. Most plans have none, and do not allocate the lists.
+    let has_hash_join = table_references
         .joined_tables()
         .iter()
-        .map(|table| matches!(table.op, Operation::Search(_)))
-        .collect();
+        .any(|table| matches!(table.op, Operation::HashJoin(_)));
+    if has_hash_join {
+        let mut probe_pos_by_table: Vec<Option<usize>> =
+            vec![None; table_references.joined_tables().len()];
+        let mut hash_build_by_probe: Vec<Option<usize>> =
+            vec![None; table_references.joined_tables().len()];
+        for (pos, member) in best_join_order.iter().enumerate() {
+            let table = &table_references.joined_tables()[member.original_idx];
+            if let Operation::HashJoin(hash_join_op) = &table.op {
+                probe_pos_by_table[member.original_idx] = Some(pos);
+                hash_build_by_probe[member.original_idx] = Some(hash_join_op.build_table_idx);
+            }
+        }
+        let selected_build_searches: Vec<bool> = table_references
+            .joined_tables()
+            .iter()
+            .map(|table| matches!(table.op, Operation::Search(_)))
+            .collect();
 
-    // If hash-join build constraints are still evaluated later (not consumed),
-    // avoid materializing the build input to reduce redundant scans.
-    for table in table_references.joined_tables_mut().iter_mut() {
-        let Operation::HashJoin(hash_join_op) = &mut table.op else {
-            continue;
-        };
-        if !hash_join_op.materialize_build_input {
-            continue;
-        }
-        let Some(probe_pos) = best_join_order
-            .iter()
-            .position(|member| member.original_idx == hash_join_op.probe_table_idx)
-        else {
-            continue;
-        };
-        let build_table_was_prior_probe = probe_pos_by_table
-            .get(hash_join_op.build_table_idx)
-            .copied()
-            .flatten()
-            .is_some_and(|pos| pos < probe_pos);
-        if build_table_was_prior_probe {
-            continue;
-        }
-        let mut prior_mask: TableMask = best_join_order[..probe_pos]
-            .iter()
-            .map(|member| member.original_idx)
-            .try_collect()?;
-        // A hash build table is read through its probe table. Include it when
-        // checking which earlier tables can filter this build input.
-        for member in &best_join_order[..probe_pos] {
-            if let Some(build_table_idx) = hash_build_by_probe[member.original_idx] {
-                prior_mask.set(build_table_idx)?;
-            }
-        }
-        let join_key_indices: BitSet = hash_join_op
-            .join_keys
-            .iter()
-            .map(|key| key.where_clause_idx)
-            .try_collect()?;
-        let build_constraints = &constraints_per_table[hash_join_op.build_table_idx];
-        let mut has_prior_constraints = false;
-        for constraint in build_constraints.constraints.iter() {
-            if !constraint.lhs_mask.intersects(&prior_mask) {
+        // If hash-join build constraints are still evaluated later (not consumed),
+        // avoid materializing the build input to reduce redundant scans.
+        for table in table_references.joined_tables_mut().iter_mut() {
+            let Operation::HashJoin(hash_join_op) = &mut table.op else {
+                continue;
+            };
+            if !hash_join_op.materialize_build_input {
                 continue;
             }
-            if join_key_indices.get(constraint.where_clause_pos.0) {
+            let Some(probe_pos) = best_join_order
+                .iter()
+                .position(|member| member.original_idx == hash_join_op.probe_table_idx)
+            else {
+                continue;
+            };
+            let build_table_was_prior_probe = probe_pos_by_table
+                .get(hash_join_op.build_table_idx)
+                .copied()
+                .flatten()
+                .is_some_and(|pos| pos < probe_pos);
+            if build_table_was_prior_probe {
                 continue;
             }
-            has_prior_constraints = true;
-            break;
-        }
-        if !has_prior_constraints && !selected_build_searches[hash_join_op.build_table_idx] {
-            hash_join_op.materialize_build_input = false;
+            let mut prior_mask: TableMask = best_join_order[..probe_pos]
+                .iter()
+                .map(|member| member.original_idx)
+                .try_collect()?;
+            // A hash build table is read through its probe table. Include it when
+            // checking which earlier tables can filter this build input.
+            for member in &best_join_order[..probe_pos] {
+                if let Some(build_table_idx) = hash_build_by_probe[member.original_idx] {
+                    prior_mask.set(build_table_idx)?;
+                }
+            }
+            let join_key_indices: BitSet = hash_join_op
+                .join_keys
+                .iter()
+                .map(|key| key.where_clause_idx)
+                .try_collect()?;
+            let build_constraints = &constraints_per_table[hash_join_op.build_table_idx];
+            let mut has_prior_constraints = false;
+            for constraint in build_constraints.constraints.iter() {
+                if !constraint.lhs_mask.intersects(&prior_mask) {
+                    continue;
+                }
+                if join_key_indices.get(constraint.where_clause_pos.0) {
+                    continue;
+                }
+                has_prior_constraints = true;
+                break;
+            }
+            if !has_prior_constraints && !selected_build_searches[hash_join_op.build_table_idx] {
+                hash_join_op.materialize_build_input = false;
+            }
         }
     }
 
