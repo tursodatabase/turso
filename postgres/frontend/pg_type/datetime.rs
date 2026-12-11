@@ -27,7 +27,9 @@ use calendar::{
     POSTGRES_EPOCH_JDATE, TIMESTAMP_NOBEGIN, TIMESTAMP_NOEND, UNIX_EPOCH_JDATE, USECS_PER_DAY,
     USECS_PER_SEC,
 };
-pub(crate) use functions::register_datetime_functions;
+pub(crate) use functions::{
+    date_finite, interval_finite, register_datetime_functions, timestamp_finite,
+};
 use input::{DateTimeError, Decoded};
 pub(crate) use operators::{register_date_operator_functions, DateOperator};
 use std::sync::Arc;

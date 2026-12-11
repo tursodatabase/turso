@@ -25,24 +25,6 @@ use turso_pg_parser::sqlstate::{
 pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
     options
         .extension_function(resolved_function("isfinite", FunctionArity::Exact(1), true))
-        .extension_function(pg_scalar_function(
-            "date_finite",
-            FunctionArity::Exact(1),
-            true,
-            |_, args| date_finite(args),
-        ))
-        .extension_function(pg_scalar_function(
-            "timestamp_finite",
-            FunctionArity::Exact(1),
-            true,
-            |_, args| timestamp_finite(args),
-        ))
-        .extension_function(pg_scalar_function(
-            "interval_finite",
-            FunctionArity::Exact(1),
-            true,
-            |_, args| interval_finite(args),
-        ))
         .extension_function(resolved_function("extract", FunctionArity::Exact(2), true))
         .extension_function(resolved_function(
             "date_part",
@@ -151,23 +133,25 @@ fn stored_integer(name: &str, args: &[Register]) -> Result<Option<i64>> {
     }
 }
 
-/// `date_finite`.
-fn date_finite(args: &[Register]) -> Result<Option<bool>> {
-    Ok(stored_integer("date_finite", args)?
-        .map(|days| days != i64::from(DATE_NOBEGIN) && days != i64::from(DATE_NOEND)))
+pub(crate) fn date_finite(args: &[Value]) -> Result<Value> {
+    let days = super::stored_integer(&args[0])?;
+    Ok(boolean(
+        days != i64::from(DATE_NOBEGIN) && days != i64::from(DATE_NOEND),
+    ))
 }
 
-/// `timestamp_finite`, which `isfinite(timestamptz)` runs too.
-fn timestamp_finite(args: &[Register]) -> Result<Option<bool>> {
-    Ok(stored_integer("timestamp_finite", args)?.map(|micros| !is_infinite_timestamp(micros)))
+/// `isfinite(timestamptz)` runs it too.
+pub(crate) fn timestamp_finite(args: &[Value]) -> Result<Value> {
+    let micros = super::stored_integer(&args[0])?;
+    Ok(boolean(!is_infinite_timestamp(micros)))
 }
 
-/// `interval_finite`.
-fn interval_finite(args: &[Register]) -> Result<Option<bool>> {
-    match args[0].get_value() {
-        Value::Null => Ok(None),
-        value => Ok(Some(Interval::from_value(value)?.is_finite())),
-    }
+pub(crate) fn interval_finite(args: &[Value]) -> Result<Value> {
+    Ok(boolean(Interval::from_value(&args[0])?.is_finite()))
+}
+
+fn boolean(value: bool) -> Value {
+    Value::from_i64(i64::from(value))
 }
 
 /// `make_timestamp` and `make_timestamptz`, which agree in UTC: the arguments
