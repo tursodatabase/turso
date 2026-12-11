@@ -1378,7 +1378,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(begin_ts)),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -2543,7 +2543,7 @@ fn transaction_display() {
         commit_dep_counter: AtomicU64::new(0),
         commit_dep_set: Mutex::new(HashSet::default()),
         holds_blocking_checkpoint_read: AtomicBool::new(false),
-        shared: Arc::new(super::TxSharedState::new()),
+        shared: Arc::new(super::TxSharedState::new(begin_ts)),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
@@ -3653,6 +3653,23 @@ fn test_removed_versions_do_not_delay_next_gc() {
     mv.live_version_count_approx
         .fetch_add(10, Ordering::Relaxed);
     assert!(mv.should_gc());
+}
+
+/// With 40 open transactions, only each third commit reads all of them. The commits between
+/// use an older low-water mark, which keeps more versions than needed.
+#[test]
+fn test_commits_share_low_water_mark_when_many_transactions_are_open() {
+    let db = MvccTestDb::new();
+    let mv = &db.mvcc_store;
+    let pager = db.conn.pager.load().clone();
+    let open: Vec<_> = (0..40)
+        .map(|_| mv.begin_tx(pager.clone()).unwrap())
+        .collect();
+    let oldest = mv.txs.get(&open[0]).unwrap().value().begin_ts;
+
+    let end_ts = mv.get_commit_timestamp(|_| {});
+    let marks = [(); 4].map(|_| mv.commit_gc_lwm(end_ts));
+    assert_eq!(marks, [0, 0, oldest, oldest]);
 }
 
 // ─── GC quickcheck property tests ────────────────────────────────────────

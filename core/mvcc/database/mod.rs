@@ -56,6 +56,7 @@ use crate::{Connection, Pager, SyncMode};
 use rustc_hash::FxHashMap as HashMap;
 use rustc_hash::FxHashSet as HashSet;
 use std::borrow::Borrow;
+use std::cell::LazyCell;
 use std::collections::{BTreeMap, HashMap as StdHashMap};
 use std::fmt::Debug;
 use std::marker::PhantomData;
@@ -1335,14 +1336,48 @@ pub(crate) struct TxSharedState {
     /// Hekaton Section 2.7: "AbortNow that other transactions can set to tell T to abort."
     /// It only goes from false to true.
     pub(crate) abort_now: AtomicBool,
+    begin_ts: u64,
+    /// The number of open cursors of this transaction. A statement can continue to read
+    /// after its transaction ended.
+    open_cursors: AtomicUsize,
+}
+
+/// The state of a transaction, as one of its open cursors holds it.
+pub(crate) struct CursorTxState(Arc<TxSharedState>);
+
+impl CursorTxState {
+    fn new(state: Arc<TxSharedState>) -> Self {
+        state.open_cursors.fetch_add(1, Ordering::AcqRel);
+        Self(state)
+    }
+}
+
+impl Drop for CursorTxState {
+    fn drop(&mut self) {
+        self.0.open_cursors.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl std::ops::Deref for CursorTxState {
+    type Target = TxSharedState;
+
+    fn deref(&self) -> &TxSharedState {
+        &self.0
+    }
 }
 
 impl TxSharedState {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(begin_ts: u64) -> Self {
         Self {
             writes: AtomicU64::new(0),
             abort_now: AtomicBool::new(false),
+            begin_ts,
+            open_cursors: AtomicUsize::new(0),
         }
+    }
+
+    fn has_open_cursors(&self) -> bool {
+        self.open_cursors.load(Ordering::Acquire) > 0
     }
 }
 
@@ -1369,7 +1404,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
             holds_blocking_checkpoint_read: AtomicBool::new(false),
-            shared: Arc::new(TxSharedState::new()),
+            shared: Arc::new(TxSharedState::new(begin_ts)),
             created_table_ids: Mutex::new(Vec::new()),
         }
     }
@@ -3355,6 +3390,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
     /// `MVCC_COMMIT_BATCH_SIZE` rowids per call, then yields. The transaction
     /// is already in the Committed state at this point; un-rewritten TxID
     /// references resolve via `txs[tx_id]` for visibility/conflict checks.
+    ///
+    /// It also removes the dead versions of the chains that are not short.
     #[spec(
         ensures: |out| !matches!(out, Ok(TransitionResult::Continue))
             || !mvcc_store.store_has_txid_ref(
@@ -3384,16 +3421,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 "RewriteLiveVersions requires a committed transaction state"
             );
         }
+        turso_assert!(
+            mvcc_store.uses_passive_checkpoint()
+                || tx.holds_blocking_checkpoint_read.load(Ordering::Acquire),
+            "a commit must exclude blocking checkpoints"
+        );
+        let lwm = LazyCell::new(|| mvcc_store.commit_gc_lwm(end_ts));
+        let mut reclaimed = 0;
         let mut iterations = 0;
         while ctx.cursor < write_set_len && iterations < MVCC_COMMIT_BATCH_SIZE {
-            let (_id, row_versions) = &write_set.entries[ctx.cursor];
+            let (id, row_versions) = &write_set.entries[ctx.cursor];
             let mut row_versions = row_versions.write();
             for row_version in row_versions.iter_mut() {
                 row_version.rewrite_txid_to_timestamp(tx_id, end_ts);
             }
+            reclaimed += mvcc_store.gc_chain_at_commit(id, &mut row_versions, &lwm);
             ctx.cursor += 1;
             iterations += 1;
         }
+        mvcc_store.dec_live_version_count_approx(reclaimed);
         if ctx.cursor < write_set_len {
             return Ok(TransitionResult::Io(IOCompletions(Completion::new_yield())));
         }
@@ -4915,6 +4961,14 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// versions that a skipped pass leaves behind are still collected by the
     /// checkpoint's full sweep.
     gc_last_lwm: AtomicU64,
+    /// The low-water mark that the last scan of `txs` in a commit found. See
+    /// [`Self::commit_gc_lwm()`].
+    last_commit_gc_lwm: AtomicU64,
+    /// How many commits used `last_commit_gc_lwm` since that scan.
+    commit_gc_lwm_uses: AtomicUsize,
+    /// The state of the ended transactions whose snapshot an open cursor can still read. The
+    /// list can also have transactions whose last cursor is closed.
+    ended_txs_with_cursors: Mutex<Vec<Arc<TxSharedState>>>,
     experimental_mvcc_passive_checkpoint: bool,
 }
 
@@ -5044,6 +5098,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             gc_index_cursor: Mutex::new(None),
             gc_in_progress: AtomicBool::new(false),
             gc_last_lwm: AtomicU64::new(u64::MAX),
+            last_commit_gc_lwm: AtomicU64::new(0),
+            commit_gc_lwm_uses: AtomicUsize::new(0),
+            ended_txs_with_cursors: Mutex::new(Vec::new()),
             experimental_mvcc_passive_checkpoint,
         })
     }
@@ -7070,6 +7127,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 "committed writer must be visible in finalized_tx_states before leaving txs",
                 { "tx_id": tx_id }
             );
+            if tx.shared.has_open_cursors() {
+                let mut ended_txs = self.ended_txs_with_cursors.lock();
+                ended_txs.retain(|tx| tx.has_open_cursors());
+                ended_txs.push(tx.shared.clone());
+            }
             self.txs.remove(&tx_id);
             // The epoch collector of `txs` frees the removed transaction later,
             // often many transactions later. The write set holds a reference to
@@ -8248,6 +8310,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Compute the low-water mark: the minimum begin_ts of all active or
     /// preparing transactions. Returns u64::MAX if no transactions are active.
     /// Used by GC to determine which row versions are safe to reclaim.
+    ///
+    /// FIXME: a `SELECT` that stays open across the end of its transaction is not counted, so
+    /// GC can remove a version that it still has to read. Only [`Self::oldest_snapshot`] counts it.
     pub fn compute_lwm(&self) -> u64 {
         self.txs
             .iter()
@@ -8273,6 +8338,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// doesn't noticeably slow the committing connection; steady state relies
     /// on frequent passes resuming via `gc_table_cursor`.
     pub const MAX_CHAINS_PER_GC: usize = 4096;
+
+    /// A commit removes the dead versions of each chain in its write set that has at least
+    /// this many versions, so that the chain of a row that is updated often stays short.
+    const COMMIT_GC_MIN_CHAIN_LEN: usize = 4;
+
+    /// The average number of open transactions that a commit reads to find the low-water mark.
+    const COMMIT_GC_TXS_PER_LWM: usize = 16;
 
     /// Current approximate live row-version count. Heuristic only (see the
     /// `live_version_count_approx` field) — never use for correctness decisions.
@@ -8468,11 +8540,81 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         lwm
     }
 
+    /// Removes the dead versions of a chain that a commit wrote, if the chain is not short.
+    /// Returns the number removed.
+    ///
+    /// The transaction must hold the blocking checkpoint lock for reads, so that no checkpoint
+    /// reads the chain.
+    fn gc_chain_at_commit(
+        &self,
+        id: &RowID,
+        versions: &mut RowVersionChain<A>,
+        lwm: &LazyCell<u64, impl FnOnce() -> u64>,
+    ) -> usize {
+        // A checkpoint reads the old versions of a schema row to find the dropped tables. A
+        // passive checkpoint does not exclude commits, and its rules keep the dead versions of
+        // a row until a checkpoint writes the row.
+        if versions.len() < Self::COMMIT_GC_MIN_CHAIN_LEN
+            || self.gc_threshold() < 0
+            || self.uses_passive_checkpoint()
+            || id.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID
+        {
+            return 0;
+        }
+        let ckpt_max = self.durable_txid_max.load(Ordering::SeqCst);
+        self.gc_chain_now(versions, **lwm, ckpt_max, WalPos::ORIGIN)
+    }
+
+    /// Returns a low-water mark for the GC of the transaction that committed at `end_ts`. No
+    /// snapshot that is in use now or later is older than this mark.
+    ///
+    /// This does not take the clock lock: `end_ts` came from the clock, so each transaction
+    /// that began before `end_ts` is already in `txs`, and each later one begins after `end_ts`.
+    fn commit_gc_lwm(&self, end_ts: u64) -> u64 {
+        // A low-water mark stays valid forever, so commits share one when many transactions
+        // are open.
+        let uses = self.commit_gc_lwm_uses.fetch_add(1, Ordering::Relaxed);
+        if uses < self.txs.len() / Self::COMMIT_GC_TXS_PER_LWM {
+            return self.last_commit_gc_lwm.load(Ordering::Relaxed);
+        }
+        self.commit_gc_lwm_uses.store(0, Ordering::Relaxed);
+        let lwm = self.oldest_snapshot().min(end_ts);
+        self.last_commit_gc_lwm.fetch_max(lwm, Ordering::Relaxed);
+        lwm
+    }
+
+    /// Returns the begin timestamp of the oldest snapshot that an open transaction or an open
+    /// cursor can read, or `u64::MAX` if there is none.
+    fn oldest_snapshot(&self) -> u64 {
+        let in_txs = self
+            .txs
+            .iter()
+            .filter(|entry| {
+                let tx = entry.value();
+                matches!(
+                    tx.state.load(),
+                    TransactionState::Active | TransactionState::Preparing(_)
+                ) || tx.shared.has_open_cursors()
+            })
+            .map(|entry| entry.value().begin_ts)
+            .min();
+        // `remove_tx` adds a transaction here before it removes it from `txs`, so a
+        // transaction that the scan above missed is here.
+        let ended = self
+            .ended_txs_with_cursors
+            .lock()
+            .iter()
+            .filter(|tx| tx.has_open_cursors())
+            .map(|tx| tx.begin_ts)
+            .min();
+        in_txs.into_iter().chain(ended).min().unwrap_or(u64::MAX)
+    }
+
     /// Apply the chain rules with a previously sampled LWM.
     ///
-    /// Caller must already hold the chain write lock and must have sampled
-    /// `lwm` via [`Self::sample_gc_lwm`] (or an equivalent clock-ordered read)
-    /// without holding that lock. An `lwm` of `u64::MAX` is checked again
+    /// Caller must already hold the chain write lock. `lwm` comes from
+    /// [`Self::sample_gc_lwm`], which the caller must call without holding that
+    /// lock, or from [`Self::commit_gc_lwm()`]. An `lwm` of `u64::MAX` is checked again
     /// against the open transactions, because a reader may have begun after
     /// the sample.
     #[spec(requires: lwm == u64::MAX || lwm <= self.compute_lwm())]
@@ -9119,11 +9261,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         crate::thread::yield_now();
     }
 
-    /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
-    pub(crate) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
+    /// The state that a new cursor of transaction `tx_id` holds. See [`TxSharedState`].
+    pub(crate) fn tx_shared_state(&self, tx_id: TxID) -> Result<CursorTxState> {
         self.txs
             .get(&tx_id)
-            .map(|tx| tx.value().shared.clone())
+            .map(|tx| CursorTxState::new(tx.value().shared.clone()))
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
     }
 

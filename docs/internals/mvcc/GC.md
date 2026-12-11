@@ -75,12 +75,22 @@ version-chain write lock, then call `gc_chain_now(lwm, ...)`. Never take the
 clock while holding a chain lock. Passive publish takes the clock then
 `seqcompact_commit_delete` → chain write; the opposite order deadlocks.
 
+GC at commit (`commit_gc_lwm`) does not take the clock, so it samples the LWM
+while it holds a chain lock. Its LWM is never above the commit timestamp. Every
+transaction that began before that timestamp is already in `txs`, and every
+later one begins after it. Its LWM also counts the snapshot of each ended
+transaction that has an open cursor, because a `SELECT` can continue to read
+after the `COMMIT` or `ROLLBACK` of its own connection.
+
 ## When GC runs
 
-1. **Incremental** (`gc_incremental` on commit): bounded table + index sweeps.
-2. **Checkpoint write-set** (`gc_checkpointed_*`): stamp then GC keys this
+1. **At commit** (`gc_chain_at_commit`): each chain that the commit wrote and that
+   has at least four versions. Not with passive checkpoints, not for
+   `sqlite_schema` rows, and not when `mvcc_gc_threshold` is -1.
+2. **Incremental** (`gc_incremental` on commit): bounded table + index sweeps.
+3. **Checkpoint write-set** (`gc_checkpointed_*`): stamp then GC keys this
    checkpoint wrote.
-3. **Finalize**: `drop_unused_row_versions_unlink_empty_at`. Truncate passes
+4. **Finalize**: `drop_unused_row_versions_unlink_empty_at`. Truncate passes
    `WalPos::STAGED`; Passive passes `gc_floor_reader_mark()`.
 
 ## Dual cursor / write buffer
