@@ -224,7 +224,9 @@ column defaults in `pg_attrdef.adbin`, and `pg_get_indexdef`, `pg_indexes` and
 `pg_get_expr` of `pg_index.indexprs` and `pg_index.indpred` print the
 expressions and the predicate of an index, as PostgreSQL does for the forms the
 manual lists under `CREATE POLICY`, and return TursoPG's stored SQL for
-other forms; relation oid and pretty printing do not change the output),
+other forms; relation oid and pretty printing do not change the output,
+except that `pg_get_indexdef(oid, 0, true)` leaves the schema out of the name
+of a table that the search path finds),
 `pg_get_userbyid`, `pg_*_is_visible`, `pg_encoding_to_char`,
 Casting a value of date, time, timestamp, timestamptz, json or an
 enum to a type that does not read text fails with 42846. A number cast to, or stored in a column of, one of these types other

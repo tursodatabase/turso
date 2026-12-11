@@ -1,5 +1,7 @@
 use crate::acl::{acl_role_name, Privileges as AclPrivileges};
-use crate::catalog::{regclass_text, role_name_by_oid, role_oid, role_oid_by_name};
+use crate::catalog::{
+    regclass_text, role_name_by_oid, role_oid, role_oid_by_name, IndexDefinitionPart,
+};
 use crate::error::{sqlstate_error, sqlstate_error_with_hint};
 use crate::namespace::acl::{
     role_has_schema_privileges, schema_named, schema_of_oid, SchemaPrivilegeQuery,
@@ -367,8 +369,12 @@ fn register_scalar_functions(options: OpenOptions) -> OpenOptions {
             .map(|type_oid| format_type_in(connection, type_oid, typmod_arg(args, 1))),
         "pg_get_constraintdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
             .and_then(|oid| crate::catalog::pg_get_constraintdef(connection, oid)),
-        "pg_get_indexdef"(FunctionArity::OneOf(&[1, 2]), false) => oid_arg(args, 0)?
-            .and_then(|oid| crate::catalog::pg_get_indexdef(connection, oid)),
+        "pg_get_indexdef"(FunctionArity::OneOf(&[1, 3]), false) => {
+            exec_pg_get_indexdef(connection, args)?
+        },
+        "pg_get_indexdef_ext"(FunctionArity::Exact(3), false) => {
+            exec_pg_get_indexdef(connection, args)?
+        },
         "pg_get_triggerdef"(FunctionArity::OneOf(&[1, 2]), false) => None::<String>,
         "pg_get_expr"(FunctionArity::OneOf(&[2, 3]), true) => exec_pg_get_expr(connection, args)?,
         "pg_input_is_valid"(FunctionArity::Exact(2), true) => {
@@ -1092,6 +1098,12 @@ fn exec_pg_get_user_by_id(conn: &Connection, oid: i64) -> String {
 }
 
 fn exec_pg_table_is_visible(conn: &Connection, oid: i64) -> Option<Boolean> {
+    table_is_visible(conn, oid).map(Boolean)
+}
+
+/// Whether the search path finds the relation with this oid by its name
+/// alone. None when no relation has this oid.
+pub(crate) fn table_is_visible(conn: &Connection, oid: i64) -> Option<bool> {
     let schema = conn.current_schema();
     let catalog = crate::classes::class_catalog(&schema)?;
     let relation = catalog.get_by_oid(oid)?;
@@ -1105,15 +1117,15 @@ fn exec_pg_table_is_visible(conn: &Connection, oid: i64) -> Option<Boolean> {
             qualifier.target.id
         };
         if namespace == relation.relnamespace {
-            return Some(Boolean(true));
+            return Some(true);
         }
         // Any earlier relation with the same SQL name hides this one, even
         // when the earlier relation has a different kind.
         if catalog.name_is_taken(namespace, &relation.relname) {
-            return Some(Boolean(false));
+            return Some(false);
         }
     }
-    Some(Boolean(false))
+    Some(false)
 }
 
 fn exec_pg_is_visible(_oid: i64) -> Boolean {
@@ -2890,6 +2902,31 @@ fn exec_pg_input_is_valid(
     // expected result and remove @compat-gap and the expect @tursopg block.
     let error = validate_pg_input(conn, &input, type_name.as_str())?;
     Ok(Some(Boolean(error.is_none())))
+}
+
+/// `pg_get_indexdef(index)` and `pg_get_indexdef(index, column, pretty)`.
+/// A column of 0 asks for the whole statement.
+fn exec_pg_get_indexdef(conn: &Connection, args: &[Register]) -> Result<Option<String>> {
+    let Some(oid) = oid_arg(args, 0)? else {
+        return Ok(None);
+    };
+    let part = match args {
+        [_] => IndexDefinitionPart::Statement { pretty: false },
+        [_, column, pretty] => {
+            let (Some(column), Some(pretty)) = (
+                column.get_value().as_int(),
+                pretty_argument(Some(pretty.get_value()))?,
+            ) else {
+                return Ok(None);
+            };
+            match column {
+                0 => IndexDefinitionPart::Statement { pretty },
+                column => IndexDefinitionPart::Key(column),
+            }
+        }
+        _ => unreachable!("pg_get_indexdef takes 1 or 3 arguments"),
+    };
+    Ok(crate::catalog::pg_get_indexdef(conn, oid, part))
 }
 
 fn exec_pg_get_expr(conn: &Connection, args: &[Register]) -> Result<Option<String>> {
