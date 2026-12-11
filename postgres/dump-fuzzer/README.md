@@ -72,7 +72,7 @@ make -C postgres/conformance fuzz-pgdump FUZZ_ARGS='--cases 100 --fail-fast'
 
 The hard-coded compatible configuration is in `src/generation/config.rs`. It disables
 `defaults`, `mixed-case-identifiers`, `descending-indexes`, `rls`, `policies`,
-`grants`, and `default-privileges` by default,
+`grants`, `default-privileges`, and `serial` by default,
 including the dependent operations described below. Tables, data, and indexes
 remain enabled.
 
@@ -112,6 +112,8 @@ make -C postgres/conformance fuzz-pgdump FUZZ_ARGS='--cases 100 --fail-fast --en
 | `grants` | Table GRANT and REVOKE |
 | `revokes` | REVOKE only; GRANT remains |
 | `default-privileges` | ALTER DEFAULT PRIVILEGES |
+| `sequences` | CREATE SEQUENCE, and the `nextval` and `setval` calls that move it |
+| `serial` | `SERIAL` and `BIGSERIAL` columns, and `DEFAULT` in their INSERT rows |
 
 Policies can be generated without RLS. Default privileges can be generated
 without table grants. Disabling a parent removes dependent statements so, for
@@ -124,6 +126,15 @@ but executes the saved SQL verbatim, even if it contains disabled syntax. The
 metadata records how the original SQL was generated; it does not filter replay.
 
 ### Frontend observations
+
+`serial` is disabled by default. A dump of a `SERIAL` or `BIGSERIAL` column
+loads, restores into PostgreSQL, and every `setval` matches PostgreSQL. The
+dumps still differ because the engine keeps no declared type for a sequence:
+
+- PostgreSQL writes `AS integer` or `AS smallint` for the sequence of a
+  `SERIAL` or `SMALLSERIAL` column, and tursopg writes nothing;
+- for a sequence made with `AS integer`, PostgreSQL writes `AS integer` and
+  `NO MAXVALUE`, and tursopg writes `MAXVALUE 2147483647` and no type.
 
 Feature-isolated campaigns against PostgreSQL 18.4 and the current `tursopg`,
 with seed 42 and up to 30 cases each, found:
@@ -355,6 +366,8 @@ statements. The reference server is PostgreSQL 18.7, the version in
 | Default privileges | ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT on tables to PUBLIC |
 | Policies | CREATE POLICY for ALL/SELECT/INSERT/UPDATE/DELETE; PERMISSIVE/RESTRICTIVE; USING and WITH CHECK; ALTER/DROP POLICY |
 | RLS | ENABLE, FORCE, DISABLE ROW LEVEL SECURITY |
+| Sequences | 0–3 `CREATE SEQUENCE` statements, bare or with START, INCREMENT, MINVALUE, MAXVALUE and CYCLE, each followed by 0–5 `nextval` or `setval` calls that stay in range |
+| Serial | `SERIAL` and `BIGSERIAL` columns (opt-in); a primary key uses DEFAULT, other columns use DEFAULT or an integer |
 | Roles/membership | Not generated: roles are cluster-wide and pg_dump does not serialize role definitions; needs an isolated cluster plus pg_dumpall coverage |
 | Restore round-trip | Dumps compared; restore/runtime authorization testing remains separate work |
 
@@ -378,7 +391,7 @@ domains; strings include Unicode and control characters. NUL is removed because
 PostgreSQL text cannot contain it. Materialized text and row counts are bounded
 to keep database creation and shrinking practical.
 
-Partial/expression indexes, checks, serial/generated columns, enums,
+Partial/expression indexes, checks, generated and identity columns, enums,
 and views are not currently generated. Other SQL types,
 foreign keys, custom schemas, transactional migrations, and concurrent writers
 are not yet generated. PUBLIC policies exercise catalog serialization but do

@@ -5502,6 +5502,21 @@ impl PostgreSQLTranslator {
                 _ => Ok(Box::new(self.translate_expr(arg)?)),
             })
             .collect::<Result<Vec<_>, ParseError>>()?;
+        if crate::takes_sequence_name(&func_name, args.len()) {
+            if let Some(name) = args.first_mut() {
+                if let ast::Expr::Cast {
+                    expr,
+                    type_name: Some(type_name),
+                } = name.as_ref()
+                {
+                    if type_name.name.eq_ignore_ascii_case("regclass")
+                        && matches!(**expr, ast::Expr::Literal(ast::Literal::String(_)))
+                    {
+                        *name = expr.clone();
+                    }
+                }
+            }
+        }
         // FIXME(pg-catalog): This hand-codes the first entry of proargtypes of jsonb_extract_path in pg_proc, which is jsonb: PostgreSQL reads a string literal or NULL without a type there as jsonb. Function resolution in pg_proc replaces this.
         if func_name.eq_ignore_ascii_case("jsonb_extract_path") {
             if let Some(document) = args.first_mut() {
@@ -17494,6 +17509,28 @@ mod tests {
                 "{sql}: {result:?}"
             );
         }
+    }
+
+    #[test]
+    fn sequence_functions_take_the_name_of_a_regclass_cast() {
+        let translate = |sql: &str| {
+            let parsed = crate::parse(sql).unwrap();
+            PostgreSQLTranslator::new()
+                .translate(&parsed)
+                .unwrap()
+                .to_string()
+        };
+        for call in ["nextval", "currval"] {
+            assert_eq!(
+                translate(&format!("SELECT {call}('s'::regclass)")),
+                translate(&format!("SELECT {call}('s')"))
+            );
+        }
+        assert_eq!(
+            translate("SELECT setval('s'::regclass, 5, false)"),
+            translate("SELECT setval('s', 5, false)")
+        );
+        assert!(translate("SELECT pg_relation_size('t'::regclass)").contains("regclass"));
     }
 
     #[test]

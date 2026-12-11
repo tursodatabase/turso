@@ -740,6 +740,7 @@ impl<'a> CatalogContext<'a> {
             || schema
                 .get_materialized_view(namespace, table_name)
                 .is_some()
+            || schema.get_sequence(namespace, table_name).is_some()
     }
 
     pub(crate) fn resolve_existing_index(

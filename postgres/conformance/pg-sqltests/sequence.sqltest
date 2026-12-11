@@ -596,3 +596,289 @@ test create-sequence-reports-a-repeated-as-before-a-bad-type {
 expect error {
     conflicting or redundant options
 }
+
+test sequence-is-a-relation-with-start-state {
+    CREATE SEQUENCE rel_fresh;
+    SELECT last_value, log_cnt, is_called FROM rel_fresh;
+}
+expect {
+    1|0|f
+}
+
+test sequence-relation-follows-nextval {
+    CREATE SEQUENCE rel_next START 10 INCREMENT 5;
+    SELECT nextval('rel_next'), nextval('rel_next');
+    SELECT last_value, is_called FROM rel_next;
+}
+expect {
+    10|15
+    15|t
+}
+
+test sequence-relation-follows-setval {
+    CREATE SEQUENCE rel_set;
+    SELECT setval('rel_set', 40, false);
+    SELECT last_value, is_called FROM rel_set;
+    SELECT setval('rel_set', 50);
+    SELECT last_value, is_called FROM rel_set;
+}
+expect {
+    40
+    40|f
+    50
+    50|t
+}
+
+test sequence-relation-descending {
+    CREATE SEQUENCE rel_down INCREMENT -3 MINVALUE -100 MAXVALUE 100 START 100;
+    SELECT nextval('rel_down'), nextval('rel_down');
+    SELECT last_value, is_called FROM rel_down;
+}
+expect {
+    100|97
+    97|t
+}
+
+test serial-column-sequence-is-a-relation {
+    CREATE TABLE rel_serial (id bigserial PRIMARY KEY, title text);
+    INSERT INTO rel_serial (title) VALUES ('a'), ('b');
+    SELECT last_value, is_called FROM rel_serial_id_seq;
+}
+expect {
+    2|t
+}
+
+test sequence-relation-in-schema-and-with-alias {
+    CREATE SCHEMA rel_ns;
+    CREATE SEQUENCE rel_ns.s START 7;
+    SELECT q.last_value, q.is_called FROM rel_ns.s AS q;
+}
+expect {
+    7|f
+}
+
+test sequence-relation-star {
+    CREATE SEQUENCE rel_star START 3;
+    SELECT * FROM rel_star;
+}
+expect {
+    3|0|f
+}
+
+test serial-default-prints-the-sequence-as-regclass {
+    CREATE TABLE def_serial (id bigserial PRIMARY KEY);
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'def_serial'::regclass;
+}
+expect {
+    nextval('def_serial_id_seq'::regclass)
+}
+
+test default-nextval-prints-the-sequence-as-regclass {
+    CREATE SEQUENCE def_manual;
+    CREATE TABLE def_manual_table (id bigint DEFAULT nextval('def_manual'));
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'def_manual_table'::regclass;
+}
+expect {
+    nextval('def_manual'::regclass)
+}
+
+test default-nextval-prints-the-schema-outside-the-search-path {
+    CREATE SCHEMA def_ns;
+    CREATE TABLE def_ns.t (id serial);
+    SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = 'def_ns.t'::regclass;
+}
+expect {
+    nextval('def_ns.t_id_seq'::regclass)
+}
+
+test default-depends-normally-on-the-sequence-it-calls {
+    CREATE TABLE dep_serial (id serial PRIMARY KEY);
+    SELECT c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_serial'::regclass;
+}
+expect {
+    dep_serial_id_seq|n
+}
+
+test default-with-regclass-cast-depends-on-the-sequence {
+    CREATE SEQUENCE dep_cast_seq;
+    CREATE TABLE dep_cast (id bigint DEFAULT nextval('dep_cast_seq'::regclass));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_cast'::regclass;
+}
+expect {
+    nextval('dep_cast_seq'::regclass)|dep_cast_seq|n
+}
+
+test default-with-unquoted-upper-case-name-depends-on-the-sequence {
+    CREATE SCHEMA dep_up;
+    CREATE SEQUENCE dep_up.sq;
+    CREATE TABLE dep_up.t (id bigint DEFAULT nextval('DEP_UP.SQ'));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_up.t'::regclass;
+}
+expect {
+    nextval('dep_up.sq'::regclass)|sq|n
+}
+
+test default-with-quoted-mixed-case-name-depends-on-the-sequence {
+    CREATE SEQUENCE "Dep_Mixed";
+    CREATE TABLE dep_mixed (id bigint DEFAULT nextval('"Dep_Mixed"'));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_mixed'::regclass;
+}
+expect {
+    nextval('"Dep_Mixed"'::regclass)|Dep_Mixed|n
+}
+
+test sequence-relation-found-in-a-later-search-path-schema {
+    CREATE SCHEMA rel_sp_a;
+    CREATE SCHEMA rel_sp_b;
+    CREATE SEQUENCE rel_sp_b.q START 9;
+    SET search_path = rel_sp_a, rel_sp_b;
+    SELECT * FROM q;
+}
+expect {
+    9|0|f
+}
+
+test sequence-relation-hides-a-table-of-the-same-name-in-a-later-schema {
+    CREATE SCHEMA rel_hide_a;
+    CREATE SCHEMA rel_hide_b;
+    CREATE SEQUENCE rel_hide_a.r START 7;
+    CREATE TABLE rel_hide_b.r (x int);
+    INSERT INTO rel_hide_b.r VALUES (42);
+    SET search_path = rel_hide_a, rel_hide_b;
+    SELECT * FROM r;
+}
+expect {
+    7|0|f
+}
+
+test sequence-relation-shows-nextval-calls-made-in-the-transaction {
+    CREATE SEQUENCE rel_tx_seq;
+    BEGIN;
+    SELECT last_value, is_called FROM rel_tx_seq;
+    SELECT nextval('rel_tx_seq');
+    SELECT last_value, is_called FROM rel_tx_seq;
+    SELECT nextval('rel_tx_seq');
+    SELECT last_value, is_called FROM rel_tx_seq;
+    COMMIT;
+}
+expect {
+    1|f
+    1
+    1|t
+    2
+    2|t
+}
+
+test default-calling-currval-prints-and-depends-on-the-sequence {
+    CREATE SEQUENCE dep_cur_seq;
+    CREATE TABLE dep_cur (id bigint DEFAULT currval('dep_cur_seq'));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_cur'::regclass;
+}
+expect {
+    currval('dep_cur_seq'::regclass)|dep_cur_seq|n
+}
+
+test default-calling-setval-prints-and-depends-on-the-sequence {
+    CREATE SEQUENCE dep_set_seq;
+    CREATE TABLE dep_set (id bigint DEFAULT setval('dep_set_seq', 5));
+    SELECT pg_get_expr(a.adbin, a.adrelid), c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'S'
+    WHERE a.adrelid = 'dep_set'::regclass;
+}
+expect {
+    setval('dep_set_seq'::regclass, (5)::bigint)|dep_set_seq|n
+}
+
+test default-with-a-regclass-constant-depends-on-the-relation {
+    CREATE TABLE dep_const_target (id int);
+    CREATE TABLE dep_const (c bigint DEFAULT 'dep_const_target'::regclass::oid::bigint);
+    SELECT c.relname, d.deptype
+    FROM pg_depend d
+    JOIN pg_attrdef a ON d.classid = 'pg_attrdef'::regclass AND d.objid = a.oid
+    JOIN pg_class c ON c.oid = d.refobjid AND c.relkind = 'r' AND d.deptype = 'n'
+    WHERE a.adrelid = 'dep_const'::regclass;
+}
+expect {
+    dep_const_target|n
+}
+
+test pg-sequences-last-value-is-null-until-the-sequence-is-called {
+    CREATE SEQUENCE pgs_last_seq START 5;
+    SELECT coalesce(last_value::text, 'null') FROM pg_sequences WHERE sequencename = 'pgs_last_seq';
+    SELECT setval('pgs_last_seq', 9, false);
+    SELECT coalesce(last_value::text, 'null') FROM pg_sequences WHERE sequencename = 'pgs_last_seq';
+    SELECT nextval('pgs_last_seq');
+    SELECT coalesce(last_value::text, 'null') FROM pg_sequences WHERE sequencename = 'pgs_last_seq';
+}
+expect {
+    null
+    9
+    null
+    9
+    9
+}
+
+test update-from-a-sequence-is-refused {
+    CREATE SEQUENCE wf_update_seq START 4;
+    CREATE TABLE wf_update (a bigint);
+    INSERT INTO wf_update VALUES (1), (4);
+    UPDATE wf_update SET a = 0 FROM wf_update_seq WHERE wf_update.a = wf_update_seq.last_value;
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_update_seq"
+}
+
+test update-from-a-join-with-a-sequence-is-refused {
+    CREATE SEQUENCE wf_join_seq;
+    CREATE TABLE wf_join (a bigint);
+    CREATE TABLE wf_join_other (a bigint);
+    UPDATE wf_join SET a = 0 FROM wf_join_other JOIN wf_join_seq ON true WHERE wf_join.a = wf_join_other.a;
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_join_seq"
+}
+
+test delete-using-a-sequence-is-refused {
+    CREATE SEQUENCE wf_delete_seq START 4;
+    CREATE TABLE wf_delete (a bigint);
+    DELETE FROM wf_delete USING wf_delete_seq WHERE wf_delete.a = wf_delete_seq.last_value;
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_delete_seq"
+}
+
+test update-can-set-a-value-from-a-subquery-on-a-sequence {
+    CREATE SEQUENCE wf_set_seq START 4;
+    CREATE TABLE wf_set (a bigint);
+    INSERT INTO wf_set VALUES (1);
+    UPDATE wf_set SET a = (SELECT last_value FROM wf_set_seq);
+    SELECT a FROM wf_set;
+}
+expect {
+    4
+}

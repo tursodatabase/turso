@@ -26,12 +26,16 @@ pub(super) fn table(tc: TestCase, index: usize, config: Config) -> Table {
 
 #[hegel::composite]
 fn column(tc: TestCase, index: usize, primary: bool, config: Config) -> Column {
-    let data_type = tc.draw(gs::sampled_from(&[
+    let mut data_types = vec![
         DataType::Integer,
         DataType::BigInt,
         DataType::Text,
         DataType::Boolean,
-    ]));
+    ];
+    if config.enabled(Feature::Serial) {
+        data_types.extend([DataType::Serial, DataType::BigSerial]);
+    }
+    let data_type = tc.draw(gs::sampled_from(&data_types));
     let mut constraints = Vec::new();
     if primary {
         constraints.push(Constraint::PrimaryKey);
@@ -58,6 +62,67 @@ fn column(tc: TestCase, index: usize, primary: bool, config: Config) -> Column {
         data_type,
         constraints,
     }
+}
+
+#[hegel::composite]
+pub(super) fn sequence(tc: TestCase, index: usize) -> Sequence {
+    let name = Identifier::numbered(
+        tc.draw(gs::sampled_from(&["seq", "sequence \"", "σ"])),
+        index,
+    );
+    if !tc.draw(gs::booleans()) {
+        return Sequence {
+            name,
+            options: None,
+        };
+    }
+    let start = tc.draw(gs::integers::<i64>().min_value(-100).max_value(100));
+    let increment = tc.draw(gs::sampled_from(&[1_i64, 2, 5, -1, -3]));
+    let cycle = tc.draw(gs::booleans());
+    let width = if cycle {
+        tc.draw(gs::integers::<i64>().min_value(2).max_value(6))
+    } else {
+        1000
+    };
+    let (min, max) = if increment > 0 {
+        (if cycle { start } else { start - width }, start + width)
+    } else {
+        (start - width, if cycle { start } else { start + width })
+    };
+    Sequence {
+        name,
+        options: Some(SequenceOptions {
+            start,
+            increment,
+            min,
+            max,
+            cycle,
+        }),
+    }
+}
+
+#[hegel::composite]
+pub(super) fn sequence_uses(tc: TestCase, sequence: Sequence) -> Vec<Statement> {
+    let (min, max) = sequence
+        .options
+        .as_ref()
+        .map_or((1, 1000), |options| (options.min, options.max));
+    let count = tc.draw(gs::integers::<usize>().max_value(5));
+    let mut statements = Vec::new();
+    for _ in 0..count {
+        statements.push(if tc.draw(gs::booleans()) {
+            Statement::SequenceNextval {
+                name: sequence.name.clone(),
+            }
+        } else {
+            Statement::SequenceSetval {
+                name: sequence.name.clone(),
+                value: tc.draw(gs::integers::<i64>().min_value(min).max_value(max)),
+                is_called: tc.draw(gs::booleans()),
+            }
+        });
+    }
+    statements
 }
 
 #[hegel::composite]
