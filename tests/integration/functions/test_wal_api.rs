@@ -326,6 +326,54 @@ fn test_wal_frame_far_away_write(db: TempDatabase) {
 }
 
 #[test]
+fn wal_insert_end_preserves_a_replacement_sql_transaction() {
+    for (sql_end, force_commit) in [("COMMIT", false), ("ROLLBACK", true)] {
+        let db = TempDatabase::new_empty();
+        let conn = db.connect_limbo();
+        let peer = db.connect_limbo();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        let mut frame = [0; 24 + 4096];
+        let last = conn.wal_state().unwrap().max_frame;
+        conn.wal_get_frame(last, &mut frame).unwrap();
+        conn.wal_insert_begin().unwrap();
+        conn.execute(sql_end).unwrap();
+        conn.execute("BEGIN IMMEDIATE; INSERT INTO t VALUES (7)")
+            .unwrap();
+        let insert = conn.wal_insert_frame(last + 1, &frame);
+        assert!(matches!(insert, Err(LimboError::TxError(_))), "{insert:?}");
+        let end = conn.wal_insert_end(force_commit);
+        assert!(matches!(end, Err(LimboError::TxError(_))), "{end:?}");
+        let visible: Vec<(i64,)> = peer.exec_rows("SELECT x FROM t");
+        assert!(visible.is_empty());
+        conn.execute("COMMIT").unwrap();
+        let visible: Vec<(i64,)> = peer.exec_rows("SELECT x FROM t");
+        assert_eq!(visible, [(7,)]);
+    }
+}
+
+#[test]
+fn wal_insert_begin_preserves_a_parked_sql_reader() {
+    let db = TempDatabase::new_empty();
+    let conn = db.connect_limbo();
+    conn.execute("CREATE TABLE t(x); INSERT INTO t VALUES (1), (2)")
+        .unwrap();
+    let mut read = conn.prepare("SELECT x FROM t ORDER BY rowid").unwrap();
+    let row = read
+        .run_one_step_blocking(|| Ok(()), || Ok(()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.get::<i64>(0).unwrap(), 1);
+    let begin = conn.wal_insert_begin();
+    assert!(matches!(begin, Err(LimboError::Busy)), "{begin:?}");
+    assert_eq!(
+        read.run_collect_rows().unwrap(),
+        [vec![turso_core::Value::from_i64(2)]]
+    );
+    conn.wal_insert_begin().unwrap();
+    conn.wal_insert_end(false).unwrap();
+}
+
+#[test]
 fn test_wal_insert_frame_without_session_does_not_overwrite_committed_frames() {
     let db = TempDatabase::new_empty();
     let stale = db.connect_limbo();

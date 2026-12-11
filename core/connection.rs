@@ -285,6 +285,26 @@ pub(crate) struct StatementActivity {
     explicit_checkpoint_active: bool,
 }
 
+#[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+pub(super) struct WalInsertSession {
+    _mode: crate::database::JournalModeReadGuard,
+    transaction_generation: u64,
+}
+
+#[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+impl WalInsertSession {
+    fn require_current_transaction(&self, conn: &Connection) -> Result<()> {
+        if conn.get_auto_commit()
+            || self.transaction_generation != conn.explicit_transaction_generation()
+        {
+            return Err(LimboError::TxError(
+                "the raw WAL transaction has ended".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub(crate) struct ExplicitCheckpointGuard {
     activity: Arc<Mutex<StatementActivity>>,
     pager: Arc<Pager>,
@@ -471,6 +491,7 @@ pub struct Connection {
     /// When the explicit transaction started. Valid only while autocommit is
     /// off; see `start_explicit_transaction`.
     explicit_transaction_start: RwLock<Option<WallClockInstant>>,
+    explicit_transaction_generation: AtomicU64,
     /// The times of the client command being executed, set by a server that
     /// receives commands. See `Connection::set_command_times`.
     command_times: RwLock<Option<crate::dialect::StatementTimes>>,
@@ -615,6 +636,13 @@ pub struct Connection {
     interrupt_requested: AtomicBool,
     /// Whether this is an internal connection used for MVCC bootstrap
     is_mvcc_bootstrap_connection: AtomicBool,
+    /// A private bootstrap connection may run SQL while its caller holds the journal-mode lock.
+    private_mvcc_bootstrap: bool,
+    /// Last journal-mode generation applied to this connection's pager and prepared statements.
+    journal_mode_generation: AtomicU64,
+    /// Pins the journal mode from raw WAL session start through its final schema refresh.
+    #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+    wal_insert_session: Mutex<Option<WalInsertSession>>,
     /// Whether pragma foreign_keys=ON for this connection
     fk_pragma: CompiledFlag,
     /// The namespace whose objects this connection is dropping one statement
@@ -803,6 +831,7 @@ impl Connection {
             database_schemas: RwLock::new(HashMap::default()),
             auto_commit: AtomicBool::new(true),
             explicit_transaction_start: RwLock::new(None),
+            explicit_transaction_generation: AtomicU64::new(0),
             command_times: RwLock::new(None),
             transaction_state: AtomicTransactionState::new(TransactionState::None),
             poisoned_tx: AtomicBool::new(false),
@@ -861,6 +890,12 @@ impl Connection {
             query_timeout_ms: AtomicU64::new(0),
             interrupt_requested: AtomicBool::new(false),
             is_mvcc_bootstrap_connection: AtomicBool::new(is_mvcc_bootstrap_connection),
+            private_mvcc_bootstrap: is_mvcc_bootstrap_connection,
+            journal_mode_generation: AtomicU64::new(
+                db.journal_mode_generation.load(Ordering::Acquire),
+            ),
+            #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+            wal_insert_session: Mutex::new(None),
             full_column_names: CompiledFlag::new(false),
             short_column_names: CompiledFlag::new(true),
             #[cfg(feature = "simulator")]
@@ -1220,6 +1255,7 @@ impl Connection {
         input: &str,
         origin: StatementOrigin,
     ) -> Result<(Program, Arc<Pager>, QueryMode)> {
+        let _mode = self.pin_sql_journal_mode()?;
         self.maybe_update_schema();
 
         let syms = self.syms.read();
@@ -1431,7 +1467,37 @@ impl Connection {
         result
     }
 
-    /// Whether this is an internal connection used for MVCC bootstrap
+    pub(crate) fn pin_sql_journal_mode(
+        &self,
+    ) -> Result<Option<crate::database::JournalModeReadGuard>> {
+        if self.private_mvcc_bootstrap {
+            return Ok(None);
+        }
+        self.pin_journal_mode().map(Some)
+    }
+
+    fn pin_journal_mode(&self) -> Result<crate::database::JournalModeReadGuard> {
+        let guard = self.db.pin_journal_mode()?;
+        if self.journal_mode_generation.load(Ordering::Acquire) != guard.generation {
+            // A switch writes the header outside the WAL and can replace negative
+            // MVCC roots without changing the schema cookie. Drop both old views
+            // before allowing another operation to compile or run on this pager.
+            let published = self.db.clone_schema();
+            let mut schema = self.schema.write();
+            if self.journal_mode_generation.load(Ordering::Relaxed) != guard.generation {
+                let pager = self.pager.load();
+                pager.clear_page_cache(false);
+                pager.set_schema_cookie(None);
+                *schema = published;
+                self.bump_prepare_context_generation();
+                self.journal_mode_generation
+                    .store(guard.generation, Ordering::Release);
+            }
+        }
+        Ok(guard)
+    }
+
+    /// Whether this is an internal connection used for MVCC bootstrap.
     pub fn is_mvcc_bootstrap_connection(&self) -> bool {
         self.is_mvcc_bootstrap_connection.load(Ordering::SeqCst)
     }
@@ -2253,13 +2319,36 @@ impl Connection {
     /// If attempt to write frame at the position `frame_no` will create gap in the WAL - method will return error
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_frame(&self, frame_no: u64, frame: &[u8]) -> Result<WalFrameInfo> {
+        // Keep end and close from releasing the writer until the VFS publishes this frame.
+        let session = self.wal_insert_session.try_lock().ok_or(LimboError::Busy)?;
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".into()));
+        }
+        let _standalone_mode = if let Some(session) = session.as_ref() {
+            session.require_current_transaction(self)?;
+            None
+        } else {
+            // The C API can call this directly inside a SQL write transaction.
+            Some(self.pin_journal_mode()?)
+        };
         self.pager.load().wal_insert_frame(frame_no, frame)
     }
 
     /// Start WAL session by initiating read+write transaction for this connection
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_begin(&self) -> Result<()> {
+        let mut session = self.wal_insert_session.try_lock().ok_or(LimboError::Busy)?;
+        if self.is_closed() {
+            return Err(LimboError::InternalError("Connection closed".into()));
+        }
+        if session.is_some() || !self.get_auto_commit() {
+            return Err(LimboError::TransactionAlreadyActive);
+        }
+        let mode = self.pin_journal_mode()?;
         let pager = self.pager.load();
+        if pager.holds_read_lock() {
+            return Err(LimboError::Busy);
+        }
         pager.begin_read_tx()?;
         // Sync-engine drives WAL maintenance explicitly: any auto-restart of
         // the WAL header here would invalidate the watermarks the caller has
@@ -2277,6 +2366,10 @@ impl Connection {
             schema_did_change: false,
         });
         self.start_explicit_transaction(pager.io.current_time_wall_clock());
+        *session = Some(WalInsertSession {
+            _mode: mode,
+            transaction_generation: self.explicit_transaction_generation(),
+        });
 
         Ok(())
     }
@@ -2285,8 +2378,26 @@ impl Connection {
     /// All frames written after last commit frame (db_size > 0) within the session will be rolled back
     #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
     pub fn wal_insert_end(self: &Arc<Connection>, force_commit: bool) -> Result<()> {
+        if self.try_wal_insert_end(force_commit)? {
+            Ok(())
+        } else {
+            Err(LimboError::Busy)
+        }
+    }
+
+    /// Returns false when another raw operation is in progress and the caller
+    /// must retry. Any other result ends the caller's session.
+    #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+    pub fn try_wal_insert_end(self: &Arc<Connection>, force_commit: bool) -> Result<bool> {
         use crate::{return_if_io, types::IOResult};
 
+        let Some(mut session) = self.wal_insert_session.try_lock() else {
+            return Ok(false);
+        };
+        let owner = session
+            .take()
+            .ok_or_else(|| LimboError::TxError("no raw WAL session is active".into()))?;
+        owner.require_current_transaction(self)?;
         {
             let pager = self.pager.load();
 
@@ -2295,6 +2406,11 @@ impl Connection {
                     "wal_insert_end called without a wal".to_string(),
                 ));
             };
+            if !wal.holds_write_lock() {
+                return Err(LimboError::TxError(
+                    "the raw WAL transaction has ended".into(),
+                ));
+            }
 
             let commit_err = if force_commit {
                 pager
@@ -2344,9 +2460,10 @@ impl Connection {
             }
         }
 
+        drop(session);
         // let's re-parse schema from scratch if schema cookie changed compared to the our in-memory view of schema
         self.maybe_reparse_schema()?;
-        Ok(())
+        Ok(true)
     }
 
     /// Flush dirty pages to disk.
@@ -2354,6 +2471,7 @@ impl Connection {
         if self.is_closed() {
             return Err(LimboError::InternalError("Connection closed".to_string()));
         }
+        let _mode = self.pin_journal_mode()?;
         let pager = self.pager.load();
         pager.io.block(|| pager.cacheflush())
     }
@@ -2369,6 +2487,7 @@ impl Connection {
         // while statements are active — same rule as PRAGMA wal_checkpoint.
         // The guard also rejects new statements until the checkpoint finishes
         // and cleans up pager checkpoint state if we bail out mid-flight.
+        let _mode = self.pin_journal_mode()?;
         let _checkpoint_guard = self.begin_explicit_checkpoint(self.pager.load().clone(), false)?;
         if let Some(mv_store) = self.mv_store().as_ref() {
             let mode = if self.experimental_mvcc_passive_checkpoint_enabled() {
@@ -2429,7 +2548,15 @@ impl Connection {
                 "cannot close a connection while a commit is in progress",
             ));
         }
-        self.closed.store(true, Ordering::SeqCst);
+        // A raw frame write can run in a standalone SQL transaction. Do not
+        // release its writer while its VFS request is in flight.
+        #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+        let mut session = self.wal_insert_session.try_lock().ok_or(LimboError::Busy)?;
+        if self.closed.swap(true, Ordering::SeqCst) {
+            return Ok(());
+        }
+        #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+        let raw_session = session.take();
         let pager = self.pager.load();
 
         match self.get_tx_state() {
@@ -2443,17 +2570,23 @@ impl Connection {
                             mv_store.rollback_tx(tx_id, pager.clone(), self, MAIN_DB_ID);
                         }
                     }
+                    // A raw WAL session in MVCC holds a physical writer as well.
+                    #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
+                    if raw_session.is_some() && pager.holds_write_lock() {
+                        pager.rollback(false, self, true);
+                        pager.end_write_tx();
+                    }
                     pager.end_read_tx();
                 } else {
                     pager.rollback_tx(self);
                 }
-                // Roll back all attached DB transactions regardless of main
-                // DB mode — a :memory: attached DB may use WAL even when the
-                // main DB uses MVCC.
-                self.rollback_attached_mvcc_txs(false);
-                self.rollback_attached_wal_txns();
                 self.set_tx_state(TransactionState::None);
             }
+        }
+        self.rollback_attached_mvcc_txs(false);
+        self.rollback_attached_wal_txns();
+        if !self.has_active_root_statement() {
+            self.release_closed_attachment_pins();
         }
         self.index_methods_on_transaction_rolled_back();
         self.clear_mvcc_log_meta();
@@ -2470,11 +2603,20 @@ impl Connection {
             && !is_memory_db
             && should_checkpoint_on_close
         {
-            self.pager
-                .load()
-                .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
+            if let Ok(_mode) = self.pin_journal_mode() {
+                self.pager
+                    .load()
+                    .checkpoint_shutdown(self.wal_auto_actions(), self.get_sync_mode())?;
+            }
         };
         Ok(())
+    }
+
+    /// A parked statement can still need the attached pagers to finish cleanup.
+    pub(crate) fn release_closed_attachment_pins(&self) {
+        for entry in self.attached_databases.write().index_to_data.values_mut() {
+            entry.journal_modes.take();
+        }
     }
 
     /// Disable every automatic WAL maintenance action for this connection
@@ -2907,6 +3049,13 @@ impl Connection {
         self.auto_commit.load(Ordering::SeqCst)
     }
 
+    /// Identifies the last explicit transaction started on this connection.
+    /// Each BEGIN or outermost SAVEPOINT starts a new generation, even if the
+    /// host gives consecutive transactions the same start time.
+    pub fn explicit_transaction_generation(&self) -> u64 {
+        self.explicit_transaction_generation.load(Ordering::SeqCst)
+    }
+
     /// Sets the times of the client command that is about to run, or clears
     /// them with `None`. While set, every statement of the command reports
     /// `times.statement` as its start, and a statement in autocommit mode
@@ -2934,6 +3083,8 @@ impl Connection {
     pub(crate) fn start_explicit_transaction(&self, now: WallClockInstant) {
         let start = self.command_times().map_or(now, |times| times.transaction);
         *self.explicit_transaction_start.write() = Some(start);
+        self.explicit_transaction_generation
+            .fetch_add(1, Ordering::SeqCst);
         self.auto_commit.store(false, Ordering::SeqCst);
     }
 

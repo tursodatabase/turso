@@ -58,6 +58,7 @@ pub(crate) fn turso_error_to_py_err(err: TursoError) -> PyErr {
         rsapi::TursoError::DatabaseFull(message) => DatabaseFull::new_err(message),
         rsapi::TursoError::NotAdb(message) => NotAdb::new_err(message),
         rsapi::TursoError::Corrupt(message) => Corrupt::new_err(message),
+        rsapi::TursoError::JournalModeUncertain(message) => IoError::new_err(message),
         rsapi::TursoError::IoError(kind, op) => IoError::new_err(format!("{op}: {kind:?}")),
         rsapi::TursoError::Mismatch(message) => Mismatch::new_err(message),
     }
