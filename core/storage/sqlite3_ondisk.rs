@@ -2020,7 +2020,7 @@ impl StreamingWalReader {
         if max_frame > 0 {
             let mut frame_cache = wfs.runtime.frame_cache.lock();
             for frames in frame_cache.values_mut() {
-                frames.retain(|&f| f <= max_frame);
+                frames.retain(|f| *f <= max_frame);
             }
             frame_cache.retain(|_, frames| !frames.is_empty());
             let header = wfs.metadata.wal_header.lock();
@@ -2769,7 +2769,10 @@ mod tests {
         assert_ne!(guard.metadata.last_checksum, after_frame3_checksum);
 
         let frame_cache = guard.runtime.frame_cache.lock();
-        assert_eq!(frame_cache.get(&1), Some(&vec![1u64]));
+        assert_eq!(
+            frame_cache.get(&1).map(|frames| frames.as_slice()),
+            Some(&[1u64][..])
+        );
         assert!(frame_cache.get(&2).is_none());
     }
 
