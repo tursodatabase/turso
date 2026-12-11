@@ -627,6 +627,136 @@ fn interleaved_transactions_get_distinct_version_ids() {
     assert_eq!(ids.len(), 1000);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum SavepointOp {
+    BeginStatement,
+    ReleaseStatement,
+    RollbackStatement,
+    BeginNamed,
+    ReleaseNamed,
+    RollbackToNamed,
+    ChangeHeader,
+}
+
+/// Runs every sequence of six operations, and compares the header of the transaction
+/// with a model in which each savepoint copies the header when it begins.
+#[test]
+fn savepoint_rollback_restores_the_header() {
+    use SavepointOp::*;
+    const OPS: [SavepointOp; 7] = [
+        BeginStatement,
+        ReleaseStatement,
+        RollbackStatement,
+        BeginNamed,
+        ReleaseNamed,
+        RollbackToNamed,
+        ChangeHeader,
+    ];
+
+    let db = MvccTestDb::new();
+    let store = &db.mvcc_store;
+    for sequence in 0..OPS.len().pow(6) {
+        let ops: Vec<SavepointOp> = (0..6)
+            .map(|i| OPS[sequence / OPS.len().pow(i) % OPS.len()])
+            .collect();
+        let tx_id = TxID::MAX - 1;
+        store
+            .txs
+            .try_insert(tx_id, new_tx_in(tx_id, 1, TransactionState::Active))
+            .unwrap();
+
+        // The user version in the header, and whether the header is dirty.
+        let mut header = (0, false);
+        let mut savepoints = vec![];
+        for (i, op) in ops.iter().enumerate() {
+            let in_statement = matches!(savepoints.last(), Some((BeginStatement, _)));
+            let named = savepoints
+                .iter()
+                .rposition(|(kind, _)| matches!(kind, BeginNamed));
+            match op {
+                BeginStatement => {
+                    store.begin_savepoint(tx_id);
+                    savepoints.push((BeginStatement, header));
+                }
+                ReleaseStatement => {
+                    store.release_savepoint(tx_id);
+                    if in_statement {
+                        savepoints.pop();
+                    }
+                }
+                RollbackStatement => {
+                    store.rollback_first_savepoint(tx_id).unwrap();
+                    if in_statement {
+                        header = savepoints.pop().unwrap().1;
+                    }
+                }
+                BeginNamed => {
+                    store.begin_named_savepoint(tx_id, "sp".to_string(), false, 0);
+                    savepoints.push((BeginNamed, header));
+                }
+                ReleaseNamed => {
+                    store.release_named_savepoint(tx_id, "sp").unwrap();
+                    savepoints.truncate(named.unwrap_or(savepoints.len()));
+                }
+                RollbackToNamed => {
+                    store.rollback_to_named_savepoint(tx_id, "sp").unwrap();
+                    if let Some(named) = named {
+                        savepoints.truncate(named + 1);
+                        header = savepoints[named].1;
+                    }
+                }
+                ChangeHeader => {
+                    header = (i as i32 + 1, true);
+                    store
+                        .with_header_mut(|h| h.user_version = header.0.into(), Some(&tx_id))
+                        .unwrap();
+                }
+            }
+            let tx = store.txs.get(&tx_id).unwrap();
+            let tx = tx.value();
+            let actual = (
+                tx.header.read().user_version.get(),
+                tx.header_dirty.load(Ordering::Acquire),
+            );
+            assert_eq!(actual, header, "after {:?}", &ops[..=i]);
+        }
+        store.txs.remove(&tx_id);
+    }
+}
+
+#[test]
+fn statement_rollback_restores_the_header_from_before_the_upgrade_to_exclusive() {
+    let db = MvccTestDb::new();
+    let store = &db.mvcc_store;
+    let pager = db.conn.pager.load().clone();
+    let tx_id = store.begin_tx(pager.clone()).unwrap();
+    let header = || {
+        let tx = store.txs.get(&tx_id).unwrap();
+        let user_version = tx.value().header.read().user_version.get();
+        (
+            user_version,
+            tx.value().header_dirty.load(Ordering::Acquire),
+        )
+    };
+    let set_user_version = |version: i32, tx_id: Option<&TxID>| {
+        store
+            .with_header_mut(|h| h.user_version = version.into(), tx_id)
+            .unwrap()
+    };
+    set_user_version(1, None);
+
+    store.begin_savepoint(tx_id);
+    store
+        .begin_exclusive_tx(pager, Some(tx_id), &db.conn, None)
+        .unwrap();
+    assert_eq!(header(), (1, false));
+    set_user_version(2, Some(&tx_id));
+    assert_eq!(header(), (2, true));
+
+    store.rollback_first_savepoint(tx_id).unwrap();
+    assert_eq!(header(), (0, false));
+}
+
 #[test]
 fn mvcc_active_read_tx_blocks_vacuum_gate() {
     let db = MvccTestDb::new();

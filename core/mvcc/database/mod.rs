@@ -28,7 +28,7 @@ use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
 use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Arc;
-use crate::sync::{Mutex, RwLock};
+use crate::sync::{Mutex, RwLock, RwLockWriteGuard};
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
 use crate::types::compare_immutable;
@@ -1142,13 +1142,20 @@ enum SavepointKind {
     },
 }
 
+/// The header of a transaction when a savepoint began.
+#[derive(Debug)]
+struct SavedHeader {
+    header: DatabaseHeader,
+    dirty: bool,
+}
+
 /// Tracks row/index version deltas created inside a single savepoint scope.
 #[derive(Debug, Default)]
 pub struct Savepoint {
     kind: SavepointKind,
     deferred_fk_violations: isize,
-    header: DatabaseHeader,
-    header_dirty: bool,
+    /// `None` while the transaction has not changed its header since this savepoint began.
+    saved_header: Option<SavedHeader>,
     /// Versions CREATED during this savepoint (insert operations).
     /// On rollback: these versions are removed from their chains.
     created_table_versions: Vec<(RowID, u64)>,
@@ -1190,8 +1197,6 @@ impl Savepoint {
         name: String,
         starts_transaction: bool,
         deferred_fk_violations: isize,
-        header: DatabaseHeader,
-        header_dirty: bool,
         write_set_len_at_begin: usize,
     ) -> Self {
         Self {
@@ -1200,8 +1205,6 @@ impl Savepoint {
                 starts_transaction,
             },
             deferred_fk_violations,
-            header,
-            header_dirty,
             write_set_len_at_begin,
             ..Default::default()
         }
@@ -1421,6 +1424,20 @@ impl<A: RowVersionAllocator> Transaction<A> {
         }
     }
 
+    /// Locks the header for a change. Each open savepoint that has no copy of the
+    /// header takes one first, so that its rollback can restore the header.
+    fn header_mut(&self) -> RwLockWriteGuard<'_, DatabaseHeader> {
+        let header = self.header.write();
+        let dirty = self.header_dirty.load(Ordering::Acquire);
+        for savepoint in self.savepoint_stack.write().open.iter_mut() {
+            savepoint.saved_header.get_or_insert(SavedHeader {
+                header: *header,
+                dirty,
+            });
+        }
+        header
+    }
+
     /// Adds a chain that this transaction just wrote for the first time. The caller
     /// must make sure that the chain had no version of this transaction before the
     /// write, because the write set does not check for duplicates.
@@ -1435,8 +1452,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Begin a new savepoint for statement-level tracking.
     fn begin_savepoint(&self) {
-        let header = *self.header.read();
-        let header_dirty = self.header_dirty.load(Ordering::Acquire);
         let write_set_len_at_begin = self.write_set.lock().len();
         let mut savepoints = self.savepoint_stack.write();
         tracing::debug!(
@@ -1450,8 +1465,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
             .map(std::mem::take)
             .unwrap_or_default();
         savepoints.open.push(Savepoint {
-            header,
-            header_dirty,
             write_set_len_at_begin,
             ..spare
         });
@@ -1474,15 +1487,11 @@ impl<A: RowVersionAllocator> Transaction<A> {
             depth,
             name
         );
-        let header = *self.header.read();
-        let header_dirty = self.header_dirty.load(Ordering::Acquire);
         let write_set_len = self.write_set.lock().len();
         self.savepoint_stack.write().open.push(Savepoint::named(
             name,
             starts_transaction,
             deferred_fk_violations,
-            header,
-            header_dirty,
             write_set_len,
         ));
         self.opened_savepoint.store(true, Ordering::Release);
@@ -1593,8 +1602,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
             }
         );
         let deferred_fk_violations = savepoints.open[target_idx].deferred_fk_violations;
-        let header = savepoints.open[target_idx].header;
-        let header_dirty = savepoints.open[target_idx].header_dirty;
         // The rollback of the drained savepoints shortens the write set to this
         // length after this function returns.
         let write_set_len_at_begin = savepoints.open[target_idx].write_set_len_at_begin;
@@ -1604,8 +1611,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
             target_name,
             starts_transaction,
             deferred_fk_violations,
-            header,
-            header_dirty,
             write_set_len_at_begin,
         ));
         Some(SavepointRollbackResult {
@@ -6931,7 +6936,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             tx.value()
                 .pager_commit_lock_held
                 .store(true, Ordering::Release);
-            *tx.value().header.write() = header;
+            *tx.value().header_mut() = header;
             tracing::trace!(
                 "begin_exclusive_tx(tx_id={}, begin_ts={}) - upgraded existing transaction",
                 tx_id,
@@ -7374,8 +7379,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .txs
                 .get(tx_id)
                 .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
-            let header = tx.value();
-            let mut header = header.header.write();
+            let mut header = tx.value().header_mut();
             tracing::debug!("with_header_mut read: header={:?}", header);
             let out = f(&mut header);
             // Commit path consults this flag to decide whether a header-only logical-log record
@@ -7852,8 +7856,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn rollback_savepoint_changes(&self, tx_id: TxID, savepoint: Savepoint) {
         let Savepoint {
-            header,
-            header_dirty,
+            saved_header,
             created_table_versions,
             created_index_versions,
             deleted_table_versions,
@@ -7971,8 +7974,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
         let tx = tx.value();
         Self::remove_rolled_back_chains_from_write_set(tx, write_set_len_at_begin);
-        *tx.header.write() = header;
-        tx.header_dirty.store(header_dirty, Ordering::Release);
+        if let Some(SavedHeader { header, dirty }) = saved_header {
+            *tx.header.write() = header;
+            tx.header_dirty.store(dirty, Ordering::Release);
+        }
     }
 
     // Rollback can make an old integer rowid visible again without going through INSERT.
