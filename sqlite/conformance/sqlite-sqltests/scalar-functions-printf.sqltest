@@ -1,5 +1,36 @@
 @database :memory:
 
+test printf-unsupported-short-length-modifiers {
+    SELECT quote(printf('%hd', 5)),
+           quote(printf('a%hd', 5)),
+           quote(printf('%hhd', 5)),
+           quote(printf('a%lhd', 5)),
+           quote(format('%hd', 5)),
+           quote(format('a%hhd', 5));
+}
+expect {
+    NULL|'a'|NULL|'a'|NULL|'a'
+}
+
+test printf-short-length-stops-formatting {
+    SELECT quote(printf('%d%hd%d', 1, 2, 3)),
+           quote(printf('%n%hd%d', 2, 3)),
+           quote(printf('a%*.*hd%d', 4, 2, 5, 6));
+}
+expect {
+    '1'|''|'a'
+}
+
+test printf-supported-long-length-modifiers {
+    SELECT printf('%ld', 4294967296),
+           printf('%lld', 4294967296),
+           format('%ld', 4294967296),
+           format('%lld', 4294967296);
+}
+expect {
+    4294967296|4294967296|4294967296|4294967296
+}
+
 test printf-character-nul {
     SELECT hex(printf('%c', char(0) || 'a')),
            hex(printf('%c', '')),
