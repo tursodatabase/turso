@@ -1069,6 +1069,7 @@ struct TableAccessPlan {
     join: JoinN,
     /// Each table position contains an optional unmatched-right plan.
     /// `None` means no extra read, or a default scan when the join needs one.
+    /// The list is empty when no table has a plan.
     unmatched_right_rows_plans: Vec<Option<UnmatchedRightRowsPlan>>,
     subquery_calls: SmallVec<[CorrelatedSubqueryEstimate; 2]>,
     order_target: Option<OrderTarget>,
@@ -3101,6 +3102,9 @@ fn find_table_access_plan(
 /// SQLite plans this read as a new query over one table. The read uses only
 /// WHERE terms whose source tables are available. It does not use ON terms
 /// because those terms decide which right rows match.
+///
+/// Returns the plan of each joined table, or an empty list when no table has
+/// a plan.
 fn plan_unmatched_right_rows(
     planning_context: &JoinPlanningContext,
     base_table_rows: &[RowCountEstimate],
@@ -3116,8 +3120,10 @@ fn plan_unmatched_right_rows(
         params,
         ..
     } = *planning_context;
-    let table_numbers = best_plan.table_numbers().collect::<Vec<_>>();
-    let mut plans = vec![None; table_references.joined_tables().len()];
+    // Most statements have no RIGHT or FULL JOIN. Their lists stay empty, so
+    // the plan of each SELECT, UPDATE and DELETE does not allocate them.
+    let mut table_numbers = Vec::new();
+    let mut plans = Vec::new();
 
     for (table_index, table) in table_references.joined_tables().iter().enumerate() {
         // B-tree and virtual sources use the normal access planner again.
@@ -3129,6 +3135,10 @@ fn plan_unmatched_right_rows(
                 .is_some_and(JoinInfo::keeps_right_rows)
         {
             continue;
+        }
+        if plans.is_empty() {
+            table_numbers = best_plan.table_numbers().collect::<Vec<_>>();
+            plans = vec![None; table_references.joined_tables().len()];
         }
 
         let loop_index = table_numbers
@@ -3828,12 +3838,10 @@ fn apply_table_access_plan(
         }
     }
 
-    for (table, plan) in table_references
-        .joined_tables_mut()
-        .iter_mut()
-        .zip(unmatched_right_rows_plans)
-    {
-        table.unmatched_right_rows_plan = plan.map(Box::new);
+    // The list is empty when no table has a plan.
+    let mut unmatched_right_rows_plans = unmatched_right_rows_plans.into_iter();
+    for table in table_references.joined_tables_mut() {
+        table.unmatched_right_rows_plan = unmatched_right_rows_plans.next().flatten().map(Box::new);
     }
 
     let mut probe_pos_by_table: Vec<Option<usize>> =
