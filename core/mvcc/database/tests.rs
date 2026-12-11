@@ -1399,7 +1399,7 @@ fn test_snapshot_isolation_tx_visible1() {
         // tx 8 with Preparing(3): current_tx (begin_ts=4) can speculatively read
         (8, new_tx(8, 1, TransactionState::Preparing(3))),
     ]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let finalized_tx_states = FinalizedTxStates::new();
 
     let current_tx = new_tx(4, 4, TransactionState::Preparing(7));
 
@@ -1501,8 +1501,10 @@ fn test_snapshot_isolation_tx_visible1() {
 #[test]
 fn test_visibility_uses_finalized_state_for_removed_committed_tx() {
     let txs: SkipMap<TxID, Transaction> = SkipMap::new();
-    let finalized_tx_states: SkipMap<TxID, TransactionState> =
-        SkipMap::from_iter([(42, TransactionState::Committed(5))]);
+    let finalized_tx_states = FinalizedTxStates::new();
+    finalized_tx_states
+        .try_insert(42, TransactionState::Committed(5))
+        .unwrap();
     let reader = new_tx(7, 10, TransactionState::Active);
 
     let inserted_row = RowVersion {
@@ -1577,7 +1579,7 @@ fn test_gc_keeps_finalized_tx_state_of_tx_still_in_txs() {
 fn test_commit_dependency_speculative_read() {
     let txs: SkipMap<TxID, Transaction> =
         SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let finalized_tx_states = FinalizedTxStates::new();
 
     // Reader with begin_ts=10 > end_ts=5 → speculative read → dependency
     let reader = new_tx(2, 10, TransactionState::Active);
@@ -1611,7 +1613,7 @@ fn test_commit_dependency_speculative_read() {
 fn test_commit_dependency_cascade_abort() {
     let txs: SkipMap<TxID, Transaction> =
         SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let finalized_tx_states = FinalizedTxStates::new();
 
     let reader = new_tx(2, 10, TransactionState::Active);
 
@@ -1686,7 +1688,7 @@ fn test_commit_dependency_speculative_ignore() {
         (1, new_tx(1, 1, TransactionState::Committed(2))),
         (3, new_tx(3, 3, TransactionState::Preparing(5))),
     ]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let finalized_tx_states = FinalizedTxStates::new();
 
     // Reader with begin_ts=10 > end_ts=5: will speculatively ignore (treat as deleted)
     let reader = new_tx(4, 10, TransactionState::Active);
@@ -1839,7 +1841,7 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
 fn test_commit_dependency_multiple_reads_dedup() {
     let txs: SkipMap<TxID, Transaction> =
         SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
-    let finalized_tx_states: SkipMap<TxID, TransactionState> = SkipMap::new();
+    let finalized_tx_states = FinalizedTxStates::new();
 
     let reader = new_tx(2, 10, TransactionState::Active);
 

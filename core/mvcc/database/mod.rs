@@ -4740,6 +4740,66 @@ pub struct GcDebugSnapshot {
     pub backfill_floor: WalPos,
 }
 
+/// The number of shards of a map that has transaction ids as keys. The ids come from a
+/// counter, so their low bits spread the transactions evenly.
+const TX_SHARDS: usize = 64;
+
+fn tx_shard_index(tx_id: TxID) -> usize {
+    tx_id as usize % TX_SHARDS
+}
+
+/// The final states of transactions that left `MvStore::txs`, by id.
+#[derive(Debug)]
+pub(crate) struct FinalizedTxStates {
+    shards: [RwLock<HashMap<TxID, TransactionState>>; TX_SHARDS],
+}
+
+impl FinalizedTxStates {
+    pub(crate) fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| RwLock::new(HashMap::default())),
+        }
+    }
+
+    pub(crate) fn get(&self, tx_id: &TxID) -> Option<TransactionState> {
+        self.shards[tx_shard_index(*tx_id)]
+            .read()
+            .get(tx_id)
+            .copied()
+    }
+
+    pub(crate) fn try_insert(
+        &self,
+        tx_id: TxID,
+        state: TransactionState,
+    ) -> Result<(), TryReserveError> {
+        let mut shard = self.shards[tx_shard_index(tx_id)].write();
+        shard.try_reserve(1)?;
+        shard.insert(tx_id, state);
+        Ok(())
+    }
+
+    /// Removes the states of the transactions that `keep` refuses. Returns their number.
+    fn retain(&self, keep: impl Fn(TxID) -> bool) -> usize {
+        let mut removed = 0;
+        for shard in &self.shards {
+            let mut shard = shard.write();
+            let before = shard.len();
+            shard.retain(|tx_id, _| keep(*tx_id));
+            removed += before - shard.len();
+            if shard.len() < shard.capacity() / 4 {
+                let capacity = shard.capacity() / 4;
+                shard.shrink_to(capacity);
+            }
+        }
+        removed
+    }
+
+    fn len(&self) -> usize {
+        self.shards.iter().map(|shard| shard.read().len()).sum()
+    }
+}
+
 /// A multi-version concurrency control database.
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
@@ -4777,7 +4837,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     txs: SkipMap<TxID, Transaction<A>, BasicComparator, A>,
     /// Final state for removed transactions. Readers may still race with stale TxID
     /// references in row versions after a transaction is removed from `txs`.
-    finalized_tx_states: SkipMap<TxID, TransactionState, BasicComparator, A>,
+    finalized_tx_states: FinalizedTxStates,
     /// Allocator backing every skiplist in this store, including lazily
     /// created per-index maps in `index_rows`.
     alloc: A,
@@ -5013,7 +5073,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             index_rows_epoch: AtomicU64::new(0),
             table_rows_epoch: AtomicU64::new(0),
             txs: SkipMap::new_in(alloc.clone()),
-            finalized_tx_states: SkipMap::new_in(alloc.clone()),
+            finalized_tx_states: FinalizedTxStates::new(),
             checkpoint_dirty_table_keys: SkipMap::new_in(alloc.clone()),
             checkpoint_dirty_index_keys: SkipMap::new_in(alloc.clone()),
             alloc,
@@ -5326,7 +5386,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             "MVCC VACUUM reset requires checkpointed index versions to be cleared"
         );
         turso_assert!(
-            self.finalized_tx_states.is_empty(),
+            self.finalized_tx_states.len() == 0,
             "MVCC VACUUM reset requires finalized transaction cache to be cleared"
         );
         // Drop empty buckets left by checkpoint GC: their table_ids reference
@@ -8840,25 +8900,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     }
 
     fn prune_finalized_tx_states(&self, referenced_tx_ids: &HashSet<TxID>) -> usize {
-        if self.finalized_tx_states.is_empty() {
-            return 0;
-        }
-
-        let to_remove: Vec<TxID> = self
-            .finalized_tx_states
-            .iter()
-            .filter_map(|entry| {
-                let tx_id = *entry.key();
-                let still_retiring = self.txs.contains_key(&tx_id);
-                (!referenced_tx_ids.contains(&tx_id) && !still_retiring).then_some(tx_id)
-            })
-            .collect();
-
-        for tx_id in &to_remove {
-            self.finalized_tx_states.remove(tx_id);
-        }
-
-        to_remove.len()
+        self.finalized_tx_states
+            .retain(|tx_id| referenced_tx_ids.contains(&tx_id) || self.txs.get(&tx_id).is_some())
     }
 
     /// Apply GC rules to a single version chain. Returns the number removed.
@@ -11152,7 +11195,7 @@ pub fn create_seek_range<K>(
 /// 2.6. Updating a Version.
 fn is_write_write_conflict<A: ConcurrentAllocator>(
     txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    finalized_tx_states: &FinalizedTxStates,
     tx: &Transaction<A>,
     rv: &RowVersion,
 ) -> bool {
@@ -11310,7 +11353,7 @@ impl RowVersion {
         &self,
         tx: &Transaction<A>,
         txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-        finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+        finalized_tx_states: &FinalizedTxStates,
     ) -> bool {
         is_begin_visible(txs, finalized_tx_states, tx, self)
             && is_end_visible(txs, finalized_tx_states, tx, self)
@@ -11350,7 +11393,7 @@ impl RowVersion {
         &self,
         tx: &Transaction<A>,
         txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-        finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+        finalized_tx_states: &FinalizedTxStates,
     ) -> bool {
         // If the version is fully visible, it invalidates the B-tree
         if self.is_visible_to(tx, txs, finalized_tx_states) {
@@ -11470,20 +11513,19 @@ fn register_commit_dependency<A: ConcurrentAllocator>(
 
 fn lookup_tx_state<A: ConcurrentAllocator>(
     txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    finalized_tx_states: &FinalizedTxStates,
     tx_id: TxID,
 ) -> Option<TransactionState> {
     txs.get(&tx_id)
         .map(|entry| entry.value().state.load())
-        .or_else(|| finalized_tx_states.get(&tx_id).map(|entry| *entry.value()))
+        .or_else(|| finalized_tx_states.get(&tx_id))
 }
 
-fn lookup_finalized_tx_state<A: ConcurrentAllocator>(
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+fn lookup_finalized_tx_state(
+    finalized_tx_states: &FinalizedTxStates,
     tx_id: TxID,
 ) -> Option<TransactionState> {
-    finalized_tx_states.get(&tx_id).map(|entry| {
-        let state = *entry.value();
+    finalized_tx_states.get(&tx_id).inspect(|state| {
         turso_assert!(
             !matches!(
                 state,
@@ -11491,13 +11533,12 @@ fn lookup_finalized_tx_state<A: ConcurrentAllocator>(
             ),
             "finalized_tx_states contains non-final state for tx {tx_id}: {state:?}"
         );
-        state
     })
 }
 
 fn is_begin_visible<A: ConcurrentAllocator>(
     txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    finalized_tx_states: &FinalizedTxStates,
     tx: &Transaction<A>,
     rv: &RowVersion,
 ) -> bool {
@@ -11593,7 +11634,7 @@ fn is_begin_visible<A: ConcurrentAllocator>(
 
 fn is_end_visible<A: ConcurrentAllocator>(
     txs: &SkipMap<TxID, Transaction<A>, BasicComparator, A>,
-    finalized_tx_states: &SkipMap<TxID, TransactionState, BasicComparator, A>,
+    finalized_tx_states: &FinalizedTxStates,
     current_tx: &Transaction<A>,
     row_version: &RowVersion,
 ) -> bool {
