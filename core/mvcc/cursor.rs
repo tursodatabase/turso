@@ -23,7 +23,7 @@ use crate::types::{
 };
 use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, CursorWorkRef};
 use crate::vdbe::Register;
-use crate::{return_if_io, Completion, Connection, LimboError, Pager, Result};
+use crate::{return_if_io, Completion, Connection, LimboError, PageSize, Pager, Result};
 use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt::Debug;
@@ -564,6 +564,18 @@ pub(crate) struct UnopenedBTree {
     pub can_yield: bool,
 }
 
+impl UnopenedBTree {
+    /// A changed index has another [`Index`], also if its root page is the same.
+    fn is_same_btree(&self, other: &Self) -> bool {
+        let same_index = match (&self.index, &other.index) {
+            (Some(index), Some(other_index)) => Arc::ptr_eq(index, other_index),
+            (None, None) => true,
+            _ => false,
+        };
+        same_index && self.root_page == other.root_page && Arc::ptr_eq(&self.pager, &other.pager)
+    }
+}
+
 /// The B-tree cursor of an MVCC cursor. It opens at the first read of the B-tree, because a
 /// statement that finds its rows in the MvStore does not need it.
 enum LazyBTreeCursor {
@@ -786,6 +798,58 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             mvcc_peek_tx_writes: 0,
             work: new_cursor_work_handle(),
         })
+    }
+
+    /// Releases what the cursor holds for a run of a statement, so that the next run can
+    /// [restart](Self::restart) it. Returns `None` for a cursor that opened its B-tree.
+    pub(crate) fn into_idle(mut self: Box<Self>) -> Option<Box<Self>> {
+        if matches!(self.btree_cursor, LazyBTreeCursor::Opened(_)) {
+            return None;
+        }
+        self.end_new_rowid();
+        self.clear_position();
+        self.mvcc_range_end = None;
+        self.reusable_immutable_record = self
+            .reusable_immutable_record
+            .take()
+            .map(ImmutableRecord::retire)
+            .filter(|buf| buf.capacity() <= PageSize::MAX as usize)
+            .map(ImmutableRecord::from_buf);
+        Some(self)
+    }
+
+    pub(crate) fn can_restart_on(
+        &self,
+        db: &Arc<MvStore<Clock, A>>,
+        btree: &UnopenedBTree,
+    ) -> bool {
+        matches!(&self.btree_cursor, LazyBTreeCursor::Unopened(own) if own.is_same_btree(btree))
+            && Arc::ptr_eq(&self.db, db)
+    }
+
+    /// Makes an idle cursor the same as a new cursor of transaction `tx_id` on `btree`. It
+    /// keeps the allocations of the cursor.
+    pub(crate) fn restart(
+        &mut self,
+        connection: &Arc<Connection>,
+        tx_id: u64,
+        btree: UnopenedBTree,
+    ) -> Result<()> {
+        let record = self.reusable_immutable_record.take();
+        *self = Self::new_inner(
+            self.db.clone(),
+            connection,
+            tx_id,
+            btree.root_page,
+            self.mv_cursor_type.clone(),
+            LazyBTreeCursor::Unopened(btree),
+        )?;
+        self.reusable_immutable_record = record;
+        Ok(())
+    }
+
+    pub(crate) fn set_work_counters(&mut self, work: CursorWorkHandle) {
+        self.work = work;
     }
 
     /// Counts the work of this cursor in `work`, the counters of the statement that opens it.

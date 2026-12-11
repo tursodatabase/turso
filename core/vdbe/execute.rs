@@ -1355,6 +1355,7 @@ pub fn op_open_read(
             "root page should be non negative when we are not in a MVCC transaction"
         );
     }
+    let idle = state.take_idle_mvcc_cursor(*cursor_id);
     let cursors = &mut state.cursors;
     let num_columns = match cursor_type {
         CursorType::BTreeTable(table_rc) => table_rc.columns().len(),
@@ -1370,6 +1371,7 @@ pub fn op_open_read(
             mv_store,
             connection,
             tx_id: connection.get_mv_tx_id_for_db(*db)?,
+            idle,
             cursor_work: state.cursor_work.clone(),
         })
     });
@@ -13776,22 +13778,26 @@ pub fn op_open_write(
         .cursor_ref
         .get(*cursor_id)
         .expect("cursor_id should exist in cursor_ref");
-    let cursors = &mut state.cursors;
     let maybe_index = match cursor_type {
         CursorType::BTreeIndex(index) => Some(index),
         _ => None,
     };
 
     // Reuse the existing cursor if the root_page matches (same table/index)
-    let can_reuse_cursor =
-        is_btree_cursor_on_root_page(cursors.get(*cursor_id).and_then(Option::as_ref), root_page);
+    let can_reuse_cursor = is_btree_cursor_on_root_page(
+        state.cursors.get(*cursor_id).and_then(Option::as_ref),
+        root_page,
+    );
 
     if !can_reuse_cursor {
+        let idle = state.take_idle_mvcc_cursor(*cursor_id);
+        let cursors = &mut state.cursors;
         let mvcc = match (mv_store.as_ref(), connection.get_mv_tx_id_for_db(*db)) {
             (Some(mv_store), Some(tx_id)) => Some(MvccCursorOpener {
                 mv_store,
                 connection,
                 tx_id,
+                idle,
                 cursor_work: state.cursor_work.clone(),
             }),
             (Some(_), None) => {
@@ -13878,11 +13884,21 @@ struct MvccCursorOpener<'a> {
     mv_store: &'a Arc<MvStore>,
     connection: &'a Arc<Connection>,
     tx_id: u64,
+    /// The cursor that the last run of the statement left.
+    idle: Option<Box<MvCursor>>,
     cursor_work: CursorWorkHandle,
 }
 
 impl MvccCursorOpener<'_> {
     fn open(self, btree: UnopenedBTree) -> Result<Box<dyn CursorTrait>> {
+        if let Some(mut cursor) = self
+            .idle
+            .filter(|idle| idle.can_restart_on(self.mv_store, &btree))
+        {
+            cursor.restart(self.connection, self.tx_id, btree)?;
+            cursor.set_work_counters(self.cursor_work);
+            return Ok(cursor);
+        }
         let cursor =
             MvCursor::new_unopened(self.mv_store.clone(), self.connection, self.tx_id, btree)?
                 .with_work_counters(self.cursor_work);
@@ -15187,11 +15203,9 @@ pub fn op_close(
             .expect("index-method context checked above");
         state.closed_index_method_cursors.push((cursor, context));
     }
-    let cursors = &mut state.cursors;
-    cursors
-        .get_mut(*cursor_id)
-        .expect("cursor_id should be valid")
-        .take();
+    if let Some(Cursor::Dyn(cursor, ..)) = state.cursors[*cursor_id].take() {
+        state.keep_idle_mvcc_cursor(*cursor_id, cursor);
+    }
     state.cursor_databases[*cursor_id] = None;
     if let Some(deferred_seek) = state.deferred_seeks.get_mut(*cursor_id) {
         deferred_seek.take();
@@ -15613,7 +15627,7 @@ pub fn op_init_cdc_version(
         cdc_table_name,
         &escaped_cdc_table_name,
     );
-    // Any error tears down the parked state machine so a subsequent step on the
+    // Any error tears down the idle state machine so a subsequent step on the
     // same ProgramState (without an explicit reset) starts fresh instead of
     // resuming from a dangling sub-statement.
     if res.is_err() {
@@ -15724,7 +15738,7 @@ fn drive_init_cdc_version(
                 }
             },
             // Interrupt/Busy fall through to the caller, which clears the
-            // parked state machine on error.
+            // idle state machine on error.
             StepResult::Interrupt => return Err(LimboError::Interrupt.into()),
             StepResult::Busy => return Err(LimboError::Busy.into()),
         }
@@ -15743,7 +15757,7 @@ pub fn op_populate_materialized_views(
     let conn = connection.clone();
 
     // Each view is populated by its maintenance program compiled with the
-    // base table as input (every row weight +1); the statement is parked in
+    // base table as input (every row weight +1); the statement is idle in
     // ProgramState across I/O yields. The write cursor opened by the CREATE
     // program is only used to learn the view btree's root page — the
     // population program opens its own cursor.
@@ -19428,7 +19442,7 @@ pub struct OpJournalModeState {
     pub page_ref: Option<PageRef>,
     /// Abandonment guard for the WAL→MVCC switch. Armed in `Finalize` once the
     /// store is installed and the connection demoted; disarmed only on
-    /// successful bootstrap. If the statement is reset/dropped while parked at a
+    /// successful bootstrap. If the statement is reset/dropped while idle at a
     /// bootstrap yield, dropping this guard restores in-memory state.
     pub bootstrap_guard: Option<MvccBootstrapGuard>,
 }
