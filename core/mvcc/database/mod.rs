@@ -9022,6 +9022,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         id: RowID,
         row_version: RowVersion,
     ) -> Result<(RowVersions<A>, bool), TryReserveError> {
+        let written = self.write_table_chain(id, |versions| {
+            let chain_in_write_set = chain_in_write_set_of_creator(versions, &row_version);
+            self.insert_version_raw(versions, row_version)?;
+            Ok::<_, TryReserveError>(chain_in_write_set)
+        })?;
+        self.bump_table_rows_epoch();
+        Ok(written)
+    }
+
+    /// Runs `write` on the locked version chain of `id`, and returns the chain.
+    fn write_table_chain<R, E: From<TryReserveError>>(
+        &self,
+        id: RowID,
+        write: impl FnOnce(&mut RowVersionChain<A>) -> Result<R, E>,
+    ) -> Result<(RowVersions<A>, R), E> {
         // Retry if GC unlinked this slot while we waited for the write lock.
         loop {
             let entry = self.get_or_create_table_row_entry(id.clone())?;
@@ -9030,11 +9045,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             if entry.is_removed() {
                 continue;
             }
-            let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
-            self.insert_version_raw(&mut versions, row_version)?;
+            let written = write(&mut versions)?;
             drop(versions);
-            self.bump_table_rows_epoch();
-            return Ok((row_versions, chain_in_write_set));
+            return Ok((row_versions, written));
         }
     }
 
@@ -9081,9 +9094,24 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         key: Arc<SortableIndexKey>,
         row_version: RowVersion,
     ) -> Result<(Arc<SortableIndexKey>, RowVersions<A>, bool)> {
+        self.write_index_chain(index_id, key, |versions| {
+            let chain_in_write_set = chain_in_write_set_of_creator(versions, &row_version);
+            self.insert_version_raw(versions, row_version)?;
+            Ok(chain_in_write_set)
+        })
+    }
+
+    /// Runs `write` on the locked version chain of an index key, and returns the key that the
+    /// map holds and the chain.
+    fn write_index_chain<R>(
+        &self,
+        index_id: MVTableId,
+        key: Arc<SortableIndexKey>,
+        write: impl FnOnce(&mut RowVersionChain<A>) -> Result<R>,
+    ) -> Result<(Arc<SortableIndexKey>, RowVersions<A>, R)> {
         let index = self.get_or_create_index_rows(index_id)?;
         let index = index.value();
-        // Same drain-retry as `insert_version`.
+        // Same drain-retry as `write_table_chain`.
         loop {
             let entry = self.get_or_create_index_key_entry(index, key.clone())?;
             // SkipMap may keep our Arc (miss) or a pre-existing one (hit); return that
@@ -9096,10 +9124,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             if entry.is_removed() {
                 continue;
             }
-            let chain_in_write_set = chain_in_write_set_of_creator(&versions, &row_version);
-            self.insert_version_raw(&mut versions, row_version)?;
+            let written = write(&mut versions)?;
             drop(versions);
-            return Ok((canonical_key, row_versions, chain_in_write_set));
+            return Ok((canonical_key, row_versions, written));
         }
     }
 
