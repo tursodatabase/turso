@@ -52,9 +52,12 @@ struct ContextInner {
     // TODO: add abort signal
 }
 
-#[derive(Debug, Clone)]
+/// The wakers of the tasks that wait on a completion. A completion keeps its
+/// context inline: the completion is already behind an `Arc`, so the context
+/// needs no allocation of its own.
+#[derive(Debug)]
 pub struct Context {
-    inner: Arc<Mutex<ContextInner>>,
+    inner: Mutex<ContextInner>,
 }
 
 impl ContextInner {
@@ -80,7 +83,7 @@ impl Default for Context {
 impl Context {
     pub fn new() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(ContextInner::new())),
+            inner: Mutex::new(ContextInner::new()),
         }
     }
 
