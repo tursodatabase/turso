@@ -33,7 +33,7 @@ fn column(tc: TestCase, index: usize, primary: bool, config: Config) -> Column {
         DataType::Boolean,
     ];
     if config.enabled(Feature::Serial) {
-        data_types.extend([DataType::Serial, DataType::BigSerial]);
+        data_types.extend([DataType::SmallSerial, DataType::Serial, DataType::BigSerial]);
     }
     let data_type = tc.draw(gs::sampled_from(&data_types));
     let mut constraints = Vec::new();
@@ -70,9 +70,16 @@ pub(super) fn sequence(tc: TestCase, index: usize) -> Sequence {
         tc.draw(gs::sampled_from(&["seq", "sequence \"", "σ"])),
         index,
     );
+    let data_type = tc.draw(gs::sampled_from(&[
+        None,
+        Some(SequenceType::SmallInt),
+        Some(SequenceType::Integer),
+        Some(SequenceType::BigInt),
+    ]));
     if !tc.draw(gs::booleans()) {
         return Sequence {
             name,
+            data_type,
             options: None,
         };
     }
@@ -91,6 +98,7 @@ pub(super) fn sequence(tc: TestCase, index: usize) -> Sequence {
     };
     Sequence {
         name,
+        data_type,
         options: Some(SequenceOptions {
             start,
             increment,

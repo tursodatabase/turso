@@ -42,6 +42,7 @@ pub enum DataType {
     BigInt,
     Text,
     Boolean,
+    SmallSerial,
     Serial,
     BigSerial,
 }
@@ -74,7 +75,16 @@ pub struct SequenceOptions {
 #[derive(Clone, Debug)]
 pub struct Sequence {
     pub name: Identifier,
+    /// The type that `AS` names, or none for the default, bigint.
+    pub data_type: Option<SequenceType>,
     pub options: Option<SequenceOptions>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SequenceType {
+    SmallInt,
+    Integer,
+    BigInt,
 }
 
 #[derive(Clone, Debug)]
@@ -214,7 +224,10 @@ impl Column {
     }
 
     pub fn is_serial(&self) -> bool {
-        matches!(self.data_type, DataType::Serial | DataType::BigSerial)
+        matches!(
+            self.data_type,
+            DataType::SmallSerial | DataType::Serial | DataType::BigSerial
+        )
     }
 
     pub fn is_nullable(&self) -> bool {
@@ -246,6 +259,9 @@ impl Display for Statement {
             }
             Self::CreateSequence(sequence) => {
                 write!(f, "CREATE SEQUENCE {}", sequence.name)?;
+                if let Some(data_type) = sequence.data_type {
+                    write!(f, " AS {data_type}")?;
+                }
                 if let Some(options) = &sequence.options {
                     write!(
                         f,
@@ -356,8 +372,19 @@ impl Display for DataType {
             Self::BigInt => "BIGINT",
             Self::Text => "TEXT",
             Self::Boolean => "BOOLEAN",
+            Self::SmallSerial => "SMALLSERIAL",
             Self::Serial => "SERIAL",
             Self::BigSerial => "BIGSERIAL",
+        })
+    }
+}
+
+impl Display for SequenceType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::SmallInt => "SMALLINT",
+            Self::Integer => "INTEGER",
+            Self::BigInt => "BIGINT",
         })
     }
 }

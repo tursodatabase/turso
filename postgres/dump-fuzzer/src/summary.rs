@@ -301,6 +301,7 @@ impl Generated {
                 ["pg_catalog", "int8"] => "bigint",
                 ["pg_catalog", "bool"] => "boolean",
                 ["text"] | ["pg_catalog", "text"] => "text",
+                ["smallserial"] => "smallserial",
                 ["serial"] => "serial",
                 ["bigserial"] => "bigserial",
                 _ => "other",
