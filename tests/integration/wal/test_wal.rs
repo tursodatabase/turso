@@ -511,6 +511,7 @@ fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     conn.execute("UPDATE t SET v = v || 'c' WHERE id % 100 = 1")?;
     let committed_check = "SELECT count(*) FROM t WHERE v LIKE '%c'";
     let page_count = execute_and_get_ints(&conn, "PRAGMA page_count")?[0] as u64;
+    let committed_frames = wal_frame_count(&tmp_db, SPILL_TEST_PAGE_SIZE)?;
 
     conn.execute("BEGIN")?;
     conn.execute("DELETE FROM t WHERE id % 2 = 0")?;
@@ -529,13 +530,15 @@ fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     conn.execute("COMMIT")?;
 
     // The spills write each page once, and the commit writes the dirty pages
-    // again, so the WAL holds about 2 frames per page. Without the overwrite,
-    // each spill of a page appends a frame: about 9 frames per page here. The
-    // bound leaves room for changes in B-tree balancing.
-    let frames = wal_frame_count(&tmp_db, SPILL_TEST_PAGE_SIZE)?;
+    // again, so the DELETE writes about 2 frames per page. Without the
+    // overwrite, each spill of a page appends a frame: about 9 frames per page
+    // here. The bound leaves room for changes in B-tree balancing. It counts
+    // only the frames of the DELETE: the UPDATE is setup, and its number of
+    // frames changes with the build features.
+    let frames = wal_frame_count(&tmp_db, SPILL_TEST_PAGE_SIZE)? - committed_frames;
     assert!(
         frames <= 3 * page_count,
-        "WAL has {frames} frames for a database of {page_count} pages: \
+        "the DELETE wrote {frames} frames for a database of {page_count} pages: \
          a spill must write over the frame of a page that spilled before"
     );
 

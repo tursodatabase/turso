@@ -7467,6 +7467,8 @@ pub mod test {
     #[test]
     fn checksum_rewrite_continues_after_each_yield() {
         let (io, buffer_pool, wal) = make_initialized_memory_yield_wal(REWRITE_TEST_PAGE_SIZE);
+        wal.begin_read_tx().unwrap();
+        wal.begin_write_tx(WalAutoActions::empty()).unwrap();
         spill_over_an_early_frame(&io, &buffer_pool, &wal, 3);
 
         let mut yields = 0;
