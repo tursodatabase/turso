@@ -3186,7 +3186,9 @@ impl Operation {
                         && seek_def.prefix[0].eq.is_some()
                         && matches!(seek_def.start.last_component, SeekKeyComponent::None);
                 };
-                if !idx.unique {
+                // An IN column seeks once for each IN value, so the search
+                // can touch more than one row.
+                if !idx.unique || seek_def.in_key_component().is_some() {
                     return false;
                 }
                 // All index columns must have equality constraints.

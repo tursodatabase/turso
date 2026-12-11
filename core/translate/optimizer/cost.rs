@@ -266,10 +266,15 @@ pub(crate) fn is_unique_point_lookup(
 ) -> bool {
     // Only plain `=` equalities count. An `IS` equality matches NULL keys, and
     // a UNIQUE index can store many NULL keys, so a key with an `IS` component
-    // can return many rows.
+    // can return many rows. An IN seeks once for each value, so it can also
+    // return many rows.
     let eq_count = usable_constraint_refs
         .iter()
-        .take_while(|cref| cref.eq.as_ref().is_some_and(|eq| !eq.null_matching))
+        .take_while(|cref| {
+            cref.eq
+                .as_ref()
+                .is_some_and(|eq| !eq.null_matching && eq.in_values.is_none())
+        })
         .count();
     index_info.unique && eq_count >= index_info.column_count
 }
