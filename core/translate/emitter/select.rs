@@ -8,8 +8,9 @@ use crate::{
         aggregation::{columns_read_after_ungrouped_aggregation, emit_ungrouped_aggregation},
         emitter::{
             build_rowid_column, init_exists_result_regs, init_limit, payload_subtype_indexes,
-            Column, CursorID, CursorType, MaterializedBuildInput, MaterializedBuildInputMode,
-            MaterializedColumnRef, OperationMode, ResultSetColumn, TableMask, TranslateCtx,
+            Column, CursorID, CursorType, HashPayload, MaterializedBuildInput,
+            MaterializedBuildInputMode, MaterializedColumnRef, OperationMode, ResultSetColumn,
+            TableMask, TranslateCtx,
         },
         expr::expr_references_subquery_id,
         group_by::{group_by_agg_phase, group_by_emit_row_phase, EmitGroupBy, GroupByRowSource},
@@ -418,7 +419,6 @@ struct MaterializationSpec {
     mode: MaterializedBuildInputMode,
     prefix_tables: TableMask,
     key_exprs: Vec<Expr>,
-    payload_columns: Vec<MaterializedColumnRef>,
 }
 
 /// Store filtered hash-build inputs before the hash table is built.
@@ -527,9 +527,11 @@ pub(crate) fn emit_materialized_build_inputs(
                 || build_read_is_in_seek
                 || build_table.selected_index_stores_used_columns()
             {
-                let payload_columns = collect_materialized_payload_columns(plan, &included_tables)?;
-                let payload_subtypes =
-                    payload_subtype_indexes(&payload_columns, &plan.table_references)?;
+                let columns = collect_materialized_payload_columns(plan, &included_tables)?;
+                let payload = HashPayload {
+                    subtypes: payload_subtype_indexes(&columns, &plan.table_references)?,
+                    columns,
+                };
                 let key_exprs: Vec<Expr> = hash_join_op
                     .join_keys
                     .iter()
@@ -537,8 +539,7 @@ pub(crate) fn emit_materialized_build_inputs(
                     .collect();
                 let mode = MaterializedBuildInputMode::KeyPayload {
                     num_keys: key_exprs.len(),
-                    payload_columns: payload_columns.clone(),
-                    payload_subtypes,
+                    payload,
                 };
                 materializations.push(MaterializationSpec {
                     build_table_idx: hash_join_op.build_table_idx,
@@ -546,7 +547,6 @@ pub(crate) fn emit_materialized_build_inputs(
                     mode,
                     prefix_tables: included_tables,
                     key_exprs,
-                    payload_columns,
                 });
             } else {
                 // Single-table prefix: a rowid list preserves the build-side filters
@@ -557,7 +557,6 @@ pub(crate) fn emit_materialized_build_inputs(
                     mode: MaterializedBuildInputMode::RowidOnly,
                     prefix_tables: TableMask::default(),
                     key_exprs: Vec::new(),
-                    payload_columns: Vec::new(),
                 });
             }
         }
@@ -571,11 +570,9 @@ pub(crate) fn emit_materialized_build_inputs(
             MaterializedBuildInputMode::RowidOnly => {
                 std::iter::once(build_rowid_column()).try_collect()?
             }
-            MaterializedBuildInputMode::KeyPayload {
-                num_keys,
-                payload_columns,
-                payload_subtypes,
-            } => build_materialized_input_columns(*num_keys, payload_columns, payload_subtypes)?,
+            MaterializedBuildInputMode::KeyPayload { num_keys, payload } => {
+                build_materialized_input_columns(*num_keys, payload)?
+            }
         };
         let ephemeral_table = Arc::new(BTreeTable::new(
             resolver.schema().ident_rules(),
@@ -601,7 +598,6 @@ pub(crate) fn emit_materialized_build_inputs(
             ephemeral_table,
             &spec.mode,
             &spec.key_exprs,
-            &spec.payload_columns,
             &build_inputs,
         )?;
 
@@ -917,17 +913,16 @@ fn collect_materialized_payload_columns(
 ///
 /// Keys are stored first (typed as BLOB for join-key affinity handling),
 /// followed by payload columns with integer or blob affinity, then the integer
-/// subtypes of the payload columns listed in `payload_subtypes`.
+/// subtypes listed in `payload.subtypes`.
 fn build_materialized_input_columns(
     num_keys: usize,
-    payload_columns: &[MaterializedColumnRef],
-    payload_subtypes: &[usize],
+    payload: &HashPayload,
 ) -> Result<crate::alloc::Vec<Column>> {
     Ok((0..num_keys)
         .map(|i| Column::new_default_text(format!("key_{i}"), "BLOB".to_string(), None))
-        .chain(payload_columns.iter().enumerate().map(|(i, payload)| {
+        .chain(payload.columns.iter().enumerate().map(|(i, column)| {
             let name = format!("payload_{i}");
-            match payload {
+            match column {
                 MaterializedColumnRef::RowId { .. } => {
                     Column::new_default_integer(name, "INTEGER".to_string(), None)
                 }
@@ -936,8 +931,8 @@ fn build_materialized_input_columns(
                 }
             }
         }))
-        .chain(payload_subtypes.iter().map(|i| {
-            Column::new_default_integer(Some(format!("subtype_{i}")), "INTEGER".to_string(), None)
+        .chain(payload.subtypes.iter().map(|i| {
+            Column::new_default_integer(format!("subtype_{i}"), "INTEGER".to_string(), None)
         }))
         .try_collect()?)
 }
@@ -958,7 +953,6 @@ fn build_materialized_build_input_plan(
     table: Arc<BTreeTable>,
     mode: &MaterializedBuildInputMode,
     key_exprs: &[Expr],
-    payload_columns: &[MaterializedColumnRef],
     materialized_build_inputs: &HashMap<usize, MaterializedBuildInput>,
 ) -> Result<SelectPlan> {
     // Build a materialization subplan that only includes the join prefix
@@ -1140,11 +1134,7 @@ fn build_materialized_build_input_plan(
             values_type: None,
             name_source: NameSource::Expression,
         }],
-        MaterializedBuildInputMode::KeyPayload {
-            num_keys,
-            payload_subtypes,
-            ..
-        } => {
+        MaterializedBuildInputMode::KeyPayload { num_keys, payload } => {
             turso_assert!(
                 *num_keys == key_exprs.len(),
                 "materialized hash build input key count mismatch"
@@ -1161,8 +1151,8 @@ fn build_materialized_build_input_plan(
                     name_source: NameSource::Expression,
                 });
             }
-            for payload in payload_columns.iter() {
-                let expr = match payload {
+            for column in payload.columns.iter() {
+                let expr = match column {
                     MaterializedColumnRef::Column {
                         table_id,
                         column_idx,
@@ -1193,7 +1183,7 @@ fn build_materialized_build_input_plan(
             // reads it into the subtype registers of the hash table payload.
             // subtype(column) computes the column a second time; only virtual
             // generated columns pay for that.
-            for &i in payload_subtypes.iter() {
+            for &i in payload.subtypes.iter() {
                 let value = result_columns[*num_keys + i].expr.clone();
                 result_columns.push(ResultSetColumn {
                     expr: subtype_call(value),
