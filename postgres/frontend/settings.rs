@@ -10,10 +10,17 @@ pub(crate) enum SettingScope {
     Transaction,
 }
 
+/// A statement of `PREPARE` with the parameter types that PREPARE found.
+#[derive(Clone)]
+pub(crate) struct PreparedStatement {
+    pub(crate) stmt: turso_pg_parser::prepared::PgPrepareStmt,
+    pub(crate) parameters: Vec<crate::session::ParameterType>,
+}
+
 #[derive(Default)]
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
-    prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
+    prepared: Mutex<HashMap<String, PreparedStatement>>,
     /// The text of the CREATE FUNCTION statement that the session translated
     /// last, with what the statement defines. The engine gives only the
     /// text back when it stores the function, and with this the frontend
@@ -50,19 +57,20 @@ impl PgSessionState {
     pub(crate) fn prepare(
         &self,
         stmt: turso_pg_parser::prepared::PgPrepareStmt,
+        parameters: Vec<crate::session::ParameterType>,
     ) -> Result<(), turso_pg_parser::ParseError> {
         let mut prepared = self.prepared.lock().unwrap();
         if prepared.contains_key(&stmt.name) {
             return Err(turso_pg_parser::prepared::already_prepared(&stmt.name));
         }
-        prepared.insert(stmt.name.clone(), stmt);
+        prepared.insert(stmt.name.clone(), PreparedStatement { stmt, parameters });
         Ok(())
     }
 
     pub(crate) fn prepared(
         &self,
         name: &str,
-    ) -> Result<turso_pg_parser::prepared::PgPrepareStmt, turso_pg_parser::ParseError> {
+    ) -> Result<PreparedStatement, turso_pg_parser::ParseError> {
         self.prepared
             .lock()
             .unwrap()

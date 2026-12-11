@@ -134,7 +134,6 @@ expect error {
 }
 
 @setup people
-@compat-gap "syntax:prepare"
 test prepare-with-a-parameter-that-is-not-an-oid {
     PREPARE q(int) AS SELECT name FROM people WHERE id = $1;
     EXECUTE q(1);
@@ -142,8 +141,6 @@ test prepare-with-a-parameter-that-is-not-an-oid {
 expect {
     ada
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 test a-parameter-is-compared-as-an-oid {
     PREPARE z(oid) AS SELECT $1 < '9';
@@ -172,3 +169,247 @@ expect {
 }
 @sqlstate 0A000
 expect @tursopg error {}
+
+test prepare-reads-a-timestamptz-argument {
+    CREATE TABLE t (id int, ts timestamptz);
+    PREPARE ins(int, timestamptz) AS INSERT INTO t VALUES ($1, $2);
+    EXECUTE ins(1, '2026-01-01T10:00Z');
+    EXECUTE ins(2, '2026-02-03 04:05:06+02');
+    SELECT id, ts::text FROM t ORDER BY id;
+}
+expect {
+    1|2026-01-01 10:00:00+00
+    2|2026-02-03 02:05:06+00
+}
+
+test prepare-reads-each-type-of-argument {
+    PREPARE q(int, bigint, numeric, text, date, timestamp, interval, boolean) AS SELECT $1 + 1, $2 + 1, $3 + 0.5, $4 || 'x', $5 + 1, $6 + interval '1 day', $7 * 2, NOT $8;
+    EXECUTE q(1, 2, 3, 'a', '2026-01-01', '2026-01-01 00:00', '1 day', 'true');
+}
+expect {
+    2|3|3.5|ax|2026-01-02|2026-01-02 00:00:00|2 days|f
+}
+
+test prepare-reads-a-negative-number-and-a-float {
+    PREPARE q(int, float8) AS SELECT $1 * 2, $2 / 2;
+    EXECUTE q(-5, 3.5);
+}
+expect {
+    -10|1.75
+}
+
+test prepare-passes-a-null-argument {
+    PREPARE q(timestamptz, int) AS SELECT $1 IS NULL, $2 IS NULL;
+    EXECUTE q(NULL, 1);
+}
+expect {
+    t|f
+}
+
+test prepare-uses-a-parameter-twice {
+    CREATE TABLE t (id int, ts timestamptz);
+    INSERT INTO t VALUES (1, '2026-01-01+00'), (2, '2026-02-01+00');
+    PREPARE q(timestamptz) AS SELECT id FROM t WHERE ts >= $1 OR ts < $1 - interval '1 year' ORDER BY id;
+    EXECUTE q('2026-01-15+00');
+}
+expect {
+    2
+}
+
+test prepare-rejects-an-argument-that-is-not-a-value-of-the-type {
+    PREPARE q(timestamptz) AS SELECT $1;
+    EXECUTE q('not a time');
+}
+@sqlstate 22007
+expect error {}
+
+test prepare-rejects-an-integer-argument-that-is-not-an-integer {
+    PREPARE q(int) AS SELECT $1;
+    EXECUTE q('abc');
+}
+@sqlstate 22P02
+expect error {}
+
+test prepare-checks-the-count-of-arguments {
+    PREPARE q(int, int) AS SELECT $1 + $2;
+    EXECUTE q(1);
+}
+@sqlstate 42601
+expect error {}
+
+test prepare-reads-a-type-with-a-modifier {
+    PREPARE q(numeric(5, 2), varchar(3)) AS SELECT $1, $2;
+    EXECUTE q(1.239, 'abc');
+}
+expect {
+    1.239|abc
+}
+
+test prepare-refuses-a-parameter-type-that-does-not-exist-even-when-unused {
+    PREPARE q(nosuchtype) AS SELECT 1;
+}
+@sqlstate 42704
+expect error {
+    type "nosuchtype" does not exist
+}
+
+test prepare-reads-a-schema-qualified-type {
+    PREPARE q(pg_catalog.int4) AS SELECT $1 + 1;
+    EXECUTE q(1);
+}
+expect {
+    2
+}
+
+test prepare-refuses-a-modifier-that-the-type-does-not-take {
+    PREPARE q(text(5)) AS SELECT $1;
+}
+@sqlstate 42601
+expect error {}
+
+test a-string-argument-is-read-when-the-parameter-is-not-used {
+    PREPARE v(int, int) AS SELECT $2;
+    EXECUTE v('zz', 1);
+}
+@sqlstate 22P02
+expect error {
+    invalid input syntax for type integer
+}
+
+test a-string-argument-is-read-when-the-query-skips-the-parameter {
+    PREPARE v(int, date) AS SELECT CASE WHEN $1 = 1 THEN 1 ELSE extract(year from $2) END;
+    EXECUTE v(1, 'zz');
+}
+@sqlstate 22007
+expect error {}
+
+@compat-gap "syntax:prepare"
+test prepare-with-an-enum-parameter {
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    PREPARE q(mood) AS SELECT $1 > 'ok';
+    EXECUTE q('happy');
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:prepare"
+test prepare-with-an-array-parameter {
+    PREPARE q(int[]) AS SELECT $1[2];
+    EXECUTE q('{10,20,30}');
+}
+expect {
+    20
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:prepare"
+test prepare-with-a-domain-parameter {
+    CREATE DOMAIN positive AS int CHECK (VALUE > 0);
+    PREPARE q(positive) AS SELECT $1 + 1;
+    EXECUTE q('1');
+}
+expect {
+    2
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:prepare"
+test prepare-with-an-unknown-parameter-that-the-query-does-not-use {
+    PREPARE q(unknown) AS SELECT 1;
+}
+@sqlstate 42P18
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test execute-uses-the-types-that-prepare-found {
+    CREATE SCHEMA keeps_types;
+    CREATE DOMAIN keeps_types.int4 AS text;
+    PREPARE q(int4) AS SELECT $1 + 1;
+    SET search_path = keeps_types, pg_catalog;
+    EXECUTE q(1);
+}
+expect {
+    2
+}
+
+test prepare-refuses-a-numeric-precision-above-the-limit {
+    PREPARE q(numeric(1001)) AS SELECT 1;
+}
+@sqlstate 22023
+expect error {}
+
+test prepare-refuses-a-numeric-scale-above-the-limit {
+    PREPARE q(numeric(10, 1001)) AS SELECT 1;
+}
+@sqlstate 22023
+expect error {}
+
+test prepare-refuses-a-varchar-of-length-zero {
+    PREPARE q(varchar(0)) AS SELECT 1;
+}
+@sqlstate 22023
+expect error {}
+
+test prepare-refuses-a-char-of-length-zero {
+    PREPARE q(char(0)) AS SELECT 1;
+}
+@sqlstate 22023
+expect error {}
+
+@compat-gap "function:generate_series"
+test prepare-with-an-interval-parameter-as-the-step-of-generate-series {
+    PREPARE q(interval) AS SELECT count(*) FROM generate_series(timestamp '2026-01-01', timestamp '2026-01-03', $1);
+    EXECUTE q('1 day');
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:generate_series"
+test prepare-with-timestamp-parameters-for-generate-series {
+    PREPARE q(timestamp, timestamp) AS SELECT count(*) FROM generate_series($1, $2, '1 day');
+    EXECUTE q('2020-01-01', '2020-01-03');
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:generate_series"
+test prepare-with-timestamptz-parameters-for-generate-series {
+    PREPARE q(timestamptz, timestamptz) AS SELECT count(*) FROM generate_series($1, $2, '1 day');
+    EXECUTE q('2020-01-01 00:00:00+00', '2020-01-03 00:00:00+00');
+}
+expect {
+    3
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:generate_series"
+test prepare-with-a-numeric-step-for-generate-series {
+    PREPARE q(numeric) AS SELECT count(*) FROM generate_series(1, 3, $1);
+    EXECUTE q(0.5);
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test prepare-with-integer-parameters-for-generate-series {
+    PREPARE q(int2, int4, int8) AS SELECT count(*) FROM generate_series($1, $2, $3);
+    EXECUTE q(1, 10, 3);
+}
+expect {
+    4
+}

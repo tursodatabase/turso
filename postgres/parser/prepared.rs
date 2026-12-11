@@ -14,15 +14,14 @@ use crate::sqlstate::{
     SQLSTATE_DUPLICATE_PREPARED_STATEMENT, SQLSTATE_INVALID_SQL_STATEMENT_NAME,
     SQLSTATE_SYNTAX_ERROR,
 };
-use crate::type_name::written_type_name;
+use crate::type_name::{written_type_name, WrittenTypeName};
 use crate::{ParseError, ParseResult};
 
-/// A prepared statement: its query, as pg_query prints it, and how many
-/// parameters it has. Each parameter is an oid.
+/// A prepared statement: its query and the type of each parameter.
 #[derive(Debug, Clone)]
 pub struct PgPrepareStmt {
     pub name: String,
-    pub parameter_count: usize,
+    pub parameter_types: Vec<WrittenTypeName>,
     pub query: String,
 }
 
@@ -62,12 +61,6 @@ pub fn wrong_argument_count(name: &str) -> ParseError {
 
 /// `PREPARE name [(type, ...)] AS query`. The types of the parameters must
 /// be written: PostgreSQL infers a type that is left out, and this does not.
-///
-/// FIXME(pg-catalog): Only `oid` is accepted, because the query is compiled
-/// without the types of its parameters, and each parameter is written as a
-/// cast to `oid` in the kept query. Typed parameters in the compiled query,
-/// with the input function of the type to read an argument, replace this
-/// limit.
 pub fn try_extract_prepare(
     parse_result: &ParseResult,
 ) -> Result<Option<PgPrepareStmt>, ParseError> {
@@ -75,30 +68,18 @@ pub fn try_extract_prepare(
     else {
         return Ok(None);
     };
+    let mut parameter_types = Vec::with_capacity(stmt.argtypes.len());
     for node in &stmt.argtypes {
         let Some(NodeEnum::TypeName(type_name)) = node.node.as_ref() else {
             return Err(ParseError::internal_error(
                 "a PREPARE parameter is not a type",
             ));
         };
-        let written = written_type_name(type_name).ok_or_else(|| {
-            ParseError::not_supported("PREPARE with a parameter of this type, only oid")
-        })?;
-        let is_oid = written.name == "oid"
-            && written
-                .schema
-                .as_deref()
-                .is_none_or(|schema| schema == "pg_catalog")
-            && written.modifiers.is_empty()
-            && written.array_dimensions == 0;
-        if !is_oid {
-            return Err(ParseError::not_supported(format!(
-                "PREPARE with a parameter of type {}, only oid",
-                written.qualified_name()
-            )));
-        }
+        let written = written_type_name(type_name)
+            .ok_or_else(|| ParseError::not_supported("PREPARE with a parameter of this type"))?;
+        parameter_types.push(written);
     }
-    let parameter_count = stmt.argtypes.len();
+    let parameter_count = parameter_types.len();
     let query = stmt
         .query
         .as_ref()
@@ -109,23 +90,22 @@ pub fn try_extract_prepare(
         .map_err(|error| {
             ParseError::not_supported(format!("this statement in PREPARE: {error}"))
         })?;
-    let mut parameters = parameters_of(&query)?;
-    if parameters
+    let numbers = parameter_numbers(&query)?;
+    assert!(
+        numbers.iter().all(|number| *number >= 1),
+        "the scanner reads a parameter number from 1"
+    );
+    if numbers
         .iter()
-        .any(|(_, _, number)| *number as usize > parameter_count)
+        .any(|number| *number as usize > parameter_count)
     {
         return Err(ParseError::not_supported(
             "PREPARE with a parameter whose type is not written",
         ));
     }
-    parameters.sort_by_key(|(start, ..)| std::cmp::Reverse(*start));
-    let mut query = query;
-    for (_, end, _) in parameters {
-        query.insert_str(end, "::pg_catalog.oid");
-    }
     Ok(Some(PgPrepareStmt {
         name: stmt.name.clone(),
-        parameter_count,
+        parameter_types,
         query,
     }))
 }
@@ -160,10 +140,10 @@ pub fn try_extract_deallocate(parse_result: &ParseResult) -> Option<PgDeallocate
     })
 }
 
-/// The byte span and the number of each parameter in `query`. The scanner
-/// finds every one, also in a part of the statement that the nodes of the
-/// parse tree do not list, such as the rows of a VALUES list.
-fn parameters_of(query: &str) -> Result<Vec<(usize, usize, i32)>, ParseError> {
+/// The number of each parameter in `query`. The scanner finds every one, also
+/// in a part of the statement that the nodes of the parse tree do not list,
+/// such as the rows of a VALUES list.
+fn parameter_numbers(query: &str) -> Result<Vec<i32>, ParseError> {
     use pg_query::protobuf::Token;
 
     let scan = pg_query::scan(query).map_err(|error| ParseError::PgQuery(error.into()))?;
@@ -175,7 +155,6 @@ fn parameters_of(query: &str) -> Result<Vec<(usize, usize, i32)>, ParseError> {
             query
                 .get(start + 1..end)
                 .and_then(|digits| digits.parse::<i32>().ok())
-                .map(|number| (start, end, number))
                 .ok_or_else(|| ParseError::internal_error("a parameter is not $ and a number"))
         })
         .collect()

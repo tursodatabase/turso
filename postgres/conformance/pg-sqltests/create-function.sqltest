@@ -4985,9 +4985,6 @@ expect {
     4|6
 }
 
-# tursopg keeps each parameter of PREPARE as a cast to oid. A cast of a
-# parameter is not a literal, so tursopg cannot leave out the argument.
-@compat-gap "syntax:create-function"
 test prepared-statement-parameter-for-a-parameter-that-the-body-does-not-read {
     CREATE FUNCTION zero(a oid) RETURNS int LANGUAGE sql AS 'SELECT 0';
     PREPARE z(oid) AS SELECT zero($1);
@@ -4995,10 +4992,6 @@ test prepared-statement-parameter-for-a-parameter-that-the-body-does-not-read {
 }
 expect {
     0
-}
-@sqlstate 0A000
-expect @tursopg error {
-    an argument of function zero that is not a literal for parameter 1, which its body does not read is not supported
 }
 
 # Casts for a parameter that the body does not read
