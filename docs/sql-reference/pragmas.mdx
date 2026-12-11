@@ -30,7 +30,7 @@ PRAGMA database_list;
 
 ### page_count
 
-Returns the total number of pages in the database file.
+Returns the number of database pages visible to the current transaction, including committed pages in the write-ahead log. Older SQLite files can have a zero page count in their header. Turso uses the size of the visible WAL commit or the main database file to report the count for these files.
 
 ```sql
 PRAGMA page_count;

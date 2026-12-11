@@ -2219,6 +2219,10 @@ fn mvcc_pragma_page_size_propagates_to_global_header() {
 
     db.conn.execute("PRAGMA page_size = 512").unwrap();
 
+    assert_eq!(
+        get_rows(&db.conn, "PRAGMA page_size")[0][0].to_string(),
+        "512"
+    );
     let after = db
         .mvcc_store
         .with_header(|h| h.page_size.get(), None)

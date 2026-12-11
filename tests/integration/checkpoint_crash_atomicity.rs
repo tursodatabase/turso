@@ -42,6 +42,179 @@ fn query_rows(conn: &Arc<turso_core::Connection>, sql: &str) -> anyhow::Result<V
     Ok(rows)
 }
 
+#[test]
+fn first_mvcc_open_recovers_after_power_loss_during_database_sync() -> anyhow::Result<()> {
+    let name = "first-mvcc-open.db";
+    let io = Arc::new(UnreliableIo::new());
+    io.arm_crash_on_sync(name);
+    let db = Database::open(
+        io.clone(),
+        name,
+        turso_core::OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_mvcc(true)),
+    )?;
+    let _conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let snapshot = io
+        .take_crash_snapshot()
+        .expect("first sync of the database");
+    // Only the first database page survived. Its header must count that page.
+    let first_page = &snapshot.files[name];
+    assert_eq!(&first_page[18..20], &[255, 255]); // MVCC read and write versions
+    assert_eq!(u32::from_be_bytes(first_page[28..32].try_into()?), 1);
+    assert_eq!(
+        first_page[20],
+        turso_core::IOContext::default().get_reserved_space_bytes()
+    );
+    // If power loss also loses this pending write, the main file is empty.
+    // A durable MVCC log next to that file would prevent the next open.
+    assert!(snapshot
+        .files
+        .get(&format!("{name}-log"))
+        .is_none_or(Vec::is_empty));
+    let dir = tempfile::tempdir()?;
+    for (file, bytes) in snapshot.files {
+        std::fs::write(dir.path().join(file), bytes)?;
+    }
+    verify_first_write_after_reopen(&dir.path().join(name), DatabaseOpts::new().with_mvcc(true))
+}
+
+#[test]
+fn first_mvcc_open_recovers_an_interrupted_file_from_before_the_fix() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy.db");
+    // Captured by the power-loss test above on d870e0677d, before any user writes.
+    std::fs::write(&path, include_bytes!("mvcc/fixtures/first-mvcc-open.db"))?;
+    std::fs::write(
+        dir.path().join("legacy.db-log"),
+        include_bytes!("mvcc/fixtures/first-mvcc-open.db-log"),
+    )?;
+    verify_first_write_after_reopen(&path, DatabaseOpts::new())
+}
+
+#[test]
+fn sqlite_zero_page_count_uses_file_size() -> anyhow::Result<()> {
+    verify_sqlite_zero_page_count(false)
+}
+
+#[test]
+fn sqlite_zero_page_count_uses_committed_wal_size() -> anyhow::Result<()> {
+    verify_sqlite_zero_page_count(true)
+}
+
+fn verify_sqlite_zero_page_count(with_wal: bool) -> anyhow::Result<()> {
+    use turso_core::IOExt;
+
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("source.db");
+    let sqlite = rusqlite::Connection::open(&source)?;
+    sqlite.execute_batch(
+        "PRAGMA page_size=4096; PRAGMA journal_mode=WAL;
+         CREATE TABLE t(v); INSERT INTO t VALUES (1); PRAGMA wal_checkpoint(TRUNCATE);",
+    )?;
+    let path = dir.path().join("legacy.db");
+    let mut image = std::fs::read(&source)?;
+    assert_eq!(image.len(), 2 * 4096);
+    image[28..32].fill(0);
+    if with_wal {
+        // SQLite writes just page 2. Its commit frame supplies both page 2 and
+        // the logical two-page size while only page 1 is in the main file.
+        sqlite.execute("UPDATE t SET v=2", [])?;
+        image.truncate(4096);
+        std::fs::copy(
+            dir.path().join("source.db-wal"),
+            dir.path().join("legacy.db-wal"),
+        )?;
+    }
+    std::fs::write(&path, &image)?;
+    drop(sqlite);
+
+    let expected = if with_wal { 2 } else { 1 };
+    let sqlite =
+        rusqlite::Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    assert_eq!(
+        sqlite.query_row("PRAGMA page_count", [], |r| r.get::<_, i64>(0))?,
+        2
+    );
+    assert_eq!(
+        sqlite.query_row("SELECT v FROM t", [], |r| r.get::<_, i64>(0))?,
+        expected
+    );
+    drop(sqlite);
+
+    let open = || {
+        Database::open_file(
+            Arc::new(turso_core::PlatformIO::new()?),
+            path.to_str().unwrap(),
+            Arc::new(SqliteDialect),
+        )
+    };
+    {
+        let db = open()?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        conn.execute("BEGIN")?;
+        assert_eq!(query_rows(&conn, "PRAGMA page_count")?, ["2"]);
+        assert_eq!(
+            query_rows(&conn, "SELECT v FROM t")?,
+            [expected.to_string()]
+        );
+        // This is the same raw page read used by sqlite_dbpage.
+        let pager = conn.get_pager();
+        let (raw, completion) = pager.io.block(|| pager.read_page(1))?;
+        if let Some(completion) = completion {
+            pager.io.wait_for_completion(completion)?;
+        }
+        assert_eq!(raw.get_contents().as_ptr(), &image[..4096]);
+        conn.execute(
+            "UPDATE t SET v=30; SAVEPOINT s; UPDATE t SET v=40;
+                      ROLLBACK TO s; RELEASE s; COMMIT",
+        )?;
+        assert_eq!(query_rows(&conn, "SELECT v FROM t")?, ["30"]);
+        query_rows(&conn, "PRAGMA wal_checkpoint(TRUNCATE)")?;
+        assert_eq!(&std::fs::read(&path)?[28..32], &2u32.to_be_bytes());
+        conn.close()?;
+    }
+    {
+        let db = open()?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        assert_eq!(query_rows(&conn, "SELECT v FROM t")?, ["30"]);
+        conn.execute("INSERT INTO t VALUES (zeroblob(8192))")?;
+        conn.close()?;
+    }
+    let db = open()?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    assert_eq!(query_rows(&conn, "SELECT v FROM t WHERE rowid=1")?, ["30"]);
+    assert_eq!(
+        query_rows(&conn, "SELECT length(v) FROM t WHERE rowid=2")?,
+        ["8192"]
+    );
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check")?, ["ok"]);
+    Ok(())
+}
+
+fn verify_first_write_after_reopen(
+    path: &std::path::Path,
+    options: DatabaseOpts,
+) -> anyhow::Result<()> {
+    let io = Arc::new(turso_core::PlatformIO::new()?);
+    let path = path.to_str().unwrap();
+    {
+        let db = Database::open(
+            io.clone(),
+            path,
+            turso_core::OpenOptions::new(Arc::new(SqliteDialect)).db_opts(options),
+        )?;
+        let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+        assert_eq!(query_rows(&conn, "PRAGMA journal_mode")?, ["mvcc"]);
+        conn.execute("CREATE TABLE t(v); INSERT INTO t VALUES (1)")?;
+        conn.close()?;
+    }
+    let db = Database::open_file(io, path, Arc::new(SqliteDialect))?;
+    let conn = db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    assert_eq!(query_rows(&conn, "SELECT v FROM t")?, ["1"]);
+    assert_eq!(query_rows(&conn, "PRAGMA integrity_check")?, ["ok"]);
+    Ok(())
+}
+
 /// Runs the crash scenario under the given `PRAGMA synchronous` mode and
 /// asserts the committed-prefix recovery contract.
 fn run_checkpoint_crash_scenario(sync_pragma: &str) -> anyhow::Result<()> {
