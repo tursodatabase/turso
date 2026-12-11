@@ -1564,6 +1564,14 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         }
         match &self.mv_cursor_type {
             MvccCursorType::Table => {
+                if let Some(end) = end {
+                    turso_assert!(
+                        start == Bound::Included(end.clone()),
+                        "a bounded seek of a table is a seek of one rowid"
+                    );
+                    self.position_mvcc_head_at_rowid(end);
+                    return Ok(());
+                }
                 let table_id = self.table_id;
                 let row_id = |row_id| RowID { table_id, row_id };
                 let start = match start {
@@ -1575,7 +1583,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                         IterationDirection::Backwards => i64::MAX,
                     }))),
                 };
-                let range = range(start, end.map(row_id), dir);
+                let range = range(start, None, dir);
                 let iter_box: Box<dyn Iterator<Item = MvccEntry<'_, RowID, A>> + Send + Sync> =
                     match dir {
                         IterationDirection::Forwards => Box::new(self.db.rows.range(range)),
@@ -1631,6 +1639,26 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         }
         self.step_mvcc_head();
         Ok(())
+    }
+
+    /// Sets the MvStore head to the entry of `rowid`, the only entry of its range. A point
+    /// lookup finds it, so the iterator over the rest of the range is empty.
+    fn position_mvcc_head_at_rowid(&mut self, rowid: RowKey) {
+        let work = cursor_work(&self.work);
+        self.table_iterator = Some(counted_mvcc_iterator(Box::new(std::iter::empty()), work));
+        let row_id = RowID {
+            table_id: self.table_id,
+            row_id: rowid,
+        };
+        let versions = self.db.rows.get(&row_id).map(|entry| {
+            work.mvcc_entry_examined();
+            entry.value().clone()
+        });
+        let key = row_id.row_id;
+        self.dual_peek.mvcc_peek = match versions {
+            Some(versions) => CursorPeek::Raw { key, versions },
+            None => CursorPeek::SeekPast(key),
+        };
     }
 
     /// Sets the MvStore head to the next entry of the MvStore iterator.
