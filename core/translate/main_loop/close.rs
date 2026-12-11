@@ -706,6 +706,11 @@ pub(super) fn emit_table_read_advance(
                             is_index: false,
                         });
                     }
+                    // A seek key with an IN column seeks again for the next
+                    // IN value.
+                    if let Some(meta) = t_ctx.meta_in_seeks[table_index].as_ref() {
+                        emit_in_seek_end(program, None, loop_start, meta);
+                    }
                 }
                 Search::InSeek { index, .. } => {
                     let meta = t_ctx.meta_in_seeks[table_index]
