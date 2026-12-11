@@ -20,7 +20,7 @@ use crate::{
         },
         fkeys::{
             build_index_affinity_string, emit_guarded_fk_decrement, open_read_index,
-            open_read_table, ForeignKeyActions,
+            open_read_table, ForeignKeyActions, KeyConversions, KeySide,
         },
         main_loop::{CloseLoop, InitLoop, OpenLoop},
         plan::{
@@ -545,6 +545,13 @@ pub fn emit_fk_child_decrement_for_key(
             count: std::num::NonZeroUsize::new(n).unwrap(),
             affinities: build_index_affinity_string(idx, &parent_tbl),
         });
+        let missing = program.allocate_label();
+        KeyConversions::of(resolver, fk_ref, &parent_tbl, database_id)?.emit_in_place(
+            program,
+            KeySide::Parent,
+            probe,
+            missing,
+        );
 
         let ok = program.allocate_label();
         program.emit_insn(Insn::Found {
@@ -553,6 +560,7 @@ pub fn emit_fk_child_decrement_for_key(
             record_reg: probe,
             num_regs: n,
         });
+        program.preassign_label_to_next_insn(missing);
         program.emit_insn(Insn::Close { cursor_id: icur });
         emit_guarded_fk_decrement(program, ok, is_deferred);
         program.preassign_label_to_next_insn(ok);

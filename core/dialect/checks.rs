@@ -70,13 +70,16 @@ pub trait DialectChecks {
     fn check_string_literal_comparison(&self, type_name: &str) -> Result<()>;
 
     /// Fails when the DEFAULT of the column `column_name` cannot be written to
-    /// a column of the type `column_type`. `source` gives the type of the
-    /// DEFAULT.
+    /// a column of the type `column_type`. `cast_target` is the type that the
+    /// DEFAULT is cast to: `column_type`, or the type it is based on when it
+    /// is a domain. An error names `column_type`. `source` gives the type of
+    /// the DEFAULT.
     fn check_column_default(
         &self,
         column_name: &str,
         source: &dyn Fn() -> CastSource,
         column_type: &TypeRef,
+        cast_target: &TypeRef,
     ) -> Result<()>;
 
     /// Refuses a foreign key of a new table whose target cannot be its

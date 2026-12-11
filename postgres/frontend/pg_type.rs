@@ -47,10 +47,11 @@ pub(crate) use datetime::interval::{
     IntervalOperator, StoredInterval, INTERVAL_AVG, INTERVAL_SUM,
 };
 pub(crate) use datetime::{
-    date_out_of_range, date_text, date_to_timestamp, register_date_operator_functions,
-    register_datetime_functions, time_out_of_range, time_text, timestamp_from_unix,
-    timestamp_json_text, timestamp_out_of_range, timestamp_text, timestamp_to_date,
-    timestamp_to_time, timestamptz_json_text, timestamptz_text, truncate_timestamp, DateOperator,
+    date_out_of_range, date_text, date_to_timestamp, foreign_key_conversion,
+    register_date_operator_functions, register_datetime_functions, time_out_of_range, time_text,
+    timestamp_from_unix, timestamp_json_text, timestamp_out_of_range, timestamp_text,
+    timestamp_to_date, timestamp_to_time, timestamptz_json_text, timestamptz_text,
+    truncate_timestamp, DateOperator,
 };
 pub(crate) use float::convert_float;
 pub(crate) use float_operators::{register_float_operator_functions, FloatOperator, FloatType};

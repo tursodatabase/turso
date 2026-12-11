@@ -54,6 +54,14 @@ impl Dialect for SqliteDialect {
         None
     }
 
+    fn foreign_key_conversion(
+        &self,
+        _child: &str,
+        _parent: &str,
+    ) -> Option<turso_core::dialect::ForeignKeyConversion> {
+        None
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         turso_core::schema::ident::SqliteIdentRules::get()
     }
@@ -561,6 +569,7 @@ impl DialectChecks for SqliteDialect {
         _column_name: &str,
         _source: &dyn Fn() -> CastSource,
         _column_type: &TypeRef,
+        _cast_target: &TypeRef,
     ) -> Result<()> {
         Ok(())
     }

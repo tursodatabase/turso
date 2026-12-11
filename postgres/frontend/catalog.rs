@@ -18,8 +18,8 @@ use turso_core::{
     dialect::{
         call_builtin_scalar, identity_table_sql_marker, split_identity_table_sql_marker,
         ClauseKind, DropColumnInTableForeignKey, ExistsQuery, ForeignKeyColumnCountCheck,
-        ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext, TableRemoval, Visibility,
-        Volatility, POSTGRES_TABLE_SQL_PREFIX,
+        ForeignKeyConversion, ForeignKeyOrder, FunctionInfo, ResultAliases, ScalarFuncContext,
+        TableRemoval, Visibility, Volatility, POSTGRES_TABLE_SQL_PREFIX,
     },
     namespace::mangle_name,
     native_ext::{VirtualTable, VirtualTableCursor, VirtualTableModule},
@@ -612,6 +612,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn foreign_key_conversion(&self, child: &str, parent: &str) -> Option<ForeignKeyConversion> {
+        crate::pg_type::foreign_key_conversion(child, parent)
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }
@@ -955,8 +959,9 @@ impl DialectChecks for PostgresDialect {
         column_name: &str,
         source: &dyn Fn() -> turso_core::dialect::CastSource,
         column_type: &turso_core::dialect::TypeRef,
+        cast_target: &turso_core::dialect::TypeRef,
     ) -> Result<()> {
-        crate::cast_planning::check_column_default(column_name, source, column_type)
+        crate::cast_planning::check_column_default(column_name, source, column_type, cast_target)
     }
 
     fn check_foreign_key_target<'a>(

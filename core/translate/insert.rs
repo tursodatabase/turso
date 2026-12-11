@@ -41,7 +41,7 @@ use crate::{
         fkeys::{
             build_index_affinity_string, emit_fk_restrict_halt, emit_fk_violation,
             emit_guarded_fk_decrement, emit_scan_fk_children, fk_constraint_info, index_probe,
-            open_read_index, open_read_table,
+            open_read_index, open_read_table, KeyConversions, KeySide,
         },
         plan::{
             ColumnMask, ColumnUsedMask, EvalAt, JoinedTable, NonFromClauseSubquery, Operation,
@@ -4631,6 +4631,7 @@ pub fn emit_fk_child_insert_checks(
                 .as_ref()
                 .expect("parent unique index required");
             let ncols = fk_ref.fk.child_columns.len();
+            let conversions = KeyConversions::of(resolver, &fk_ref, &parent_tbl, database_id)?;
 
             if is_self_ref {
                 // A self-referential INSERT is checked before the new row has
@@ -4662,6 +4663,8 @@ pub fn emit_fk_child_insert_checks(
                         child_pos,
                         &child_tbl.columns()[child_pos],
                     );
+                    let child_reg =
+                        conversions.emit_column(program, KeySide::Parent, i, child_reg, mismatch);
                     let parent_pos = fk_ref.parent_pos[i];
                     let parent_reg = layout.column_register(
                         new_start_reg,
@@ -4708,11 +4711,14 @@ pub fn emit_fk_child_insert_checks(
                 }
                 start
             };
+            let missing = program.allocate_label();
+            conversions.emit_in_place(program, KeySide::Parent, probe, missing);
             index_probe(
                 program,
                 icur,
                 probe,
                 ncols,
+                missing,
                 // on_found: parent exists, FK satisfied
                 |_p| Ok(()),
                 // on_not_found: counted, or Halt
@@ -4824,6 +4830,7 @@ pub fn emit_parent_side_fk_decrement_on_insert(
         emit_scan_fk_children(
             program,
             &pref,
+            &KeyConversions::of(resolver, &pref, parent_table, database_id)?,
             new_pk_start,
             None,
             database_id,

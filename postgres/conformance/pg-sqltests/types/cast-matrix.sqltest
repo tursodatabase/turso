@@ -2567,7 +2567,6 @@ expect {
     7
 }
 
-@compat-gap "cast:bool -> int4"
 test assign-bool-to-domain-over-int4-column {
     CREATE DOMAIN posint AS int CHECK (VALUE > 0);
     CREATE TABLE t (c posint);
@@ -2576,8 +2575,123 @@ test assign-bool-to-domain-over-int4-column {
 }
 @sqlstate 42804
 expect error {}
-expect @tursopg {
-    1
+
+test assign-timestamp-to-domain-over-date-column {
+    CREATE DOMAIN dd AS date;
+    CREATE TABLE t (c dd);
+    INSERT INTO t VALUES ('2024-01-01 12:00'::timestamp);
+    SELECT c FROM t;
+}
+expect {
+    2024-01-01
+}
+
+test cast-timestamp-to-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    SELECT CAST('2024-01-01 12:00'::timestamp AS dd);
+}
+expect {
+    2024-01-01
+}
+
+test assign-bigint-to-domain-over-date-column {
+    CREATE DOMAIN dd AS date;
+    CREATE TABLE t (c dd);
+    INSERT INTO t VALUES (757382400000000);
+}
+@sqlstate 42804
+expect error {}
+
+test assign-timestamp-to-domain-with-check-over-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    CREATE DOMAIN dd2 AS dd CHECK (VALUE > '2000-01-01');
+    CREATE TABLE t (c dd2);
+    INSERT INTO t VALUES ('2024-01-01 12:00'::timestamp);
+    INSERT INTO t VALUES ('1999-01-01 12:00'::timestamp);
+}
+@sqlstate 23514
+expect error {}
+
+test assign-timestamp-that-passes-check-of-domain-over-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    CREATE DOMAIN dd2 AS dd CHECK (VALUE > '2000-01-01');
+    CREATE TABLE t (c dd2);
+    INSERT INTO t VALUES ('2024-01-01 12:00'::timestamp);
+    SELECT c FROM t;
+}
+expect {
+    2024-01-01
+}
+
+test bool-default-of-domain-over-int4-column {
+    CREATE DOMAIN posint AS int;
+    CREATE TABLE t (c posint DEFAULT true);
+}
+@sqlstate 42804
+expect error {column "c" is of type posint but default expression is of type boolean}
+
+test timestamp-default-of-domain-over-date-column {
+    CREATE DOMAIN dd AS date;
+    CREATE TABLE t (k int, c dd DEFAULT '2024-01-01 12:00'::timestamp);
+    INSERT INTO t (k) VALUES (1);
+    SELECT c FROM t;
+}
+expect {
+    2024-01-01
+}
+
+test bool-default-of-domain-over-int4 {
+    CREATE DOMAIN posint AS int DEFAULT true;
+}
+@sqlstate 42804
+expect error {column "posint" is of type integer but default expression is of type boolean}
+
+test int-default-of-domain-over-date {
+    CREATE DOMAIN dd AS date DEFAULT 5;
+}
+@sqlstate 42804
+expect error {column "dd" is of type date but default expression is of type integer}
+
+test int-default-of-domain-over-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    CREATE DOMAIN dd2 AS dd DEFAULT 5;
+}
+@sqlstate 42804
+expect error {column "dd2" is of type dd but default expression is of type integer}
+
+test timestamp-default-of-domain-over-date {
+    CREATE DOMAIN dd AS date DEFAULT '2024-01-01 12:00'::timestamp;
+    CREATE TABLE t (k int, c dd);
+    INSERT INTO t (k) VALUES (1);
+    SELECT c FROM t;
+}
+expect {
+    2024-01-01
+}
+
+test assign-arrays-to-column-of-array-of-domain-over-date {
+    CREATE DOMAIN dd AS date;
+    CREATE TABLE t (c dd[]);
+    INSERT INTO t VALUES ('{2024-01-01}');
+    UPDATE t SET c = c;
+    INSERT INTO t SELECT c FROM t;
+    INSERT INTO t VALUES (ARRAY['2024-01-02'::date]);
+    SELECT c FROM t ORDER BY c;
+}
+expect {
+    {2024-01-01}
+    {2024-01-01}
+    {2024-01-02}
+}
+
+test assign-array-to-column-of-array-of-domain-over-timestamp {
+    CREATE DOMAIN dts AS timestamp;
+    CREATE TABLE t (c dts[]);
+    INSERT INTO t VALUES (ARRAY['2024-01-01 10:00'::timestamp]);
+    SELECT c FROM t;
+}
+expect {
+    {"2024-01-01 10:00:00"}
 }
 
 test assign-domain-to-int4-column {
