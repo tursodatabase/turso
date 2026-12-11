@@ -12589,37 +12589,24 @@ impl Drop for ExprDepthGuard<'_> {
     }
 }
 
-/// The translator stops when less stack than this is left. On a stack that
-/// is smaller than four times this value, a quarter of the stack that is left
-/// at the first check is the reserve.
-const STACK_RESERVE: usize = 256 * 1024;
-
 impl PostgreSQLTranslator {
     /// Refuses to translate deeper when the stack is almost used, as
     /// PostgreSQL does with `check_stack_depth()`. The first check of a
-    /// translation sets the reserve: `STACK_RESERVE`, or a quarter of the
-    /// stack that is left when that is less. A thread with a small stack, such
-    /// as the 128 KiB default stack of musl, can then translate usual
-    /// statements.
+    /// translation sets the reserve that [turso_ast::stack_reserve] gives,
+    /// the same rule as the check of core.
     fn check_stack_depth(&self) -> Result<(), ParseError> {
-        // stacker reads the bounds of the thread's own stack. Code that runs
-        // on a different stack, such as a shuttle task, reads 0 because
-        // stacker clips a stack pointer below these bounds to 0. On the
-        // thread's own stack the reading cannot be 0, because the guard page
-        // stops the thread first. Thus a reading of 0 means that the stack is
-        // not known, and the check passes.
-        let Some(left) = stacker::remaining_stack() else {
+        // When the stack is not known, stack_reserve gives None, and the check
+        // passes.
+        let Some((left, reserve_from_here)) = stacker::remaining_stack()
+            .and_then(|left| turso_ast::stack_reserve(left).map(|reserve| (left, reserve)))
+        else {
             return Ok(());
         };
-        let reserve = match self.stack_reserve.get() {
-            Some(reserve) => reserve,
-            None => {
-                let reserve = STACK_RESERVE.min(left / 4);
-                self.stack_reserve.set(Some(reserve));
-                reserve
-            }
-        };
-        if (1..reserve).contains(&left) {
+        let reserve = self.stack_reserve.get().unwrap_or_else(|| {
+            self.stack_reserve.set(Some(reserve_from_here));
+            reserve_from_here
+        });
+        if left < reserve {
             return Err(crate::stack_depth_limit_exceeded());
         }
         Ok(())

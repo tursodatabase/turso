@@ -93,10 +93,6 @@ pub(crate) fn trace_remaining(_label: &'static str) {}
 /// stack that is left. It is the message of PostgreSQL's error.
 pub const STACK_DEPTH_LIMIT_EXCEEDED: &str = "stack depth limit exceeded";
 
-/// The largest reserve of a statement. On the 2 MiB stack of a server worker,
-/// the planner stops when less stack than this is left.
-const STACK_RESERVE: usize = 256 * 1024;
-
 std::thread_local! {
     /// The reserve of the statement that this thread plans now, or None when
     /// no check is active on this thread. The outermost check sets it, and its
@@ -127,59 +123,29 @@ impl Drop for StackCheckGuard {
 /// the stack.
 ///
 /// The first check of a statement on a thread is the outermost one. It sets
-/// the reserve that [statement_reserve] gives. The checks that the outermost
+/// the reserve that [turso_ast::stack_reserve] gives. The checks that the outermost
 /// check calls, directly or not, use the same reserve. Keep the returned guard
 /// until the level that the check is for ends.
 pub(crate) fn check_stack_depth() -> crate::Result<StackCheckGuard> {
-    // stacker reads the bounds of the thread's own stack. Code that runs on a
-    // different stack, such as a shuttle task, reads 0 because stacker clips a
-    // stack pointer below these bounds to 0. On the thread's own stack the
-    // reading cannot be 0, because the guard page stops the thread first. Thus
-    // a reading of 0 means that the stack is not known, and the check passes.
-    // On wasm, stacker cannot read the stack and gives None, so the check
-    // passes.
-    let Some(left) = stacker::remaining_stack().filter(|&left| left != 0) else {
+    // On wasm, stacker cannot read the stack and gives None. When the stack is
+    // not known, stack_reserve gives None. In both cases the check passes.
+    let Some((left, reserve_from_here)) = stacker::remaining_stack()
+        .and_then(|left| turso_ast::stack_reserve(left).map(|reserve| (left, reserve)))
+    else {
         return Ok(StackCheckGuard { outermost: false });
     };
     STATEMENT_RESERVE.with(|reserve| match reserve.get() {
         Some(limit) if left < limit => Err(stack_depth_limit_exceeded_error()),
         Some(_) => Ok(StackCheckGuard { outermost: false }),
         None => {
-            reserve.set(Some(statement_reserve(left)));
+            reserve.set(Some(reserve_from_here));
             Ok(StackCheckGuard { outermost: true })
         }
     })
-}
-
-/// The reserve of a statement that starts with `left` bytes of stack:
-/// [STACK_RESERVE], or a quarter of `left` if that is less.
-///
-/// A fixed reserve refuses every statement on a thread whose whole stack is
-/// smaller than the reserve. A reserve of a half refused statements that used
-/// between a half and three quarters of a small stack, and that ran without
-/// the check. A quarter stopped the same overflows in the measurements, so
-/// the planner can use three quarters of a small stack.
-#[turso_macros::spec(ensures: |out| *out <= STACK_RESERVE && *out <= left / 4)]
-fn statement_reserve(left: usize) -> usize {
-    STACK_RESERVE.min(left / 4)
 }
 
 #[cold]
 #[inline(never)]
 fn stack_depth_limit_exceeded_error() -> crate::LimboError {
     crate::LimboError::ParseError(STACK_DEPTH_LIMIT_EXCEEDED.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn statement_reserve_is_a_quarter_of_a_small_stack() {
-        assert_eq!(statement_reserve(2 << 20), STACK_RESERVE);
-        assert_eq!(statement_reserve(1 << 20), STACK_RESERVE);
-        assert_eq!(statement_reserve(512 << 10), 128 << 10);
-        assert_eq!(statement_reserve(160 << 10), 40 << 10);
-        assert_eq!(statement_reserve(0), 0);
-    }
 }
