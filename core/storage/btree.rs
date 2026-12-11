@@ -1451,7 +1451,7 @@ impl BTreeCursor {
     /// cursor on the same pager when the pool has one. The allocation is
     /// taken before the cursor is built, so that the cursor is written into
     /// it and is not built on the stack and copied.
-    fn new_boxed_with_index_info(
+    pub(crate) fn new_boxed_with_index_info(
         pager: Arc<Pager>,
         root_page: i64,
         num_columns: usize,
