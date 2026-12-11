@@ -7,7 +7,7 @@ use turso_macros::spec;
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
     create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TxSharedState,
+    RowKey, RowVersions, RowidAllocator, SortableIndexKey, TxSharedState,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -27,6 +27,7 @@ use std::any::Any;
 use std::cmp::Ordering;
 use std::fmt::Debug;
 use std::ops::Bound;
+use std::sync::OnceLock;
 #[cfg(any(test, injected_yields))]
 use strum::EnumCount;
 
@@ -577,6 +578,8 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     /// readable for the cursor's lifetime.
     btree_readable: bool,
     btree_cursor: Box<dyn CursorTrait>,
+    /// See [`Self::rowid_allocator`].
+    rowid_allocator: OnceLock<Arc<RowidAllocator>>,
     null_flag: bool,
     creating_new_rowid: bool,
     state: Option<MvccLazyCursorState>,
@@ -671,6 +674,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             eq_seek_row: None,
             btree_readable: false,
             btree_cursor,
+            rowid_allocator: OnceLock::new(),
             null_flag: false,
             creating_new_rowid: false,
             state: None,
@@ -837,14 +841,13 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     pub fn start_new_rowid(&mut self) -> IOResultOr<NextRowidResult> {
         tracing::trace!("start_new_rowid");
 
-        let allocator = self.db.get_rowid_allocator(&self.table_id);
+        let allocator = self.rowid_allocator();
         let locked = allocator.lock();
         if !locked {
             // Yield, some other cursor is generating new rowid
             return Ok(IOResult::IO(IOCompletions(Completion::new_yield())));
         }
 
-        self.creating_new_rowid = true;
         let res = if allocator.is_uninitialized() {
             NextRowidResult::Uninitialized
         } else if let Some((next_rowid, prev_max_rowid)) = allocator.get_next_rowid() {
@@ -855,16 +858,16 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         } else {
             NextRowidResult::FindRandom
         };
+        self.creating_new_rowid = true;
         Ok(IOResult::Done(res))
     }
 
     pub fn initialize_max_rowid(&mut self, max_rowid: Option<i64>) -> Result<()> {
-        let allocator = self.db.get_rowid_allocator(&self.table_id);
         turso_assert!(
             self.creating_new_rowid,
             "cursor didn't start creating new rowid"
         );
-        allocator.initialize(max_rowid);
+        self.rowid_allocator().initialize(max_rowid);
         Ok(())
     }
 
@@ -889,8 +892,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         },
     )]
     pub fn allocate_next_rowid(&self) -> Option<(i64, Option<i64>)> {
-        let allocator = self.db.get_rowid_allocator(&self.table_id);
-        allocator.get_next_rowid()
+        self.rowid_allocator().get_next_rowid()
     }
 
     pub fn end_new_rowid(&mut self) {
@@ -902,10 +904,16 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         // this might be false if there was an error during `op_new_rowid` before calling `start_new_rowid` so we can call this function
         // in any case
         if self.creating_new_rowid {
-            let allocator = self.db.get_rowid_allocator(&self.table_id);
-            allocator.unlock();
+            self.rowid_allocator().unlock();
             self.creating_new_rowid = false;
         }
+    }
+
+    /// The rowid allocator of the cursor's table. The store drops an allocator only after the
+    /// table is dropped or in VACUUM, so one lookup per cursor is enough.
+    fn rowid_allocator(&self) -> &Arc<RowidAllocator> {
+        self.rowid_allocator
+            .get_or_init(|| self.db.get_rowid_allocator(&self.table_id))
     }
 
     fn get_current_pos(&self) -> CursorPosition<A> {
