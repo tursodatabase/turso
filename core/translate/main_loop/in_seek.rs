@@ -80,6 +80,33 @@ pub(super) fn emit_in_seek_start(
     })
 }
 
+/// Emit the start of the loop over the IN values of a seek key whose IN column
+/// is at `key_pos`. The loop ends at `loop_end` when there are no more values.
+/// The seek that follows reads the current value from the returned cursor.
+pub(super) fn emit_in_values_loop_start(
+    program: &mut ProgramBuilder,
+    table_references: &TableReferences,
+    resolver: &Resolver<'_>,
+    index: Option<&Arc<Index>>,
+    source: &InSeekSource,
+    key_pos: usize,
+    loop_end: BranchOffset,
+) -> Result<InSeekMetadata> {
+    let source_cursor_id =
+        open_in_seek_source_cursor(program, table_references, resolver, index, source, key_pos)?;
+    program.emit_insn(Insn::Rewind {
+        cursor_id: source_cursor_id,
+        pc_if_empty: loop_end,
+    });
+    let outer_loop_start = program.allocate_label();
+    program.preassign_label_to_next_insn(outer_loop_start);
+    Ok(InSeekMetadata {
+        ephemeral_cursor_id: source_cursor_id,
+        outer_loop_start,
+        next_val_label: program.allocate_label(),
+    })
+}
+
 /// Read the current `IN` value into `seek_reg` as the seek key column at
 /// `key_pos`. A NULL value matches nothing, so it jumps to `next_value`. An
 /// index holds encoded values, so the key is encoded as for any other index
