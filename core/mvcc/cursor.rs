@@ -17,7 +17,8 @@ use crate::sync::atomic::Ordering as AtomicOrdering;
 use crate::sync::Arc;
 use crate::translate::plan::IterationDirection;
 use crate::types::{
-    IOCompletions, IOResult, ImmutableRecord, IndexInfo, SeekKey, SeekOp, SeekResult, Value,
+    IOCompletions, IOResult, ImmutableRecord, IndexInfo, RecordBuf, SeekKey, SeekOp, SeekResult,
+    Value,
 };
 use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, CursorWorkRef};
 use crate::vdbe::Register;
@@ -537,6 +538,10 @@ pub struct MvccLazyCursor<Clock: LogicalClock + 'static, A: ConcurrentAllocator 
     snapshot: MvccReadSnapshot,
     /// Reusable immutable record, used to allow better allocation strategy.
     reusable_immutable_record: Option<ImmutableRecord>,
+    /// Reusable buffer for the record that [`CursorTrait::seek_unpacked`] seeks.
+    seek_key_buf: Option<RecordBuf>,
+    /// Reusable IndexInfo for the seek keys with fewer columns than the index.
+    prefix_index_info: Option<Arc<IndexInfo>>,
     /// Eq-only table seek copies the occupying payload under the version lock.
     /// Passive GC can empty the live chain before Column.
     eq_seek_row: Option<Row>,
@@ -635,6 +640,8 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
             current_pos: CursorPosition::BeforeFirst,
             table_id,
             reusable_immutable_record: None,
+            seek_key_buf: None,
+            prefix_index_info: None,
             eq_seek_row: None,
             btree_readable: false,
             btree_cursor,
@@ -1756,7 +1763,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
     }
 
     /// The key of `seek_key` as the cursor compares it with its heads.
-    fn seek_row_key(&self, seek_key: &SeekKey<'_>) -> Result<RowKey> {
+    fn seek_row_key(&mut self, seek_key: &SeekKey<'_>) -> Result<RowKey> {
         Ok(match seek_key {
             SeekKey::TableRowId(row_id) => RowKey::Int(*row_id),
             SeekKey::IndexKey(index_key) => {
@@ -1769,14 +1776,22 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
                 // own.
                 let index_info = if num_cols == index_info.num_cols {
                     index_info.clone()
+                } else if let Some(prefix_info) = self
+                    .prefix_index_info
+                    .as_ref()
+                    .filter(|info| info.num_cols == num_cols)
+                {
+                    prefix_info.clone()
                 } else {
-                    Arc::new(IndexInfo::new_in(
+                    let prefix_info = Arc::new(IndexInfo::new_in(
                         index_info.key_info.iter().cloned(),
                         index_info.has_rowid,
                         num_cols,
                         index_info.is_unique,
                         self.db.allocator(),
-                    )?)
+                    )?);
+                    self.prefix_index_info = Some(prefix_info.clone());
+                    prefix_info
                 };
                 RowKey::Record(Arc::new(SortableIndexKey::new_from_payload_in(
                     index_key,
@@ -2007,8 +2022,11 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     }
 
     fn seek_unpacked(&mut self, registers: &[Register], op: SeekOp) -> IOResultOr<SeekResult> {
-        let record = ImmutableRecord::from_registers(registers, registers.len())?;
-        self.seek(SeekKey::IndexKey(record.as_record_ref()), op)
+        let buf = self.seek_key_buf.take().unwrap_or_else(RecordBuf::alloc);
+        let record = ImmutableRecord::build_from_registers(registers, buf)?;
+        let result = self.seek(SeekKey::IndexKey(record.as_record_ref()), op);
+        self.seek_key_buf = Some(record.retire());
+        result
     }
 
     fn seek(&mut self, seek_key: SeekKey<'_>, op: SeekOp) -> IOResultOr<SeekResult> {
