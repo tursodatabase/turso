@@ -4740,6 +4740,18 @@ pub struct GcDebugSnapshot {
     pub backfill_floor: WalPos,
 }
 
+/// The result of [`MvStore::upsert_version`].
+struct UpsertedVersion {
+    /// The id of the new version.
+    created: u64,
+    /// The id of the version that the new version replaces.
+    ended: Option<u64>,
+    /// [`RowVersion::btree_resident`] of the new version.
+    btree_resident: bool,
+    /// Whether the transaction already wrote to the chain before.
+    chain_in_write_set: bool,
+}
+
 /// A multi-version concurrency control database.
 #[derive(Debug)]
 pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator> {
@@ -5883,6 +5895,130 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         Ok(())
     }
 
+    /// Writes the row of a table cursor: an insert, or an update of the row that the
+    /// transaction sees.
+    ///
+    /// `on_btree_row` tells whether the cursor is on a B-tree row with the rowid of `row`. If
+    /// no version in the MvStore hides that row yet, the new version must record it, so that
+    /// the checkpoint writes a later delete of the row to the B-tree.
+    ///
+    /// `cursor_chain` is the version chain of the row, if the cursor already has it.
+    pub(crate) fn upsert_table_row(
+        &self,
+        tx_id: TxID,
+        row: Row,
+        on_btree_row: bool,
+        cursor_chain: Option<&RowVersions<A>>,
+        rowid_allocator: &RowidAllocator,
+    ) -> Result<()> {
+        let tx = self
+            .txs
+            .get(&tx_id)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
+        let tx = tx.value();
+        turso_assert_eq!(tx.state, TransactionState::Active);
+
+        let Row { id, data } = row;
+        let (row_versions, upserted) =
+            self.write_cursor_chain(id.clone(), cursor_chain, |versions| {
+                let reads_chain = !versions.is_empty()
+                    && !self.btree_covers_chain_for_tx(tx, id.table_id, versions);
+                self.upsert_version(tx, versions, data, reads_chain, on_btree_row)
+            })?;
+        self.bump_table_rows_epoch();
+        if !upserted.btree_resident {
+            rowid_allocator.insert_row_id_maybe_update(id.row_id.to_int_or_panic());
+        }
+        if let Some(version_id) = upserted.ended {
+            tx.record_deleted_table_version(id.clone(), version_id);
+        }
+        tx.record_created_table_version(id.clone(), upserted.created);
+        if !upserted.chain_in_write_set {
+            tx.add_to_write_set(id, row_versions);
+        }
+        Ok(())
+    }
+
+    /// Writes the row of an index cursor. See [`Self::upsert_table_row`].
+    pub(crate) fn upsert_index_row(&self, tx_id: TxID, row: Row, on_btree_row: bool) -> Result<()> {
+        let tx = self
+            .txs
+            .get(&tx_id)
+            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
+        let tx = tx.value();
+        turso_assert_eq!(tx.state, TransactionState::Active);
+
+        let index_id = row.id.table_id;
+        let RowKey::Record(key) = row.id.row_id else {
+            panic!("Index writes must be to a record");
+        };
+        let (key, row_versions, upserted) = self.write_index_chain(index_id, key, |versions| {
+            self.upsert_version(tx, versions, row.data, true, on_btree_row)
+        })?;
+        if let Some(version_id) = upserted.ended {
+            self.bump_index_rows_epoch();
+            tx.record_deleted_index_version((index_id, key.clone()), version_id);
+        }
+        tx.record_created_index_version((index_id, key.clone()), upserted.created);
+        if !upserted.chain_in_write_set {
+            tx.add_to_write_set(RowID::new(index_id, RowKey::Record(key)), row_versions);
+        }
+        Ok(())
+    }
+
+    /// Adds a version to the locked chain of a row. If `reads_chain`, `tx` reads the row from
+    /// the MvStore, so the version that it sees ends.
+    ///
+    /// A write to a row that `tx` does not see in the chain is optimistic: the commit checks
+    /// it for conflicts.
+    #[spec(
+        requires: version_chain_well_formed(versions),
+        ensures: |out| out.is_err() || version_chain_well_formed(versions),
+    )]
+    fn upsert_version(
+        &self,
+        tx: &Transaction<A>,
+        versions: &mut RowVersionChain<A>,
+        data: Option<crate::alloc::ArcSlice<u8>>,
+        reads_chain: bool,
+        on_btree_row: bool,
+    ) -> Result<UpsertedVersion> {
+        let chain_in_write_set = chain_has_version_written_by(versions, tx.tx_id);
+        // This is the only step that can run out of memory. It comes first, because neither a
+        // savepoint nor the write set knows yet that this transaction ended a version.
+        crate::with_mv_store_allocation_site!(
+            RowVersionReserve,
+            Self::reserve_space_for_one_version(versions)
+        )?;
+        let mut ended = None;
+        if reads_chain {
+            let seen = versions
+                .iter_mut()
+                .rev()
+                .find(|rv| rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states));
+            if let Some(rv) = seen {
+                ended = Some(self.end_version(tx, rv)?);
+            }
+        }
+        let btree_resident = on_btree_row && ended.is_none();
+        let created = self.get_version_id();
+        let version = RowVersion::new(
+            created,
+            Some(TxTimestampOrID::TxID(tx.tx_id)),
+            None,
+            data,
+            btree_resident,
+        );
+        self.insert_version_raw(versions, version)
+            .expect("the chain has space for one version");
+        Ok(UpsertedVersion {
+            created,
+            ended,
+            btree_resident,
+            chain_in_write_set,
+        })
+    }
+
     /// Updates a row in a table in the database with new values.
     ///
     /// This function updates an existing row in the database within the
@@ -6122,18 +6258,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             // A transaction cannot delete a version that it cannot see.
             // B-tree deletion markers are not visible versions, but their
             // end fields can still indicate a write-write conflict.
-            let visible = rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states);
-            if (visible || rv.begin().is_none())
+            if rv.is_visible_to(tx, &self.txs, &self.finalized_tx_states) {
+                return self.end_version(tx, rv).map(Some);
+            }
+            if rv.begin().is_none()
                 && is_write_write_conflict(&self.txs, &self.finalized_tx_states, tx, rv)
             {
                 return Err(LimboError::WriteWriteConflict);
             }
-            if visible {
-                rv.set_end(Some(TxTimestampOrID::TxID(tx.tx_id)));
-                return Ok(Some(rv.id));
-            }
         }
         Ok(None)
+    }
+
+    /// Ends `rv`, a version that `tx` sees, and returns its id.
+    fn end_version(&self, tx: &Transaction<A>, rv: &mut RowVersion) -> Result<u64> {
+        if is_write_write_conflict(&self.txs, &self.finalized_tx_states, tx, rv) {
+            return Err(LimboError::WriteWriteConflict);
+        }
+        rv.set_end(Some(TxTimestampOrID::TxID(tx.tx_id)));
+        Ok(rv.id)
     }
 
     /// Only two readers use the deleted row in a table tombstone: the checkpoint,
@@ -7506,12 +7649,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         if let Some(index) = self.index_rows.get(&table_id) {
             self.bump_index_rows_epoch();
             for entry in index.value().iter() {
+                // See `chain_is_linked`.
+                turso_assert!(
+                    entry.value().read().is_empty(),
+                    "rollback left a version in an index that it drops"
+                );
                 entry.remove();
             }
         }
         let start = RowID::new(table_id, RowKey::Int(i64::MIN));
         let end = RowID::new(table_id, RowKey::Int(i64::MAX));
         for entry in self.rows.range(start..=end) {
+            turso_assert!(
+                entry.value().read().is_empty(),
+                "rollback left a version in a table that it drops"
+            );
             entry.remove();
         }
     }
@@ -9041,6 +9193,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         })?;
         self.bump_table_rows_epoch();
         Ok(written)
+    }
+
+    /// Like [`Self::write_table_chain`], but without a search of the map if `cursor_chain`, a
+    /// chain that a cursor found for `id`, is still linked.
+    fn write_cursor_chain<R, E: From<TryReserveError>>(
+        &self,
+        id: RowID,
+        cursor_chain: Option<&RowVersions<A>>,
+        write: impl FnOnce(&mut RowVersionChain<A>) -> Result<R, E>,
+    ) -> Result<(RowVersions<A>, R), E> {
+        if let Some(row_versions) = cursor_chain {
+            let mut versions = row_versions.write();
+            if chain_is_linked(&versions) {
+                let written = write(&mut versions)?;
+                drop(versions);
+                return Ok((row_versions.clone(), written));
+            }
+        }
+        self.write_table_chain(id, write)
     }
 
     /// Runs `write` on the locked version chain of `id`, and returns the chain.
@@ -10998,6 +11169,12 @@ fn chain_in_write_set_of_creator(versions: &[RowVersion], new_version: &RowVersi
         Some(TxTimestampOrID::TxID(tx_id)) => chain_has_version_written_by(versions, tx_id),
         _ => false,
     }
+}
+
+/// True if the map that held the locked chain `versions` still holds it. The MvStore unlinks
+/// only an empty chain, and no writer adds a version to a chain that is unlinked.
+fn chain_is_linked(versions: &[RowVersion]) -> bool {
+    !versions.is_empty()
 }
 
 /// True if transaction `tx_id` created or deleted a version in this chain, that

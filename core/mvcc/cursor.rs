@@ -40,10 +40,9 @@ enum CursorPosition<A: ConcurrentAllocator = TursoAllocator> {
         row_id: RowID,
         /// Indicates whether the rowid is pointing BTreeCursor or MVCC index.
         in_btree: bool,
-        /// Resolved MVCC version chain for this row, captured from the range
-        /// iterator so `read_mvcc_current_row` can skip a second `self.rows.get`.
-        /// `Some` only for MVCC table rows reached via the scan path; `None`
-        /// (btree rows, index rows, seek/insert positions) falls back to a lookup.
+        /// The MvStore version chain of this row, so that a read or a write of the
+        /// row does not search for it again. `None` for a B-tree row and after an
+        /// insert.
         versions: Option<RowVersions<A>>,
     },
     /// We have reached the end of the table.
@@ -2171,18 +2170,16 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
         // Check if the cursor is currently positioned at a B-tree row that matches
         // the row we're inserting. This indicates we're updating a B-tree-resident row
         // that doesn't yet have an MVCC version.
-        let was_btree_resident = match &self.current_pos {
+        let (on_same_row, was_btree_resident, chain) = match &self.current_pos {
             CursorPosition::Loaded {
-                row_id: current_row_id,
+                row_id,
                 in_btree,
-                ..
-            } => *in_btree && *current_row_id == row.id,
-            _ => false,
+                versions,
+            } if *row_id == row.id => (true, *in_btree, versions.clone()),
+            _ => (false, false, None),
         };
 
         // An insert at another key moves the cursor away from the heads.
-        let on_same_row =
-            matches!(&self.current_pos, CursorPosition::Loaded { row_id, .. } if *row_id == row.id);
         if !on_same_row {
             self.heads_dir = None;
         }
@@ -2191,41 +2188,23 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
             in_btree: was_btree_resident,
             versions: None,
         };
-        let maybe_index_id = match &self.mv_cursor_type {
-            MvccCursorType::Index(_) => Some(self.table_id),
-            MvccCursorType::Table => None,
-        };
         // FIXME: set btree to somewhere close to this rowid?
-        if self
-            .db
-            .read_from_table_or_index(self.tx_id, &row.id, maybe_index_id)?
-            .is_some()
-        {
-            let updated = self
-                .db
-                .update_to_table_or_index(self.tx_id, row, maybe_index_id)
-                .inspect_err(|_| {
-                    self.current_pos = CursorPosition::BeforeFirst;
-                })?;
-            turso_assert!(
-                updated,
-                "read found a visible version but update could not supersede it"
-            );
-        } else if was_btree_resident {
-            // The row exists in B-tree but not in MvStore - mark it as B-tree resident
-            // so that checkpoint knows to write deletes to the B-tree file.
-            self.db
-                .insert_btree_resident_to_table_or_index(self.tx_id, row, maybe_index_id)
-                .inspect_err(|_| {
-                    self.current_pos = CursorPosition::BeforeFirst;
-                })?;
-        } else {
-            self.db
-                .insert_to_table_or_index(self.tx_id, row, maybe_index_id)
-                .inspect_err(|_| {
-                    self.current_pos = CursorPosition::BeforeFirst;
-                })?;
+        match &self.mv_cursor_type {
+            MvccCursorType::Table => self.db.upsert_table_row(
+                self.tx_id,
+                row,
+                was_btree_resident,
+                chain.as_ref(),
+                self.rowid_allocator(),
+            ),
+            MvccCursorType::Index(_) => {
+                self.db
+                    .upsert_index_row(self.tx_id, row, was_btree_resident)
+            }
         }
+        .inspect_err(|_| {
+            self.current_pos = CursorPosition::BeforeFirst;
+        })?;
         self.invalidate_record();
         Ok(IOResult::Done(()))
     }
