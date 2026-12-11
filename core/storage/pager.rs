@@ -1804,7 +1804,7 @@ pub struct Pager {
     #[cfg(any(test, feature = "test_helper"))]
     spill_yield: SpillYieldHook,
     /// Dirty pages as a bitmap, naturally sorted by page number.
-    dirty_pages: Arc<RwLock<RoaringBitmap>>,
+    dirty_pages: RwLock<RoaringBitmap>,
     /// Counts every `add_dirty` call, monotonically: the dirty-page set
     /// itself cannot tell whether a page was dirtied in a time window,
     /// because spills shrink it.
@@ -2062,7 +2062,7 @@ impl Pager {
             has_pending_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
-            dirty_pages: Arc::new(RwLock::new(RoaringBitmap::new())),
+            dirty_pages: RwLock::new(RoaringBitmap::new()),
             pages_dirtied_count: AtomicU64::new(0),
             subjournal: RwLock::new(None),
             savepoints: Arc::new(RwLock::new(Vec::new())),
