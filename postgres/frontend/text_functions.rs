@@ -10,9 +10,7 @@ use crate::text::output_function_call;
 use std::sync::Arc;
 use turso_core::dialect::ScalarFuncContext;
 use turso_core::native_ext::FunctionArity;
-use turso_core::{
-    array_values_from_any, Connection, ExternalFunc, Numeric, Register, Result, Value,
-};
+use turso_core::{array_leaves, Connection, ExternalFunc, Numeric, Register, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NULL_VALUE_NOT_ALLOWED,
     SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
@@ -125,8 +123,8 @@ fn exec_array_to_string(
         (0, "anyarray") => 1,
         (dimensions, _) => dimensions,
     };
-    let mut elements = Vec::new();
-    if dimensions == 0 || !flatten_array(array, dimensions, &mut elements) {
+    let leaves = array_leaves(array);
+    if dimensions == 0 || leaves.is_none() {
         return Err(crate::functions::undefined_function(
             "array_to_string",
             &types
@@ -140,7 +138,7 @@ fn exec_array_to_string(
     }
     let mut joined = String::new();
     let mut printed = false;
-    for element in &elements {
+    for element in &leaves.unwrap_or_default() {
         let text = match output_function_call(connection, element, element_type)? {
             Some(text) => text,
             None => match &null_string {
@@ -168,24 +166,6 @@ fn text_argument(
         value.get_value(),
         &type_name.get_value().to_string(),
     )
-}
-
-/// Appends the elements of `array`, which has `dimensions` dimensions, in
-/// storage order. False when `array` is not an array.
-fn flatten_array(array: &Value, dimensions: usize, elements: &mut Vec<Value>) -> bool {
-    let Some(items) = array_values_from_any(array) else {
-        return false;
-    };
-    for item in items {
-        if dimensions > 1 && !matches!(item, Value::Null) {
-            if !flatten_array(&item, dimensions - 1, elements) {
-                return false;
-            }
-        } else {
-            elements.push(item);
-        }
-    }
-    true
 }
 
 fn error(sqlstate: &'static str, message: impl Into<String>) -> turso_core::LimboError {

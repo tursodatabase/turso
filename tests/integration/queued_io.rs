@@ -6,8 +6,7 @@ use std::{
 
 use turso_core::{
     io::{FileId, FileSyncType},
-    Buffer, Clock, Completion, CompletionError, File, MonotonicInstant, OpenFlags,
-    WallClockInstant, IO,
+    Buffer, Clock, Completion, CompletionError, File, OpenFlags, IO,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -281,15 +280,8 @@ impl QueuedIo {
     }
 }
 
-impl Clock for QueuedIo {
-    fn current_time_monotonic(&self) -> MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-
-    fn current_time_wall_clock(&self) -> WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl Clock for QueuedIo {}
 
 impl IO for QueuedIo {
     fn open_file(

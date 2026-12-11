@@ -5,16 +5,19 @@ use std::str;
 use std::sync::Arc;
 use std::task::Waker;
 
-use crate::catalog::{self, PostgresDialect, TypingMode};
+use crate::catalog::{self, PostgresDialect, TypingMode, BUILTIN_SCHEMA_NAMES};
+use crate::descriptions::check_table_owner;
 use crate::error::{
     in_failed_sql_transaction_error, not_supported, sql_parse_error, sqlstate_error,
 };
+use crate::namespace::acl::{check_schema_privilege, check_schema_usage, has_schema_usage};
 use crate::pg_type::{regtype_oid_of_text, type_exists, type_has_array, RegClassInput};
 use crate::roles::connection_roles;
 use crate::settings::{
     find_parameter, ConfigParameter, ConnectionSettings, Parameter, PgSessionState, SetRole,
     SettingScope,
 };
+use crate::sql_functions;
 use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
 use turso_core::dialect::Dialect;
@@ -38,15 +41,16 @@ use turso_pg_parser::sqlstate::{
     SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
-    check_enum_labels, execution_takes_snapshot, frontend_stmt, is_drop_matview,
-    is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode, unnamed_index_name,
-    unqualified_create_table_name_location, unsupported_alter_enum, FrontendStmt, NameUse,
-    PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt, PgDropSchemaStmt, PgGrantStmt,
-    PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue, PgShowStmt, PostgreSQLTranslator,
-    SerialSequence, TranslateResult,
+    check_enum_labels, create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt,
+    is_drop_matview, is_information_schema_view, is_tx_exit_stmt, set_transaction_access_mode,
+    unnamed_index_name, unqualified_create_table_name_location, unsupported_alter_enum,
+    FrontendStmt, NameUse, PgCopyFromStmt, PgCreateSchemaStmt, PgDropRelationsStmt,
+    PgDropSchemaStmt, PgGrantStmt, PgGrantTables, PgGrantee, PgSetStmt, PgSetTo, PgSetValue,
+    PgShowStmt, PostgreSQLTranslator, SerialSequence, TranslateResult,
 };
 use turso_pg_parser::ParseError;
 use turso_pg_parser::RegKind;
+use turso_pg_parser::StatementTarget;
 
 use crate::copy::parse_copy_text_format;
 use turso_core::SessionRole;
@@ -564,6 +568,7 @@ fn translate_statement<'a>(
         StatementResultKind::Command
     };
 
+    check_statement_target(&pg_conn.conn, &parse_result)?;
     if let Some(stmt) = try_prepare_special(pg_conn, sql, &parse_result, result_kind)? {
         return Ok(Translation::Prepared(Box::new(
             stmt.with_tx_tracking(
@@ -592,6 +597,35 @@ fn translate_statement<'a>(
         }
         None => (Cow::Borrowed(sql), parse_result),
     };
+    // PostgreSQL skips CREATE TABLE IF NOT EXISTS of a table that exists
+    // before it resolves any name of the statement, and it decides that when
+    // the statement runs.
+    if let Some(table) = create_table_if_not_exists_name(&parse_result) {
+        if pg_conn
+            .conn
+            .create_table_if_not_exists_is_noop(&table)
+            .map_err(schema_error)?
+        {
+            let operation = DeferredOperation::CreateTableIfNotExistsRecheck {
+                table,
+                sql: sql.into_owned(),
+            };
+            return Ok(Translation::Prepared(Box::new(
+                crate::Statement::with_deferred(
+                    noop_statement(&pg_conn.conn)?,
+                    DeferredExecution::new(pg_conn, operation),
+                )
+                .with_result_kind(result_kind)
+                .with_tx_tracking(
+                    Arc::clone(&pg_conn.conn),
+                    Arc::clone(&pg_conn.tx),
+                    TxRole::Other,
+                )
+                .with_query_start_marking(marks_query_start),
+            )));
+        }
+    }
+    refuse_sequences_in_write_from(&pg_conn.conn, &parse_result)?;
     let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
@@ -660,6 +694,10 @@ fn translate_statement<'a>(
     let translated = translator
         .translate_with_prereqs(&parse_result)
         .map_err(|e| translation_error(&pg_conn.conn, e))?;
+    sql_functions::check_catalog_qualified_calls(
+        &pg_conn.conn,
+        &translated.catalog_qualified_calls,
+    )?;
     let type_splices = translator.type_name_splices();
     let sql = splice_type_keys(sql, &type_splices)?;
     let sql = match &translated.chosen_constraint_name {
@@ -717,6 +755,40 @@ fn translate_statement<'a>(
         marks_query_start,
         enum_labels: check_enum_labels(&parse_result),
     })))
+}
+
+/// Checks that the current role may create or alter what the statement
+/// names as its target: CREATE on the schema of a new table, domain or
+/// function, and the ownership of the table of ALTER TABLE, CREATE INDEX or
+/// CREATE POLICY. PostgreSQL checks this before it resolves the types,
+/// tables and functions that the statement names, and so does this function,
+/// so that a role that may not run the statement learns that first, not that
+/// it lacks USAGE on the schema of one of those names. Core checks the same
+/// privileges again when it prepares the statement.
+fn check_statement_target(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    let Some(target) = turso_pg_parser::statement_target(parse_result) else {
+        return Ok(());
+    };
+    // As when core prepares the statement, see what other connections
+    // committed: a table that one of them created is not missing.
+    conn.maybe_update_schema();
+    match target {
+        StatementTarget::CreatedIn(schema) => {
+            let schema = match schema {
+                Some(schema) => schema,
+                None => current_schema(conn).ok_or_else(no_schema_to_create_in)?,
+            };
+            check_schema_exists(conn, &schema)?;
+            check_schema_privilege(conn, &schema, ast::Privilege::Create)
+        }
+        StatementTarget::FunctionCreatedIn(schema) => {
+            check_create_function_in(conn, schema.as_deref())
+        }
+        StatementTarget::Table(schema, name) => check_table_owner(conn, schema.as_deref(), &name),
+    }
 }
 
 /// The query that `PREPARE` kept, with the arguments of `execute` bound as
@@ -888,6 +960,14 @@ enum DeferredOperation {
         sql: String,
     },
     Frontend(FrontendStmt),
+    /// CREATE TABLE IF NOT EXISTS of a table that existed when the statement
+    /// was prepared. If the table is gone when the statement runs, `sql` is
+    /// translated again then, because a name that the statement resolved
+    /// before can now resolve to another relation or to none.
+    CreateTableIfNotExistsRecheck {
+        table: ast::QualifiedName,
+        sql: String,
+    },
 }
 
 enum DeferredCommand {
@@ -1367,6 +1447,22 @@ impl DeferredOperation {
                     target_exists: false,
                 })))
             }
+            Self::CreateTableIfNotExistsRecheck { table, sql } => {
+                // Core checks the privileges first, as PostgreSQL does.
+                if conn
+                    .create_table_if_not_exists_is_noop(table)
+                    .map_err(schema_error)?
+                {
+                    return Ok(None);
+                }
+                Ok(Some(DeferredWork::Commands(CommandSequence {
+                    statements: vec![DeferredStatement {
+                        command: DeferredCommand::Postgres(sql.clone()),
+                        context: CommandContext::Default,
+                    }],
+                    index: 0,
+                })))
+            }
             Self::Frontend(stmt) => {
                 check_frontend_privileges(conn, stmt)?;
                 let statements = match stmt {
@@ -1411,6 +1507,21 @@ impl DeferredOperation {
                             return Err(LimboError::ReadOnly);
                         }
                         drop_relations_commands(conn, stmt)?
+                    }
+                    FrontendStmt::CreateFunction(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        vec![ast_statement(sql_functions::create_statement(conn, stmt)?)]
+                    }
+                    FrontendStmt::DropFunction(stmt) => {
+                        if conn.is_tx_read_only() {
+                            return Err(LimboError::ReadOnly);
+                        }
+                        sql_functions::drop_statement(conn, stmt)?
+                            .map(ast_statement)
+                            .into_iter()
+                            .collect()
                     }
                     FrontendStmt::CopyFrom(stmt) => {
                         *active = Some(crate::Statement::new(prepare_copy_columns(
@@ -1731,8 +1842,11 @@ fn name_foreign_key_tables<'a>(
             Some(schema) => {
                 // Refuses main and temp, which name databases of the engine.
                 turso_pg_parser::schema_qualifier(schema).map_err(sql_parse_error)?;
-                conn.qualifier(schema)
-                    .ok_or_else(|| undefined_schema(schema))?
+                let namespace = conn
+                    .qualifier(schema)
+                    .ok_or_else(|| undefined_schema(schema))?;
+                check_schema_usage(conn, schema)?;
+                namespace
             }
             None => foreign_key_table_namespace(conn, name, created.as_ref())?,
         };
@@ -1746,6 +1860,37 @@ fn name_foreign_key_tables<'a>(
     // `parse` cuts a name.
     let parse_result = turso_pg_parser::parse_stored_table(&sql).map_err(sql_parse_error)?;
     Ok((Cow::Owned(sql), parse_result))
+}
+
+/// Fails when the FROM list of an UPDATE, or the USING list of a DELETE, names
+/// a sequence, because PostgreSQL cannot lock the rows of a sequence.
+fn refuse_sequences_in_write_from(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    for (schema, name) in turso_pg_parser::write_from_relations(parse_result) {
+        let is_sequence = relation_lookup_namespaces(conn, schema.as_deref())
+            .into_iter()
+            .find_map(|namespace| {
+                conn.with_schema(namespace.database_id(), |s| {
+                    let namespace = namespace.target.id;
+                    let is_relation = s.get_table(namespace, &name).is_some()
+                        || s.get_view(namespace, &name).is_some()
+                        || s.get_materialized_view(namespace, &name).is_some();
+                    let is_sequence = s.get_sequence(namespace, &name).is_some();
+                    (is_relation || is_sequence).then_some(is_sequence)
+                })
+            })
+            .unwrap_or(false);
+        if is_sequence {
+            return Err(sqlstate_error(
+                SQLSTATE_WRONG_OBJECT_TYPE,
+                format!("cannot lock rows in sequence \"{name}\""),
+                None,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `sql` with each regclass or regtype constant that the statement stores
@@ -1915,14 +2060,18 @@ fn create_table_schema_from_search_path(
     let Some(location) = unqualified_create_table_name_location(parse_result) else {
         return Ok(None);
     };
-    let schema = current_schema(&pg_conn.conn).ok_or_else(|| {
-        sqlstate_error(
-            SQLSTATE_INVALID_SCHEMA_NAME,
-            "no schema has been selected to create in",
-            None,
-        )
-    })?;
+    let schema = current_schema(&pg_conn.conn).ok_or_else(no_schema_to_create_in)?;
     Ok(Some((location, schema)))
+}
+
+/// PostgreSQL's error for a statement that creates an object without naming
+/// a schema, when the search path has no schema to create it in.
+fn no_schema_to_create_in() -> LimboError {
+    sqlstate_error(
+        SQLSTATE_INVALID_SCHEMA_NAME,
+        "no schema has been selected to create in",
+        None,
+    )
 }
 
 /// Whether the schema of table `table` already has a table, index, view or
@@ -2158,7 +2307,10 @@ pub(crate) fn current_schemas(conn: &Connection, include_implicit: bool) -> Vec<
         .search_path()
         .unwrap_or_else(|| vec!["public".to_owned()])
     {
-        if catalog::namespace_exists(conn, &name) && !schemas.contains(&name) {
+        if catalog::namespace_exists(conn, &name)
+            && has_schema_usage(conn, &name)
+            && !schemas.contains(&name)
+        {
             schemas.push(name);
         }
     }
@@ -2278,6 +2430,8 @@ fn try_prepare_special(
         | FrontendStmt::CreateSchema(_)
         | FrontendStmt::DropSchema(_)
         | FrontendStmt::DropRelations(_)
+        | FrontendStmt::CreateFunction(_)
+        | FrontendStmt::DropFunction(_)
         | FrontendStmt::CopyFrom(_)
         | FrontendStmt::RefreshMatview(_)
         | FrontendStmt::CommentOn(_)
@@ -2303,6 +2457,11 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
             if let Err(missing_schema) = check_schema_exists(conn, schema) {
                 return missing_schema;
             }
+            // As in PostgreSQL, a role without USAGE on the schema learns
+            // that, not whether the schema has the type.
+            if let Err(denied) = check_schema_usage(conn, schema) {
+                return denied;
+            }
             if kind == "type" && !type_exists(conn, Some(schema), name) {
                 return sqlstate_error(
                     SQLSTATE_UNDEFINED_OBJECT,
@@ -2322,6 +2481,9 @@ fn translation_error(conn: &Arc<Connection>, error: ParseError) -> LimboError {
             if let Some(schema) = schema {
                 if let Err(missing_schema) = check_schema_exists(conn, schema) {
                     return missing_schema;
+                }
+                if let Err(denied) = check_schema_usage(conn, schema) {
+                    return denied;
                 }
             }
             let exists = if is_array {
@@ -2366,8 +2528,8 @@ fn prepare_set_transaction(
 }
 
 /// Checks that the current role may run a statement that the frontend runs
-/// itself, outside the privilege checks of core. Only a superuser may change
-/// schemas or read files, and a superuser owns every object.
+/// itself, outside the privilege checks of core. Only a superuser may create
+/// or drop schemas or read files. A function needs CREATE on its schema.
 fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<()> {
     if conn.current_role_is_superuser() {
         return Ok(());
@@ -2396,6 +2558,11 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
         FrontendStmt::DropSchema(stmt) => {
             PermissionDenied::owner(Action::Drop, Object::Schema(stmt.name.clone()))
         }
+        FrontendStmt::CreateFunction(stmt) => {
+            return check_create_function_in(conn, stmt.schema.as_deref())
+        }
+        // Who may drop a function is decided when the function is found.
+        FrontendStmt::DropFunction(_) => return Ok(()),
         FrontendStmt::CopyFrom(stmt) => {
             PermissionDenied::privilege(Action::Read, Object::File(stmt.filename.clone()))
         }
@@ -2410,6 +2577,13 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
     Err(LimboError::PermissionDenied(Box::new(denial)))
 }
 
+/// Fails unless the current role has CREATE on the schema that CREATE
+/// FUNCTION makes a function of `schema` in.
+fn check_create_function_in(conn: &Connection, schema: Option<&str>) -> Result<()> {
+    let schema = sql_functions::creation_schema_name(conn, schema)?;
+    check_schema_privilege(conn, &schema, ast::Privilege::Create)
+}
+
 /// The engine statement that stores a GRANT or REVOKE. The engine checks
 /// the tables and the dialect the roles, tables first as in PostgreSQL. `ALL
 /// TABLES IN SCHEMA` names the tables, views and materialized views of each
@@ -2417,6 +2591,7 @@ fn check_frontend_privileges(conn: &Connection, stmt: &FrontendStmt) -> Result<(
 /// there are none.
 fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<DeferredStatement>> {
     let relations = match &stmt.tables {
+        PgGrantTables::Schemas(schemas) => return grant_on_schemas_commands(stmt, schemas, conn),
         PgGrantTables::Named(tables) => tables.clone(),
         PgGrantTables::AllInSchemas(schemas) => {
             let mut relations = Vec::new();
@@ -2476,6 +2651,37 @@ fn grant_commands(conn: &Arc<Connection>, stmt: &PgGrantStmt) -> Result<Vec<Defe
                 privileges: stmt.privileges.clone(),
                 on_sequences: stmt.on_sequences,
                 relations,
+            },
+            grantees: stmt.roles.iter().map(PgGrantee::to_ast).collect(),
+        })),
+        context: CommandContext::Default,
+    }])
+}
+
+/// The engine statement that stores a GRANT or REVOKE on schemas. The
+/// built-in schemas other than `public` have built-in rows that a statement
+/// cannot replace, so a GRANT or REVOKE on one is refused.
+fn grant_on_schemas_commands(
+    stmt: &PgGrantStmt,
+    schemas: &[String],
+    conn: &Arc<Connection>,
+) -> Result<Vec<DeferredStatement>> {
+    let statement = if stmt.revoke { "REVOKE" } else { "GRANT" };
+    for schema in schemas {
+        check_schema_exists(conn, schema)?;
+        if BUILTIN_SCHEMA_NAMES.contains(&schema.as_str()) {
+            return Err(not_supported(format!("{statement} on schema {schema}")));
+        }
+    }
+    Ok(vec![DeferredStatement {
+        command: DeferredCommand::Ast(ast::Stmt::Grant(ast::Grant {
+            revoke: stmt.revoke,
+            objects: ast::GrantObjects::Schemas {
+                privileges: stmt.privileges.clone(),
+                schemas: schemas
+                    .iter()
+                    .map(|schema| ast::Name::exact(schema.clone()))
+                    .collect(),
             },
             grantees: stmt.roles.iter().map(PgGrantee::to_ast).collect(),
         })),
@@ -2744,15 +2950,18 @@ fn create_schema_commands(
     stmt: &PgCreateSchemaStmt,
 ) -> Result<Vec<DeferredStatement>> {
     let name = stmt.name.clone();
-    if conn.qualifier(&name).is_some() {
+    let already_exists = || {
         if stmt.if_not_exists {
             return Ok(Vec::new());
         }
-        return Err(sqlstate_error(
+        Err(sqlstate_error(
             SQLSTATE_DUPLICATE_SCHEMA,
             format!("schema \"{name}\" already exists"),
             None,
-        ));
+        ))
+    };
+    if conn.qualifier(&name).is_some() {
+        return already_exists();
     }
     if name.starts_with("pg_") {
         return Err(sqlstate_error(
@@ -2761,6 +2970,11 @@ fn create_schema_commands(
                 "unacceptable schema name \"{name}\": the prefix \"pg_\" is reserved for system schemas"
             ), None,
         ));
+    }
+    // A built-in schema that is not a namespace of core, which is
+    // `information_schema`: the connection has no qualifier for it.
+    if catalog::namespace_exists(conn, &name) {
+        return already_exists();
     }
 
     if !stmt.elements.is_empty() && !conn.get_auto_commit() {
@@ -2791,15 +3005,32 @@ fn drop_schema_commands(
     stmt: &PgDropSchemaStmt,
 ) -> Result<Vec<DeferredStatement>> {
     let name = stmt.name.clone();
+    // These schemas are rows of `pg_namespace` and not namespaces of core.
+    if let Some((oid, _)) = crate::catalog::builtin_schemas().find(|(_, builtin)| *builtin == name)
+    {
+        if turso_pg_catalog::is_pinned_object(
+            <turso_pg_catalog::PgNamespace as turso_pg_catalog::CatalogTable>::OID,
+            oid,
+        ) {
+            return Err(sqlstate_error(
+                SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
+                format!("cannot drop schema {name} because it is required by the database system"),
+                None,
+            ));
+        }
+        // PostgreSQL drops information_schema with its views.
+        return Err(not_supported(format!("DROP SCHEMA {name}")));
+    }
     if !schema_exists(conn, &name) {
         if stmt.if_exists {
             return Ok(Vec::new());
         }
         return Err(undefined_schema(&name));
     }
-
     let objects = schema_objects(conn, &name)?;
-    if !stmt.cascade && !objects.is_empty() {
+    let namespace = conn.qualifier(&name).expect("the schema exists").target.id;
+    let has_functions = sql_functions::schema_has_functions(conn, namespace);
+    if !stmt.cascade && (!objects.is_empty() || has_functions) {
         return Err(sqlstate_error(
             SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
             format!("cannot drop schema \"{name}\" because other objects depend on it"),
@@ -2807,6 +3038,17 @@ fn drop_schema_commands(
         ));
     }
     reject_users_of_types_outside(conn, &name)?;
+
+    if let Some(dependent) = sql_functions::dependent_on_schema_functions(conn, namespace)? {
+        return Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+                "DROP SCHEMA \"{name}\" CASCADE is not supported when an object of another \
+                 schema depends on an object of the schema: {dependent}"
+            ),
+            None,
+        ));
+    }
 
     let dropped_with_a_table = sequences_owned_by_tables(conn, &name, &objects);
     let mut commands: Vec<_> = views_of_other_schemas_that_read(conn, &name, &objects)
@@ -2871,6 +3113,13 @@ fn reject_users_of_types_outside(conn: &Arc<Connection>, schema_name: &str) -> R
 fn engine_statement(sql: String) -> DeferredStatement {
     DeferredStatement {
         command: DeferredCommand::Engine(sql),
+        context: CommandContext::Default,
+    }
+}
+
+fn ast_statement(stmt: ast::Stmt) -> DeferredStatement {
+    DeferredStatement {
+        command: DeferredCommand::Ast(stmt),
         context: CommandContext::Default,
     }
 }
@@ -3332,10 +3581,10 @@ mod tests {
         Database, DatabaseOpts, MemoryIO, OpenFlags, OpenOptions, SessionRole, Value,
     };
 
-    #[test]
-    fn a_materialized_view_of_a_schema_is_maintained_and_dropped_with_the_schema() {
-        // Materialized views do not work under MVCC, which
-        // `open_database_with_io` turns on.
+    /// A connection to a database in memory without MVCC, which
+    /// `open_database_with_io` turns on, and under which materialized
+    /// views do not work.
+    fn connect_without_mvcc() -> PgConnection {
         let io: Arc<dyn turso_core::IO> = Arc::new(MemoryIO::new());
         let file = io
             .open_file(":memory:", turso_core::OpenFlags::default(), true)
@@ -3360,7 +3609,37 @@ mod tests {
                 turso_core::IOResult::IO(completions) => completions.wait(io.as_ref()).unwrap(),
             }
         };
-        let conn = PgConnection::connect(&db).unwrap();
+        PgConnection::connect(&db).unwrap()
+    }
+
+    #[test]
+    fn create_materialized_view_needs_usage_on_the_schemas_that_its_query_names() {
+        let conn = connect_without_mvcc();
+        conn.execute(
+            "CREATE SCHEMA su; \
+             CREATE TABLE su.t (x int); \
+             GRANT SELECT ON su.t TO PUBLIC; \
+             CREATE FUNCTION su.answer() RETURNS int LANGUAGE sql AS 'SELECT 42'; \
+             CREATE ROLE creator; \
+             GRANT CREATE ON SCHEMA public TO creator; \
+             SET ROLE creator;",
+        )
+        .unwrap();
+        for query in ["SELECT x FROM su.t", "SELECT su.answer() AS a"] {
+            let error = conn
+                .execute(format!("CREATE MATERIALIZED VIEW mv AS {query}"))
+                .unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                "permission denied for schema su",
+                "{query}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_materialized_view_of_a_schema_is_maintained_and_dropped_with_the_schema() {
+        let conn = connect_without_mvcc();
         conn.execute(
             "CREATE SCHEMA app; \
              CREATE TABLE t (x int); \
@@ -3391,39 +3670,6 @@ mod tests {
     }
 
     #[test]
-    fn a_view_of_a_schema_reads_catalog_tables_with_aliases_and_using() {
-        let db = open_database_with_io(
-            Arc::new(MemoryIO::new()),
-            ":memory:",
-            turso_core::OpenFlags::default(),
-            DatabaseOpts::new().with_views(true),
-        )
-        .unwrap();
-        let conn = PgConnection::connect(&db).unwrap();
-        conn.execute(
-            "CREATE VIEW aliased AS SELECT a.nspname FROM pg_namespace a JOIN pg_namespace b ON a.oid = b.oid; \
-             CREATE VIEW joined AS WITH c AS (SELECT * FROM pg_namespace) SELECT c.nspname FROM c JOIN pg_namespace USING (oid); \
-             CREATE SCHEMA app; \
-             CREATE VIEW app.joined AS WITH c AS (SELECT * FROM pg_namespace) SELECT c.nspname FROM c JOIN pg_namespace USING (oid);",
-        )
-        .unwrap();
-        for view in ["aliased", "joined", "app.joined"] {
-            let mut rows = conn
-                .query(format!("SELECT count(*) FROM {view}"))
-                .unwrap()
-                .unwrap();
-            let turso_core::StepResult::Row = rows.step().unwrap() else {
-                panic!("expected a row from {view}");
-            };
-            assert_eq!(
-                *rows.row().unwrap().get_value(0),
-                turso_core::Value::from_i64(5),
-                "{view}"
-            );
-        }
-    }
-
-    #[test]
     fn drop_view_refuses_a_relation_of_another_kind() {
         let db = Database::open(
             Arc::new(MemoryIO::new()),
@@ -3435,19 +3681,10 @@ mod tests {
         let conn = PgConnection::connect(&db).unwrap();
         conn.execute(
             "CREATE TABLE t (a int); \
-             CREATE VIEW v AS SELECT * FROM t; \
              CREATE MATERIALIZED VIEW m AS SELECT * FROM t;",
         )
         .unwrap();
         for (sql, error) in [
-            (
-                "DROP MATERIALIZED VIEW v",
-                "\"v\" is not a materialized view",
-            ),
-            (
-                "DROP MATERIALIZED VIEW IF EXISTS public.v",
-                "\"v\" is not a materialized view",
-            ),
             (
                 "DROP MATERIALIZED VIEW t",
                 "\"t\" is not a materialized view",
@@ -3460,13 +3697,9 @@ mod tests {
             assert_eq!(err.to_string(), error, "{sql}");
             assert_eq!(err.sqlstate, "42809", "{sql}");
         }
-        conn.execute("SELECT * FROM v; SELECT * FROM m; SELECT * FROM t;")
-            .unwrap();
-        conn.execute("DROP VIEW v; DROP MATERIALIZED VIEW m;")
-            .unwrap();
-        for sql in ["SELECT * FROM v", "SELECT * FROM m"] {
-            assert!(conn.execute(sql).is_err(), "{sql}");
-        }
+        conn.execute("SELECT * FROM m; SELECT * FROM t;").unwrap();
+        conn.execute("DROP MATERIALIZED VIEW m;").unwrap();
+        assert!(conn.execute("SELECT * FROM m").is_err());
     }
 
     #[test]

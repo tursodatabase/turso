@@ -28,13 +28,12 @@ use crate::schema::{
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::functions::{names_mangled_sequence, qualify_sequence_argument};
-use crate::translate::expr::{walk_expr_mut, WalkControl};
 use crate::translate::schema;
 use crate::translate::schema::{
     emit_delete_sequence_backing_table_row, emit_schema_entry, open_sqlite_schema_for_write,
     SchemaEntryType,
 };
-use crate::util::{escape_sql_string_literal, normalize_ident, rewrite_select_expressions};
+use crate::util::{escape_sql_string_literal, normalize_ident};
 use crate::vdbe::builder::{CursorType, ProgramBuilder};
 use crate::vdbe::insn::{
     to_u32, AddSequenceData, CmpInsFlags, Cookie, InsertFlags, Insn, RegisterOrLiteral,
@@ -184,6 +183,51 @@ fn emit_sequence_initial_row(
     Ok(())
 }
 
+/// The root page of the backing table of sequence `seq_name`, and a cursor for it.
+fn open_backing_table_cursor(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    seq_name: &str,
+) -> Result<(i64, usize)> {
+    let backing_table_name =
+        sequence_backing_table_name(&resolver.mangle_name(namespace, seq_name));
+    let backing_table = resolver
+        .with_schema(namespace.database_id, |s| {
+            s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
+        })
+        .ok_or_else(|| {
+            crate::LimboError::InternalError(format!(
+                "missing backing table for sequence \"{seq_name}\""
+            ))
+        })?;
+    let root_page = backing_table.root_page;
+    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(backing_table));
+    Ok((root_page, cursor_id))
+}
+
+/// Moves `cursor_id` to the row that holds the state of `seq`, which is the
+/// last row of an ascending sequence and the first of a descending one, or
+/// jumps to `pc_if_empty` when the backing table has no row.
+fn emit_seek_state_row(
+    program: &mut ProgramBuilder,
+    cursor_id: usize,
+    seq: &Sequence,
+    pc_if_empty: crate::vdbe::BranchOffset,
+) {
+    if seq.increment_by >= 0 {
+        program.emit_insn(Insn::Last {
+            cursor_id,
+            pc_if_empty,
+        });
+    } else {
+        program.emit_insn(Insn::Rewind {
+            cursor_id,
+            pc_if_empty,
+        });
+    }
+}
+
 /// Emit bytecode that reads the current watermark of a sequence's backing
 /// table from disk, computes the next value, INSERTs a new watermark row,
 /// and leaves the next value in `target_register`.
@@ -206,18 +250,7 @@ pub fn emit_disk_read_nextval(
 ) -> Result<()> {
     let database_id = namespace.database_id;
     let mangled_seq_name = resolver.mangle_name(namespace, seq_name);
-    let backing_table_name = sequence_backing_table_name(&mangled_seq_name);
-    let backing_table = resolver
-        .with_schema(database_id, |s| {
-            s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
-        })
-        .ok_or_else(|| {
-            crate::LimboError::InternalError(format!(
-                "missing backing table for sequence \"{seq_name}\""
-            ))
-        })?;
-    let root_page = backing_table.root_page;
-    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(backing_table));
+    let (root_page, cursor_id) = open_backing_table_cursor(program, resolver, namespace, seq_name)?;
 
     // Inner-tx wrap state, shared by Begin/Commit. See
     // Insn::SequenceBeginInnerTx doc for the path-kind / saved-outer
@@ -237,6 +270,7 @@ pub fn emit_disk_read_nextval(
         db: database_id,
         path_kind_reg,
         saved_outer_reg,
+        read_only: false,
     });
 
     program.emit_insn(Insn::OpenWrite {
@@ -254,17 +288,7 @@ pub fn emit_disk_read_nextval(
         dest: was_empty_reg,
         value: 0,
     });
-    if seq.increment_by >= 0 {
-        program.emit_insn(Insn::Last {
-            cursor_id,
-            pc_if_empty: empty_label,
-        });
-    } else {
-        program.emit_insn(Insn::Rewind {
-            cursor_id,
-            pc_if_empty: empty_label,
-        });
-    }
+    emit_seek_state_row(program, cursor_id, seq, empty_label);
     program.emit_column_or_rowid(cursor_id, 0, col_base);
     program.emit_column_or_rowid(cursor_id, 1, col_base + 1);
     program.emit_insn(Insn::Goto {
@@ -402,6 +426,7 @@ pub fn emit_disk_read_nextval(
         path_kind_reg,
         saved_outer_reg,
         status_reg,
+        read_only: false,
     });
 
     // status_reg: 0 = Ok, 1 = ConflictRetry. If conflict, loop back to
@@ -437,6 +462,69 @@ pub fn emit_disk_read_nextval(
     Ok(())
 }
 
+/// Emit bytecode that reads the state row `(value, is_called)` of a sequence
+/// from its backing table into `value_reg` and `is_called_reg`. The read runs
+/// in a transaction of its own when the connection has one that may not see
+/// the last `nextval`, as `nextval` does, because sequence state does not
+/// follow the snapshot of the transaction that reads it.
+pub fn emit_sequence_state_read(
+    program: &mut ProgramBuilder,
+    resolver: &Resolver,
+    namespace: NamespaceRef,
+    seq_name: &str,
+    seq: &Sequence,
+    value_reg: usize,
+    is_called_reg: usize,
+) -> Result<()> {
+    let database_id = namespace.database_id;
+    let (root_page, cursor_id) = open_backing_table_cursor(program, resolver, namespace, seq_name)?;
+    program.begin_read_on_database(database_id, resolver)?;
+
+    let path_kind_reg = program.alloc_register();
+    let saved_outer_reg = program.alloc_register();
+    let status_reg = program.alloc_register();
+    program.emit_insn(Insn::SequenceBeginInnerTx {
+        db: database_id,
+        path_kind_reg,
+        saved_outer_reg,
+        read_only: true,
+    });
+    program.emit_insn(Insn::OpenRead {
+        cursor_id,
+        root_page,
+        db: database_id,
+    });
+    let empty_label = program.allocate_label();
+    let done_label = program.allocate_label();
+    emit_seek_state_row(program, cursor_id, seq, empty_label);
+    program.emit_column_or_rowid(cursor_id, 0, value_reg);
+    program.emit_column_or_rowid(cursor_id, 1, is_called_reg);
+    program.emit_insn(Insn::Goto {
+        target_pc: done_label,
+    });
+    program.preassign_label_to_next_insn(empty_label);
+    program.emit_insn(Insn::Int64 {
+        _p1: 0,
+        out_reg: value_reg,
+        _p3: 0,
+        value: seq.start_value,
+    });
+    program.emit_insn(Insn::Integer {
+        dest: is_called_reg,
+        value: 0,
+    });
+    program.preassign_label_to_next_insn(done_label);
+    program.emit_insn(Insn::Close { cursor_id });
+    program.emit_insn(Insn::SequenceCommitInnerTx {
+        db: database_id,
+        path_kind_reg,
+        saved_outer_reg,
+        status_reg,
+        read_only: true,
+    });
+    Ok(())
+}
+
 /// Emit bytecode that makes the sequence's next id come after `value_reg`.
 /// Used for AUTOINCREMENT when an INSERT supplies an explicit rowid, so that
 /// later generated ids never reuse it. Mirrors `Sequence::advance_past`, but
@@ -456,18 +544,7 @@ pub fn emit_disk_advance_past(
 ) -> Result<()> {
     let database_id = namespace.database_id;
     let mangled_seq_name = resolver.mangle_name(namespace, seq_name);
-    let backing_table_name = sequence_backing_table_name(&mangled_seq_name);
-    let backing_table = resolver
-        .with_schema(database_id, |s| {
-            s.get_btree_table(NamespaceId::ROOT, &backing_table_name)
-        })
-        .ok_or_else(|| {
-            crate::LimboError::InternalError(format!(
-                "missing backing table for sequence \"{seq_name}\""
-            ))
-        })?;
-    let root_page = backing_table.root_page;
-    let cursor_id = program.alloc_cursor_id(CursorType::BTreeTable(backing_table));
+    let (root_page, cursor_id) = open_backing_table_cursor(program, resolver, namespace, seq_name)?;
 
     // Retry budget for conflict-driven loops lives in
     // `op_sequence_commit_inner_tx` (see `ProgramState::
@@ -484,6 +561,7 @@ pub fn emit_disk_advance_past(
         db: database_id,
         path_kind_reg,
         saved_outer_reg,
+        read_only: false,
     });
 
     program.emit_insn(Insn::OpenWrite {
@@ -498,17 +576,7 @@ pub fn emit_disk_advance_past(
 
     // Direction-aware seek to the current watermark row. If the backing
     // table is empty, we always advance.
-    if seq.increment_by >= 0 {
-        program.emit_insn(Insn::Last {
-            cursor_id,
-            pc_if_empty: do_advance_label,
-        });
-    } else {
-        program.emit_insn(Insn::Rewind {
-            cursor_id,
-            pc_if_empty: do_advance_label,
-        });
-    }
+    emit_seek_state_row(program, cursor_id, seq, do_advance_label);
     program.emit_column_or_rowid(cursor_id, 0, col_value_reg);
     let col_is_called_reg = program.alloc_register();
     program.emit_column_or_rowid(cursor_id, 1, col_is_called_reg);
@@ -645,6 +713,7 @@ pub fn emit_disk_advance_past(
         path_kind_reg,
         saved_outer_reg,
         status_reg,
+        read_only: false,
     });
 
     let after_retry_label = program.allocate_label();
@@ -1041,6 +1110,7 @@ pub fn translate_create_sequence(
     min_value: &Option<i64>,
     max_value: &Option<i64>,
     cycle: bool,
+    data_type: Option<&ast::Type>,
     resolver: &Resolver,
     connection: &Arc<Connection>,
     program: &mut ProgramBuilder,
@@ -1122,6 +1192,8 @@ pub fn translate_create_sequence(
             namespace: namespace.id,
             name: &normalized_name,
             root_reg,
+            sequence: &seq,
+            data_type,
         }),
     )?;
     emit_sequence_initial_row(
@@ -1312,170 +1384,9 @@ pub(crate) fn emit_drop_sequence(
     Ok(true)
 }
 
-/// Qualifies each sequence named without a schema in the expressions that
-/// `stmt` stores in the schema with the schema it resolves to now, so the
-/// expressions keep that sequence after the search path changes. Returns
-/// whether a name was qualified.
-pub(crate) fn bind_sequence_names_in_stored_expressions(
-    stmt: &mut ast::Stmt,
-    resolver: &Resolver,
-) -> Result<bool> {
-    match stmt {
-        ast::Stmt::CreateTable { body, .. } => bind_sequence_names_in_table_body(body, resolver),
-        ast::Stmt::AlterTable(alter) => match &mut alter.body {
-            ast::AlterTableBody::AddColumn(column)
-            | ast::AlterTableBody::AlterColumn { new: column, .. } => {
-                bind_sequence_names_in_column_constraints(&mut column.constraints, resolver)
-            }
-            ast::AlterTableBody::AddConstraint(ast::NamedTableConstraint {
-                constraint: ast::TableConstraint::Check { expr, .. },
-                ..
-            }) => bind_sequence_names(expr, resolver),
-            ast::AlterTableBody::RenameTo(_)
-            | ast::AlterTableBody::RenameColumn { .. }
-            | ast::AlterTableBody::DropColumn(_)
-            | ast::AlterTableBody::AddConstraint(_)
-            | ast::AlterTableBody::OwnerTo { .. }
-            | ast::AlterTableBody::EnableRowSecurity
-            | ast::AlterTableBody::DisableRowSecurity => Ok(false),
-        },
-        ast::Stmt::CreateView { select, .. } | ast::Stmt::CreateMaterializedView { select, .. } => {
-            bind_sequence_names_in_select(select, resolver)
-        }
-        ast::Stmt::CreatePolicy(policy) => {
-            let mut bound = false;
-            for expr in [&mut policy.using_expr, &mut policy.check_expr]
-                .into_iter()
-                .flatten()
-            {
-                bound |= bind_sequence_names(expr, resolver)?;
-            }
-            Ok(bound)
-        }
-        ast::Stmt::Analyze { .. }
-        | ast::Stmt::Attach { .. }
-        | ast::Stmt::Begin { .. }
-        | ast::Stmt::Commit { .. }
-        | ast::Stmt::CreateIndex { .. }
-        | ast::Stmt::CreateTrigger { .. }
-        | ast::Stmt::CreateVirtualTable(_)
-        | ast::Stmt::CreateType { .. }
-        | ast::Stmt::CreateRole { .. }
-        | ast::Stmt::DropRole { .. }
-        | ast::Stmt::Grant(_)
-        | ast::Stmt::CreateDomain { .. }
-        | ast::Stmt::Delete { .. }
-        | ast::Stmt::Detach { .. }
-        | ast::Stmt::DropIndex { .. }
-        | ast::Stmt::DropTable { .. }
-        | ast::Stmt::DropTrigger { .. }
-        | ast::Stmt::DropView { .. }
-        | ast::Stmt::AlterType { .. }
-        | ast::Stmt::DropType { .. }
-        | ast::Stmt::DropDomain { .. }
-        | ast::Stmt::Insert { .. }
-        | ast::Stmt::Pragma { .. }
-        | ast::Stmt::Reindex { .. }
-        | ast::Stmt::Release { .. }
-        | ast::Stmt::Rollback { .. }
-        | ast::Stmt::Savepoint { .. }
-        | ast::Stmt::Select(_)
-        | ast::Stmt::Update(_)
-        | ast::Stmt::Vacuum { .. }
-        | ast::Stmt::Optimize { .. }
-        | ast::Stmt::CreateSequence { .. }
-        | ast::Stmt::DropSequence { .. }
-        | ast::Stmt::AlterSequenceOwnedBy { .. }
-        | ast::Stmt::CreateSchema { .. }
-        | ast::Stmt::DropSchema { .. }
-        | ast::Stmt::DropPolicy { .. } => Ok(false),
-    }
-}
-
-fn bind_sequence_names_in_table_body(
-    body: &mut ast::CreateTableBody,
-    resolver: &Resolver,
-) -> Result<bool> {
-    match body {
-        ast::CreateTableBody::ColumnsAndConstraints {
-            columns,
-            constraints,
-            ..
-        } => {
-            let mut bound = false;
-            for column in columns {
-                bound |=
-                    bind_sequence_names_in_column_constraints(&mut column.constraints, resolver)?;
-            }
-            for constraint in constraints {
-                match &mut constraint.constraint {
-                    ast::TableConstraint::Check { expr, .. } => {
-                        bound |= bind_sequence_names(expr, resolver)?;
-                    }
-                    ast::TableConstraint::PrimaryKey { .. }
-                    | ast::TableConstraint::Unique { .. }
-                    | ast::TableConstraint::ForeignKey { .. } => {}
-                }
-            }
-            Ok(bound)
-        }
-        ast::CreateTableBody::AsSelect(_) => Ok(false),
-    }
-}
-
-fn bind_sequence_names_in_column_constraints(
-    constraints: &mut [ast::NamedColumnConstraint],
-    resolver: &Resolver,
-) -> Result<bool> {
-    let mut bound = false;
-    for constraint in constraints {
-        match &mut constraint.constraint {
-            ast::ColumnConstraint::Default(expr) | ast::ColumnConstraint::Check { expr, .. } => {
-                bound |= bind_sequence_names(expr, resolver)?;
-            }
-            ast::ColumnConstraint::PrimaryKey { .. }
-            | ast::ColumnConstraint::NotNull { .. }
-            | ast::ColumnConstraint::Unique(_)
-            | ast::ColumnConstraint::Collate { .. }
-            | ast::ColumnConstraint::ForeignKey { .. }
-            | ast::ColumnConstraint::Generated { .. }
-            | ast::ColumnConstraint::Identity(_) => {}
-        }
-    }
-    Ok(bound)
-}
-
-fn bind_sequence_names(expr: &mut ast::Expr, resolver: &Resolver) -> Result<bool> {
-    let mut bound = false;
-    walk_expr_mut(expr, &mut |expr: &mut ast::Expr| {
-        bound |= bind_sequence_call(expr, resolver);
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            bound |= bind_sequence_names_in_select(select, resolver)?;
-        }
-        Ok(WalkControl::Continue)
-    })?;
-    Ok(bound)
-}
-
-fn bind_sequence_names_in_select(select: &mut ast::Select, resolver: &Resolver) -> Result<bool> {
-    let mut bound = false;
-    rewrite_select_expressions(select, &mut |expr: &mut ast::Expr| {
-        bound |= bind_sequence_call(expr, resolver);
-        if let ast::Expr::Subquery(select)
-        | ast::Expr::Exists(select)
-        | ast::Expr::InSelect { rhs: select, .. } = expr
-        {
-            bound |= bind_sequence_names_in_select(select, resolver)?;
-        }
-        Ok(())
-    })?;
-    Ok(bound)
-}
-
-fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> bool {
+/// Gives the sequence that the call `expr` of a sequence function names the
+/// namespace that it resolves to now. Returns whether the argument changed.
+pub(crate) fn bind_sequence_call(expr: &mut ast::Expr, resolver: &Resolver) -> bool {
     let ast::Expr::FunctionCall { name, args, .. } = expr else {
         return false;
     };

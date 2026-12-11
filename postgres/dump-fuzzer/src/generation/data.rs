@@ -41,11 +41,27 @@ pub(super) fn row(tc: TestCase, columns: Vec<Column>, index: usize) -> Row {
 }
 
 pub(super) fn value(column: &Column, row: usize) -> gs::BoxedGenerator<'static, Value> {
+    if column.is_serial() {
+        if column.is_primary_key() {
+            return gs::just(Value::Default).boxed();
+        }
+        let explicit = if matches!(column.data_type, DataType::SmallSerial) {
+            gs::integers::<i16>().map(i64::from).boxed()
+        } else {
+            gs::integers::<i32>().map(i64::from).boxed()
+        };
+        return gs::optional(explicit)
+            .map(|n| n.map_or(Value::Default, Value::Integer))
+            .boxed();
+    }
     if column.is_primary_key() {
         return gs::just(match column.data_type {
             DataType::Integer | DataType::BigInt => Value::Integer(row as i64),
             DataType::Text => Value::Text(row.to_string()),
             DataType::Boolean => Value::Boolean(row != 0),
+            DataType::SmallSerial | DataType::Serial | DataType::BigSerial => {
+                unreachable!("serial keys use DEFAULT")
+            }
         })
         .boxed();
     }
@@ -59,6 +75,9 @@ pub(super) fn value(column: &Column, row: usize) -> gs::BoxedGenerator<'static, 
             .map(|text| Value::Text(text.replace('\0', "")))
             .boxed(),
         DataType::Boolean => gs::booleans().map(Value::Boolean).boxed(),
+        DataType::SmallSerial | DataType::Serial | DataType::BigSerial => {
+            unreachable!("serial columns return early")
+        }
     };
     if column.is_nullable() {
         gs::optional(scalar)

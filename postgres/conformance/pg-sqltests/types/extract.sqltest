@@ -1,0 +1,2779 @@
+# extract() and date_part() of dates, timestamps, timestamptz and intervals,
+# for every field PostgreSQL has and for the names it accepts for a unit. The
+# expected rows are PostgreSQL 18's, with the session time zone at UTC. The
+# first column of each row is extract(), a numeric, and the second is
+# date_part(), a float8.
+
+@database :memory:
+
+test extract-century-of-timestamp {
+    SELECT extract(century FROM v), date_part('century', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    21|21
+    1|1
+    -1|-1
+    21|21
+    21|21
+    21|21
+    20|20
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-day-of-timestamp {
+    SELECT extract(day FROM v), date_part('day', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    19|19
+    1|1
+    15|15
+    3|3
+    30|30
+    31|31
+    20|20
+    |
+    |
+}
+
+test extract-decade-of-timestamp {
+    SELECT extract(decade FROM v), date_part('decade', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    202|202
+    0|0
+    -5|-5
+    202|202
+    202|202
+    202|202
+    196|196
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-dow-of-timestamp {
+    SELECT extract(dow FROM v), date_part('dow', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    5|5
+    0|0
+    1|1
+    4|4
+    0|0
+    |
+    |
+}
+
+test extract-doy-of-timestamp {
+    SELECT extract(doy FROM v), date_part('doy', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    231|231
+    1|1
+    74|74
+    3|3
+    365|365
+    366|366
+    201|201
+    |
+    |
+}
+
+test extract-epoch-of-timestamp {
+    SELECT extract(epoch FROM v), date_part('epoch', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    1787147156.789012|1787147156.789012
+    -62135596800.000000|-62135596800
+    -63517778999.500000|-63517778999.5
+    1609718399.999999|1609718399.999999
+    1735520523.000000|1735520523
+    1609416000.000000|1609416000
+    -14182940.000000|-14182940
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-hour-of-timestamp {
+    SELECT extract(hour FROM v), date_part('hour', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    13|13
+    0|0
+    12|12
+    23|23
+    1|1
+    12|12
+    20|20
+    |
+    |
+}
+
+test extract-isodow-of-timestamp {
+    SELECT extract(isodow FROM v), date_part('isodow', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    5|5
+    7|7
+    1|1
+    4|4
+    7|7
+    |
+    |
+}
+
+test extract-isoyear-of-timestamp {
+    SELECT extract(isoyear FROM v), date_part('isoyear', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2026|2026
+    1|1
+    -44|-44
+    2020|2020
+    2025|2025
+    2020|2020
+    1969|1969
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-julian-of-timestamp {
+    SELECT extract(julian FROM v), date_part('julian', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2461272.57357394689814814815|2461272.573573947
+    1721426.0000000000000000000000000000|1721426
+    1705428.52083912037037037037|1705428.5208391203
+    2459218.99999999998842592593|2459219
+    2460675.04309027777777777778|2460675.043090278
+    2459215.50000000000000000000|2459215.5
+    2440423.84560185185185185185|2440423.845601852
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-microseconds-of-timestamp {
+    SELECT extract(microseconds FROM v), date_part('microseconds', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    56789012|56789012
+    0|0
+    500000|500000
+    59999999|59999999
+    3000000|3000000
+    0|0
+    40000000|40000000
+    |
+    |
+}
+
+test extract-millennium-of-timestamp {
+    SELECT extract(millennium FROM v), date_part('millennium', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    -1|-1
+    3|3
+    3|3
+    3|3
+    2|2
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-milliseconds-of-timestamp {
+    SELECT extract(milliseconds FROM v), date_part('milliseconds', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    56789.012|56789.012
+    0.000|0
+    500.000|500
+    59999.999|59999.999
+    3000.000|3000
+    0.000|0
+    40000.000|40000
+    |
+    |
+}
+
+test extract-minute-of-timestamp {
+    SELECT extract(minute FROM v), date_part('minute', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    45|45
+    0|0
+    30|30
+    59|59
+    2|2
+    0|0
+    17|17
+    |
+    |
+}
+
+test extract-month-of-timestamp {
+    SELECT extract(month FROM v), date_part('month', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    8|8
+    1|1
+    3|3
+    1|1
+    12|12
+    12|12
+    7|7
+    |
+    |
+}
+
+test extract-quarter-of-timestamp {
+    SELECT extract(quarter FROM v), date_part('quarter', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    1|1
+    1|1
+    4|4
+    4|4
+    3|3
+    |
+    |
+}
+
+test extract-second-of-timestamp {
+    SELECT extract(second FROM v), date_part('second', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    56.789012|56.789012
+    0.000000|0
+    0.500000|0.5
+    59.999999|59.999999
+    3.000000|3
+    0.000000|0
+    40.000000|40
+    |
+    |
+}
+
+test extract-week-of-timestamp {
+    SELECT extract(week FROM v), date_part('week', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    34|34
+    1|1
+    11|11
+    53|53
+    1|1
+    53|53
+    29|29
+    |
+    |
+}
+
+test extract-year-of-timestamp {
+    SELECT extract(year FROM v), date_part('year', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2026|2026
+    1|1
+    -44|-44
+    2021|2021
+    2024|2024
+    2020|2020
+    1969|1969
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-timezone-of-timestamp {
+    SELECT extract(timezone FROM v), date_part('timezone', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-timezone-hour-of-timestamp {
+    SELECT extract(timezone_hour FROM v), date_part('timezone_hour', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-timezone-minute-of-timestamp {
+    SELECT extract(timezone_minute FROM v), date_part('timezone_minute', v) FROM (VALUES
+      (1, timestamp '2026-08-19 13:45:56.789012'),
+      (2, timestamp '0001-01-01 00:00:00'),
+      (3, timestamp '0044-03-15 12:30:00.5 BC'),
+      (4, timestamp '2021-01-03 23:59:59.999999'),
+      (5, timestamp '2024-12-30 01:02:03'),
+      (6, timestamp '2020-12-31 12:00:00'),
+      (7, timestamp '1969-07-20 20:17:40'),
+      (8, timestamp 'infinity'),
+      (9, timestamp '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-century-of-timestamptz {
+    SELECT extract(century FROM v), date_part('century', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    21|21
+    1|1
+    -1|-1
+    21|21
+    21|21
+    21|21
+    20|20
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-day-of-timestamptz {
+    SELECT extract(day FROM v), date_part('day', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    19|19
+    1|1
+    15|15
+    3|3
+    30|30
+    31|31
+    20|20
+    |
+    |
+}
+
+test extract-decade-of-timestamptz {
+    SELECT extract(decade FROM v), date_part('decade', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    202|202
+    0|0
+    -5|-5
+    202|202
+    202|202
+    202|202
+    196|196
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-dow-of-timestamptz {
+    SELECT extract(dow FROM v), date_part('dow', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    5|5
+    0|0
+    1|1
+    4|4
+    0|0
+    |
+    |
+}
+
+test extract-doy-of-timestamptz {
+    SELECT extract(doy FROM v), date_part('doy', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    231|231
+    1|1
+    74|74
+    3|3
+    365|365
+    366|366
+    201|201
+    |
+    |
+}
+
+test extract-epoch-of-timestamptz {
+    SELECT extract(epoch FROM v), date_part('epoch', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    1787147156.789012|1787147156.789012
+    -62135596800.000000|-62135596800
+    -63517778999.500000|-63517778999.5
+    1609718399.999999|1609718399.999999
+    1735520523.000000|1735520523
+    1609416000.000000|1609416000
+    -14182940.000000|-14182940
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-hour-of-timestamptz {
+    SELECT extract(hour FROM v), date_part('hour', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    13|13
+    0|0
+    12|12
+    23|23
+    1|1
+    12|12
+    20|20
+    |
+    |
+}
+
+test extract-isodow-of-timestamptz {
+    SELECT extract(isodow FROM v), date_part('isodow', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    5|5
+    7|7
+    1|1
+    4|4
+    7|7
+    |
+    |
+}
+
+test extract-isoyear-of-timestamptz {
+    SELECT extract(isoyear FROM v), date_part('isoyear', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2026|2026
+    1|1
+    -44|-44
+    2020|2020
+    2025|2025
+    2020|2020
+    1969|1969
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-julian-of-timestamptz {
+    SELECT extract(julian FROM v), date_part('julian', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2461272.57357394689814814815|2461272.573573947
+    1721426.0000000000000000000000000000|1721426
+    1705428.52083912037037037037|1705428.5208391203
+    2459218.99999999998842592593|2459219
+    2460675.04309027777777777778|2460675.043090278
+    2459215.50000000000000000000|2459215.5
+    2440423.84560185185185185185|2440423.845601852
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-microseconds-of-timestamptz {
+    SELECT extract(microseconds FROM v), date_part('microseconds', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    56789012|56789012
+    0|0
+    500000|500000
+    59999999|59999999
+    3000000|3000000
+    0|0
+    40000000|40000000
+    |
+    |
+}
+
+test extract-millennium-of-timestamptz {
+    SELECT extract(millennium FROM v), date_part('millennium', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    -1|-1
+    3|3
+    3|3
+    3|3
+    2|2
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-milliseconds-of-timestamptz {
+    SELECT extract(milliseconds FROM v), date_part('milliseconds', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    56789.012|56789.012
+    0.000|0
+    500.000|500
+    59999.999|59999.999
+    3000.000|3000
+    0.000|0
+    40000.000|40000
+    |
+    |
+}
+
+test extract-minute-of-timestamptz {
+    SELECT extract(minute FROM v), date_part('minute', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    45|45
+    0|0
+    30|30
+    59|59
+    2|2
+    0|0
+    17|17
+    |
+    |
+}
+
+test extract-month-of-timestamptz {
+    SELECT extract(month FROM v), date_part('month', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    8|8
+    1|1
+    3|3
+    1|1
+    12|12
+    12|12
+    7|7
+    |
+    |
+}
+
+test extract-quarter-of-timestamptz {
+    SELECT extract(quarter FROM v), date_part('quarter', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    1|1
+    1|1
+    4|4
+    4|4
+    3|3
+    |
+    |
+}
+
+test extract-second-of-timestamptz {
+    SELECT extract(second FROM v), date_part('second', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    56.789012|56.789012
+    0.000000|0
+    0.500000|0.5
+    59.999999|59.999999
+    3.000000|3
+    0.000000|0
+    40.000000|40
+    |
+    |
+}
+
+test extract-week-of-timestamptz {
+    SELECT extract(week FROM v), date_part('week', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    34|34
+    1|1
+    11|11
+    53|53
+    1|1
+    53|53
+    29|29
+    |
+    |
+}
+
+test extract-year-of-timestamptz {
+    SELECT extract(year FROM v), date_part('year', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2026|2026
+    1|1
+    -44|-44
+    2021|2021
+    2024|2024
+    2020|2020
+    1969|1969
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-timezone-of-timestamptz {
+    SELECT extract(timezone FROM v), date_part('timezone', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    |
+    |
+}
+
+test extract-timezone-hour-of-timestamptz {
+    SELECT extract(timezone_hour FROM v), date_part('timezone_hour', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    |
+    |
+}
+
+test extract-timezone-minute-of-timestamptz {
+    SELECT extract(timezone_minute FROM v), date_part('timezone_minute', v) FROM (VALUES
+      (1, timestamptz '2026-08-19 13:45:56.789012+00'),
+      (2, timestamptz '0001-01-01 00:00:00+00'),
+      (3, timestamptz '0044-03-15 12:30:00.5 BC'),
+      (4, timestamptz '2021-01-03 23:59:59.999999+00'),
+      (5, timestamptz '2024-12-30 01:02:03+00'),
+      (6, timestamptz '2020-12-31 12:00:00+00'),
+      (7, timestamptz '1969-07-20 20:17:40+00'),
+      (8, timestamptz 'infinity'),
+      (9, timestamptz '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    |
+    |
+}
+
+test extract-century-of-date {
+    SELECT extract(century FROM v), date_part('century', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    21|21
+    1|1
+    -1|-1
+    21|21
+    21|21
+    20|20
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-day-of-date {
+    SELECT extract(day FROM v), date_part('day', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    19|19
+    1|1
+    15|15
+    3|3
+    30|30
+    20|20
+    |
+    |
+}
+
+test extract-decade-of-date {
+    SELECT extract(decade FROM v), date_part('decade', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    202|202
+    0|0
+    -5|-5
+    202|202
+    202|202
+    196|196
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-dow-of-date {
+    SELECT extract(dow FROM v), date_part('dow', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    5|5
+    0|0
+    1|1
+    0|0
+    |
+    |
+}
+
+test extract-doy-of-date {
+    SELECT extract(doy FROM v), date_part('doy', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    231|231
+    1|1
+    74|74
+    3|3
+    365|365
+    201|201
+    |
+    |
+}
+
+test extract-epoch-of-date {
+    SELECT extract(epoch FROM v), date_part('epoch', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    1787097600|1787097600
+    -62135596800|-62135596800
+    -63517824000|-63517824000
+    1609632000|1609632000
+    1735516800|1735516800
+    -14256000|-14256000
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-hour-of-date {
+    SELECT extract(hour FROM v), date_part('hour', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-isodow-of-date {
+    SELECT extract(isodow FROM v), date_part('isodow', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    5|5
+    7|7
+    1|1
+    7|7
+    |
+    |
+}
+
+test extract-isoyear-of-date {
+    SELECT extract(isoyear FROM v), date_part('isoyear', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2026|2026
+    1|1
+    -44|-44
+    2020|2020
+    2025|2025
+    1969|1969
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-julian-of-date {
+    SELECT extract(julian FROM v), date_part('julian', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2461272|2461272
+    1721426|1721426
+    1705428|1705428
+    2459218|2459218
+    2460675|2460675
+    2440423|2440423
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-microseconds-of-date {
+    SELECT extract(microseconds FROM v), date_part('microseconds', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-millennium-of-date {
+    SELECT extract(millennium FROM v), date_part('millennium', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    -1|-1
+    3|3
+    3|3
+    2|2
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-milliseconds-of-date {
+    SELECT extract(milliseconds FROM v), date_part('milliseconds', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-minute-of-date {
+    SELECT extract(minute FROM v), date_part('minute', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-month-of-date {
+    SELECT extract(month FROM v), date_part('month', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    8|8
+    1|1
+    3|3
+    1|1
+    12|12
+    7|7
+    |
+    |
+}
+
+test extract-quarter-of-date {
+    SELECT extract(quarter FROM v), date_part('quarter', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    1|1
+    1|1
+    1|1
+    4|4
+    3|3
+    |
+    |
+}
+
+test extract-second-of-date {
+    SELECT extract(second FROM v), date_part('second', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-week-of-date {
+    SELECT extract(week FROM v), date_part('week', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    34|34
+    1|1
+    11|11
+    53|53
+    1|1
+    29|29
+    |
+    |
+}
+
+test extract-year-of-date {
+    SELECT extract(year FROM v), date_part('year', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2026|2026
+    1|1
+    -44|-44
+    2021|2021
+    2024|2024
+    1969|1969
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-timezone-of-date {
+    SELECT extract(timezone FROM v), date_part('timezone', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-timezone-hour-of-date {
+    SELECT extract(timezone_hour FROM v), date_part('timezone_hour', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-timezone-minute-of-date {
+    SELECT extract(timezone_minute FROM v), date_part('timezone_minute', v) FROM (VALUES
+      (1, date '2026-08-19'),
+      (2, date '0001-01-01'),
+      (3, date '0044-03-15 BC'),
+      (4, date '2021-01-03'),
+      (5, date '2024-12-30'),
+      (6, date '1969-07-20'),
+      (7, date 'infinity'),
+      (8, date '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-century-of-interval {
+    SELECT extract(century FROM v), date_part('century', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    1|1
+    0|0
+    0|0
+    0|0
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-day-of-interval {
+    SELECT extract(day FROM v), date_part('day', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    3|3
+    -3|-3
+    0|0
+    0|0
+    0|0
+    40|40
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-decade-of-interval {
+    SELECT extract(decade FROM v), date_part('decade', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    10|10
+    0|0
+    0|0
+    0|0
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-dow-of-interval {
+    SELECT extract(dow FROM v), date_part('dow', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-doy-of-interval {
+    SELECT extract(doy FROM v), date_part('doy', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-epoch-of-interval {
+    SELECT extract(epoch FROM v), date_part('epoch', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    37015506.789012|37015506.789012
+    -37015506.789012|-37015506.789012
+    3155760000.000000|3155760000
+    12960000.000000|12960000
+    0.000000|0
+    37965600.000000|37965600
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-hour-of-interval {
+    SELECT extract(hour FROM v), date_part('hour', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    4|4
+    -4|-4
+    0|0
+    0|0
+    0|0
+    100|100
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-isodow-of-interval {
+    SELECT extract(isodow FROM v), date_part('isodow', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-isoyear-of-interval {
+    SELECT extract(isoyear FROM v), date_part('isoyear', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-julian-of-interval {
+    SELECT extract(julian FROM v), date_part('julian', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-microseconds-of-interval {
+    SELECT extract(microseconds FROM v), date_part('microseconds', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    6789012|6789012
+    -6789012|-6789012
+    0|0
+    0|0
+    0|0
+    0|0
+    |
+    |
+}
+
+test extract-millennium-of-interval {
+    SELECT extract(millennium FROM v), date_part('millennium', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-milliseconds-of-interval {
+    SELECT extract(milliseconds FROM v), date_part('milliseconds', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    6789.012|6789.012
+    -6789.012|-6789.012
+    0.000|0
+    0.000|0
+    0.000|0
+    0.000|0
+    |
+    |
+}
+
+test extract-minute-of-interval {
+    SELECT extract(minute FROM v), date_part('minute', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    5|5
+    -5|-5
+    0|0
+    0|0
+    0|0
+    0|0
+    |
+    |
+}
+
+test extract-month-of-interval {
+    SELECT extract(month FROM v), date_part('month', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    2|2
+    -2|-2
+    0|0
+    5|5
+    0|0
+    1|1
+    |
+    |
+}
+
+test extract-quarter-of-interval {
+    SELECT extract(quarter FROM v), date_part('quarter', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    1|1
+    -1|-1
+    1|1
+    2|2
+    1|1
+    1|1
+    |
+    |
+}
+
+test extract-second-of-interval {
+    SELECT extract(second FROM v), date_part('second', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    6.789012|6.789012
+    -6.789012|-6.789012
+    0.000000|0
+    0.000000|0
+    0.000000|0
+    0.000000|0
+    |
+    |
+}
+
+test extract-week-of-interval {
+    SELECT extract(week FROM v), date_part('week', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    0|0
+    0|0
+    0|0
+    0|0
+    0|0
+    5|5
+    |
+    |
+}
+
+test extract-year-of-interval {
+    SELECT extract(year FROM v), date_part('year', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+expect {
+    1|1
+    -1|-1
+    100|100
+    0|0
+    0|0
+    1|1
+    Infinity|Infinity
+    -Infinity|-Infinity
+}
+
+test extract-timezone-of-interval {
+    SELECT extract(timezone FROM v), date_part('timezone', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-timezone-hour-of-interval {
+    SELECT extract(timezone_hour FROM v), date_part('timezone_hour', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-timezone-minute-of-interval {
+    SELECT extract(timezone_minute FROM v), date_part('timezone_minute', v) FROM (VALUES
+      (1, interval '1 year 2 mons 3 days 04:05:06.789012'),
+      (2, interval '-1 year -2 mons -3 days -04:05:06.789012'),
+      (3, interval '100 years'),
+      (4, interval '5 mons'),
+      (5, interval '0'),
+      (6, interval '13 mons 40 days 100:00:00'),
+      (7, interval 'infinity'),
+      (8, interval '-infinity')
+    ) AS t(i, v) ORDER BY i;
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-year-of-timestamp {
+    SELECT extract('YEAR' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('YEAR', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    2026|2026
+}
+
+test extract-unit-month-of-timestamp {
+    SELECT extract('Month' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('Month', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    8|8
+}
+
+test extract-unit-ms-of-timestamp {
+    SELECT extract('ms' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('ms', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    56789.012|56789.012
+}
+
+test extract-unit-us-of-timestamp {
+    SELECT extract('us' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('us', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    56789012|56789012
+}
+
+test extract-unit-dec-of-timestamp {
+    SELECT extract('dec' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('dec', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    202|202
+}
+
+test extract-unit-mil-of-timestamp {
+    SELECT extract('mil' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('mil', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    3|3
+}
+
+test extract-unit-cent-of-timestamp {
+    SELECT extract('cent' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('cent', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    21|21
+}
+
+test extract-unit-h-of-timestamp {
+    SELECT extract('h' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('h', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    13|13
+}
+
+test extract-unit-m-of-timestamp {
+    SELECT extract('m' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('m', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    45|45
+}
+
+test extract-unit-s-of-timestamp {
+    SELECT extract('s' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('s', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    56.789012|56.789012
+}
+
+test extract-unit-mm-of-timestamp {
+    SELECT extract('mm' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('mm', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    45|45
+}
+
+test extract-unit-y-of-timestamp {
+    SELECT extract('y' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('y', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    2026|2026
+}
+
+test extract-unit-d-of-timestamp {
+    SELECT extract('d' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('d', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    19|19
+}
+
+test extract-unit-j-of-timestamp {
+    SELECT extract('j' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('j', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    2461272.57357394689814814815|2461272.573573947
+}
+
+test extract-unit-jd-of-timestamp {
+    SELECT extract('jd' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('jd', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    2461272.57357394689814814815|2461272.573573947
+}
+
+test extract-unit-julian-of-timestamp {
+    SELECT extract('julian' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('julian', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    2461272.57357394689814814815|2461272.573573947
+}
+
+test extract-unit-fortnight-of-timestamp {
+    SELECT extract('fortnight' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('fortnight', timestamp '2026-08-19 13:45:56.789012');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-jan-of-timestamp {
+    SELECT extract('jan' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('jan', timestamp '2026-08-19 13:45:56.789012');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-now-of-timestamp {
+    SELECT extract('now' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('now', timestamp '2026-08-19 13:45:56.789012');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-infinity-of-timestamp {
+    SELECT extract('infinity' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('infinity', timestamp '2026-08-19 13:45:56.789012');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-am-of-timestamp {
+    SELECT extract('am' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('am', timestamp '2026-08-19 13:45:56.789012');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-mons-of-timestamp {
+    SELECT extract('mons' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('mons', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    8|8
+}
+
+test extract-unit-ago-of-timestamp {
+    SELECT extract('ago' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('ago', timestamp '2026-08-19 13:45:56.789012');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-empty-of-timestamp {
+    SELECT extract('' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('', timestamp '2026-08-19 13:45:56.789012');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-timezone_h-of-timestamp {
+    SELECT extract('timezone_h' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('timezone_h', timestamp '2026-08-19 13:45:56.789012');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-year-of-timestamp-2 {
+    SELECT extract('  year' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('  year', timestamp '2026-08-19 13:45:56.789012');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-microsecondsxy-of-timestamp {
+    SELECT extract('microsecondsXY' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('microsecondsXY', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    56789012|56789012
+}
+
+test extract-unit-millisecond-of-timestamp {
+    SELECT extract('millisecond' FROM timestamp '2026-08-19 13:45:56.789012'), date_part('millisecond', timestamp '2026-08-19 13:45:56.789012');
+}
+expect {
+    56789.012|56789.012
+}
+
+test extract-null-of-timestamp {
+    SELECT extract(year FROM NULL::timestamp), date_part('year', NULL::timestamp), extract(NULL FROM timestamp '2026-08-19 13:45:56.789012') IS NULL;
+}
+@sqlstate 42601
+expect error {}
+
+test extract-unit-year-of-timestamptz {
+    SELECT extract('YEAR' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('YEAR', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    2026|2026
+}
+
+test extract-unit-month-of-timestamptz {
+    SELECT extract('Month' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('Month', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    8|8
+}
+
+test extract-unit-ms-of-timestamptz {
+    SELECT extract('ms' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('ms', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    56789.012|56789.012
+}
+
+test extract-unit-us-of-timestamptz {
+    SELECT extract('us' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('us', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    56789012|56789012
+}
+
+test extract-unit-dec-of-timestamptz {
+    SELECT extract('dec' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('dec', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    202|202
+}
+
+test extract-unit-mil-of-timestamptz {
+    SELECT extract('mil' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('mil', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    3|3
+}
+
+test extract-unit-cent-of-timestamptz {
+    SELECT extract('cent' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('cent', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    21|21
+}
+
+test extract-unit-h-of-timestamptz {
+    SELECT extract('h' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('h', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    13|13
+}
+
+test extract-unit-m-of-timestamptz {
+    SELECT extract('m' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('m', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    45|45
+}
+
+test extract-unit-s-of-timestamptz {
+    SELECT extract('s' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('s', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    56.789012|56.789012
+}
+
+test extract-unit-mm-of-timestamptz {
+    SELECT extract('mm' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('mm', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    45|45
+}
+
+test extract-unit-y-of-timestamptz {
+    SELECT extract('y' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('y', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    2026|2026
+}
+
+test extract-unit-d-of-timestamptz {
+    SELECT extract('d' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('d', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    19|19
+}
+
+test extract-unit-j-of-timestamptz {
+    SELECT extract('j' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('j', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    2461272.57357394689814814815|2461272.573573947
+}
+
+test extract-unit-jd-of-timestamptz {
+    SELECT extract('jd' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('jd', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    2461272.57357394689814814815|2461272.573573947
+}
+
+test extract-unit-julian-of-timestamptz {
+    SELECT extract('julian' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('julian', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    2461272.57357394689814814815|2461272.573573947
+}
+
+test extract-unit-fortnight-of-timestamptz {
+    SELECT extract('fortnight' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('fortnight', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-jan-of-timestamptz {
+    SELECT extract('jan' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('jan', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-now-of-timestamptz {
+    SELECT extract('now' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('now', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-infinity-of-timestamptz {
+    SELECT extract('infinity' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('infinity', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-am-of-timestamptz {
+    SELECT extract('am' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('am', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-mons-of-timestamptz {
+    SELECT extract('mons' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('mons', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    8|8
+}
+
+test extract-unit-ago-of-timestamptz {
+    SELECT extract('ago' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('ago', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-empty-of-timestamptz {
+    SELECT extract('' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-timezone_h-of-timestamptz {
+    SELECT extract('timezone_h' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('timezone_h', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    0|0
+}
+
+test extract-unit-year-of-timestamptz-2 {
+    SELECT extract('  year' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('  year', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-microsecondsxy-of-timestamptz {
+    SELECT extract('microsecondsXY' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('microsecondsXY', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    56789012|56789012
+}
+
+test extract-unit-millisecond-of-timestamptz {
+    SELECT extract('millisecond' FROM timestamptz '2026-08-19 13:45:56.789012+00'), date_part('millisecond', timestamptz '2026-08-19 13:45:56.789012+00');
+}
+expect {
+    56789.012|56789.012
+}
+
+test extract-null-of-timestamptz {
+    SELECT extract(year FROM NULL::timestamptz), date_part('year', NULL::timestamptz), extract(NULL FROM timestamptz '2026-08-19 13:45:56.789012+00') IS NULL;
+}
+@sqlstate 42601
+expect error {}
+
+test extract-unit-year-of-date {
+    SELECT extract('YEAR' FROM date '2026-08-19'), date_part('YEAR', date '2026-08-19');
+}
+expect {
+    2026|2026
+}
+
+test extract-unit-month-of-date {
+    SELECT extract('Month' FROM date '2026-08-19'), date_part('Month', date '2026-08-19');
+}
+expect {
+    8|8
+}
+
+test extract-unit-ms-of-date {
+    SELECT extract('ms' FROM date '2026-08-19'), date_part('ms', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-us-of-date {
+    SELECT extract('us' FROM date '2026-08-19'), date_part('us', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-dec-of-date {
+    SELECT extract('dec' FROM date '2026-08-19'), date_part('dec', date '2026-08-19');
+}
+expect {
+    202|202
+}
+
+test extract-unit-mil-of-date {
+    SELECT extract('mil' FROM date '2026-08-19'), date_part('mil', date '2026-08-19');
+}
+expect {
+    3|3
+}
+
+test extract-unit-cent-of-date {
+    SELECT extract('cent' FROM date '2026-08-19'), date_part('cent', date '2026-08-19');
+}
+expect {
+    21|21
+}
+
+test extract-unit-h-of-date {
+    SELECT extract('h' FROM date '2026-08-19'), date_part('h', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-m-of-date {
+    SELECT extract('m' FROM date '2026-08-19'), date_part('m', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-s-of-date {
+    SELECT extract('s' FROM date '2026-08-19'), date_part('s', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-mm-of-date {
+    SELECT extract('mm' FROM date '2026-08-19'), date_part('mm', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-y-of-date {
+    SELECT extract('y' FROM date '2026-08-19'), date_part('y', date '2026-08-19');
+}
+expect {
+    2026|2026
+}
+
+test extract-unit-d-of-date {
+    SELECT extract('d' FROM date '2026-08-19'), date_part('d', date '2026-08-19');
+}
+expect {
+    19|19
+}
+
+test extract-unit-j-of-date {
+    SELECT extract('j' FROM date '2026-08-19'), date_part('j', date '2026-08-19');
+}
+expect {
+    2461272|2461272
+}
+
+test extract-unit-jd-of-date {
+    SELECT extract('jd' FROM date '2026-08-19'), date_part('jd', date '2026-08-19');
+}
+expect {
+    2461272|2461272
+}
+
+test extract-unit-julian-of-date {
+    SELECT extract('julian' FROM date '2026-08-19'), date_part('julian', date '2026-08-19');
+}
+expect {
+    2461272|2461272
+}
+
+test extract-unit-fortnight-of-date {
+    SELECT extract('fortnight' FROM date '2026-08-19'), date_part('fortnight', date '2026-08-19');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-jan-of-date {
+    SELECT extract('jan' FROM date '2026-08-19'), date_part('jan', date '2026-08-19');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-now-of-date {
+    SELECT extract('now' FROM date '2026-08-19'), date_part('now', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-infinity-of-date {
+    SELECT extract('infinity' FROM date '2026-08-19'), date_part('infinity', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-am-of-date {
+    SELECT extract('am' FROM date '2026-08-19'), date_part('am', date '2026-08-19');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-mons-of-date {
+    SELECT extract('mons' FROM date '2026-08-19'), date_part('mons', date '2026-08-19');
+}
+expect {
+    8|8
+}
+
+test extract-unit-ago-of-date {
+    SELECT extract('ago' FROM date '2026-08-19'), date_part('ago', date '2026-08-19');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-empty-of-date {
+    SELECT extract('' FROM date '2026-08-19'), date_part('', date '2026-08-19');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-timezone_h-of-date {
+    SELECT extract('timezone_h' FROM date '2026-08-19'), date_part('timezone_h', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-year-of-date-2 {
+    SELECT extract('  year' FROM date '2026-08-19'), date_part('  year', date '2026-08-19');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-microsecondsxy-of-date {
+    SELECT extract('microsecondsXY' FROM date '2026-08-19'), date_part('microsecondsXY', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-millisecond-of-date {
+    SELECT extract('millisecond' FROM date '2026-08-19'), date_part('millisecond', date '2026-08-19');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-null-of-date {
+    SELECT extract(year FROM NULL::date), date_part('year', NULL::date), extract(NULL FROM date '2026-08-19') IS NULL;
+}
+@sqlstate 42601
+expect error {}
+
+test extract-unit-year-of-interval {
+    SELECT extract('YEAR' FROM interval '1 year 2 mons 3 days'), date_part('YEAR', interval '1 year 2 mons 3 days');
+}
+expect {
+    1|1
+}
+
+test extract-unit-month-of-interval {
+    SELECT extract('Month' FROM interval '1 year 2 mons 3 days'), date_part('Month', interval '1 year 2 mons 3 days');
+}
+expect {
+    2|2
+}
+
+test extract-unit-ms-of-interval {
+    SELECT extract('ms' FROM interval '1 year 2 mons 3 days'), date_part('ms', interval '1 year 2 mons 3 days');
+}
+expect {
+    0.000|0
+}
+
+test extract-unit-us-of-interval {
+    SELECT extract('us' FROM interval '1 year 2 mons 3 days'), date_part('us', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-dec-of-interval {
+    SELECT extract('dec' FROM interval '1 year 2 mons 3 days'), date_part('dec', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-mil-of-interval {
+    SELECT extract('mil' FROM interval '1 year 2 mons 3 days'), date_part('mil', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-cent-of-interval {
+    SELECT extract('cent' FROM interval '1 year 2 mons 3 days'), date_part('cent', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-h-of-interval {
+    SELECT extract('h' FROM interval '1 year 2 mons 3 days'), date_part('h', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-m-of-interval {
+    SELECT extract('m' FROM interval '1 year 2 mons 3 days'), date_part('m', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-s-of-interval {
+    SELECT extract('s' FROM interval '1 year 2 mons 3 days'), date_part('s', interval '1 year 2 mons 3 days');
+}
+expect {
+    0.000000|0
+}
+
+test extract-unit-mm-of-interval {
+    SELECT extract('mm' FROM interval '1 year 2 mons 3 days'), date_part('mm', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-y-of-interval {
+    SELECT extract('y' FROM interval '1 year 2 mons 3 days'), date_part('y', interval '1 year 2 mons 3 days');
+}
+expect {
+    1|1
+}
+
+test extract-unit-d-of-interval {
+    SELECT extract('d' FROM interval '1 year 2 mons 3 days'), date_part('d', interval '1 year 2 mons 3 days');
+}
+expect {
+    3|3
+}
+
+test extract-unit-j-of-interval {
+    SELECT extract('j' FROM interval '1 year 2 mons 3 days'), date_part('j', interval '1 year 2 mons 3 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-jd-of-interval {
+    SELECT extract('jd' FROM interval '1 year 2 mons 3 days'), date_part('jd', interval '1 year 2 mons 3 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-julian-of-interval {
+    SELECT extract('julian' FROM interval '1 year 2 mons 3 days'), date_part('julian', interval '1 year 2 mons 3 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-fortnight-of-interval {
+    SELECT extract('fortnight' FROM interval '1 year 2 mons 3 days'), date_part('fortnight', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-jan-of-interval {
+    SELECT extract('jan' FROM interval '1 year 2 mons 3 days'), date_part('jan', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-now-of-interval {
+    SELECT extract('now' FROM interval '1 year 2 mons 3 days'), date_part('now', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-infinity-of-interval {
+    SELECT extract('infinity' FROM interval '1 year 2 mons 3 days'), date_part('infinity', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-am-of-interval {
+    SELECT extract('am' FROM interval '1 year 2 mons 3 days'), date_part('am', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-mons-of-interval {
+    SELECT extract('mons' FROM interval '1 year 2 mons 3 days'), date_part('mons', interval '1 year 2 mons 3 days');
+}
+expect {
+    2|2
+}
+
+test extract-unit-ago-of-interval {
+    SELECT extract('ago' FROM interval '1 year 2 mons 3 days'), date_part('ago', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-empty-of-interval {
+    SELECT extract('' FROM interval '1 year 2 mons 3 days'), date_part('', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-timezone_h-of-interval {
+    SELECT extract('timezone_h' FROM interval '1 year 2 mons 3 days'), date_part('timezone_h', interval '1 year 2 mons 3 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test extract-unit-year-of-interval-2 {
+    SELECT extract('  year' FROM interval '1 year 2 mons 3 days'), date_part('  year', interval '1 year 2 mons 3 days');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-unit-microsecondsxy-of-interval {
+    SELECT extract('microsecondsXY' FROM interval '1 year 2 mons 3 days'), date_part('microsecondsXY', interval '1 year 2 mons 3 days');
+}
+expect {
+    0|0
+}
+
+test extract-unit-millisecond-of-interval {
+    SELECT extract('millisecond' FROM interval '1 year 2 mons 3 days'), date_part('millisecond', interval '1 year 2 mons 3 days');
+}
+expect {
+    0.000|0
+}
+
+test extract-null-of-interval {
+    SELECT extract(year FROM NULL::interval), date_part('year', NULL::interval), extract(NULL FROM interval '1 year 2 mons 3 days') IS NULL;
+}
+@sqlstate 42601
+expect error {}
+
+
+test extract-quarter-of-the-smallest-interval-month {
+    SELECT extract(quarter FROM interval '-2147483648 months'), date_part('quarter', interval '-2147483648 months');
+}
+expect {
+    1|1
+}
+
+test extract-epoch-of-the-largest-timestamp-is-rounded-as-numeric {
+    SELECT extract(epoch FROM timestamp '294276-12-31 23:59:59.999999'), date_part('epoch', timestamp '294276-12-31 23:59:59.999999'),
+           extract(epoch FROM timestamp '294250-01-01 00:00:00.000001');
+}
+expect {
+    9224318016000.000000|9224318016000|9223465939200.000000
+}
+
+test extract-epoch-below-the-numeric-division {
+    SELECT extract(epoch FROM timestamp '294246-01-01');
+}
+expect {
+    9223339708800.000000
+}
+
+test extract-unit-longer-than-an-identifier {
+    SELECT extract("YEARXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX" FROM date '2024-01-01');
+}
+@sqlstate 22023
+expect error {}
+
+test date-part-unit-longer-than-an-identifier {
+    SELECT date_part('YEARXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX', date '2024-01-01');
+}
+@sqlstate 22023
+expect error {}
+
+test date-part-unit-cut-inside-a-character {
+    SELECT date_part('YYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYYé', date '2024-01-01');
+}
+@sqlstate 22023
+expect error {}
+
+test extract-of-an-untyped-literal-is-ambiguous {
+    SELECT extract(year FROM '2024-01-01');
+}
+@sqlstate 42725
+expect error {}
+
+test date-part-of-an-untyped-literal-is-ambiguous {
+    SELECT date_part('year', '2024-01-01');
+}
+@sqlstate 42725
+expect error {}

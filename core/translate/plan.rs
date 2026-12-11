@@ -261,8 +261,8 @@ pub struct ResultSetColumn {
     // TODO: encode which aggregates (e.g. index bitmask of plan.aggregates) are present in this column
     pub contains_aggregates: bool,
     /// The type of this column of a VALUES list, when it is the schema's type
-    /// for conditions. `expr` is only a placeholder in a VALUES list.
-    pub(crate) values_condition_type: Option<ExprType>,
+    /// for conditions or an array. `expr` is only a placeholder in a VALUES list.
+    pub(crate) values_type: Option<ExprType>,
 }
 
 impl ResultSetColumn {
@@ -1423,9 +1423,15 @@ pub enum DmlSafetyReason {
     /// The index method cursor does not materialize results up front,
     /// so writes could invalidate the live iterator.
     IndexMethodNotMaterialized,
+    /// A foreign key that references the target table has an ON UPDATE or ON DELETE
+    /// action (CASCADE, SET NULL or SET DEFAULT), and the statement can change or delete
+    /// the parent key of that foreign key. The action can write the target table while
+    /// the scan is open.
     FkCascade,
-    /// Foreign key constraints are on and the UPDATE changes a child key or a parent
-    /// key. SQLite then collects the rowids first and updates the rows in rowid order.
+    /// Foreign key constraints are on, the WHERE clause can find more than one row, and
+    /// one of these is true: the UPDATE changes a child key or a parent key; the DELETE
+    /// removes rows of a child or parent table. SQLite then collects the rowids first and
+    /// writes the rows in rowid order.
     ForeignKeyChange,
 }
 
@@ -1468,6 +1474,9 @@ pub struct DeletePlan {
     pub non_from_clause_subqueries: Vec<NonFromClauseSubquery>,
     /// Whether this DELETE plan uses the safer pre-materialization path, and why.
     pub safety: DmlSafety,
+    /// True if foreign key constraints are on and the target table is the child or the
+    /// parent of a foreign key (sqlite3FkRequired in SQLite).
+    pub checks_fks: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -3448,12 +3457,7 @@ pub(super) fn query_output_columns(
         // text collation of the leftmost SELECT only, as in SQLite. The
         // compound itself removes duplicates with the collation of
         // `compound_column_collation`, which looks at every SELECT.
-        let mut result_type = query_column_type(plan, column_index, resolver);
-        let is_values_list = matches!(plan, Plan::Select(select) if !select.values.is_empty());
-        // A subquery hands its arrays to the outer query as text, which an array-typed column can't read.
-        if is_values_list && result_type.is_array() {
-            result_type = ExprType::Unknown;
-        }
+        let result_type = query_column_type(plan, column_index, resolver);
         let text_collation = expr_text_collation(result_expr, &context, context.catalog())?;
         let dimensions = result_type.array_dimensions();
         if dimensions > ast::MAX_ARRAY_DIMENSIONS {

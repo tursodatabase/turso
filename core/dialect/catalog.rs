@@ -261,6 +261,8 @@ pub enum CatalogCmd<'a> {
     DropType(DropType<'a>),
     CreateSchema(CreateSchema<'a>),
     DropSchema(DropSchema<'a>),
+    CreateFunction(CreateFunction<'a>),
+    DropFunction(DropFunction<'a>),
 }
 
 /// A new table. The statement has already emitted the creation of its
@@ -348,6 +350,10 @@ pub struct CreateSequence<'a> {
     pub namespace: NamespaceId,
     pub name: &'a str,
     pub root_reg: usize,
+    /// The sequence as the engine runs it.
+    pub sequence: &'a crate::schema::Sequence,
+    /// The integer type that the statement names.
+    pub data_type: Option<&'a ast::Type>,
 }
 
 /// A sequence that is dropped, by `DROP SEQUENCE` or with the column that
@@ -585,6 +591,26 @@ pub struct DropSchema<'a> {
     pub name: &'a str,
 }
 
+/// A function that a user defines, which `CREATE [OR REPLACE] FUNCTION`
+/// creates or replaces. The engine does not store functions: a catalog that
+/// stores none refuses the statement.
+#[derive(Debug, Clone, Copy)]
+pub struct CreateFunction<'a> {
+    pub or_replace: bool,
+    pub name: &'a ast::QualifiedName,
+    pub argument_count: usize,
+    /// The text of the statement in the frontend's syntax.
+    pub sql: &'a str,
+}
+
+/// The functions that `DROP FUNCTION` names. A catalog that stores no
+/// functions refuses the statement.
+#[derive(Debug, Clone, Copy)]
+pub struct DropFunction<'a> {
+    pub if_exists: bool,
+    pub functions: &'a [ast::FunctionSignature],
+}
+
 /// A statement about roles, ownership, privileges or row-level security.
 /// The engine stores none of these; the dialect's catalog does all of the
 /// work in [`Catalog::emit_access`].
@@ -601,6 +627,14 @@ pub enum AccessStatement<'a> {
     Grant {
         revoke: bool,
         relations: &'a [RelationName],
+        privileges: &'a [Privilege],
+        grantees: &'a [Grantee],
+    },
+    /// `GRANT privileges ON SCHEMA schemas TO grantees`, or `REVOKE` when
+    /// `revoke` is set. The schemas are namespaces of the main database.
+    GrantSchemas {
+        revoke: bool,
+        schemas: &'a [NamespaceId],
         privileges: &'a [Privilege],
         grantees: &'a [Grantee],
     },
@@ -660,6 +694,9 @@ impl AccessStatement<'_> {
             } => "ALTER SEQUENCE ... OWNED BY is not supported".to_string(),
             Self::Grant { revoke, .. } => {
                 format!("{} is not supported", grant_or_revoke(*revoke))
+            }
+            Self::GrantSchemas { revoke, .. } => {
+                format!("{} on schemas is not supported", grant_or_revoke(*revoke))
             }
             Self::SetRowSecurity { .. } | Self::CreatePolicy { .. } | Self::DropPolicy { .. } => {
                 "row-level security is not supported".to_string()

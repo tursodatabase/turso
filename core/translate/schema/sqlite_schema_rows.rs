@@ -85,6 +85,13 @@ impl Catalog for SqliteCatalog {
                     "this catalog does not store namespaces".to_string(),
                 ))
             }
+            // A SQLite database has no functions that users define in SQL.
+            CatalogCmd::CreateFunction(_) => {
+                crate::bail_parse_error!("CREATE FUNCTION is not supported")
+            }
+            CatalogCmd::DropFunction(_) => {
+                crate::bail_parse_error!("DROP FUNCTION is not supported")
+            }
         }
     }
 }

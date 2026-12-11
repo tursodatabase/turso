@@ -16,6 +16,7 @@ use crate::sync::{
     },
     Arc, Mutex, RwLock,
 };
+use crate::translate::catalog::{namespace_usage_denied, role_may_use_namespace};
 use crate::types::IOResult;
 #[cfg(all(feature = "fs", feature = "conn_raw_api"))]
 use crate::types::{WalFrameInfo, WalState};
@@ -2314,9 +2315,9 @@ impl Connection {
                     .sync(pager.get_sync_type())
                     .and_then(|c| pager.io.wait_for_completion(c));
                 if let Err(err) = &synced {
-                    assert!(
+                    crate::storage::pager::assert_sync_error_may_retry(
                         self.get_data_sync_retry(),
-                        "fsync error (data_sync_retry=off): {err:?}"
+                        err,
                     );
                 }
                 synced.err()
@@ -3610,10 +3611,23 @@ impl Connection {
 
     /// The namespaces that a name without a namespace is looked up in, in
     /// order. The first one is where CREATE puts an object whose name has
-    /// no namespace.
+    /// no namespace. As for a statement, a namespace of the main database
+    /// that the current role has no USAGE on is left out.
     pub fn search_order(&self) -> Vec<Qualifier> {
-        self.current_qualifiers()
-            .search_order(self.search_path.read().as_deref())
+        let mut order = self
+            .current_qualifiers()
+            .search_order(self.search_path.read().as_deref());
+        let role = self.current_role();
+        let dialect = self.db.dialect();
+        self.with_schema(MAIN_DB_ID, |schema| {
+            if dialect.role_is_superuser(schema, role) {
+                return;
+            }
+            order.retain(|namespace| {
+                role_may_use_namespace(&*dialect, schema, namespace.target, role)
+            });
+        });
+        order
     }
 
     pub fn session_role(&self) -> RoleId {
@@ -3632,6 +3646,19 @@ impl Connection {
         self.with_schema(MAIN_DB_ID, |schema| {
             self.db.dialect().role_is_superuser(schema, role)
         })
+    }
+
+    /// Whether CREATE TABLE IF NOT EXISTS of `tbl_name`, a table that is not
+    /// temporary, does nothing because a relation already has the name, as
+    /// the statement decides it when it is prepared. An error is the error
+    /// that the statement gives first, such as a missing privilege. Outside
+    /// a transaction, this sees what other connections committed.
+    pub fn create_table_if_not_exists_is_noop(
+        self: &Arc<Self>,
+        tbl_name: &ast::QualifiedName,
+    ) -> Result<bool> {
+        self.maybe_update_schema();
+        translate::create_table_if_not_exists_is_noop(self, tbl_name)
     }
 
     /// Whether the current role may read the value of `sequence` of
@@ -3979,6 +4006,33 @@ impl Connection {
             .into_iter()
             .find_map(|namespace| get(namespace, &seq_name))
             .ok_or_else(|| not_found(&seq_name))
+    }
+
+    /// Fails with `permission denied for schema` when `name`, the text of a
+    /// sequence name that a statement computed when it ran, gives a
+    /// namespace that the current role has no USAGE on. PostgreSQL reads
+    /// such a text as a regclass when the statement runs, and that lookup
+    /// needs USAGE before it looks for the sequence.
+    pub(crate) fn check_usage_of_sequence_name(&self, name: &str) -> Result<()> {
+        let rules = self.ident_rules();
+        let names = rules.names_in_text(name);
+        let Some([qualifier, _]) = names.as_deref() else {
+            return Ok(());
+        };
+        let qualifier = crate::util::normalize_ident(rules, qualifier);
+        let Some(namespace) = self.current_qualifiers().get(&qualifier) else {
+            return Ok(());
+        };
+        let role = self.current_role();
+        let dialect = self.db.dialect();
+        let may_use = self.with_schema(MAIN_DB_ID, |schema| {
+            dialect.role_is_superuser(schema, role)
+                || role_may_use_namespace(&*dialect, schema, namespace.target, role)
+        });
+        if may_use {
+            return Ok(());
+        }
+        Err(namespace_usage_denied(&qualifier))
     }
 
     /// Record that this connection has seen a value from the named sequence (for currval).

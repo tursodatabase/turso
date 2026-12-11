@@ -220,6 +220,10 @@ impl CursorTrait for MaterializedViewCursor {
         self.btree_cursor.set_has_record(has_record)
     }
 
+    fn clear_position(&mut self) {
+        self.btree_cursor.clear_position()
+    }
+
     fn index_info(&self) -> Option<&Arc<IndexInfo>> {
         self.btree_cursor.index_info()
     }
@@ -541,6 +545,8 @@ mod tests {
         }
 
         fn set_has_record(&mut self, _has_record: bool) {}
+
+        fn clear_position(&mut self) {}
 
         fn index_info(&self) -> Option<&Arc<IndexInfo>> {
             Some(&self.index_info)

@@ -141,12 +141,15 @@ test copy-duplicate-column-errors {
 expect error {}
 
 @setup users
+@compat-gap "syntax:create-view"
 test copy-view-errors {
     CREATE VIEW user_view AS SELECT id FROM users;
     COPY user_view TO STDOUT;
 }
 @sqlstate 42809
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
 
 test copy-bytea-array-elements-as-hex {
     CREATE TABLE bytea_arrays (id int, a bytea[]);

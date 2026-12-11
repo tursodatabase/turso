@@ -527,7 +527,7 @@ pub fn call_builtin_scalar(
              the disk-only sequence design"
                 .to_string(),
         )),
-        ScalarFunc::CurrVal => {
+        ScalarFunc::CurrVal | ScalarFunc::CurrValOfComputedName => {
             let seq_name = match args[0].get_value() {
                 Value::Text(t) => t.as_str().to_string(),
                 _ => {
@@ -536,6 +536,9 @@ pub fn call_builtin_scalar(
                     ));
                 }
             };
+            if matches!(func, ScalarFunc::CurrValOfComputedName) {
+                connection.check_usage_of_sequence_name(&seq_name)?;
+            }
             let (namespace, sequence) = connection.find_sequence(&seq_name)?;
             roles::check_sequence_read(connection, namespace, &sequence.name)?;
             match connection.get_sequence_currval(
@@ -576,7 +579,7 @@ pub fn call_builtin_scalar(
             }
             let (_, seq) = connection.find_sequence(&seq_name)?;
             if value < seq.min_value || value > seq.max_value {
-                return Err(LimboError::ParseError(format!(
+                return Err(LimboError::NumberOutOfRange(format!(
                     "setval: value {} is out of bounds for sequence \"{}\" ({}..{})",
                     value, seq.name, seq.min_value, seq.max_value
                 )));
@@ -1094,10 +1097,7 @@ pub fn call_builtin_scalar(
         }
         ScalarFunc::ArrayPosition => {
             check_arg_count(args, 2)?;
-            Ok(exec_array_position(
-                args[0].get_value(),
-                args[1].get_value(),
-            ))
+            exec_array_position(args[0].get_value(), args[1].get_value())
         }
         ScalarFunc::ArrayLength => {
             let dim = if args.len() >= 2 {
@@ -1113,10 +1113,8 @@ pub fn call_builtin_scalar(
             )
         }
         ScalarFunc::Cardinality => {
-            check_arg_count(args, 2)?;
-            let dimensions = args[1].get_value().as_int().unwrap_or(1);
-            Ok(compute_cardinality(args[0].get_value(), dimensions)
-                .map_or(Value::Null, Value::from_i64))
+            check_arg_count(args, 1)?;
+            Ok(compute_cardinality(args[0].get_value()).map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArrayLower | ScalarFunc::ArrayUpper => {
             check_arg_count(args, 2)?;
@@ -1128,12 +1126,11 @@ pub fn call_builtin_scalar(
             Ok(bound.map_or(Value::Null, Value::from_i64))
         }
         ScalarFunc::ArraySlice => {
-            check_arg_count(args, 3)?;
-            exec_array_slice(
-                args[0].get_value(),
-                args[1].get_value(),
-                args[2].get_value(),
-            )
+            let bounds: Vec<(&Value, &Value)> = args[1..]
+                .chunks_exact(2)
+                .map(|bound| (bound[0].get_value(), bound[1].get_value()))
+                .collect();
+            exec_array_slice(args[0].get_value(), &bounds)
         }
         ScalarFunc::StringToArray => {
             let null_str = if args.len() >= 3 {

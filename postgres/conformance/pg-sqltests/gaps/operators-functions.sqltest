@@ -21,7 +21,7 @@ setup v_x_with_rows {
     INSERT INTO v VALUES (1), (NULL), (2);
 }
 
-@backend postgres
+# The name is from the time when this setup ran only on PostgreSQL.
 setup auth_role_from_claims_on_postgres {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claim.role', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'role'))::text $$;
@@ -733,16 +733,11 @@ expect {
 }
 
 # B-92: date_trunc / extract
-@compat-gap "function:extract"
 test date-trunc-extract {
     SELECT date_trunc('day', '2026-10-08 12:34:56+00'::timestamptz), extract(year FROM '2026-10-08'::date), extract(epoch FROM '1970-01-02 00:00:00+00'::timestamptz);
 }
 expect {
     2026-10-08 00:00:00+00|2026|86400.000000
-}
-@sqlstate 42883
-expect @tursopg error {
-    no such function: extract
 }
 
 # date_trunc(text, timestamp) returns a timestamp.
@@ -1058,20 +1053,13 @@ expect {
 }
 
 # B-116: to_char(timestamptz)
-@compat-gap "function:to_char"
 test to-char-timestamptz {
     SELECT to_char('2026-10-08 12:00:00+00'::timestamptz, 'YYYY-MM-DD HH24:MI');
 }
 expect {
     2026-10-08 12:00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
-# PostgreSQL has no to_char for boolean, text or jsonb. tursopg decides from
-# each row's value, so it formats a row that holds a number and returns NULL
-# for a NULL row.
-@compat-gap "function:to_char"
 test to-char-boolean-column {
     CREATE TABLE to_char_flags (flag boolean);
     INSERT INTO to_char_flags VALUES (true);
@@ -1081,11 +1069,7 @@ test to-char-boolean-column {
 expect error {
     function to_char\(boolean, unknown\) does not exist
 }
-expect @tursopg raw {
-  1
-}
 
-@compat-gap "function:to_char"
 test to-char-text-column {
     CREATE TABLE to_char_texts (t text);
     INSERT INTO to_char_texts VALUES ('12');
@@ -1095,11 +1079,7 @@ test to-char-text-column {
 expect error {
     function to_char\(text, unknown\) does not exist
 }
-expect @tursopg raw {
- 12
-}
 
-@compat-gap "function:to_char"
 test to-char-jsonb-column {
     CREATE TABLE to_char_documents (doc jsonb);
     INSERT INTO to_char_documents VALUES ('12');
@@ -1109,20 +1089,14 @@ test to-char-jsonb-column {
 expect error {
     function to_char\(jsonb, unknown\) does not exist
 }
-expect @tursopg raw {
- 12
-}
 
 # to_timestamp(double precision)
-@compat-gap "function:to_timestamp"
 test to-timestamp-epoch {
     SELECT to_timestamp(0);
 }
 expect {
     1970-01-01 00:00:00+00
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # B-124: 64 nested scalar subqueries
 @compat-gap "syntax:nested-subquery"
@@ -1137,7 +1111,6 @@ expect @tursopg error {}
 
 # B-126: auth.role() reads the role claim
 @setup auth_role_from_claims_on_postgres
-@compat-gap "syntax:create-function"
 test auth-role-reads-the-role-claim {
     SELECT set_config('request.jwt.claims', '{"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"a@b.co","role":"authenticated"}', false);
     SELECT auth.role();
@@ -1146,8 +1119,6 @@ expect {
     {"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"a@b.co","role":"authenticated"}
     authenticated
 }
-@sqlstate 42883
-expect @tursopg error {}
 
 # B-128: jsonb || concatenates two objects
 # B-122 also uses ||. tursopg concatenates the text of the two values.
@@ -1198,49 +1169,33 @@ expect @tursopg error {}
 
 # to_char with the numeric format patterns: PostgreSQL's answers recorded
 # below come from PostgreSQL 18; the tursopg answers are filled in from a run.
-@compat-gap "function:to_char"
 test to-char-group-separator-bigint {
     SELECT to_char(100000::bigint, '999,999');
 }
 expect raw {
  100,000
 }
-expect @tursopg raw {
- 100000
-}
 
-@compat-gap "function:to_char"
 test to-char-fm-no-leading-space {
     SELECT to_char(12, 'FM999');
 }
 expect {
     12
 }
-expect @tursopg raw {
- 12
-}
 
-@compat-gap "function:to_char"
 test to-char-overflow-hashes {
     SELECT to_char(12345, '999'), to_char(99.99, '9.9');
 }
 expect raw {
  ###| #.#
 }
-expect @tursopg raw {
- 12345| 100.0
-}
 
-@compat-gap "function:to_char"
 test to-char-unknown-literal-is-ambiguous {
     SELECT to_char('12', '99');
 }
 @sqlstate 42725
 expect error {
     function to_char\(unknown, unknown\) is not unique
-}
-expect @tursopg raw {
- 12
 }
 
 # Unquoted C folds to c, and PostgreSQL has no collation named "c".
@@ -1280,6 +1235,50 @@ test pg-is-in-recovery-is-false-on-a-primary {
 expect {
     f
 }
+expect @tursopg {
+    t
+}
+
+@compat-gap "function:percentile_disc"
+test percentile-disc-of-numeric {
+    CREATE TABLE demo (n numeric);
+    INSERT INTO demo VALUES (1.5), (2.5), (3.5);
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY n) FROM demo;
+}
+expect {
+    2.5
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:percentile_disc"
+test percentile-disc-of-inet {
+    CREATE TABLE demo (ip inet);
+    INSERT INTO demo VALUES ('10.0.0.1'), ('10.0.0.2'), ('10.0.0.3');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ip) FROM demo;
+}
+expect {
+    10.0.0.2
+}
+@sqlstate 42883
+expect @tursopg error {}
+
+@compat-gap "function:mode"
+test mode-of-an-untyped-literal {
+    SELECT mode() WITHIN GROUP (ORDER BY 'a');
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+    a
+}
+
+@compat-gap "function:mode"
+test mode-of-a-null-literal {
+    SELECT mode() WITHIN GROUP (ORDER BY NULL) IS NULL;
+}
+@sqlstate 42804
+expect error {}
 expect @tursopg {
     t
 }

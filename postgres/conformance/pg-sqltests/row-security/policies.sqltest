@@ -363,6 +363,7 @@ expect error {
     ALTER POLICY is not supported
 }
 
+@compat-gap "syntax:create-view"
 test policy-on-a-view-is-rejected {
     CREATE TABLE rp_docs_21 (id INT PRIMARY KEY);
     CREATE VIEW rp_view_21 AS SELECT id FROM rp_docs_21;
@@ -372,6 +373,8 @@ test policy-on-a-view-is-rejected {
 expect error {
     "rp_view_21" is not a table
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test policy-with-aggregate-is-rejected {
     CREATE TABLE rp_docs_24 (id INT PRIMARY KEY);

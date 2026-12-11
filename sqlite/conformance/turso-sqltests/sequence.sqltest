@@ -476,3 +476,25 @@ test drop-table-leaves-a-sequence-its-default-uses {
 expect {
     2
 }
+
+setup wal_query_only_sequence {
+    PRAGMA journal_mode = wal;
+    CREATE SEQUENCE ticket START WITH 1;
+    PRAGMA query_only = 1;
+}
+
+@setup wal_query_only_sequence
+test query-only-blocks-sequence-write-in-wal {
+    SELECT nextval('ticket');
+}
+expect error {
+    readonly
+}
+
+@setup wal_query_only_sequence
+test query-only-blocks-setval-in-wal {
+    SELECT setval('ticket', 9);
+}
+expect error {
+    readonly
+}

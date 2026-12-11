@@ -625,7 +625,11 @@ fn fold_common_type(
                 current = OperandType::Registered(ty.clone());
                 common = Some(ty);
             }
-            None if matches!(current, OperandType::Untyped | OperandType::Unnamed) => {
+            None if matches!(
+                current,
+                OperandType::Untyped | OperandType::Unnamed | OperandType::Null
+            ) =>
+            {
                 current = next.clone();
             }
             None => {}

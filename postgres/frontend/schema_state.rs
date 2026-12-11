@@ -1,8 +1,9 @@
 //! The PostgreSQL frontend's schema state: what the engine keeps for it as
 //! the opaque dialect schema state of the main database. It holds the
-//! relation catalog of [`crate::classes`], and the roles of [`crate::roles`]
-//! with their memberships of [`crate::auth_members`], each loaded from its
-//! own table.
+//! relation catalog of [`crate::classes`], the roles of [`crate::roles`]
+//! with their memberships of [`crate::auth_members`], the functions of
+//! [`crate::function_catalog`] and the privileges on schemas of
+//! [`crate::namespace::acl`], each loaded from its own table.
 
 use std::sync::Arc;
 
@@ -14,12 +15,16 @@ use turso_core::{
 
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
+use crate::function_catalog::{self, FunctionCatalog};
+use crate::namespace::{self, acl::NamespaceAcls};
 use crate::roles::{self, RoleCatalog};
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SchemaState {
     pub(crate) classes: Arc<ClassCatalog>,
     pub(crate) roles: Arc<RoleCatalog>,
+    pub(crate) functions: Arc<FunctionCatalog>,
+    pub(crate) namespace_acls: Arc<NamespaceAcls>,
 }
 
 /// The frontend's schema state, or None when it is not loaded, as in a
@@ -32,21 +37,25 @@ pub(crate) fn schema_state(schema: &Schema) -> Option<&SchemaState> {
 /// frontend's schema state.
 pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
     vec![
-        Box::new(crate::namespaces::NamespaceRows::default()),
+        Box::new(namespace::NamespaceRows::default()),
         Box::new(SchemaStateRows::default()),
     ]
 }
 
-/// Loads the frontend's schema state. It reads three tables in order:
-/// classes, roles, memberships. `reading` is the table being read now, None
-/// before the first one. When a table ends, its rows go into `classes` or
-/// `roles`. The step stores the result only after the last table, because
-/// a statement must never see classes without their roles.
+/// Loads the frontend's schema state. It reads five tables in order:
+/// classes, roles, memberships, functions, schemas. `reading` is the table
+/// being read now, None before the first one. When a table ends, its rows
+/// go into `classes`, `roles`, `functions` or `namespace_acls`. The step
+/// stores the result only after the last table, because a statement must
+/// never see classes without their roles. The schemas come after the roles,
+/// which their privileges name.
 #[derive(Default)]
 struct SchemaStateRows {
     reading: Option<TableRows>,
     classes: ClassCatalog,
     roles: RoleCatalog,
+    functions: FunctionCatalog,
+    namespace_acls: NamespaceAcls,
 }
 
 struct TableRows {
@@ -59,6 +68,8 @@ enum Table {
     Classes,
     Roles,
     Memberships,
+    Functions,
+    Namespaces,
 }
 
 impl LoadStep for SchemaStateRows {
@@ -72,7 +83,13 @@ impl LoadStep for SchemaStateRows {
             Some(Table::Roles) => {
                 auth_members::schema_state_query(schema).map(|sql| (Table::Memberships, sql))
             }
-            Some(Table::Memberships) => None,
+            Some(Table::Memberships) => {
+                function_catalog::schema_state_query(schema).map(|sql| (Table::Functions, sql))
+            }
+            Some(Table::Functions) => {
+                namespace::acl::schema_state_query(schema).map(|sql| (Table::Namespaces, sql))
+            }
+            Some(Table::Namespaces) => None,
         };
         // Stop at the first table that is missing. Memberships point at
         // roles, so without a roles table there are none to read.
@@ -104,6 +121,10 @@ impl LoadStep for SchemaStateRows {
             }
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
+            Table::Functions => self.functions = FunctionCatalog::new(rows)?,
+            Table::Namespaces => {
+                self.namespace_acls = NamespaceAcls::new(rows, &self.roles)?;
+            }
         }
         Ok(())
     }
@@ -114,6 +135,8 @@ impl SchemaStateRows {
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
             classes: Arc::new(std::mem::take(&mut self.classes)),
             roles: Arc::new(std::mem::take(&mut self.roles)),
+            functions: Arc::new(std::mem::take(&mut self.functions)),
+            namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),
         }));
         Ok(())
     }

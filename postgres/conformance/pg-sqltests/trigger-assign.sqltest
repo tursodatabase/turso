@@ -788,7 +788,6 @@ expect @tursopg error {
 # modifier applies after the triggers, and a trigger can replace an element
 # that is too long.
 @setup test_assign
-@compat-gap "type:_varchar"
 test insert-checks-array-element-length-before-trigger {
     CREATE TABLE t (a int, v varchar(3)[]);
     CREATE TRIGGER t_cut_v BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('v', 'ARRAY[''ab'']');
@@ -798,12 +797,8 @@ test insert-checks-array-element-length-before-trigger {
 @sqlstate 22001
 expect error {
 }
-expect @tursopg {
-    1|{ab}
-}
 
 @setup test_assign
-@compat-gap "type:_varchar"
 test update-checks-array-element-length-before-trigger {
     CREATE TABLE t (a int, v varchar(3)[]);
     INSERT INTO t VALUES (1, ARRAY['a']);
@@ -814,12 +809,8 @@ test update-checks-array-element-length-before-trigger {
 @sqlstate 22001
 expect error {
 }
-expect @tursopg {
-    1|{ab}
-}
 
 @setup test_assign
-@compat-gap "type:_varchar"
 test trigger-reads-array-element-after-type-modifier {
     CREATE TABLE t (a int, v varchar(3)[], seen text);
     CREATE TRIGGER t_copy_v BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION test_assign('seen', '''['' || new.v[1] || '']''');
@@ -828,9 +819,6 @@ test trigger-reads-array-element-after-type-modifier {
 }
 expect {
     [ab ]
-}
-expect @tursopg {
-    [ab   ]
 }
 
 # A trigger reads an array of NEW as text, also an array whose elements have

@@ -8,9 +8,13 @@ mod error;
 mod function;
 mod pg_catalog;
 
-pub(crate) use catalog::{CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow};
+pub(crate) use catalog::{
+    get_element_type, CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow, ANYARRAYOID,
+    ANYENUMOID, INVALID_OID,
+};
+pub(crate) use coerce::{can_coerce_type, is_preferred_type, type_category};
 pub(crate) use error::ResolveError;
-#[allow(unused_imports)]
+pub(crate) use function::CallResult;
 pub(crate) use pg_catalog::PgCatalog;
 
 /// The type of one argument of a call.
@@ -71,6 +75,16 @@ pub(crate) enum Reason {
     MissingType,
 }
 
+/// What the result type of the call is: the type of the row that PostgreSQL
+/// picks, or the argument that decides it.
+pub(crate) fn resolve_call_result(
+    catalog: &dyn Catalog,
+    name: &str,
+    arguments: &[ArgType],
+) -> Option<CallResult> {
+    function::call_result(catalog, name, arguments)
+}
+
 /// Chooses the function that PostgreSQL runs for `name(arguments)`.
 pub(crate) fn resolve_function(
     catalog: &dyn Catalog,
@@ -111,6 +125,28 @@ mod tests {
             Resolution::Resolved(call) => call,
             other => panic!("{name} is not resolved: {other:?}"),
         }
+    }
+
+    #[test]
+    fn the_result_type_of_a_call_is_the_prorettype_of_its_row() {
+        let result =
+            |name: &str, args: &[ArgType]| match resolve_call_result(&PgCatalog, name, args) {
+                Some(CallResult::Type(oid)) => Some(oid),
+                _ => None,
+            };
+        let (int8, numeric, float8) = (20, 1700, 701);
+        assert_eq!(result("count", &[]), Some(int8));
+        assert_eq!(result("count", &[ArgType::Known(INT4)]), Some(int8));
+        assert_eq!(result("row_number", &[]), Some(int8));
+        assert_eq!(result("percent_rank", &[]), Some(float8));
+        assert_eq!(result("sum", &[ArgType::Known(INT4)]), Some(int8));
+        assert_eq!(result("sum", &[ArgType::Known(int8)]), Some(numeric));
+        assert_eq!(
+            result("mod", &[ArgType::Known(INT4), ArgType::Known(INT4)]),
+            Some(INT4)
+        );
+        assert_eq!(result("sqrt", &[ArgType::Known(float8)]), Some(float8));
+        assert_eq!(result("a_function_that_does_not_exist", &[]), None);
     }
 
     #[test]
@@ -166,6 +202,46 @@ mod tests {
             panic!("a function that does not exist is not an error");
         };
         assert_eq!(error.sqlstate(), "42883");
+    }
+
+    #[test]
+    fn the_result_of_an_aggregate_over_anyelement_is_the_type_of_its_argument() {
+        const FLOAT8: i64 = 701;
+        let result = |name: &str, args: &[ArgType]| resolve_call_result(&PgCatalog, name, args);
+        for argument in [DATE, TIMESTAMP, TIMESTAMPTZ, INTERVAL, INT4] {
+            assert_eq!(
+                result(
+                    "percentile_disc",
+                    &[ArgType::Known(FLOAT8), ArgType::Known(argument)]
+                ),
+                Some(CallResult::Argument(1))
+            );
+        }
+        assert_eq!(
+            result(
+                "percentile_disc",
+                &[ArgType::Known(FLOAT8), ArgType::Unknown]
+            ),
+            None
+        );
+        assert_eq!(
+            result("abs", &[ArgType::Known(INT4)]),
+            Some(CallResult::Type(INT4))
+        );
+    }
+
+    #[test]
+    fn a_row_with_an_anyelement_parameter_is_chosen_by_the_type_of_the_argument() {
+        const FLOAT8: i64 = 701;
+        for argument in [DATE, TIMESTAMPTZ, INTERVAL] {
+            assert!(matches!(
+                resolve(
+                    "percentile_disc",
+                    &[ArgType::Known(FLOAT8), ArgType::Known(argument)]
+                ),
+                Resolution::Unsupported(Reason::Aggregate)
+            ));
+        }
     }
 
     #[test]

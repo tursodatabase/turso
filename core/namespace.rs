@@ -13,8 +13,8 @@
 //! objects apart from the objects of the other namespaces by that id. On
 //! disk, an object of a namespace is stored under a name that starts
 //! with `__turso_ns<id>_`, and the namespace exists while its row exists
-//! in the table that the catalog of the dialect stores namespaces in, so
-//! creating and dropping one is
+//! in the table that the catalog of the dialect stores namespaces in, such
+//! as `pg_namespace`, so creating and dropping one is
 //! DDL of its database: it is part of the transaction, other
 //! connections see it when the schema changes, and the schema has the
 //! namespaces whenever it is loaded. Only the schema loader and the code

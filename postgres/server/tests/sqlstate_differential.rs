@@ -17,6 +17,9 @@
 //! Divergences are reported grouped by the pair of codes the engines chose,
 //! with example statements, so one root cause reads as one group.
 
+mod common;
+
+use common::{pick, pick_owned, pick_seed, Lcg};
 use std::collections::BTreeMap;
 
 use turso_pg_client::{BackendEvent, ConnParams, PgConn};
@@ -58,34 +61,6 @@ impl Case {
             stmt,
         }
     }
-}
-
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        self.0 >> 33
-    }
-
-    fn one_in(&mut self, n: u64) -> bool {
-        self.next() % n == 0
-    }
-
-    fn ident(&mut self) -> String {
-        format!("zz_{}", self.next() % 1_000_000)
-    }
-}
-
-fn pick<'a>(r: &mut Lcg, options: &[&'a str]) -> &'a str {
-    options[(r.next() as usize) % options.len()]
-}
-
-fn pick_owned(r: &mut Lcg, options: &[String]) -> String {
-    options[(r.next() as usize) % options.len()].clone()
 }
 
 const GEN_INTEGERS: &[&str] = &[
@@ -450,16 +425,6 @@ impl TursoSide {
                 message: e.message.clone(),
             },
         })
-    }
-}
-
-fn pick_seed() -> u64 {
-    match std::env::var("SEED") {
-        Ok(seed) => seed.parse().expect("SEED must be a number"),
-        Err(_) => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64,
     }
 }
 

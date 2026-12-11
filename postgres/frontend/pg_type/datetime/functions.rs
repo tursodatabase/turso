@@ -4,12 +4,17 @@
 use super::arithmetic::is_infinite_timestamp;
 use super::calendar::{
     date2j, float_time_overflows, is_valid_julian, is_valid_timestamp, Tm, DATE_NOBEGIN,
-    DATE_NOEND, POSTGRES_EPOCH_JDATE, USECS_PER_DAY, USECS_PER_SEC,
+    DATE_NOEND, POSTGRES_EPOCH_JDATE, TIMESTAMP_END_JULIAN, UNIX_EPOCH_JDATE, USECS_PER_DAY,
+    USECS_PER_SEC,
 };
 use super::input::{validate_date, DATE_MASK};
 use super::interval::Interval;
+use super::part::{part_of, Part, Source};
+use super::to_char::{interval_to_char, timestamp_to_char};
 use crate::error::sqlstate_error;
-use crate::functions::{pg_scalar_function, Timestamp, Timestamptz};
+use crate::functions::{
+    pg_scalar_function, resolved_function, to_char_arguments, StoredNumeric, Timestamp, Timestamptz,
+};
 use turso_core::native_ext::FunctionArity;
 use turso_core::{LimboError, Numeric, OpenOptions, Register, Result, Value};
 use turso_pg_catalog::printf_g;
@@ -19,12 +24,7 @@ use turso_pg_parser::sqlstate::{
 
 pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
     options
-        .extension_function(pg_scalar_function(
-            "isfinite",
-            FunctionArity::Exact(1),
-            true,
-            |_, _| isfinite_not_resolved(),
-        ))
+        .extension_function(resolved_function("isfinite", FunctionArity::Exact(1), true))
         .extension_function(pg_scalar_function(
             "date_finite",
             FunctionArity::Exact(1),
@@ -43,6 +43,89 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             true,
             |_, args| interval_finite(args),
         ))
+        .extension_function(resolved_function("extract", FunctionArity::Exact(2), true))
+        .extension_function(resolved_function(
+            "date_part",
+            FunctionArity::Exact(2),
+            true,
+        ))
+        .extension_function(pg_scalar_function(
+            "extract_date",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| extract(Source::Date, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "extract_timestamp",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| extract(Source::Timestamp, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "extract_timestamptz",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| extract(Source::Timestamptz, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "extract_interval",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| extract(Source::Interval, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "date_part_date",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| date_part(Source::Date, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamp_part",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| date_part(Source::Timestamp, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamptz_part",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| date_part(Source::Timestamptz, args),
+        ))
+        .extension_function(pg_scalar_function(
+            "interval_part",
+            FunctionArity::Exact(2),
+            true,
+            |_, args| date_part(Source::Interval, args),
+        ))
+        .extension_function(resolved_function(
+            "to_timestamp",
+            FunctionArity::OneOf(&[1, 2]),
+            true,
+        ))
+        .extension_function(pg_scalar_function(
+            "float8_timestamptz",
+            FunctionArity::Exact(1),
+            true,
+            |_, args| float8_timestamptz(args).map(|micros| micros.map(Timestamptz)),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamp_to_char",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| timestamp_to_char_of(args, false),
+        ))
+        .extension_function(pg_scalar_function(
+            "timestamptz_to_char",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| timestamp_to_char_of(args, true),
+        ))
+        .extension_function(pg_scalar_function(
+            "interval_to_char",
+            FunctionArity::Exact(2),
+            false,
+            |_, args| interval_to_char_of(args),
+        ))
         .extension_function(pg_scalar_function(
             "make_timestamp",
             FunctionArity::Exact(6),
@@ -56,15 +139,6 @@ pub(crate) fn register_datetime_functions(options: OpenOptions) -> OpenOptions {
             false,
             |_, args| make_timestamp(args).map(|micros| micros.map(Timestamptz)),
         ))
-}
-
-/// The name `isfinite` has to exist when the statement is bound. The resolver
-/// replaces it with the `prosrc` of the row it chooses, so this runs only for
-/// a call that the resolver did not choose.
-fn isfinite_not_resolved() -> Result<Option<bool>> {
-    Err(LimboError::InternalError(
-        "isfinite was not resolved to a row of pg_proc".to_string(),
-    ))
 }
 
 fn stored_integer(name: &str, args: &[Register]) -> Result<Option<i64>> {
@@ -175,4 +249,95 @@ fn make_timestamp_internal(
         .and_then(|micros| micros.checked_add(time))
         .filter(|micros| is_valid_timestamp(*micros))
         .ok_or_else(|| overflow(format!("timestamp out of range: {date_text} {time_text}")))
+}
+
+/// `extract_date`, `extract_timestamp`, `extract_timestamptz` and
+/// `extract_interval`.
+fn extract(source: Source, args: &[Register]) -> Result<Option<StoredNumeric>> {
+    Ok(match part_of_arguments(source, args, true)? {
+        Part::Numeric(value) => Some(StoredNumeric(value)),
+        Part::Null => None,
+        Part::Float(_) => unreachable!("extract gives a numeric"),
+    })
+}
+
+/// `date_part_date`, `timestamp_part`, `timestamptz_part` and `interval_part`.
+fn date_part(source: Source, args: &[Register]) -> Result<Option<f64>> {
+    Ok(match part_of_arguments(source, args, false)? {
+        Part::Float(value) => Some(value),
+        Part::Null => None,
+        Part::Numeric(_) => unreachable!("date_part gives a float8"),
+    })
+}
+
+fn part_of_arguments(source: Source, args: &[Register], numeric: bool) -> Result<Part> {
+    let (units, value) = (args[0].get_value(), args[1].get_value());
+    if matches!(units, Value::Null) || matches!(value, Value::Null) {
+        return Ok(Part::Null);
+    }
+    match units {
+        Value::Text(units) => part_of(source, units.as_str(), value, numeric),
+        other => Err(LimboError::InternalError(format!(
+            "extract got {other}, which is not text"
+        ))),
+    }
+}
+
+/// `float8_timestamptz`: the timestamptz of the seconds since 1970-01-01.
+fn float8_timestamptz(args: &[Register]) -> Result<Option<i64>> {
+    let seconds = match args[0].get_value() {
+        Value::Null => return Ok(None),
+        Value::Numeric(Numeric::Float(seconds)) => f64::from(*seconds),
+        other => {
+            return Err(LimboError::InternalError(format!(
+                "float8_timestamptz got {other}, which is not a float"
+            )))
+        }
+    };
+    let out_of_range = || {
+        sqlstate_error(
+            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            format!("timestamp out of range: \"{}\"", printf_g(seconds, 0)),
+            None,
+        )
+    };
+    if seconds.is_nan() {
+        return Err(sqlstate_error(
+            SQLSTATE_DATETIME_FIELD_OVERFLOW,
+            "timestamp cannot be NaN",
+            None,
+        ));
+    }
+    if seconds.is_infinite() {
+        return Ok(Some(if seconds < 0.0 { i64::MIN } else { i64::MAX }));
+    }
+    let seconds_per_day = (USECS_PER_DAY / USECS_PER_SEC) as f64;
+    if seconds < seconds_per_day * f64::from(-UNIX_EPOCH_JDATE)
+        || seconds >= seconds_per_day * (TIMESTAMP_END_JULIAN - i64::from(UNIX_EPOCH_JDATE)) as f64
+    {
+        return Err(out_of_range());
+    }
+    let postgres_seconds =
+        seconds - f64::from(POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * seconds_per_day;
+    let micros = (postgres_seconds * USECS_PER_SEC as f64).round_ties_even() as i64;
+    if !is_valid_timestamp(micros) {
+        return Err(out_of_range());
+    }
+    Ok(Some(micros))
+}
+
+/// `timestamp_to_char` and `timestamptz_to_char`.
+fn timestamp_to_char_of(args: &[Register], with_zone: bool) -> Result<Option<String>> {
+    let Some((value, format)) = to_char_arguments(args)? else {
+        return Ok(None);
+    };
+    timestamp_to_char(super::stored_integer(value)?, format, with_zone)
+}
+
+/// `interval_to_char`.
+fn interval_to_char_of(args: &[Register]) -> Result<Option<String>> {
+    let Some((value, format)) = to_char_arguments(args)? else {
+        return Ok(None);
+    };
+    interval_to_char(Interval::from_value(value)?, format)
 }

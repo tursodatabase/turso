@@ -65,6 +65,10 @@ pub use builtin_catalog::{
 pub use float_out::{float4_text, float8_text, float_numeric_text, printf_g};
 pub use generated::*;
 pub use pinned::PinRule;
+pub use text_out::push_array;
+
+/// The oid of the schema pg_catalog in `pg_namespace`.
+pub const PG_CATALOG_NAMESPACE: Oid = 11;
 
 /// Whether the object with the oid `oid` in the catalog with the oid
 /// `catalog` is pinned: PostgreSQL refuses to drop it, because the system
@@ -346,7 +350,7 @@ mod tests {
             PgCast::CREATE_SQL,
             "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
              casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, \
-             castcontext TEXT NOT NULL, castmethod TEXT NOT NULL)"
+             castcontext \"char\" NOT NULL, castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
             PgCast::INDEX_SQL,
@@ -395,10 +399,10 @@ mod tests {
     }
 
     /// The column names of a `CREATE_SQL`, which the generator writes as
-    /// `CREATE TABLE name(column TYPE ..., column TYPE ...)`.
+    /// `CREATE TABLE name(column TYPE ..., column TYPE ...) STRICT`.
     fn column_names(create_sql: &str) -> Vec<&str> {
         let (_, columns) = create_sql.split_once('(').unwrap();
-        let columns = columns.strip_suffix(')').unwrap();
+        let columns = columns.strip_suffix(") STRICT").unwrap();
         columns
             .split(", ")
             .map(|column| column.split(' ').next().unwrap())

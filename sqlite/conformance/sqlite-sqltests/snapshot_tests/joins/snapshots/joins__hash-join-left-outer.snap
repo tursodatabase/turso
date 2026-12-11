@@ -63,8 +63,8 @@ addr  opcode              p1  p2  p3  p4                                        
   40  Integer              1  12   0                                             0  r[12]=1
   41  HashGraceLoadPart    1   0  56                                             0  hash_table_id=1
   42  HashGraceNextProbe   1   8  48                                             0  hash_table_id=1 keys=r[8]..r[8] probe_rowid_dest=r[11]
-  43  SeekRowid            1  11  42                                             0  if (r[11]!=cursor 1 for table h_items.rowid) goto 42
-  44  HashProbe            1   8   1  r[13]=42 payload=r[9]..r[10]               0
+  43  HashProbe            1   8   1  r[13]=42 payload=r[9]..r[10]               0
+  44  SeekRowid            1  11  42                                             0  if (r[11]!=cursor 1 for table h_items.rowid) goto 42
   45  Goto                 0  21   0                                             0
   46  HashNext             1  13  42   payload=r[9]..r[10]                       0
   47  Goto                 0  21   0                                             0

@@ -305,6 +305,9 @@ pub struct ProgramBuilder {
     /// zero, a constant stays where it is emitted, so its register cannot be
     /// reused.
     constants_in_place_depth: usize,
+    /// How many expressions hold the expression that is compiled now, in
+    /// the expression that it is a part of. See [Self::compile_nested_expr].
+    expr_depth: usize,
     /// Cursors that are referenced by the program. Indexed by [CursorKey].
     /// Certain types of cursors do not need a [CursorKey] (e.g. temp tables, sorter),
     /// because they never need to use [ProgramBuilder::resolve_cursor_id] to find it
@@ -330,6 +333,12 @@ pub struct ProgramBuilder {
     /// What `Statement::get_column_type_info` reports for each result column. Only
     /// filled in when custom types are enabled.
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
+    /// The result columns of each SELECT of a compound query, which give the type of each column
+    /// together. Empty for a query that is not compound.
+    pub result_column_branches: Vec<Vec<ResultSetColumn>>,
+    /// For each result column that is an array, how ResultRow writes it as text. Empty when no
+    /// column is an array.
+    pub result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
     /// Bytecode instructions emitted so far.
     pub insns: Vec<Insn>,
     /// Registry of materialized CTEs, keyed by cte_id.
@@ -441,6 +450,8 @@ impl ProgramBuilderFlags {
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
     const CHECKS_EXISTING_ROWS: u16 = 1 << 13;
+    const DELETES_ROWS_OF_DROPPED_TABLE: u16 = 1 << 14;
+    const SKIPS_INDEXES_OF_DROPPED_TABLE: u16 = 1 << 15;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -523,6 +534,33 @@ impl ProgramBuilderFlags {
     #[inline]
     pub const fn set_reads_database_file(&mut self, v: bool) {
         self.set(Self::READS_DATABASE_FILE, v)
+    }
+
+    #[inline]
+    /// Whether the builder is emitting the DELETE of the rows of a table that
+    /// DROP TABLE runs when foreign keys are on, like SQLite's
+    /// `Parse.disableTriggers`. Trigger and foreign key action programs have
+    /// their own builders, so their statements do not see the flag.
+    pub(crate) const fn deletes_rows_of_dropped_table(self) -> bool {
+        self.get(Self::DELETES_ROWS_OF_DROPPED_TABLE)
+    }
+    #[inline]
+    const fn set_deletes_rows_of_dropped_table(&mut self, v: bool) {
+        self.set(Self::DELETES_ROWS_OF_DROPPED_TABLE, v)
+    }
+
+    #[inline]
+    /// Whether the DELETE that DROP TABLE runs (see
+    /// [Self::deletes_rows_of_dropped_table]) writes no index of the table,
+    /// because no program reads the indexes before DROP TABLE destroys them
+    /// (see [DroppedTableIndexes]).
+    pub(crate) const fn skips_indexes_of_dropped_table(self) -> bool {
+        self.get(Self::SKIPS_INDEXES_OF_DROPPED_TABLE)
+    }
+
+    #[inline]
+    const fn set_skips_indexes_of_dropped_table(&mut self, v: bool) {
+        self.set(Self::SKIPS_INDEXES_OF_DROPPED_TABLE, v)
     }
 
     #[inline]
@@ -618,6 +656,17 @@ impl ProgramBuilderFlags {
     pub const fn set_skip_expression_index_values(&mut self, value: bool) {
         self.set(Self::SKIP_EXPRESSION_INDEX_VALUES, value)
     }
+}
+
+/// Whether a program can read the indexes of a table while the DELETE that
+/// DROP TABLE runs deletes the rows of the table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DroppedTableIndexes {
+    /// A program can read the indexes, so the DELETE writes them.
+    MayBeRead,
+    /// No program reads the indexes before DROP TABLE destroys them, so the
+    /// DELETE does not write them.
+    Unread,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -933,12 +982,15 @@ impl ProgramBuilder {
             constant_spans: Vec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
+            expr_depth: 0,
             label_to_resolved_offset: Vec::with_capacity(opts.approx_num_labels),
             max_label_anchor: None,
             explain: ExplainInfo::default(),
             parameters: Parameters::new(),
             result_columns: Vec::new(),
             result_column_types: Vec::new(),
+            result_array_decode: Vec::new(),
+            result_column_branches: Vec::new(),
             table_references: TableReferences::new(vec![], vec![]),
             nested_level: 0,
             // These labels will be filled when `prologue()` is called
@@ -1330,6 +1382,24 @@ impl ProgramBuilder {
         Ok(result)
     }
 
+    /// Runs `compile`, which compiles one expression, one level deeper in
+    /// the expression that is compiled now.
+    pub(crate) fn compile_nested_expr<T>(
+        &mut self,
+        compile: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.expr_depth += 1;
+        let result = compile(self);
+        self.expr_depth -= 1;
+        result
+    }
+
+    /// How many expressions hold the expression that is compiled now, in
+    /// the expression that it is a part of. The top of an expression has 0.
+    pub(crate) fn depth_of_compiled_expr(&self) -> usize {
+        self.expr_depth.saturating_sub(1)
+    }
+
     /// Check if there is a constant span that is currently open.
     pub fn constant_span_is_open(&self) -> bool {
         self.constant_spans
@@ -1582,7 +1652,7 @@ impl ProgramBuilder {
             implicit_column_name: None,
             written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
         });
     }
 
@@ -2448,6 +2518,29 @@ impl ProgramBuilder {
         res
     }
 
+    /// Runs `body` with [ProgramBuilderFlags::deletes_rows_of_dropped_table]
+    /// set, and with [ProgramBuilderFlags::skips_indexes_of_dropped_table]
+    /// set when `indexes` is [DroppedTableIndexes::Unread]. Restores the
+    /// previous values afterward.
+    pub fn with_deletes_rows_of_dropped_table<T>(
+        &mut self,
+        indexes: DroppedTableIndexes,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prev_deletes = self.flags.deletes_rows_of_dropped_table();
+        let prev_skips = self.flags.skips_indexes_of_dropped_table();
+        self.flags.set_deletes_rows_of_dropped_table(true);
+        self.flags
+            .set_skips_indexes_of_dropped_table(match indexes {
+                DroppedTableIndexes::MayBeRead => false,
+                DroppedTableIndexes::Unread => true,
+            });
+        let res = body(self);
+        self.flags.set_deletes_rows_of_dropped_table(prev_deletes);
+        self.flags.set_skips_indexes_of_dropped_table(prev_skips);
+        res
+    }
+
     #[inline]
     const fn incr_nesting(&mut self) {
         self.nested_level += 1;
@@ -2856,12 +2949,17 @@ impl ProgramBuilder {
 
         // The estimates of the translation reserve room for more instructions
         // than most programs have. A prepared program can stay in a statement
-        // cache for a long time, so free the room that it does not use when
-        // that room is more than half of the list. A shrink is a `realloc`,
-        // which copies the list with allocators such as mimalloc. Thus only a
-        // list of at most 128 instructions (8 KiB) shrinks: the copy of a
-        // longer list made the prepare of large queries 5% slower.
-        if self.insns.len() <= 128 && self.insns.capacity() > 2 * self.insns.len() {
+        // cache for a long time, so free the room that it does not use. A
+        // shrink is a `realloc`. glibc shrinks the block in place. mimalloc
+        // keeps the block when the list uses at least half of it, and else
+        // copies the list into a smaller block. Thus a list of more than 128
+        // instructions (8 KiB) that uses less than half of its block does not
+        // shrink: the copy of such a list made the prepare of large queries
+        // 5% slower.
+        let insns_len = self.insns.len();
+        if self.insns.capacity() > insns_len
+            && (insns_len <= 128 || self.insns.capacity() <= 2 * insns_len)
+        {
             self.insns.shrink_to_fit();
         }
 
@@ -2891,6 +2989,7 @@ impl ProgramBuilder {
             reads_database_file: self.flags.reads_database_file(),
             result_columns: self.result_columns,
             result_column_types: self.result_column_types,
+            result_array_decode: self.result_array_decode,
             table_references: self.table_references,
             sql: sql.to_string(),
             refreshes_analyze_stats: sql

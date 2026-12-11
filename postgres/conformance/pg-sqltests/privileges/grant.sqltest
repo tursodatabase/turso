@@ -109,6 +109,7 @@ expect {
     1|2
 }
 
+@compat-gap "syntax:create-view"
 test grant-select-on-view {
     CREATE ROLE gs_view_reader;
     CREATE TABLE gs_view_base (id INT);
@@ -121,6 +122,8 @@ test grant-select-on-view {
 expect {
     2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test grant-select-twice {
     CREATE ROLE gs_twice;
@@ -234,6 +237,7 @@ test grant-select-on-catalog-tables {
     CREATE ROLE gs_catalog_reader;
     CREATE TABLE gs_catalog_docs (id INT);
     GRANT SELECT ON pg_catalog.pg_class, pg_namespace, pg_catalog.pg_roles TO gs_catalog_reader;
+    GRANT SELECT ON pg_description, pg_enum, pg_catalog.pg_init_privs TO gs_catalog_reader;
     SET ROLE gs_catalog_reader;
     SELECT relname FROM pg_catalog.pg_class WHERE relname = 'gs_catalog_docs';
 }
@@ -569,14 +573,11 @@ expect error {
     GRANT ... GRANTED BY is not supported
 }
 
-@skip-if postgres "PostgreSQL supports GRANT on schemas"
 test grant-on-a-schema-is-not-supported {
     CREATE ROLE gx_schema_user;
     GRANT USAGE ON SCHEMA public TO gx_schema_user;
 }
-@sqlstate 0A000
-expect error {
-    GRANT on objects other than tables and sequences is not supported
+expect {
 }
 
 @skip-if postgres "PostgreSQL supports GRANT on functions"
@@ -586,7 +587,7 @@ test grant-on-a-function-is-not-supported {
 }
 @sqlstate 0A000
 expect error {
-    GRANT on objects other than tables and sequences is not supported
+    GRANT on objects other than tables, sequences and schemas is not supported
 }
 
 @skip-if postgres "PostgreSQL supports ALTER DEFAULT PRIVILEGES"

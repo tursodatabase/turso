@@ -742,11 +742,13 @@ fn gap_e_84_enum_type_survives_reopen(db: TempDatabase) {
 }
 
 // E-88: DEFAULT auth.uid() / auth.email() fill the claims after reopen
-// PostgreSQL first creates the auth functions that tursopg has built in.
 #[turso_macros::test(views)]
 fn gap_e_88_default_auth_uid_auth_email_fill_the_claims_afte(db: TempDatabase) {
     let out = GapCase {
         setup: &[
+            "CREATE SCHEMA auth",
+            "CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub')::uuid $$",
+            "CREATE FUNCTION auth.email() RETURNS text LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'email' $$",
             "CREATE TABLE t (id int, owner uuid DEFAULT auth.uid(), email text DEFAULT auth.email())",
         ],
         sql: "INSERT INTO t (id) VALUES (1) RETURNING owner::text, email",

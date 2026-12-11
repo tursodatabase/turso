@@ -411,7 +411,7 @@ PRAGMA busy_timeout = 5000;   -- 5 seconds
 
 ### query_only
 
-When enabled, prevents any changes to the database.
+When enabled, prevents changes to the database, including sequence updates from `nextval()` and `setval()` inside a `SELECT`.
 
 ```sql
 PRAGMA query_only = 1;    -- enable read-only mode

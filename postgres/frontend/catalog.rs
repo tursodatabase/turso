@@ -1,4 +1,6 @@
 use crate::functions::validate_pg_input;
+use crate::namespace::acl::{check_schema_usage, role_has_namespace_privilege};
+use crate::namespace::namespace_oid;
 use crate::pg_type::{
     built_in_array_element, built_in_type, type_modifier_input, BuiltInType,
     InformationSchemaFacts, BUILT_IN_TYPES,
@@ -33,7 +35,7 @@ use turso_core::{
 };
 use turso_core::{Dependent, DependentObject};
 use turso_ext::{ConstraintInfo, IndexInfo, OrderByInfo, ResultCode, VTabKind};
-use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum};
+use turso_pg_catalog::{CatalogTable, PgDescription, PgEnum, PgInitPrivs, PgNamespace, PgSequence};
 use turso_pg_parser::quote_identifier;
 use turso_pg_parser::role_keyword::RoleKeyword;
 use turso_pg_parser::sqlstate::{
@@ -330,7 +332,6 @@ impl Dialect for PostgresDialect {
 
     fn register_native_extensions(&self, options: OpenOptions) -> OpenOptions {
         let options = crate::functions::register_functions(options);
-        let options = crate::auth_functions::register_functions(options);
         register_catalog_modules(options)
     }
 
@@ -355,6 +356,15 @@ impl Dialect for PostgresDialect {
         RoleKeyword::from_word(word).is_some()
     }
 
+    // FIXME(pg-catalog): PostgreSQL makes a Const of a literal when it
+    // analyzes the statement, and reports text that the type does not
+    // accept there, so a Const cannot fail. The translator writes the
+    // constants below as casts, as it writes casts of a user. A translator
+    // that writes `Expr::TypedConst` would replace this.
+    fn is_constant_that_cannot_fail(&self, expr: &ast::Expr) -> bool {
+        turso_pg_parser::translator::PostgreSQLTranslator::is_constant_that_cannot_fail(expr)
+    }
+
     fn is_stable_function(&self, func: &Func) -> bool {
         // The functions of the frontend are extension functions to the
         // engine.
@@ -377,6 +387,15 @@ impl Dialect for PostgresDialect {
             return turso_core::Func::resolve_function(name, arg_count);
         }
         turso_core::dialect::resolve_builtin_function(name, arg_count)
+    }
+
+    fn resolve_sql_function(
+        &self,
+        scope: &turso_core::FunctionScope<'_>,
+        name: &str,
+        argument_count: usize,
+    ) -> Result<Option<turso_core::SqlFunction>> {
+        crate::sql_functions::resolve_sql_function(scope, name, argument_count)
     }
 
     fn call_scalar(
@@ -656,6 +675,16 @@ impl Dialect for PostgresDialect {
         crate::classes::role_has_privilege(schema, namespace, name, role, privilege)
     }
 
+    fn role_has_namespace_privilege(
+        &self,
+        schema: &Schema,
+        namespace: NamespaceId,
+        role: RoleId,
+        privilege: ast::Privilege,
+    ) -> bool {
+        role_has_namespace_privilege(schema, namespace, role, privilege)
+    }
+
     fn table_rls_enabled(&self, schema: &Schema, namespace: NamespaceId, name: &str) -> bool {
         crate::classes::table_rls_enabled(schema, namespace, name)
     }
@@ -670,7 +699,7 @@ impl Dialect for PostgresDialect {
     }
 
     fn default_namespaces(&self) -> &'static [(NamespaceId, &'static str)] {
-        &[(crate::namespaces::PUBLIC_NAMESPACE, "public")]
+        &[(crate::namespace::PUBLIC_NAMESPACE, "public")]
     }
 
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
@@ -1008,6 +1037,16 @@ impl DialectChecks for PostgresDialect {
         })
     }
 
+    fn check_foreign_key_column_types(
+        &self,
+        schema: &Schema,
+        fk: &ForeignKey,
+        child: &BTreeTable,
+        parent: &BTreeTable,
+    ) -> Result<()> {
+        crate::foreign_keys::check_foreign_key_column_types(schema, fk, child, parent)
+    }
+
     fn check_condition_type(
         &self,
         construct: &str,
@@ -1133,23 +1172,6 @@ fn schema_name_of(schema: &Schema, namespace: NamespaceId) -> &str {
     schema.namespace_name(namespace).unwrap_or("")
 }
 
-/// OID of the public schema, which initdb gives it.
-pub(crate) const PUBLIC_NAMESPACE_OID: i64 = turso_pg_catalog::PG_PUBLIC_NAMESPACE as i64;
-
-/// What is added to the id of a namespace to get the OID of its
-/// schema.
-const FIRST_USER_SCHEMA_OID: i64 = 16384;
-
-pub(crate) fn namespace_oid(schema: &Schema, namespace: NamespaceId) -> i64 {
-    if namespace.is_root() {
-        return 11;
-    }
-    if schema.namespace_name(namespace) == Some("public") {
-        return PUBLIC_NAMESPACE_OID;
-    }
-    FIRST_USER_SCHEMA_OID + i64::from(namespace.as_u32())
-}
-
 /// Whether `name` is a table that the engine or this frontend owns, rather
 /// than the user.
 pub(crate) fn is_system_table_name(name: &str) -> bool {
@@ -1199,7 +1221,11 @@ pub(crate) fn registered_type_oid(name: &str) -> Option<i64> {
 /// Every relation has one: the frontend refuses a database whose relations
 /// predate the catalog, so None means the schema and the catalog are out of
 /// step, and the caller serves 0 rather than inventing an oid.
-fn stored_relation_oid(schema: &Schema, namespace: NamespaceId, name: &str) -> Option<i64> {
+pub(crate) fn stored_relation_oid(
+    schema: &Schema,
+    namespace: NamespaceId,
+    name: &str,
+) -> Option<i64> {
     Some(
         crate::classes::class_catalog(schema)?
             .get_by_name(namespace, name)?
@@ -1243,6 +1269,9 @@ pub(crate) fn regclass_oid(
     schema: Option<&str>,
     name: &str,
 ) -> Result<i64> {
+    if let Some(schema) = schema {
+        check_schema_usage(conn, schema)?;
+    }
     if schema.is_none_or(|schema| schema == "pg_catalog") {
         let listed = conn.with_schema(MAIN_DB_ID, |schema| {
             crate::classes::class_catalog(schema)?
@@ -1364,10 +1393,13 @@ macro_rules! builtin_catalogs {
 
         pub(crate) const BUILTIN_CATALOGS: &[(i64, &str, RelationKind, bool)] = &[
             $(($table::CATALOG_OID, $name, RelationKind::$kind, $shared),)*
-            // catalog_table registers the virtual tables for pg_description and
-            // pg_enum.
+            // catalog_table registers the virtual tables for pg_description,
+            // pg_enum, pg_init_privs, pg_namespace and pg_sequence.
             (PgDescription::OID as i64, PgDescription::NAME, RelationKind::Table, false),
             (PgEnum::OID as i64, PgEnum::NAME, RelationKind::Table, false),
+            (PgInitPrivs::OID as i64, PgInitPrivs::NAME, RelationKind::Table, false),
+            (PgNamespace::OID as i64, PgNamespace::NAME, RelationKind::Table, false),
+            (PgSequence::OID as i64, PgSequence::NAME, RelationKind::Table, false),
         ];
 
         fn register_builtin_catalogs(mut options: OpenOptions) -> OpenOptions {
@@ -1392,14 +1424,12 @@ builtin_catalogs! {
     (2610, "pg_index", PgIndexTable, Table, false),
     (12043, "pg_indexes", PgIndexesTable, View, false),
     (2612, "pg_language", PgLanguageTable, Table, false),
-    (PG_NAMESPACE_OID, "pg_namespace", PgNamespaceTable, Table, false),
     (2617, "pg_operator", PgOperatorTable, Table, false),
     (12018, "pg_policies", PgPoliciesTable, View, false),
     (3256, "pg_policy", PgPolicyTable, Table, false),
     (1255, "pg_proc", PgProcTable, Table, false),
     (PG_REWRITE_OID, "pg_rewrite", PgRewriteTable, Table, false),
     (12000, "pg_roles", PgRolesTable, View, false),
-    (2224, "pg_sequence", PgSequenceTable, Table, false),
     (12048, "pg_sequences", PgSequencesTable, View, false),
     (12104, "pg_settings", PgSettingsTable, View, false),
     (12033, "pg_tables", PgTablesTable, View, false),
@@ -1411,20 +1441,20 @@ pub(crate) fn builtin_catalog_columns(
     schema: &Schema,
     name: &str,
 ) -> Vec<turso_core::schema::Column> {
+    // A catalog with a stored table has the columns of its overlay, which
+    // a statement reads. The stored table declares another type for some.
+    if let Some(columns) = crate::catalog_table::overlay_columns(name) {
+        return columns;
+    }
     let table = schema.get_table(NamespaceId::ROOT, name);
     let fallback;
     let columns = if let Some(table) = table.as_ref() {
         table.columns()
     } else {
-        // Stored catalogs do not exist when bootstrap statements are built.
-        let sql = match name {
-            PgDescription::NAME => PgDescription::CREATE_SQL,
-            PgEnum::NAME => PgEnum::CREATE_SQL,
-            "pg_class" => PgClassTable::SCHEMA,
-            _ => panic!("a registered catalog has a schema: {name}"),
-        };
+        // pg_class is not registered when bootstrap statements are built.
+        assert_eq!(name, "pg_class", "a registered catalog has a schema");
         fallback = PostgresDialect::default()
-            .parse_table_sql(sql, 0)
+            .parse_table_sql(PgClassTable::SCHEMA, 0)
             .expect("catalog DDL is valid");
         fallback.columns()
     };
@@ -1432,17 +1462,6 @@ pub(crate) fn builtin_catalog_columns(
         .iter()
         .filter(|column| !column.hidden())
         .cloned()
-        .map(|mut column| {
-            let declared = column
-                .name
-                .as_deref()
-                .and_then(|c| crate::catalog_table::declared_column_type(name, c));
-            if let Some(ty) = declared {
-                column.ty_str = ty.to_string();
-                column.written_ty_str = None;
-            }
-            column
-        })
         .collect()
 }
 
@@ -1500,68 +1519,45 @@ impl SnapshotRows for PgClassTable {
     }
 }
 
-/// Virtual table implementation for pg_catalog.pg_namespace
-/// Maps schema information to PostgreSQL's pg_namespace
-#[derive(Debug)]
-struct PgNamespaceTable;
-
-impl SnapshotRows for PgNamespaceTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_namespace (
-            oid INTEGER,
-            nspname name,
-            nspowner INTEGER,
-            nspacl TEXT,
-            tableoid INTEGER HIDDEN
-        ) STRICT";
-    /// Fixed PostgreSQL OID of pg_namespace, which describes schemas.
-    /// Must match PostgreSQL for tableoid and pg_depend references used by pg_dump.
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 10.0;
-    const ESTIMATED_ROWS: u32 = 5;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let mut rows: Vec<_> = builtin_schemas()
-            .map(|(oid, name)| {
-                vec![
-                    Value::from_i64(i64::from(oid)),
-                    Value::Text(name.into()),
-                    Value::from_i64(10), // nspowner (bootstrap superuser)
-                    Value::Null,         // nspacl
-                ]
-            })
-            .collect();
-
-        let schema = conn.current_schema();
-        let mut stored: Vec<_> = schema
-            .namespaces()
-            .map(|(id, name)| (name.to_string(), id))
-            .collect();
-        stored.sort();
-        for (name, id) in stored {
-            let (owner, acl) = if name == "public" {
-                (
-                    PG_DATABASE_OWNER_OID,
-                    Value::build_text(
-                        "{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}",
-                    ),
-                )
-            } else {
-                (10, Value::Null)
-            };
-            rows.push(vec![
-                Value::from_i64(namespace_oid(&schema, id)),
-                Value::build_text(name),
-                Value::from_i64(owner),
-                acl,
-            ]);
-        }
-        rows
-    }
+/// The `(oid, name)` of each schema that `pg_namespace` lists: the built-in
+/// schemas in the order of their oids, then the schemas that the database
+/// stores in the order of their names.
+fn schema_names(conn: &Connection) -> impl Iterator<Item = (i64, String)> {
+    let schema = conn.current_schema();
+    // The built-in `public` is a namespace of core and a built-in schema,
+    // so the built-in schemas have it already.
+    let mut stored: Vec<_> = schema
+        .namespaces()
+        .filter(|(id, _)| *id != crate::namespace::PUBLIC_NAMESPACE)
+        .map(|(id, name)| (name.to_string(), id))
+        .collect();
+    stored.sort();
+    builtin_schema_names(&schema).chain(
+        stored
+            .into_iter()
+            .map(|(name, id)| (namespace_oid(id), name)),
+    )
 }
 
-const BUILTIN_SCHEMA_NAMES: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
+/// The `(oid, name)` of each built-in schema that the database has: those
+/// that `initdb` of PostgreSQL makes, without `public` after a statement
+/// dropped it.
+fn builtin_schema_names(schema: &Schema) -> impl Iterator<Item = (i64, String)> + use<> {
+    // The namespace 2200 has no name after DROP SCHEMA public, also when a
+    // statement created another schema with that name.
+    let has_public = schema
+        .namespace_name(crate::namespace::PUBLIC_NAMESPACE)
+        .is_some();
+    turso_pg_catalog::PG_NAMESPACE
+        .iter()
+        .map(|schema| (i64::from(schema.oid), schema.nspname.to_string()))
+        .filter(move |(oid, _)| has_public || *oid != crate::namespace::PUBLIC_NAMESPACE_OID)
+}
 
-/// The schemas that PostgreSQL always has, with their OIDs in `PG_NAMESPACE`.
+pub(crate) const BUILTIN_SCHEMA_NAMES: [&str; 3] = ["pg_catalog", "pg_toast", "information_schema"];
+
+/// The built-in schemas that hold no relations of users, with their OIDs in
+/// `PG_NAMESPACE`.
 pub(crate) fn builtin_schemas() -> impl Iterator<Item = (turso_pg_catalog::Oid, &'static str)> {
     turso_pg_catalog::PG_NAMESPACE
         .iter()
@@ -1599,12 +1595,11 @@ impl SnapshotRows for SchemataTable {
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
         let db_name = db_name_from_path(conn.db_file_path());
-        PgNamespaceTable::load_rows(conn)
-            .into_iter()
-            .map(|namespace| {
+        schema_names(conn)
+            .map(|(_, name)| {
                 vec![
                     Value::build_text(db_name.clone()),
-                    namespace[1].clone(),
+                    Value::build_text(name),
                     Value::build_text("turso"),
                     Value::Null,
                     Value::Null,
@@ -1664,16 +1659,7 @@ fn column_index<T: SnapshotRows>(name: &str) -> usize {
 }
 
 fn namespace_names(conn: &Connection) -> HashMap<i64, String> {
-    let oid = column_index::<PgNamespaceTable>("oid");
-    let name = column_index::<PgNamespaceTable>("nspname");
-    PgNamespaceTable::load_rows(conn)
-        .into_iter()
-        .map(|row| {
-            let oid = row[oid].as_int().expect("namespace oids are integers");
-            let name = row[name].to_text().expect("namespace names are text");
-            (oid, name.to_string())
-        })
-        .collect()
+    schema_names(conn).collect()
 }
 
 fn information_schema_relations(conn: &Connection) -> Vec<InformationSchemaRelation> {
@@ -2403,7 +2389,20 @@ fn attribute_type_oid(
         .unwrap_or(element)
 }
 
-const SUPERUSER_OID: i64 = 10;
+/// The oid of the type that `ty` names without its `[]`: the element type of
+/// an array, else `ty` itself. None when `ty` is a type name that tursopg
+/// does not know.
+pub(crate) fn element_type_oid(ty: &turso_core::dialect::TypeRef) -> Option<i64> {
+    match &ty.identity {
+        turso_core::dialect::TypeIdentity::Registered(td) if !td.is_builtin => {
+            Some(user_type_oid(td.stored_name()))
+        }
+        turso_core::dialect::TypeIdentity::Registered(td) => pg_type_oid(td.stored_name()),
+        turso_core::dialect::TypeIdentity::Name(name) => pg_type_oid(name),
+    }
+}
+
+pub(crate) const SUPERUSER_OID: i64 = 10;
 const USER_ROLE_OID_START: i64 = 16384;
 
 /// Returns the PostgreSQL OID of a role. The built-in superuser has the OID
@@ -2640,9 +2639,9 @@ impl SnapshotRows for PgProcTable {
     const ESTIMATED_COST: f64 = 100.0;
     const ESTIMATED_ROWS: u32 = 100;
 
-    fn load_rows(_conn: &Connection) -> Vec<Vec<Value>> {
+    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
         const INTERNAL_LANGUAGE: i64 = 12;
-        crate::procs::PROCS
+        let mut rows: Vec<Vec<Value>> = crate::procs::PROCS
             .iter()
             .map(|proc| {
                 vec![
@@ -2677,8 +2676,86 @@ impl SnapshotRows for PgProcTable {
                     Value::Null,
                 ]
             })
-            .collect()
+            .collect();
+        rows.extend(sql_function_rows(conn));
+        rows
     }
+}
+
+/// PostgreSQL's oid of the `sql` language in `pg_language`.
+const SQL_LANGUAGE_OID: i64 = 14;
+
+/// The `pg_proc` rows of the functions that users defined with CREATE
+/// FUNCTION.
+fn sql_function_rows(conn: &Connection) -> Vec<Vec<Value>> {
+    let schema = conn.current_schema();
+    let Some(state) = crate::schema_state::schema_state(&schema) else {
+        return Vec::new();
+    };
+    state
+        .functions
+        .iter()
+        .filter_map(|function| {
+            // A function whose stored statement cannot be read cannot be
+            // called either, and is left out.
+            let definition = function.definition().ok()?;
+            let argument_types = definition
+                .parameters
+                .iter()
+                .map(|parameter| sqlite_type_to_pg_oid(&parameter.type_name).to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let has_argument_names = definition
+                .parameters
+                .iter()
+                .any(|parameter| parameter.name.is_some());
+            let argument_names = if has_argument_names {
+                // PostgreSQL stores an empty name for a parameter without
+                // one when another parameter has a name.
+                let names: Vec<&str> = definition
+                    .parameters
+                    .iter()
+                    .map(|parameter| parameter.name.as_deref().unwrap_or_default())
+                    .collect();
+                let mut text = String::new();
+                turso_pg_catalog::push_array(&names, &mut text);
+                Value::build_text(text)
+            } else {
+                Value::Null
+            };
+            Some(vec![
+                Value::from_i64(function.oid),                                   // oid
+                Value::build_text(function.name.clone()),                        // proname
+                Value::from_i64(namespace_oid(function.namespace)),              // pronamespace
+                Value::from_i64(role_oid(function.owner)),                       // proowner
+                Value::from_i64(SQL_LANGUAGE_OID),                               // prolang
+                Value::from_f64(definition.hints.cost),                          // procost
+                Value::from_f64(0.0),                                            // prorows
+                Value::from_i64(0),                                              // provariadic
+                Value::build_text("f"),                                          // prokind
+                Value::from_i64(0),                                              // prosecdef
+                Value::from_i64(definition.hints.leakproof.into()),              // proleakproof
+                Value::from_i64(definition.hints.strict.into()),                 // proisstrict
+                Value::from_i64(0),                                              // proretset
+                Value::build_text(definition.volatility.letter()),               // provolatile
+                Value::build_text(definition.hints.parallel.to_string()),        // proparallel
+                Value::from_i64(function.argument_count as i64),                 // pronargs
+                Value::from_i64(0),                                              // pronargdefaults
+                Value::from_i64(sqlite_type_to_pg_oid(&definition.return_type)), // prorettype
+                Value::build_text(argument_types),                               // proargtypes
+                Value::Null,                                                     // proallargtypes
+                Value::Null,                                                     // proargmodes
+                argument_names,                                                  // proargnames
+                Value::Null,                                                     // proargdefaults
+                Value::Null,                                                     // protrftypes
+                Value::build_text(definition.source.clone()),                    // prosrc
+                Value::Null,                                                     // probin
+                Value::Null,                                                     // prosqlbody
+                Value::Null,                                                     // proconfig
+                Value::Null,                                                     // proacl
+            ])
+        })
+        .collect()
 }
 
 /// Virtual table implementation for pg_catalog.pg_database
@@ -3276,7 +3353,7 @@ impl SnapshotRows for PgTypeTable {
             rows.push(vec![
                 Value::from_i64(oid),                                                // oid
                 Value::Text(td.display_name().into()),                               // typname
-                Value::from_i64(type_namespace_oid(&schema, td)),                    // typnamespace
+                Value::from_i64(type_namespace_oid(td)),                             // typnamespace
                 Value::from_i64(10),                                                 // typowner
                 Value::from_i64(4),                                                  // typlen
                 Value::from_i64(1),                                                  // typbyval
@@ -3311,7 +3388,7 @@ impl SnapshotRows for PgTypeTable {
                 rows.push(enum_array_type_row(
                     td.display_name(),
                     oid,
-                    type_namespace_oid(&schema, td),
+                    type_namespace_oid(td),
                 ));
             }
         }
@@ -3320,8 +3397,8 @@ impl SnapshotRows for PgTypeTable {
 }
 
 /// The oid of the schema that has the type.
-fn type_namespace_oid(schema: &Schema, type_def: &TypeDef) -> i64 {
-    namespace_oid(schema, user_type_namespace(type_def))
+fn type_namespace_oid(type_def: &TypeDef) -> i64 {
+    namespace_oid(user_type_namespace(type_def))
 }
 
 /// The `pg_type` row of the array type of an enum type.
@@ -3686,31 +3763,31 @@ impl SnapshotRows for PgConstraintTable {
                     |text: Option<String>| text.map_or(Value::Null, Value::build_text);
                 let contype: &'static str = kind.into();
                 vec![
-                    Value::from_i64(constraint.oid),                               // oid
-                    Value::build_text(conname),                                    // conname
-                    Value::from_i64(namespace_oid(&schema, constraint.namespace)), // connamespace
-                    Value::build_text(contype),                                    // contype
-                    Value::from_i64(deferred),                                     // condeferrable
-                    Value::from_i64(deferred),                                     // condeferred
-                    Value::from_i64(1),                                            // convalidated
-                    Value::from_i64(table_oid),                                    // conrelid
-                    Value::from_i64(0),                                            // contypid
-                    Value::from_i64(conindid),                                     // conindid
-                    Value::from_i64(0),                                            // conparentid
-                    Value::from_i64(confrelid),                                    // confrelid
-                    confupdtype,                                                   // confupdtype
-                    confdeltype,                                                   // confdeltype
-                    confmatchtype,                                                 // confmatchtype
-                    Value::from_i64(1),                                            // conislocal
-                    Value::from_i64(0),                                            // coninhcount
-                    Value::from_i64(0),                                            // connoinherit
-                    text_or_null(conkey),                                          // conkey
-                    text_or_null(confkey),                                         // confkey
-                    Value::Null,                                                   // conpfeqop
-                    Value::Null,                                                   // conppeqop
-                    Value::Null,                                                   // conffeqop
-                    Value::Null,                                                   // conexclop
-                    text_or_null(conbin),                                          // conbin
+                    Value::from_i64(constraint.oid),                      // oid
+                    Value::build_text(conname),                           // conname
+                    Value::from_i64(namespace_oid(constraint.namespace)), // connamespace
+                    Value::build_text(contype),                           // contype
+                    Value::from_i64(deferred),                            // condeferrable
+                    Value::from_i64(deferred),                            // condeferred
+                    Value::from_i64(1),                                   // convalidated
+                    Value::from_i64(table_oid),                           // conrelid
+                    Value::from_i64(0),                                   // contypid
+                    Value::from_i64(conindid),                            // conindid
+                    Value::from_i64(0),                                   // conparentid
+                    Value::from_i64(confrelid),                           // confrelid
+                    confupdtype,                                          // confupdtype
+                    confdeltype,                                          // confdeltype
+                    confmatchtype,                                        // confmatchtype
+                    Value::from_i64(1),                                   // conislocal
+                    Value::from_i64(0),                                   // coninhcount
+                    Value::from_i64(0),                                   // connoinherit
+                    text_or_null(conkey),                                 // conkey
+                    text_or_null(confkey),                                // confkey
+                    Value::Null,                                          // conpfeqop
+                    Value::Null,                                          // conppeqop
+                    Value::Null,                                          // conffeqop
+                    Value::Null,                                          // conexclop
+                    text_or_null(conbin),                                 // conbin
                 ]
             })
             .collect()
@@ -3732,7 +3809,7 @@ pub(crate) fn pg_constraint_name_use(
 ) -> (bool, bool) {
     let rows = rows.get_or_init(|| PgConstraintTable::load_rows(conn));
     let schema = conn.current_schema();
-    let namespace_oid = namespace_oid(&schema, namespace);
+    let namespace_oid = namespace_oid(namespace);
     let table_oid = stored_relation_oid(&schema, namespace, table);
     let mut in_namespace = false;
     let mut of_table = false;
@@ -3763,75 +3840,68 @@ impl SnapshotRows for PgAttrdefTable {
     const ESTIMATED_ROWS: u32 = 50;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        let schema = conn.current_schema();
-        let mut rows = Vec::new();
-
-        // OID counter for pg_attrdef rows — start after constraint OIDs
-        // Use a high base to avoid collisions
-        let mut attrdef_oid: i64 = 50000;
-
-        for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
-            let btree = match table.as_ref() {
-                Table::BTree(bt) => bt,
-                _ => continue,
-            };
-
-            for (col_idx, col) in btree.columns().iter().enumerate() {
-                if col.identity.is_some() {
-                    continue;
-                }
-                let default = match (&col.default, col.generated_type()) {
-                    (Some(default_expr), _) => default_expr.as_ref().clone(),
-                    (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
-                    (None, _) => continue,
-                };
+        attrdef_entries(conn)
+            .into_iter()
+            .map(|entry| {
+                let btree = entry.table.as_ref();
                 // A default with a form the printer does not know is shown
                 // as the engine's SQL.
-                let adbin = crate::deparse::default_text(conn, &default, btree, &col.ty_str)
-                    .unwrap_or_else(|| render_expr(conn, &default));
-                rows.push(vec![
-                    Value::from_i64(attrdef_oid),        // oid
-                    Value::from_i64(table_oid),          // adrelid
-                    Value::from_i64(col_idx as i64 + 1), // adnum (1-based)
-                    Value::build_text(adbin),            // adbin
-                ]);
-                attrdef_oid += 1;
-            }
-        }
-        rows
-    }
-}
-
-#[derive(Debug)]
-struct PgSequenceTable;
-
-impl SnapshotRows for PgSequenceTable {
-    const SCHEMA: &'static str = "CREATE TABLE pg_sequence (
-        seqrelid INTEGER, seqtypid INTEGER, seqstart BIGINT, seqincrement BIGINT,
-        seqmax BIGINT, seqmin BIGINT, seqcache BIGINT, seqcycle BOOLEAN,
-        tableoid INTEGER HIDDEN
-    )";
-    const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
-    const ESTIMATED_COST: f64 = 100.0;
-    const ESTIMATED_ROWS: u32 = 10;
-
-    fn load_rows(conn: &Connection) -> Vec<Vec<Value>> {
-        sequence_catalog_entries(&conn.current_schema())
-            .into_iter()
-            .map(|(oid, _, seq)| {
+                let adbin =
+                    crate::deparse::default_text(conn, &entry.default, btree, &entry.declared_type)
+                        .unwrap_or_else(|| render_expr(conn, &entry.default));
                 vec![
-                    Value::from_i64(oid),
-                    Value::from_i64(20),
-                    Value::from_i64(seq.start_value),
-                    Value::from_i64(seq.increment_by),
-                    Value::from_i64(seq.max_value),
-                    Value::from_i64(seq.min_value),
-                    Value::from_i64(1),
-                    Value::from_i64(i64::from(seq.cycle)),
+                    Value::from_i64(entry.oid),
+                    Value::from_i64(entry.table_oid),
+                    Value::from_i64(entry.column_number),
+                    Value::build_text(adbin),
                 ]
             })
             .collect()
     }
+}
+
+/// A column default or generation expression, with the oid that its
+/// pg_attrdef row has.
+struct AttrdefEntry {
+    oid: i64,
+    table_oid: i64,
+    column_number: i64,
+    default: ast::Expr,
+    table: Arc<BTreeTable>,
+    declared_type: String,
+}
+
+/// The entries of pg_attrdef, in the order of their oids. The oids count up
+/// from a base above the constraint oids.
+fn attrdef_entries(conn: &Connection) -> Vec<AttrdefEntry> {
+    let schema = conn.current_schema();
+    let mut entries = Vec::new();
+    let mut oid: i64 = 50000;
+    for (_, _, table, table_oid) in user_tables_with_oids(&schema) {
+        let Table::BTree(btree) = table.as_ref() else {
+            continue;
+        };
+        for (position, column) in btree.columns().iter().enumerate() {
+            if column.identity.is_some() {
+                continue;
+            }
+            let default = match (&column.default, column.generated_type()) {
+                (Some(default), _) => default.as_ref().clone(),
+                (None, GeneratedType::Stored { expr, .. }) => expr.as_ref().clone(),
+                (None, _) => continue,
+            };
+            entries.push(AttrdefEntry {
+                oid,
+                table_oid,
+                column_number: position as i64 + 1,
+                default,
+                table: Arc::clone(btree),
+                declared_type: column.ty_str.clone(),
+            });
+            oid += 1;
+        }
+    }
+    entries
 }
 
 /// The sequences the catalogs list, each with its stored oid and its
@@ -3871,13 +3941,13 @@ impl SnapshotRows for PgSequencesTable {
             sequencename name,
             sequenceowner name,
             data_type TEXT,
-            start_value INTEGER,
-            min_value INTEGER,
-            max_value INTEGER,
-            increment_by INTEGER,
-            cycle INTEGER,
-            cache_size INTEGER,
-            last_value INTEGER
+            start_value BIGINT,
+            min_value BIGINT,
+            max_value BIGINT,
+            increment_by BIGINT,
+            cycle BOOLEAN,
+            cache_size BIGINT,
+            last_value BIGINT
         ) STRICT";
     const TABLE_OID: Option<i64> = None;
     const ESTIMATED_COST: f64 = 100.0;
@@ -3896,42 +3966,94 @@ impl SnapshotRows for PgSequencesTable {
                     continue;
                 };
                 let seq_name = seq.name.clone();
-                // currval is per-connection; expose this connection's last
-                // value via the connection currval map, falling back to start.
-                let last_val = conn
-                    .get_sequence_currval(MAIN_DB_ID, &mangle_name(namespace, &seq_name))
-                    .unwrap_or(seq.start_value);
                 let owner_name = relation_owner_name(conn, &schema, namespace, &seq_name);
-                let may_read = conn.may_read_sequence(
-                    NamespaceRef {
-                        database_id: MAIN_DB_ID,
-                        id: namespace,
-                    },
-                    &seq_name,
-                );
-                let last_value = if may_read {
-                    Value::from_i64(last_val)
-                } else {
-                    Value::Null
-                };
-                rows.push(vec![
-                    Value::build_text(schema_name_of(&schema, namespace).to_string()), // schemaname
-                    Value::build_text(seq_name),           // sequencename
-                    Value::build_text(owner_name),         // sequenceowner
-                    Value::build_text("bigint"),           // data_type
-                    Value::from_i64(seq.start_value),      // start_value
-                    Value::from_i64(seq.min_value),        // min_value
-                    Value::from_i64(seq.max_value),        // max_value
-                    Value::from_i64(seq.increment_by),     // increment_by
-                    Value::from_i64(i64::from(seq.cycle)), // cycle
-                    Value::from_i64(1), // cache_size (PG default; Turso doesn't cache)
-                    last_value,
-                ]);
+                let mut row = vec![Value::Null; 11];
+                row[SEQUENCES_SCHEMANAME] =
+                    Value::build_text(schema_name_of(&schema, namespace).to_string());
+                row[SEQUENCES_SEQUENCENAME] = Value::build_text(seq_name);
+                row[SEQUENCES_SEQUENCEOWNER] = Value::build_text(owner_name);
+                rows.push(row);
             }
         }
         rows
     }
+
+    /// The parameters of a sequence come from its row of `pg_sequence`, and its
+    /// last value from the sequence itself, as PostgreSQL's view reads them.
+    fn row_queries(conn: &Connection, rows: &[Vec<Value>]) -> Vec<RowQuery> {
+        let schema = conn.current_schema();
+        let mut queries = Vec::new();
+        for (position, row) in rows.iter().enumerate() {
+            let (Value::Text(schema_name), Value::Text(sequence)) =
+                (&row[SEQUENCES_SCHEMANAME], &row[SEQUENCES_SEQUENCENAME])
+            else {
+                continue;
+            };
+            let Some(namespace) = conn.qualifier(schema_name.as_str()).map(|q| q.target.id) else {
+                continue;
+            };
+            if let Some(oid) = stored_relation_oid(&schema, namespace, sequence.as_str()) {
+                queries.push(RowQuery {
+                    row: position,
+                    sql: format!(
+                        "SELECT format_type(seqtypid, NULL), seqstart, seqmin, seqmax, seqincrement, \
+                         seqcycle, seqcache FROM pg_sequence WHERE seqrelid = {oid}"
+                    ),
+                    fill: |row, cells| {
+                        cells[SEQUENCES_DATA_TYPE] = Value::build_text(row.get::<String>(0)?);
+                        for (cell, column) in [
+                            (SEQUENCES_START_VALUE, 1),
+                            (SEQUENCES_MIN_VALUE, 2),
+                            (SEQUENCES_MAX_VALUE, 3),
+                            (SEQUENCES_INCREMENT_BY, 4),
+                            (SEQUENCES_CYCLE, 5),
+                            (SEQUENCES_CACHE_SIZE, 6),
+                        ] {
+                            cells[cell] = Value::from_i64(row.get::<i64>(column)?);
+                        }
+                        Ok(())
+                    },
+                });
+            }
+            let readable = conn.may_read_sequence(
+                NamespaceRef {
+                    database_id: MAIN_DB_ID,
+                    id: namespace,
+                },
+                sequence.as_str(),
+            );
+            if readable {
+                queries.push(RowQuery {
+                    row: position,
+                    sql: format!(
+                        "SELECT last_value, is_called FROM {}.{}",
+                        quote_identifier(schema_name.as_str()),
+                        quote_identifier(sequence.as_str())
+                    ),
+                    fill: |row, cells| {
+                        if row.get::<i64>(1)? != 0 {
+                            cells[SEQUENCES_LAST_VALUE] = Value::from_i64(row.get::<i64>(0)?);
+                        }
+                        Ok(())
+                    },
+                });
+            }
+        }
+        queries
+    }
 }
+
+const SEQUENCES_SCHEMANAME: usize = 0;
+const SEQUENCES_SEQUENCENAME: usize = 1;
+const SEQUENCES_SEQUENCEOWNER: usize = 2;
+const SEQUENCES_DATA_TYPE: usize = 3;
+const SEQUENCES_START_VALUE: usize = 4;
+const SEQUENCES_MIN_VALUE: usize = 5;
+const SEQUENCES_MAX_VALUE: usize = 6;
+const SEQUENCES_INCREMENT_BY: usize = 7;
+const SEQUENCES_CYCLE: usize = 8;
+const SEQUENCES_CACHE_SIZE: usize = 9;
+const SEQUENCES_LAST_VALUE: usize = 10;
 
 pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions {
     options = register_builtin_catalogs(options);
@@ -4083,17 +4205,6 @@ pub(crate) fn register_catalog_modules(mut options: OpenOptions) -> OpenOptions 
                 tableoid INTEGER HIDDEN
             ) STRICT"
                 .to_string(),
-        },
-    );
-    options = options.native_module(
-        "pg_init_privs",
-        VTabKind::TableValuedFunction,
-        EmptyPgCatalogTable {
-            create_sql: "CREATE TABLE pg_init_privs (
-                objoid INTEGER, classoid INTEGER, objsubid INTEGER, privtype \"char\",
-                initprivs TEXT[], tableoid INTEGER HIDDEN
-            )"
-            .to_string(),
         },
     );
 
@@ -4252,25 +4363,31 @@ impl SnapshotRows for PgLanguageTable {
     ) STRICT";
     const TABLE_OID: Option<i64> = Some(Self::CATALOG_OID);
     const ESTIMATED_COST: f64 = 1.0;
-    const ESTIMATED_ROWS: u32 = 2;
+    const ESTIMATED_ROWS: u32 = 3;
 
     fn load_rows(_conn: &Connection) -> Vec<Vec<Value>> {
-        [(12, "internal"), (13, "c")]
-            .into_iter()
-            .map(|(oid, name)| {
-                vec![
-                    Value::from_i64(oid),
-                    Value::build_text(name),
-                    Value::from_i64(10),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::from_i64(0),
-                    Value::Null,
-                ]
-            })
-            .collect()
+        // The languages and whether each is trusted, as in pg_language.dat.
+        // CREATE FUNCTION makes functions in `sql`.
+        [
+            (12, "internal", false),
+            (13, "c", false),
+            (SQL_LANGUAGE_OID, "sql", true),
+        ]
+        .into_iter()
+        .map(|(oid, name, trusted)| {
+            vec![
+                Value::from_i64(oid),
+                Value::build_text(name),
+                Value::from_i64(10),
+                Value::from_i64(0),
+                Value::from_i64(trusted as i64),
+                Value::from_i64(0),
+                Value::from_i64(0),
+                Value::from_i64(0),
+                Value::Null,
+            ]
+        })
+        .collect()
     }
 }
 
@@ -4449,12 +4566,6 @@ struct IndexRow {
     column_numbers: Option<String>,
 }
 
-struct ColumnDefaultRow {
-    oid: i64,
-    table_oid: i64,
-    column_number: i64,
-}
-
 #[derive(Debug)]
 struct PgDependTable;
 
@@ -4492,7 +4603,11 @@ impl SnapshotRows for PgDependTable {
             }
             rows.push(dependency_row(
                 ObjectAddress::whole::<PgClassTable>(relation.oid),
-                ObjectAddress::whole::<PgNamespaceTable>(relation.namespace_oid),
+                ObjectAddress {
+                    catalog_oid: PG_NAMESPACE_OID,
+                    object_oid: relation.namespace_oid,
+                    column_number: WHOLE_OBJECT_COLUMN_NUMBER,
+                },
                 DependencyKind::Normal,
             ));
             if relation.access_method_oid != PG_INVALID_OID {
@@ -4563,18 +4678,20 @@ impl SnapshotRows for PgDependTable {
             }
         }
 
-        let default_rows = PgAttrdefTable::load_rows(conn);
-        let defaults = default_rows
-            .iter()
-            .map(Vec::as_slice)
-            .map(ColumnDefaultRow::from_row);
-        // Default expressions automatically depend on the column that owns them.
-        for default in defaults {
+        for default in attrdef_entries(conn) {
+            // Default expressions automatically depend on the column that owns them.
             rows.push(dependency_row(
                 ObjectAddress::whole::<PgAttrdefTable>(default.oid),
                 ObjectAddress::column(default.table_oid, default.column_number),
                 DependencyKind::Auto,
             ));
+            for relation_oid in crate::deparse::relations_referenced(conn, &default.default) {
+                rows.push(dependency_row(
+                    ObjectAddress::whole::<PgAttrdefTable>(default.oid),
+                    ObjectAddress::whole::<PgClassTable>(relation_oid),
+                    DependencyKind::Normal,
+                ));
+            }
         }
 
         // A sequence owned by a column depends on it: internally for identity columns, automatically otherwise.
@@ -4942,27 +5059,6 @@ impl IndexRow {
     }
 }
 
-impl ColumnDefaultRow {
-    // Zero-based positions in PgAttrdefTable's SQL column order.
-    const OID_COLUMN: usize = 0;
-    const TABLE_OID_COLUMN: usize = 1;
-    const COLUMN_NUMBER_COLUMN: usize = 2;
-
-    fn from_row(row: &[Value]) -> Self {
-        Self {
-            oid: row[Self::OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            table_oid: row[Self::TABLE_OID_COLUMN]
-                .as_int()
-                .expect("catalog OIDs are integers"),
-            column_number: row[Self::COLUMN_NUMBER_COLUMN]
-                .as_int()
-                .expect("catalog column numbers are integers"),
-        }
-    }
-}
-
 fn catalog_vector_text(value: &Value) -> Option<String> {
     match value {
         Value::Null => None,
@@ -4988,6 +5084,25 @@ trait SnapshotRows: Debug + Send + Sync + 'static {
     const ESTIMATED_ROWS: u32;
 
     fn load_rows(conn: &Connection) -> Vec<Vec<Value>>;
+
+    /// The statements that give values which `rows` cannot hold. The cursor
+    /// runs them without blocking, so that a statement may wait for I/O.
+    fn row_queries(_conn: &Connection, _rows: &[Vec<Value>]) -> Vec<RowQuery> {
+        Vec::new()
+    }
+}
+
+/// The function of a snapshot catalog table that gives the statements of its rows.
+type RowQueries = fn(&Connection, &[Vec<Value>]) -> Vec<RowQuery>;
+
+/// A statement that fills cells of a row of a snapshot catalog table from the
+/// first row that it returns. A statement that returns no row leaves the
+/// cells as they are.
+struct RowQuery {
+    /// The position of the row in the rows that the table loaded.
+    row: usize,
+    sql: String,
+    fill: fn(&turso_core::Row, &mut [Value]) -> turso_core::Result<()>,
 }
 
 /// A catalog whose rows are made in memory on each read. The rows hold the
@@ -5041,10 +5156,15 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
         Ok(SnapshotCursor {
             conn,
             load_rows: T::load_rows,
+            row_queries: T::row_queries,
             table_oid: T::TABLE_OID,
             char_columns: self.char_columns.clone(),
             rows: Vec::new(),
             current_row: 0,
+            queries: Vec::new(),
+            next_query: 0,
+            statement: None,
+            filled: false,
         })
     }
 
@@ -5075,10 +5195,15 @@ impl<T: SnapshotRows> VirtualTable for SnapshotCatalog<T> {
 struct SnapshotCursor {
     conn: Arc<Connection>,
     load_rows: fn(&Connection) -> Vec<Vec<Value>>,
+    row_queries: RowQueries,
     table_oid: Option<i64>,
     char_columns: Vec<usize>,
     rows: Vec<Vec<Value>>,
     current_row: usize,
+    queries: Vec<RowQuery>,
+    next_query: usize,
+    statement: Option<turso_core::Statement>,
+    filled: bool,
 }
 
 impl VirtualTableCursor for SnapshotCursor {
@@ -5111,16 +5236,47 @@ impl VirtualTableCursor for SnapshotCursor {
         _idx_str: Option<&str>,
         _idx_num: i32,
     ) -> turso_core::types::IOResultOr<bool> {
-        self.current_row = 0;
-        self.rows = (self.load_rows)(&self.conn);
-        for row in &mut self.rows {
-            for &column in &self.char_columns {
-                if let Some(Value::Text(text)) = row.get(column) {
-                    row[column] =
-                        Value::from_i64(i64::from(crate::pg_type::char_input(text.as_str())));
+        if self.next_query == 0 && self.statement.is_none() {
+            self.current_row = 0;
+            self.rows = (self.load_rows)(&self.conn);
+            self.queries = (self.row_queries)(&self.conn, &self.rows);
+            for row in &mut self.rows {
+                for &column in &self.char_columns {
+                    if let Some(Value::Text(text)) = row.get(column) {
+                        row[column] =
+                            Value::from_i64(i64::from(crate::pg_type::char_input(text.as_str())));
+                    }
                 }
             }
         }
+        while let Some(query) = self.queries.get(self.next_query) {
+            if self.statement.is_none() {
+                self.statement = Some(self.conn.prepare_internal(&query.sql)?);
+                self.filled = false;
+            }
+            let statement = self.statement.as_mut().expect("the statement is prepared");
+            let cells = &mut self.rows[query.row];
+            let filled = &mut self.filled;
+            let result = statement.run_with_row_callback_nonblock(|row| {
+                if !*filled {
+                    (query.fill)(row, cells)?;
+                    *filled = true;
+                }
+                Ok(())
+            });
+            match result {
+                Ok(IOResult::IO(completions)) => return Ok(IOResult::IO(completions)),
+                Ok(IOResult::Done(())) => {}
+                Err(error) => {
+                    self.statement = None;
+                    self.next_query = 0;
+                    return Err(error);
+                }
+            }
+            self.statement = None;
+            self.next_query += 1;
+        }
+        self.next_query = 0;
         Ok(IOResult::Done(!self.rows.is_empty()))
     }
 }
@@ -5693,7 +5849,10 @@ fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstrain
 /// columns its REFERENCES clause names, or the primary key of `parent` when
 /// the clause names none. With no `parent` and no named columns, the list is
 /// empty.
-fn referenced_columns<'a>(fk: &'a ForeignKey, parent: Option<&'a BTreeTable>) -> Vec<&'a str> {
+pub(crate) fn referenced_columns<'a>(
+    fk: &'a ForeignKey,
+    parent: Option<&'a BTreeTable>,
+) -> Vec<&'a str> {
     if fk.parent_columns.is_empty() {
         parent.map_or_else(Vec::new, |parent| {
             parent
@@ -6661,7 +6820,6 @@ mod tests {
     #[test]
     fn catalogs_registered_at_open_survive_schema_refresh() {
         let catalog_names = [
-            "pg_namespace",
             "pg_attribute",
             "pg_roles",
             "pg_auth_members",
@@ -6676,7 +6834,6 @@ mod tests {
             "pg_type",
             "pg_attrdef",
             "pg_input_error_info",
-            "pg_sequence",
             "pg_sequences",
             "pg_settings",
             "pg_extension",
@@ -6723,16 +6880,14 @@ mod tests {
                     .unwrap(),
                 vec![vec![Value::build_text("\"$user\", public")]]
             );
-            let mut namespaces = conn
-                .prepare("SELECT nspname FROM pg_namespace() ORDER BY nspname")
+            let mut methods = conn
+                .prepare("SELECT amname FROM pg_am() ORDER BY amname")
                 .unwrap();
             assert_eq!(
-                namespaces.run_collect_rows().unwrap(),
+                methods.run_collect_rows().unwrap(),
                 vec![
-                    vec![Value::build_text("information_schema")],
-                    vec![Value::build_text("pg_catalog")],
-                    vec![Value::build_text("pg_toast")],
-                    vec![Value::build_text("public")],
+                    vec![Value::build_text("btree")],
+                    vec![Value::build_text("heap")],
                 ]
             );
             let mut tables = conn
@@ -6767,54 +6922,49 @@ mod tests {
                 error_info.run_collect_rows().unwrap(),
                 vec![vec![Value::build_text("22P02")]]
             );
-            conn.execute("CREATE TABLE namespace_counts (n INT)")
-                .unwrap();
-            conn.execute("CREATE TRIGGER catalog_check AFTER INSERT ON second_connection BEGIN INSERT INTO namespace_counts SELECT COUNT(*) FROM main.pg_namespace LEFT JOIN main.pg_policy ON 1; END").unwrap();
+            conn.execute("CREATE TABLE catalog_counts (n INT)").unwrap();
+            conn.execute("CREATE TRIGGER catalog_check AFTER INSERT ON second_connection BEGIN INSERT INTO catalog_counts SELECT COUNT(*) FROM main.pg_am LEFT JOIN main.pg_policy ON 1; END").unwrap();
             conn.execute("INSERT INTO second_connection VALUES (7)")
                 .unwrap();
-            let mut counts = conn.prepare("SELECT n FROM namespace_counts").unwrap();
+            let mut counts = conn.prepare("SELECT n FROM catalog_counts").unwrap();
             assert_eq!(
                 counts.run_collect_rows().unwrap(),
-                vec![vec![Value::from_i64(4)]]
+                vec![vec![Value::from_i64(2)]]
             );
         }
     }
 
     #[test]
     fn catalog_view_columns_survive_schema_refresh() {
-        let expected = ["oid", "nspname", "nspowner", "nspacl"]
+        let expected = ["oid", "amname", "amhandler", "amtype"]
             .map(Value::build_text)
             .map(|value| vec![value])
             .to_vec();
-        let hidden_expected = ["nspname", "tableoid"]
+        let hidden_expected = ["amname", "tableoid"]
             .map(Value::build_text)
             .map(|value| vec![value])
             .to_vec();
         let views = [
-            ("catalog_names", "SELECT * FROM pg_namespace", false),
+            ("catalog_names", "SELECT * FROM pg_am", false),
             (
                 "catalog_qualified_names",
-                "SELECT pg_namespace.* FROM pg_namespace",
+                "SELECT pg_am.* FROM pg_am",
                 false,
             ),
             (
                 "catalog_group_names",
-                "SELECT * FROM (pg_namespace) AS namespaces",
+                "SELECT * FROM (pg_am) AS methods",
                 false,
             ),
             (
                 "catalog_qualified_group_names",
-                "SELECT namespaces.* FROM (pg_namespace) AS namespaces",
+                "SELECT methods.* FROM (pg_am) AS methods",
                 false,
             ),
-            (
-                "catalog_hidden",
-                "SELECT nspname, tableoid FROM pg_namespace",
-                true,
-            ),
+            ("catalog_hidden", "SELECT amname, tableoid FROM pg_am", true),
             (
                 "catalog_group_hidden",
-                "SELECT namespaces.nspname, namespaces.tableoid FROM (pg_namespace) AS namespaces",
+                "SELECT methods.amname, methods.tableoid FROM (pg_am) AS methods",
                 true,
             ),
         ];
@@ -6857,13 +7007,13 @@ mod tests {
                 if mvcc {
                     conn.pragma_update("journal_mode", "'mvcc'").unwrap();
                 }
-                let stmt = conn.prepare("SELECT * FROM pg_namespace").unwrap();
+                let stmt = conn.prepare("SELECT * FROM pg_am").unwrap();
                 assert_eq!(stmt.num_columns(), 4);
                 for (name, select, _) in views {
                     conn.execute(format!("CREATE VIEW {name} AS {select}"))
                         .unwrap();
                 }
-                conn.execute("CREATE VIEW catalog_join AS WITH namespaces AS (SELECT * FROM pg_namespace) SELECT namespaces.nspname FROM namespaces JOIN pg_namespace USING (oid)").unwrap();
+                conn.execute("CREATE VIEW catalog_join AS WITH methods AS (SELECT * FROM pg_am) SELECT methods.amname FROM methods JOIN pg_am USING (oid)").unwrap();
                 check_columns(&conn);
                 conn.force_reparse_schema().unwrap();
                 check_columns(&conn);
@@ -6882,32 +7032,25 @@ mod tests {
             check_columns(&conn);
             for name in ["catalog_hidden", "catalog_group_hidden"] {
                 let mut stmt = conn
-                    .prepare(format!("SELECT * FROM {name} ORDER BY nspname"))
+                    .prepare(format!("SELECT * FROM {name} ORDER BY amname"))
                     .unwrap();
                 assert_eq!(stmt.num_columns(), 2);
                 assert_eq!(
                     stmt.run_collect_rows().unwrap(),
                     vec![
-                        vec![
-                            Value::build_text("information_schema"),
-                            Value::from_i64(2615)
-                        ],
-                        vec![Value::build_text("pg_catalog"), Value::from_i64(2615)],
-                        vec![Value::build_text("pg_toast"), Value::from_i64(2615)],
-                        vec![Value::build_text("public"), Value::from_i64(2615)],
+                        vec![Value::build_text("btree"), Value::from_i64(2601)],
+                        vec![Value::build_text("heap"), Value::from_i64(2601)],
                     ]
                 );
             }
             assert_eq!(
-                conn.prepare("SELECT nspname FROM catalog_join ORDER BY nspname")
+                conn.prepare("SELECT amname FROM catalog_join ORDER BY amname")
                     .unwrap()
                     .run_collect_rows()
                     .unwrap(),
                 vec![
-                    vec![Value::build_text("information_schema")],
-                    vec![Value::build_text("pg_catalog")],
-                    vec![Value::build_text("pg_toast")],
-                    vec![Value::build_text("public")],
+                    vec![Value::build_text("btree")],
+                    vec![Value::build_text("heap")],
                 ]
             );
         }
@@ -6970,11 +7113,11 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 temp_conn
-                    .prepare("SELECT COUNT(*) FROM temp.pg_namespace")
+                    .prepare("SELECT COUNT(*) FROM temp.pg_am")
                     .unwrap()
                     .run_collect_rows()
                     .unwrap(),
-                vec![vec![Value::from_i64(4)]]
+                vec![vec![Value::from_i64(2)]]
             );
         }
     }
@@ -7222,7 +7365,7 @@ mod tests {
             match stmt.step().unwrap() {
                 StepResult::Row => {
                     if let Value::Text(name) = stmt.row().unwrap().get_value(0) {
-                        if name.value == "__turso_ns1_users" {
+                        if name.value == "__turso_ns2200_users" {
                             found = true;
                         }
                     }

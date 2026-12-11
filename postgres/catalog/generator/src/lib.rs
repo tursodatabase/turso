@@ -69,22 +69,25 @@
 //! unique index is on the column `oid` alone, `oid` is the
 //! `INTEGER PRIMARY KEY`, and `INDEX_SQL` leaves out that index.
 //!
-//! The column types are those that the PostgreSQL frontend gives its
-//! catalog tables:
+//! A column has the name of its type in PostgreSQL when the PostgreSQL
+//! frontend registers the type and can give its values in the form of the
+//! type. Any other column has a SQLite type:
 //!
-//! | bki type                                          | SQLite type |
+//! | bki type                                          | column type |
 //! |---------------------------------------------------|-------------|
-//! | `oid`, `regproc`, `xid`, `int2`, `int4`, `int8`   | `INTEGER`   |
-//! | `bool`                                            | `BOOLEAN`   |
-//! | `float4`                                          | `REAL`      |
-//! | `char`, `name`, `text`, `pg_node_tree`            | `TEXT`      |
-//! | `oidvector`, `int2vector` and each array type     | `TEXT`      |
+//! | `bool`, `name`, `text`, `int2`, `int4`, `int8`, `float4`, `int2vector`, `oidvector` | the bki type |
+//! | `char`                                            | `"char"`    |
+//! | `oid`, `regproc`, `xid`                           | `INTEGER`   |
+//! | `_oid`, `_int2`, `_float4`, `_char`, `_text`      | the column type of the element and `[]`, such as `INTEGER[]` and `"char"[]` |
+//! | `pg_node_tree`, `_aclitem`                        | `TEXT`      |
 //! | `timestamptz`, `pg_lsn`, `anyarray`, `_pg_statistic`, `pg_ndistinct`, `pg_dependencies`, `pg_mcv_list` | `TEXT` |
 //! | `bytea`                                           | `BLOB`      |
 //!
-//! An array is `TEXT` and not an array type such as `TEXT[]`, because core
-//! decodes arrays only in STRICT tables, and a built-in catalog cannot be
-//! STRICT. A `regproc` holds the oid of a function, as PostgreSQL stores
+//! The table is STRICT, so a column has the type that it names, and holds
+//! the values that the type stores. An `oid` is `INTEGER` for now (see
+//! `column_type` of `sql.rs`), and so an array of oids is `INTEGER[]`. An
+//! array of `aclitem` is `TEXT`, because the frontend does not register
+//! `aclitem`. A `regproc` holds the oid of a function, as PostgreSQL stores
 //! it.
 
 //!

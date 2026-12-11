@@ -2033,44 +2033,21 @@ pub(crate) async fn pull_updates_to_staging<IO: SyncEngineIo, Ctx>(
         long_poll_timeout.map(|x| x.as_millis()).unwrap_or(0)
     );
     let mut bytes = BytesMut::new();
-
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: if logical_updates {
-            PullUpdatesStreamKind::MvccLogicalLog as i32
-        } else {
-            PullUpdatesStreamKind::Pages as i32
+    let completion = send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: if logical_updates {
+                PullUpdatesStreamKind::MvccLogicalLog as i32
+            } else {
+                PullUpdatesStreamKind::Pages as i32
+            },
+            client_revision: revision.to_string(),
+            long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
+            ..Default::default()
         },
-        server_revision: String::new(),
-        client_revision: revision.to_string(),
-        long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
-        server_pages_selector: BytesMut::new().into(),
-        server_query_selector: String::new(),
-        client_pages: BytesMut::new().into(),
-    };
-    let request = request.encode_to_vec();
-    ctx.io.network_stats.write(request.len());
-    let completion = ctx.http(
-        "POST",
-        "/pull-updates",
-        Some(request),
-        &[
-            ("content-type", "application/protobuf"),
-            ("accept-encoding", "application/protobuf"),
-        ],
     )?;
-    let Some(header) = wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
-        ctx.coro,
-        &completion,
-        &ctx.io.network_stats,
-        &mut bytes,
-    )
-    .await?
-    else {
-        return Err(Error::DatabaseSyncEngineError(
-            "no header returned in the pull-updates protobuf call".to_string(),
-        ));
-    };
+    let header = wait_pull_updates_header(ctx, &completion, &mut bytes).await?;
     tracing::info!(
         "pull_updates_v1: got header: remote_url={:?} server_revision={} stream_kind={} apply_mode={} db_size={} raw_encoding={:?} zstd_encoding={:?} mvcc_log={:?}",
         ctx.remote_url,
@@ -2091,41 +2068,7 @@ pub(crate) async fn pull_updates_to_staging<IO: SyncEngineIo, Ctx>(
     match pull_updates_stream_kind(&header)? {
         PullUpdatesStreamKind::Pages => {
             let replace_base = matches!(apply_mode, PullUpdatesApplyMode::ReplaceBase);
-            frames_file.reset(ctx.coro, ChangeKind::Pages).await?;
-
-            #[allow(clippy::arc_with_non_send_sync)]
-            let buffer = Arc::new(Buffer::new_temporary(WAL_FRAME_SIZE));
-
-            let mut page_data_opt = wait_proto_message::<Ctx, PageData>(
-                ctx.coro,
-                &completion,
-                &ctx.io.network_stats,
-                &mut bytes,
-            )
-            .await?;
-            while let Some(page_data) = page_data_opt.take() {
-                let page_id = page_data.page_id;
-                tracing::debug!("received page {}", page_id);
-                let page = decode_page(&header, page_data)?;
-                if page.len() != PAGE_SIZE {
-                    return Err(Error::DatabaseSyncEngineError(format!(
-                        "page has unexpected size: {} != {}",
-                        page.len(),
-                        PAGE_SIZE
-                    )));
-                }
-                buffer.as_mut_slice()[WAL_FRAME_HEADER..].copy_from_slice(&page);
-                page_data_opt =
-                    wait_proto_message(ctx.coro, &completion, &ctx.io.network_stats, &mut bytes)
-                        .await?;
-                let frame_info = pulled_page_frame_info(page_id, page_data_opt.is_none(), &header)?;
-                tracing::debug!("page_data_opt: {}", page_data_opt.is_some());
-                frame_info.put_to_frame_header(buffer.as_mut_slice());
-
-                frames_file.append_page(ctx.coro, buffer.clone()).await?;
-            }
-
-            frames_file.finish(ctx.coro).await?;
+            stage_pulled_page_frames(ctx, &completion, &mut bytes, &header, frames_file).await?;
 
             tracing::info!(
                 "pull_updates_v1: completed page stream: remote_url={:?} next_revision={:?} replace_base={}",
@@ -2199,20 +2142,35 @@ async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
 ) -> Result<DatabasePullRevision> {
     tracing::info!("wal_pull: revision={revision}");
     let mut bytes = BytesMut::new();
+    let completion = send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            client_revision: revision.to_string(),
+            long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
+            ..Default::default()
+        },
+    )?;
+    let header = wait_pull_updates_header(ctx, &completion, &mut bytes).await?;
+    tracing::info!("wal_pull_to_file: got header={:?}", header);
+    ensure_incremental_page_stream(&header, "wal_pull_to_file_v1")?;
 
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: PullUpdatesStreamKind::Pages as i32,
-        server_revision: String::new(),
-        client_revision: revision.to_string(),
-        long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
-        server_pages_selector: BytesMut::new().into(),
-        server_query_selector: String::new(),
-        client_pages: BytesMut::new().into(),
-    };
+    stage_pulled_page_frames(ctx, &completion, &mut bytes, &header, frames_file).await?;
+
+    Ok(DatabasePullRevision::V1 {
+        revision: header.server_revision,
+    })
+}
+
+/// Sends `request` to the `/pull-updates` endpoint of the remote.
+fn send_pull_updates_request<IO: SyncEngineIo, Ctx>(
+    ctx: &SyncOperationCtx<'_, IO, Ctx>,
+    request: PullUpdatesReqProtoBody,
+) -> Result<IO::DataCompletionBytes> {
     let request = request.encode_to_vec();
     ctx.io.network_stats.write(request.len());
-    let completion = ctx.http(
+    ctx.http(
         "POST",
         "/pull-updates",
         Some(request),
@@ -2220,48 +2178,54 @@ async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
             ("content-type", "application/protobuf"),
             ("accept-encoding", "application/protobuf"),
         ],
-    )?;
-    let Some(header) = wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
+    )
+}
+
+/// Reads the header of a `/pull-updates` response, which is its first message.
+async fn wait_pull_updates_header<IO: SyncEngineIo, Ctx>(
+    ctx: &SyncOperationCtx<'_, IO, Ctx>,
+    completion: &IO::DataCompletionBytes,
+    bytes: &mut BytesMut,
+) -> Result<PullUpdatesRespProtoBody> {
+    wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
         ctx.coro,
-        &completion,
+        completion,
         &ctx.io.network_stats,
-        &mut bytes,
+        bytes,
     )
     .await?
-    else {
-        return Err(Error::DatabaseSyncEngineError(
+    .ok_or_else(|| {
+        Error::DatabaseSyncEngineError(
             "no header returned in the pull-updates protobuf call".to_string(),
-        ));
-    };
-    tracing::info!("wal_pull_to_file: got header={:?}", header);
-    ensure_incremental_page_stream(&header, "wal_pull_to_file_v1")?;
+        )
+    })
+}
 
+/// Reads the pages that follow `header` in a `/pull-updates` response and
+/// writes them to `frames_file` as WAL frames. The frame of the last page is
+/// the commit frame.
+async fn stage_pulled_page_frames<IO: SyncEngineIo, Ctx>(
+    ctx: &SyncOperationCtx<'_, IO, Ctx>,
+    completion: &IO::DataCompletionBytes,
+    bytes: &mut BytesMut,
+    header: &PullUpdatesRespProtoBody,
+    frames_file: &mut ChangesFile,
+) -> Result<()> {
     frames_file.reset(ctx.coro, ChangeKind::Pages).await?;
     #[allow(clippy::arc_with_non_send_sync)]
     let buffer = Arc::new(Buffer::new_temporary(WAL_FRAME_SIZE));
 
-    let mut page_data_opt = wait_proto_message::<Ctx, PageData>(
-        ctx.coro,
-        &completion,
-        &ctx.io.network_stats,
-        &mut bytes,
-    )
-    .await?;
+    let mut page_data_opt =
+        wait_proto_message::<Ctx, PageData>(ctx.coro, completion, &ctx.io.network_stats, bytes)
+            .await?;
     while let Some(page_data) = page_data_opt.take() {
         let page_id = page_data.page_id;
         tracing::debug!("received page {}", page_id);
-        let page = decode_page(&header, page_data)?;
-        if page.len() != PAGE_SIZE {
-            return Err(Error::DatabaseSyncEngineError(format!(
-                "page has unexpected size: {} != {}",
-                page.len(),
-                PAGE_SIZE
-            )));
-        }
+        let page = decode_page(header, page_data)?;
         buffer.as_mut_slice()[WAL_FRAME_HEADER..].copy_from_slice(&page);
         page_data_opt =
-            wait_proto_message(ctx.coro, &completion, &ctx.io.network_stats, &mut bytes).await?;
-        let frame_info = pulled_page_frame_info(page_id, page_data_opt.is_none(), &header)?;
+            wait_proto_message(ctx.coro, completion, &ctx.io.network_stats, bytes).await?;
+        let frame_info = pulled_page_frame_info(page_id, page_data_opt.is_none(), header)?;
         tracing::debug!("page_data_opt: {}", page_data_opt.is_some());
         frame_info.put_to_frame_header(buffer.as_mut_slice());
 
@@ -2269,10 +2233,7 @@ async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
     }
 
     frames_file.finish(ctx.coro).await?;
-
-    Ok(DatabasePullRevision::V1 {
-        revision: header.server_revision,
-    })
+    Ok(())
 }
 
 /// Builds the WAL frame header for a pulled page with zero-based id `page_id`.
@@ -2333,39 +2294,17 @@ pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
         Error::DatabaseSyncEngineError(format!("unable to serialize pull page request: {e}"))
     })?;
 
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: PullUpdatesStreamKind::Pages as i32,
-        server_revision: server_revision.to_string(),
-        client_revision: String::new(),
-        long_poll_timeout_ms: 0,
-        server_pages_selector: bitmap_bytes.into(),
-        server_query_selector: String::new(),
-        client_pages: BytesMut::new().into(),
-    };
-    let request = request.encode_to_vec();
-    ctx.io.network_stats.write(request.len());
-    let completion = ctx.http(
-        "POST",
-        "/pull-updates",
-        Some(request),
-        &[
-            ("content-type", "application/protobuf"),
-            ("accept-encoding", "application/protobuf"),
-        ],
+    let completion = send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            server_revision: server_revision.to_string(),
+            server_pages_selector: bitmap_bytes.into(),
+            ..Default::default()
+        },
     )?;
-    let Some(header) = wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
-        ctx.coro,
-        &completion,
-        &ctx.io.network_stats,
-        &mut bytes,
-    )
-    .await?
-    else {
-        return Err(Error::DatabaseSyncEngineError(
-            "no header returned in the pull-updates protobuf call".to_string(),
-        ));
-    };
+    let header = wait_pull_updates_header(ctx, &completion, &mut bytes).await?;
     tracing::info!("pull_pages_v1: got header={:?}", header);
     ensure_page_stream(&header, "pull_pages_v1")?;
 
@@ -2382,13 +2321,6 @@ pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
         let page_id = page_data.page_id;
         tracing::debug!("received page {}", page_id);
         let page = decode_page(&header, page_data)?;
-        if page.len() != PAGE_SIZE {
-            return Err(Error::DatabaseSyncEngineError(format!(
-                "page has unexpected size: {} != {}",
-                page.len(),
-                PAGE_SIZE
-            )));
-        }
         pages.push(PulledPage { page_id, page });
         page_data_opt =
             wait_proto_message(ctx.coro, &completion, &ctx.io.network_stats, &mut bytes).await?;
@@ -3476,26 +3408,16 @@ fn send_pull_chunk_request<IO: SyncEngineIo, Ctx>(
     server_pages_selector: Vec<u8>,
     server_query_selector: String,
 ) -> Result<IO::DataCompletionBytes> {
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: PullUpdatesStreamKind::Pages as i32,
-        server_revision: server_revision.to_string(),
-        client_revision: String::new(),
-        long_poll_timeout_ms: 0,
-        server_pages_selector: server_pages_selector.into(),
-        server_query_selector,
-        client_pages: BytesMut::new().into(),
-    };
-    let request = request.encode_to_vec();
-    ctx.io.network_stats.write(request.len());
-    ctx.http(
-        "POST",
-        "/pull-updates",
-        Some(request),
-        &[
-            ("content-type", "application/protobuf"),
-            ("accept-encoding", "application/protobuf"),
-        ],
+    send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            server_revision: server_revision.to_string(),
+            server_pages_selector: server_pages_selector.into(),
+            server_query_selector,
+            ..Default::default()
+        },
     )
 }
 
@@ -3520,13 +3442,6 @@ async fn write_bootstrap_page<Ctx>(
         .checked_mul(PAGE_SIZE as u64)
         .ok_or_else(|| Error::DatabaseSyncEngineError("bootstrap page offset overflow".into()))?;
     let mut page = decode_page(header, page_data)?;
-    if page.len() != PAGE_SIZE {
-        return Err(Error::DatabaseSyncEngineError(format!(
-            "page has unexpected size: {} != {}",
-            page.len(),
-            PAGE_SIZE
-        )));
-    }
     if let Some(crypto) = local_crypto {
         let reserved = usize::from(crypto.required_reserved_bytes());
         if page_id == 0
@@ -3833,6 +3748,7 @@ pub async fn bootstrap_db_file_v1<IO: SyncEngineIo, Ctx>(
     ))
 }
 
+/// Returns the bytes of a pulled page, which must be `PAGE_SIZE` long.
 fn decode_page(header: &PullUpdatesRespProtoBody, page_data: PageData) -> Result<Vec<u8>> {
     if header.raw_encoding.is_some() && header.zstd_encoding.is_some() {
         return Err(Error::DatabaseSyncEngineError(
@@ -3845,12 +3761,20 @@ fn decode_page(header: &PullUpdatesRespProtoBody, page_data: PageData) -> Result
         ));
     }
 
-    if header.raw_encoding.is_some() {
-        return Ok(page_data.encoded_page.to_vec());
+    if header.zstd_encoding.is_some() {
+        return Err(Error::DatabaseSyncEngineError(
+            "zstd encoding is not supported".to_string(),
+        ));
     }
-    Err(Error::DatabaseSyncEngineError(
-        "zstd encoding is not supported".to_string(),
-    ))
+    let page = page_data.encoded_page.to_vec();
+    if page.len() != PAGE_SIZE {
+        return Err(Error::DatabaseSyncEngineError(format!(
+            "page has unexpected size: {} != {}",
+            page.len(),
+            PAGE_SIZE
+        )));
+    }
+    Ok(page)
 }
 
 pub async fn bootstrap_db_file_legacy<IO: SyncEngineIo, Ctx>(
@@ -5837,6 +5761,76 @@ mod tests {
         let request = io.request.lock().unwrap().clone().unwrap();
         let req = PullUpdatesReqProtoBody::decode(request.2.as_slice()).unwrap();
         assert_eq!(req.stream_kind, PullUpdatesStreamKind::Pages as i32);
+    }
+
+    #[test]
+    fn wal_pull_to_file_v1_rejects_a_page_of_the_wrong_size() {
+        let header = PullUpdatesRespProtoBody {
+            protocol: 0,
+            server_revision: "g1:o80".to_string(),
+            db_size: 1,
+            raw_encoding: Some(PageSetRawEncodingProto {}),
+            zstd_encoding: None,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            apply_mode: PullUpdatesApplyMode::Incremental as i32,
+            mvcc_log: None,
+        };
+        let page_data = PageData {
+            page_id: 0,
+            encoded_page: vec![11u8; super::PAGE_SIZE - 1].into(),
+        };
+        let mut response = Vec::new();
+        response.extend_from_slice(&header.encode_length_delimited_to_vec());
+        response.extend_from_slice(&page_data.encode_length_delimited_to_vec());
+
+        let io = Arc::new(TestHttpIo {
+            response,
+            chunk: 13,
+            request: Mutex::new(None),
+            headers: Mutex::new(Vec::new()),
+        });
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path().to_owned();
+        let core_io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let file = core_io
+            .open_file(path.to_str().unwrap(), turso_core::OpenFlags::Create, false)
+            .unwrap();
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let io = io.clone();
+            let file = file.clone();
+            move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let stats = SyncEngineIoStats::new(io.clone());
+                let ctx = SyncOperationCtx::new(
+                    &coro,
+                    &stats,
+                    Some("https://example.com".to_string()),
+                    None,
+                );
+                let err = wal_pull_to_file_v1(&ctx, &file, "g1:o40", None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!(
+                        "page has unexpected size: {} != {}",
+                        super::PAGE_SIZE - 1,
+                        super::PAGE_SIZE
+                    )),
+                    "unexpected error: {err:?}"
+                );
+                Result::Ok(())
+            }
+        });
+        loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => {}
+                genawaiter::GeneratorState::Complete(result) => {
+                    result.unwrap();
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

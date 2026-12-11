@@ -43,12 +43,14 @@ pub(crate) mod schema;
 pub(crate) mod select;
 pub(crate) mod sequence;
 pub(crate) mod stmt_journal;
+pub(crate) mod stored_names;
 pub(crate) mod subquery;
 pub(crate) mod transaction;
 pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
 pub(crate) mod update;
 pub(crate) mod upsert;
+pub(crate) mod user_function;
 pub(crate) mod vacuum;
 mod values;
 pub(crate) mod view;
@@ -63,6 +65,7 @@ use crate::translate::delete::plan_delete;
 use crate::translate::emitter::emit_program;
 use crate::translate::emitter::Resolver;
 use crate::translate::expr::{BindScope, WalkControl};
+use crate::translate::stored_names::{bind_names_in_stored_expressions, StoredNames};
 use crate::util::walk_stmt_expressions;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, QueryMode};
 use crate::vdbe::Program;
@@ -126,48 +129,8 @@ pub fn translate(
         .set_writes_stored_values(connection.writes_stored_values());
 
     program.prologue();
-    // Engine-generated statements, helpers and reads of the engine's own
-    // metadata, are always SQLite text and must resolve functions with
-    // SQLite semantics regardless of the database's dialect — the same
-    // invariant as unmarked schema rows. They look names up in every
-    // database, like SQLite does, whatever the connection's search path
-    // says.
-    let is_engine_statement = origin.is_engine();
-    let search_path = if is_engine_statement {
-        None
-    } else {
-        connection.search_path()
-    };
     let qualifiers = connection.qualifiers(schema);
-    // Only a statement of the connection's user is limited by row-level
-    // security. The engine's own statements read every row.
-    let row_security_role = if matches!(origin, crate::statement::StatementOrigin::Root) {
-        connection.current_role()
-    } else {
-        crate::security::roles::RoleId::SUPERUSER
-    };
-    let mut resolver = Resolver::new(
-        schema,
-        connection.database_schemas(),
-        &connection.temp.database,
-        connection.attached_databases(),
-        &qualifiers,
-        syms,
-        connection.experimental_custom_types_enabled(),
-        connection.get_dqs_dml().into(),
-        if is_engine_statement {
-            connection.dialect().get_internal_dialect()
-        } else {
-            connection.dialect()
-        },
-        search_path.as_deref(),
-        row_security_role,
-        origin,
-    );
-    resolver.automatic_index = connection.automatic_index();
-    resolver.defer_foreign_keys = connection.defer_foreign_keys();
-    #[cfg(feature = "simulator")]
-    resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());
+    let mut resolver = new_resolver(schema, &connection, &qualifiers, syms, origin);
 
     walk_stmt_expressions(&stmt, &mut |expr| {
         if let ast::Expr::Parameter(parameter) = expr {
@@ -176,15 +139,8 @@ pub fn translate(
         Ok(WalkControl::Continue)
     })?;
 
-    let check_privileges = matches!(origin, crate::statement::StatementOrigin::Root);
-    if check_privileges
-        && !resolver
-            .catalog
-            .dialect
-            .role_is_superuser(resolver.schema(), connection.current_role())
-    {
-        resolver.role_is_not_superuser = true;
-        roles::check_statement_privileges(&stmt, &resolver, &connection)?;
+    if matches!(origin, crate::statement::StatementOrigin::Root) {
+        check_privileges(&stmt, &mut resolver, &connection)?;
     }
 
     match stmt {
@@ -212,6 +168,136 @@ pub fn translate(
     program.epilogue(schema);
 
     build_program(program, &connection, change_cnt_on, input)
+}
+
+/// Whether CREATE TABLE IF NOT EXISTS of `tbl_name`, a table that is not
+/// temporary, does nothing because a relation already has the name. The
+/// checks of a write statement come first, in the order of PostgreSQL, and
+/// an error is the error of the first check that fails: a read-only
+/// connection or transaction, the namespace, a read-only database, the
+/// privileges of the current role, the name. The PostgreSQL frontend asks
+/// this before it resolves the other names of the statement, because
+/// PostgreSQL skips the statement before it resolves them.
+pub(crate) fn create_table_if_not_exists_is_noop(
+    connection: &Arc<Connection>,
+    tbl_name: &ast::QualifiedName,
+) -> Result<bool> {
+    check_query_only(connection)?;
+    check_tx_read_only(connection)?;
+    let schema = connection.schema.read().clone();
+    let syms = connection.syms.read();
+    let qualifiers = connection.qualifiers(&schema);
+    let origin = crate::statement::StatementOrigin::Root;
+    let mut resolver = new_resolver(&schema, connection, &qualifiers, &syms, origin);
+    let namespace = resolver.resolve_namespace_for_create(tbl_name)?;
+    // A real CREATE TABLE gets this check in its Transaction instruction. The
+    // skip starts no transaction, so it checks here.
+    if connection.is_readonly(namespace.database_id) {
+        return Err(crate::LimboError::ReadOnly);
+    }
+    if set_role_is_not_superuser(&mut resolver, connection) {
+        roles::check_create_in_schema(&resolver, tbl_name)?;
+    }
+    let normalized_tbl_name =
+        crate::util::normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
+    let if_not_exists = true;
+    schema::table_name_is_taken(
+        tbl_name,
+        namespace,
+        &normalized_tbl_name,
+        if_not_exists,
+        &resolver,
+        connection,
+    )
+}
+
+/// The resolver that compiles a statement of `origin` on `connection`.
+fn new_resolver<'a>(
+    schema: &'a Schema,
+    connection: &'a Arc<Connection>,
+    qualifiers: &'a crate::Qualifiers,
+    syms: &'a SymbolTable,
+    origin: crate::statement::StatementOrigin,
+) -> Resolver<'a> {
+    // Engine-generated statements, helpers and reads of the engine's own
+    // metadata, are always SQLite text and must resolve functions with
+    // SQLite semantics regardless of the database's dialect — the same
+    // invariant as unmarked schema rows. They look names up in every
+    // database, like SQLite does, whatever the connection's search path
+    // says.
+    let is_engine_statement = origin.is_engine();
+    let search_path = if is_engine_statement {
+        None
+    } else {
+        connection.search_path()
+    };
+    // Only a statement of the connection's user is limited by row-level
+    // security. The engine's own statements read every row.
+    let row_security_role = if matches!(origin, crate::statement::StatementOrigin::Root) {
+        connection.current_role()
+    } else {
+        crate::security::roles::RoleId::SUPERUSER
+    };
+    let mut resolver = Resolver::new(
+        schema,
+        connection.database_schemas(),
+        &connection.temp.database,
+        connection.attached_databases(),
+        qualifiers,
+        syms,
+        connection.experimental_custom_types_enabled(),
+        connection.get_dqs_dml().into(),
+        if is_engine_statement {
+            connection.dialect().get_internal_dialect()
+        } else {
+            connection.dialect()
+        },
+        search_path.as_deref(),
+        row_security_role,
+        origin,
+    );
+    // As in PostgreSQL, a role that is not a superuser looks names up only
+    // in the namespaces it has USAGE on. The engine's statements look names
+    // up in every namespace.
+    if matches!(origin, crate::statement::StatementOrigin::Root)
+        && !resolver
+            .catalog
+            .dialect
+            .role_is_superuser(schema, connection.current_role())
+    {
+        resolver
+            .catalog
+            .limit_to_usable_namespaces(connection.current_role());
+    }
+    resolver.automatic_index = connection.automatic_index();
+    resolver.defer_foreign_keys = connection.defer_foreign_keys();
+    #[cfg(feature = "simulator")]
+    resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());
+    resolver
+}
+
+/// Checks that the current role may run `stmt`, a statement of the
+/// connection's user. A superuser may run every statement.
+fn check_privileges(
+    stmt: &ast::Stmt,
+    resolver: &mut Resolver,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    if !set_role_is_not_superuser(resolver, connection) {
+        return Ok(());
+    }
+    roles::check_statement_privileges(stmt, resolver, connection)
+}
+
+/// Records in `resolver` whether the current role is not a superuser, which
+/// its privilege checks read. Returns that value.
+fn set_role_is_not_superuser(resolver: &mut Resolver, connection: &Arc<Connection>) -> bool {
+    let is_superuser = resolver
+        .catalog
+        .dialect
+        .role_is_superuser(resolver.schema(), connection.current_role());
+    resolver.role_is_not_superuser = !is_superuser;
+    !is_superuser
 }
 
 /// Makes a program builder with `new`, in memory from the statement allocator
@@ -322,6 +408,8 @@ fn translate_statement(
             | ast::Stmt::CreateRole { .. }
             | ast::Stmt::DropRole { .. }
             | ast::Stmt::Grant(_)
+            | ast::Stmt::CreateFunction { .. }
+            | ast::Stmt::DropFunction { .. }
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
@@ -346,8 +434,8 @@ fn translate_statement(
         bail_parse_error!("Cannot execute VACUUM in query_only mode")
     }
 
-    if is_write && connection.get_query_only() {
-        bail_parse_error!("Cannot execute write statement in query_only mode")
+    if is_write {
+        check_query_only(connection)?;
     }
 
     let is_select = matches!(*stmt, ast::Stmt::Select { .. });
@@ -388,8 +476,7 @@ fn translate_statement(
         None
     };
 
-    let bound_sequence_names = resolver.catalog.dialect.binds_names_at_create()
-        && sequence::bind_sequence_names_in_stored_expressions(&mut stmt, resolver)?;
+    let stored_names = bind_names_in_stored_expressions(&mut stmt, resolver)?;
     if resolver.catalog.dialect.binds_names_at_create() {
         if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
             view::bind_table_names(select, resolver);
@@ -425,14 +512,7 @@ fn translate_statement(
         ast::Stmt::Select(_) => {
             translate_select_statement(stmt, resolver, program, connection, root)?
         }
-        _ => translate_other_statement(
-            stmt,
-            resolver,
-            program,
-            connection,
-            input,
-            bound_sequence_names,
-        )?,
+        _ => translate_other_statement(stmt, resolver, program, connection, input, stored_names)?,
     };
 
     if is_write {
@@ -463,6 +543,20 @@ fn translate_statement(
         }
     }
 
+    if !program.flags.reads_stored_values() {
+        let branches: Vec<&[plan::ResultSetColumn]> = if program.result_column_branches.is_empty() {
+            vec![&program.result_columns]
+        } else {
+            program
+                .result_column_branches
+                .iter()
+                .map(Vec::as_slice)
+                .collect()
+        };
+        program.result_array_decode =
+            result_row::array_decode_for_results(&branches, &program.table_references, resolver);
+    }
+
     if connection.experimental_custom_types_enabled() {
         program.result_column_types = result_column_types::result_column_types(
             &program.result_columns,
@@ -474,13 +568,26 @@ fn translate_statement(
     // After translation so that name resolution errors come first, as in
     // PostgreSQL, which rejects read-only violations when the command starts
     // executing.
-    if is_write
-        && connection.is_tx_read_only()
-        && matches!(program.get_query_mode(), QueryMode::Normal)
-    {
-        return Err(crate::LimboError::ReadOnly);
+    if is_write && matches!(program.get_query_mode(), QueryMode::Normal) {
+        check_tx_read_only(connection)?;
     }
 
+    Ok(())
+}
+
+/// Refuses a write statement on a connection in query_only mode.
+fn check_query_only(connection: &Connection) -> Result<()> {
+    if connection.get_query_only() {
+        bail_parse_error!("Cannot execute write statement in query_only mode")
+    }
+    Ok(())
+}
+
+/// Refuses a write statement in a read-only transaction.
+fn check_tx_read_only(connection: &Connection) -> Result<()> {
+    if connection.is_tx_read_only() {
+        return Err(crate::LimboError::ReadOnly);
+    }
     Ok(())
 }
 
@@ -649,7 +756,7 @@ fn translate_other_statement(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
-    bound_sequence_names: bool,
+    stored_names: StoredNames,
 ) -> Result<()> {
     match *stmt {
         ast::Stmt::AlterTable(alter) => {
@@ -697,7 +804,7 @@ fn translate_other_statement(
             program,
             connection,
             input,
-            bound_sequence_names,
+            stored_names,
         )?,
         ast::Stmt::CreateTrigger {
             temporary,
@@ -788,6 +895,28 @@ fn translate_other_statement(
             roles::translate_drop_role(if_exists, roles, resolver, program, connection)?
         }
         ast::Stmt::Grant(grant) => roles::translate_grant(&grant, resolver, program, connection)?,
+        ast::Stmt::CreateFunction {
+            or_replace,
+            name,
+            argument_count,
+            body,
+            sql,
+        } => user_function::translate_create_function(
+            or_replace,
+            &name,
+            argument_count,
+            &body,
+            &sql,
+            resolver,
+            program,
+            connection,
+        )?,
+        ast::Stmt::DropFunction {
+            if_exists,
+            functions,
+        } => user_function::translate_drop_function(
+            if_exists, &functions, resolver, program, connection,
+        )?,
         ast::Stmt::CreateType {
             if_not_exists,
             type_name,
@@ -883,6 +1012,7 @@ fn translate_other_statement(
             min_value,
             max_value,
             cycle,
+            data_type,
         } => {
             sequence::translate_create_sequence(
                 &seq_name,
@@ -892,6 +1022,7 @@ fn translate_other_statement(
                 &min_value,
                 &max_value,
                 cycle,
+                data_type.as_ref(),
                 resolver,
                 connection,
                 program,
@@ -964,6 +1095,8 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateRole { .. } => "create_role",
         ast::Stmt::DropRole { .. } => "drop_role",
         ast::Stmt::Grant(_) => "grant",
+        ast::Stmt::CreateFunction { .. } => "create_function",
+        ast::Stmt::DropFunction { .. } => "drop_function",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",

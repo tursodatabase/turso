@@ -235,6 +235,33 @@ pub enum Stmt {
     /// `GRANT`: privileges on relations for roles. Not SQLite syntax; a
     /// frontend with roles translates its own GRANT into this.
     Grant(Grant),
+    /// `CREATE [OR REPLACE] FUNCTION`: a function that a user defines. Not
+    /// SQLite syntax; a frontend with such functions translates its own
+    /// statement into this. The dialect's catalog stores the function.
+    CreateFunction {
+        /// `OR REPLACE`
+        or_replace: bool,
+        /// The function's name, with the schema that the statement names.
+        name: QualifiedName,
+        /// The number of parameters. A schema has one function of a name
+        /// for each number of parameters.
+        argument_count: usize,
+        /// The expression that a call of the function computes, with the
+        /// parameters of the function as numbered parameters. The engine
+        /// checks that it can compile the expression in place of a call.
+        body: Box<Expr>,
+        /// The text of the statement in the frontend's syntax. The engine
+        /// does not read it; the dialect stores it.
+        sql: String,
+    },
+    /// `DROP FUNCTION`. Not SQLite syntax; a frontend with functions that
+    /// users define translates its own DROP FUNCTION into this.
+    DropFunction {
+        /// `IF EXISTS`
+        if_exists: bool,
+        /// The functions to drop, as the statement names them.
+        functions: Vec<FunctionSignature>,
+    },
     /// `CREATE DOMAIN`
     CreateDomain {
         /// `IF NOT EXISTS`
@@ -399,6 +426,8 @@ pub enum Stmt {
         max_value: Option<i64>,
         /// cycle on overflow
         cycle: bool,
+        /// the integer type that `AS` names
+        data_type: Option<Type>,
     },
     /// `DROP SEQUENCE`
     DropSequence {
@@ -1675,6 +1704,17 @@ impl Name {
     }
 }
 
+/// A function that `DROP FUNCTION` names.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct FunctionSignature {
+    /// The function's name, with the schema that the statement names.
+    pub name: QualifiedName,
+    /// The types of the parameters, as the statement names them, or None
+    /// when the statement lists none, as in `DROP FUNCTION f`.
+    pub argument_types: Option<Vec<String>>,
+}
+
 /// Qualified name
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1863,12 +1903,17 @@ pub enum GrantObjects {
         on_sequences: bool,
         relations: Vec<QualifiedName>,
     },
+    /// `privileges ON SCHEMA schemas`.
+    Schemas {
+        privileges: Vec<Privilege>,
+        schemas: Vec<Name>,
+    },
     /// `roles`: each grantee becomes a member of each of the roles, which
     /// are named.
     Roles(Vec<String>),
 }
 
-/// A privilege on a relation.
+/// A privilege on a relation or a schema.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Privilege {
@@ -1881,7 +1926,9 @@ pub enum Privilege {
     Trigger,
     Maintain,
     Usage,
-    /// `ALL [PRIVILEGES]`: every privilege that the kind of relation has.
+    /// `CREATE`, which a schema has.
+    Create,
+    /// `ALL [PRIVILEGES]`: every privilege that the kind of object has.
     All,
 }
 
@@ -2733,6 +2780,10 @@ pub struct TypeField {
 /// dimensions in three bits.
 pub const MAX_ARRAY_DIMENSIONS: u32 = 7;
 
+/// The most dimensions that an array value has, and the most subscripts that
+/// one subscript expression takes, as in PostgreSQL.
+pub const MAX_ARRAY_VALUE_DIMENSIONS: u32 = 6;
+
 /// Column type
 // https://sqlite.org/syntax/type-name.html
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2826,10 +2877,11 @@ pub enum UpsertDo {
 }
 
 /// The kind of schema expression that holds a function call: a CHECK
-/// constraint, an index or a generated column. Name binding records it, as
-/// SQLite's resolveExprStep records the NC_SelfRef flags in `op2` of a
-/// TK_FUNCTION node. A date and time function in the call then fails when it
-/// reads the clock or the local time zone, as SQLite's OP_PureFunc does.
+/// constraint, an index, a generated column or a column default. Name binding
+/// records the first four, as SQLite's resolveExprStep records the
+/// NC_SelfRef flags in `op2` of a TK_FUNCTION node. A date and time function
+/// in such a call then fails when it reads the clock or the local time zone,
+/// as SQLite's OP_PureFunc does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SchemaExprKind {
@@ -2837,6 +2889,10 @@ pub enum SchemaExprKind {
     PartialIndexWhere,
     IndexExpression,
     GeneratedColumn,
+    /// The DEFAULT of a column, which an INSERT writes into a row for the
+    /// keyword DEFAULT. The definition was checked when it was created, so
+    /// the call needs no check of the names it uses. It may read the clock.
+    ColumnDefault,
 }
 
 /// The [SchemaExprKind] of a function call, or None for a call that is not in

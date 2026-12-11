@@ -5,7 +5,7 @@ use crate::namespace::NamespaceRef;
 use crate::schema::{
     SCHEMA_TABLE_NAME, SCHEMA_TABLE_NAME_ALT, TEMP_SCHEMA_TABLE_NAME, TEMP_SCHEMA_TABLE_NAME_ALT,
 };
-use crate::translate::catalog::CatalogContext;
+use crate::translate::catalog::{AggregateClauses, CatalogContext, WrittenCall};
 use crate::translate::expand::{append_table_star, expand_star, CteScope};
 use crate::translate::expr::walk::for_each_child_mut;
 use crate::translate::plan::{
@@ -15,6 +15,8 @@ use crate::translate::plan::{
 };
 use crate::translate::planner::{add_aggregate, link_window_function};
 use crate::translate::select::aggregate_call_name;
+use crate::translate::sequence::is_sequence_function;
+use crate::util::dequote;
 use crate::AggregateClause;
 
 /// What the names of one clause of a SELECT can name besides the tables of the
@@ -165,6 +167,9 @@ pub(crate) fn pure_call_place(kind: ast::SchemaExprKind) -> &'static str {
         ast::SchemaExprKind::Check => "a CHECK constraint",
         ast::SchemaExprKind::GeneratedColumn => "a generated column",
         ast::SchemaExprKind::IndexExpression | ast::SchemaExprKind::PartialIndexWhere => "an index",
+        ast::SchemaExprKind::ColumnDefault => {
+            unreachable!("a call in a column default may read the clock")
+        }
     }
 }
 
@@ -211,6 +216,21 @@ impl SelfReference {
             crate::bail_parse_error!("no such column: {name}");
         }
         Ok(())
+    }
+
+    /// How a message names the expression when it cannot call an SQL
+    /// function, or None when it can. An index and a generated column keep
+    /// the values that the function computed, which would not match a later
+    /// definition of it. A CHECK constraint and a policy compute the
+    /// function again for each row that they check.
+    fn place_without_sql_functions(self) -> Option<&'static str> {
+        let kind = match self {
+            SelfReference::Check | SelfReference::RowSecurityPolicy => return None,
+            SelfReference::PartialIndexWhere => ast::SchemaExprKind::PartialIndexWhere,
+            SelfReference::IndexExpression => ast::SchemaExprKind::IndexExpression,
+            SelfReference::GeneratedColumn => ast::SchemaExprKind::GeneratedColumn,
+        };
+        Some(pure_call_place(kind))
     }
 }
 
@@ -592,8 +612,12 @@ fn bind_names(
         tables: referenced_tables,
         planning,
         error: None,
+        inlined_call: false,
     };
     bind_expr(&mut binding, top_level_expr, scope, resolver)?;
+    if binding.inlined_call {
+        crate::translate::catalog::check_inlined_depth(top_level_expr)?;
+    }
     if let Some(error) = binding.error {
         return Err(error);
     }
@@ -720,6 +744,8 @@ struct NameBinding<'t, 'p, 'c> {
     /// The last error, as SQLite's pParse->zErrMsg: each sqlite3ErrorMsg
     /// replaces the message before it.
     error: Option<LimboError>,
+    /// Whether a call of an SQL function in the expression was inlined.
+    inlined_call: bool,
 }
 
 /// Binds the expression `expr` of `scope` as SQLite's sqlite3WalkExpr walks
@@ -743,6 +769,12 @@ fn bind_expr(
     walk_expr_mut(expr, &mut |node: &mut Expr| -> Result<WalkControl> {
         if stopped {
             return Ok(WalkControl::SkipChildren);
+        }
+        if inline_call(node, scope, resolver)? {
+            binding.inlined_call = true;
+            // The walk goes on with the children of the node it is at, so it
+            // binds the whole expression.
+            return Ok(WalkControl::Continue);
         }
         if matches!(
             node,
@@ -781,6 +813,106 @@ fn bind_expr(
     Ok(stopped)
 }
 
+/// Replaces `expr`, when it is a call of an SQL function, by the body of the
+/// function in parentheses, with the arguments in place of the parameters.
+/// Returns whether it did. An expression of the stored schema keeps the
+/// call: a statement that evaluates it inlines the call with the definition
+/// that the function has then. Fails when the expression cannot have such a
+/// call.
+fn inline_call(expr: &mut Expr, scope: &BindScope<'_>, resolver: &Resolver<'_>) -> Result<bool> {
+    let Expr::FunctionCall {
+        name,
+        distinctness,
+        args,
+        order_by,
+        within_group,
+        filter_over,
+        schema_expr: _,
+    } = &*expr
+    else {
+        return Ok(false);
+    };
+    // ALTER TABLE binds the new column of a table as an expression of the
+    // stored schema, so this also checks an expression of that kind.
+    if let Some(place) = scope
+        .self_reference
+        .and_then(SelfReference::place_without_sql_functions)
+    {
+        resolver
+            .catalog
+            .refuse_sql_function_call(name.as_str(), args.len(), place)?;
+    }
+    if scope.stored_schema {
+        return Ok(false);
+    }
+    let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+    let Some(inlined) = resolver.catalog.inline_function_call(
+        name.as_str(),
+        args,
+        clauses,
+        0,
+        WrittenCall::ByStatement,
+    )?
+    else {
+        return Ok(false);
+    };
+    *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
+    Ok(true)
+}
+
+/// Fails when `expr`, a call that the statement writes, calls nextval,
+/// currval or setval on a sequence that a qualified name in the text of the
+/// call names, and the role of the statement lacks USAGE on that namespace.
+/// PostgreSQL reads the text as a regclass when it analyzes the statement,
+/// and that lookup needs USAGE. A definition that is stored keeps the
+/// sequence it found, so the call in a column default needs no USAGE: the
+/// caller does not check one, and neither does the call of a DEFAULT that an
+/// INSERT writes into a row. The text may not be the stored name of a
+/// sequence either: PostgreSQL has no such name, and it would get past the
+/// check of USAGE.
+pub(crate) fn check_sequence_namespace_usage(expr: &Expr, resolver: &Resolver<'_>) -> Result<()> {
+    let Expr::FunctionCall {
+        name,
+        args,
+        schema_expr,
+        ..
+    } = expr
+    else {
+        return Ok(());
+    };
+    if !is_sequence_function(name.as_str())
+        || schema_expr.0 == Some(ast::SchemaExprKind::ColumnDefault)
+    {
+        return Ok(());
+    }
+    let Some(Expr::Literal(ast::Literal::String(text))) = args.first().map(AsRef::as_ref) else {
+        return Ok(());
+    };
+    let rules = resolver.schema().ident_rules();
+    let written = dequote(text);
+    let names = rules.names_in_text(&written);
+    let qualifier = match names.as_deref() {
+        Some([qualifier, _]) => qualifier,
+        Some([name]) => {
+            let name = normalize_ident(rules, name);
+            if resolver.sequence_of_mangled_name(&name).is_some() {
+                return Err(LimboError::ParseError(format!(
+                    "sequence \"{written}\" does not exist"
+                )));
+            }
+            return Ok(());
+        }
+        _ => return Ok(()),
+    };
+    let qualifier = normalize_ident(rules, qualifier);
+    match resolver.namespace_named(&qualifier) {
+        Some(namespace) => resolver
+            .catalog
+            .check_namespace_usage(namespace, &qualifier),
+        None => Ok(()),
+    }
+}
+
 /// Binds each expression of a list with [bind_expr], until one stops the
 /// walk, as SQLite's sqlite3WalkExprList.
 fn bind_list<'e>(
@@ -815,6 +947,9 @@ fn bind_call(
     // The arguments are not bound yet, so a table name is still an Id.
     bind_row_arguments(expr, binding.tables.as_deref_mut(), scope, resolver)?;
     let mut error = function_call_error(expr, scope.stored_schema, resolver);
+    if error.is_none() && !scope.stored_schema {
+        error = check_sequence_namespace_usage(expr, resolver).err();
+    }
     if let (None, Some(kind)) = (&error, scope.self_reference) {
         error = check_schema_expr_node(expr, kind, scope.stored_schema, resolver).err();
     }
@@ -1208,432 +1343,14 @@ fn bind_node(
                 connection,
             )?;
         }
-        Expr::Id(id) => {
-            crate::stack::trace_stack!("bind_id");
-            let Some(referenced_tables) = referenced_tables else {
-                crate::bail_parse_error!("no such column: {}", id.as_str());
-            };
-            let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
-
-            let alias = find_result_column_by_alias(
-                resolver.schema().ident_rules(),
-                scope.aliases,
-                &normalized_id,
-            );
-            if alias.is_none() || !scope.aliases_before_columns {
-                let joined_tables = referenced_tables.joined_tables();
-                // First check joined tables
-                if let Some(resolved_column) =
-                    resolve_unqualified_column_except(joined_tables, id.as_str(), excluded)?
-                {
-                    *expr = resolved_column.expr;
-                    // FULL JOIN can make the merged value read several table columns.
-                    for (table_id, column_index) in resolved_column.source_columns {
-                        referenced_tables.mark_column_used(table_id, column_index);
-                    }
-                    return Ok(WalkControl::Continue);
-                }
-
-                // No real column matched. SQLite tries rowid names before outer scopes.
-                let names_rowid = scope.self_reference.is_none_or(SelfReference::names_rowid);
-                for joined_table in joined_tables.iter().filter(|_| names_rowid) {
-                    if let Table::BTree(btree) = &joined_table.table {
-                        if let Some(row_id_expr) =
-                            parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
-                                joined_tables.len() != 1
-                            })?
-                        {
-                            if !btree.has_rowid {
-                                crate::bail_parse_error!("no such column: {}", id.as_str());
-                            }
-                            *expr = row_id_expr;
-                            return Ok(WalkControl::Continue);
-                        }
-                    } else if let Table::Virtual(_) = &joined_table.table {
-                        if let Some(row_id_expr) =
-                            parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
-                                joined_tables.len() != 1
-                            })?
-                        {
-                            *expr = row_id_expr;
-                            return Ok(WalkControl::Continue);
-                        }
-                    }
-                }
-            }
-
-            // Like SQLite, this query's own aliases come after its columns, unless
-            // the clause names aliases first, and before the enclosing queries.
-            if let Some(result_column) = alias {
-                // Like SQLite's lookupName. It reports both errors,
-                // and the last one wins.
-                if !scope.allows_windows && contains_over_clause(&result_column.expr) {
-                    crate::bail_parse_error!("misuse of aliased window function {}", normalized_id);
-                }
-                if !scope.allows_aggregates && result_column.contains_aggregates {
-                    crate::bail_parse_error!("misuse of aliased aggregate {}", normalized_id);
-                }
-                *expr = result_column.expr.clone();
-                copy_subqueries_of_alias_value(
-                    expr,
-                    scope,
-                    scope,
-                    0,
-                    Some(referenced_tables),
-                    resolver,
-                    planning,
-                )?;
-                return Ok(WalkControl::SkipChildren);
-            }
-
-            // Then check the enclosing queries, nearest first.
-            // Normally finding multiple matches for a non-qualified column is an error (column x is ambiguous)
-            // but in the case of subqueries, the inner query takes precedence.
-            // For example:
-            // SELECT * FROM t WHERE x = (SELECT x FROM t2)
-            // In this case, there is no ambiguity:
-            // - x in the outer query refers to t.x,
-            // - x in the inner query refers to t2.x.
-            //
-            // Ambiguity is only checked within the same scope depth. Once a match
-            // is found at depth N, deeper scopes (N+1, N+2, ...) are not checked.
-            if let Some((resolved_column, alias)) =
-                resolve_unqualified_outer_name(referenced_tables, scope, &normalized_id)?
-            {
-                *expr = resolved_column.expr;
-                for (table_id, column_index) in resolved_column.source_columns {
-                    referenced_tables.mark_column_used(table_id, column_index);
-                }
-                if let Some((alias_scope, depth)) = alias {
-                    copy_subqueries_of_alias_value(
-                        expr,
-                        alias_scope,
-                        scope,
-                        depth,
-                        Some(referenced_tables),
-                        resolver,
-                        planning,
-                    )?;
-                    // Like SQLite's resolveAlias with incrAggFunctionDepth,
-                    // the query of the alias computes the aggregates of
-                    // the copy. They are bound, so their arguments are
-                    // not walked again.
-                    // When a FROM clause is between them, the depth that
-                    // incrAggFunctionDepth gives the copy is less than the
-                    // real depth (resolve.c:1338 adds nNestedSelect, the alias
-                    // copy does not). No query computes the aggregate, and
-                    // SQLite reports misuse when it codes the copy
-                    // (expr.c:5087).
-                    let crosses_from_clause =
-                        std::iter::successors(scope.parent, |clause| clause.parent)
-                            .take(depth)
-                            .any(|clause| clause.nested_from_clause);
-                    walk_expr_mut(expr, &mut |copy: &mut Expr| -> Result<WalkControl> {
-                        let Some(name) = aggregate_call_name(copy, resolver) else {
-                            return Ok(WalkControl::Continue);
-                        };
-                        if crosses_from_clause {
-                            hold_misused_aggregate(scope, name);
-                            return Ok(WalkControl::SkipChildren);
-                        }
-                        add_aggregate_of_query(copy, name, scope, depth, resolver)?;
-                        *copy = Expr::AggregateOfEnclosingQuery {
-                            call: Box::new(std::mem::take(copy)),
-                            queries_out: depth,
-                        };
-                        Ok(WalkControl::SkipChildren)
-                    })?;
-                }
-                return Ok(WalkControl::Continue);
-            }
-
-            // SQLite DQS misfeature: double-quoted identifiers fall back to string literals
-            // when DQS is enabled for DML statements. SQLite always does it in a
-            // stored schema expression, and in a new one when DQS is enabled for
-            // DDL, its library default (resolve.c areDoubleQuotedStringsEnabled).
-            // Turso has no DDL setting, so a schema expression always does it.
-            if id.quoted_with('"')
-                && (scope.self_reference.is_some() || resolver.dqs_dml.is_enabled())
-            {
-                *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
-                return Ok(WalkControl::Continue);
-            } else {
-                crate::bail_parse_error!("no such column: {}", id.as_str())
-            }
+        Expr::Id(_) => {
+            return bind_id(expr, referenced_tables, planning, excluded, scope, resolver);
         }
-        Expr::Qualified(tbl, id) => {
-            crate::stack::trace_stack!("bind_qualified");
-            // In SQLite, a qualifier without the requested column does
-            // not hide a matching column in an outer scope.
-            tracing::debug!("bind_and_rewrite_expr({:?}, {:?})", tbl, id);
-            let Some(referenced_tables) = referenced_tables else {
-                crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
-            };
-            let normalized_table_name =
-                normalize_ident(resolver.schema().ident_rules(), tbl.as_str());
-            let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
-
-            let qualified_match = resolve_qualified_name(
-                referenced_tables,
-                resolver,
-                None,
-                &normalized_table_name,
-                &normalized_id,
-                scope,
-            )?;
-
-            // --- Error reporting. ---
-            if matches!(qualified_match, QualifiedNameMatch::NoTable) {
-                // Dot-notation fallback for struct/union field access (DuckDB-style precedence).
-                //
-                // For `a.b`, resolution order is:
-                //   1. a=table, b=column       (handled above — if we're here, this failed)
-                //   2. a=column, b=struct field (handled below)
-                //
-                // This means table references always win over struct field access.
-                // If a table `t` has a struct column also named `t` with field `x`,
-                // `t.x` resolves as table.column, not column.field. The user can
-                // disambiguate with an alias: `SELECT s.t.x FROM t AS s`.
-                //
-                // We do NOT reject ambiguous schemas at CREATE TABLE time because
-                // the combinatorial explosion (CREATE TYPE, CREATE TABLE, ALTER TABLE)
-                // makes that impractical. Deterministic precedence is sufficient.
-                let field_name = normalize_ident(resolver.schema().ident_rules(), id.as_str());
-                if let Some(m) = find_custom_type_column(
-                    referenced_tables,
-                    &normalized_table_name,
-                    resolver,
-                    excluded,
-                )? {
-                    *expr = make_field_access_expr(
-                        m.table_id,
-                        m.col_idx,
-                        m.is_rowid_alias,
-                        &field_name,
-                        m.type_def,
-                    )?;
-                    referenced_tables.mark_column_used(m.table_id, m.col_idx);
-                    return Ok(WalkControl::Continue);
-                }
-                if resolver
-                    .catalog
-                    .dialect
-                    .unknown_qualifier_is_missing_table()
-                {
-                    crate::bail_parse_error!("no such table: {}", normalized_table_name);
-                }
-                crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
-            }
-            match qualified_match {
-                QualifiedNameMatch::Found(table_id, column) => {
-                    if let Some(kind) = scope.self_reference {
-                        kind.refuse_qualified(column, &format!("{tbl}.{id}"))?;
-                    }
-                    bind_qualified_name(expr, referenced_tables, table_id, column)
-                }
-                QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
-                    "ambiguous column name: {}.{}",
-                    tbl.as_str(),
-                    id.as_str()
-                ),
-                QualifiedNameMatch::NoColumn => {
-                    crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str())
-                }
-                QualifiedNameMatch::NoTable => unreachable!("handled above"),
-            }
-            return Ok(WalkControl::Continue);
+        Expr::Qualified(..) => {
+            return bind_qualified(expr, referenced_tables, excluded, scope, resolver);
         }
-        Expr::DoublyQualified(db_name, tbl_name, col_name) => {
-            crate::stack::trace_stack!("bind_doubly_qualified");
-            // Clone the names upfront so we can reassign *expr later
-            // without lifetime conflicts.
-            let db_name_str = db_name.as_str().to_string();
-            let tbl_name_str = tbl_name.as_str().to_string();
-            let col_name_str = col_name.as_str().to_string();
-            let tbl_name_clone = tbl_name.clone();
-            let db_name_clone = db_name.clone();
-
-            let Some(referenced_tables) = referenced_tables else {
-                crate::bail_parse_error!(
-                    "no such column: {}.{}.{}",
-                    db_name_str,
-                    tbl_name_str,
-                    col_name_str
-                );
-            };
-            let normalized_col_name =
-                normalize_ident(resolver.schema().ident_rules(), &col_name_str);
-
-            // DoublyQualified: `a.b.c` — DuckDB-style precedence:
-            //   1. a=database, b=table, c=column     (tried first)
-            //   2. a=table,    b=column, c=struct field  (fallback)
-            //
-            // Same principle as Qualified: schema-level references always win.
-            let qualified_name = ast::QualifiedName {
-                namespace: Some(db_name_clone),
-                name: tbl_name_clone,
-                alias: None,
-            };
-            let db_resolution = resolver.resolve_namespace(&qualified_name);
-
-            if let Ok(namespace) = db_resolution.as_ref() {
-                match resolve_qualified_name(
-                    referenced_tables,
-                    resolver,
-                    Some(*namespace),
-                    &tbl_name_str,
-                    &normalized_col_name,
-                    scope,
-                )? {
-                    // SQLite finds a pseudo table only by an
-                    // unqualified table name (resolve.c lookupName).
-                    QualifiedNameMatch::Found(table_id, column)
-                        if !std::iter::successors(Some(scope), |s| s.parent)
-                            .any(|s| s.pseudo_tables.contains(&table_id)) =>
-                    {
-                        if let Some(kind) = scope.self_reference {
-                            kind.refuse_qualified(
-                                column,
-                                &format!("{db_name_str}.{tbl_name_str}.{col_name_str}"),
-                            )?;
-                        }
-                        bind_qualified_name(expr, referenced_tables, table_id, column);
-                        return Ok(WalkControl::Continue);
-                    }
-                    QualifiedNameMatch::Found(..) | QualifiedNameMatch::NoColumn => {
-                        crate::bail_parse_error!(
-                            "no such column: {}.{}.{}",
-                            db_name_str,
-                            tbl_name_str,
-                            col_name_str
-                        )
-                    }
-                    QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
-                        "ambiguous column name: {}.{}.{}",
-                        db_name_str,
-                        tbl_name_str,
-                        col_name_str
-                    ),
-                    QualifiedNameMatch::NoTable => {}
-                }
-            }
-
-            // Try db.table.column interpretation first. If database resolves AND
-            // the table+column exist, use that. Otherwise fall through to
-            // table.column.field for struct/union field access.
-            let mut resolved_as_db_table_col = false;
-            if let Ok(namespace) = db_resolution {
-                let table = resolver.with_schema(namespace.database_id, |schema| {
-                    schema.get_table(namespace.id, &tbl_name_str)
-                });
-
-                if let Some(table) = table {
-                    let col_idx = table.columns().iter().position(|c| {
-                        c.name.as_ref().is_some_and(|name| {
-                            crate::schema::ident::same(
-                                resolver.schema().ident_rules(),
-                                name,
-                                &normalized_col_name,
-                            )
-                        })
-                    });
-
-                    if let Some(col_idx) = col_idx {
-                        let col = table.columns().get(col_idx).unwrap();
-                        let is_rowid_alias = col.is_rowid_alias();
-                        let normalized_tbl_name =
-                            normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
-                        let matching_tbl = referenced_tables
-                            .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
-                            .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
-
-                        if let Some((tbl_id, _)) = matching_tbl {
-                            *expr = Expr::Column {
-                                database: None,
-                                table: tbl_id,
-                                column: col_idx,
-                                is_rowid_alias,
-                            };
-                            referenced_tables.mark_column_used(tbl_id, col_idx);
-                            resolved_as_db_table_col = true;
-                        } else {
-                            // Table exists in database but not in FROM clause
-                            return Err(LimboError::ParseError(format!(
-                                "table {normalized_tbl_name} is not in FROM clause — \
-                                 cross-database column references require the table to be explicitly joined"
-                            )));
-                        }
-                    }
-                }
-            }
-            if !resolved_as_db_table_col {
-                // db.table.column failed — try table.column.field for struct/union
-                let normalized_tbl_name =
-                    normalize_ident(resolver.schema().ident_rules(), &db_name_str);
-                let normalized_col =
-                    normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
-                let field_name = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
-                let matching_tbl = referenced_tables
-                    .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
-                    .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
-                if let Some((tbl_id, tbl)) = matching_tbl {
-                    let col_idx = tbl.columns().iter().position(|c| {
-                        c.name.as_ref().is_some_and(|n| {
-                            crate::schema::ident::same(
-                                resolver.schema().ident_rules(),
-                                n,
-                                &normalized_col,
-                            )
-                        })
-                    });
-                    if let Some(col_idx) = col_idx {
-                        let col = &tbl.columns()[col_idx];
-                        let type_def = resolver.schema().get_type_def_unchecked(&col.ty_str);
-                        let is_struct_or_union = type_def
-                            .map(|td| td.is_struct() || td.is_union())
-                            .unwrap_or(false);
-                        if is_struct_or_union {
-                            *expr = make_field_access_expr(
-                                tbl_id,
-                                col_idx,
-                                col.is_rowid_alias(),
-                                &field_name,
-                                type_def.unwrap(),
-                            )?;
-                            referenced_tables.mark_column_used(tbl_id, col_idx);
-                            return Ok(WalkControl::Continue);
-                        } else {
-                            // Column exists but is not a struct/union type
-                            return Err(LimboError::ParseError(format!(
-                                "column '{normalized_col}' is not a STRUCT or UNION type; \
-                                 cannot access field '{field_name}'"
-                            )));
-                        }
-                    }
-                }
-                // Fallback (3): column.field.subfield for nested struct/union access
-                // Handles:
-                //   data.telegram.chat_id — UNION column, variant with struct type
-                //   data.sub.a            — STRUCT column, struct-typed field, sub-field
-                let col_name_norm = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
-                let mid_name = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
-                let leaf_field = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
-                if let Some((nested_expr, tbl_id, col_idx)) = try_resolve_nested_field_access(
-                    referenced_tables,
-                    &col_name_norm,
-                    &mid_name,
-                    &leaf_field,
-                    resolver,
-                    excluded,
-                )? {
-                    *expr = nested_expr;
-                    referenced_tables.mark_column_used(tbl_id, col_idx);
-                } else {
-                    return Err(LimboError::ParseError(format!(
-                        "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
-                    )));
-                }
-            }
+        Expr::DoublyQualified(..) => {
+            return bind_doubly_qualified(expr, referenced_tables, excluded, scope, resolver);
         }
         // INSERT replaces a DEFAULT in VALUES with the column's default
         // before binding, so any DEFAULT left is misplaced.
@@ -1641,6 +1358,458 @@ fn bind_node(
             crate::bail_parse_error!("DEFAULT is only valid in INSERT VALUES");
         }
         _ => {}
+    }
+    Ok(WalkControl::Continue)
+}
+
+/// Binds an unqualified name for [bind_node].
+#[inline(never)]
+fn bind_id(
+    expr: &mut Expr,
+    referenced_tables: &mut Option<&mut TableReferences>,
+    planning: &mut Option<(&mut ProgramBuilder, &Arc<crate::Connection>)>,
+    excluded: &[TableInternalId],
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<WalkControl> {
+    let Expr::Id(id) = expr else {
+        unreachable!("bind_node calls bind_id for this kind of expression");
+    };
+    crate::stack::trace_stack!("bind_id");
+    let Some(referenced_tables) = referenced_tables else {
+        crate::bail_parse_error!("no such column: {}", id.as_str());
+    };
+    let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+
+    let alias = find_result_column_by_alias(
+        resolver.schema().ident_rules(),
+        scope.aliases,
+        &normalized_id,
+    );
+    if alias.is_none() || !scope.aliases_before_columns {
+        let joined_tables = referenced_tables.joined_tables();
+        // First check joined tables
+        if let Some(resolved_column) =
+            resolve_unqualified_column_except(joined_tables, id.as_str(), excluded)?
+        {
+            *expr = resolved_column.expr;
+            // FULL JOIN can make the merged value read several table columns.
+            for (table_id, column_index) in resolved_column.source_columns {
+                referenced_tables.mark_column_used(table_id, column_index);
+            }
+            return Ok(WalkControl::Continue);
+        }
+
+        // No real column matched. SQLite tries rowid names before outer scopes.
+        let names_rowid = scope.self_reference.is_none_or(SelfReference::names_rowid);
+        for joined_table in joined_tables.iter().filter(|_| names_rowid) {
+            if let Table::BTree(btree) = &joined_table.table {
+                if let Some(row_id_expr) =
+                    parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
+                        joined_tables.len() != 1
+                    })?
+                {
+                    if !btree.has_rowid {
+                        crate::bail_parse_error!("no such column: {}", id.as_str());
+                    }
+                    *expr = row_id_expr;
+                    return Ok(WalkControl::Continue);
+                }
+            } else if let Table::Virtual(_) = &joined_table.table {
+                if let Some(row_id_expr) =
+                    parse_row_id(&normalized_id, joined_tables[0].internal_id, || {
+                        joined_tables.len() != 1
+                    })?
+                {
+                    *expr = row_id_expr;
+                    return Ok(WalkControl::Continue);
+                }
+            }
+        }
+    }
+
+    // Like SQLite, this query's own aliases come after its columns, unless
+    // the clause names aliases first, and before the enclosing queries.
+    if let Some(result_column) = alias {
+        // Like SQLite's lookupName. It reports both errors,
+        // and the last one wins.
+        if !scope.allows_windows && contains_over_clause(&result_column.expr) {
+            crate::bail_parse_error!("misuse of aliased window function {}", normalized_id);
+        }
+        if !scope.allows_aggregates && result_column.contains_aggregates {
+            crate::bail_parse_error!("misuse of aliased aggregate {}", normalized_id);
+        }
+        *expr = result_column.expr.clone();
+        copy_subqueries_of_alias_value(
+            expr,
+            scope,
+            scope,
+            0,
+            Some(referenced_tables),
+            resolver,
+            planning,
+        )?;
+        return Ok(WalkControl::SkipChildren);
+    }
+
+    // Then check the enclosing queries, nearest first.
+    // Normally finding multiple matches for a non-qualified column is an error (column x is ambiguous)
+    // but in the case of subqueries, the inner query takes precedence.
+    // For example:
+    // SELECT * FROM t WHERE x = (SELECT x FROM t2)
+    // In this case, there is no ambiguity:
+    // - x in the outer query refers to t.x,
+    // - x in the inner query refers to t2.x.
+    //
+    // Ambiguity is only checked within the same scope depth. Once a match
+    // is found at depth N, deeper scopes (N+1, N+2, ...) are not checked.
+    if let Some((resolved_column, alias)) =
+        resolve_unqualified_outer_name(referenced_tables, scope, &normalized_id)?
+    {
+        *expr = resolved_column.expr;
+        for (table_id, column_index) in resolved_column.source_columns {
+            referenced_tables.mark_column_used(table_id, column_index);
+        }
+        if let Some((alias_scope, depth)) = alias {
+            copy_subqueries_of_alias_value(
+                expr,
+                alias_scope,
+                scope,
+                depth,
+                Some(referenced_tables),
+                resolver,
+                planning,
+            )?;
+            // Like SQLite's resolveAlias with incrAggFunctionDepth,
+            // the query of the alias computes the aggregates of
+            // the copy. They are bound, so their arguments are
+            // not walked again.
+            // When a FROM clause is between them, the depth that
+            // incrAggFunctionDepth gives the copy is less than the
+            // real depth (resolve.c:1338 adds nNestedSelect, the alias
+            // copy does not). No query computes the aggregate, and
+            // SQLite reports misuse when it codes the copy
+            // (expr.c:5087).
+            let crosses_from_clause = std::iter::successors(scope.parent, |clause| clause.parent)
+                .take(depth)
+                .any(|clause| clause.nested_from_clause);
+            walk_expr_mut(expr, &mut |copy: &mut Expr| -> Result<WalkControl> {
+                let Some(name) = aggregate_call_name(copy, resolver) else {
+                    return Ok(WalkControl::Continue);
+                };
+                if crosses_from_clause {
+                    hold_misused_aggregate(scope, name);
+                    return Ok(WalkControl::SkipChildren);
+                }
+                add_aggregate_of_query(copy, name, scope, depth, resolver)?;
+                *copy = Expr::AggregateOfEnclosingQuery {
+                    call: Box::new(std::mem::take(copy)),
+                    queries_out: depth,
+                };
+                Ok(WalkControl::SkipChildren)
+            })?;
+        }
+        return Ok(WalkControl::Continue);
+    }
+
+    // SQLite DQS misfeature: double-quoted identifiers fall back to string literals
+    // when DQS is enabled for DML statements. SQLite always does it in a
+    // stored schema expression, and in a new one when DQS is enabled for
+    // DDL, its library default (resolve.c areDoubleQuotedStringsEnabled).
+    // Turso has no DDL setting, so a schema expression always does it.
+    if id.quoted_with('"') && (scope.self_reference.is_some() || resolver.dqs_dml.is_enabled()) {
+        *expr = Expr::Literal(ast::Literal::String(id.as_literal()));
+        Ok(WalkControl::Continue)
+    } else {
+        crate::bail_parse_error!("no such column: {}", id.as_str())
+    }
+}
+
+/// Binds a name qualified by a table for [bind_node].
+#[inline(never)]
+fn bind_qualified(
+    expr: &mut Expr,
+    referenced_tables: &mut Option<&mut TableReferences>,
+    excluded: &[TableInternalId],
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<WalkControl> {
+    let Expr::Qualified(tbl, id) = expr else {
+        unreachable!("bind_node calls bind_qualified for this kind of expression");
+    };
+    crate::stack::trace_stack!("bind_qualified");
+    // In SQLite, a qualifier without the requested column does
+    // not hide a matching column in an outer scope.
+    tracing::debug!("bind_and_rewrite_expr({:?}, {:?})", tbl, id);
+    let Some(referenced_tables) = referenced_tables else {
+        crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
+    };
+    let normalized_table_name = normalize_ident(resolver.schema().ident_rules(), tbl.as_str());
+    let normalized_id = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+
+    let qualified_match = resolve_qualified_name(
+        referenced_tables,
+        resolver,
+        None,
+        &normalized_table_name,
+        &normalized_id,
+        scope,
+    )?;
+
+    // --- Error reporting. ---
+    if matches!(qualified_match, QualifiedNameMatch::NoTable) {
+        // Dot-notation fallback for struct/union field access (DuckDB-style precedence).
+        //
+        // For `a.b`, resolution order is:
+        //   1. a=table, b=column       (handled above — if we're here, this failed)
+        //   2. a=column, b=struct field (handled below)
+        //
+        // This means table references always win over struct field access.
+        // If a table `t` has a struct column also named `t` with field `x`,
+        // `t.x` resolves as table.column, not column.field. The user can
+        // disambiguate with an alias: `SELECT s.t.x FROM t AS s`.
+        //
+        // We do NOT reject ambiguous schemas at CREATE TABLE time because
+        // the combinatorial explosion (CREATE TYPE, CREATE TABLE, ALTER TABLE)
+        // makes that impractical. Deterministic precedence is sufficient.
+        let field_name = normalize_ident(resolver.schema().ident_rules(), id.as_str());
+        if let Some(m) = find_custom_type_column(
+            referenced_tables,
+            &normalized_table_name,
+            resolver,
+            excluded,
+        )? {
+            *expr = make_field_access_expr(
+                m.table_id,
+                m.col_idx,
+                m.is_rowid_alias,
+                &field_name,
+                m.type_def,
+            )?;
+            referenced_tables.mark_column_used(m.table_id, m.col_idx);
+            return Ok(WalkControl::Continue);
+        }
+        if resolver
+            .catalog
+            .dialect
+            .unknown_qualifier_is_missing_table()
+        {
+            crate::bail_parse_error!("no such table: {}", normalized_table_name);
+        }
+        crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str());
+    }
+    match qualified_match {
+        QualifiedNameMatch::Found(table_id, column) => {
+            if let Some(kind) = scope.self_reference {
+                kind.refuse_qualified(column, &format!("{tbl}.{id}"))?;
+            }
+            bind_qualified_name(expr, referenced_tables, table_id, column)
+        }
+        QualifiedNameMatch::Ambiguous => {
+            crate::bail_parse_error!("ambiguous column name: {}.{}", tbl.as_str(), id.as_str())
+        }
+        QualifiedNameMatch::NoColumn => {
+            crate::bail_parse_error!("no such column: {}.{}", tbl.as_str(), id.as_str())
+        }
+        QualifiedNameMatch::NoTable => unreachable!("handled above"),
+    }
+    Ok(WalkControl::Continue)
+}
+
+/// Binds a name with two qualifiers for [bind_node].
+#[inline(never)]
+fn bind_doubly_qualified(
+    expr: &mut Expr,
+    referenced_tables: &mut Option<&mut TableReferences>,
+    excluded: &[TableInternalId],
+    scope: &BindScope<'_>,
+    resolver: &Resolver<'_>,
+) -> Result<WalkControl> {
+    let Expr::DoublyQualified(db_name, tbl_name, col_name) = expr else {
+        unreachable!("bind_node calls bind_doubly_qualified for this kind of expression");
+    };
+    crate::stack::trace_stack!("bind_doubly_qualified");
+    // Clone the names upfront so we can reassign *expr later
+    // without lifetime conflicts.
+    let db_name_str = db_name.as_str().to_string();
+    let tbl_name_str = tbl_name.as_str().to_string();
+    let col_name_str = col_name.as_str().to_string();
+    let tbl_name_clone = tbl_name.clone();
+    let db_name_clone = db_name.clone();
+
+    let Some(referenced_tables) = referenced_tables else {
+        crate::bail_parse_error!(
+            "no such column: {}.{}.{}",
+            db_name_str,
+            tbl_name_str,
+            col_name_str
+        );
+    };
+    let normalized_col_name = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
+
+    // DoublyQualified: `a.b.c` — DuckDB-style precedence:
+    //   1. a=database, b=table, c=column     (tried first)
+    //   2. a=table,    b=column, c=struct field  (fallback)
+    //
+    // Same principle as Qualified: schema-level references always win.
+    let qualified_name = ast::QualifiedName {
+        namespace: Some(db_name_clone),
+        name: tbl_name_clone,
+        alias: None,
+    };
+    let db_resolution = resolver.resolve_namespace(&qualified_name);
+
+    if let Ok(namespace) = db_resolution.as_ref() {
+        match resolve_qualified_name(
+            referenced_tables,
+            resolver,
+            Some(*namespace),
+            &tbl_name_str,
+            &normalized_col_name,
+            scope,
+        )? {
+            // SQLite finds a pseudo table only by an
+            // unqualified table name (resolve.c lookupName).
+            QualifiedNameMatch::Found(table_id, column)
+                if !std::iter::successors(Some(scope), |s| s.parent)
+                    .any(|s| s.pseudo_tables.contains(&table_id)) =>
+            {
+                if let Some(kind) = scope.self_reference {
+                    kind.refuse_qualified(
+                        column,
+                        &format!("{db_name_str}.{tbl_name_str}.{col_name_str}"),
+                    )?;
+                }
+                bind_qualified_name(expr, referenced_tables, table_id, column);
+                return Ok(WalkControl::Continue);
+            }
+            QualifiedNameMatch::Found(..) | QualifiedNameMatch::NoColumn => {
+                crate::bail_parse_error!(
+                    "no such column: {}.{}.{}",
+                    db_name_str,
+                    tbl_name_str,
+                    col_name_str
+                )
+            }
+            QualifiedNameMatch::Ambiguous => crate::bail_parse_error!(
+                "ambiguous column name: {}.{}.{}",
+                db_name_str,
+                tbl_name_str,
+                col_name_str
+            ),
+            QualifiedNameMatch::NoTable => {}
+        }
+    }
+
+    // Try db.table.column interpretation first. If database resolves AND
+    // the table+column exist, use that. Otherwise fall through to
+    // table.column.field for struct/union field access.
+    let mut resolved_as_db_table_col = false;
+    if let Ok(namespace) = db_resolution {
+        let table = resolver.with_schema(namespace.database_id, |schema| {
+            schema.get_table(namespace.id, &tbl_name_str)
+        });
+
+        if let Some(table) = table {
+            let col_idx = table.columns().iter().position(|c| {
+                c.name.as_ref().is_some_and(|name| {
+                    crate::schema::ident::same(
+                        resolver.schema().ident_rules(),
+                        name,
+                        &normalized_col_name,
+                    )
+                })
+            });
+
+            if let Some(col_idx) = col_idx {
+                let col = table.columns().get(col_idx).unwrap();
+                let is_rowid_alias = col.is_rowid_alias();
+                let normalized_tbl_name =
+                    normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
+                let matching_tbl = referenced_tables
+                    .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
+                    .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
+
+                if let Some((tbl_id, _)) = matching_tbl {
+                    *expr = Expr::Column {
+                        database: None,
+                        table: tbl_id,
+                        column: col_idx,
+                        is_rowid_alias,
+                    };
+                    referenced_tables.mark_column_used(tbl_id, col_idx);
+                    resolved_as_db_table_col = true;
+                } else {
+                    // Table exists in database but not in FROM clause
+                    return Err(LimboError::ParseError(format!(
+                        "table {normalized_tbl_name} is not in FROM clause — \
+                         cross-database column references require the table to be explicitly joined"
+                    )));
+                }
+            }
+        }
+    }
+    if !resolved_as_db_table_col {
+        // db.table.column failed — try table.column.field for struct/union
+        let normalized_tbl_name = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
+        let normalized_col = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
+        let field_name = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
+        let matching_tbl = referenced_tables
+            .find_table_and_internal_id_by_identifier(&normalized_tbl_name)
+            .filter(|(tbl_id, _)| !excluded.contains(tbl_id));
+        if let Some((tbl_id, tbl)) = matching_tbl {
+            let col_idx = tbl.columns().iter().position(|c| {
+                c.name.as_ref().is_some_and(|n| {
+                    crate::schema::ident::same(resolver.schema().ident_rules(), n, &normalized_col)
+                })
+            });
+            if let Some(col_idx) = col_idx {
+                let col = &tbl.columns()[col_idx];
+                let type_def = resolver.schema().get_type_def_unchecked(&col.ty_str);
+                let is_struct_or_union = type_def
+                    .map(|td| td.is_struct() || td.is_union())
+                    .unwrap_or(false);
+                if is_struct_or_union {
+                    *expr = make_field_access_expr(
+                        tbl_id,
+                        col_idx,
+                        col.is_rowid_alias(),
+                        &field_name,
+                        type_def.unwrap(),
+                    )?;
+                    referenced_tables.mark_column_used(tbl_id, col_idx);
+                    return Ok(WalkControl::Continue);
+                } else {
+                    // Column exists but is not a struct/union type
+                    return Err(LimboError::ParseError(format!(
+                        "column '{normalized_col}' is not a STRUCT or UNION type; \
+                         cannot access field '{field_name}'"
+                    )));
+                }
+            }
+        }
+        // Fallback (3): column.field.subfield for nested struct/union access
+        // Handles:
+        //   data.telegram.chat_id — UNION column, variant with struct type
+        //   data.sub.a            — STRUCT column, struct-typed field, sub-field
+        let col_name_norm = normalize_ident(resolver.schema().ident_rules(), &db_name_str);
+        let mid_name = normalize_ident(resolver.schema().ident_rules(), &tbl_name_str);
+        let leaf_field = normalize_ident(resolver.schema().ident_rules(), &col_name_str);
+        if let Some((nested_expr, tbl_id, col_idx)) = try_resolve_nested_field_access(
+            referenced_tables,
+            &col_name_norm,
+            &mid_name,
+            &leaf_field,
+            resolver,
+            excluded,
+        )? {
+            *expr = nested_expr;
+            referenced_tables.mark_column_used(tbl_id, col_idx);
+        } else {
+            return Err(LimboError::ParseError(format!(
+                "no such column: {db_name_str}.{tbl_name_str}.{col_name_str}"
+            )));
+        }
     }
     Ok(WalkControl::Continue)
 }
@@ -1773,7 +1942,7 @@ fn function_call_error(
             None
         }
         Ok(None) if stored_schema => refused_clause(
-            None,
+            false,
             filter_over.filter_clause.is_some(),
             filter_over.over_clause.is_some(),
             has_order_by,
@@ -2689,9 +2858,9 @@ pub(crate) fn validate_function_tail(
         name: name.to_string(),
         clause,
     };
-    let refused = |func: &Func| {
+    let refused = || {
         error(
-            refused_clause(Some(func), has_filter, has_over, has_order_by)
+            refused_clause(true, has_filter, has_over, has_order_by)
                 .expect("the call has a clause"),
         )
     };
@@ -2700,7 +2869,7 @@ pub(crate) fn validate_function_tail(
         // SQLite reports OVER on a scalar function before a wrong argument count.
         Err(err) if has_over => {
             match crate::functions::builtin::resolve_builtin_function_name(name, arg_count) {
-                Ok(Some(func @ Func::Scalar(_))) => return Err(refused(&func)),
+                Ok(Some(Func::Scalar(_))) => return Err(refused()),
                 _ => return Err(err),
             }
         }
@@ -2713,16 +2882,16 @@ pub(crate) fn validate_function_tail(
         None => clause_refused_by_parser(has_over, has_order_by)
             .map_or(Ok(()), |clause| Err(error(clause))),
         Some(Func::External(func)) if func.func.is_aggregate() => Ok(()),
-        Some(func) => Err(refused(&func)),
+        Some(_) => Err(refused()),
     }
 }
 
 /// The clause that SQLite reports on a call that has FILTER (`has_filter`),
 /// OVER (`has_over`) or ORDER BY (`has_order_by`) when the function is not an
-/// aggregate or a window function. `func` is the function, or None when
-/// SQLite does not find it. None when the call has none of these clauses.
-fn refused_clause(
-    func: Option<&Func>,
+/// aggregate or a window function. `is_found` is whether SQLite finds the
+/// function. None when the call has none of these clauses.
+pub(crate) fn refused_clause(
+    is_found: bool,
     has_filter: bool,
     has_over: bool,
     has_order_by: bool,
@@ -2733,7 +2902,7 @@ fn refused_clause(
     // to check, so OVER on it is reported as FILTER.
     if let Some(clause) = clause_refused_by_parser(has_over, has_order_by) {
         Some(clause)
-    } else if has_over && func.is_some() {
+    } else if has_over && is_found {
         Some(AggregateClause::Over)
     } else if has_filter || has_over {
         Some(AggregateClause::Filter)
@@ -3252,7 +3421,7 @@ fn bind_qualified_name(
 /// validated as `Expr::Literal(Literal::String(_))` during bind-time checks.
 pub(super) fn extract_string_literal(expr: &ast::Expr) -> crate::Result<String> {
     match expr {
-        ast::Expr::Literal(ast::Literal::String(s)) => Ok(crate::util::dequote(s)),
+        ast::Expr::Literal(ast::Literal::String(s)) => Ok(dequote(s)),
         _ => crate::bail_parse_error!("expected a string literal argument"),
     }
 }

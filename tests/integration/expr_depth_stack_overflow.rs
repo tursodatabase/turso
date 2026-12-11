@@ -275,6 +275,15 @@ fn query_nesting_at_the_limit_completes() {
     }
 }
 
+/// The planner uses little stack for each level of nested query. Thus 64
+/// nested scalar subqueries run on the 2 MiB stack of a server worker, also
+/// in a debug build.
+#[test]
+fn nested_scalar_subqueries_64_deep_run_on_a_2_mib_stack() {
+    let sql = nest("(SELECT ", "1", ")", 64);
+    run_with_stack(DEFAULT_THREAD_STACK, vec![sql]).unwrap();
+}
+
 #[test]
 fn view_and_trigger_over_the_query_nesting_limit_are_errors() {
     let select = (NESTED_QUERIES[0].build)(MAX_QUERY_DEPTH + 1);

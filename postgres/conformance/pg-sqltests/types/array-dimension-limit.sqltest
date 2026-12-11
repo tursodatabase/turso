@@ -1,0 +1,429 @@
+@database :memory:
+
+test an-array-of-eight-dimensions-is-refused {
+    SELECT ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1]]]]]]]];
+}
+@sqlstate 54000
+expect error {}
+
+test a-constructor-of-a-six-dimensional-column-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT ARRAY[a] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test a-constructor-of-two-six-dimensional-columns-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT ARRAY[a, a] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test a-six-dimensional-constructor-prints {
+    SELECT ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1,2]]]]]];
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-six-dimensional-array-is-stored-and-printed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-six-dimensional-array-with-bounds-prints-them {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[2:2][1:1][1:1][1:1][1:1][0:1]={{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a FROM t;
+}
+expect {
+    [2:2][1:1][1:1][1:1][1:1][0:1]={{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test six-subscripts-read-an-element-of-a-six-dimensional-array {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1][1][1][1][2] FROM t;
+}
+expect {
+    2
+}
+
+test five-subscripts-of-a-six-dimensional-array-are-null {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1][1][1][1] IS NULL FROM t;
+}
+expect {
+    t
+}
+
+test unnest-lists-the-elements-of-a-six-dimensional-array {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT count(*), sum(x) FROM t, unnest(a) AS x;
+}
+expect {
+    2|3
+}
+
+test seven-dimensions-in-a-text-are-refused-in-a-column {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test eight-dimensions-in-a-text-are-refused-in-a-column {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test seven-dimensions-in-a-text-of-texts-are-refused-in-a-column {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}a}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test seven-dimensions-of-an-unbalanced-text-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES (chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || '1' || chr(125) || chr(125));
+}
+@sqlstate 42804
+expect error {}
+
+test seven-dimensions-with-a-bad-element-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}a}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test a-malformed-text-before-the-seventh-dimension-is-malformed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}x,{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}}');
+}
+@sqlstate 22P02
+expect error {}
+
+test six-bounds-and-six-dimensions-are-stored {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][1:1][1:1][1:1][1:1][1:1]={{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}');
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}
+}
+
+test seven-bounds-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}');
+}
+@sqlstate 54000
+expect error {}
+
+test seven-bounds-with-one-dimension-of-braces-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={{repeat:1:{}}1}');
+}
+@sqlstate 54000
+expect error {}
+
+test seven-bounds-that-are-not-closed-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][1:1][1:1][1:1][1:1][1:1][x');
+}
+@sqlstate 54000
+expect error {}
+
+test an-upper-bound-below-the-lower-bound-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[5:3]={{repeat:1:{}}1}');
+}
+@sqlstate 2202E
+expect error {}
+
+test a-single-bound-below-one-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[0]={{repeat:1:{}}1}');
+}
+@sqlstate 2202E
+expect error {}
+
+test the-largest-upper-bound-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:2147483647]={{repeat:1:{}}1}');
+}
+@sqlstate 54000
+expect error {}
+
+test a-dimension-longer-than-an-array-can-be-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[-5:2147483646]={{repeat:1:{}}1}');
+}
+@sqlstate 54000
+expect error {}
+
+test a-bad-bound-after-a-good-one-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('[1:1][5:3]={{repeat:1:{}}{{repeat:1:{}}1}}');
+}
+@sqlstate 2202E
+expect error {}
+
+test a-bad-bound-is-refused-before-the-braces-are-read {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES (('[5:3]=' || chr(123))::int[]);
+}
+@sqlstate 2202E
+expect error {}
+
+test a-six-dimensional-array-concatenated-to-another {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a || a FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}},{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test array_cat-of-two-six-dimensional-arrays {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_cat(a, a) FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}},{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test an-element-appended-to-a-six-dimensional-array-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_append(a, 3) FROM t;
+}
+@sqlstate 22000
+expect error {}
+
+
+test six-dimensional-arrays-are-equal {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a = a, a < a, a @> a, 2 = ANY(a) FROM t;
+}
+expect {
+    t|f|t|t
+}
+
+test array_position-in-a-six-dimensional-array-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_position(a, 1) FROM t;
+}
+@sqlstate 0A000
+expect error {}
+
+test a-slice-of-six-dimensions {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1:1][1:1][1:1][1:1][1:1][1:2] FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-slice-of-seven-dimensions-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1:1][1:1][1:1][1:1][1:1][1:1][1:1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test seven-subscripts-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1][1][1][1][1][1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test eight-subscripts-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1][1][1][1][1][1][1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test seven-subscripts-of-an-array-of-one-dimension-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}1}');
+    SELECT a[1][1][1][1][1][1][1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test seven-subscripts-with-a-slice-and-a-plain-one-are-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1:2][1][1][1][1][1] FROM t;
+}
+@sqlstate 54000
+expect error {}
+
+test a-slice-with-a-subscript-in-front-of-six-dimensions {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a[1][1:1][1:1][1:1][1:1][1:2] FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test the-length-of-each-of-six-dimensions {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_length(a, 1), array_length(a, 6), array_length(a, 7) IS NULL FROM t;
+}
+expect {
+    1|2|t
+}
+
+test the-bounds-of-the-sixth-dimension {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT array_lower(a, 6), array_upper(a, 6), array_upper(a, 7) IS NULL FROM t;
+}
+expect {
+    1|2|t
+}
+
+test cardinality-of-a-six-dimensional-array {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT cardinality(a) FROM t;
+}
+expect {
+    2
+}
+
+test a-subquery-column-of-six-dimensions-in-a-constructor-is-refused {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT ARRAY[x] FROM (SELECT a AS x FROM t) s;
+}
+@sqlstate 54000
+expect error {}
+
+test a-subquery-column-of-six-dimensions-prints {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT x FROM (SELECT a AS x FROM t) s;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-values-column-of-six-dimensions-takes-six-subscripts {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT x[1][1][1][1][1][2] FROM (SELECT a AS x FROM t) s;
+}
+expect {
+    2
+}
+
+test a-seven-dimensional-text-in-a-key-list-of-jsonb-is-refused {
+    SELECT '{{repeat:1:{}}"a":1}'::jsonb ?| '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}a}}}}}}}';
+}
+@sqlstate 54000
+expect error {}
+
+test a-six-dimensional-array-cast-to-text-array {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a::text[] FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-six-dimensional-array-cast-to-text {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}');
+    SELECT a::text FROM t;
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test a-six-dimensional-text-cast-to-an-array {
+    SELECT '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}'::int[];
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}}}}}}
+}
+
+test seven-dimensions-in-a-text-cast-to-an-array-are-refused {
+    SELECT '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}'::int[];
+}
+@sqlstate 54000
+expect error {}
+
+test seven-dimensions-in-a-text-cast-to-a-text-array-are-refused {
+    SELECT '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}'::text[];
+}
+@sqlstate 54000
+expect error {}
+
+test seven-dimensions-in-a-text-cast-to-a-varchar-array-are-refused {
+    SELECT '{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}'::varchar(3)[];
+}
+@sqlstate 54000
+expect error {}
+
+test seven-bounds-in-a-text-cast-to-an-array-are-refused {
+    SELECT '[1:1][1:1][1:1][1:1][1:1][1:1][1:1]={{repeat:1:{}}1}'::int[];
+}
+@sqlstate 54000
+expect error {}
+
+test an-unbalanced-text-of-seven-dimensions-cast-to-an-array-is-refused {
+    SELECT (chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123) || chr(123))::int[];
+}
+@sqlstate 54000
+expect error {}
+
+test a-malformed-text-before-the-seventh-dimension-cast-to-an-array {
+    SELECT '{{repeat:1:{}}x,{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1}}}}}}}}'::int[];
+}
+@sqlstate 22P02
+expect error {}
+
+test an-upper-bound-below-the-lower-bound-in-a-cast-is-refused {
+    SELECT '[5:3]={{repeat:1:{}}1}'::int[];
+}
+@sqlstate 2202E
+expect error {}
+
+test the-largest-upper-bound-in-a-cast-is-refused {
+    SELECT '[1:2147483647]={{repeat:1:{}}1}'::int[];
+}
+@sqlstate 54000
+expect error {}
+
+test a-dimension-longer-than-an-array-can-be-in-a-cast-is-refused {
+    SELECT '[-5:2147483646]={{repeat:1:{}}1}'::text[];
+}
+@sqlstate 54000
+expect error {}
