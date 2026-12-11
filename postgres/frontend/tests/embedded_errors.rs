@@ -3250,3 +3250,71 @@ fn removal_of_tables_in_a_foreign_key_cycle_together_succeeds() {
         .unwrap();
     assert_eq!(rows[0][0], Value::from_i64(0));
 }
+
+#[test]
+fn removal_of_what_a_foreign_key_needs_reports_postgres_message_detail_and_hint() {
+    let (_io, conn) = pg_connection();
+    conn.execute("CREATE TABLE p (id INT PRIMARY KEY, code INT UNIQUE, alt INT)")
+        .unwrap();
+    conn.execute("CREATE UNIQUE INDEX p_alt_uq ON p (alt)")
+        .unwrap();
+    conn.execute("CREATE TABLE c (code INT REFERENCES p (code), alt INT REFERENCES p (alt))")
+        .unwrap();
+    conn.execute("CREATE TABLE d (code INT, CONSTRAINT zz FOREIGN KEY (code) REFERENCES p (code))")
+        .unwrap();
+
+    let e = exec_err(&conn, "ALTER TABLE p DROP COLUMN code");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop column code of table p because other objects depend on it"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some(
+            "constraint c_code_fkey on table c depends on column code of table p\n\
+             constraint zz on table d depends on column code of table p"
+        )
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+
+    let e = exec_err(&conn, "DROP INDEX p_alt_uq");
+    assert_eq!(e.sqlstate, "2BP01");
+    assert_eq!(
+        e.message,
+        "cannot drop index p_alt_uq because other objects depend on it"
+    );
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint c_alt_fkey on table c depends on index p_alt_uq")
+    );
+    assert_eq!(
+        e.hint.as_deref(),
+        Some("Use DROP ... CASCADE to drop the dependent objects too.")
+    );
+}
+
+/// A DROP INDEX prepared before a foreign key uses the index compiles again
+/// when it runs. It must refuse, because without the index each later write
+/// to the child table fails with "foreign key mismatch".
+#[test]
+fn index_drop_prepared_before_the_referencing_table_exists_is_rejected() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE p (id INT, code INT)").unwrap();
+    conn.execute("CREATE UNIQUE INDEX p_code_uq ON p (code)")
+        .unwrap();
+    conn.execute("INSERT INTO p VALUES (1, 10)").unwrap();
+    let mut stmt = conn.prepare("DROP INDEX p_code_uq").unwrap();
+    conn.execute("CREATE TABLE c (code INT REFERENCES p (code))")
+        .unwrap();
+
+    let error = stmt.run_ignore_rows().expect_err("DROP INDEX must fail");
+    assert_eq!(error.sqlstate, "2BP01", "{error:?}");
+
+    conn.execute("INSERT INTO c VALUES (10)").unwrap();
+    let e = exec_err(&conn, "INSERT INTO c VALUES (20)");
+    assert_eq!(e.sqlstate, "23503", "{e:?}");
+}

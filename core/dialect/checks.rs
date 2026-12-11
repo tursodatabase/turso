@@ -2,7 +2,7 @@
 
 use super::{CastSource, TypeRef};
 use crate::namespace::NamespaceId;
-use crate::schema::{ForeignKeyTargetProblem, Schema, TypeDef};
+use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Index, Schema, TypeDef};
 use crate::{ast, Connection, Result};
 
 /// A statement that removes a table or all of its rows at once.
@@ -132,5 +132,34 @@ pub trait DialectChecks {
         schema: &Schema,
         namespace: NamespaceId,
         table: &str,
+    ) -> Result<()>;
+
+    /// Refuses `DROP INDEX` of `index` in `namespace` when a foreign key
+    /// uses the index to find its parent rows.
+    ///
+    /// PostgreSQL refuses it with 2BP01. SQLite drops the index, and each
+    /// later statement that checks the foreign key fails with "foreign key
+    /// mismatch".
+    fn check_index_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        index: &Index,
+    ) -> Result<()>;
+
+    /// Refuses `ALTER TABLE ... DROP COLUMN` of the column at position
+    /// `column` of `table` in `namespace` when the parent key of a foreign
+    /// key includes the column.
+    ///
+    /// PostgreSQL refuses it with 2BP01. SQLite does not look at the foreign
+    /// keys that reference the table.
+    fn check_column_removal(
+        &self,
+        connection: &Connection,
+        schema: &Schema,
+        namespace: NamespaceId,
+        table: &BTreeTable,
+        column: usize,
     ) -> Result<()>;
 }

@@ -5357,20 +5357,7 @@ impl Schema {
         } else {
             let found = self
                 .get_indices(fk.parent_namespace, parent_tbl.name.as_str())
-                .find(|idx| {
-                    idx.unique
-                        && idx.where_clause.is_none()
-                        && idx.columns.len() == parent_cols.len()
-                        && idx
-                            .columns
-                            .iter()
-                            .zip(parent_cols.iter())
-                            .zip(parent_collations.iter())
-                            .all(|((ic, pc), collation)| {
-                                ident::same(self.ident_rules, &ic.name, pc)
-                                    && ic.collation == *collation
-                            })
-                })
+                .find(|idx| self.index_enforces_parent_key(idx, &parent_cols, &parent_collations))
                 .cloned();
             if require_unique && found.is_none() {
                 return Err(fk_mismatch_err(&child.name.key(), &parent_tbl.name.key()));
@@ -5391,6 +5378,28 @@ impl Schema {
             parent_uses_rowid,
             parent_unique_index,
         })
+    }
+
+    /// Whether `index` can enforce a parent key with the columns
+    /// `parent_cols` and the collations `parent_collations`: it is a UNIQUE
+    /// index without a WHERE clause on exactly those columns, in that order.
+    pub fn index_enforces_parent_key(
+        &self,
+        index: &Index,
+        parent_cols: &[String],
+        parent_collations: &[CollationSeq],
+    ) -> bool {
+        index.unique
+            && index.where_clause.is_none()
+            && index.columns.len() == parent_cols.len()
+            && index
+                .columns
+                .iter()
+                .zip(parent_cols.iter())
+                .zip(parent_collations.iter())
+                .all(|((ic, pc), collation)| {
+                    ident::same(self.ident_rules, &ic.name, pc) && ic.collation == *collation
+                })
     }
 
     /// Returns true if `table_name` is the parent or the child of any FOREIGN KEY.
