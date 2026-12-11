@@ -4018,13 +4018,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         .mark_durable(self.commit_coordinator.written_through());
                 }
                 let tx_header = *tx_unlocked.header.read();
+                let header_dirty = tx_unlocked.header_dirty.load(Ordering::Acquire);
                 let schema_did_change = self.did_commit_schema_change
-                    || self
-                        .header
-                        .read()
-                        .as_ref()
-                        .map(|header| header.schema_cookie.get())
-                        != Some(tx_header.schema_cookie.get());
+                    || (header_dirty
+                        && self
+                            .header
+                            .read()
+                            .as_ref()
+                            .map(|header| header.schema_cookie.get())
+                            != Some(tx_header.schema_cookie.get()));
                 self.did_commit_schema_change = schema_did_change;
                 if schema_did_change {
                     if self.db_id == crate::MAIN_DB_ID {
@@ -4042,11 +4044,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // older write would regress `global_header.schema_cookie`
                 // below the latest committed value. The same monotonicity
                 // applies in FinalizeCommit below.
-                let prev_hdr_ts = mvcc_store
-                    .last_global_header_ts
-                    .fetch_max(*end_ts, Ordering::AcqRel);
-                if prev_hdr_ts <= *end_ts {
-                    self.header.write().replace(tx_header);
+                if header_dirty {
+                    let prev_hdr_ts = mvcc_store
+                        .last_global_header_ts
+                        .fetch_max(*end_ts, Ordering::AcqRel);
+                    if prev_hdr_ts <= *end_ts {
+                        self.header.write().replace(tx_header);
+                    }
                 }
                 tracing::trace!("end_commit_logical_log(tx_id={})", self.tx_id);
                 self.state = CommitState::CommitEnd { end_ts: *end_ts };
@@ -7668,9 +7672,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    /// Raises `last_committed_tx_ts` to `end_ts` and publishes the transaction's
-    /// header as the global header, unless a newer commit already did.
+    /// Raises `last_committed_tx_ts` to `end_ts`. If the transaction changed its header,
+    /// publishes it as the global header, unless a newer commit already did.
     fn publish_committed_tx(&self, tx: &Transaction<A>, end_ts: u64) {
+        if !tx.header_dirty.load(Ordering::Acquire) {
+            self.last_committed_tx_ts
+                .fetch_max(end_ts, Ordering::AcqRel);
+            return;
+        }
         let tx_header = *tx.header.read();
         // Hold the header lock across the watermark update and header
         // publish so the guard decision and replacement are serialized.

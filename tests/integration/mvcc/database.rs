@@ -12286,6 +12286,37 @@ fn test_global_header_regression_would_lose_committed_user_version() {
     );
 }
 
+/// A transaction that did not change the header must not publish the header of its
+/// snapshot over a newer one.
+#[test]
+fn test_commit_of_older_snapshot_keeps_newer_user_version() {
+    let mut db = MvccTestDbNoConn::new_with_random_db();
+    let older = db.connect();
+    older
+        .execute("CREATE TABLE t(id INTEGER PRIMARY KEY)")
+        .unwrap();
+    older.execute("BEGIN CONCURRENT").unwrap();
+    older.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    let header_writer = db.connect();
+    header_writer.execute("PRAGMA user_version = 42").unwrap();
+    older.execute("COMMIT").unwrap();
+
+    let after_commit = get_rows(&header_writer, "PRAGMA user_version");
+
+    header_writer
+        .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        .unwrap();
+    drop((older, header_writer));
+    db.restart();
+    let after_restart = get_rows(&db.connect(), "PRAGMA user_version");
+
+    assert_eq!(
+        (after_commit[0][0].as_int(), after_restart[0][0].as_int()),
+        (Some(42), Some(42))
+    );
+}
+
 /// A writer paused in `FinalizeCommit` is already `Committed` but has not yet
 /// raised `last_committed_tx_ts`. An older transaction must still get Busy when
 /// it tries to take the exclusive lock, or its CREATE INDEX misses the row.
