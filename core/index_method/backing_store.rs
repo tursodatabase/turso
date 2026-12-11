@@ -363,13 +363,16 @@ impl BackingStore {
 /// it returns `Done`. It gives its I/O to the caller instead of running the
 /// I/O inside the opcode.
 pub struct BackingStoreOp {
-    ddl: Option<NestedDdl>,
+    /// The DDL is boxed, because it holds a statement inline and most ops
+    /// have no DDL. Each write to an FTS index makes an op, and the op of a
+    /// store that exists has nothing to run.
+    ddl: Option<Box<NestedDdl>>,
 }
 
 impl BackingStoreOp {
     fn new(connection: &Arc<Connection>, statements: Vec<String>) -> Self {
         Self {
-            ddl: (!statements.is_empty()).then(|| NestedDdl::new(connection, statements)),
+            ddl: (!statements.is_empty()).then(|| Box::new(NestedDdl::new(connection, statements))),
         }
     }
 
