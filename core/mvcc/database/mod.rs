@@ -1142,13 +1142,99 @@ enum SavepointKind {
     },
 }
 
+use tx_header::{SavedHeader, TxHeader};
+
+/// The fields of [`TxHeader`] are private to this module, so that code outside it can
+/// change the header only with `change` and `refresh`. These first copy the old header
+/// into the open savepoints.
+mod tx_header {
+    use super::Savepoints;
+    use crate::storage::sqlite3_ondisk::DatabaseHeader;
+    use crate::sync::atomic::{AtomicBool, Ordering};
+    use crate::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+    /// The header of a transaction.
+    #[derive(Debug)]
+    pub(super) struct TxHeader {
+        header: RwLock<DatabaseHeader>,
+        /// True when the transaction changed its header.
+        dirty: AtomicBool,
+    }
+
+    /// The header of a transaction when a savepoint began.
+    #[derive(Debug)]
+    pub(super) struct SavedHeader {
+        header: DatabaseHeader,
+        dirty: bool,
+    }
+
+    impl TxHeader {
+        pub(super) fn new(header: DatabaseHeader) -> Self {
+            Self {
+                header: RwLock::new(header),
+                dirty: AtomicBool::new(false),
+            }
+        }
+
+        pub(super) fn read(&self) -> RwLockReadGuard<'_, DatabaseHeader> {
+            self.header.read()
+        }
+
+        pub(super) fn is_dirty(&self) -> bool {
+            self.dirty.load(Ordering::Acquire)
+        }
+
+        /// Changes the header and marks it as changed.
+        pub(super) fn change<T>(
+            &self,
+            savepoints: &Savepoints,
+            change: impl FnOnce(&mut DatabaseHeader) -> T,
+        ) -> T {
+            let mut header = self.lock_for_change(savepoints);
+            let out = change(&mut header);
+            // The commit reads this flag. When it is true, the commit logs the header,
+            // also when the transaction wrote no rows.
+            self.dirty.store(true, Ordering::Release);
+            out
+        }
+
+        /// Replaces the header with a newer snapshot of the database header. The header
+        /// is not marked as changed, because the transaction did not change it.
+        pub(super) fn refresh(&self, savepoints: &Savepoints, header: DatabaseHeader) {
+            *self.lock_for_change(savepoints) = header;
+        }
+
+        /// Puts back the header that a savepoint saved. It copies nothing, because each
+        /// older savepoint that is still open already has a copy from before.
+        pub(super) fn restore(&self, saved: SavedHeader) {
+            let mut header = self.header.write();
+            *header = saved.header;
+            self.dirty.store(saved.dirty, Ordering::Release);
+        }
+
+        /// Locks the header for a change. Each open savepoint that has no copy of the
+        /// header takes one first, so that its rollback can restore the header.
+        fn lock_for_change(&self, savepoints: &Savepoints) -> RwLockWriteGuard<'_, DatabaseHeader> {
+            let header = self.header.write();
+            let dirty = self.is_dirty();
+            for savepoint in savepoints.write().open_mut().iter_mut() {
+                savepoint.saved_header.get_or_insert(SavedHeader {
+                    header: *header,
+                    dirty,
+                });
+            }
+            header
+        }
+    }
+}
+
 /// Tracks row/index version deltas created inside a single savepoint scope.
 #[derive(Debug, Default)]
 pub struct Savepoint {
     kind: SavepointKind,
     deferred_fk_violations: isize,
-    header: DatabaseHeader,
-    header_dirty: bool,
+    /// `None` while the transaction has not changed its header since this savepoint began.
+    saved_header: Option<SavedHeader>,
     /// Versions CREATED during this savepoint (insert operations).
     /// On rollback: these versions are removed from their chains.
     created_table_versions: Vec<(RowID, u64)>,
@@ -1190,8 +1276,6 @@ impl Savepoint {
         name: String,
         starts_transaction: bool,
         deferred_fk_violations: isize,
-        header: DatabaseHeader,
-        header_dirty: bool,
         write_set_len_at_begin: usize,
     ) -> Self {
         Self {
@@ -1200,8 +1284,6 @@ impl Savepoint {
                 starts_transaction,
             },
             deferred_fk_violations,
-            header,
-            header_dirty,
             write_set_len_at_begin,
             ..Default::default()
         }
@@ -1356,9 +1438,7 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// The transaction write set. Only writer is the [Transaction]'s own connection.
     write_set: Mutex<WriteSet<A>>,
     /// The transaction header.
-    header: RwLock<DatabaseHeader>,
-    /// True when the transaction mutated its local database header snapshot.
-    header_dirty: AtomicBool,
+    header: TxHeader,
     /// Stack of savepoints for statement-level rollback.
     /// Each savepoint tracks versions created/deleted during that statement.
     savepoint_stack: Savepoints,
@@ -1462,8 +1542,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             read_mark,
             portable_logical_changes,
             write_set: Mutex::new(WriteSet::new()),
-            header: RwLock::new(header),
-            header_dirty: AtomicBool::new(false),
+            header: TxHeader::new(header),
             savepoint_stack: Savepoints::default(),
             pager_commit_lock_held: AtomicBool::new(false),
             log_appended: AtomicBool::new(false),
@@ -1490,8 +1569,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Begin a new savepoint for statement-level tracking.
     fn begin_savepoint(&self) {
-        let header = *self.header.read();
-        let header_dirty = self.header_dirty.load(Ordering::Acquire);
         let write_set_len_at_begin = self.write_set.lock().len();
         let mut savepoints = self.savepoint_stack.write();
         tracing::debug!(
@@ -1506,8 +1583,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
             .unwrap_or_default();
         drop(savepoints);
         let savepoint = Savepoint {
-            header,
-            header_dirty,
             write_set_len_at_begin,
             ..spare
         };
@@ -1530,15 +1605,11 @@ impl<A: RowVersionAllocator> Transaction<A> {
             depth,
             name
         );
-        let header = *self.header.read();
-        let header_dirty = self.header_dirty.load(Ordering::Acquire);
         let write_set_len = self.write_set.lock().len();
         let savepoint = Savepoint::named(
             name,
             starts_transaction,
             deferred_fk_violations,
-            header,
-            header_dirty,
             write_set_len,
         );
         self.savepoint_stack.push(savepoint);
@@ -1649,8 +1720,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
             }
         );
         let deferred_fk_violations = savepoints.open()[target_idx].deferred_fk_violations;
-        let header = savepoints.open()[target_idx].header;
-        let header_dirty = savepoints.open()[target_idx].header_dirty;
         // The rollback of the drained savepoints shortens the write set to this
         // length after this function returns.
         let write_set_len_at_begin = savepoints.open()[target_idx].write_set_len_at_begin;
@@ -1660,8 +1729,6 @@ impl<A: RowVersionAllocator> Transaction<A> {
             target_name,
             starts_transaction,
             deferred_fk_violations,
-            header,
-            header_dirty,
             write_set_len_at_begin,
         );
         drop(savepoints);
@@ -1981,7 +2048,7 @@ pub struct BuildLogRecordCtx {
     /// data-row pass. Schema rows are emitted first so log replay sees
     /// CREATE TABLE before related INSERTs.
     pub schema_process: bool,
-    /// Snapshot of `tx.header` taken when `header_dirty` was observed
+    /// Snapshot of `tx.header` taken when `tx.header.is_dirty()` was observed
     /// at the start of BuildLogRecord. Appended as an `OP_UPDATE_HEADER`
     /// op after both row-version passes complete (preserves on-disk
     /// order: ops first, header last).
@@ -2481,7 +2548,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             .get(&self.tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
         let tx = tx.value();
-        let pending_header = if tx.header_dirty.load(Ordering::Acquire) {
+        let pending_header = if tx.header.is_dirty() {
             Some(*tx.header.read())
         } else {
             None
@@ -3588,7 +3655,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // ts to generate when the previous one is used / discarded
 
                 let write_set_is_empty = tx.write_set.lock().is_empty();
-                let header_write = tx.header_dirty.load(Ordering::Acquire);
+                let header_write = tx.header.is_dirty();
                 // Read only is not only exclusive to empty write set, we could be writing the
                 // database header here.
                 let read_only = write_set_is_empty && !header_write;
@@ -3637,7 +3704,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         h.unwrap().schema_cookie.get()
                     };
 
-                    let header_dirty = tx.header_dirty.load(Ordering::Acquire);
+                    let header_dirty = tx.header.is_dirty();
                     turso_assert!(!header_dirty || mvcc_store.is_exclusive_tx(&tx.tx_id), "header_dirty=true implies that tx is exclusive");
                     if our_cookie != global_cookie && !header_dirty {
                         tracing::debug!("cookie mismatch in CommitState::Initial tx({our_cookie}) != global(!{global_cookie})");
@@ -3841,7 +3908,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // going through CommitEnd. CommitEnd updates last_committed_tx_ts
                 // which would make a read-only transaction look like a write,
                 // causing spurious Busy errors from acquire_exclusive_tx.
-                if tx.write_set.lock().is_empty() && !tx.header_dirty.load(Ordering::Acquire) {
+                if tx.write_set.lock().is_empty() && !tx.header.is_dirty() {
                     turso_assert!(
                         tx.commit_dep_set.lock().is_empty(),
                         "MVCC read-only transaction should not have other transactions depending on it"
@@ -3862,7 +3929,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // snapshot the dirty header for the tail of the payload.
                 // Live row versions stay on TxID references until CommitEnd
                 // so rollback of an abandoned commit can still match them.
-                let pending_header = if tx.header_dirty.load(Ordering::Acquire) {
+                let pending_header = if tx.header.is_dirty() {
                     Some(*tx.header.read())
                 } else {
                     None
@@ -6989,7 +7056,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             tx.value()
                 .pager_commit_lock_held
                 .store(true, Ordering::Release);
-            *tx.value().header.write() = header;
+            tx.value()
+                .header
+                .refresh(&tx.value().savepoint_stack, header);
             tracing::trace!(
                 "begin_exclusive_tx(tx_id={}, begin_ts={}) - upgraded existing transaction",
                 tx_id,
@@ -7432,14 +7501,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .txs
                 .get(tx_id)
                 .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
-            let header = tx.value();
-            let mut header = header.header.write();
-            tracing::debug!("with_header_mut read: header={:?}", header);
-            let out = f(&mut header);
-            // Commit path consults this flag to decide whether a header-only logical-log record
-            // is required even when write_set stays empty.
-            tx.value().header_dirty.store(true, Ordering::Release);
-            Ok(out)
+            let tx = tx.value();
+            Ok(tx.header.change(&tx.savepoint_stack, |header| {
+                tracing::debug!("with_header_mut read: header={:?}", header);
+                f(header)
+            }))
         } else {
             let mut header = self.global_header.write();
             let header = header.as_mut().ok_or_else(|| {
@@ -7910,8 +7976,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn rollback_savepoint_changes(&self, tx_id: TxID, savepoint: Savepoint) {
         let Savepoint {
-            header,
-            header_dirty,
+            saved_header,
             created_table_versions,
             created_index_versions,
             deleted_table_versions,
@@ -8029,8 +8094,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
         let tx = tx.value();
         Self::remove_rolled_back_chains_from_write_set(tx, write_set_len_at_begin);
-        *tx.header.write() = header;
-        tx.header_dirty.store(header_dirty, Ordering::Release);
+        if let Some(saved_header) = saved_header {
+            tx.header.restore(saved_header);
+        }
     }
 
     // Rollback can make an old integer rowid visible again without going through INSERT.
@@ -8094,7 +8160,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         };
         let tx = entry.value();
         matches!(tx.state.load(), TransactionState::Preparing(_))
-            && tx.header_dirty.load(Ordering::Acquire)
+            && tx.header.is_dirty()
             && tx.header.read().schema_cookie.get() != global_schema_cookie
     }
 
