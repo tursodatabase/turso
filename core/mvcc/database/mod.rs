@@ -880,6 +880,18 @@ impl LogRecord {
         empty
     }
 
+    /// Whether the log header must have the version that allows portable changes.
+    pub(crate) fn needs_portable_header(&self) -> bool {
+        #[cfg(feature = "conn_raw_api")]
+        {
+            self.portable_changes_enabled || !self.portable_changes.is_empty()
+        }
+        #[cfg(not(feature = "conn_raw_api"))]
+        {
+            false
+        }
+    }
+
     /// Test-only constructor that eagerly serializes a list of row versions
     /// and an optional `DatabaseHeader` into the payload buffer using the
     /// production wire format. Production code uses
