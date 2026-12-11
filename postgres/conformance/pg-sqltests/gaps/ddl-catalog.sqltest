@@ -1511,3 +1511,17 @@ test a-built-in-type-is-not-a-type-of-public {
 expect error {
     type "public.int4" does not exist
 }
+
+# A sequence keeps no declared type, so pg_sequences and pg_dump show bigint
+# with the bounds of the type.
+@compat-gap "syntax:create-sequence"
+test sequence-declared-type-in-pg-sequences {
+    CREATE SEQUENCE gap_typed_seq AS integer;
+    SELECT data_type, max_value FROM pg_sequences WHERE sequencename = 'gap_typed_seq';
+}
+expect {
+    integer|2147483647
+}
+expect @tursopg {
+    bigint|2147483647
+}
