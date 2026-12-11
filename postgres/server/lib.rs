@@ -404,38 +404,6 @@ where
     send_execution_response(client, Tag::new("COPY").with_rows(row_count)).await
 }
 
-impl TursoPgHandler {
-    /// Answers Describe of a statement. pgwire sends NoData only for a
-    /// statement without parameters, but PostgreSQL sends NoData for any
-    /// statement that returns no rows, such as `INSERT ... VALUES ($1)`.
-    async fn describe_statement<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
-    where
-        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
-        C::PortalStore: PortalStore<Statement = String>,
-        C::Error: Debug,
-        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
-    {
-        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
-        let Some(statement) = client.portal_store().get_statement(name) else {
-            return Err(PgWireError::StatementNotFound(name.to_owned()));
-        };
-        let response = self.do_describe_statement(client, &statement).await?;
-        if !response.fields.is_empty() {
-            return send_describe_response(client, &response).await;
-        }
-        let oids = response.parameters.iter().map(Type::oid).collect();
-        client
-            .send(PgWireBackendMessage::ParameterDescription(
-                ParameterDescription::new(oids),
-            ))
-            .await?;
-        client
-            .send(PgWireBackendMessage::NoData(NoData::new()))
-            .await?;
-        Ok(())
-    }
-}
-
 #[async_trait]
 impl ExtendedQueryHandler for TursoPgHandler {
     type Statement = String;
@@ -598,6 +566,39 @@ impl ExtendedQueryHandler for TursoPgHandler {
 
         let fields = describe_fields(&stmt, &portal.result_column_format)?;
         Ok(DescribePortalResponse::new(fields))
+    }
+}
+
+impl TursoPgHandler {
+    /// Answers Describe of a statement. pgwire 0.36's own answer sends NoData
+    /// only for a statement without parameters, but PostgreSQL sends NoData
+    /// for any statement that returns no rows, such as
+    /// `INSERT ... VALUES ($1)`. This can go once pgwire does the same.
+    async fn describe_statement<C>(&self, client: &mut C, message: Describe) -> PgWireResult<()>
+    where
+        C: ClientInfo + ClientPortalStore + Sink<PgWireBackendMessage> + Unpin + Send + Sync,
+        C::PortalStore: PortalStore<Statement = String>,
+        C::Error: Debug,
+        PgWireError: From<<C as Sink<PgWireBackendMessage>>::Error>,
+    {
+        let name = message.name.as_deref().unwrap_or(DEFAULT_NAME);
+        let Some(statement) = client.portal_store().get_statement(name) else {
+            return Err(PgWireError::StatementNotFound(name.to_owned()));
+        };
+        let response = self.do_describe_statement(client, &statement).await?;
+        if !response.fields.is_empty() {
+            return send_describe_response(client, &response).await;
+        }
+        let oids = response.parameters.iter().map(Type::oid).collect();
+        client
+            .send(PgWireBackendMessage::ParameterDescription(
+                ParameterDescription::new(oids),
+            ))
+            .await?;
+        client
+            .send(PgWireBackendMessage::NoData(NoData::new()))
+            .await?;
+        Ok(())
     }
 }
 
@@ -1082,13 +1083,6 @@ fn bind_portal_parameters(
     Ok(())
 }
 
-/// The number of values that a Bind must supply, and that Describe lists:
-/// the declared types or the highest `$N`, whichever is more, as PostgreSQL
-/// counts them.
-fn required_parameter_count(declared_types: usize, query_parameters: usize) -> usize {
-    declared_types.max(query_parameters)
-}
-
 /// The most parameters that a ParameterDescription can list. pgwire refuses
 /// to encode a message of more than 30000 bytes, which is 7498 oids after the
 /// 4-byte length and 2-byte count, and then closes the connection.
@@ -1132,6 +1126,13 @@ fn check_parameter_count(portal: &Portal<String>, query_parameters: usize) -> Pg
             "bind message supplies {supplied} parameters, but prepared statement \"{name}\" requires {required}"
         ),
     ))
+}
+
+/// The number of values that a Bind must supply, and that Describe lists:
+/// the declared types or the highest `$N`, whichever is more, as PostgreSQL
+/// counts them.
+fn required_parameter_count(declared_types: usize, query_parameters: usize) -> usize {
+    declared_types.max(query_parameters)
 }
 
 /// FIXME(pg-catalog): This refuses a binary parameter of unknown type because Turso cannot work out its type from the query. A typed expression tree replaces this refusal.
@@ -2181,7 +2182,8 @@ mod tests {
         assert_row_count(&mut client, "q", "1");
     }
 
-    /// PostgreSQL 16 refuses each of these with 08P01 and the same message.
+    /// PostgreSQL refuses each of these with 08P01 and the same message, at
+    /// Bind. tursopg still sends BindComplete and refuses at Execute (#11942).
     #[test]
     fn a_bind_with_the_wrong_number_of_values_is_refused() {
         let (mut client, _conn) = copy_test_client();
@@ -2254,8 +2256,9 @@ mod tests {
         assert_row_count(&mut client, "b", "0");
     }
 
-    /// WITH NO DATA keeps the LIMIT, OFFSET and FETCH FIRST of the query, so
-    /// a $N there is a parameter of the statement, as in PostgreSQL.
+    /// A $N in the LIMIT, OFFSET or FETCH FIRST of the query of WITH NO DATA
+    /// is a parameter of the statement, as in PostgreSQL, though that LIMIT
+    /// never runs.
     #[test]
     fn create_table_as_with_no_data_counts_the_parameters_of_its_limit() {
         let (mut client, _conn) = copy_test_client();
