@@ -344,9 +344,13 @@ impl Completion {
     where
         F: Fn(Result<i32, CompletionError>) + Send + Sync + 'static,
     {
-        Self::new(CompletionType::Write(WriteCompletion::new(Box::new(
-            complete,
-        ))))
+        Self::new_write_boxed(Box::new(complete))
+    }
+
+    /// [Self::new_write] for a callback that is boxed already. `new_write`
+    /// boxes its callback, so a boxed callback would need a second allocation.
+    pub fn new_write_boxed(complete: Box<WriteComplete>) -> Self {
+        Self::new(CompletionType::Write(WriteCompletion::new(complete)))
     }
 
     pub fn new_read<F>(buf: Arc<Buffer>, complete: F) -> Self
@@ -356,10 +360,13 @@ impl Completion {
             + Sync
             + 'static,
     {
-        Self::new(CompletionType::Read(ReadCompletion::new(
-            buf,
-            Box::new(complete),
-        )))
+        Self::new_read_boxed(buf, Box::new(complete))
+    }
+
+    /// [Self::new_read] for a callback that is boxed already. `new_read` boxes
+    /// its callback, so a boxed callback would need a second allocation.
+    pub fn new_read_boxed(buf: Arc<Buffer>, complete: Box<ReadComplete>) -> Self {
+        Self::new(CompletionType::Read(ReadCompletion::new(buf, complete)))
     }
     pub fn new_sync<F>(complete: F) -> Self
     where

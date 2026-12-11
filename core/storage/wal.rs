@@ -4019,7 +4019,7 @@ impl Wal for WalFile {
             None
         });
 
-        let c = Completion::new_read(raw_buf, complete);
+        let c = Completion::new_read_boxed(raw_buf, complete);
         start_in_group(group, c, |c| self.coordination.wal_file()?.pread(offset, c))
     }
 

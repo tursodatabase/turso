@@ -2685,7 +2685,8 @@ impl Database {
                         })
                 },
             );
-            let completion = file.pread(offset, Completion::new_read(buffer.clone(), complete))?;
+            let completion =
+                file.pread(offset, Completion::new_read_boxed(buffer.clone(), complete))?;
             self.io.wait_for_completion(completion)?;
         }
         Ok(())

@@ -2292,7 +2292,7 @@ impl Pager {
                     .fetch_add(page_size as u64 + 4, Ordering::SeqCst);
             })
         };
-        let c = Completion::new_write(write_complete);
+        let c = Completion::new_write_boxed(write_complete);
 
         let subjournal = self.subjournal.read();
         let subjournal = subjournal.as_ref().unwrap();
