@@ -648,6 +648,38 @@ pub(super) fn emit_table_read_start(
                         .map_or(loop_end, |meta| meta.next_val_label);
                     let in_values_cursor_id =
                         in_values.as_ref().map(|meta| meta.ephemeral_cursor_id);
+                    // A seek on an IN key that misses stops on the first row
+                    // after the key. The IN values before the value in that
+                    // row cannot match, so the loop skips them. This is
+                    // possible only when the IN column is the last column of
+                    // the key, and when the loop reads the values in the
+                    // order of the scan. The values must be a literal list,
+                    // because the values of a subquery are not encoded and
+                    // sorted as the index sorts them.
+                    let in_values_skip = match (seek_def.in_key_component(), in_values.as_ref()) {
+                        (Some((key_pos, InSeekSource::LiteralList { .. })), Some(meta))
+                            if index.as_ref().is_some_and(|index| {
+                                index.columns[key_pos].order == SortOrder::Asc
+                            }) && seek_def.iter_dir == IterationDirection::Forwards
+                                && key_pos + 1 == seek_def.prefix.len()
+                                && matches!(
+                                    seek_def.start.last_component,
+                                    SeekKeyComponent::None
+                                )
+                                && matches!(
+                                    seek_def.end.last_component,
+                                    SeekKeyComponent::None
+                                ) =>
+                        {
+                            Some(InValuesSkip {
+                                cursor_id: meta.ephemeral_cursor_id,
+                                key_pos,
+                                next_value: meta.outer_loop_start,
+                                values_end: loop_end,
+                            })
+                        }
+                        _ => None,
+                    };
                     t_ctx.meta_in_seeks[joined_table_index] = in_values;
 
                     let max_registers = seek_def
@@ -666,6 +698,9 @@ pub(super) fn emit_table_read_start(
                     );
                     if let Some(cursor_id) = in_values_cursor_id {
                         seek_emitter = seek_emitter.with_in_values(cursor_id);
+                    }
+                    if let Some(skip) = in_values_skip {
+                        seek_emitter = seek_emitter.with_in_values_skip(skip);
                     }
                     seek_emitter.emit(loop_start, bloom_filter)?;
 
