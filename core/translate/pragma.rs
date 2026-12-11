@@ -29,7 +29,7 @@ use crate::util::{
     PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
 };
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts};
-use crate::vdbe::insn::{Cookie, Insn};
+use crate::vdbe::insn::{Cookie, Insn, TxIsolationAction};
 use crate::{
     bail_parse_error, CaptureDataChangesInfo, LimboError, Numeric, Result, Value,
     CDC_VERSION_CURRENT,
@@ -784,6 +784,22 @@ fn update_pragma(
                 crate::io::FileSyncType::Fsync
             };
             connection.set_sync_type(sync_type);
+            Ok(TransactionMode::None)
+        }
+        PragmaName::DefaultTransactionIsolation | PragmaName::TransactionIsolation => {
+            let level = match &value {
+                Expr::Name(name) => crate::IsolationLevel::parse(name.as_str().as_bytes()),
+                _ => None,
+            };
+            let Some(level) = level else {
+                bail_parse_error!("{pragma} must be 'snapshot' or 'serializable'");
+            };
+            // transaction_isolation depends on the transaction state when the statement runs,
+            // which can differ from the state when it was prepared.
+            program.emit_insn(Insn::TxIsolation {
+                default: matches!(pragma, PragmaName::DefaultTransactionIsolation),
+                action: TxIsolationAction::Set(level),
+            });
             Ok(TransactionMode::None)
         }
         PragmaName::ListTypes => bail_parse_error!("list_types cannot be set"),
@@ -1883,6 +1899,15 @@ fn query_pragma(
             let temp_store = connection.get_temp_store();
             let register = program.alloc_register();
             program.emit_int(temp_store as i64, register);
+            program.emit_result_row(register, 1);
+            program.add_pragma_result_column(pragma.to_string());
+            Ok(TransactionMode::None)
+        }
+        PragmaName::DefaultTransactionIsolation | PragmaName::TransactionIsolation => {
+            program.emit_insn(Insn::TxIsolation {
+                default: matches!(pragma, PragmaName::DefaultTransactionIsolation),
+                action: TxIsolationAction::Read { dest: register },
+            });
             program.emit_result_row(register, 1);
             program.add_pragma_result_column(pragma.to_string());
             Ok(TransactionMode::None)

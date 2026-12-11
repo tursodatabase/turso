@@ -188,6 +188,8 @@ When COMMIT is issued, Turso checks whether any other transaction has modified t
 
 This provides **snapshot isolation**: each transaction sees a consistent view of the database as of its first statement, without blocking other writers.
 
+To choose the isolation level, see [`default_transaction_isolation` and `transaction_isolation`](/docs/sql-reference/pragmas#default_transaction_isolation).
+
 Snapshot isolation does not stop write skew: two transactions that each read a row that the other one changes, and write different rows, can both commit. Foreign key checks only read, so this applies to them when `PRAGMA foreign_keys = ON`:
 
 - Transaction A deletes a parent row, or changes its key.
