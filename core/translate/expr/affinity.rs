@@ -120,11 +120,13 @@ pub(crate) fn get_expr_affinity(expr: &ast::Expr, metadata: &impl ExprProperties
         | ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::TypedCall { .. }
+        | ast::Expr::Coalesce { .. }
         | ast::Expr::Id(_)
         | ast::Expr::InList { .. }
         | ast::Expr::InSelect { .. }
         | ast::Expr::InTable { .. }
         | ast::Expr::IsNull(_)
+        | ast::Expr::BooleanTest { .. }
         | ast::Expr::Like { .. }
         | ast::Expr::Name(_)
         | ast::Expr::NotNull(_)
@@ -171,6 +173,7 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         ast::Expr::FunctionCall { .. }
         | ast::Expr::FunctionCallStar { .. }
         | ast::Expr::TypedCall { .. }
+        | ast::Expr::Coalesce { .. }
         | ast::Expr::AggregateOfEnclosingQuery { .. }
         | ast::Expr::MergedColumn(_)
         | ast::Expr::Parameter(_) => StorageClassMask::all(),
@@ -216,6 +219,7 @@ pub(crate) fn expr_data_type(expr: &ast::Expr, metadata: &impl ExprProperties) -
         | ast::Expr::InSelect { .. }
         | ast::Expr::InTable { .. }
         | ast::Expr::IsNull(_)
+        | ast::Expr::BooleanTest { .. }
         | ast::Expr::Like { .. }
         | ast::Expr::Name(_)
         | ast::Expr::NotNull(_)

@@ -192,6 +192,9 @@ fn translate_expr_by_kind(
     resolver: &Resolver,
 ) -> Result<usize> {
     match expr {
+        ast::Expr::IsNull(_) | ast::Expr::NotNull(_) | ast::Expr::BooleanTest { .. } => {
+            translate_test_expr(program, referenced_tables, expr, target_register, resolver)
+        }
         ast::Expr::SubqueryResult { .. } => translate_subquery_result_expr(
             program,
             referenced_tables,
@@ -259,9 +262,6 @@ fn translate_expr_by_kind(
         ast::Expr::InTable { .. } => {
             crate::bail_parse_error!("Table expression is not supported in this position")
         }
-        ast::Expr::IsNull(_) => {
-            translate_is_null_expr(program, referenced_tables, expr, target_register, resolver)
-        }
         ast::Expr::Like { .. } => {
             translate_like_expr(program, referenced_tables, expr, target_register, resolver)
         }
@@ -290,11 +290,16 @@ fn translate_expr_by_kind(
             target_register,
             resolver,
         ),
+        ast::Expr::Coalesce { args, ty } => translate_coalesce(
+            program,
+            referenced_tables,
+            args,
+            ty.is_some(),
+            target_register,
+            resolver,
+        ),
         ast::Expr::Name(_) => {
             crate::bail_parse_error!("ast::Expr::Name is not supported in this position")
-        }
-        ast::Expr::NotNull(_) => {
-            translate_not_null_expr(program, referenced_tables, expr, target_register, resolver)
         }
         ast::Expr::Parenthesized(_) => translate_parenthesized_expr(
             program,
@@ -664,22 +669,6 @@ fn translate_binary_expr(
     let ast::Expr::Binary(e1, op, e2) = expr else {
         unreachable!("translate_binary_expr expects Expr::Binary");
     };
-    // Handle IS TRUE/IS FALSE/IS NOT TRUE/IS NOT FALSE specially.
-    // These use truth semantics (only non-zero numbers are truthy) rather than equality.
-    if matches!(op, ast::Operator::Is | ast::Operator::IsNot) {
-        if let Some(is_true_literal) = truth_test_rhs(e2) {
-            return translate_truth_test_expr(
-                program,
-                referenced_tables,
-                e1,
-                *op == ast::Operator::IsNot,
-                is_true_literal,
-                target_register,
-                resolver,
-            );
-        }
-    }
-
     if let Some(result_reg) = emit_custom_type_operator(program, referenced_tables, expr, resolver)?
     {
         if result_reg != target_register {
@@ -702,29 +691,6 @@ fn translate_binary_expr(
         resolver,
         BinaryEmitMode::Value,
     )?;
-    Ok(target_register)
-}
-
-#[inline(never)]
-fn translate_truth_test_expr(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    operand: &ast::Expr,
-    is_not: bool,
-    is_true_literal: bool,
-    target_register: usize,
-    resolver: &Resolver,
-) -> Result<usize> {
-    let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, operand, reg, resolver)?;
-    // For NULL: IS variants return 0, IS NOT variants return 1
-    // For non-NULL: IS TRUE/IS NOT FALSE return truthy, IS FALSE/IS NOT TRUE return !truthy
-    program.emit_insn(Insn::IsTrue {
-        reg,
-        dest: target_register,
-        null_value: is_not,
-        invert: is_not == is_true_literal,
-    });
     Ok(target_register)
 }
 
@@ -1503,34 +1469,14 @@ fn translate_function_call_expr(
                 }
                 ScalarFunc::Coalesce => {
                     let args = expect_arguments_min!(args, 2, srf);
-
-                    // coalesce function is implemented as a series of not null checks
-                    // whenever a not null check succeeds, we jump to the end of the series
-                    let label_coalesce_end = program.allocate_label();
-                    let values_type = untyped_values_type(
-                        args.iter().map(|arg| arg.as_ref()),
+                    translate_coalesce(
+                        program,
                         referenced_tables,
+                        args,
+                        false,
+                        target_register,
                         resolver,
-                    )?;
-                    for (index, arg) in args.iter().enumerate() {
-                        let reg = translate_returned_value(
-                            program,
-                            referenced_tables,
-                            arg,
-                            values_type.as_ref(),
-                            target_register,
-                            resolver,
-                        )?;
-                        if index < args.len() - 1 {
-                            program.emit_insn(Insn::NotNull {
-                                reg,
-                                target_pc: label_coalesce_end,
-                            });
-                        }
-                    }
-                    program.preassign_label_to_next_insn(label_coalesce_end);
-
-                    Ok(target_register)
+                    )
                 }
                 ScalarFunc::LastInsertRowid => {
                     let regs = program.alloc_register();
@@ -2960,33 +2906,75 @@ fn translate_in_list_expr(
     Ok(result_reg)
 }
 
+/// A null test (`x IS [NOT] NULL`, `x IS [NOT] UNKNOWN`) or a truth test
+/// (`x IS [NOT] TRUE`, `x IS [NOT] FALSE`).
 #[inline(never)]
-fn translate_is_null_expr(
+fn translate_test_expr(
     program: &mut ProgramBuilder,
     referenced_tables: Option<&TableReferences>,
     expr: &ast::Expr,
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    let ast::Expr::IsNull(expr) = expr else {
-        unreachable!("translate_is_null_expr expects Expr::IsNull");
+    let Some((operand, is_null)) = null_test(expr) else {
+        let (operand, not, is_true_literal) =
+            truth_test(expr).expect("a test that is not a null test is a truth test");
+        return translate_truth_test_expr(
+            program,
+            referenced_tables,
+            operand,
+            not,
+            is_true_literal,
+            target_register,
+            resolver,
+        );
     };
     let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, expr, reg, resolver)?;
+    translate_expr(program, referenced_tables, operand, reg, resolver)?;
     program.emit_insn(Insn::Integer {
         value: 1,
         dest: target_register,
     });
     let label = program.allocate_label();
-    program.emit_insn(Insn::IsNull {
-        reg,
-        target_pc: label,
+    program.emit_insn(if is_null {
+        Insn::IsNull {
+            reg,
+            target_pc: label,
+        }
+    } else {
+        Insn::NotNull {
+            reg,
+            target_pc: label,
+        }
     });
     program.emit_insn(Insn::Integer {
         value: 0,
         dest: target_register,
     });
     program.preassign_label_to_next_insn(label);
+    Ok(target_register)
+}
+
+#[inline(never)]
+fn translate_truth_test_expr(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    operand: &ast::Expr,
+    is_not: bool,
+    is_true_literal: bool,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let reg = program.alloc_register();
+    translate_expr(program, referenced_tables, operand, reg, resolver)?;
+    // For NULL: IS variants return 0, IS NOT variants return 1
+    // For non-NULL: IS TRUE/IS NOT FALSE return truthy, IS FALSE/IS NOT TRUE return !truthy
+    program.emit_insn(Insn::IsTrue {
+        reg,
+        dest: target_register,
+        null_value: is_not,
+        invert: is_not == is_true_literal,
+    });
     Ok(target_register)
 }
 
@@ -3013,36 +3001,6 @@ fn translate_like_expr(
             dest: target_register,
         });
     }
-    Ok(target_register)
-}
-
-#[inline(never)]
-fn translate_not_null_expr(
-    program: &mut ProgramBuilder,
-    referenced_tables: Option<&TableReferences>,
-    expr: &ast::Expr,
-    target_register: usize,
-    resolver: &Resolver,
-) -> Result<usize> {
-    let ast::Expr::NotNull(expr) = expr else {
-        unreachable!("translate_not_null_expr expects Expr::NotNull");
-    };
-    let reg = program.alloc_register();
-    translate_expr(program, referenced_tables, expr, reg, resolver)?;
-    program.emit_insn(Insn::Integer {
-        value: 1,
-        dest: target_register,
-    });
-    let label = program.allocate_label();
-    program.emit_insn(Insn::NotNull {
-        reg,
-        target_pc: label,
-    });
-    program.emit_insn(Insn::Integer {
-        value: 0,
-        dest: target_register,
-    });
-    program.preassign_label_to_next_insn(label);
     Ok(target_register)
 }
 
@@ -3460,18 +3418,8 @@ fn translate_typed_call(
     target_register: usize,
     resolver: &Resolver,
 ) -> Result<usize> {
-    // The typer types all nodes of an expression or none. An untyped argument
-    // means a rewrite broke that. A register holds a value that a statement
-    // assigns to a column. Its type is the dialect type of the expression that
-    // computed the value (dialect_assignment_cast).
     turso_assert!(
-        args.iter().all(|arg| matches!(
-            arg.as_ref(),
-            ast::Expr::TypedConst { .. }
-                | ast::Expr::TypedCall { .. }
-                | ast::Expr::Column { .. }
-                | ast::Expr::Register { .. }
-        )),
+        all_typed(args, referenced_tables, resolver)?,
         "a typed call has an untyped argument"
     );
     let func = resolver.resolve_function_id(function, args.len())?;
@@ -3492,4 +3440,81 @@ fn translate_typed_call(
     let arg_registers: Vec<usize> = (start..start + args.len()).collect();
     emit_function_call(program, func_ctx, &arg_registers, target_register)?;
     Ok(target_register)
+}
+
+/// Translates COALESCE: each argument in turn goes to `target_register`
+/// until one is not NULL. `typed` says that the dialect typed the COALESCE
+/// and converted each argument to its type. Otherwise the values are
+/// converted to one custom type here ([untyped_values_type]).
+fn translate_coalesce(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    args: &[Box<ast::Expr>],
+    typed: bool,
+    target_register: usize,
+    resolver: &Resolver,
+) -> Result<usize> {
+    let values_type = if typed {
+        turso_assert!(
+            all_typed(args, referenced_tables, resolver)?,
+            "a typed COALESCE has an untyped argument"
+        );
+        None
+    } else {
+        untyped_values_type(
+            args.iter().map(|arg| arg.as_ref()),
+            referenced_tables,
+            resolver,
+        )?
+    };
+    let label_end = program.allocate_label();
+    for (index, arg) in args.iter().enumerate() {
+        let reg = translate_returned_value(
+            program,
+            referenced_tables,
+            arg,
+            values_type.as_ref(),
+            target_register,
+            resolver,
+        )?;
+        if index < args.len() - 1 {
+            program.emit_insn(Insn::NotNull {
+                reg,
+                target_pc: label_end,
+            });
+        }
+    }
+    program.preassign_label_to_next_insn(label_end);
+    Ok(target_register)
+}
+
+/// Whether each node in `args`, the arguments of a typed node, has a dialect
+/// type. The typer types all nodes of an expression or none, so a node
+/// without a type means a rewrite broke that. The typer keeps some nodes of
+/// the engine, such as IS NULL and AND, and their type comes from their
+/// kind, so their arguments are checked too. A typed call or COALESCE checks
+/// its own arguments when it is translated. A register holds a value that a
+/// statement assigns to a column. Its type is the dialect type of the
+/// expression that computed the value (dialect_assignment_cast).
+fn all_typed(
+    args: &[Box<ast::Expr>],
+    referenced_tables: Option<&TableReferences>,
+    resolver: &Resolver,
+) -> Result<bool> {
+    let mut typed = true;
+    for arg in args {
+        walk_expr(arg, &mut |node: &ast::Expr| -> Result<WalkControl> {
+            Ok(match node {
+                ast::Expr::Column { .. }
+                | ast::Expr::Register { .. }
+                | ast::Expr::TypedCall { .. }
+                | ast::Expr::Coalesce { ty: Some(_), .. } => WalkControl::SkipChildren,
+                other => {
+                    typed &= expr_dialect_type(other, referenced_tables, resolver).is_some();
+                    WalkControl::Continue
+                }
+            })
+        })?;
+    }
+    Ok(typed)
 }

@@ -484,6 +484,14 @@ impl DialectTyping for DialectThatCannotParse {
         Ok(())
     }
 
+    fn expr_type(
+        &self,
+        _expr: &crate::ast::Expr,
+        _context: &dyn crate::ast::TypingContext,
+    ) -> Option<crate::ast::DialectType> {
+        None
+    }
+
     fn function(&self, _function: crate::ast::FunctionId) -> crate::dialect::FunctionInfo {
         unreachable!("DialectThatCannotParse writes no typed calls")
     }

@@ -115,7 +115,8 @@ macro_rules! define_walk_expr {
                                     stack.push(WalkItem::Expr(arg));
                                 }
                             }
-                            ast::Expr::TypedCall { args, .. } => {
+                            ast::Expr::TypedCall { args, .. }
+                            | ast::Expr::Coalesce { args, .. } => {
                                 for arg in args.$iter().rev() {
                                     stack.push(WalkItem::Expr(arg));
                                 }
@@ -149,7 +150,9 @@ macro_rules! define_walk_expr {
                                 }
                                 stack.push(WalkItem::Expr(lhs));
                             }
-                            ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) => {
+                            ast::Expr::IsNull(expr)
+                            | ast::Expr::NotNull(expr)
+                            | ast::Expr::BooleanTest { expr, .. } => {
                                 stack.push(WalkItem::Expr(expr));
                             }
                             ast::Expr::Like {
@@ -331,7 +334,7 @@ pub(crate) fn for_each_child_mut(
                 over_clause(over, visit)?;
             }
         }
-        ast::Expr::TypedCall { args, .. } => {
+        ast::Expr::TypedCall { args, .. } | ast::Expr::Coalesce { args, .. } => {
             for arg in args.iter_mut() {
                 visit(arg)?;
             }
@@ -362,9 +365,10 @@ pub(crate) fn for_each_child_mut(
                 visit(expr)?;
             }
         }
-        ast::Expr::IsNull(expr) | ast::Expr::NotNull(expr) | ast::Expr::Unary(_, expr) => {
-            visit(expr)?
-        }
+        ast::Expr::IsNull(expr)
+        | ast::Expr::NotNull(expr)
+        | ast::Expr::BooleanTest { expr, .. }
+        | ast::Expr::Unary(_, expr) => visit(expr)?,
         ast::Expr::Like {
             lhs, rhs, escape, ..
         } => {

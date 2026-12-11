@@ -1041,6 +1041,7 @@ fn wrapper_reads_only_aggregate(result_expr: &Expr, aggregate: &Expr) -> Result<
                 Expr::Literal(..)
                     | Expr::Parameter(..)
                     | Expr::FunctionCall { .. }
+                    | Expr::Coalesce { .. }
                     | Expr::Binary(..)
                     | Expr::Unary(..)
                     | Expr::Parenthesized(..)
@@ -1051,6 +1052,7 @@ fn wrapper_reads_only_aggregate(result_expr: &Expr, aggregate: &Expr) -> Result<
                     | Expr::InList { .. }
                     | Expr::IsNull(..)
                     | Expr::NotNull(..)
+                    | Expr::BooleanTest { .. }
                     | Expr::Like { .. }
             )
         {
@@ -4317,6 +4319,7 @@ impl Optimizable for ast::Expr {
             Expr::FunctionCall { .. } => false,
             Expr::FunctionCallStar { .. } => false,
             Expr::TypedCall { .. } => false,
+            Expr::Coalesce { .. } => false,
             // A merged USING column is NULL when all of its source columns are NULL.
             Expr::MergedColumn(_) => false,
             Expr::Id(..) => panic!("Do not call is_nonnull before Id has been rewritten as Column"),
@@ -4334,7 +4337,7 @@ impl Optimizable for ast::Expr {
             }
             Expr::InSelect { .. } => false,
             Expr::InTable { .. } => false,
-            Expr::IsNull(..) => true,
+            Expr::IsNull(..) | Expr::BooleanTest { .. } => true,
             Expr::Like {
                 op: ast::LikeOperator::Regexp,
                 ..
@@ -4453,6 +4456,7 @@ impl Optimizable for ast::Expr {
                     != Volatility::Volatile
                     && args.iter().all(|arg| arg.is_constant(resolver))
             }
+            Expr::Coalesce { args, .. } => args.iter().all(|arg| arg.is_constant(resolver)),
             // A merged USING column reads table columns, so its value changes from row to row.
             Expr::MergedColumn(_) => false,
             Expr::Id(_) => true,
@@ -4466,7 +4470,7 @@ impl Optimizable for ast::Expr {
                 false // might be constant, too annoying to check subqueries etc. implement later
             }
             Expr::InTable { .. } => false,
-            Expr::IsNull(expr) => expr.is_constant(resolver),
+            Expr::IsNull(expr) | Expr::BooleanTest { expr, .. } => expr.is_constant(resolver),
             Expr::Like {
                 lhs, rhs, escape, ..
             } => {
@@ -4503,7 +4507,7 @@ impl Optimizable for ast::Expr {
             // FIXME(pg-const-fold): PostgreSQL folds constant expressions of
             // immutable functions before planning (eval_const_expressions).
             // Typed calls are not folded.
-            Self::TypedConst { .. } | Self::TypedCall { .. } => Ok(None),
+            Self::TypedConst { .. } | Self::TypedCall { .. } | Self::Coalesce { .. } => Ok(None),
             Self::Literal(lit) => match lit {
                 ast::Literal::Numeric(b) => {
                     if let Ok(int_value) = b.parse::<i64>() {

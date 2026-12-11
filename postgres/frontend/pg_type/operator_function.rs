@@ -8,7 +8,9 @@ use turso_core::ast::FunctionId;
 use turso_core::dialect::ScalarFuncContext;
 use turso_core::native_ext::{FunctionArity, ScalarCall, ScalarFunction, ScalarReturn};
 use turso_core::types::IOResultOr;
-use turso_core::{ExternalFunc, IOResult, LimboError, OpenOptions, Register, Result, Value};
+use turso_core::{
+    ExternalFunc, IOResult, LimboError, Numeric, OpenOptions, Register, Result, Value,
+};
 
 pub(super) type Step<O> = Arc<dyn Fn(&[Register]) -> Result<O> + Send + Sync>;
 
@@ -99,6 +101,15 @@ fn native_function<O: ScalarReturn + 'static>(
 /// The arity of an operator that has a left operand or only a right one.
 pub(super) fn operator_arity(has_left: bool) -> FunctionArity {
     FunctionArity::Exact(if has_left { 2 } else { 1 })
+}
+
+/// The integer that `value` holds, or None for a value of another kind. It
+/// reads the operands of the functions of the integer types.
+pub(super) fn integer_value(value: &Value) -> Option<i64> {
+    match value {
+        Value::Numeric(Numeric::Integer(integer)) => Some(*integer),
+        _ => None,
+    }
 }
 
 /// Runs an operator on its operands, which `read` takes from the arguments

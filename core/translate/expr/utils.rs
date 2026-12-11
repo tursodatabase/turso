@@ -21,12 +21,20 @@ pub fn sanitize_string(input: &str) -> String {
     inner.replace("''", "'")
 }
 
+/// The NULL that [as_binary_components] gives as the right-hand side of a
+/// null test.
+static NULL_LITERAL: ast::Expr = ast::Expr::Literal(ast::Literal::Null);
+
 /// Returns the components of a binary expression
 /// e.g. t.x = 5 -> Some((t.x, =, 5))
+/// A null test is `x IS NULL` or `x IS NOT NULL`, which SQLite's planner
+/// also uses as a constraint (WO_ISNULL).
 pub fn as_binary_components(
     expr: &ast::Expr,
 ) -> Result<Option<(&ast::Expr, ConstraintOperator, &ast::Expr)>> {
     match unwrap_parens(expr)? {
+        ast::Expr::IsNull(operand) => null_test_components(operand, ast::Operator::Is),
+        ast::Expr::NotNull(operand) => null_test_components(operand, ast::Operator::IsNot),
         ast::Expr::Binary(lhs, operator, rhs)
             if matches!(
                 operator,
@@ -62,6 +70,18 @@ pub fn as_binary_components(
             Ok(typed_comparison(other).map(|(lhs, operator, rhs)| (lhs, operator.into(), rhs)))
         }
     }
+}
+
+/// `operand IS NULL` or `operand IS NOT NULL` as binary components. A row
+/// value has none, as in [as_binary_components].
+fn null_test_components(
+    operand: &ast::Expr,
+    operator: ast::Operator,
+) -> Result<Option<(&ast::Expr, ConstraintOperator, &ast::Expr)>> {
+    if expr_vector_size(operand)? > 1 {
+        return Ok(None);
+    }
+    Ok(Some((operand, operator.into(), &NULL_LITERAL)))
 }
 
 /// The operands and the operator of the comparison `expr`: a binary
@@ -123,21 +143,37 @@ pub(crate) fn column_reference_name(expr: &ast::Expr) -> Option<&ast::Name> {
     }
 }
 
-/// If the right-hand side of `IS` / `IS NOT` is the TRUE or FALSE keyword —
-/// possibly inside parentheses or under COLLATE — return its boolean value.
-/// `x IS TRUE` and friends then test the truth of x instead of comparing
-/// values. SQLite behaves the same way: it resolves the keyword after
-/// skipping COLLATE, and its grammar collapses parentheses (resolve.c,
-/// `sqlite3ExprSkipCollateAndLikely`). A unary `+` blocks the keyword there
-/// too, so `x IS +TRUE` stays an ordinary comparison with 1.
-///
-/// Every place that decides "is this a truth test?" — the expression
-/// evaluator, the condition emitter, and the index-seek guard in the
-/// optimizer — must call this one function, so they cannot drift apart.
-pub fn truth_test_rhs(expr: &ast::Expr) -> Option<bool> {
-    match skip_parens_and_collate(expr) {
-        ast::Expr::Literal(ast::Literal::True) => Some(true),
-        ast::Expr::Literal(ast::Literal::False) => Some(false),
+/// Returns `(x, not, value)` for `x IS [NOT] TRUE` and `x IS [NOT] FALSE`.
+/// `value` is true for TRUE.
+pub fn truth_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool, bool)> {
+    match expr {
+        ast::Expr::BooleanTest {
+            expr: operand,
+            not,
+            value: ast::TruthValue::True,
+        } => Some((operand.as_ref(), *not, true)),
+        ast::Expr::BooleanTest {
+            expr: operand,
+            not,
+            value: ast::TruthValue::False,
+        } => Some((operand.as_ref(), *not, false)),
+        _ => None,
+    }
+}
+
+/// Returns `(x, true)` for `x IS NULL` and `(x, false)` for `x IS NOT NULL`.
+/// The parsers write them as IsNull and NotNull. `x IS [NOT] UNKNOWN` is
+/// `x IS [NOT] NULL`.
+pub fn null_test(expr: &ast::Expr) -> Option<(&ast::Expr, bool)> {
+    match unwrap_parens(expr).unwrap_or(expr) {
+        ast::Expr::IsNull(operand) => Some((operand.as_ref(), true)),
+        ast::Expr::NotNull(operand) => Some((operand.as_ref(), false)),
+        // UNKNOWN is the NULL boolean.
+        ast::Expr::BooleanTest {
+            expr: operand,
+            not,
+            value: ast::TruthValue::Unknown,
+        } => Some((operand.as_ref(), !*not)),
         _ => None,
     }
 }

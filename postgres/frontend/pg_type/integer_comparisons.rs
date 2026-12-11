@@ -2,12 +2,12 @@
 //! and bigint, such as `int4eq` for `integer = integer` and `int48lt` for
 //! `integer < bigint`.
 
-use super::operator_function::{evaluate, register_functions_by_oid, Step};
+use super::operator_function::{evaluate, integer_value, register_functions_by_oid, Step};
 use crate::operators::integer_type;
 use std::cmp::Ordering;
 use std::sync::Arc;
 use turso_core::native_ext::FunctionArity;
-use turso_core::{Numeric, OpenOptions, Value};
+use turso_core::OpenOptions;
 use turso_pg_catalog::{PgProc, PG_OPERATOR};
 
 /// Registers the function of each comparison operator between two integer
@@ -18,14 +18,16 @@ pub(crate) fn register_integer_comparison_functions(options: OpenOptions) -> Ope
         integer_comparisons().map(|(oid, name, holds)| {
             let function = name.clone();
             let step: Step<Option<bool>> = Arc::new(move |args| {
-                let read = |value: &Value| match value {
-                    Value::Numeric(Numeric::Integer(integer)) => Some(*integer),
-                    _ => None,
-                };
-                evaluate(&function, args, "an integer", read, |left, right| {
-                    let left = left.expect("a comparison has a left operand");
-                    Ok(holds(left.cmp(&right)))
-                })
+                evaluate(
+                    &function,
+                    args,
+                    "an integer",
+                    integer_value,
+                    |left, right| {
+                        let left = left.expect("a comparison has a left operand");
+                        Ok(holds(left.cmp(&right)))
+                    },
+                )
             });
             (oid, name, FunctionArity::Exact(2), step)
         }),

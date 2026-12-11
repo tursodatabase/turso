@@ -1046,6 +1046,13 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
     match expr {
         Expr::Collate(operand, _) => check_collate_operand(operand, context),
         Expr::Binary(lhs, op, rhs) if op.is_comparison() => check_comparison(lhs, rhs, context),
+        // A boolean test compares its value with a boolean, as `x IS TRUE`
+        // does. A COLLATE inside the value, as in `(s COLLATE "C" = 'a') IS
+        // TRUE`, belongs to a comparison inside it, so only the types are
+        // checked.
+        Expr::BooleanTest { expr, .. } => {
+            check_comparable_exprs(expr, context, &Expr::Literal(ast::Literal::True), context)
+        }
         Expr::Binary(lhs, op, rhs) if op.compares_or_combines_array_elements() => {
             let env = context.type_env();
             if type_of(lhs, &env).is_array() || type_of(rhs, &env).is_array() {
@@ -1085,6 +1092,10 @@ pub(crate) fn check_expr_collation(expr: &Expr, context: &ExprContext<'_, '_>) -
                 .map(|(_, then)| then.as_ref())
                 .chain(else_expr.as_deref());
             check_comparable_results(results, context)
+        }
+        // The result is one of the arguments, as for the function coalesce.
+        Expr::Coalesce { args, .. } => {
+            check_comparable_results(args.iter().map(|arg| arg.as_ref()), context)
         }
         Expr::FunctionCall { name, args, .. } => {
             let func = context
@@ -1654,13 +1665,14 @@ fn for_each_operand<'a>(expr: &'a Expr, f: &mut impl FnMut(&'a Expr)) {
         }
         Expr::Cast { expr, .. }
         | Expr::Collate(expr, _)
+        | Expr::BooleanTest { expr, .. }
         | Expr::IsNull(expr)
         | Expr::NotNull(expr)
         | Expr::Unary(_, expr) => f(expr),
         Expr::FieldAccess { base, .. } => f(base),
-        Expr::FunctionCall { args, .. } | Expr::TypedCall { args, .. } => {
-            args.iter().for_each(|arg| f(arg))
-        }
+        Expr::FunctionCall { args, .. }
+        | Expr::TypedCall { args, .. }
+        | Expr::Coalesce { args, .. } => args.iter().for_each(|arg| f(arg)),
         Expr::AggregateOfEnclosingQuery { call, .. } => f(call),
         Expr::InList { lhs, rhs, .. } => {
             f(lhs);

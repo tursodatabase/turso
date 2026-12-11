@@ -4,7 +4,7 @@
 use turso_ast::{
     self as ast, DialectType, FunctionId, TableInternalId, TypeId, TypeMod, TypingContext,
 };
-use turso_pg_typing::{type_expr, Builtins, Unsupported};
+use turso_pg_typing::{type_expr, Builtins, TypeError, Unsupported};
 
 const INT2: u32 = 21;
 const INT4: u32 = 23;
@@ -92,10 +92,7 @@ fn call(function: FunctionId, args: Vec<ast::Expr>, id: u32) -> ast::Expr {
     }
 }
 
-fn typed(
-    expr: ast::Expr,
-    columns: &'static [u32],
-) -> Result<(ast::Expr, DialectType), Unsupported> {
+fn typed(expr: ast::Expr, columns: &'static [u32]) -> Result<(ast::Expr, DialectType), TypeError> {
     type_expr(&expr, &Builtins, &Engine(columns))
 }
 
@@ -162,7 +159,7 @@ fn a_function_that_the_engine_does_not_run_is_unsupported() {
     // int8pl is PostgreSQL's int8 + int8.
     assert_eq!(
         typed(plus(column(0), column(0)), &[INT8]),
-        Err(Unsupported::NotImplemented)
+        Err(TypeError::Unsupported(Unsupported::NotImplemented))
     );
 }
 
@@ -171,12 +168,15 @@ fn a_node_outside_the_rules_makes_the_whole_expression_unsupported() {
     let string = ast::Expr::Literal(ast::Literal::String("'1'".to_string()));
     assert_eq!(
         typed(plus(column(0), string), &[INT4]),
-        Err(Unsupported::Node("String"))
+        Err(TypeError::Unsupported(Unsupported::Node("String")))
     );
-    assert_eq!(typed(column(0), &[]), Err(Unsupported::ColumnType));
+    assert_eq!(
+        typed(column(0), &[]),
+        Err(TypeError::Unsupported(Unsupported::ColumnType))
+    );
     assert_eq!(
         typed(cast(number("1"), "bigint"), &[]),
-        Err(Unsupported::TypeName)
+        Err(TypeError::Unsupported(Unsupported::TypeName))
     );
 }
 
@@ -230,4 +230,133 @@ fn a_btree_comparison_records_the_comparison_it_makes() {
         ),
         "{expr:?}"
     );
+}
+
+fn not(operand: ast::Expr) -> ast::Expr {
+    ast::Expr::Unary(ast::UnaryOperator::Not, Box::new(operand))
+}
+
+/// IS NULL takes an argument of any type; NOT, AND and OR take boolean
+/// arguments. Each keeps its node and gives boolean.
+#[test]
+fn a_null_test_and_a_bool_expr_keep_their_nodes() {
+    let less = compare(column(0), ast::Operator::Less, number("2"));
+    let (typed_less, _) = typed(less.clone(), &[INT8]).unwrap();
+    assert_eq!(
+        typed(ast::Expr::IsNull(Box::new(column(0))), &[INT8]),
+        Ok((ast::Expr::IsNull(Box::new(column(0))), ty(16)))
+    );
+    assert_eq!(
+        typed(not(less.clone()), &[INT8]),
+        Ok((not(typed_less.clone()), ty(16)))
+    );
+    let and = |left, right| ast::Expr::Binary(Box::new(left), ast::Operator::And, Box::new(right));
+    assert_eq!(
+        typed(and(less, ast::Expr::NotNull(Box::new(column(0)))), &[INT8]),
+        Ok((
+            and(typed_less, ast::Expr::NotNull(Box::new(column(0)))),
+            ty(16)
+        ))
+    );
+}
+
+/// pg_cast has no implicit or assignment cast from int4 to boolean, so
+/// PostgreSQL raises 42804 for a NOT of an int4 (coerce_to_boolean).
+#[test]
+fn a_bool_expr_of_an_integer_is_not_boolean() {
+    assert_eq!(
+        typed(not(column(0)), &[INT4]),
+        Err(TypeError::NotBoolean {
+            construct: "NOT",
+            found: ty(INT4),
+        })
+    );
+}
+
+/// IS NOT DISTINCT FROM (the binary IS) of two integers runs the engine's
+/// IS, because the `=` of integer_ops is the engine's `=`. It gives boolean.
+#[test]
+fn is_distinct_from_of_integers_keeps_its_node() {
+    let (expr, ty_of) = typed(compare(column(0), ast::Operator::Is, number("2")), &[INT8]).unwrap();
+    assert_eq!(ty_of, ty(16));
+    assert_eq!(
+        expr,
+        compare(column(0), ast::Operator::Is, typed_const("2", INT4))
+    );
+}
+
+/// A boolean test (IS TRUE, IS UNKNOWN) takes a boolean argument.
+#[test]
+fn a_boolean_test_takes_a_boolean() {
+    let test = |value| ast::Expr::BooleanTest {
+        expr: Box::new(column(0)),
+        not: false,
+        value,
+    };
+    assert_eq!(
+        typed(test(ast::TruthValue::Unknown), &[16]),
+        Ok((test(ast::TruthValue::Unknown), ty(16)))
+    );
+    assert_eq!(
+        typed(test(ast::TruthValue::True), &[INT4]),
+        Err(TypeError::NotBoolean {
+            construct: "IS TRUE",
+            found: ty(INT4),
+        })
+    );
+}
+
+/// exprTypmod gives a CoalesceExpr the modifier of its arguments only when
+/// they all have one modifier.
+#[test]
+fn coalesce_of_two_varchar_lengths_is_varchar_without_a_length() {
+    const VARCHAR: u32 = 1043;
+    // varchar(n) stores n + 4 (VARHDRSZ) as its modifier.
+    fn varchar(length: i32) -> DialectType {
+        DialectType {
+            id: TypeId(VARCHAR),
+            modifier: TypeMod(length + 4),
+        }
+    }
+    struct Varchars;
+    impl TypingContext for Varchars {
+        fn column_type(&self, _table: TableInternalId, column: usize) -> Option<DialectType> {
+            [varchar(5), varchar(10)].get(column).copied()
+        }
+
+        fn has_function(&self, _function: FunctionId, _arg_count: usize) -> bool {
+            false
+        }
+    }
+    let coalesce = |args: Vec<ast::Expr>| ast::Expr::Coalesce {
+        args: args.into_iter().map(Box::new).collect(),
+        ty: None,
+    };
+    let result_type = |expr| {
+        type_expr(&expr, &Builtins, &Varchars)
+            .ok()
+            .map(|(_, ty)| ty)
+    };
+    assert_eq!(
+        result_type(coalesce(vec![column(0), column(0)])),
+        Some(varchar(5))
+    );
+    assert_eq!(
+        result_type(coalesce(vec![column(0), column(1)])),
+        Some(DialectType {
+            id: TypeId(VARCHAR),
+            modifier: TypeMod::NONE,
+        })
+    );
+}
+
+/// A binder can type an expression again after the typer wrote it, so a
+/// COALESCE that the typer wrote keeps its type.
+#[test]
+fn a_typed_coalesce_keeps_its_type() {
+    let coalesce = ast::Expr::Coalesce {
+        args: vec![Box::new(column(0)), Box::new(typed_const("1", INT8))],
+        ty: Some(ty(INT8)),
+    };
+    assert_eq!(typed(coalesce.clone(), &[INT8]), Ok((coalesce, ty(INT8))));
 }

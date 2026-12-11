@@ -1,0 +1,27 @@
+# A write computes a generated column or an index expression with the
+# column of its own table. A typed COALESCE of that column keeps its type
+# there, so an operator or a cast on it runs.
+
+@database :memory:
+test coalesce-in-a-generated-column {
+    CREATE TABLE g (c int4, d int4 GENERATED ALWAYS AS (coalesce(c, 0) * 2) STORED);
+    INSERT INTO g (c) VALUES (1), (NULL);
+    UPDATE g SET c = 5 WHERE c = 1;
+    SELECT c, d FROM g ORDER BY c;
+}
+expect {
+    5|10
+    |0
+}
+test coalesce-in-expression-and-partial-indexes {
+    CREATE TABLE h (c int8, e int4);
+    CREATE INDEX h1 ON h ((coalesce(c, 0) + 1));
+    CREATE INDEX h2 ON h (e) WHERE coalesce(c, 0) > 0;
+    CREATE INDEX h3 ON h ((coalesce(e, 0)::bigint));
+    INSERT INTO h VALUES (1, 2), (NULL, 3);
+    UPDATE h SET e = 4 WHERE c = 1;
+    SELECT c, e FROM h WHERE coalesce(c, 0) + 1 = 2;
+}
+expect {
+    1|4
+}

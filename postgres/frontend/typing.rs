@@ -18,6 +18,11 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         ast::Expr::Literal(literal) => literal_type(literal, typer),
         ast::Expr::TypedConst { ty, .. } => registered_type_of(ty.id, typer),
         ast::Expr::TypedCall { result, .. } => registered_type_of(*result, typer),
+        ast::Expr::Coalesce { ty: Some(ty), .. } => registered_type_of(ty.id, typer),
+        // The result is one of the arguments, as for the function coalesce.
+        ast::Expr::Coalesce { args, ty: None } => {
+            result_type(ResultType::OneOfTheArguments, args, typer)
+        }
         ast::Expr::Column { table, column, .. } => typer
             .column_reference_type(*table, *column)
             .unwrap_or_else(|| typer.affinity_type(expr)),
@@ -95,6 +100,7 @@ pub fn type_of(expr: &ast::Expr, typer: &ExprTyper) -> ExprType {
         | ast::Expr::InTable { .. }
         | ast::Expr::IsNull(_)
         | ast::Expr::NotNull(_)
+        | ast::Expr::BooleanTest { .. }
         | ast::Expr::Like {
             op: ast::LikeOperator::Like | ast::LikeOperator::Glob,
             ..

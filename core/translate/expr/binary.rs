@@ -510,11 +510,13 @@ pub(crate) fn row_value_len(expr: &Expr) -> Result<usize> {
         | Expr::FunctionCall { .. }
         | Expr::FunctionCallStar { .. }
         | Expr::TypedCall { .. }
+        | Expr::Coalesce { .. }
         | Expr::Id(_)
         | Expr::InList { .. }
         | Expr::InSelect { .. }
         | Expr::InTable { .. }
         | Expr::IsNull(_)
+        | Expr::BooleanTest { .. }
         | Expr::Like { .. }
         | Expr::Literal(_)
         | Expr::TypedConst { .. }

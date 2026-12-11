@@ -3,13 +3,13 @@
 //! `integer * bigint`.
 
 use super::operator_function::{
-    evaluate, operator_arity, register_functions, register_functions_by_oid, Step,
+    evaluate, integer_value, operator_arity, register_functions, register_functions_by_oid, Step,
 };
 use super::IntegerType;
 use crate::error::sqlstate_error;
 use crate::operators::integer_type;
 use std::sync::Arc;
-use turso_core::{LimboError, Numeric, OpenOptions, Result, Value};
+use turso_core::{LimboError, OpenOptions, Result};
 use turso_pg_parser::sqlstate::SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE;
 
 /// An operator on integers, and the types of its operands and of its result.
@@ -127,10 +127,7 @@ impl IntegerOperator {
                 &self.function_name(),
                 args,
                 "an integer",
-                |value| match value {
-                    Value::Numeric(Numeric::Integer(integer)) => Some(*integer),
-                    _ => None,
-                },
+                integer_value,
                 |left, right| self.run(left, right),
             )
         })

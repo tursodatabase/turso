@@ -1,0 +1,67 @@
+@database :memory:
+
+# SQLite's parser turns `x IS NULL`, `x IS (NULL)` and
+# `x IS NOT DISTINCT FROM NULL` into ISNULL, and its resolver turns
+# `x IS TRUE` into a truth test, also through parentheses and COLLATE.
+# `x IS +TRUE` stays a comparison with 1.
+test null-and-truth-test-forms {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (NULL, 1), (0, 2), (1, 3), (2, 4), ('x', 5), (0.5, 6);
+    SELECT b, a IS NULL, a IS NOT NULL, a IS (NULL), a IS NOT DISTINCT FROM NULL,
+           a IS DISTINCT FROM NULL, a IS TRUE, a IS NOT TRUE, a IS FALSE,
+           a IS NOT FALSE, a IS (TRUE), a IS TRUE COLLATE nocase, a IS +TRUE,
+           a IS DISTINCT FROM TRUE
+    FROM t ORDER BY b;
+}
+expect {
+    1|1|0|1|1|0|0|1|0|1|0|0|0|1
+    2|0|1|0|0|1|0|1|1|0|0|0|0|1
+    3|0|1|0|0|1|1|0|0|1|1|1|1|0
+    4|0|1|0|0|1|1|0|0|1|1|1|0|0
+    5|0|1|0|0|1|0|1|1|0|0|0|0|1
+    6|0|1|0|0|1|1|0|0|1|1|1|0|0
+}
+
+# `a ISNULL` is the same constraint as `a IS NULL`, so it seeks the index.
+test isnull-seeks-the-index {
+    CREATE TABLE t(a, b);
+    CREATE INDEX ta ON t(a);
+    EXPLAIN QUERY PLAN SELECT b FROM t WHERE a ISNULL;
+}
+expect pattern {
+    SEARCH t USING INDEX ta \(a=\?\)
+}
+
+# An index on `a IS TRUE` holds the same expression as the query term.
+test is-true-expression-index-is-used {
+    CREATE TABLE t(a, b);
+    CREATE INDEX te ON t(a IS TRUE);
+    EXPLAIN QUERY PLAN SELECT b FROM t WHERE (a IS TRUE) = 1;
+}
+expect pattern {
+    SEARCH t USING INDEX te
+}
+
+test isnull-seek-finds-null-rows {
+    CREATE TABLE t(a, b);
+    CREATE INDEX ta ON t(a);
+    INSERT INTO t VALUES (NULL, 1), (0, 2), (NULL, 3);
+    SELECT b FROM t WHERE a ISNULL ORDER BY b;
+    SELECT b FROM t WHERE a IS (NULL) ORDER BY b;
+}
+expect {
+    1
+    3
+    1
+    3
+}
+
+# A view stores `IS NOT NULL` as written.
+test view-keeps-is-not-null {
+    CREATE TABLE t(a);
+    CREATE VIEW v AS SELECT a FROM t WHERE a IS NOT NULL;
+    SELECT sql FROM sqlite_schema WHERE name = 'v';
+}
+expect {
+    CREATE VIEW v AS SELECT a FROM t WHERE a IS NOT NULL
+}
