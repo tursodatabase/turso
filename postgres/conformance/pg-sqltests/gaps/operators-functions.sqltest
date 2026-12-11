@@ -1241,3 +1241,47 @@ expect {
 expect @tursopg {
     t
 }
+
+@compat-gap "function:percentile_disc"
+test percentile-disc-of-numeric {
+    CREATE TABLE demo (n numeric);
+    INSERT INTO demo VALUES (1.5), (2.5), (3.5);
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY n) FROM demo;
+}
+expect {
+    2.5
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "function:percentile_disc"
+test percentile-disc-of-inet {
+    CREATE TABLE demo (ip inet);
+    INSERT INTO demo VALUES ('10.0.0.1'), ('10.0.0.2'), ('10.0.0.3');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ip) FROM demo;
+}
+expect {
+    10.0.0.2
+}
+@sqlstate 42883
+expect @tursopg error {}
+
+@compat-gap "function:mode"
+test mode-of-an-untyped-literal {
+    SELECT mode() WITHIN GROUP (ORDER BY 'a');
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+    a
+}
+
+@compat-gap "function:mode"
+test mode-of-a-null-literal {
+    SELECT mode() WITHIN GROUP (ORDER BY NULL) IS NULL;
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+    t
+}
