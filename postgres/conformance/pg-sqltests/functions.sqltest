@@ -2528,6 +2528,16 @@ expect {
     0.30|2.10
 }
 
+test mod-reads-a-quoted-number-as-the-type-of-the-other-argument {
+    -- mod(a, b) is a % b, so '2' is read as an int4 and '7' as a numeric.
+    CREATE TABLE mod_quoted_values (i int, n numeric(10,2));
+    INSERT INTO mod_quoted_values VALUES (7, -2.05);
+    SELECT mod(i, '2'), mod('7', i), mod(n, '0.3'), mod('7', n), mod(7, n) FROM mod_quoted_values;
+}
+expect {
+    1|0|-0.25|0.85|0.85
+}
+
 test check-constraint-compares-a-timestamptz-column-with-now {
     CREATE TABLE past_events (at timestamptz CHECK (at <= now()));
     INSERT INTO past_events VALUES ('2000-01-01 00:00:00+00:00');

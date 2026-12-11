@@ -514,7 +514,17 @@ fn cast_numeric_to_float8(args: Vec<OperandType>) -> FunctionChoice {
 /// `abs`, `sign`, `ceil`, `floor`, `trunc`, `round` and `mod` of a numeric
 /// give a numeric, computed on its digits.
 fn choose_numeric_function(name: &str, args: &[OperandType]) -> FunctionChoice {
-    if !args.first().is_some_and(is_numeric) {
+    // FIXME(pg-catalog): This hand-codes the row `mod(numeric, numeric)` of
+    // pg_proc, which takes a numeric in either argument because an integer
+    // casts to numeric. The scale of `round` and `trunc` is an int4, so only
+    // their first argument can be the numeric. A lookup of the argument types
+    // in pg_proc replaces this.
+    let takes_numeric = if name == "mod" {
+        args.iter().any(is_numeric)
+    } else {
+        args.first().is_some_and(is_numeric)
+    };
+    if !takes_numeric {
         return FunctionChoice::LeftToTheEngine;
     }
     let Some(function) = numeric_function_name(name) else {
