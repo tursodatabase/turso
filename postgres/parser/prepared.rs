@@ -28,8 +28,16 @@ pub struct PgPrepareStmt {
 #[derive(Debug, Clone)]
 pub struct PgExecuteStmt {
     pub name: String,
-    /// The text of each argument, which is a constant: `None` for NULL.
-    pub args: Vec<Option<String>>,
+    pub args: Vec<ExecuteArgument>,
+}
+
+/// A constant argument of `EXECUTE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExecuteArgument {
+    Null,
+    String(String),
+    Number(String),
+    Boolean(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -121,7 +129,7 @@ pub fn try_extract_execute(
     let args = stmt
         .params
         .iter()
-        .map(constant_text)
+        .map(constant_argument)
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(PgExecuteStmt {
         name: stmt.name.clone(),
@@ -160,13 +168,13 @@ fn parameter_numbers(query: &str) -> Result<Vec<i32>, ParseError> {
         .collect()
 }
 
-/// The text of a string or a number that is a constant of `EXECUTE`, which
-/// may be signed, and `None` for NULL.
-fn constant_text(node: &Node) -> Result<Option<String>, ParseError> {
+/// A string or a number that is a constant of `EXECUTE`. A number may be
+/// signed.
+fn constant_argument(node: &Node) -> Result<ExecuteArgument, ParseError> {
     let not_constant =
         || ParseError::not_supported("EXECUTE with a parameter that is not a constant");
     match node.node.as_ref() {
-        Some(NodeEnum::AConst(constant)) => text_of(constant),
+        Some(NodeEnum::AConst(constant)) => argument_of(constant),
         Some(NodeEnum::AExpr(expr)) if expr.lexpr.is_none() => {
             let sign = match expr.name.first().and_then(|name| name.node.as_ref()) {
                 Some(NodeEnum::String(sign)) if matches!(sign.sval.as_str(), "-" | "+") => {
@@ -179,9 +187,16 @@ fn constant_text(node: &Node) -> Result<Option<String>, ParseError> {
                 .as_deref()
                 .and_then(|operand| operand.node.as_ref())
             {
-                Some(NodeEnum::AConst(constant)) => {
-                    Ok(text_of(constant)?.map(|text| format!("{sign}{text}")))
-                }
+                Some(NodeEnum::AConst(constant)) => match argument_of(constant)? {
+                    ExecuteArgument::Number(text) => Ok(ExecuteArgument::Number(match sign {
+                        "+" => text,
+                        _ => match text.strip_prefix('-') {
+                            Some(unsigned) => unsigned.to_string(),
+                            None => format!("-{text}"),
+                        },
+                    })),
+                    _ => Err(not_constant()),
+                },
                 _ => Err(not_constant()),
             }
         }
@@ -189,14 +204,15 @@ fn constant_text(node: &Node) -> Result<Option<String>, ParseError> {
     }
 }
 
-fn text_of(constant: &AConst) -> Result<Option<String>, ParseError> {
+fn argument_of(constant: &AConst) -> Result<ExecuteArgument, ParseError> {
     match (constant.isnull, constant.val.as_ref()) {
-        (true, _) | (_, None) => Ok(None),
-        (_, Some(Val::Sval(text))) => Ok(Some(text.sval.clone())),
-        (_, Some(Val::Ival(number))) => Ok(Some(number.ival.to_string())),
-        (_, Some(Val::Fval(number))) => Ok(Some(number.fval.clone())),
-        (_, Some(Val::Boolval(_) | Val::Bsval(_))) => Err(ParseError::not_supported(
-            "EXECUTE with a boolean or a bit string argument",
+        (true, _) | (_, None) => Ok(ExecuteArgument::Null),
+        (_, Some(Val::Sval(text))) => Ok(ExecuteArgument::String(text.sval.clone())),
+        (_, Some(Val::Ival(number))) => Ok(ExecuteArgument::Number(number.ival.to_string())),
+        (_, Some(Val::Fval(number))) => Ok(ExecuteArgument::Number(number.fval.clone())),
+        (_, Some(Val::Boolval(value))) => Ok(ExecuteArgument::Boolean(value.boolval)),
+        (_, Some(Val::Bsval(_))) => Err(ParseError::not_supported(
+            "EXECUTE with a bit string argument",
         )),
     }
 }

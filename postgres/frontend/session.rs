@@ -21,25 +21,28 @@ use crate::settings::{
 use crate::sql_functions;
 use crate::statement::{PgTxState, PostRunFn, StatementResultKind, TxRole};
 use turso_core::ast::{self};
+use turso_core::dialect::CastContext;
 use turso_core::dialect::Dialect;
 use turso_core::function::Func;
 use turso_core::schema::type_key::TypeKey;
 use turso_core::schema::{Schema, Table};
 use turso_core::security::permission::{Action, Object, PermissionDenied};
+use turso_core::Numeric;
 use turso_core::{
     Connection, IOResult, LimboError, Qualifier, Result, Statement, StepResult, Value,
 };
 use turso_core::{DependentObject, NamespaceId};
 use turso_pg_parser::cmdtag::CommandTag;
 use turso_pg_parser::foreign_key_tables;
-use turso_pg_parser::prepared::{PgExecuteStmt, PgPrepareStmt};
+use turso_pg_parser::prepared::{ExecuteArgument, PgExecuteStmt, PgPrepareStmt};
 use turso_pg_parser::sqlstate::{
-    SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST,
-    SQLSTATE_DUPLICATE_SCHEMA, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-    SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_PARAMETER_VALUE,
-    SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_IO_ERROR, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
-    SQLSTATE_RESERVED_NAME, SQLSTATE_UNDEFINED_FILE, SQLSTATE_UNDEFINED_OBJECT,
-    SQLSTATE_UNDEFINED_TABLE, SQLSTATE_WRONG_OBJECT_TYPE,
+    SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_DATATYPE_MISMATCH,
+    SQLSTATE_DEPENDENT_OBJECTS_STILL_EXIST, SQLSTATE_DUPLICATE_SCHEMA,
+    SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+    SQLSTATE_INVALID_NAME, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_SCHEMA_NAME,
+    SQLSTATE_IO_ERROR, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE, SQLSTATE_RESERVED_NAME,
+    SQLSTATE_UNDEFINED_FILE, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
+    SQLSTATE_WRONG_OBJECT_TYPE,
 };
 use turso_pg_parser::translator::{
     check_enum_labels, create_table_if_not_exists_name, execution_takes_snapshot, frontend_stmt,
@@ -818,7 +821,8 @@ fn execute_prepared(
         .args
         .iter()
         .zip(&parameters)
-        .map(|(arg, parameter)| execute_argument_value(&pg_conn.conn, arg, parameter))
+        .enumerate()
+        .map(|(i, (arg, parameter))| execute_argument_value(&pg_conn.conn, i + 1, arg, parameter))
         .collect::<Result<Vec<_>>>()?;
     let declared_types = parameters
         .iter()
@@ -890,22 +894,60 @@ fn parameter_type(
     })
 }
 
-/// The value to bind for an argument of EXECUTE: the argument read with the
-/// INPUT of the type of its parameter.
+/// The value to bind for the argument `number` of EXECUTE.
+///
+/// FIXME(pg-catalog): The type of a number constant (int4, int8 or numeric
+/// from its text) is hand-coded. A typed expression tree that evaluates the
+/// arguments as PostgreSQL does replaces it.
 fn execute_argument_value(
     conn: &Arc<turso_core::Connection>,
-    argument: &Option<String>,
+    number: usize,
+    argument: &ExecuteArgument,
     parameter: &ParameterType,
 ) -> Result<Value> {
-    match argument {
-        Some(text) => casts::convert(
-            conn,
-            &Value::build_text(text.clone()),
-            CastType::Text,
-            parameter.cast,
-        ),
-        None => Ok(Value::Null),
+    let target = parameter.cast;
+    let (source, value) = match argument {
+        ExecuteArgument::Null => return Ok(Value::Null),
+        ExecuteArgument::String(text) => {
+            return casts::convert(
+                conn,
+                &Value::build_text(text.clone()),
+                CastType::Text,
+                target,
+            )
+        }
+        ExecuteArgument::Number(text) => number_constant(conn, text)?,
+        ExecuteArgument::Boolean(value) => (CastType::Bool, Value::from_i64(i64::from(*value))),
+    };
+    if casts::resolve(source, target, CastContext::Assignment).is_err() {
+        return Err(crate::error::sqlstate_error(
+            SQLSTATE_DATATYPE_MISMATCH,
+            format!(
+                "parameter ${number} of type {} cannot be coerced to the expected type {}",
+                source.formatted_name(),
+                target.formatted_name()
+            ),
+            None,
+        ));
     }
+    casts::convert(conn, &value, source, target)
+}
+
+/// The type and the value of a number constant, which may be signed. It is an
+/// int4 or an int8 when int8 INPUT reads it, and a numeric otherwise.
+fn number_constant(conn: &Arc<turso_core::Connection>, text: &str) -> Result<(CastType, Value)> {
+    let as_text = Value::build_text(text.to_string());
+    if let Ok(integer @ Value::Numeric(Numeric::Integer(number))) =
+        casts::convert(conn, &as_text, CastType::Text, CastType::Int8)
+    {
+        let source = CastType::from_name(crate::typing::integer_constant_type(number))
+            .expect("int4 and int8 are cast types");
+        return Ok((source, integer));
+    }
+    Ok((
+        CastType::Numeric,
+        turso_core::stored_numeric_from_text(text)?,
+    ))
 }
 
 /// Refuses the modifiers written after the types of a function, as

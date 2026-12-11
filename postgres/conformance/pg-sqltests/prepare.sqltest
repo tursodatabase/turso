@@ -327,6 +327,132 @@ expect error {}
 @sqlstate 0A000
 expect @tursopg error {}
 
+test a-decimal-argument-is-rounded-for-an-integer-parameter {
+    PREPARE q(int) AS SELECT $1 + 1;
+    EXECUTE q(1.5);
+}
+expect {
+    3
+}
+
+test a-number-argument-is-read-as-the-type-of-its-parameter {
+    PREPARE q(numeric, float8, text, bigint) AS SELECT $1 + 0.5, $2 / 2, $3 || 'x', $4 * 2;
+    EXECUTE q(1, -3, 1.5, 3000000000);
+}
+expect {
+    1.5|-1.5|1.5x|6000000000
+}
+
+test an-integer-argument-does-not-fit-a-smallint-parameter {
+    PREPARE q(smallint) AS SELECT $1;
+    EXECUTE q(40000);
+}
+@sqlstate 22003
+expect error {
+}
+
+test an-integer-argument-cannot-be-a-boolean {
+    PREPARE q(bool) AS SELECT $1;
+    EXECUTE q(1);
+}
+@sqlstate 42804
+expect error {
+    cannot be coerced to the expected type boolean
+}
+
+test a-number-argument-cannot-be-a-date {
+    PREPARE q(date) AS SELECT $1;
+    EXECUTE q(20260101);
+}
+@sqlstate 42804
+expect error {
+    cannot be coerced to the expected type date
+}
+
+test a-decimal-argument-cannot-be-an-interval {
+    PREPARE q(int, interval) AS SELECT $1;
+    EXECUTE q(1, 1.5);
+}
+@sqlstate 42804
+expect error {
+    cannot be coerced to the expected type interval
+}
+
+@compat-gap "syntax:prepare"
+test a-signed-string-argument-is-refused {
+    PREPARE q(text) AS SELECT $1;
+    EXECUTE q(-'abc');
+}
+@sqlstate 42725
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test an-integer-written-with-underscores-is-an-int8 {
+    PREPARE c(oid) AS SELECT $1;
+    EXECUTE c(3_000_000_000);
+}
+expect {
+    3000000000
+}
+
+test an-integer-written-in-octal-or-binary-or-hex-is-read-by-its-value {
+    PREPARE o(int8) AS SELECT $1;
+    EXECUTE o(0o77777777777);
+    EXECUTE o(0b111111111111111111111111111111111);
+    EXECUTE o(0x1FFFFFFFF);
+    EXECUTE o(-0x1FFFFFFFF);
+}
+expect {
+    8589934591
+    8589934591
+    8589934591
+    -8589934591
+}
+
+test a-hex-integer-above-int8-is-a-numeric {
+    PREPARE n(numeric) AS SELECT $1;
+    EXECUTE n(0xFFFFFFFFFFFFFFFF);
+    EXECUTE n(-0x8000000000000001);
+}
+expect {
+    18446744073709551615
+    -9223372036854775809
+}
+
+test a-plus-sign-before-a-negative-number-keeps-the-number {
+    PREPARE n(numeric) AS SELECT $1;
+    EXECUTE n(+ -1.5);
+    EXECUTE n(+ -0xFFFFFFFFFFFFFFFF);
+    EXECUTE n(+0X_FFFF_FFFF_FFFF_FFFF);
+}
+expect {
+    -1.5
+    -18446744073709551615
+    18446744073709551615
+}
+
+test a-number-outside-the-range-of-float8-is-refused {
+    PREPARE f(float8) AS SELECT $1;
+    EXECUTE f(1e400);
+}
+@sqlstate 22003
+expect error {}
+
+test a-number-that-float8-cannot-tell-from-zero-is-refused {
+    PREPARE f(float8) AS SELECT $1;
+    EXECUTE f(1e-400);
+}
+@sqlstate 22003
+expect error {}
+
+test a-number-outside-the-range-of-float4-is-refused {
+    PREPARE f(float4) AS SELECT $1;
+    EXECUTE f(1e40);
+}
+@sqlstate 22003
+expect error {}
+
 test execute-uses-the-types-that-prepare-found {
     CREATE SCHEMA keeps_types;
     CREATE DOMAIN keeps_types.int4 AS text;
@@ -360,6 +486,13 @@ test prepare-refuses-a-char-of-length-zero {
     PREPARE q(char(0)) AS SELECT 1;
 }
 @sqlstate 22023
+expect error {}
+
+test a-hex-integer-above-int8-is-out-of-range-for-int8 {
+    PREPARE o(int8) AS SELECT $1;
+    EXECUTE o(0xFFFFFFFFFFFFFFFF);
+}
+@sqlstate 22003
 expect error {}
 
 @compat-gap "function:generate_series"
@@ -412,4 +545,42 @@ test prepare-with-integer-parameters-for-generate-series {
 }
 expect {
     4
+}
+
+@compat-gap "syntax:prepare"
+test a-signed-string-with-a-plus-sign-is-read-as-a-float8 {
+    PREPARE q(int) AS SELECT $1;
+    EXECUTE q(+'5');
+}
+expect {
+    5
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "syntax:prepare"
+test a-signed-string-with-a-plus-sign-is-not-read-as-a-date {
+    PREPARE q(date) AS SELECT $1;
+    EXECUTE q(+'2024-01-01');
+}
+@sqlstate 22P02
+expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test a-boolean-argument-is-read-for-a-boolean-parameter {
+    PREPARE q(bool, bool, text) AS SELECT NOT $1, $2, $3;
+    EXECUTE q(false, true, true);
+}
+expect {
+    t|t|true
+}
+
+test a-boolean-argument-cannot-be-an-integer {
+    PREPARE q(int) AS SELECT $1;
+    EXECUTE q(true);
+}
+@sqlstate 42804
+expect error {
+    cannot be coerced to the expected type integer
 }
