@@ -52,6 +52,7 @@ pub struct StmtOutput {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
     pub rows_affected: u64,
+    pub last_insert_rowid: Option<i64>,
 }
 
 pub struct Session {
@@ -337,8 +338,8 @@ impl Session {
             columns: Vec::new(),
             rows: Vec::new(),
             rows_affected: 0,
+            last_insert_rowid: None,
         };
-        let mut last_insert_rowid = None;
         let mut step_error: Option<Error> = None;
         let mut in_probe = false;
         let mut probe_executed = false;
@@ -395,7 +396,7 @@ impl Session {
                         output.rows_affected = affected_row_count;
                         if let Some(rowid) = rowid {
                             match rowid.to_i64() {
-                                Ok(rowid) => last_insert_rowid = Some(rowid),
+                                Ok(rowid) => output.last_insert_rowid = Some(rowid),
                                 Err(e) => {
                                     self.reset_stream();
                                     return Err(e);
@@ -441,7 +442,7 @@ impl Session {
         if let Some(error) = step_error {
             return Err(error);
         }
-        if let Some(rowid) = last_insert_rowid {
+        if let Some(rowid) = output.last_insert_rowid {
             self.shared
                 .last_insert_rowid
                 .store(rowid, Ordering::Relaxed);

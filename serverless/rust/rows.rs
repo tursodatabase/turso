@@ -11,6 +11,8 @@ use crate::{value::FromValue, Column, Error, Result, Value};
 pub struct Rows {
     columns: Vec<Column>,
     rows: VecDeque<Row>,
+    exhausted: bool,
+    last_insert_rowid: Option<i64>,
 }
 
 impl Rows {
@@ -18,12 +20,21 @@ impl Rows {
         Self {
             columns,
             rows: rows.into(),
+            exhausted: false,
+            last_insert_rowid: None,
         }
+    }
+
+    pub(crate) fn with_last_insert_rowid(mut self, last_insert_rowid: Option<i64>) -> Self {
+        self.last_insert_rowid = last_insert_rowid;
+        self
     }
 
     /// Fetch the next row of this result set.
     pub async fn next(&mut self) -> Result<Option<Row>> {
-        Ok(self.rows.pop_front())
+        let row = self.rows.pop_front();
+        self.exhausted = row.is_none();
+        Ok(row)
     }
 
     /// Returns the number of columns in the result set.
@@ -61,6 +72,17 @@ impl Rows {
     pub fn columns(&self) -> Vec<Column> {
         self.columns.clone()
     }
+
+    /// Return the last row ID inserted by this statement after it completes.
+    ///
+    /// Returns `None` before completion or if the statement did not insert a row.
+    pub fn last_insert_rowid(&self) -> Option<i64> {
+        if self.exhausted {
+            self.last_insert_rowid
+        } else {
+            None
+        }
+    }
 }
 
 /// Query result row.
@@ -92,5 +114,22 @@ impl Row {
     /// Returns the number of columns in this row.
     pub fn column_count(&self) -> usize {
         self.values.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rows_report_insert_rowid_after_completion() {
+        for buffered in [vec![], vec![Row::new(vec![])]] {
+            let mut rows = Rows::new(vec![], buffered).with_last_insert_rowid(Some(0));
+            assert_eq!(rows.last_insert_rowid(), None);
+            while rows.next().await.unwrap().is_some() {
+                assert_eq!(rows.last_insert_rowid(), None);
+            }
+            assert_eq!(rows.last_insert_rowid(), Some(0));
+        }
     }
 }

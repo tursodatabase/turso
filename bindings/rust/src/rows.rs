@@ -1,5 +1,6 @@
 use crate::{
-    assert_send_sync, connection::ConnectionOperationGuard, Column, Error, Result, Statement, Value,
+    assert_send_sync, connection::ConnectionOperationGuard, Column, Error, Result, Statement, Step,
+    Value,
 };
 use std::fmt::Debug;
 use std::future::Future;
@@ -8,6 +9,8 @@ use std::future::Future;
 pub struct Rows {
     inner: Statement,
     _operation_guard: Option<ConnectionOperationGuard>,
+    exhausted: bool,
+    last_insert_rowid: Option<i64>,
 }
 
 impl Rows {
@@ -15,6 +18,8 @@ impl Rows {
         Self {
             inner,
             _operation_guard: operation_guard,
+            exhausted: false,
+            last_insert_rowid: None,
         }
     }
 
@@ -43,15 +48,25 @@ impl Rows {
         self.inner.columns()
     }
 
+    /// Return the last row ID inserted by this statement after it completes.
+    ///
+    /// Returns `None` before completion or if the statement did not insert a row.
+    pub fn last_insert_rowid(&self) -> Option<i64> {
+        self.last_insert_rowid
+    }
+
     /// Fetch the next row of this result set.
     pub async fn next(&mut self) -> Result<Option<Row>> {
+        if self.exhausted {
+            return Ok(None);
+        }
         struct Next {
             columns: usize,
             stmt: Statement,
         }
 
         impl Future for Next {
-            type Output = Result<Option<Row>>;
+            type Output = Result<Step>;
 
             fn poll(
                 self: std::pin::Pin<&mut Self>,
@@ -68,11 +83,19 @@ impl Rows {
             stmt: self.inner.clone(),
         };
 
-        let result = next.await;
-        if !matches!(result, Ok(Some(_))) {
-            self._operation_guard.take();
+        match next.await {
+            Ok(Step::Row(row)) => Ok(Some(row)),
+            Ok(Step::Done(last_insert_rowid)) => {
+                self.last_insert_rowid = last_insert_rowid;
+                self.exhausted = true;
+                self._operation_guard.take();
+                Ok(None)
+            }
+            Err(error) => {
+                self._operation_guard.take();
+                Err(error)
+            }
         }
-        result
     }
 }
 

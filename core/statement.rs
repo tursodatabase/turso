@@ -485,6 +485,16 @@ impl Statement {
             .store(n, crate::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Return the last row ID inserted by this statement after it completes.
+    ///
+    /// Returns `None` before completion or if the statement did not insert a row.
+    pub fn last_insert_rowid(&self) -> Option<i64> {
+        match self.state.execution_state {
+            vdbe::ProgramExecutionState::Done => self.state.last_insert_rowid,
+            _ => None,
+        }
+    }
+
     pub fn n_total_change(&self) -> i64 {
         self.state
             .n_total_change

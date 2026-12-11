@@ -1661,6 +1661,15 @@ impl TursoStatement {
     /// method returns [TursoStatusCode::Io] if async_io was set and execution needs IO in order to make progress
     #[inline]
     pub fn step(&mut self, waker: Option<&Waker>) -> Result<TursoStatusCode, TursoError> {
+        self.step_with_last_insert_rowid(waker)
+            .map(|(status, _)| status)
+    }
+
+    /// Step the statement and report its insert row ID when execution completes.
+    pub fn step_with_last_insert_rowid(
+        &mut self,
+        waker: Option<&Waker>,
+    ) -> Result<(TursoStatusCode, Option<i64>), TursoError> {
         let guard = self.concurrent_guard.clone();
         let _guard = guard.try_use()?;
         let mut handle = self.handle.lock().unwrap();
@@ -1670,7 +1679,8 @@ impl TursoStatement {
         if sync_operation_active(self.sync_busy.as_ref(), stmt.get_connection()) {
             return Err(sync_busy_error());
         }
-        step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref())
+        let status = step_inner(stmt, self.async_io, waker, self.sync_busy.as_ref())?;
+        Ok((status, stmt.last_insert_rowid()))
     }
 
     /// execute statement to completion

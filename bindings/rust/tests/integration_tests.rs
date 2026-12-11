@@ -2605,6 +2605,66 @@ async fn test_batch_executes_parameterized_statements_in_order() {
 }
 
 #[tokio::test]
+async fn test_batch_reports_only_the_rowids_inserted_by_each_statement() {
+    let conn = memory_connection().await;
+    let results = conn
+        .batch([
+            "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)",
+            "CREATE TABLE tags(id INTEGER PRIMARY KEY)",
+            "INSERT INTO notes VALUES (0, 'zero')",
+            "INSERT INTO tags VALUES (0)",
+            "INSERT INTO tags VALUES (9)",
+            "INSERT INTO notes VALUES (0, 'updated') ON CONFLICT(id) DO UPDATE SET body=excluded.body",
+            "INSERT INTO notes VALUES (2, 'new'), (0, 'mixed') ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING id",
+            "CREATE TABLE copied AS SELECT * FROM notes",
+            "INSERT OR IGNORE INTO notes VALUES (2, 'ignored')",
+        ])
+        .await
+        .unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| r.last_insert_rowid())
+            .collect::<Vec<_>>(),
+        [
+            None,
+            None,
+            Some(0),
+            Some(0),
+            Some(9),
+            None,
+            Some(2),
+            None,
+            None
+        ],
+    );
+}
+
+#[tokio::test]
+async fn test_returning_rows_report_insert_rowid_after_completion() {
+    let conn = memory_connection().await;
+    conn.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)", ())
+        .await
+        .unwrap();
+    let mut stmt = conn.prepare(
+        "INSERT INTO notes VALUES (0, ?1) ON CONFLICT(id) DO UPDATE SET body=excluded.body RETURNING body",
+    ).await.unwrap();
+
+    let mut inserted = stmt.query(["inserted"]).await.unwrap();
+    assert!(inserted.next().await.unwrap().is_some());
+    assert_eq!(inserted.last_insert_rowid(), None);
+    assert!(inserted.next().await.unwrap().is_none());
+    assert_eq!(inserted.last_insert_rowid(), Some(0));
+
+    let mut updated = stmt.query(["updated"]).await.unwrap();
+    assert!(updated.next().await.unwrap().is_some());
+    assert!(updated.next().await.unwrap().is_none());
+    assert_eq!(updated.last_insert_rowid(), None);
+    assert_eq!(inserted.last_insert_rowid(), Some(0));
+    assert!(inserted.next().await.unwrap().is_none());
+}
+
+#[tokio::test]
 async fn test_batch_accepts_strings_and_pairs() {
     let conn = memory_connection().await;
     conn.execute("CREATE TABLE t (x INTEGER)", ())

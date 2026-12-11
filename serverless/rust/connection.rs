@@ -70,7 +70,7 @@ impl Connection {
         let mut session = self.session.lock().await;
         self.maybe_handle_dangling_tx(&mut session).await?;
         let output = session.execute_cursor_stmt(stmt).await?;
-        Ok(Rows::new(output.columns, output.rows))
+        Ok(Rows::new(output.columns, output.rows).with_last_insert_rowid(output.last_insert_rowid))
     }
 
     /// Execute a SQL statement and return the number of rows affected.
