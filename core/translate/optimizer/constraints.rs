@@ -13,8 +13,8 @@ use crate::{
     translate::{
         collate::{comparison_collation, in_list_collation, CollationSeq},
         expr::{
-            as_binary_components, bound_to_table, expr_is_volatile, get_expr_affinity,
-            truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
+            as_binary_components, bound_to_table, do_comparison_affinity, expr_is_volatile,
+            get_expr_affinity, truth_test_rhs, unwrap_parens, walk_expr_mut, WalkControl,
         },
         expression_index::index_expression_position,
         plan::{
@@ -1372,6 +1372,10 @@ pub struct EqConstraintRef {
     /// matches NULL keys, and an index (even a UNIQUE one) can store many NULL
     /// keys, so an `IS` equality does not pin the column to at most one row.
     pub null_matching: bool,
+    /// For `x IN (...)`: the estimated number of IN values. The search seeks
+    /// once for each value, so the column holds more than one value in the
+    /// rows that it returns. None for `=` and `IS`.
+    pub in_values: Option<f64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1448,6 +1452,36 @@ impl RangeConstraintRef {
         referenced_tables: Option<&TableReferences>,
         resolver: Option<&Resolver>,
     ) -> SeekRangeConstraint {
+        if let Some(EqConstraintRef {
+            constraint_pos,
+            in_values: Some(_),
+            ..
+        }) = self.eq
+        {
+            let constraint = &constraints[constraint_pos];
+            let ast::Expr::InList { lhs, rhs, not: _ } =
+                &where_clause[constraint.where_clause_pos.0].expr
+            else {
+                unreachable!("an IN seek key must come from an IN list");
+            };
+            // The values get the affinity that the IN compares with, as in
+            // [crate::translate::plan::Search::InSeek].
+            let affinity = do_comparison_affinity(
+                constraint.comparison_affinity.unwrap_or(Affinity::Blob),
+                Affinity::None,
+            );
+            return SeekRangeConstraint {
+                in_values: Some(InSeekSource::LiteralList {
+                    values: rhs.iter().map(|value| *value.clone()).collect(),
+                    affinity,
+                }),
+                ..SeekRangeConstraint::new_eq(
+                    self.sort_order,
+                    self.nulls_order,
+                    (ast::Operator::Equals, lhs.as_ref().clone(), affinity),
+                )
+            };
+        }
         if let Some(ref eq) = self.eq {
             return SeekRangeConstraint::new_eq(
                 self.sort_order,
@@ -1469,6 +1503,12 @@ impl RangeConstraintRef {
                 constraints[x].get_constraining_expr(where_clause, referenced_tables, resolver)
             }),
         )
+    }
+
+    /// Whether this key column is an IN: the search seeks once for each IN
+    /// value, so the column holds more than one value.
+    pub fn is_in_key(&self) -> bool {
+        self.eq.as_ref().is_some_and(|eq| eq.in_values.is_some())
     }
 }
 
@@ -1588,6 +1628,7 @@ pub fn fill_usable_constraints_for_lhs_mask(
                 eq: Some(EqConstraintRef {
                     constraint_pos: cref.constraint_vec_pos,
                     null_matching: constraints[cref.constraint_vec_pos].null_matching,
+                    in_values: None,
                 }),
                 lower_bound: None,
                 upper_bound: None,
@@ -2651,6 +2692,7 @@ fn single_constraint_ref(
         eq: (operator == Some(ast::Operator::Equals)).then_some(EqConstraintRef {
             constraint_pos: 0,
             null_matching: false,
+            in_values: None,
         }),
         lower_bound: match operator {
             Some(ast::Operator::Greater | ast::Operator::GreaterEquals) => Some(0),
