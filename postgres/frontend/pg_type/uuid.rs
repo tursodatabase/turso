@@ -82,7 +82,7 @@ fn not_a_uuid(value: &Value) -> turso_core::LimboError {
 }
 
 /// The 16 bytes of the uuid that `text` is, as `uuid_in` reads it.
-pub(crate) fn uuid_bytes(text: &str) -> Result<[u8; UUID_LEN]> {
+fn uuid_bytes(text: &str) -> Result<[u8; UUID_LEN]> {
     string_to_uuid(text).ok_or_else(|| invalid_uuid(text))
 }
 

@@ -493,8 +493,8 @@ fn bind_policy_expr(
 
 /// Replaces each `(SELECT <expr>)` of a policy condition by the register that
 /// holds its value, computed once when the statement starts, as PostgreSQL
-/// computes such a subquery once per query. `auth.uid()` is then called once
-/// instead of for every row. A `<expr>` that reads a column of the row is
+/// computes such a subquery once per query. A function in `<expr>` is then
+/// called once instead of for every row. A `<expr>` that reads a column of the row is
 /// computed for every row, as in PostgreSQL.
 fn compute_scalar_selects_once(
     expr: &mut ast::Expr,
