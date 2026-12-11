@@ -19,19 +19,14 @@ pub(super) fn emit_in_seek_start(
     loop_end: BranchOffset,
 ) -> Result<InSeekMetadata> {
     let source_cursor_id =
-        open_in_seek_source_cursor(program, table_references, resolver, index, source)?;
+        open_in_seek_source_cursor(program, table_references, resolver, index, source, 0)?;
     program.emit_insn(Insn::NullRow {
         cursor_id: source_cursor_id,
     });
-    program.emit_insn(Insn::Rewind {
-        cursor_id: source_cursor_id,
-        pc_if_empty: loop_end,
-    });
-
-    let outer_loop_start = program.allocate_label();
-    program.preassign_label_to_next_insn(outer_loop_start);
-    let next_value = program.allocate_label();
-    let seek_reg = emit_in_seek_key(
+    let meta = emit_in_values_loop_start(program, source_cursor_id, false, loop_end);
+    let next_value = meta.next_val_label;
+    let seek_reg = program.alloc_register();
+    emit_in_seek_key(
         program,
         table_references,
         resolver,
@@ -39,6 +34,8 @@ pub(super) fn emit_in_seek_start(
         source,
         source_cursor_id,
         next_value,
+        seek_reg,
+        0,
     )?;
     if index.is_none() {
         program.emit_insn(Insn::SeekRowid {
@@ -70,18 +67,50 @@ pub(super) fn emit_in_seek_start(
         }
     }
 
-    Ok(InSeekMetadata {
-        ephemeral_cursor_id: source_cursor_id,
-        outer_loop_start,
-        next_val_label: next_value,
-    })
+    Ok(meta)
 }
 
-/// Read the current `IN` value into a new register and return it as a seek
-/// key. A NULL value matches nothing, so it jumps to `next_value`. An index
-/// holds encoded values, so the key is encoded as for any other index seek.
-/// Values of a literal list are encoded when they are inserted into the
+/// Emit the start of the loop over the IN values in `source_cursor_id`. The
+/// loop ends at `loop_end` when there are no more values. The seek that
+/// follows reads the current value from the cursor.
+///
+/// The values are in ascending order, under the collation of the index column.
+/// With `reverse`, the loop reads them from the last to the first, so that the
+/// rows come in the order of the index scan when the scan goes backwards or
+/// the index column is DESC.
+pub(super) fn emit_in_values_loop_start(
+    program: &mut ProgramBuilder,
+    source_cursor_id: CursorID,
+    reverse: bool,
+    loop_end: BranchOffset,
+) -> InSeekMetadata {
+    if reverse {
+        program.emit_insn(Insn::Last {
+            cursor_id: source_cursor_id,
+            pc_if_empty: loop_end,
+        });
+    } else {
+        program.emit_insn(Insn::Rewind {
+            cursor_id: source_cursor_id,
+            pc_if_empty: loop_end,
+        });
+    }
+    let outer_loop_start = program.allocate_label();
+    program.preassign_label_to_next_insn(outer_loop_start);
+    InSeekMetadata {
+        ephemeral_cursor_id: source_cursor_id,
+        outer_loop_start,
+        next_val_label: program.allocate_label(),
+        reverse,
+    }
+}
+
+/// Read the current `IN` value into `seek_reg` as the seek key column at
+/// `key_pos`. A NULL value matches nothing, so it jumps to `next_value`. An
+/// index holds encoded values, so the key is encoded as for any other index
+/// seek. Values of a literal list are encoded when they are inserted into the
 /// ephemeral index, so they are not encoded again here.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_key(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -90,8 +119,9 @@ pub(super) fn emit_in_seek_key(
     source: &InSeekSource,
     source_cursor_id: CursorID,
     next_value: BranchOffset,
-) -> Result<usize> {
-    let seek_reg = program.alloc_register();
+    seek_reg: usize,
+    key_pos: usize,
+) -> Result<()> {
     program.emit_insn(Insn::Column {
         cursor_id: source_cursor_id,
         column: 0,
@@ -109,12 +139,12 @@ pub(super) fn emit_in_seek_key(
             index,
             seek_reg,
             [None],
-            0,
+            key_pos,
             None,
             resolver,
         )?;
     }
-    Ok(seek_reg)
+    Ok(())
 }
 
 /// Open or reuse the ephemeral cursor that supplies RHS values for an IN-seek.
@@ -126,13 +156,15 @@ pub(super) fn emit_in_seek_key(
 /// before it is inserted, so two spellings of one value (`'12:00'` and
 /// `'12:00:00'` for a time) become one entry and the matching rows are read
 /// once. IN-subqueries already have an ephemeral cursor from subquery
-/// translation, so they are reused directly.
+/// translation, so they are reused directly. `key_pos` is the position of the
+/// IN column in the index key.
 pub(super) fn open_in_seek_source_cursor(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
     index: Option<&Arc<Index>>,
     source: &InSeekSource,
+    key_pos: usize,
 ) -> Result<CursorID> {
     match source {
         InSeekSource::LiteralList { values, affinity } => {
@@ -147,7 +179,7 @@ pub(super) fn open_in_seek_source_cursor(
             };
             let collation = index
                 .as_ref()
-                .and_then(|idx| idx.columns.first())
+                .and_then(|idx| idx.columns.get(key_pos))
                 .map_or(CollationSeq::BINARY, |c| c.collation.clone());
             let ephemeral_index = Arc::new(Index {
                 name: Ident::internal(String::new()),
@@ -200,7 +232,7 @@ pub(super) fn open_in_seek_source_cursor(
                         index,
                         val_reg,
                         [Some(value)],
-                        0,
+                        key_pos,
                         Some(&affinity_str),
                         resolver,
                     )?;
@@ -247,10 +279,19 @@ pub(super) fn emit_in_seek_end(
         });
     }
     program.preassign_label_to_next_insn(meta.next_val_label);
-    program.emit_insn(Insn::Next {
-        cursor_id: meta.ephemeral_cursor_id,
-        pc_if_next: meta.outer_loop_start,
-        fullscan: false,
-        is_index: false,
-    });
+    if meta.reverse {
+        program.emit_insn(Insn::Prev {
+            cursor_id: meta.ephemeral_cursor_id,
+            pc_if_prev: meta.outer_loop_start,
+            fullscan: false,
+            is_index: false,
+        });
+    } else {
+        program.emit_insn(Insn::Next {
+            cursor_id: meta.ephemeral_cursor_id,
+            pc_if_next: meta.outer_loop_start,
+            fullscan: false,
+            is_index: false,
+        });
+    }
 }
