@@ -17,6 +17,7 @@ pub fn derive_vtab_module(input: TokenStream) -> TokenStream {
     let update_fn_name = format_ident!("update_{}", struct_name);
     let rowid_fn_name = format_ident!("rowid_{}", struct_name);
     let destroy_fn_name = format_ident!("destroy_{}", struct_name);
+    let disconnect_fn_name = format_ident!("disconnect_{}", struct_name);
     let best_idx_fn_name = format_ident!("best_idx_{}", struct_name);
     let begin_fn_name = format_ident!("begin_{}", struct_name);
     let rollback_fn_name = format_ident!("rollback_{}", struct_name);
@@ -217,6 +218,20 @@ pub fn derive_vtab_module(input: TokenStream) -> TokenStream {
             }
 
             #[no_mangle]
+            unsafe extern "C" fn #disconnect_fn_name(
+                table: *const ::std::ffi::c_void,
+            ) -> ::turso_ext::ResultCode {
+                if table.is_null() {
+                    return ::turso_ext::ResultCode::Error;
+                }
+                // Drop the table object only. The table keeps its contents.
+                drop(::std::boxed::Box::from_raw(
+                    table as *mut <#struct_name as ::turso_ext::VTabModule>::Table,
+                ));
+                ::turso_ext::ResultCode::OK
+            }
+
+            #[no_mangle]
             pub unsafe extern "C" fn #best_idx_fn_name(
                 constraints: *const ::turso_ext::ConstraintInfo,
                 n_constraints: i32,
@@ -328,6 +343,7 @@ pub fn derive_vtab_module(input: TokenStream) -> TokenStream {
                     rollback: Self::#rollback_fn_name,
                     commit: Self::#commit_fn_name,
                     rename: Self::#rename_fn_name,
+                    disconnect: Self::#disconnect_fn_name,
                 };
                 (api.register_vtab_module)(api.ctx, name_c, module, <#struct_name as ::turso_ext::VTabModule>::VTAB_KIND)
             }

@@ -2901,6 +2901,16 @@ impl ProgramBuilder {
             .iter()
             .any(|insn| matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. }));
 
+        let changes_schema = self.insns.iter().any(|insn| {
+            matches!(
+                insn,
+                Insn::SetCookie {
+                    cookie: crate::vdbe::insn::Cookie::SchemaVersion,
+                    ..
+                } | Insn::ParseSchema { .. }
+            )
+        });
+
         // Mirrors SQLite's: usesStmtJournal = isMultiWrite && mayAbort
         // Statement journals are only needed when a statement writes multiple rows AND could
         // abort midway (e.g. constraint violation). Single-row writes are atomic and don't
@@ -2944,6 +2954,7 @@ impl ProgramBuilder {
             write_databases: self.write_databases,
             read_databases: self.read_databases,
             destroys_btree,
+            changes_schema,
         };
         Ok(prepared)
     }

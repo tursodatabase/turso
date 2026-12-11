@@ -102,10 +102,9 @@ impl NativeTable {
         self.0.read().best_index(constraints, order_by)
     }
 
-    pub(crate) fn open(&self, connection: Arc<Connection>, vtab_id: u64) -> Result<NativeCursor> {
+    pub(crate) fn open(&self, connection: Arc<Connection>) -> Result<NativeCursor> {
         Ok(NativeCursor {
             cursor: self.0.read().open(connection)?,
-            vtab_id,
         })
     }
 
@@ -212,5 +211,4 @@ impl<T: VirtualTable> TableInstance for T {
 
 pub(crate) struct NativeCursor {
     pub(crate) cursor: Box<dyn VirtualTableCursor>,
-    pub(crate) vtab_id: u64,
 }

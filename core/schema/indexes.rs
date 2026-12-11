@@ -120,15 +120,6 @@ impl NamespaceIndexes {
         Some(indexes)
     }
 
-    /// Puts `indexes`, which `take_table` took, back as the indexes of the
-    /// table with lookup name `table_name`. Adding them oldest first keeps
-    /// their order.
-    pub fn insert_table(&mut self, table_name: String, indexes: VecDeque<Arc<Index>>) {
-        for index in indexes.into_iter().rev() {
-            self.insert(table_name.clone(), index);
-        }
-    }
-
     /// Checks that `table_by_index_name` has the name of each index and no
     /// other name. The check walks every index, so only debug builds do it.
     pub fn debug_assert_maps_agree(&self) {

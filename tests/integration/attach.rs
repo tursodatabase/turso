@@ -493,6 +493,49 @@ fn test_ddl_in_one_transaction_changes_the_schema_in_place() -> anyhow::Result<(
     Ok(())
 }
 
+/// DROP COLUMN fails after it changed the schema of temp or of an attached
+/// database, because a view uses the column. Inside BEGIN only the statement
+/// rolls back, and the connection loads that schema again from the pages: the
+/// next statements work, and COMMIT keeps the INSERT from before the failed
+/// statement, as in SQLite.
+#[test]
+fn failed_drop_column_in_transaction_reloads_temp_and_attached_schema() -> anyhow::Result<()> {
+    let db = attach_enabled_db(DatabaseOpts::new());
+    let conn = db.connect_limbo();
+    let aux_path = db.path.with_extension("attach_failed_drop_column.db");
+    conn.execute(format!("ATTACH '{}' AS aux", aux_path.display()))?;
+
+    for name in ["temp", "aux"] {
+        conn.execute(format!("CREATE TABLE {name}.t(a, b)"))?;
+        conn.execute(format!("CREATE VIEW {name}.v AS SELECT b FROM t"))?;
+        conn.execute("BEGIN")?;
+        conn.execute(format!("INSERT INTO {name}.t VALUES (1, 2)"))?;
+        let err = conn
+            .execute(format!("ALTER TABLE {name}.t DROP COLUMN b"))
+            .unwrap_err();
+        assert!(err.to_string().contains("cannot drop column"), "{err}");
+        conn.execute(format!("CREATE TABLE {name}.u(x)"))
+            .context(format!("{name} create"))?;
+        conn.execute("COMMIT").context(format!("{name} commit"))?;
+        assert_eq!(
+            limbo_exec_rows(&conn, &format!("SELECT b FROM {name}.v")),
+            vec![vec![rusqlite::types::Value::Integer(2)]]
+        );
+        assert_eq!(
+            limbo_exec_rows(
+                &conn,
+                &format!("SELECT name FROM {name}.sqlite_schema ORDER BY name")
+            ),
+            vec![
+                vec![rusqlite::types::Value::Text("t".into())],
+                vec![rusqlite::types::Value::Text("u".into())],
+                vec![rusqlite::types::Value::Text("v".into())]
+            ]
+        );
+    }
+    Ok(())
+}
+
 #[turso_macros::test]
 fn test_attach_rejects_initialized_page_size_mismatch(_tmp_db: TempDatabase) -> anyhow::Result<()> {
     let db = attach_enabled_db(DatabaseOpts::new());

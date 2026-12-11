@@ -32,6 +32,9 @@ pub struct VTabModuleImpl {
     pub commit: VtabCommit,
     pub rollback: VtabRollback,
     pub rename: VtabRename,
+    /// Frees a table object without removing what the table keeps, as
+    /// SQLite's xDisconnect does. DROP TABLE calls `destroy` instead.
+    pub disconnect: VtabFnDestroy,
 }
 
 // SAFETY: VTabModuleImpl contains function pointers and a name pointer that are
@@ -69,8 +72,9 @@ impl VTabModuleImpl {
     //       is executed, using the `shell_add_schema` UDF function.
     pub fn create_schema(&self, args: Vec<Value>) -> crate::ExtResult<String> {
         self.create(args).and_then(|(schema, table)| {
-            // Drop the allocated table instance to avoid a memory leak.
-            let result = unsafe { (self.destroy)(table) };
+            // Free the table object. The table itself stays, so this is not
+            // `destroy`.
+            let result = unsafe { (self.disconnect)(table) };
             if result.is_ok() {
                 Ok(schema)
             } else {

@@ -1293,6 +1293,13 @@ pub struct ProgramState {
     /// When a statement subtransaction rolls back, the connection's deferred foreign key violations counter
     /// is reset to this value.
     fk_deferred_violations_when_stmt_started: AtomicIsize,
+    /// Whether the statement changes a schema (`PreparedProgram::changes_schema`)
+    /// inside an explicit transaction. If it fails, its rollback puts back the
+    /// pages with the old schema cookie, and then the connection loads its
+    /// schemas again from them. SQLite loads the schema again when the next
+    /// statement finds that the cookie in the file differs from the cookie of
+    /// the schema in memory (OP_Transaction).
+    pub(crate) reload_schemas_on_rollback: bool,
     /// Immediate foreign key violations tracked during the active statement.
     /// If non-empty at statement end, the statement subtransaction rolls back.
     fk_violations: StmtFkViolations,
@@ -1417,6 +1424,7 @@ impl ProgramState {
             populate_matviews_state: None,
             auto_txn_cleanup: TxnCleanup::None,
             fk_deferred_violations_when_stmt_started: AtomicIsize::new(0),
+            reload_schemas_on_rollback: false,
             fk_violations: StmtFkViolations::default(),
             rowsets: FxHashMap::default(),
             spare_agg_payloads: Vec::new(),
@@ -1638,6 +1646,7 @@ impl ProgramState {
         self.auto_txn_cleanup = TxnCleanup::None;
         self.fk_violations.clear();
         *self.fk_deferred_violations_when_stmt_started.get_mut() = 0;
+        self.reload_schemas_on_rollback = false;
         if !self.rowsets.is_empty() {
             self.rowsets.clear();
         }
@@ -2021,7 +2030,7 @@ impl ProgramState {
     /// while FK bookkeeping still needs cleanup.
     pub fn end_statement(
         &mut self,
-        connection: &Connection,
+        connection: &Arc<Connection>,
         pager: &Arc<Pager>,
         end_statement: EndStatement,
     ) -> Result<()> {
@@ -2045,6 +2054,7 @@ impl ProgramState {
                 "write statement kept changes that never reached its materialized views"
             );
         }
+        let reload_schemas = std::mem::take(&mut self.reload_schemas_on_rollback);
         // If begin_statement was never called, no savepoint/FK cleanup needed.
         if !self.has_stmt_transaction {
             return Ok(());
@@ -2141,6 +2151,13 @@ impl ProgramState {
                     err
                 } else {
                     None
+                };
+
+                let pager_err = match pager_err {
+                    None if reload_schemas => connection
+                        .reload_schemas_after_statement_rollback(pager)
+                        .err(),
+                    pager_err => pager_err,
                 };
 
                 // Always restore FK violation counters on statement rollback,
@@ -2538,6 +2555,12 @@ pub struct PreparedProgram {
     /// Whether the program frees a b-tree (`Insn::Destroy`) or the storage of an
     /// index method (`Insn::IndexMethodDestroy`), as DROP TABLE and DROP INDEX do.
     pub destroys_btree: bool,
+    /// Whether the program changes the schema: it sets the schema cookie or
+    /// loads schema rows (`Insn::SetCookie` of the schema version,
+    /// `Insn::ParseSchema`). If such a statement fails inside an explicit
+    /// transaction, the connection loads its schemas again (see
+    /// `ProgramState::reload_schemas_on_rollback`).
+    pub changes_schema: bool,
 }
 
 #[derive(Clone)]
