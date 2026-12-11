@@ -10,7 +10,7 @@ use crate::{
             emit_cdc_autocommit_commit, emit_cdc_delete, emit_index_column_value_old_image,
             emit_partial_index_where_old_image, emit_program_for_select,
             gencol::emit_row_from_cursor, get_triggers_including_temp, has_triggers_including_temp,
-            OperationMode, TriggerTime,
+            prepare_cdc_if_necessary, OperationMode, TriggerTime,
         },
         eqp::eqp_detail_for_table_op,
         expr::{
@@ -31,7 +31,7 @@ use crate::{
         trigger_exec::{fire_trigger, TriggerContext},
     },
     vdbe::{
-        builder::{CursorKey, ProgramBuilder},
+        builder::{CursorKey, CursorType, ProgramBuilder},
         insn::{ClearBtreeCount, Insn, RegisterOrLiteral},
     },
     Connection,
@@ -119,17 +119,36 @@ fn emit_row_loop_delete(
         )?;
     }
 
-    // Initialize cursors and other resources needed for query execution
-    InitLoop::emit(
+    // A DELETE prepares its own CDC cursor, because a RowSet DELETE can skip
+    // InitLoop (see opens_cursors_after_rowset_plan).
+    let target = plan
+        .table_references
+        .joined_tables()
+        .first()
+        .expect("DELETE always has one joined table");
+    if let Some((cdc_cursor_id, _)) = prepare_cdc_if_necessary(
         program,
-        &mut t_ctx,
-        &plan.table_references,
-        &mut [],
-        &OperationMode::DELETE,
-        &plan.where_clause,
-        &join_order,
-        &mut plan.non_from_clause_subqueries,
-    )?;
+        t_ctx.resolver.schema(),
+        target.namespace.database_id,
+        Some(&target.table.legacy_name()),
+    )? {
+        t_ctx.cdc_cursor_id = Some(cdc_cursor_id);
+    }
+
+    // InitLoop opens the cursors here, unless the DELETE opens them after its
+    // RowSet plan.
+    if !opens_cursors_after_rowset_plan(plan) {
+        InitLoop::emit(
+            program,
+            &mut t_ctx,
+            &plan.table_references,
+            &mut [],
+            &OperationMode::DELETE,
+            &plan.where_clause,
+            &join_order,
+            &mut plan.non_from_clause_subqueries,
+        )?;
+    }
 
     // If there's a rowset_plan, materialize rowids into a RowSet first and then iterate the RowSet
     // to delete the rows.
@@ -247,10 +266,38 @@ fn emit_row_loop_delete(
     Ok(())
 }
 
-/// Fills the RowSet of a DELETE with the rowids that its RowSet plan finds, and
-/// opens the target table and its indexes for writing, for
-/// [emit_row_loop_delete]. It returns the cursor of the target table, or `None`
-/// when the DELETE has no RowSet plan.
+/// Whether a DELETE opens the cursors of its target table after its RowSet
+/// plan, in [emit_delete_rowset], instead of before it, in InitLoop. If so,
+/// OpenWrite reuses each cursor that the RowSet plan opened to read, and the
+/// DELETE creates each cursor once. A DELETE from a virtual table still runs
+/// InitLoop, which opens the cursor for writing and begins the transaction of
+/// the table. So does a DELETE that writes an index with an index method,
+/// because an index method can do its write checks on the first open only.
+/// FTS does: it checks that its store can be written only when its first open
+/// is for writing (`FtsCursor::open_write` returns early on an open cursor).
+fn opens_cursors_after_rowset_plan(plan: &DeletePlan) -> bool {
+    let target = plan
+        .table_references
+        .joined_tables()
+        .first()
+        .expect("DELETE always has one joined table");
+    plan.rowset_plan.is_some()
+        && target.table.btree().is_some()
+        && !plan
+            .indexes
+            .iter()
+            .any(|index| index.index_method.is_some())
+}
+
+/// Fills the RowSet of a DELETE with the rowids that its RowSet plan finds.
+/// Then it opens for writing the target table and the indexes that the DELETE
+/// writes. It returns the cursor of the target table, or `None` when the
+/// DELETE has no RowSet plan. [emit_row_loop_delete] calls it.
+///
+/// For a B-tree table, the opens are correct whether or not InitLoop opened
+/// the cursors before the RowSet plan (see [opens_cursors_after_rowset_plan]),
+/// because OpenWrite reuses an open cursor. For a virtual table, InitLoop must
+/// open the cursor first. This function closes that cursor and returns it.
 ///
 /// This function is not inlined, so that the RowSet plan is not in the stack
 /// frame of [emit_row_loop_delete], which is on the recursive path of nested
@@ -277,44 +324,55 @@ fn emit_delete_rowset(
     // Execute the rowset SELECT plan to populate the rowset.
     program.nested(|program| emit_program_for_select(program, resolver, rowset_plan))?;
 
-    // Close the read cursor(s) opened by the rowset plan before opening for writing
-    let table_ref = plan.table_references.joined_tables().first().unwrap();
-    let table_cursor_id_read = program.resolve_cursor_id(&CursorKey::table(table_ref.internal_id));
-    program.emit_insn(Insn::Close {
-        cursor_id: table_cursor_id_read,
-    });
-
-    // Open the table cursor for writing
-    let table_cursor_id = table_cursor_id_read;
-
-    if let Some(btree_table) = table_ref.table.btree() {
-        program.emit_insn(Insn::OpenWrite {
+    let table_ref = plan
+        .table_references
+        .joined_tables()
+        .first()
+        .expect("DELETE always has one joined table");
+    let Some(btree_table) = table_ref.table.btree() else {
+        // InitLoop opened the cursor of a virtual table, and the RowSet plan
+        // read it. Close it before the deletes. VUpdate does not read the
+        // cursor: it finds the table through the type of the cursor.
+        let table_cursor_id = program.resolve_cursor_id(&CursorKey::table(table_ref.internal_id));
+        program.emit_insn(Insn::Close {
             cursor_id: table_cursor_id,
-            root_page: RegisterOrLiteral::Literal(btree_table.root_page),
-            db: table_ref.namespace.database_id,
         });
+        return Ok(Some(table_cursor_id));
+    };
 
-        // Open the indexes that the DELETE writes. IdxDelete uses the first
-        // cursor with the key of its index, which InitLoop or the RowSet plan
-        // already opened, so reuse that cursor. OpenWrite on an open cursor
-        // with the same root page does not allocate a new cursor.
-        let write_indices = indexes_written_by_delete(
-            program,
-            resolver,
-            table_ref.namespace,
-            table_ref.table.name(),
-        );
-        for index in &write_indices {
-            let index_cursor_id = program.alloc_cursor_index_if_not_exists(
-                CursorKey::index(table_ref.internal_id, index.clone()),
-                index,
-            )?;
-            program.emit_insn(Insn::OpenWrite {
-                cursor_id: index_cursor_id,
-                root_page: RegisterOrLiteral::Literal(index.root_page),
-                db: table_ref.namespace.database_id,
-            });
-        }
+    // Open the table and the indexes that the DELETE writes. OpenWrite on an
+    // open cursor with the same root page does not create a new cursor, so a
+    // cursor that InitLoop or the RowSet plan opened is also the cursor that
+    // writes.
+    let db = table_ref.namespace.database_id;
+    let root_page = btree_table.root_page;
+    let table_cursor_id = program.alloc_cursor_id_keyed_if_not_exists(
+        CursorKey::table(table_ref.internal_id),
+        CursorType::BTreeTable(btree_table),
+    );
+    program.emit_insn(Insn::OpenWrite {
+        cursor_id: table_cursor_id,
+        root_page: RegisterOrLiteral::Literal(root_page),
+        db,
+    });
+    // IdxDelete uses the first cursor with the key of its index, so open that
+    // cursor for writing.
+    let write_indices = indexes_written_by_delete(
+        program,
+        resolver,
+        table_ref.namespace,
+        table_ref.table.name(),
+    );
+    for index in &write_indices {
+        let index_cursor_id = program.alloc_cursor_index_if_not_exists(
+            CursorKey::index(table_ref.internal_id, index.clone()),
+            index,
+        )?;
+        program.emit_insn(Insn::OpenWrite {
+            cursor_id: index_cursor_id,
+            root_page: RegisterOrLiteral::Literal(index.root_page),
+            db,
+        });
     }
     Ok(Some(table_cursor_id))
 }
