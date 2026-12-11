@@ -7,9 +7,11 @@
 # script starts a throwaway PostgreSQL container with Docker, runs the
 # command, and removes the container.
 #
-# The default is PostgreSQL 18, the version in postgres/version. To try
-# another version locally, set POSTGRES_VERSION to a tag of the postgres
-# Docker image, for example POSTGRES_VERSION=17.
+# The default is the PostgreSQL release in postgres/version. It names an
+# exact minor release, because a tag such as "18" moves to each new minor
+# release, and a minor release can change behavior that the tests check.
+# To try another version locally, set POSTGRES_VERSION to a tag of the
+# postgres Docker image, for example POSTGRES_VERSION=17.
 set -euo pipefail
 
 VERSION_FILE="$(dirname "${BASH_SOURCE[0]}")/../version"

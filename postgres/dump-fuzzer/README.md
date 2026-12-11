@@ -54,7 +54,7 @@ panic and cannot run the `fuzz` subcommand. Debug builds also support unwinding.
 The SQL Tests workflow runs the `PostgreSQL dump differential fuzzer` job on
 pull requests, pushes to main, and manual workflow dispatches. It checks the
 fuzzer and comparator, then runs 100 cases with an automatic seed, the compatible profile,
-and `--fail-fast` against PostgreSQL 18, the version in `postgres/version`. Known
+and `--fail-fast` against PostgreSQL 18.7, the version in `postgres/version`. Known
 failing opt-in features remain disabled. CI builds and checks the fuzzer with
 the `pg-dump-fuzzer` Cargo profile; the database server still uses the release
 profile.
@@ -344,7 +344,7 @@ progress, and database campaigns. Generation modules do not launch databases.
 ## Generated workloads
 
 The generator covers simple tables, indexes, data, and optional access-control
-statements. The reference server is PostgreSQL 18, the version in
+statements. The reference server is PostgreSQL 18.7, the version in
 `postgres/version`, which `with-postgres.sh` starts by default.
 
 | SQL surface | Generator coverage |

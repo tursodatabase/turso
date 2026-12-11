@@ -634,7 +634,7 @@ expect error {
     new row violates row-level security policy for table "rw_docs_26"
 }
 
-test insert-on-conflict-do-update-with-where-skips-the-row-before-checking-it {
+test insert-on-conflict-do-update-checks-the-row-before-the-where {
     CREATE ROLE rw_alice_27;
     CREATE TABLE rw_docs_27 (id INT PRIMARY KEY, owner TEXT, n INT);
     INSERT INTO rw_docs_27 VALUES (1, 'someone else', 1);
@@ -646,10 +646,50 @@ test insert-on-conflict-do-update-with-where-skips-the-row-before-checking-it {
     SET ROLE rw_alice_27;
     INSERT INTO rw_docs_27 VALUES (1, 'rw_alice_27', 10)
         ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE rw_docs_27.n > 5;
-    SELECT id, owner, n FROM rw_docs_27;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy \(USING expression\) for table "rw_docs_27"
+}
+
+# The WHERE would divide by zero if it read the row, so the error says
+# whether it read a row that the SELECT policies hide.
+test insert-on-conflict-do-update-where-cannot-read-a-row-select-policies-hide {
+    CREATE ROLE rw_alice_32;
+    CREATE TABLE rw_docs_32 (id INT PRIMARY KEY, owner TEXT, n INT);
+    INSERT INTO rw_docs_32 VALUES (1, 'someone else', 0);
+    ALTER TABLE rw_docs_32 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY anything ON rw_docs_32 FOR INSERT WITH CHECK (true);
+    CREATE POLICY own ON rw_docs_32 FOR SELECT USING (owner = current_user);
+    CREATE POLICY change ON rw_docs_32 FOR UPDATE USING (true);
+    GRANT SELECT, INSERT, UPDATE ON rw_docs_32 TO rw_alice_32;
+    SET ROLE rw_alice_32;
+    INSERT INTO rw_docs_32 VALUES (1, 'rw_alice_32', 10)
+        ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE 1 / rw_docs_32.n > 0;
+}
+@sqlstate 42501
+expect error {
+    new row violates row-level security policy \(USING expression\) for table "rw_docs_32"
+}
+
+test insert-on-conflict-do-update-where-decides-for-a-row-the-policies-allow {
+    CREATE ROLE rw_alice_33;
+    CREATE TABLE rw_docs_33 (id INT PRIMARY KEY, owner TEXT, n INT);
+    INSERT INTO rw_docs_33 VALUES (1, 'rw_alice_33', 1), (3, 'rw_alice_33', 9);
+    ALTER TABLE rw_docs_33 ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY own ON rw_docs_33 USING (owner = current_user);
+    GRANT SELECT, INSERT, UPDATE ON rw_docs_33 TO rw_alice_33;
+    SET ROLE rw_alice_33;
+    INSERT INTO rw_docs_33 VALUES (1, 'rw_alice_33', 10), (2, 'rw_alice_33', 20),
+        (3, 'rw_alice_33', 30)
+        ON CONFLICT (id) DO UPDATE SET n = excluded.n WHERE rw_docs_33.n > 5;
+    RESET ROLE;
+    SELECT id, n FROM rw_docs_33 ORDER BY id;
 }
 expect {
-    1|someone else|1
+    1|1
+    2|20
+    3|30
 }
 
 test insert-on-conflict-do-nothing-skips-a-row-the-policies-hide {
