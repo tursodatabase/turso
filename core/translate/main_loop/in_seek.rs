@@ -31,7 +31,8 @@ pub(super) fn emit_in_seek_start(
     let outer_loop_start = program.allocate_label();
     program.preassign_label_to_next_insn(outer_loop_start);
     let next_value = program.allocate_label();
-    let seek_reg = emit_in_seek_key(
+    let seek_reg = program.alloc_register();
+    emit_in_seek_key(
         program,
         table_references,
         resolver,
@@ -39,6 +40,8 @@ pub(super) fn emit_in_seek_start(
         source,
         source_cursor_id,
         next_value,
+        seek_reg,
+        0,
     )?;
     if index.is_none() {
         program.emit_insn(Insn::SeekRowid {
@@ -77,11 +80,12 @@ pub(super) fn emit_in_seek_start(
     })
 }
 
-/// Read the current `IN` value into a new register and return it as a seek
-/// key. A NULL value matches nothing, so it jumps to `next_value`. An index
-/// holds encoded values, so the key is encoded as for any other index seek.
-/// Values of a literal list are encoded when they are inserted into the
+/// Read the current `IN` value into `seek_reg` as the seek key column at
+/// `key_pos`. A NULL value matches nothing, so it jumps to `next_value`. An
+/// index holds encoded values, so the key is encoded as for any other index
+/// seek. Values of a literal list are encoded when they are inserted into the
 /// ephemeral index, so they are not encoded again here.
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_key(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -90,8 +94,9 @@ pub(super) fn emit_in_seek_key(
     source: &InSeekSource,
     source_cursor_id: CursorID,
     next_value: BranchOffset,
-) -> Result<usize> {
-    let seek_reg = program.alloc_register();
+    seek_reg: usize,
+    key_pos: usize,
+) -> Result<()> {
     program.emit_insn(Insn::Column {
         cursor_id: source_cursor_id,
         column: 0,
@@ -109,12 +114,12 @@ pub(super) fn emit_in_seek_key(
             index,
             seek_reg,
             [None],
-            0,
+            key_pos,
             None,
             resolver,
         )?;
     }
-    Ok(seek_reg)
+    Ok(())
 }
 
 /// Open or reuse the ephemeral cursor that supplies RHS values for an IN-seek.
