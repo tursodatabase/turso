@@ -16,6 +16,7 @@ use turso_core::{
 use crate::auth_members;
 use crate::classes::{self, ClassCatalog};
 use crate::function_catalog::{self, FunctionCatalog};
+use crate::indexes;
 use crate::namespace::{self, acl::NamespaceAcls};
 use crate::roles::{self, RoleCatalog};
 
@@ -42,13 +43,12 @@ pub(crate) fn load_steps() -> Vec<Box<dyn LoadStep>> {
     ]
 }
 
-/// Loads the frontend's schema state. It reads five tables in order:
-/// classes, roles, memberships, functions, schemas. `reading` is the table
-/// being read now, None before the first one. When a table ends, its rows
-/// go into `classes`, `roles`, `functions` or `namespace_acls`. The step
-/// stores the result only after the last table, because a statement must
-/// never see classes without their roles. The schemas come after the roles,
-/// which their privileges name.
+/// Loads the frontend's schema state. It reads the tables of [`Table`] in
+/// order. `reading` is the table being read now, None before the first one.
+/// When a table ends, its rows go into `classes`, `roles`, `functions` or
+/// `namespace_acls`. The step stores the result only after the last table,
+/// because a statement must never see classes without their roles. The
+/// schemas come after the roles, which their privileges name.
 #[derive(Default)]
 struct SchemaStateRows {
     reading: Option<TableRows>,
@@ -63,48 +63,64 @@ struct TableRows {
     rows: Vec<Vec<Value>>,
 }
 
-#[derive(Clone, Copy)]
+/// The tables that the schema state is loaded from, in the order of the
+/// load.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Table {
     Classes,
+    /// `pg_index`, for the table of each index.
+    Indexes,
     Roles,
     Memberships,
     Functions,
     Namespaces,
 }
 
+impl Table {
+    const ALL: [Table; 6] = [
+        Table::Classes,
+        Table::Indexes,
+        Table::Roles,
+        Table::Memberships,
+        Table::Functions,
+        Table::Namespaces,
+    ];
+
+    /// The query that reads the table, None when the database does not
+    /// have it.
+    fn query(self, schema: &Schema) -> turso_core::Result<Option<String>> {
+        Ok(match self {
+            Table::Classes => classes::schema_state_query(schema)?,
+            Table::Indexes => indexes::schema_state_query(schema),
+            Table::Roles => roles::schema_state_query(schema),
+            Table::Memberships => auth_members::schema_state_query(schema),
+            Table::Functions => function_catalog::schema_state_query(schema),
+            Table::Namespaces => namespace::acl::schema_state_query(schema),
+        })
+    }
+}
+
 impl LoadStep for SchemaStateRows {
     fn next_query(&mut self, load: &mut SchemaLoad) -> turso_core::Result<Option<LoadQuery>> {
         let schema = load.schema();
-        let next = match self.reading.as_ref().map(|reading| reading.table) {
-            None => classes::schema_state_query(schema)?.map(|sql| (Table::Classes, sql)),
-            Some(Table::Classes) => {
-                roles::schema_state_query(schema).map(|sql| (Table::Roles, sql))
-            }
-            Some(Table::Roles) => {
-                auth_members::schema_state_query(schema).map(|sql| (Table::Memberships, sql))
-            }
-            Some(Table::Memberships) => {
-                function_catalog::schema_state_query(schema).map(|sql| (Table::Functions, sql))
-            }
-            Some(Table::Functions) => {
-                namespace::acl::schema_state_query(schema).map(|sql| (Table::Namespaces, sql))
-            }
-            Some(Table::Namespaces) => None,
-        };
-        // Stop at the first table that is missing. Memberships point at
-        // roles, so without a roles table there are none to read.
-        let Some((table, sql)) = next else {
-            // No classes table: this database has no schema state at all.
-            if self.reading.is_some() {
-                self.store_schema_state(load)?;
-            }
+        let read = self.reading.as_ref().map(|reading| reading.table);
+        // No classes table: this database has no schema state at all.
+        if read.is_none() && Table::Classes.query(schema)?.is_none() {
             return Ok(None);
-        };
-        self.reading = Some(TableRows {
-            table,
-            rows: Vec::new(),
-        });
-        Ok(Some(LoadQuery::engine_metadata_read(sql)))
+        }
+        // A table that is missing has no rows. A database that the frontend
+        // never opened writable has no stored catalog tables.
+        for table in Table::ALL.into_iter().filter(|table| Some(*table) > read) {
+            if let Some(sql) = table.query(schema)? {
+                self.reading = Some(TableRows {
+                    table,
+                    rows: Vec::new(),
+                });
+                return Ok(Some(LoadQuery::engine_metadata_read(sql)));
+            }
+        }
+        self.store_schema_state(load)?;
+        Ok(None)
     }
 
     fn row(&mut self, _load: &mut SchemaLoad, row: &Row) -> turso_core::Result<()> {
@@ -113,12 +129,11 @@ impl LoadStep for SchemaStateRows {
         Ok(())
     }
 
-    fn end_of_rows(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
+    fn end_of_rows(&mut self, _load: &mut SchemaLoad) -> turso_core::Result<()> {
         let TableRows { table, rows } = self.reading.as_ref().expect("rows belong to a statement");
         match table {
-            Table::Classes => {
-                self.classes = ClassCatalog::build(load.schema(), rows)?;
-            }
+            Table::Classes => self.classes = ClassCatalog::from_rows(rows)?,
+            Table::Indexes => self.classes.set_index_tables(rows)?,
             Table::Roles => self.roles = RoleCatalog::new(rows, &[])?,
             Table::Memberships => self.roles.set_memberships(rows)?,
             Table::Functions => self.functions = FunctionCatalog::new(rows)?,
@@ -132,8 +147,9 @@ impl LoadStep for SchemaStateRows {
 
 impl SchemaStateRows {
     fn store_schema_state(&mut self, load: &mut SchemaLoad) -> turso_core::Result<()> {
+        let classes = std::mem::take(&mut self.classes).complete(load.schema())?;
         load.schema_mut()?.dialect_schema = Some(Arc::new(SchemaState {
-            classes: Arc::new(std::mem::take(&mut self.classes)),
+            classes: Arc::new(classes),
             roles: Arc::new(std::mem::take(&mut self.roles)),
             functions: Arc::new(std::mem::take(&mut self.functions)),
             namespace_acls: Arc::new(std::mem::take(&mut self.namespace_acls)),

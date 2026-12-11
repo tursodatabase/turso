@@ -54,7 +54,7 @@ use turso_ext::{
     ConstraintInfo, ConstraintOp, ConstraintUsage, IndexInfo, OrderByInfo, ResultCode,
 };
 use turso_pg_catalog::{
-    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum,
+    is_writable_object, BuiltinRows, CatalogTable, ObjectCatalog, PgDescription, PgEnum, PgIndex,
     PgInitPrivs, PgNamespace, PgSequence, RowObject, RowSink,
 };
 use turso_pg_parser::sqlstate::SQLSTATE_READ_ONLY_SQL_TRANSACTION;
@@ -82,7 +82,7 @@ pub(crate) const TABLE_INIT: TableInit = TableInit {
 
 /// Each catalog that the frontend serves from its built-in rows and its
 /// stored table.
-static CATALOG_TABLES: LazyLock<[Catalog; 5]> = LazyLock::new(|| {
+static CATALOG_TABLES: LazyLock<[Catalog; 6]> = LazyLock::new(|| {
     [
         // CREATE SCHEMA and DROP SCHEMA write it, and the schema loader
         // reads it.
@@ -98,6 +98,9 @@ static CATALOG_TABLES: LazyLock<[Catalog; 5]> = LazyLock::new(|| {
         // CREATE SEQUENCE and the statements that make a serial or identity
         // column write it, and DROP SEQUENCE deletes its row.
         Catalog::of::<PgSequence>(),
+        // The statements that create and drop an index write it, and the
+        // load of the schema state reads the table of each index.
+        Catalog::of::<PgIndex>(),
     ]
 });
 
@@ -1097,8 +1100,8 @@ mod tests {
         assert_eq!(row[3], Value::from_i64(i64::from(b'i')));
         assert_eq!(row[4], Value::from_text("{postgres=r/postgres}"));
 
-        // pg_index is not on the list, but its vectors would be read so.
-        let index = Catalog::of::<turso_pg_catalog::PgIndex>();
+        // pg_index: indkey is an int2vector.
+        let index = catalog::<PgIndex>();
         let indkey = index.columns().iter().position(|c| *c == "indkey").unwrap();
         let mut row = vec![Value::Null; index.column_count()];
         row[indkey] = Value::from_text("1 3");
