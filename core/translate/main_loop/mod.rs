@@ -65,7 +65,7 @@ use in_seek::{
 pub(crate) use init::{init_distinct, InitLoop};
 use multi_index::emit_multi_index_scan_loop;
 pub(crate) use open::OpenLoop;
-use seek::{encode_seek_keys_for_custom_types, SeekEmitter};
+use seek::{encode_seek_keys_for_custom_types, InValuesSkip, SeekEmitter};
 
 #[derive(Debug)]
 pub struct LeftJoinMetadata {

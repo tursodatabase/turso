@@ -203,6 +203,27 @@ pub(super) struct SeekEmitter<'a, 'plan> {
     /// The cursor of the IN values, when the key has an IN column. Then
     /// `loop_end` is the label that reads the next IN value.
     in_values_cursor_id: Option<CursorID>,
+    /// How a seek that misses skips the IN values that cannot match.
+    in_values_skip: Option<InValuesSkip>,
+}
+
+/// The loop of the IN values of a seek key, when the IN column is the last
+/// column of the key and the scan reads the values in ascending order. A
+/// seek that misses, or a `Next` after the rows of one value, stops on the
+/// first row after the key. A value before the value in that row cannot
+/// match, because its rows would come before that row. So the loop goes on
+/// from the first value at or after the value in that row. When that row has
+/// other values in the key columns before the IN column, no value that is
+/// left can match.
+pub(super) struct InValuesSkip {
+    /// The cursor of the IN values.
+    pub cursor_id: CursorID,
+    /// The position of the IN column in the key.
+    pub key_pos: usize,
+    /// The label that seeks with the current value.
+    pub next_value: BranchOffset,
+    /// The label to go to when no value is left.
+    pub values_end: BranchOffset,
 }
 
 impl<'a, 'plan> SeekEmitter<'a, 'plan> {
@@ -228,7 +249,13 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             seek_index,
             is_index: seek_index.is_some(),
             in_values_cursor_id: None,
+            in_values_skip: None,
         }
+    }
+
+    pub(super) fn with_in_values_skip(mut self, skip: InValuesSkip) -> Self {
+        self.in_values_skip = Some(skip);
+        self
     }
 
     /// Read the IN column of the key from `cursor_id`, which is positioned on
