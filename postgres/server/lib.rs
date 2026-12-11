@@ -566,12 +566,14 @@ impl ExtendedQueryHandler for TursoPgHandler {
             .collect();
 
         if has_no_statements(&target.statement)? {
+            check_described_parameter_count(param_types.len())?;
             return Ok(DescribeStatementResponse::new(param_types, vec![]));
         }
         let stmt = conn.prepare(&target.statement).map_err(pg_error)?;
         // List as many parameters as a Bind must supply: a $N past the
         // declared types is text.
         let required = required_parameter_count(param_types.len(), stmt.parameters_count());
+        check_described_parameter_count(required)?;
         param_types.resize(required, Type::TEXT);
 
         let fields = describe_fields(&stmt, &Format::UnifiedText)?;
@@ -1085,6 +1087,27 @@ fn bind_portal_parameters(
 /// counts them.
 fn required_parameter_count(declared_types: usize, query_parameters: usize) -> usize {
     declared_types.max(query_parameters)
+}
+
+/// The most parameters that a ParameterDescription can list. pgwire refuses
+/// to encode a message of more than 30000 bytes, which is 7498 oids after the
+/// 4-byte length and 2-byte count, and then closes the connection.
+const MAX_DESCRIBED_PARAMETERS: usize = 7498;
+
+/// Refuses, with 0A000, to describe a statement with more parameters than a
+/// ParameterDescription can list, before the list is built. The highest `$N`
+/// of a query has no limit, so a single `$2147483647` would otherwise make
+/// the server allocate the list and abort.
+fn check_described_parameter_count(parameters: usize) -> PgWireResult<()> {
+    if parameters <= MAX_DESCRIBED_PARAMETERS {
+        return Ok(());
+    }
+    Err(wire_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!(
+            "Describe of a statement with {parameters} parameters is not supported (at most {MAX_DESCRIBED_PARAMETERS})"
+        ),
+    ))
 }
 
 /// Refuses a Bind whose number of values is not the number of parameters of
@@ -2399,6 +2422,70 @@ mod tests {
             }
             assert_eq!(tags, b"1tnZ", "{query:?}");
         }
+    }
+
+    /// A `$N` can be as high as `$2147483647`, and a ParameterDescription can
+    /// list at most 7498 parameters, so Describe refuses a statement with
+    /// more before it builds the list. The connection stays usable.
+    #[test]
+    fn describe_of_a_statement_with_too_many_parameters_is_refused() {
+        let (mut client, _conn) = copy_test_client();
+        // (query, int4 types declared in Parse, parameters of the statement)
+        let cases: [(&str, u16, usize); 4] = [
+            ("SELECT $7499::int", 0, 7499),
+            ("SELECT $2147483647::int", 0, 2147483647),
+            ("SELECT 1", 7499, 7499),
+            ("", 7499, 7499),
+        ];
+        for (query, types, parameters) in cases {
+            let mut parse = vec![0];
+            parse.extend_from_slice(query.as_bytes());
+            parse.push(0);
+            parse.extend_from_slice(&types.to_be_bytes());
+            for _ in 0..types {
+                parse.extend_from_slice(&Type::INT4.oid().to_be_bytes());
+            }
+            client.write_message(b'P', &parse).unwrap();
+            client.write_message(b'D', b"S\0").unwrap();
+            let events = sync_and_read(&mut client);
+            let [BackendEvent::Other(b'1'), BackendEvent::ErrorResponse(fields), BackendEvent::ReadyForQuery(b'I')] =
+                &events[..]
+            else {
+                panic!("{query:?}: {events:?}");
+            };
+            assert_eq!(fields[&b'C'], SQLSTATE_FEATURE_NOT_SUPPORTED);
+            assert_eq!(
+                fields[&b'M'],
+                format!(
+                    "Describe of a statement with {parameters} parameters is not supported (at most 7498)"
+                )
+            );
+        }
+
+        // The most that fits is listed in full, as text.
+        client
+            .write_message(b'P', b"\0SELECT $7498::int AS v\0\0\0")
+            .unwrap();
+        client.write_message(b'D', b"S\0").unwrap();
+        client.write_message(b'S', b"").unwrap();
+        let mut messages = Vec::new();
+        while messages.last().map(|(tag, _)| *tag) != Some(b'Z') {
+            messages.push(client.read_message().unwrap());
+        }
+        let tags: Vec<u8> = messages.iter().map(|(tag, _)| *tag).collect();
+        assert_eq!(tags, b"1tTZ");
+        let description = &messages[1].1;
+        assert_eq!(description.len(), 2 + 4 * 7498);
+        assert_eq!(description[..2], 7498u16.to_be_bytes());
+        assert!(description[2..]
+            .chunks(4)
+            .all(|oid| oid == Type::TEXT.oid().to_be_bytes()));
+
+        let events = client.simple_query("SELECT 1").unwrap();
+        assert!(
+            matches!(events.get(1), Some(BackendEvent::DataRow(_))),
+            "{events:?}"
+        );
     }
 
     /// As in PostgreSQL, a Bind of an empty statement must have one format
