@@ -719,10 +719,18 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         }
     };
     match node {
-        NodeEnum::ViewStmt(_)
-        | NodeEnum::IndexStmt(_)
-        | NodeEnum::CreatePolicyStmt(_)
-        | NodeEnum::AlterPolicyStmt(_) => stored.expressions.push(node),
+        NodeEnum::ViewStmt(_) | NodeEnum::IndexStmt(_) => stored.expressions.push(node),
+        // The walk of pg_query does not go into the conditions of a policy.
+        NodeEnum::CreatePolicyStmt(policy) => {
+            stored
+                .expressions
+                .extend(policy_conditions(&policy.qual, &policy.with_check));
+        }
+        NodeEnum::AlterPolicyStmt(policy) => {
+            stored
+                .expressions
+                .extend(policy_conditions(&policy.qual, &policy.with_check));
+        }
         NodeEnum::CreateTableAsStmt(create) => {
             if create.objtype == pg_query::protobuf::ObjectType::ObjectMatview as i32 {
                 stored.expressions.push(node);
@@ -750,6 +758,16 @@ fn collect_stored_expressions<'a>(node: &'a NodeEnum, stored: &mut StoredExpress
         }
         _ => {}
     }
+}
+
+/// The USING and WITH CHECK conditions of a policy, where it has them.
+fn policy_conditions<'a>(
+    qual: &'a Option<Box<pg_query::protobuf::Node>>,
+    with_check: &'a Option<Box<pg_query::protobuf::Node>>,
+) -> impl Iterator<Item = &'a NodeEnum> {
+    [qual, with_check]
+        .into_iter()
+        .filter_map(|condition| condition.as_deref()?.node.as_ref())
 }
 
 /// The string constants that `constraints` give as the default of a column or
@@ -1060,6 +1078,19 @@ mod tests {
         assert_eq!(
             constants(check),
             [(check.find("'t'").unwrap(), "t".to_string())]
+        );
+        let policy = "CREATE POLICY p ON r USING ('t'::regclass IS NOT NULL) WITH CHECK ('u'::regtype IS NOT NULL)";
+        assert_eq!(
+            constants(policy),
+            [
+                (policy.find("'t'").unwrap(), "t".to_string()),
+                (policy.find("'u'").unwrap(), "u".to_string()),
+            ]
+        );
+        let alter = "ALTER POLICY p ON r USING ('t'::regclass IS NOT NULL)";
+        assert_eq!(
+            constants(alter),
+            [(alter.find("'t'").unwrap(), "t".to_string())]
         );
         let domain = "CREATE DOMAIN d AS regclass DEFAULT 't' CHECK (value <> 'u'::regclass)";
         assert_eq!(
