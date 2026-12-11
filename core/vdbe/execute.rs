@@ -14856,12 +14856,13 @@ pub fn op_sequence_begin_inner_tx(
             db,
             path_kind_reg,
             saved_outer_reg,
+            read_only,
         },
         insn
     );
 
     let conn = connection.clone();
-    if conn.is_tx_read_only() {
+    if !read_only && conn.is_tx_read_only() {
         return Err(LimboError::ReadOnly.into());
     }
     let Some(mv_store) = conn.mv_store_for_db(*db) else {
@@ -14952,6 +14953,7 @@ pub fn op_sequence_commit_inner_tx(
             path_kind_reg,
             saved_outer_reg,
             status_reg,
+            read_only,
         },
         insn
     );
@@ -14990,6 +14992,21 @@ pub fn op_sequence_commit_inner_tx(
             .into());
         }
     };
+
+    if *read_only {
+        if let Some((inner_tx_id, _)) = conn.get_mv_tx_for_db(*db) {
+            if mv_store.is_tx_rollbackable(inner_tx_id) {
+                mv_store.rollback_tx(inner_tx_id, pager.clone(), &conn, *db);
+            }
+        }
+        state.sequence_inner_tx_pending = None;
+        conn.set_mv_tx_for_db(*db, saved_outer);
+        state
+            .registers
+            .set_value(*status_reg, Value::from_i64(SEQ_COMMIT_STATUS_OK));
+        state.pc += 1;
+        return Ok(InsnFunctionStepResult::Step);
+    }
 
     // First entry for this opcode invocation: build the
     // CommitStateMachine. On subsequent re-entries (after a yielded

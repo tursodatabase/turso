@@ -236,6 +236,7 @@ pub fn emit_disk_read_nextval(
         db: database_id,
         path_kind_reg,
         saved_outer_reg,
+        read_only: false,
     });
 
     program.emit_insn(Insn::OpenWrite {
@@ -401,6 +402,7 @@ pub fn emit_disk_read_nextval(
         path_kind_reg,
         saved_outer_reg,
         status_reg,
+        read_only: false,
     });
 
     // status_reg: 0 = Ok, 1 = ConflictRetry. If conflict, loop back to
@@ -483,6 +485,7 @@ pub fn emit_disk_advance_past(
         db: database_id,
         path_kind_reg,
         saved_outer_reg,
+        read_only: false,
     });
 
     program.emit_insn(Insn::OpenWrite {
@@ -644,6 +647,7 @@ pub fn emit_disk_advance_past(
         path_kind_reg,
         saved_outer_reg,
         status_reg,
+        read_only: false,
     });
 
     let after_retry_label = program.allocate_label();

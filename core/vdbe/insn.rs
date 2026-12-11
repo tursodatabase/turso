@@ -1974,6 +1974,9 @@ pub enum Insn {
         db: usize,
         path_kind_reg: usize,
         saved_outer_reg: usize,
+        /// The inner tx only reads: it also begins on a read-only
+        /// connection, and the matching commit rolls it back.
+        read_only: bool,
     },
     /// Commit the autonomous inner transaction started by a matching
     /// `SequenceBeginInnerTx`. Multi-step: drives the inner's
@@ -1997,6 +2000,7 @@ pub enum Insn {
         path_kind_reg: usize,
         saved_outer_reg: usize,
         status_reg: usize,
+        read_only: bool,
     },
     /// Compute the next value of a sequence from the just-read watermark row.
     /// Pure synchronous arithmetic — no I/O. The caller (translator) emits
