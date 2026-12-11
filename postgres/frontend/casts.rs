@@ -745,7 +745,7 @@ fn to_numeric(value: &Value, source: CastType) -> Result<Value> {
 
 /// The integer that the numeric `text` rounds to, half away from zero, as
 /// PostgreSQL's numeric to integer casts do.
-fn numeric_text_to_i64(text: &str, target: CastType) -> Result<i64> {
+pub(crate) fn numeric_text_to_i64(text: &str, target: CastType) -> Result<i64> {
     let text = text.trim();
     let message = match text {
         "NaN" => Some("cannot convert NaN to "),

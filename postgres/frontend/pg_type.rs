@@ -19,6 +19,7 @@ mod integer_operators;
 mod json;
 mod length;
 mod macaddr;
+mod money;
 mod name;
 mod network;
 mod network_functions;
