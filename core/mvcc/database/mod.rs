@@ -6049,7 +6049,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         maybe_index_id: Option<MVTableId>,
     ) -> Result<bool> {
         tracing::trace!("update(tx_id={}, row.id={:?})", tx_id, row.id);
-        if !self.delete_from_table_or_index(tx_id, row.id.clone(), maybe_index_id, None)? {
+        if !self.delete_from_table_or_index(tx_id, row.id.clone(), maybe_index_id, None, None)? {
             // The caller may have read a version created by a transaction that was
             // committing at the time and has aborted since, which removed the version.
             // This transaction depends on that one, so it must abort too.
@@ -6076,7 +6076,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         maybe_index_id: Option<MVTableId>,
     ) -> Result<()> {
         tracing::trace!("upsert(tx_id={}, row.id={:?})", tx_id, row.id);
-        self.delete_from_table_or_index(tx_id, row.id.clone(), maybe_index_id, None)?;
+        self.delete_from_table_or_index(tx_id, row.id.clone(), maybe_index_id, None, None)?;
         self.insert_to_table_or_index(tx_id, row, maybe_index_id)?;
         Ok(())
     }
@@ -6096,16 +6096,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
     /// Returns `true` if the row was successfully deleted, and `false` otherwise.
     ///
     pub fn delete(&self, tx_id: TxID, id: RowID) -> Result<bool> {
-        self.delete_from_table_or_index(tx_id, id, None, None)
+        self.delete_from_table_or_index(tx_id, id, None, None, None)
     }
 
     /// Same as delete() but can delete from a table or an index, indicated by the `maybe_index_id` argument.
+    ///
+    /// `btree_record` is the record of a row that the transaction reads from the B-tree.
+    /// `cursor_chain` is the version chain of the row, if the cursor already has it.
     pub fn delete_from_table_or_index(
         &self,
         tx_id: TxID,
         id: RowID,
         maybe_index_id: Option<MVTableId>,
         btree_record: Option<&ImmutableRecord>,
+        cursor_chain: Option<&RowVersions<A>>,
     ) -> Result<bool> {
         tracing::trace!("delete(tx_id={}, id={:?})", tx_id, id);
         let tx = self
@@ -6114,6 +6118,25 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
         let tx = tx.value();
         turso_assert_eq!(tx.state, TransactionState::Active);
+        if let Some(row_versions) = cursor_chain {
+            turso_assert!(
+                btree_record.is_none(),
+                "a cursor reads a row from the MvStore or from the B-tree"
+            );
+            let mut versions = row_versions.write();
+            if chain_is_linked(&versions) {
+                let chain_in_write_set = chain_has_version_written_by(&versions, tx_id);
+                let Some(version_id) = self.end_visible_version(tx, &mut versions)? else {
+                    return Ok(false);
+                };
+                drop(versions);
+                if !chain_in_write_set {
+                    tx.add_to_write_set(id.clone(), row_versions.clone());
+                }
+                self.record_delete(tx, id, version_id);
+                return Ok(true);
+            }
+        }
         match maybe_index_id {
             Some(index_id) => {
                 let rows = self.get_or_create_index_rows(index_id)?;

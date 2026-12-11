@@ -287,6 +287,10 @@ fn cursor_write_does_not_use_an_unlinked_chain() {
         .unwrap();
     assert!(unlinked.read().is_empty());
     assert_eq!(store.read(writer, &id).unwrap(), Some(row));
+
+    let deleted = store.delete_from_table_or_index(writer, id.clone(), None, None, Some(&unlinked));
+    assert!(deleted.unwrap());
+    assert_eq!(store.read(writer, &id).unwrap(), None);
 }
 
 #[cfg(nightly)]

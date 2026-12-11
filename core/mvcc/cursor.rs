@@ -2210,10 +2210,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
     }
 
     fn delete(&mut self) -> IOResultOr<()> {
-        let (rowid, in_btree) = match self.get_current_pos() {
+        let (rowid, in_btree, chain) = match self.get_current_pos() {
             CursorPosition::Loaded {
-                row_id, in_btree, ..
-            } => (row_id, in_btree),
+                row_id,
+                in_btree,
+                versions,
+            } => (row_id, in_btree, versions),
             _ => panic!("Cannot delete: no current row"),
         };
         if in_btree {
@@ -2247,6 +2249,7 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
             rowid,
             maybe_index_id,
             btree_record.as_ref(),
+            chain.as_ref(),
         )?;
         self.invalidate_record();
         Ok(IOResult::Done(()))
