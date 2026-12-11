@@ -1250,6 +1250,18 @@ expect error {
     cannot drop column id of table p because other objects depend on it
 }
 
+# PostgreSQL can drop the only column of a table, but not when a foreign key
+# references it.
+test fk-drop-only-column-of-parent {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE TABLE c (pid int REFERENCES p);
+    ALTER TABLE p DROP COLUMN id;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop column id of table p because other objects depend on it
+}
+
 test fk-drop-self-referenced-column {
     CREATE TABLE s (id int PRIMARY KEY, parent int REFERENCES s (id));
     ALTER TABLE s DROP COLUMN id;

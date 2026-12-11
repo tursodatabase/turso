@@ -644,16 +644,13 @@ pub fn translate_alter_table(
             // Tables always have at least one column.
             turso_assert_ne!(btree.columns().len(), 0);
 
-            if btree.columns().len() == 1 {
-                return Err(LimboError::ParseError(format!(
-                    "cannot drop column \"{column_name}\": no other columns exist"
-                )));
-            }
-
             let (dropped_index, column) = btree.get_column(column_name).ok_or_else(|| {
                 LimboError::ParseError(format!("no such column: \"{column_name}\""))
             })?;
 
+            // PostgreSQL can drop the only column of a table, but it refuses
+            // to drop a column that a foreign key references. That refusal
+            // must come before the refusal below.
             resolver.with_schema(database_id, |schema| {
                 connection.dialect().checks().check_column_removal(
                     connection,
@@ -663,6 +660,12 @@ pub fn translate_alter_table(
                     dropped_index,
                 )
             })?;
+
+            if btree.columns().len() == 1 {
+                return Err(LimboError::ParseError(format!(
+                    "cannot drop column \"{column_name}\": no other columns exist"
+                )));
+            }
 
             // Column cannot be dropped if:
             // The column is a PRIMARY KEY or part of one.
