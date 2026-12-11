@@ -4076,3 +4076,25 @@ expect {
     []|[]|[]
     t
 }
+
+# PostgreSQL reads a quoted argument as int4, because the function takes int4.
+test pg-encoding-to-char-reads-a-quoted-argument-as-an-integer {
+    SELECT pg_encoding_to_char('0'), pg_encoding_to_char('6'), pg_encoding_to_char('1'), '[' || pg_encoding_to_char(' 1 ') || ']', '[' || pg_encoding_to_char('99') || ']';
+}
+expect {
+    SQL_ASCII|UTF8|EUC_JP|[EUC_JP]|[]
+}
+
+test pg-encoding-to-char-refuses-a-quoted-argument-that-is-not-an-integer {
+    SELECT pg_encoding_to_char('abc');
+}
+expect error {
+    invalid input syntax for type integer: "abc"
+}
+
+test pg-encoding-to-char-refuses-a-quoted-argument-out-of-the-range-of-int4 {
+    SELECT pg_encoding_to_char('2147483648');
+}
+expect error {
+    value "2147483648" is out of range for type integer
+}
