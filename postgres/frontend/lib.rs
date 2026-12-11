@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 mod acl;
+mod attributes;
 mod auth_members;
 mod cast_planning;
 mod casts;
