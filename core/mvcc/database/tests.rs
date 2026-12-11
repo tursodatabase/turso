@@ -2814,6 +2814,27 @@ fn test_gc_rule2_superseded_below_lwm_with_current() {
     assert!(versions[0].end().is_none()); // only current remains
 }
 
+/// The transaction that created a version is committed, but has not yet replaced its id in the
+/// version with its commit timestamp. A later transaction already ended the version.
+#[test]
+fn test_gc_rule2_superseded_before_creator_rewrote_begin() {
+    let mut versions: RowVersionChain = crate::alloc::vec![
+        make_rv(Some(TxTimestampOrID::TxID(1)), ts(5)),
+        make_rv(ts(5), None),
+    ]
+    .into();
+    let dropped = MvStore::<MvccClock>::gc_version_chain(
+        &mut versions,
+        10,
+        0,
+        false,
+        crate::mvcc::database::WalPos::STAGED,
+    );
+    assert_eq!(dropped, 1);
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0].begin(), ts(5));
+}
+
 /// Garbage collection removes only versions that are provably unreachable and keeps versions still required for visibility and safety.
 #[test]
 /// A superseded version whose end timestamp exceeds the LWM may still be visible

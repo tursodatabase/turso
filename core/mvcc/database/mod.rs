@@ -11007,18 +11007,20 @@ fn version_chain_well_formed(versions: &[RowVersion]) -> bool {
 
 /// Spec helper: true when garbage collection removed only versions that no
 /// transaction can see. `before` is the chain before GC, `after` is the chain
-/// after GC. A removed version has no `TxID` stamp, and it is aborted garbage
-/// (no begin and no end), or it ended at or below `lwm`, or it was the last
-/// current version of an idle store (`lwm == u64::MAX`).
+/// after GC. A removed version is aborted garbage (no begin and no end), or it
+/// ended at or below `lwm`, or it was the last current version of an idle store
+/// (`lwm == u64::MAX`). A version that ended can still have a `TxID` begin: the
+/// commit that created it rewrites its versions in batches, and a later commit
+/// can end the version before its batch.
 #[cfg(anodized_panic)]
 fn gc_removed_only_dead_versions(before: &[RowVersion], after: &[RowVersion], lwm: u64) -> bool {
     before
         .iter()
         .filter(|old| !after.iter().any(|new| new.id == old.id))
         .all(|removed| match (removed.begin(), removed.end()) {
+            (_, Some(TxTimestampOrID::Timestamp(end))) => end <= lwm,
             (Some(TxTimestampOrID::TxID(_)), _) | (_, Some(TxTimestampOrID::TxID(_))) => false,
             (None, None) => true,
-            (_, Some(TxTimestampOrID::Timestamp(end))) => end <= lwm,
             (Some(TxTimestampOrID::Timestamp(_)), None) => lwm == u64::MAX && after.is_empty(),
         })
 }
