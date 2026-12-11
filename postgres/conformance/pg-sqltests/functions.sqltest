@@ -2528,6 +2528,35 @@ expect {
     0.30|2.10
 }
 
+test numeric-column-functions-keep-every-digit {
+    -- abs, round, trunc, ceil and floor of a numeric compute exactly, so they
+    -- keep the digits that a float loses, and an UPDATE stores them.
+    CREATE TABLE numeric_function_values (n numeric(25,1));
+    INSERT INTO numeric_function_values VALUES ('12345678901234567890.5');
+    SELECT round(n), trunc(n), abs(n), ceil(n), floor(n) FROM numeric_function_values;
+    UPDATE numeric_function_values SET n = round(n);
+    SELECT n FROM numeric_function_values;
+}
+expect {
+    12345678901234567891|12345678901234567890|12345678901234567890.5|12345678901234567891|12345678901234567890
+    12345678901234567891.0
+}
+
+test numeric-column-round-and-trunc-to-a-scale {
+    -- -2.05 is exact in a numeric, so it rounds half away from zero to -2.1.
+    CREATE TABLE numeric_function_prices (amount numeric(10,2));
+    INSERT INTO numeric_function_prices VALUES (-2.05), (1.5);
+    SELECT round(amount, 1), trunc(amount, 1), round(amount, -1), abs(amount), ceiling(amount) FROM numeric_function_prices ORDER BY amount;
+    UPDATE numeric_function_prices SET amount = round(amount, 1);
+    SELECT amount FROM numeric_function_prices ORDER BY amount;
+}
+expect {
+    -2.1|-2.0|0|2.05|-2
+    1.5|1.5|0|1.50|2
+    -2.10
+    1.50
+}
+
 test mod-reads-a-quoted-number-as-the-type-of-the-other-argument {
     -- mod(a, b) is a % b, so '2' is read as an int4 and '7' as a numeric.
     CREATE TABLE mod_quoted_values (i int, n numeric(10,2));
