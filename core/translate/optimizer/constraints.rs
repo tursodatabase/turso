@@ -130,8 +130,17 @@ pub struct Constraint {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ConstraintOperator {
     AstNativeOperator(ast::Operator),
-    Like { not: bool },
-    In { not: bool, estimated_values: f64 },
+    Like {
+        not: bool,
+    },
+    /// `value_selectivity` is the selectivity of `=` with one value on the
+    /// column, as for an `=` constraint. A seek with the IN column in its key
+    /// reads the rows of one key for each IN value.
+    In {
+        not: bool,
+        estimated_values: f64,
+        value_selectivity: f64,
+    },
 }
 
 impl ConstraintOperator {
@@ -478,6 +487,7 @@ fn estimate_selectivity(
         ConstraintOperator::In {
             not,
             estimated_values,
+            ..
         } => estimate_in_selectivity(estimated_values, row_count as f64, not),
         _ => params.sel_other,
     }
@@ -1051,11 +1061,20 @@ pub fn table_constraints_from_where_clause(
                     lhs,
                     &ExprContext::new(Some(table_references), resolver),
                 ));
+                let value_selectivity = in_value_selectivity(
+                    schema,
+                    table_reference,
+                    table_col_pos.and_then(index_for_column),
+                    table_col_pos,
+                    is_rowid,
+                    params,
+                );
                 cs.constraints.push(Constraint {
                     where_clause_pos: (i, BinaryExprSide::Rhs),
                     operator: ConstraintOperator::In {
                         not: *not,
                         estimated_values,
+                        value_selectivity,
                     },
                     table_col_pos,
                     expr: None,
@@ -1130,11 +1149,20 @@ pub fn table_constraints_from_where_clause(
                 if let Some((table_col_pos, is_rowid)) =
                     in_operand_column(lhs_expr, table_reference.internal_id, rowid_alias_column)
                 {
+                    let value_selectivity = in_value_selectivity(
+                        schema,
+                        table_reference,
+                        table_col_pos.and_then(index_for_column),
+                        table_col_pos,
+                        is_rowid,
+                        params,
+                    );
                     cs.constraints.push(Constraint {
                         where_clause_pos: (i, BinaryExprSide::Rhs),
                         operator: ConstraintOperator::In {
                             not: *not_in,
                             estimated_values,
+                            value_selectivity,
                         },
                         table_col_pos,
                         expr: None,
@@ -2069,6 +2097,14 @@ fn estimate_bound_expr_selectivity(
                 ConstraintOperator::In {
                     not: *not,
                     estimated_values: rhs.len() as f64,
+                    value_selectivity: in_value_selectivity(
+                        schema,
+                        table_reference,
+                        index,
+                        col_pos,
+                        is_rowid,
+                        params,
+                    ),
                 },
                 false,
                 index,
@@ -2100,6 +2136,30 @@ fn estimate_bound_expr_selectivity(
         }
         _ => params.sel_other,
     }
+}
+
+/// The selectivity of `=` with one value on the column at `table_col_pos`, or
+/// on the rowid when `is_rowid` is true. `index` is the index whose stats give
+/// the estimate, as for an `=` constraint.
+fn in_value_selectivity(
+    schema: &Schema,
+    table_reference: &JoinedTable,
+    index: Option<&Index>,
+    table_col_pos: Option<usize>,
+    is_rowid: bool,
+    params: &CostModelParams,
+) -> f64 {
+    let column = table_col_pos.map(|pos| &table_reference.table.columns()[pos]);
+    estimate_constraint_selectivity(
+        schema,
+        table_reference,
+        column,
+        ConstraintOperator::from(ast::Operator::Equals),
+        false,
+        index,
+        params,
+        is_rowid,
+    )
 }
 
 pub fn convert_to_vtab_constraint(

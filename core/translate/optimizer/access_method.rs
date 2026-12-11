@@ -640,6 +640,7 @@ impl AccessMethodSearch<'_, '_> {
                 let ConstraintOperator::In {
                     not,
                     estimated_values,
+                    ..
                 } = constraint.operator
                 else {
                     continue;
