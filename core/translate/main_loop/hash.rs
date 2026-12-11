@@ -1,7 +1,7 @@
 use super::*;
 use crate::alloc::{TryClone, TursoIteratorExt};
 use crate::schema::GeneratedType;
-use crate::translate::emitter::{payload_subtype_indexes, HashLabels};
+use crate::translate::emitter::{payload_subtype_indexes, HashLabels, HashPayload};
 use crate::translate::expr::{comparison_affinity, emit_table_column, maybe_apply_affinity};
 use crate::translate::expr_context::ExprContext;
 use crate::translate::plan::ColumnUsedMask;
@@ -9,27 +9,16 @@ use crate::translate::plan::ColumnUsedMask;
 #[derive(Debug, Clone)]
 /// Payload layout metadata recorded during hash-build planning or reuse.
 pub(super) struct HashBuildPayloadInfo {
-    pub payload_columns: Vec<MaterializedColumnRef>,
-    /// Indexes into `payload_columns` of the values whose text subtype the hash
-    /// table stores after the payload values. See [payload_subtype_indexes].
-    pub payload_subtypes: Vec<usize>,
+    pub payload: HashPayload,
     pub key_affinities: String,
     pub use_bloom_filter: bool,
     pub bloom_filter_cursor_id: CursorID,
     pub requires_build_table: bool,
 }
 
-impl HashBuildPayloadInfo {
-    /// Number of payload registers: the values, then the saved subtypes.
-    fn num_payload_regs(&self) -> usize {
-        self.payload_columns.len() + self.payload_subtypes.len()
-    }
-}
-
 /// Static configuration for a fresh hash-table build.
 struct HashBuildConfig {
-    payload_columns: Vec<MaterializedColumnRef>,
-    payload_subtypes: Vec<usize>,
+    payload: HashPayload,
     payload_signature_columns: ColumnUsedMask,
     key_affinities: String,
     collations: Vec<CollationSeq>,
@@ -38,13 +27,6 @@ struct HashBuildConfig {
     materialized_cursor_id: Option<CursorID>,
     uses_materialized_keys_and_payload: bool,
     signature: HashBuildSignature,
-}
-
-impl HashBuildConfig {
-    /// Number of payload registers: the values, then the saved subtypes.
-    fn num_payload_regs(&self) -> usize {
-        self.payload_columns.len() + self.payload_subtypes.len()
-    }
 }
 
 /// Typestate entry point for hash-build planning.
@@ -150,26 +132,27 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
             && collations.iter().all(|c| *c == CollationSeq::BINARY);
 
         let build_table = &self.table_references.joined_tables()[self.hash_join_op.build_table_idx];
-        let (payload_columns, payload_signature_columns, uses_materialized_keys_and_payload) =
+        let (payload, payload_signature_columns, uses_materialized_keys_and_payload) =
             match materialized_input.map(|input| &input.mode) {
                 Some(MaterializedBuildInputMode::KeyPayload {
                     num_keys: payload_num_keys,
-                    payload_columns,
-                    ..
+                    payload,
                 }) => {
                     turso_assert!(
                         *payload_num_keys == num_keys,
                         "materialized hash build input key count mismatch"
                     );
-                    let payload_signature_columns: ColumnUsedMask = (0..payload_columns.len())
+                    let payload_signature_columns: ColumnUsedMask = (0..payload.columns.len())
                         .map(|i| *payload_num_keys + i)
                         .try_collect()?;
-                    (payload_columns.clone(), payload_signature_columns, true)
+                    // A materialized build input stores the subtypes in its
+                    // rows, and the build reads them from there.
+                    (payload.clone(), payload_signature_columns, true)
                 }
                 _ => {
                     let payload_signature_columns: ColumnUsedMask =
                         build_table.col_used_mask.try_clone()?;
-                    let payload_columns = payload_signature_columns
+                    let columns: Vec<MaterializedColumnRef> = payload_signature_columns
                         .iter()
                         .map(|col_idx| {
                             let column = build_table
@@ -183,17 +166,13 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
                             }
                         })
                         .collect();
-                    (payload_columns, payload_signature_columns, false)
+                    let payload = HashPayload {
+                        subtypes: payload_subtype_indexes(&columns, self.table_references)?,
+                        columns,
+                    };
+                    (payload, payload_signature_columns, false)
                 }
             };
-        // A materialized build input stores the subtypes in its rows, and the
-        // build reads them from there.
-        let payload_subtypes = match materialized_input.map(|input| &input.mode) {
-            Some(MaterializedBuildInputMode::KeyPayload {
-                payload_subtypes, ..
-            }) => payload_subtypes.clone(),
-            _ => payload_subtype_indexes(&payload_columns, self.table_references)?,
-        };
 
         let bloom_filter_cursor_id = if uses_materialized_keys_and_payload {
             materialized_cursor_id.expect("materialized input cursor is required")
@@ -209,7 +188,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
             .collect::<Vec<_>>();
         let signature = HashBuildSignature {
             join_key_indices,
-            payload_refs: payload_columns.clone(),
+            payload_refs: payload.columns.clone(),
             key_affinities: key_affinities.clone(),
             use_bloom_filter,
             materialized_input_cursor: materialized_cursor_id,
@@ -220,8 +199,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
             .hash_build_signature_matches(self.hash_table_id, &signature)
         {
             return Ok(HashBuildPlan::Reuse(HashBuildPayloadInfo {
-                payload_columns,
-                payload_subtypes,
+                payload,
                 key_affinities,
                 use_bloom_filter,
                 bloom_filter_cursor_id,
@@ -238,8 +216,7 @@ impl<'a, 'plan> HashBuildPlanner<'a, 'plan> {
         Ok(HashBuildPlan::Build(Box::new(PreparedHashBuild {
             planner: self,
             config: HashBuildConfig {
-                payload_columns,
-                payload_subtypes,
+                payload,
                 payload_signature_columns,
                 key_affinities,
                 collations,
@@ -389,8 +366,8 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             });
         }
 
-        let num_payload = config.payload_columns.len();
-        let num_payload_regs = config.num_payload_regs();
+        let num_payload = config.payload.columns.len();
+        let num_payload_regs = config.payload.num_regs();
         let (payload_start_reg, mut payload_info) = if num_payload > 0 {
             let payload_reg = planner.program.alloc_registers(num_payload_regs);
             for (i, col_idx) in config.payload_signature_columns.iter().enumerate() {
@@ -443,7 +420,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             // values. The probe side puts it back after it reads a row. A
             // materialized build input already stores the subtypes after its
             // payload values, because its record lost them too.
-            for (j, &i) in config.payload_subtypes.iter().enumerate() {
+            for (j, &i) in config.payload.subtypes.iter().enumerate() {
                 if config.uses_materialized_keys_and_payload {
                     planner.program.emit_column_or_rowid(
                         payload_source_cursor_id,
@@ -460,8 +437,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             (
                 Some(payload_reg),
                 HashBuildPayloadInfo {
-                    payload_columns: config.payload_columns.clone(),
-                    payload_subtypes: config.payload_subtypes.clone(),
+                    payload: config.payload.clone(),
                     key_affinities: config.key_affinities.clone(),
                     use_bloom_filter: false,
                     bloom_filter_cursor_id: config.bloom_filter_cursor_id,
@@ -472,8 +448,7 @@ impl<'a, 'plan> PreparedHashBuild<'a, 'plan> {
             (
                 None,
                 HashBuildPayloadInfo {
-                    payload_columns: vec![],
-                    payload_subtypes: vec![],
+                    payload: HashPayload::default(),
                     key_affinities: config.key_affinities.clone(),
                     use_bloom_filter: false,
                     bloom_filter_cursor_id: config.bloom_filter_cursor_id,
@@ -750,7 +725,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
             });
         }
 
-        let num_payload = payload_info.num_payload_regs();
+        let num_payload = payload_info.payload.num_regs();
         let payload_dest_reg = if num_payload > 0 {
             Some(self.program.alloc_registers(num_payload))
         } else {
@@ -806,12 +781,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         let match_found_label = self.program.allocate_label();
         self.program.preassign_label_to_next_insn(match_found_label);
         // HashNext and the grace loop also jump here after they load a row.
-        emit_payload_subtype_restore(
-            self.program,
-            payload_dest_reg,
-            payload_info.payload_columns.len(),
-            &payload_info.payload_subtypes,
-        );
+        emit_payload_subtype_restore(self.program, payload_dest_reg, &payload_info.payload);
         let hash_next_label = self.program.allocate_label();
 
         Ok(ProbeSetupState {
@@ -846,7 +816,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
         } = state;
         let build_table = &self.table_references.joined_tables()[self.hash_join_op.build_table_idx];
         let hash_table_id: usize = build_table.internal_id.into();
-        let payload_columns = payload_info.payload_columns.clone();
+        let payload_columns = payload_info.payload.columns.clone();
 
         let mut labels = HashLabels::new(match_found_label, hash_next_label);
         if self.hash_join_op.join_type == HashJoinType::FullOuter {
@@ -859,8 +829,7 @@ impl<'a, 'plan> HashProbeSetupEmitter<'a, 'plan> {
                 hash_table_reg: hash_table_id,
                 match_reg,
                 payload_start_reg: payload_dest_reg,
-                payload_columns: payload_info.payload_columns,
-                payload_subtypes: payload_info.payload_subtypes,
+                payload: payload_info.payload,
                 build_table_cursor_id,
                 join_type: self.hash_join_op.join_type,
                 inner_loop_gosub_reg: None,
@@ -992,7 +961,7 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
         let match_found_label = self.hash_ctx.labels.match_found;
         let hash_next_label = self.hash_ctx.labels.next;
         let payload_dest_reg = self.hash_ctx.payload_start_reg;
-        let num_payload = self.hash_ctx.num_payload_regs();
+        let num_payload = self.hash_ctx.payload.num_regs();
         let check_outer_label = self.hash_ctx.labels.check_outer;
         let join_type = self.hash_ctx.join_type;
         let inner_loop_gosub_reg = self.hash_ctx.inner_loop_gosub_reg;
@@ -1091,7 +1060,7 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
             }
 
             if let Some(payload_reg) = self.hash_ctx.payload_start_reg {
-                let num_payload = self.hash_ctx.payload_columns.len();
+                let num_payload = self.hash_ctx.payload.columns.len();
                 if num_payload > 0 {
                     self.program.emit_insn(Insn::Null {
                         dest: payload_reg,
@@ -1114,7 +1083,7 @@ impl<'a, 'plan> HashProbeCloseEmitter<'a, 'plan> {
                         .zip(self.hash_ctx.labels.inner_loop_gosub),
                     payload_regs(
                         self.hash_ctx.payload_start_reg,
-                        self.hash_ctx.payload_columns.len(),
+                        self.hash_ctx.payload.columns.len(),
                     ),
                 )?;
             }
@@ -1168,8 +1137,8 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
     let hash_table_reg = hash_ctx.hash_table_reg;
     let match_reg = hash_ctx.match_reg;
     let payload_dest_reg = hash_ctx.payload_start_reg;
-    let num_payload = hash_ctx.payload_columns.len();
-    let num_payload_regs = hash_ctx.num_payload_regs();
+    let num_payload = hash_ctx.payload.columns.len();
+    let num_payload_regs = hash_ctx.payload.num_regs();
     let build_table_cursor_id = hash_ctx.build_table_cursor_id;
     let done_unmatched = program.allocate_label();
 
@@ -1188,12 +1157,7 @@ pub(super) fn emit_hash_join_unmatched_build_rows<'a>(
     let unmatched_loop = program.allocate_label();
     let label_next_unmatched = program.allocate_label();
     program.preassign_label_to_next_insn(unmatched_loop);
-    emit_payload_subtype_restore(
-        program,
-        payload_dest_reg,
-        num_payload,
-        &hash_ctx.payload_subtypes,
-    );
+    emit_payload_subtype_restore(program, payload_dest_reg, &hash_ctx.payload);
 
     if let Some(cursor_id) = build_table_cursor_id {
         program.emit_insn(Insn::SeekRowid {
@@ -1270,8 +1234,8 @@ impl GraceHashLoop {
         let match_reg = hash_ctx.match_reg;
         let match_found_label = hash_ctx.labels.match_found;
         let payload_dest_reg = hash_ctx.payload_start_reg;
-        let num_payload = hash_ctx.payload_columns.len();
-        let num_payload_regs = hash_ctx.num_payload_regs();
+        let num_payload = hash_ctx.payload.columns.len();
+        let num_payload_regs = hash_ctx.payload.num_regs();
         let is_full_outer = hash_join_op.join_type == HashJoinType::FullOuter;
 
         let grace_done = program.allocate_label();
@@ -1453,12 +1417,7 @@ impl GraceHashLoop {
                 });
 
                 program.preassign_label_to_next_insn(grace_unmatched_loop);
-                emit_payload_subtype_restore(
-                    program,
-                    payload_dest_reg,
-                    num_payload,
-                    &hash_ctx.payload_subtypes,
-                );
+                emit_payload_subtype_restore(program, payload_dest_reg, &hash_ctx.payload);
 
                 if let Some(cursor_id) = hash_ctx.build_table_cursor_id {
                     program.emit_insn(Insn::SeekRowid {
@@ -1525,17 +1484,17 @@ impl GraceHashLoop {
 fn emit_payload_subtype_restore(
     program: &mut ProgramBuilder,
     payload_start_reg: Option<usize>,
-    num_payload: usize,
-    payload_subtypes: &[usize],
+    payload: &HashPayload,
 ) {
     let Some(payload_reg) = payload_start_reg else {
         turso_assert!(
-            payload_subtypes.is_empty(),
+            payload.subtypes.is_empty(),
             "hash join saves subtypes without a payload"
         );
         return;
     };
-    for (j, &i) in payload_subtypes.iter().enumerate() {
+    let num_payload = payload.columns.len();
+    for (j, &i) in payload.subtypes.iter().enumerate() {
         program.emit_insn(Insn::SetSubtype {
             subtype_reg: payload_reg + num_payload + j,
             dest_reg: payload_reg + i,
