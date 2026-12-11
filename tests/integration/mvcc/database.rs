@@ -5855,9 +5855,9 @@ fn test_tombstone_keeps_deleted_row_only_for_sqlite_schema() {
     db.conn.execute("DELETE FROM t WHERE id = 1").unwrap();
     db.conn.execute("DROP TABLE dropped").unwrap();
     let tombstone_payload_len = |row_id: &RowID| {
-        let entry = db.mvcc_store.rows.get(row_id).unwrap();
-        let versions = entry.value().read();
-        let [tombstone] = versions.as_slice() else {
+        let versions = db.mvcc_store.rows.read(row_id).unwrap();
+        let versions = versions.as_slice();
+        let [tombstone] = versions else {
             panic!("expected one tombstone, got {versions:?}");
         };
         assert!(tombstone.begin().is_none());
