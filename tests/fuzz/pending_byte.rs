@@ -69,3 +69,66 @@ pub fn fuzz_pending_byte_database(db: TempDatabase) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Sets the pending byte so that the pending byte page is page 822, where the second
+/// pointer map page of an auto-vacuum database with 4096-byte pages and no reserved
+/// bytes falls. As in SQLite, that pointer map page then moves to page 823.
+#[cfg(all(feature = "test_helper", not(feature = "checksum")))]
+const PENDING_BYTE_AT_SECOND_PTRMAP_PAGE: u32 = 821 * 4096;
+
+#[cfg(all(feature = "test_helper", not(feature = "checksum")))]
+const INSERT_900_PAGES: &str =
+    "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<900) \
+     INSERT INTO t SELECT zeroblob(3900) FROM c";
+
+/// Turso finds the pointer map page that SQLite wrote after the pending byte page.
+#[test]
+#[cfg(all(feature = "test_helper", not(feature = "checksum")))]
+#[serial_test::file_serial]
+pub fn pointer_map_page_after_pending_byte_page_in_sqlite_file() {
+    use core_tester::common::page_usage_errors;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    TempDatabase::set_pending_byte(PENDING_BYTE_AT_SECOND_PTRMAP_PAGE);
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute_batch("PRAGMA auto_vacuum=FULL; CREATE TABLE t(x);")
+        .unwrap();
+    conn.execute_batch(INSERT_900_PAGES).unwrap();
+    drop(conn);
+
+    let (sqlite, turso) = page_usage_errors(&path);
+    TempDatabase::reset_pending_byte();
+    assert_eq!(sqlite, Vec::<String>::new());
+    assert_eq!(turso, sqlite);
+}
+
+/// When Turso grows an auto-vacuum file past the pending byte page, it skips the pointer
+/// map page after it, as SQLite does.
+#[test]
+#[cfg(all(feature = "test_helper", not(feature = "checksum")))]
+#[serial_test::file_serial]
+pub fn pointer_map_page_after_pending_byte_page_in_turso_file() {
+    use core_tester::common::page_usage_errors;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("test.db");
+    TempDatabase::set_pending_byte(PENDING_BYTE_AT_SECOND_PTRMAP_PAGE);
+    {
+        let opts = turso_core::DatabaseOpts::new().with_autovacuum(true);
+        let db = TempDatabase::builder()
+            .with_db_path(&path)
+            .with_opts(opts)
+            .build();
+        let conn = db.connect_limbo();
+        conn.execute("PRAGMA auto_vacuum = FULL").unwrap();
+        conn.execute("CREATE TABLE t(x)").unwrap();
+        conn.execute(INSERT_900_PAGES).unwrap();
+        conn.close().unwrap();
+    }
+
+    let (sqlite, turso) = page_usage_errors(&path);
+    TempDatabase::reset_pending_byte();
+    assert_eq!(sqlite, Vec::<String>::new());
+    assert_eq!(turso, sqlite);
+}

@@ -5835,6 +5835,44 @@ fn test_mvcc_vacuum_into_preserves_full_autovacuum_after_reopen() -> anyhow::Res
     Ok(())
 }
 
+/// The MVCC checkpoint creates the B-trees of tables made in MVCC mode, and the pager
+/// raises the largest root page (header offset 52) for each one. The checkpoint must
+/// not write the older value from the MVCC header over it.
+#[test]
+fn test_mvcc_checkpoint_keeps_largest_root_page_in_full_autovacuum() -> anyhow::Result<()> {
+    let opts = DatabaseOpts::new().with_autovacuum(true);
+    let (_temp_dir, tmp_db) = open_sqlite_autovacuum_db("full", opts)?;
+    let conn = tmp_db.connect_limbo();
+
+    conn.execute("PRAGMA journal_mode = 'mvcc'")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    conn.execute("CREATE TABLE b(x)")?;
+    conn.execute("PRAGMA user_version = 7")?;
+    conn.execute("CREATE TABLE c(x)")?;
+    conn.execute("INSERT INTO c VALUES (1)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+    conn.execute("CREATE TABLE d(x)")?;
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")?;
+
+    let max_root_page = scalar_i64(&conn, "SELECT max(rootpage) FROM sqlite_schema");
+    let header = std::fs::read(&tmp_db.path)?;
+    let largest_root_page = u32::from_be_bytes(header[52..56].try_into()?);
+    assert_eq!(i64::from(largest_root_page), max_root_page);
+    assert_eq!(scalar_i64(&conn, "PRAGMA user_version"), 7);
+    assert_eq!(run_integrity_check(&conn), "ok");
+
+    let path = tmp_db.path.clone();
+    drop(conn);
+    drop(tmp_db);
+
+    let reopened = TempDatabase::new_with_existent_with_opts(&path, opts);
+    let reopened_conn = reopened.connect_limbo();
+    assert_eq!(run_integrity_check(&reopened_conn), "ok");
+    assert_eq!(scalar_i64(&reopened_conn, "SELECT COUNT(*) FROM c"), 1);
+
+    Ok(())
+}
+
 #[test]
 fn test_plain_vacuum_incremental_autovacuum_still_unsupported() -> anyhow::Result<()> {
     let opts = DatabaseOpts::new()
