@@ -6297,23 +6297,6 @@ snapshot fk-upsert-parent-key-with-cascade-child {
     INSERT INTO parent(id, k, v) VALUES (1, 10, 2) ON CONFLICT(id) DO UPDATE SET k = excluded.k;
 }
 
-setup fk_bytecode_drop_no_action_child {
-    PRAGMA foreign_keys=ON;
-    CREATE TABLE parent(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT);
-    CREATE INDEX parent_v ON parent(v);
-    CREATE TABLE child(id INTEGER PRIMARY KEY, pk INTEGER REFERENCES parent(id));
-    CREATE INDEX child_pk ON child(pk);
-}
-
-# Only a NO ACTION key references parent, so no program reads the indexes of
-# parent while DROP TABLE deletes its rows. The DELETE opens no index of parent
-# for writing and has no IdxDelete.
-@setup fk_bytecode_drop_no_action_child
-@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
-snapshot fk-drop-parent-with-no-action-child {
-    DROP TABLE parent;
-}
-
 test fk-delete-mixed-case-parent {
     PRAGMA foreign_keys = ON;
     CREATE TABLE "Mixed Parent" (id INTEGER PRIMARY KEY);

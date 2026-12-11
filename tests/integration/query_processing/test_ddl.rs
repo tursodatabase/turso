@@ -1,4 +1,5 @@
-use crate::common::{rusqlite_integrity_check, ExecRows, TempDatabase};
+use crate::assertions::AssertQueryPlan;
+use crate::common::{limbo_exec_rows, rusqlite_integrity_check, ExecRows, TempDatabase};
 use crate::queued_io::QueuedIo;
 use asserting::prelude::*;
 use std::sync::Arc;
@@ -804,6 +805,80 @@ fn test_drop_fails_while_insert_waits_for_io_after_abandoned_delete() -> anyhow:
     Ok(())
 }
 
+/// With foreign keys on, DROP TABLE of a referenced table runs a DELETE of
+/// its rows first. These are the parts of that program that decide its cost.
+#[turso_macros::test]
+fn drop_table_with_foreign_keys_writes_parent_indexes_only_when_read(
+    tmp_db: TempDatabase,
+) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    for (parent, action) in [
+        ("parent_no_action", "NO ACTION"),
+        ("parent_cascade", "CASCADE"),
+    ] {
+        conn.execute(format!(
+            "CREATE TABLE {parent}(id INTEGER PRIMARY KEY, k INTEGER UNIQUE, v TEXT)"
+        ))?;
+        conn.execute(format!("CREATE INDEX {parent}_v ON {parent}(v)"))?;
+        conn.execute(format!(
+            "CREATE TABLE {parent}_child(pk INTEGER REFERENCES {parent}(id) ON DELETE {action})"
+        ))?;
+        conn.execute(format!(
+            "CREATE INDEX {parent}_child_pk ON {parent}_child(pk)"
+        ))?;
+    }
+
+    // GIVEN only a NO ACTION key references `parent_no_action`
+    let index_roots = index_root_pages(&conn, "parent_no_action");
+    let program = explain(&conn, "DROP TABLE parent_no_action");
+
+    // THEN the DELETE reads the table once, to collect the rowids
+    assert_that!(limbo_exec_rows(
+        &conn,
+        "EXPLAIN QUERY PLAN DROP TABLE parent_no_action"
+    ))
+    .scans_table("parent_no_action");
+    // AND it checks each row with a seek in the index on the child key, not
+    // with a scan of the child table
+    assert_that!(root_pages_of(&program, "OpenRead"))
+        .named("root pages that DROP TABLE parent_no_action reads")
+        .contains(root_page(&conn, "parent_no_action_child_pk"))
+        .does_not_contain(root_page(&conn, "parent_no_action_child"));
+    // AND it writes no index of the table, because no program reads them
+    // before DROP TABLE destroys them
+    assert_that!(root_pages_of(&program, "OpenWrite"))
+        .named("root pages that DROP TABLE parent_no_action writes")
+        .does_not_contain_any_of(index_roots.clone());
+    assert_that!(program
+        .iter()
+        .map(|insn| insn.opcode.as_str())
+        .collect::<Vec<_>>())
+    .named("opcodes of DROP TABLE parent_no_action")
+    .does_not_contain("IdxDelete");
+    // AND DROP TABLE frees the table and each of its indexes
+    let mut freed = index_roots;
+    freed.push(root_page(&conn, "parent_no_action"));
+    assert_that!(program
+        .iter()
+        .filter(|insn| insn.opcode == "Destroy")
+        .map(|insn| insn.p1)
+        .collect::<Vec<_>>())
+    .named("root pages that DROP TABLE parent_no_action frees")
+    .contains_exactly_in_any_order(freed);
+
+    // GIVEN a CASCADE key references `parent_cascade`, so its action can read
+    // the indexes of `parent_cascade`
+    // THEN the DELETE writes them
+    assert_that!(root_pages_of(
+        &explain(&conn, "DROP TABLE parent_cascade"),
+        "OpenWrite"
+    ))
+    .named("root pages that DROP TABLE parent_cascade writes")
+    .contains_all_of(index_root_pages(&conn, "parent_cascade"));
+    Ok(())
+}
+
 fn next_int(stmt: &mut turso_core::Statement) -> anyhow::Result<Option<i64>> {
     loop {
         match stmt.step()? {
@@ -813,6 +888,56 @@ fn next_int(stmt: &mut turso_core::Statement) -> anyhow::Result<Option<i64>> {
             r => panic!("unexpected step result: {r:?}"),
         }
     }
+}
+
+/// An instruction of a program, as EXPLAIN lists it.
+struct ExplainedInsn {
+    opcode: String,
+    p1: i64,
+    p2: i64,
+}
+
+fn explain(conn: &Arc<turso_core::Connection>, sql: &str) -> Vec<ExplainedInsn> {
+    limbo_exec_rows(conn, &format!("EXPLAIN {sql}"))
+        .into_iter()
+        .map(|row| match &row[..] {
+            [_, rusqlite::types::Value::Text(opcode), rusqlite::types::Value::Integer(p1), rusqlite::types::Value::Integer(p2), ..] => {
+                ExplainedInsn {
+                    opcode: opcode.clone(),
+                    p1: *p1,
+                    p2: *p2,
+                }
+            }
+            _ => panic!("EXPLAIN row has no opcode, P1 and P2: {row:?}"),
+        })
+        .collect()
+}
+
+/// The root pages that the `opcode` instructions of `program` open. P2 of
+/// OpenRead and OpenWrite is the root page.
+fn root_pages_of(program: &[ExplainedInsn], opcode: &str) -> Vec<i64> {
+    program
+        .iter()
+        .filter(|insn| insn.opcode == opcode)
+        .map(|insn| insn.p2)
+        .collect()
+}
+
+fn root_page(conn: &Arc<turso_core::Connection>, name: &str) -> i64 {
+    let rows: Vec<(i64,)> = conn.exec_rows(&format!(
+        "SELECT rootpage FROM sqlite_schema WHERE name = '{name}'"
+    ));
+    match rows[..] {
+        [(root,)] => root,
+        _ => panic!("expected one schema row named {name}, got {rows:?}"),
+    }
+}
+
+fn index_root_pages(conn: &Arc<turso_core::Connection>, table: &str) -> Vec<i64> {
+    let rows: Vec<(i64,)> = conn.exec_rows(&format!(
+        "SELECT rootpage FROM sqlite_schema WHERE type = 'index' AND tbl_name = '{table}'"
+    ));
+    rows.into_iter().map(|(root,)| root).collect()
 }
 
 fn create_database_with_sqlite(
