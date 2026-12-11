@@ -157,8 +157,7 @@ fn logical_log_shared_buffer_retains_dyn_allocator() {
         deallocations: deallocations.clone(),
     });
     let record = crate::mvcc::database::LogRecord::new(1, alloc).unwrap();
-    let data: DynBoxedSlice<u8> = record.buf.into_boxed_slice();
-    let shared = crate::io::SharedBufferData::new(crate::sync::Arc::new(data));
+    let shared = crate::io::SharedBufferData::new_view(crate::sync::Arc::new(record.buf), 0);
     let returned = shared.clone();
 
     assert!(allocations.load(Ordering::Relaxed) > 0);
