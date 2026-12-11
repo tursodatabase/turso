@@ -20,7 +20,7 @@ use crate::{
         self,
         display::PlanContext,
         emitter::TransactionMode,
-        plan::{BitSet, Plan, TableReferences},
+        plan::{BitSet, NameSource, Plan, TableReferences},
     },
     turso_assert, turso_soft_unreachable,
     vdbe::{
@@ -1334,13 +1334,22 @@ impl Statement {
                 let short = self.connection.get_short_column_names();
 
                 // 2. For column and rowid references, apply full/short column name logic.
+                // A column that the planner bound as an expression is not a column
+                // reference, also after a rewrite replaced it with a column of a subquery.
                 let reference =
                     crate::translate::expr::unwrap_parens(&column.expr).unwrap_or(&column.expr);
                 match reference {
                     crate::ast::Expr::Column { table, .. }
-                    | crate::ast::Expr::RowId { table, .. } => {
+                    | crate::ast::Expr::RowId { table, .. }
+                        if !matches!(column.name_source, NameSource::Text) =>
+                    {
                         if full {
-                            // full_column_names=ON: use REAL_TABLE_NAME.COLUMN
+                            // full_column_names=ON: use REAL_TABLE_NAME.COLUMN. The column that
+                            // the planner bound gives them, because a rewrite can move the
+                            // reference into a subquery.
+                            if let Some((table, name)) = column.name_source.column() {
+                                return Cow::Owned(format!("{}.{}", table.legacy_name(), name));
+                            }
                             if let Some((_, table_ref)) = self
                                 .program
                                 .table_references

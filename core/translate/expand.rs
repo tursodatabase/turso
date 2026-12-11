@@ -23,9 +23,9 @@ use super::{
     plan::{
         alias_or_stored_name, left_using_column_sources, merge_columns, query_output_columns,
         resolve_unqualified_column, ColumnUsedMask, IterationDirection, JoinInfo, JoinOrigin,
-        JoinType as PlanJoinType, JoinedTable, Operation, OuterQueryReference, OutputColumnNames,
-        Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan, TableReferences, WhereTerm,
-        WhereTermOrigin,
+        JoinType as PlanJoinType, JoinedTable, NameSource, Operation, OuterQueryReference,
+        OutputColumnNames, Plan, QueryDestination, ResolvedColumn, ResultSetColumn, Scan,
+        TableReferences, WhereTerm, WhereTermOrigin,
     },
     planner::{break_predicate_at_and_boundaries, parse_limit},
     select::{bind_select_plan, bind_select_plan_from_arms},
@@ -1576,6 +1576,7 @@ fn parenthesized_join_result_column(expr: Expr, column_name: &str) -> ResultSetC
         written_name: None,
         contains_aggregates: false,
         values_type: None,
+        name_source: NameSource::Expression,
     }
 }
 

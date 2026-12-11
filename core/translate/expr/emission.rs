@@ -175,6 +175,7 @@ pub fn process_returning_clause(
                     written_name: None,
                     contains_aggregates: false,
                     values_type: None,
+                    name_source: NameSource::of(expr, Some(&*table_references)),
                 });
             }
             ast::ResultColumn::Star => {
@@ -201,6 +202,7 @@ pub fn process_returning_clause(
                         written_name: None,
                         contains_aggregates: false,
                         values_type: None,
+                        name_source: NameSource::Expression,
                     });
                 }
             }

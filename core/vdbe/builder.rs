@@ -12,7 +12,7 @@ use crate::{
     translate::{
         collate::CollationSeq,
         emitter::{MaterializedColumnRef, Resolver, TransactionMode},
-        plan::{ColumnMask, ResultSetColumn, TableReferences},
+        plan::{ColumnMask, NameSource, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
 };
@@ -1661,6 +1661,7 @@ impl ProgramBuilder {
             written_name: None,
             contains_aggregates: false,
             values_type: None,
+            name_source: NameSource::Expression,
         });
     }
 
