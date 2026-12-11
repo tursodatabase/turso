@@ -581,7 +581,7 @@ fn mv_store_insert_allocation_failure_leaves_tx_state_untouched() {
     assert!(tx.write_set.lock().is_empty());
 
     let savepoints = tx.savepoint_stack.read();
-    let savepoint = savepoints.last().unwrap();
+    let savepoint = savepoints.open().last().unwrap();
     assert!(savepoint.created_table_versions.is_empty());
 }
 
@@ -1390,7 +1390,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         write_set: Mutex::new(WriteSet::new()),
         header: RwLock::new(DatabaseHeader::default()),
         header_dirty: AtomicBool::new(false),
-        savepoint_stack: RwLock::new(Vec::new()),
+        savepoint_stack: Default::default(),
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
@@ -2556,7 +2556,7 @@ fn transaction_display() {
         write_set,
         header: RwLock::new(DatabaseHeader::default()),
         header_dirty: AtomicBool::new(false),
-        savepoint_stack: RwLock::new(Vec::new()),
+        savepoint_stack: Default::default(),
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
