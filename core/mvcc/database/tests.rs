@@ -558,7 +558,7 @@ fn mv_store_insert_allocation_failure_leaves_tx_state_untouched() {
     let tx_id = 7;
     let tx = new_tx_in::<FailOnDemandAlloc>(tx_id, 1, TransactionState::Active);
     tx.begin_savepoint();
-    store.txs.try_insert(tx_id, tx).unwrap();
+    store.txs.insert(tx);
 
     let table_id = MVTableId::from(-2);
     let row_id = RowID::new(table_id, RowKey::Int(42));
@@ -740,10 +740,11 @@ fn gc_keeps_sole_current_version_for_reader_that_began_after_lwm_sample() {
     assert_eq!(lwm_sampled_while_idle, u64::MAX);
 
     let reader_id: TxID = 9_000_100;
-    store.txs.insert(
+    store.txs.insert(new_tx_in::<DynAllocator>(
         reader_id,
-        new_tx_in::<DynAllocator>(reader_id, 100, TransactionState::Active),
-    );
+        100,
+        TransactionState::Active,
+    ));
 
     let materialized_at = WalPos {
         checkpoint_seq: 1,
@@ -763,6 +764,23 @@ fn gc_keeps_sole_current_version_for_reader_that_began_after_lwm_sample() {
         "GC dropped the only current version while a reader that began after the LWM sample was open"
     );
     assert_eq!(chain.len(), 1);
+}
+
+#[test]
+fn gc_lwm_sees_transaction_after_another_of_its_shard_ends() {
+    let store = empty_mv_store();
+    for (tx_id, begin_ts) in [(40, 100), (40 + TX_SHARDS as TxID, 200)] {
+        store.txs.insert(new_tx_in::<crate::alloc::DynAllocator>(
+            tx_id,
+            begin_ts,
+            TransactionState::Active,
+        ));
+    }
+
+    store.remove_tx(40);
+    assert_eq!(store.compute_lwm(), 200);
+    store.remove_tx(40 + TX_SHARDS as TxID);
+    assert_eq!(store.compute_lwm(), u64::MAX);
 }
 
 impl MvccTestDbNoConn {
@@ -828,10 +846,11 @@ pub(crate) fn generate_simple_string_record(data: &str) -> ImmutableRecord {
 fn test_checkpoint_snapshot_ts_clamps_below_inflight_preparing() {
     let store = empty_mv_store();
     let inflight: TxID = 1;
-    store.txs.insert(
+    store.txs.insert(new_tx_in::<crate::alloc::DynAllocator>(
         inflight,
-        new_tx_in::<crate::alloc::DynAllocator>(inflight, 1, TransactionState::Active),
-    );
+        1,
+        TransactionState::Active,
+    ));
 
     // Out-of-order finalize: a higher-ts commit advanced the watermark to 1000 while
     // `inflight` is still Preparing at the lower end_ts 500.
@@ -1355,6 +1374,17 @@ Terminated   | Irrelevant         | Reread V’s End field. TE has terminated so
 or not found |                    | the timestamp.
 */
 
+impl<A: super::RowVersionAllocator> FromIterator<(TxID, Transaction<A>)> for ActiveTxs<A> {
+    fn from_iter<T: IntoIterator<Item = (TxID, Transaction<A>)>>(iter: T) -> Self {
+        let txs = Self::new();
+        for (tx_id, tx) in iter {
+            assert_eq!(tx.tx_id, tx_id);
+            txs.insert(tx);
+        }
+        txs
+    }
+}
+
 fn new_tx(tx_id: TxID, begin_ts: u64, state: TransactionState) -> Transaction {
     new_tx_in(tx_id, begin_ts, state)
 }
@@ -1381,6 +1411,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
+        removed: AtomicBool::new(false),
         portable_logical_changes: false,
     }
 }
@@ -1389,7 +1420,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
 /// Why this matters: Concurrency bugs are correctness bugs: they create anomalies users can observe as wrong query results.
 #[test]
 fn test_snapshot_isolation_tx_visible1() {
-    let txs: SkipMap<TxID, Transaction> = SkipMap::from_iter([
+    let txs: ActiveTxs = ActiveTxs::from_iter([
         (1, new_tx(1, 1, TransactionState::Committed(2))),
         (2, new_tx(2, 2, TransactionState::Committed(5))),
         (3, new_tx(3, 3, TransactionState::Aborted)),
@@ -1500,7 +1531,7 @@ fn test_snapshot_isolation_tx_visible1() {
 
 #[test]
 fn test_visibility_uses_finalized_state_for_removed_committed_tx() {
-    let txs: SkipMap<TxID, Transaction> = SkipMap::new();
+    let txs: ActiveTxs = ActiveTxs::new();
     let finalized_tx_states = FinalizedTxStates::new();
     finalized_tx_states
         .try_insert(42, TransactionState::Committed(5))
@@ -1577,8 +1608,7 @@ fn test_gc_keeps_finalized_tx_state_of_tx_still_in_txs() {
 /// and adds to CommitDepSet.
 #[test]
 fn test_commit_dependency_speculative_read() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
+    let txs: ActiveTxs = ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
     let finalized_tx_states = FinalizedTxStates::new();
 
     // Reader with begin_ts=10 > end_ts=5 → speculative read → dependency
@@ -1611,8 +1641,7 @@ fn test_commit_dependency_speculative_read() {
 /// and decrements their CommitDepCounter.
 #[test]
 fn test_commit_dependency_cascade_abort() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
+    let txs: ActiveTxs = ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
     let finalized_tx_states = FinalizedTxStates::new();
 
     let reader = new_tx(2, 10, TransactionState::Active);
@@ -1637,7 +1666,7 @@ fn test_commit_dependency_cascade_abort() {
     tx1.state.store(TransactionState::Aborted);
 
     // Add reader to txs so cascade can find it
-    txs.insert(2, reader);
+    txs.insert(reader);
 
     for dep_tx_id in tx1.commit_dep_set.lock().drain() {
         if let Some(dep_tx_entry) = txs.get(&dep_tx_id) {
@@ -1656,8 +1685,7 @@ fn test_commit_dependency_cascade_abort() {
 /// Test that registering a dependency on an already-committed tx is a no-op.
 #[test]
 fn test_commit_dependency_already_committed() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Committed(5)))]);
+    let txs: ActiveTxs = ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Committed(5)))]);
 
     let reader = new_tx(2, 10, TransactionState::Active);
 
@@ -1670,8 +1698,7 @@ fn test_commit_dependency_already_committed() {
 /// Test that registering a dependency on an already-aborted tx sets AbortNow.
 #[test]
 fn test_commit_dependency_already_aborted() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Aborted))]);
+    let txs: ActiveTxs = ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Aborted))]);
 
     let reader = new_tx(2, 10, TransactionState::Active);
 
@@ -1684,7 +1711,7 @@ fn test_commit_dependency_already_aborted() {
 /// Test speculative ignore in is_end_visible registers dependency.
 #[test]
 fn test_commit_dependency_speculative_ignore() {
-    let txs: SkipMap<TxID, Transaction> = SkipMap::from_iter([
+    let txs: ActiveTxs = ActiveTxs::from_iter([
         (1, new_tx(1, 1, TransactionState::Committed(2))),
         (3, new_tx(3, 3, TransactionState::Preparing(5))),
     ]);
@@ -1761,14 +1788,16 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
     // invalidates the writer's tombstone (the dependency-registering path).
     let reader_id: TxID = 9_000_100;
     let writer_id: TxID = 9_000_050;
-    store.txs.insert(
+    store.txs.insert(new_tx_in::<crate::alloc::DynAllocator>(
         writer_id,
-        new_tx_in::<crate::alloc::DynAllocator>(writer_id, 1, TransactionState::Preparing(40)),
-    );
-    store.txs.insert(
+        1,
+        TransactionState::Preparing(40),
+    ));
+    store.txs.insert(new_tx_in::<crate::alloc::DynAllocator>(
         reader_id,
-        new_tx_in::<crate::alloc::DynAllocator>(reader_id, 100, TransactionState::Active),
-    );
+        100,
+        TransactionState::Active,
+    ));
 
     // MVCC-only tombstone at key 20: committed insert (begin Timestamp) deleted
     // by the Preparing writer (end TxID). Not present in the B-tree.
@@ -1839,8 +1868,7 @@ fn test_index_shadow_scan_no_spurious_dep_on_stepped_over_key() {
 /// register one commit dependency (dedup).
 #[test]
 fn test_commit_dependency_multiple_reads_dedup() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
+    let txs: ActiveTxs = ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
     let finalized_tx_states = FinalizedTxStates::new();
 
     let reader = new_tx(2, 10, TransactionState::Active);
@@ -2172,8 +2200,7 @@ fn test_commit_dep_threaded_readonly_abort_cascades() {
 /// a concurrent drain could fetch_sub(1) on a zero counter, wrapping to MAX.
 #[test]
 fn test_commit_dependency_counter_no_underflow() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
+    let txs: ActiveTxs = ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Preparing(5)))]);
     let reader = new_tx(2, 10, TransactionState::Active);
 
     // Register dependency: counter should go 0 → 1
@@ -2194,8 +2221,7 @@ fn test_commit_dependency_counter_no_underflow() {
 /// tx from txs, so register_commit_dependency saw None and assumed "committed."
 #[test]
 fn test_commit_dependency_terminated_tx_sets_abort() {
-    let txs: SkipMap<TxID, Transaction> =
-        SkipMap::from_iter([(1, new_tx(1, 1, TransactionState::Terminated))]);
+    let txs: ActiveTxs = ActiveTxs::from_iter([(1, new_tx(1, 1, TransactionState::Terminated))]);
 
     let reader = new_tx(2, 10, TransactionState::Active);
     register_commit_dependency(&txs, &reader, 1);
@@ -2218,7 +2244,7 @@ fn test_commit_dependency_terminated_tx_sets_abort() {
 /// from the map (Issue #3 fix ensures this).
 #[test]
 fn test_commit_dependency_missing_tx_assumes_committed() {
-    let txs: SkipMap<TxID, Transaction> = SkipMap::new();
+    let txs: ActiveTxs = ActiveTxs::new();
 
     let reader = new_tx(2, 10, TransactionState::Active);
     register_commit_dependency(&txs, &reader, 99);
@@ -2548,6 +2574,7 @@ fn transaction_display() {
         shared: Arc::new(super::TxSharedState::new()),
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
+        removed: AtomicBool::new(false),
         portable_logical_changes: false,
     };
 
@@ -3433,10 +3460,11 @@ fn test_one_version_is_stored_inside_its_chain() {
     let table_id: MVTableId = (-2).into();
     let row_id = RowID::new(table_id, RowKey::Int(1));
     let tx: TxID = 1;
-    store.txs.insert(
+    store.txs.insert(new_tx_in::<crate::alloc::DynAllocator>(
         tx,
-        new_tx_in::<crate::alloc::DynAllocator>(tx, 1, TransactionState::Active),
-    );
+        1,
+        TransactionState::Active,
+    ));
     store
         .insert(tx, generate_simple_string_row(table_id, 1, "version_0"))
         .unwrap();
@@ -4219,7 +4247,117 @@ fn empty_version_chain() -> RowVersionChain<TursoAllocator> {
 #[cfg(shuttle)]
 mod shuttle_tests {
     use super::*;
+    use crate::alloc::DynAllocator;
     use crate::thread;
+
+    /// A scan of the active transactions visits the shard of `NEW_TX` before the shard of
+    /// `OLD_TX`, so it can miss both when `NEW_TX` begins and then `OLD_TX` ends.
+    const OLD_TX: TxID = 40;
+    const NEW_TX: TxID = 1;
+
+    #[test]
+    fn shuttle_gc_lwm_sample_sees_transaction_that_begins_before_another_ends() {
+        shuttle::check_pct(
+            || {
+                let store = Arc::new(empty_mv_store());
+                begin(&store, OLD_TX);
+                let replacer = {
+                    let store = store.clone();
+                    thread::spawn(move || {
+                        begin(&store, NEW_TX);
+                        store.remove_tx(OLD_TX);
+                    })
+                };
+                assert_ne!(store.sample_gc_lwm(), u64::MAX);
+                replacer.join().unwrap();
+            },
+            1000,
+            3,
+        );
+    }
+
+    #[test]
+    fn shuttle_gc_keeps_last_version_that_open_transaction_read() {
+        shuttle::check_pct(
+            || {
+                let store = Arc::new(empty_mv_store());
+                let materialized_at = WalPos {
+                    checkpoint_seq: 1,
+                    frame: 100,
+                };
+                let mut version = make_rv(ts(1), None);
+                version.set_materialized_at(materialized_at);
+                store.clock.reset(2);
+                let mut versions = <RowVersionChain<DynAllocator> as crate::alloc::TursoVecInExt<
+                    RowVersion,
+                    DynAllocator,
+                >>::new_in(DynAllocator::default());
+                versions.push(version);
+                let chain = Arc::new(RwLock::new(versions));
+                begin(&store, OLD_TX);
+                let reader = {
+                    let (store, chain) = (store.clone(), chain.clone());
+                    thread::spawn(move || {
+                        begin(&store, NEW_TX);
+                        store.remove_tx(OLD_TX);
+                        let first_read = chain.read().len();
+                        assert_eq!(chain.read().len(), first_read);
+                        store.remove_tx(NEW_TX);
+                    })
+                };
+                let idle_lwm = u64::MAX;
+                store.gc_chain_now(&mut chain.write(), idle_lwm, 10, materialized_at);
+                reader.join().unwrap();
+                store.gc_chain_now(&mut chain.write(), idle_lwm, 10, materialized_at);
+                assert!(chain.read().is_empty());
+            },
+            1000,
+            3,
+        );
+    }
+
+    #[test]
+    fn shuttle_state_of_committed_writer_is_found_while_it_ends() {
+        shuttle::check_random(
+            || {
+                let store = Arc::new(empty_mv_store());
+                begin(&store, OLD_TX);
+                {
+                    let tx = store.txs.get(&OLD_TX).unwrap();
+                    let row_id = RowID::new(MVTableId::from(-2), RowKey::Int(1));
+                    let row = store.get_or_create_table_row_entry(row_id.clone()).unwrap();
+                    tx.value().add_to_write_set(row_id, row.value().clone());
+                    tx.value().state.store(TransactionState::Preparing(5));
+                    tx.value().state.store(TransactionState::Committed(5));
+                }
+                let writer = {
+                    let store = store.clone();
+                    thread::spawn(move || store.remove_tx(OLD_TX))
+                };
+                let gc = {
+                    let store = store.clone();
+                    let referenced = HashSet::from_iter([OLD_TX]);
+                    thread::spawn(move || store.prune_finalized_tx_states(&referenced))
+                };
+                for _ in 0..3 {
+                    assert_eq!(
+                        lookup_tx_state(&store.txs, &store.finalized_tx_states, OLD_TX),
+                        Some(TransactionState::Committed(5))
+                    );
+                }
+                writer.join().unwrap();
+                gc.join().unwrap();
+            },
+            1000,
+        );
+    }
+
+    fn begin(store: &crate::MvStore, tx_id: TxID) {
+        store.clock.get_timestamp(|begin_ts| {
+            let tx = new_tx_in::<DynAllocator>(tx_id, begin_ts, TransactionState::Active);
+            store.txs.insert(tx);
+        });
+    }
 
     /// A passive checkpoint publish calls `record_rootpage_alloc` while a CREATE TABLE in
     /// another thread calls `get_next_table_id`. The bump must not move `next_table_id`
