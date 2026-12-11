@@ -72,11 +72,11 @@ mod rows;
 use directory::{BuildDirectory, FileBytes, SnapshotDirectory};
 use format::{
     alive_bitset_bytes, document_tombstone_path, parse_document_identity, parse_segment_id,
-    segment_chunk_path, segment_chunk_prefix, segment_registry_path, synthesize_meta_json,
-    tombstone_del_file_name, with_tantivy_footer, ControlRecord, DocumentIdentity, FtsControl,
-    LoadedSegment, SegmentData, SegmentDescriptor, SegmentFileEntry, SegmentIdentities,
-    SegmentMetaSpec, FTS2_CONTROL_PATH, FTS2_PATH_PREFIX, FTS2_SEGMENT_PREFIX, FTS2_TOMB_PREFIX,
-    FTS_STORAGE_FORMAT_VERSION,
+    segment_chunk_path, segment_chunk_prefix, segment_registry_path, strip_segment_chunk_prefix,
+    synthesize_meta_json, tombstone_del_file_name, with_tantivy_footer, ControlRecord,
+    DocumentIdentity, FtsControl, LoadedSegment, SegmentData, SegmentDescriptor, SegmentFileEntry,
+    SegmentIdentities, SegmentMetaSpec, FTS2_CONTROL_PATH, FTS2_PATH_PREFIX, FTS2_SEGMENT_PREFIX,
+    FTS2_TOMB_PREFIX, FTS_STORAGE_FORMAT_VERSION,
 };
 use rows::{
     chunk_rows, row_fields, seek_key_for_path, PathTarget, PendingRow, RowDeleter, RowInserter,
@@ -1900,12 +1900,11 @@ impl FtsCursor {
                         continue;
                     };
                     let segment_id = self.scan_descriptors[descriptor_idx].segment_id;
-                    let prefix = segment_chunk_prefix(&segment_id);
                     let cursor = self.fts_dir_cursor.as_mut().ok_or_else(|| {
                         LimboError::InternalError("cursor not initialized".into())
                     })?;
                     if !*seeked {
-                        let seek_key = seek_key_for_path(&prefix)?;
+                        let seek_key = seek_key_for_path(&segment_chunk_prefix(&segment_id))?;
                         let seek_result = return_if_io!(cursor.seek(
                             SeekKey::IndexKey(seek_key.as_record_ref()),
                             SeekOp::GE { eq_only: false },
@@ -1925,7 +1924,7 @@ impl FtsCursor {
                             LimboError::Corrupt("FTS cursor has no record payload".into())
                         })?;
                         let (path, chunk_no, bytes) = row_fields(record)?;
-                        match path.strip_prefix(prefix.as_str()) {
+                        match strip_segment_chunk_prefix(path, &segment_id) {
                             Some(file_ord) => {
                                 let file_ord: u32 = file_ord.parse().map_err(|_| {
                                     LimboError::Corrupt(format!(

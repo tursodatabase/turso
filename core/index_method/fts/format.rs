@@ -102,6 +102,23 @@ pub(super) fn segment_chunk_prefix(segment_id: &SegmentId) -> String {
     format!("{FTS2_CHUNK_PREFIX}{}/", segment_id.uuid_string())
 }
 
+/// The part of `path` after [segment_chunk_prefix] of `segment_id`, when
+/// `path` starts with that prefix. The open of an index calls this for each
+/// chunk row, so it compares the parts of the path in place and does not
+/// make the prefix.
+pub(super) fn strip_segment_chunk_prefix<'a>(
+    path: &'a str,
+    segment_id: &SegmentId,
+) -> Option<&'a str> {
+    let (uuid, rest) = path.strip_prefix(FTS2_CHUNK_PREFIX)?.split_once('/')?;
+    // uuid_string writes 32 lowercase hexadecimal digits. The parse also
+    // accepts other forms of the same id, which do not start the prefix.
+    let is_uuid_string =
+        uuid.len() == 32 && uuid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    (is_uuid_string && SegmentId::from_uuid_string(uuid).is_ok_and(|id| id == *segment_id))
+        .then_some(rest)
+}
+
 pub(super) fn document_tombstone_path(identity: DocumentIdentity) -> String {
     format!("{FTS2_TOMB_PREFIX}{:032x}", identity.raw())
 }

@@ -703,6 +703,29 @@ fn merge_keeps_document_identities_and_retires_only_dropped_tombstones() {
 }
 
 #[test]
+fn strip_segment_chunk_prefix_matches_the_prefix_of_the_segment() {
+    let id = SegmentId::from_uuid_string("0123456789abcdef0123456789abcdef").unwrap();
+    let other = SegmentId::from_uuid_string("fedcba9876543210fedcba9876543210").unwrap();
+    let path = segment_chunk_path(&id, 7);
+    assert_eq!(
+        path.strip_prefix(segment_chunk_prefix(&id).as_str()),
+        Some("0007")
+    );
+    assert_eq!(strip_segment_chunk_prefix(&path, &id), Some("0007"));
+    assert_eq!(strip_segment_chunk_prefix(&path, &other), None);
+    // Other forms of the same id parse to the id, but they are not the prefix.
+    for path in [
+        "fts2/chunk/0123456789ABCDEF0123456789ABCDEF/0007",
+        "fts2/chunk/01234567-89ab-cdef-0123-456789abcdef/0007",
+        "fts2/chunk/0123456789abcdef0123456789abcdef",
+        "fts2/seg/0123456789abcdef0123456789abcdef",
+    ] {
+        assert_eq!(path.strip_prefix(segment_chunk_prefix(&id).as_str()), None);
+        assert_eq!(strip_segment_chunk_prefix(path, &id), None, "{path}");
+    }
+}
+
+#[test]
 fn snapshots_with_different_segment_sets_do_not_share_searchers() {
     let attachment = test_attachment();
     let (segment_a, _) = build_and_load_segment(&attachment, &[(1, "alpha")]);
