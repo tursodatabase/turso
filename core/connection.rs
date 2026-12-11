@@ -59,7 +59,9 @@ use tempfile::TempDir;
 use tracing::{instrument, Level};
 use turso_macros::{turso_assert_ne, AtomicEnum};
 
+mod mv_tx;
 mod reparse;
+use mv_tx::AtomicMvTx;
 pub use reparse::{ReparseSchemaInner, ReparseSchemaState};
 
 #[cfg(feature = "simulator")]
@@ -568,7 +570,7 @@ pub struct Connection {
     /// Next value returned by the test-only `test_nondet_counter()` function.
     #[cfg(feature = "test_helper")]
     pub(crate) test_nondet_counter: AtomicI64,
-    mv_tx: RwLock<Option<(crate::mvcc::database::TxID, TransactionMode)>>,
+    mv_tx: AtomicMvTx,
     /// Per-attached-database MVCC transactions.
     /// Main DB uses `mv_tx` above for zero-cost hot path access.
     attached_mv_txs: RwLock<HashMap<usize, (crate::mvcc::database::TxID, TransactionMode)>>,
@@ -837,7 +839,7 @@ impl Connection {
             sequence_inner_retries: AtomicU64::new(0),
             #[cfg(feature = "test_helper")]
             test_nondet_counter: AtomicI64::new(0),
-            mv_tx: RwLock::new(None),
+            mv_tx: AtomicMvTx::none(),
             attached_mv_txs: RwLock::new(HashMap::default()),
             #[cfg(any(test, injected_yields))]
             yield_injector: RwLock::new(None),
@@ -4956,18 +4958,20 @@ impl Connection {
         matches!(self.get_tx_state(), TransactionState::Write { .. })
     }
 
+    #[inline(always)]
     pub(crate) fn get_mv_tx_id(&self) -> Option<u64> {
-        self.mv_tx.read().map(|(tx_id, _)| tx_id)
+        self.mv_tx.get().map(|(tx_id, _)| tx_id)
     }
 
+    #[inline(always)]
     pub fn get_mv_tx(&self) -> Option<(u64, TransactionMode)> {
-        *self.mv_tx.read()
+        self.mv_tx.get()
     }
 
     #[inline(always)]
     pub(crate) fn set_mv_tx(&self, tx_id_and_mode: Option<(u64, TransactionMode)>) {
         tracing::debug!("set_mv_tx: {:?}", tx_id_and_mode);
-        *self.mv_tx.write() = tx_id_and_mode;
+        self.mv_tx.set(tx_id_and_mode);
     }
 
     /// After an MVCC commit of the main database: forget the MVCC transaction,
