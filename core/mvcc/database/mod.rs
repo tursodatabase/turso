@@ -202,6 +202,9 @@ pub struct SortableIndexKey {
     pub key: ImmutableRecordRef<'static>,
     /// Index metadata containing sort orders and collations
     pub metadata: Arc<IndexInfo>,
+    /// [`Self::first_integer_and_order`] of the key. The skip list compares each key many
+    /// times, so the key keeps it.
+    first_integer_and_order: Option<(i64, SortOrder)>,
 }
 
 impl SortableIndexKey {
@@ -212,11 +215,12 @@ impl SortableIndexKey {
         metadata: Arc<IndexInfo>,
         alloc: A,
     ) -> Result<Self> {
+        let payload = payload.as_ref();
         let key = Self {
             key: ImmutableRecordRef::from_shared_record(crate::alloc::try_arc_slice_from_slice_in(
-                payload.as_ref(),
-                alloc,
+                payload, alloc,
             )?),
+            first_integer_and_order: Self::first_integer_and_order(payload, &metadata),
             metadata,
         };
         Self::check_stored(&key.key, &key.metadata)?;
@@ -252,8 +256,7 @@ impl SortableIndexKey {
     /// [Self::compare_columns] for such keys. Else None.
     #[inline(always)]
     fn compare_first_integers(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        let first = Self::first_integer_and_order(self.key.get_payload(), &self.metadata)?;
-        Self::compare_first_integer_with(first, other)
+        Self::compare_first_integer_with(self.first_integer_and_order?, other)
     }
 
     /// The first integer of the key `payload` and the sort order of its first column, when
@@ -278,10 +281,7 @@ impl SortableIndexKey {
         (lhs, sort_order): (i64, SortOrder),
         other: &Self,
     ) -> Option<std::cmp::Ordering> {
-        let rhs = Self::first_integer(other.key.get_payload())?;
-        if other.metadata.num_cols == 0 {
-            return None;
-        }
+        let (rhs, _) = other.first_integer_and_order?;
         match lhs.cmp(&rhs) {
             std::cmp::Ordering::Equal => None,
             ordering => Some(match sort_order {
@@ -294,9 +294,7 @@ impl SortableIndexKey {
     /// The first value of a record if it is an integer, and the header size
     /// and the first serial type take one byte each, as in most index keys.
     /// Else None, also for a record that is not valid: the general
-    /// comparison then gives the order or the error. This function makes no
-    /// error value, because an error value adds code to each inlined copy
-    /// of [Self::compare].
+    /// comparison then gives the order or the error.
     #[inline(always)]
     fn first_integer(payload: &[u8]) -> Option<i64> {
         let &[header_size, serial_type, ..] = payload else {
@@ -430,9 +428,8 @@ impl Ord for SortableIndexKey {
 /// [`IndexRowsMap`] compares each key on its path with the key that it looks for, and a range
 /// compares keys with its bounds.
 ///
-/// [`SortableIndexKey::compare`] reads the first value and the metadata of the key that
-/// comes first for each comparison. The probe reads them once, so that each comparison reads
-/// only the first value and the number of columns of the other key.
+/// [`SortableIndexKey::compare`] reads the metadata of the key that comes first, and its first
+/// value if that is a text, for each comparison. The probe reads them once.
 ///
 /// `K` is `&SortableIndexKey` for a lookup, and an owned key for the bounds of a range.
 pub(crate) struct IndexKeyProbe<K> {
