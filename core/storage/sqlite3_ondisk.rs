@@ -598,7 +598,7 @@ pub fn begin_read_page(
         finish_read_page(page_idx, buffer, page);
         None
     });
-    let c = Completion::new_read(buf, complete);
+    let c = Completion::new_read_boxed(buf, complete);
     start_in_group(group, c, |c| db_file.read_page(page_idx, io_ctx, c))
 }
 
@@ -648,7 +648,7 @@ pub fn begin_write_btree_page(
             );
         })
     };
-    let c = Completion::new_write(write_complete);
+    let c = Completion::new_write_boxed(write_complete);
     let io_ctx = pager.io_ctx.read();
     start_in_group(group, c, |c| {
         page_source.write_page(page_id, buffer, &io_ctx, c)
@@ -1754,7 +1754,7 @@ impl StreamingWalReader {
             let _reader = reader.clone();
             _reader.handle_header_read(res)
         });
-        let c = Completion::new_read(header_buf, completion);
+        let c = Completion::new_read_boxed(header_buf, completion);
         self.file.pread(0, c)
     }
 
@@ -1788,7 +1788,7 @@ impl StreamingWalReader {
             let reader = me.clone();
             reader.handle_chunk_read(offset, res)
         });
-        let c = Completion::new_read(buf, completion);
+        let c = Completion::new_read_boxed(buf, completion);
         let guard = self.file.pread(offset, c)?;
         Ok((read_size, guard))
     }
@@ -2063,7 +2063,7 @@ pub fn begin_read_wal_frame_raw<F: File + ?Sized>(
 ) -> Result<Completion> {
     tracing::trace!("begin_read_wal_frame_raw(offset={})", offset);
     let buf = Arc::new(buffer_pool.get_wal_frame());
-    let c = Completion::new_read(buf, complete);
+    let c = Completion::new_read_boxed(buf, complete);
     let c = io.pread(offset, c)?;
     Ok(c)
 }
@@ -2153,7 +2153,7 @@ pub fn begin_read_wal_frame<F: File + ?Sized>(
         }
         PageTransform::None => complete,
     };
-    let c = Completion::new_read(buf, complete);
+    let c = Completion::new_read_boxed(buf, complete);
     start_in_group(group, c, |c| io.pread(offset, c))
 }
 

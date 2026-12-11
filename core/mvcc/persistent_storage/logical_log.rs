@@ -3132,7 +3132,7 @@ impl StreamingLogicalLogReader {
                 }
                 None
             });
-            let c = Completion::new_read(header_buf, completion);
+            let c = Completion::new_read_boxed(header_buf, completion);
             let c = self.file.pread(pos, c)?;
             self.in_flight_read = Some(InFlightRead::Exact {
                 completion: c,
@@ -3245,7 +3245,7 @@ impl StreamingLogicalLogReader {
                 }
                 Err(err) => Some(err),
             });
-            let c = Completion::new_read(header_buf, completion);
+            let c = Completion::new_read_boxed(header_buf, completion);
             let c = self.file.pread(self.offset as u64, c)?;
             self.in_flight_read = Some(InFlightRead::Chunk {
                 completion: c,
