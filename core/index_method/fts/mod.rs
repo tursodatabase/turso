@@ -601,8 +601,11 @@ impl SearcherCache {
 }
 
 /// Attachment-level shared state.
-#[derive(Default)]
 struct FtsShared {
+    /// The schema objects of the index. They are here, and not in each cursor,
+    /// because each query opens a cursor and the names in the objects do not
+    /// change.
+    store: FtsStore,
     segment_bytes: Mutex<SegmentByteCache>,
     searchers: Mutex<SearcherCache>,
     /// The one cursor currently allowed to flush this index per connection.
@@ -627,6 +630,18 @@ impl std::fmt::Debug for FtsShared {
 }
 
 impl FtsShared {
+    fn new(index_name: &str) -> Self {
+        Self {
+            store: FtsStore::new(index_name),
+            segment_bytes: Mutex::default(),
+            searchers: Mutex::default(),
+            writer_slot: Mutex::default(),
+            scratch: Mutex::default(),
+            visible_segment_estimate: AtomicUsize::default(),
+            stats: FtsRuntimeStats::default(),
+        }
+    }
+
     /// The scratch index exists because tantivy only hands out `SegmentMeta`
     /// values through an `Index`'s segment inventory
     /// (`Index::new_segment_meta`), and the read path needs one per visible
@@ -896,6 +911,7 @@ impl FtsIndexAttachment {
         }
 
         let schema = schema_builder.build();
+        let shared = Arc::new(FtsShared::new(&cfg.index_name));
 
         Ok(Self {
             cfg,
@@ -907,7 +923,7 @@ impl FtsIndexAttachment {
             patterns,
             field_weights,
             ngram_window,
-            shared: Arc::new(FtsShared::default()),
+            shared,
         })
     }
 }
@@ -1239,7 +1255,6 @@ pub struct FtsCursor {
     indexed_fields: Vec<(IndexColumn, Field)>,
     /// The user-visible index name, for error messages.
     index_name: String,
-    store: FtsStore,
     /// Pre-computed default fields for QueryParser (avoids rebuilding Vec per query)
     default_fields: Vec<Field>,
     /// Pre-computed (Field, boost) pairs for QueryParser (avoids re-iterating per query)
@@ -1312,7 +1327,6 @@ pub struct FtsCursor {
 impl FtsCursor {
     /// Creates a new FTS cursor with the given configuration.
     fn new(attachment: &FtsIndexAttachment) -> Self {
-        let store = FtsStore::new(&attachment.cfg.index_name);
         let indexed_fields = attachment.indexed_fields.clone();
         let default_fields: Vec<Field> = indexed_fields.iter().map(|(_, f)| *f).collect();
         let field_boosts: Vec<(Field, f32)> = indexed_fields
@@ -1333,7 +1347,6 @@ impl FtsCursor {
             ngram_window: attachment.ngram_window,
             indexed_fields,
             index_name: attachment.cfg.index_name.clone(),
-            store,
             default_fields,
             field_boosts,
             shared: Arc::clone(&attachment.shared),
@@ -1445,11 +1458,11 @@ impl FtsCursor {
         if self.fts_dir_cursor.is_some() {
             return Ok(());
         }
-        let backing =
-            BackingStore::lookup(conn, database_id, self.store.index())?.ok_or_else(|| {
+        let backing = BackingStore::lookup(conn, database_id, self.shared.store.index())?
+            .ok_or_else(|| {
                 LimboError::InternalError(format!(
                     "FTS backing store {} not found",
-                    self.store.table_name()
+                    self.shared.store.table_name()
                 ))
             })?;
         self.fts_dir_cursor = Some(backing.open_cursor()?);
@@ -2099,7 +2112,7 @@ impl FtsCursor {
     /// it. Every later open finds it in the schema and does not run DDL.
     fn ensure_backing_store(&mut self, context: &IndexMethodContext) -> IOResultOr<()> {
         if self.pending_store_op.is_none() {
-            self.pending_store_op = Some(context.create_backing_schema(&self.store.schema)?);
+            self.pending_store_op = Some(context.create_backing_schema(&self.shared.store.schema)?);
         }
         let op = self.pending_store_op.as_mut().expect("set above");
         return_if_io!(op.step());
@@ -3103,7 +3116,7 @@ impl IndexMethodCursor for FtsCursor {
         }
         tracing::debug!(
             "FTS destroy: dropping internal storage {}",
-            self.store.table_name()
+            self.shared.store.table_name()
         );
 
         self.open_cursor(&conn, database_id)?;
@@ -3122,7 +3135,7 @@ impl IndexMethodCursor for FtsCursor {
         *self.shared.segment_bytes.lock() = SegmentByteCache::default();
         *self.shared.searchers.lock() = SearcherCache::default();
 
-        let mut op = context.drop_backing_schema(&self.store.schema)?;
+        let mut op = context.drop_backing_schema(&self.shared.store.schema)?;
         if let IOResult::IO(io) = op.step()? {
             self.pending_store_op = Some(op);
             return Ok(IOResult::IO(io));
