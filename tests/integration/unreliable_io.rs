@@ -215,7 +215,7 @@ impl UnreliableIo {
         Self::recover_image(&self.durable_files(), db_path_sim)
     }
 
-    /// Recovers the image `files` (for example a [CrashSnapshot]) of the
+    /// Recovers the image `files` (for example [CrashSnapshot::files]) of the
     /// database at `db_path_sim` with a fresh database, as
     /// [Self::crash_now_and_recover] does.
     pub fn recover_image(

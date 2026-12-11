@@ -200,9 +200,10 @@ fn check_savepoint_rollback_rewind(db_opts: DatabaseOpts) {
     conn.execute("COMMIT").unwrap();
     assert_eq!(query_i64(&conn, "SELECT count(*) FROM t"), 500);
 
-    // Exactly one frame written inside a savepoint must also be rewound. Row
-    // 500 is on another leaf than row 3: a cache flush writes a page over its
-    // frame of the transaction instead of appending one.
+    // Exactly one frame written inside a savepoint must also be rewound.
+    // Update row 500, not row 2: rows 2 and 3 share a leaf that this
+    // transaction already flushed, so a flush writes that leaf over its frame
+    // and appends nothing.
     conn.execute("BEGIN").unwrap();
     conn.execute("UPDATE t SET x = zeroblob(20) WHERE id = 3")
         .unwrap();
@@ -232,8 +233,8 @@ fn check_savepoint_rollback_rewind(db_opts: DatabaseOpts) {
 
     // A cache flush inside a savepoint writes the leaf of rows 2 and 3 over
     // its frame from before the savepoint. `ROLLBACK TO` must restore the leaf
-    // from the subjournal, not from that frame, and the commit must take the
-    // checksum chain from the frames on disk.
+    // from the subjournal, not from that frame, and the commit must compute
+    // the stale checksums again from that frame on.
     conn.execute("BEGIN").unwrap();
     conn.execute("UPDATE t SET x = zeroblob(30) WHERE id = 3")
         .unwrap();

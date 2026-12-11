@@ -747,10 +747,11 @@ pub trait Wal: Debug + Send + Sync {
     /// Return a handle to the underlying File.
     fn wal_file(&self) -> Result<Arc<dyn File>>;
 
-    /// Write a bunch of frames to the WAL for a spill or a cache flush, before
-    /// the commit. A page that already has a frame in the current write
-    /// transaction is written over that frame; the other pages are appended.
-    /// Writing over a frame makes its checksum chain stale until
+    /// Writes frames to the WAL for a spill or a cache flush, before the
+    /// commit. A page that already has a frame in the current write
+    /// transaction, above the frames that `write_frame_raw` wrote, is written
+    /// over that frame. The other pages are appended. Writing over a frame
+    /// makes the checksums of that frame and of all later frames stale until
     /// [Wal::rewrite_stale_checksums] runs.
     fn write_frames_before_commit(
         &self,
@@ -2630,15 +2631,15 @@ const MAX_INFLIGHT_WRITES: usize = 64;
 pub const MAX_INFLIGHT_READS: usize = 512;
 pub const IOV_MAX: usize = 1024;
 
-/// Number of bytes of frames that [Wal::rewrite_stale_checksums] reads and
-/// writes back in one I/O. A batch has at least one frame.
+/// The maximum number of bytes of frames that [Wal::rewrite_stale_checksums]
+/// reads and writes back in one I/O. A batch has at least one frame.
 const STALE_CHECKSUM_BATCH_BYTES: usize = 1 << 20;
 
 /// The checksum chain of the frames of the current write transaction. A spill
 /// that writes over a frame of the transaction makes the checksums of that
-/// frame and of all later frames stale, like `iReCksum` in SQLite. Frames
-/// written while the chain is stale have no checksum, and
-/// [Wal::rewrite_stale_checksums] recomputes them before the commit. The
+/// frame and of all later frames stale, like `iReCksum` in SQLite's `wal.c`.
+/// Frames written while the chain is stale get zeros in place of a checksum,
+/// and [Wal::rewrite_stale_checksums] computes them before the commit. The
 /// default value is the chain of a transaction that has no frames.
 #[derive(Default)]
 struct TxChecksumChain {
@@ -2649,9 +2650,10 @@ struct TxChecksumChain {
     /// Whether a rewrite finished in the transaction. After a rewrite, a
     /// checksum that a savepoint saved can differ from the checksum on disk.
     rewritten: bool,
-    /// A spill does not write over a frame at or below this one. It is at or
-    /// above each frame of the transaction that `write_frame_raw` wrote,
-    /// because the sync engine reads these frames later at a frame watermark.
+    /// A spill does not write over a frame at or below this one, because the
+    /// sync engine later reads the frames that `write_frame_raw` wrote, to get
+    /// pages as they were at a given frame (a frame watermark). It is at or
+    /// above each such frame of the transaction.
     raw_floor: u64,
 }
 
@@ -2689,17 +2691,19 @@ impl TxChecksumChain {
         self.stale_from = match self.stale_from {
             Some(from) if from <= max_frame => Some(from),
             // A rewrite can have changed the checksums up to `max_frame`
-            // after the savepoint saved its checksum. The frames on disk are
-            // valid up to `max_frame`, so the commit takes the chain from them.
+            // after the savepoint saved its checksum. The checksums on disk
+            // are valid up to `max_frame`. Frame `max_frame` becomes stale, so
+            // the commit reads the checksum of frame `max_frame - 1` and
+            // computes the chain again from there.
             _ if self.rewritten => Some(max_frame),
             // Only a rewrite clears a stale checksum at or below `max_frame`.
             // So no frame up to `max_frame` was stale when the savepoint
-            // opened or was written over after that, and the saved checksum
-            // is valid.
+            // opened, and no spill wrote over such a frame after that. The
+            // saved checksum is valid.
             _ => None,
         };
-        // A rewrite that did not finish used the frames that the rollback
-        // removed.
+        // A rewrite that did not finish can cover frames that the rollback
+        // removed, so the next rewrite starts again.
         self.rewrite = ChecksumRewrite::Idle;
         self.raw_floor = self.raw_floor.min(max_frame.get());
     }
@@ -4344,7 +4348,8 @@ impl Wal for WalFile {
 
         // perform actual write
         // A raw frame continues the checksum chain, so the chain must be
-        // valid first. This method already waits for its I/O.
+        // valid first. Blocking is acceptable here: `write_frame_raw` already
+        // blocks on its own write.
         self.io.block(|| self.rewrite_stale_checksums())?;
         let offset = self.frame_offset(frame_id);
         let header = self.coordination.wal_header();
@@ -5001,17 +5006,17 @@ impl Wal for WalFile {
             "a spill must not change the frames of a checksum rewrite that is not finished"
         );
 
-        // The frames after the committed mark belong to this write
-        // transaction. The mark is read again here because a raw commit frame
-        // (`write_frame_raw`) moves it while the write lock is held. A page
-        // that already has such a frame is written over it, as in SQLite's
-        // walFrames, so a page that spills many times uses one frame. This is
-        // safe because no reader can see these frames, and because a
-        // savepoint rollback does not read them: `Pager::add_dirty` puts each
-        // page that changes after a savepoint opens in the subjournal of the
-        // savepoint, and the rollback restores the page from there. Frames
-        // written by `write_frame_raw` are never written over: the sync engine
-        // reads them later at a frame watermark.
+        // The frames after the last committed frame belong to this write
+        // transaction. Each call loads the last committed frame again,
+        // because a raw commit frame (`write_frame_raw`) moves it while this
+        // connection holds the write lock. A page that already has such a
+        // frame is written over it, as in SQLite's walFrames, so a page that
+        // spills many times uses one frame. This is safe because no reader
+        // can see these frames, and because a savepoint rollback does not read
+        // them: `Pager::add_dirty` puts each page that changes after a
+        // savepoint opens in the subjournal of the savepoint, and the rollback
+        // restores the page from there. A spill never writes over a frame at
+        // or below [TxChecksumChain::raw_floor].
         let overwritable_from =
             tx_checksums.overwritable_from(self.load_coordination_snapshot().max_frame);
         let local_max_frame = self.max_frame.load(Ordering::Acquire);
@@ -5102,15 +5107,14 @@ impl Wal for WalFile {
                 run_frames.push(frame);
             }
             let total_len: i32 = run_frames.iter().map(|b| b.len() as i32).sum();
-            // Make an appended frame readable only once the write is durable.
+            // Make an appended frame readable only once its write completes.
             // `find_frame` (reads) and `iter_latest_frames` (checkpoint)
             // resolve a page->frame only through the frame cache, so
             // populating it here — from the write completion callback — is
-            // what publishes the frame. Doing it before durability would let a
-            // reader or a checkpoint pick up a frame whose bytes are not on
-            // disk yet. On write failure `res` is `Err`, so we publish
-            // nothing. The frame cache already maps an overwritten page to its
-            // frame.
+            // what publishes the frame. Doing it before the write completes
+            // would let a reader or a checkpoint pick up a frame whose bytes
+            // are not in the file yet. On write failure `res` is `Err`, so we
+            // publish nothing.
             let coordination = self.coordination.clone();
             let on_complete = move |res: Result<i32, CompletionError>| {
                 let Ok(bytes_written) = res else {
@@ -5123,6 +5127,8 @@ impl Wal for WalFile {
                 );
                 for (page, frame_id) in run_pages.iter().zip(run_first..) {
                     page.set_wal_tag(frame_id, epoch);
+                    // The frame cache already maps an overwritten page to its
+                    // frame.
                     if frame_id > local_max_frame {
                         coordination.cache_frame(page.get().id() as u64, frame_id);
                     }
@@ -5133,9 +5139,9 @@ impl Wal for WalFile {
                 file.pwritev(offset, run_frames, c)
             });
             if let Err(err) = start {
-                // Wait for the writes that did start before the error goes
-                // back: aborting a write does not stop it, and the
-                // transaction can write over the same frames after it unwinds.
+                // Before returning the error, wait for the writes that
+                // started: an abort does not stop a write that started, and a
+                // later write of this transaction can go to the same frames.
                 self.io.drain_completions(group.completions())?;
                 return Err(err);
             }
@@ -5163,8 +5169,9 @@ impl Wal for WalFile {
         self.dirty.store(true, Ordering::Release);
         if next_frame_id > local_max_frame + 1 {
             // While checksums are stale, `last_checksum` keeps the checksum
-            // of the last frame appended before. A savepoint can save it, and
-            // `rollback` decides whether it is still valid.
+            // of the last frame appended before the chain became stale. A
+            // savepoint can save it, and `rollback` decides whether it is
+            // still valid.
             if !stale {
                 self.set_last_checksum(rolling_checksum);
             }
@@ -5465,9 +5472,9 @@ impl WalFile {
     }
 
     /// Starts reading the next batch of frames for
-    /// [Wal::rewrite_stale_checksums]: the frames from `batch_first`, up to
-    /// `last`, whose checksum chain starts at `seed`. Reads into `buf` if it
-    /// has the size of the batch.
+    /// [Wal::rewrite_stale_checksums]: at most one batch from `batch_first`
+    /// on, not past `last`. The checksum chain of the batch starts at `seed`.
+    /// Reads into `buf` if it has the size of the batch.
     fn begin_read_rewrite_batch(
         &self,
         seed: (u32, u32),
@@ -7474,9 +7481,9 @@ pub mod test {
         assert_eq!(recovered_max_frame(&io, &wal), 41);
     }
 
-    /// A savepoint rollback where no frame up to the savepoint was written
-    /// over keeps the checksum that the savepoint saved, so the commit can
-    /// continue the chain without a rewrite, also after more spills.
+    /// When no spill wrote over a frame up to the savepoint, a savepoint
+    /// rollback keeps the checksum that the savepoint saved. Then the commit
+    /// continues the chain without a rewrite, also after more spills.
     #[test]
     fn savepoint_rollback_without_overwrites_keeps_checksums_valid() {
         let page_size = 512;

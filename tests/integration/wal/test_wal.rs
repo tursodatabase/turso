@@ -498,15 +498,16 @@ fn test_wal_with_bad_header_checksum_is_ignored() -> anyhow::Result<()> {
 
 /// A write transaction that spills the same pages many times must reuse the
 /// frame of each page, as SQLite does, instead of appending a new frame on
-/// each spill. Before the commit, the overwritten frames must not damage the
-/// committed frames in the WAL. After the commit, WAL recovery must accept the
+/// each spill. Before the commit, the spills must leave the committed frames
+/// in the WAL unchanged. After the commit, WAL recovery must accept the
 /// transaction.
 #[test]
 fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     let tmp_db = TempDatabase::new_empty();
     let conn = tmp_db.connect_limbo();
     create_table_for_repeated_spills(&conn, 10_000)?;
-    // Committed frames of pages that the DELETE spills.
+    // Commit changes to pages that the DELETE spills later, so that the WAL
+    // has committed frames that a spill must not write over.
     conn.execute("UPDATE t SET v = v || 'c' WHERE id % 100 = 1")?;
     let committed_check = "SELECT count(*) FROM t WHERE v LIKE '%c'";
     let page_count = execute_and_get_ints(&conn, "PRAGMA page_count")?[0] as u64;
@@ -553,8 +554,9 @@ fn test_repeated_spills_of_a_page_overwrite_its_frame() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `ROLLBACK TO` must restore pages whose frames a spill after the savepoint
-/// overwrote, because the frames were written before the savepoint.
+/// Spills after a savepoint write over frames from before it, so these frames
+/// no longer hold the pages of the savepoint. `ROLLBACK TO` must still restore
+/// these pages, from the subjournal.
 #[test]
 fn test_savepoint_rollback_restores_pages_with_overwritten_frames() -> anyhow::Result<()> {
     let tmp_db = TempDatabase::new_empty();
@@ -584,8 +586,9 @@ fn test_savepoint_rollback_restores_pages_with_overwritten_frames() -> anyhow::R
 }
 
 /// A spill must not write over a frame that `wal_insert_frame` wrote in the
-/// same WAL session: the sync engine reads such frames later at a frame
-/// watermark, and expects their original content.
+/// same raw-insert session (between `wal_insert_begin` and `wal_insert_end`):
+/// the sync engine reads such frames later to get pages as they were at a
+/// given frame, and expects their original content.
 #[test]
 fn test_spill_keeps_raw_frames_of_the_wal_session() -> anyhow::Result<()> {
     let tmp_db = TempDatabase::new_empty();
@@ -633,8 +636,8 @@ fn test_raw_commit_frame_after_spills_overwrote_frames() -> anyhow::Result<()> {
         tmp_db.io.wait_for_completion(c)?;
     }
     let page_count = execute_and_get_ints(&conn, "PRAGMA page_count")?[0] as u32;
-    // Commit with a copy of the last frame, so that every page of the
-    // transaction is in the WAL.
+    // The cache flush wrote every changed page. A copy of the last frame with
+    // the database size set commits them and changes no page.
     let last_frame = conn.wal_state()?.max_frame;
     let mut frame = vec![0u8; WAL_FRAME_HEADER_SIZE + SPILL_TEST_PAGE_SIZE as usize];
     conn.wal_get_frame(last_frame, &mut frame)?;
@@ -653,12 +656,13 @@ fn test_raw_commit_frame_after_spills_overwrote_frames() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Power loss during the commit fsync of a transaction whose spills wrote over
-/// frames, with only part of the unsynced WAL writes on disk, must recover the
-/// state before or after the transaction, and keep the transaction committed
-/// before it. Once the commit returns, power loss must keep the transaction:
-/// the rewritten checksums are covered by the commit fsync. Turso and SQLite
-/// must recover the same state from each crash image.
+/// Cuts power at the commit fsync of a transaction whose spills wrote over
+/// frames. `UnreliableIo` keeps the 1st, 3rd, 5th, ... unsynced WAL write and
+/// drops the others. Recovery must give the state before or after the
+/// transaction, and must keep the transaction committed before it. Once the
+/// commit returns, power loss must keep the transaction, because the commit
+/// fsync returns only after the rewritten checksums are on disk. Turso and
+/// SQLite must recover the same state from each crash image.
 #[test]
 fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Result<()> {
     let db_path = "power-loss-spill-overwrite.db";
