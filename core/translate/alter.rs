@@ -2019,6 +2019,16 @@ fn translate_add_constraint(
                 schema::foreign_key_target_problem(&fk, &btree, false, namespace, resolver)
             })?;
             schema::check_references_privilege(&fk, database_id, resolver, connection)?;
+            // PostgreSQL checks the privilege before the types.
+            resolver.with_schema(database_id, |s| {
+                let Some(parent) = s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+                else {
+                    return Ok(());
+                };
+                dialect
+                    .checks()
+                    .check_foreign_key_column_types(s, &fk, &btree, &parent)
+            })?;
             // The check uses a copy of the table with only the new foreign key,
             // so that it finds the parent rows of that key only. The statement
             // checks the rows also when writes do not check foreign keys. A row

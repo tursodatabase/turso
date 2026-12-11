@@ -8,10 +8,13 @@ mod error;
 mod function;
 mod pg_catalog;
 
-pub(crate) use catalog::{CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow};
+pub(crate) use catalog::{
+    get_element_type, CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow, ANYARRAYOID,
+    ANYENUMOID, INVALID_OID,
+};
+pub(crate) use coerce::{can_coerce_type, is_preferred_type, type_category};
 pub(crate) use error::ResolveError;
 pub(crate) use function::CallResult;
-#[allow(unused_imports)]
 pub(crate) use pg_catalog::PgCatalog;
 
 /// The type of one argument of a call.

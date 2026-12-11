@@ -185,7 +185,7 @@ fn cannot_cast(source: String, target: String, context: CastContext) -> LimboErr
 /// read search_path, and this function leaves the schema out.
 /// `custom_type_name` of catalog.rs, which takes a connection, writes the
 /// schema.
-fn type_in_message(ty: &TypeRef) -> String {
+pub(crate) fn type_in_message(ty: &TypeRef) -> String {
     let element = match &ty.identity {
         TypeIdentity::Registered(type_def) if !type_def.is_builtin => {
             turso_pg_parser::quote_identifier(type_def.display_name())

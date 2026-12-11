@@ -1038,6 +1038,16 @@ impl DialectChecks for PostgresDialect {
         })
     }
 
+    fn check_foreign_key_column_types(
+        &self,
+        schema: &Schema,
+        fk: &ForeignKey,
+        child: &BTreeTable,
+        parent: &BTreeTable,
+    ) -> Result<()> {
+        crate::foreign_keys::check_foreign_key_column_types(schema, fk, child, parent)
+    }
+
     fn check_condition_type(
         &self,
         construct: &str,
@@ -5835,7 +5845,10 @@ fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstrain
 /// columns its REFERENCES clause names, or the primary key of `parent` when
 /// the clause names none. With no `parent` and no named columns, the list is
 /// empty.
-fn referenced_columns<'a>(fk: &'a ForeignKey, parent: Option<&'a BTreeTable>) -> Vec<&'a str> {
+pub(crate) fn referenced_columns<'a>(
+    fk: &'a ForeignKey,
+    parent: Option<&'a BTreeTable>,
+) -> Vec<&'a str> {
     if fk.parent_columns.is_empty() {
         parent.map_or_else(Vec::new, |parent| {
             parent

@@ -16,7 +16,9 @@ use turso_core::dialect::{
     ExistsQuery, ForeignKeyColumnCountCheck, ForeignKeyOrder, FunctionChoice, OperandType,
     OperatorChoice, ResultAliases, ScalarFuncContext, SqliteCatalog, TypeRef, Visibility,
 };
-use turso_core::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef};
+use turso_core::schema::{
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef,
+};
 use turso_core::security::{policy::RowPolicy, roles::RoleId};
 use turso_core::{
     Connection, Dialect, DialectChecks, DialectTyping, Func, LimboError, NamespaceId, OpenOptions,
@@ -567,6 +569,18 @@ impl DialectChecks for SqliteDialect {
     fn check_foreign_key_target<'a>(
         &self,
         _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    /// SQLite accepts a foreign key whatever the types of its columns and of
+    /// the columns that it references are.
+    fn check_foreign_key_column_types(
+        &self,
+        _schema: &Schema,
+        _fk: &ForeignKey,
+        _child: &BTreeTable,
+        _parent: &BTreeTable,
     ) -> Result<()> {
         Ok(())
     }
