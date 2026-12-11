@@ -1303,6 +1303,9 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// Stack of savepoints for statement-level rollback.
     /// Each savepoint tracks versions created/deleted during that statement.
     savepoint_stack: RwLock<SavepointStack>,
+    /// True once this transaction opened a savepoint, even if none is open now. An
+    /// autocommit statement opens none, so its writes do not lock `savepoint_stack`.
+    opened_savepoint: AtomicBool,
     /// True when this transaction currently holds the serialized logical-log commit lock.
     pager_commit_lock_held: AtomicBool,
     /// True once this transaction's commit record is in the logical log.
@@ -1406,6 +1409,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             header: RwLock::new(header),
             header_dirty: AtomicBool::new(false),
             savepoint_stack: RwLock::new(SavepointStack::default()),
+            opened_savepoint: AtomicBool::new(false),
             pager_commit_lock_held: AtomicBool::new(false),
             log_appended: AtomicBool::new(false),
             commit_dep_counter: AtomicU64::new(0),
@@ -1451,6 +1455,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
             write_set_len_at_begin,
             ..spare
         });
+        self.opened_savepoint.store(true, Ordering::Release);
     }
 
     /// Begin a new named savepoint. If `starts_transaction` is true, this savepoint represents the
@@ -1480,10 +1485,14 @@ impl<A: RowVersionAllocator> Transaction<A> {
             header_dirty,
             write_set_len,
         ));
+        self.opened_savepoint.store(true, Ordering::Release);
     }
 
     /// Release the newest savepoint (statement completed successfully).
     fn release_savepoint(&self) {
+        if !self.opened_savepoint.load(Ordering::Acquire) {
+            return;
+        }
         let mut savepoints = self.savepoint_stack.write();
         tracing::debug!(
             "release_savepoint(tx_id={}, depth={})",
@@ -1608,7 +1617,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
     /// Record a version that was created during the current savepoint.
     fn record_created_table_version(&self, rowid: RowID, version_id: u64) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().open.last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_created_table_version(tx_id={}, table_id={}, row_id={}, version_id={})",
                 self.tx_id,
@@ -1617,7 +1626,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.created_table_versions.push((rowid, version_id));
-        }
+        });
     }
 
     /// Record an index version that was created during the current savepoint.
@@ -1627,7 +1636,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         version_id: u64,
     ) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().open.last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_created_index_version(tx_id={}, table_id={}, version_id={})",
                 self.tx_id,
@@ -1635,13 +1644,13 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.created_index_versions.push((key, version_id));
-        }
+        });
     }
 
     /// Record a version that was deleted during the current savepoint.
     fn record_deleted_table_version(&self, rowid: RowID, version_id: u64) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().open.last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_deleted_table_version(tx_id={}, table_id={}, row_id={}, version_id={})",
                 self.tx_id,
@@ -1650,7 +1659,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.deleted_table_versions.push((rowid, version_id));
-        }
+        });
     }
 
     /// Record an index version that was deleted during the current savepoint.
@@ -1660,7 +1669,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         version_id: u64,
     ) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().open.last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_deleted_index_version(tx_id={}, table_id={}, version_id={})",
                 self.tx_id,
@@ -1668,6 +1677,15 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.deleted_index_versions.push((key, version_id));
+        });
+    }
+
+    fn change_newest_savepoint(&self, change: impl FnOnce(&mut Savepoint)) {
+        if !self.opened_savepoint.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(savepoint) = self.savepoint_stack.write().open.last_mut() {
+            change(savepoint);
         }
     }
 
