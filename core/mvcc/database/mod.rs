@@ -1338,14 +1338,12 @@ pub(crate) struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     /// The portable logical-change setting of the connection when this transaction
     /// began.
     portable_logical_changes: bool,
-    /// The write counter and the abort flag. The cursors of the transaction keep a clone.
-    shared: Arc<TxSharedState>,
+    pub(crate) shared: TxSharedState,
     /// True after the transaction left `MvStore::txs`.
     removed: AtomicBool,
 }
 
-/// The state of a transaction that its cursors read. It is in one `Arc`, so that a cursor
-/// keeps it and reads it without a lookup of the transaction.
+/// The state of a transaction that its cursors read.
 #[derive(Debug)]
 pub(crate) struct TxSharedState {
     /// Incremented after each write of this transaction to a version chain, and after
@@ -1392,9 +1390,17 @@ impl<A: RowVersionAllocator> Transaction<A> {
             commit_dep_counter: AtomicU64::new(0),
             commit_dep_set: Mutex::new(HashSet::default()),
             holds_blocking_checkpoint_read,
-            shared: Arc::new(TxSharedState::new()),
+            shared: TxSharedState::new(),
             created_table_ids: Mutex::new(Vec::new()),
             removed: AtomicBool::new(false),
+        }
+    }
+
+    pub(super) fn read_snapshot(&self) -> MvccReadSnapshot {
+        MvccReadSnapshot {
+            tx_id: self.tx_id,
+            begin_ts: self.begin_ts,
+            read_mark: self.read_mark,
         }
     }
 
@@ -5273,18 +5279,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             .unwrap_or(u64::MAX)
     }
 
-    pub(super) fn read_snapshot(&self, tx_id: TxID) -> Result<MvccReadSnapshot> {
-        let tx = self
+    /// The transaction `tx_id`, for a cursor that reads its state until the cursor closes.
+    pub(super) fn active_tx(&self, tx_id: TxID) -> Result<Arc<Transaction<A>>> {
+        let TxEntry(tx) = self
             .txs
             .get(&tx_id)
             .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
-        let tx = tx.value();
         turso_assert_eq!(tx.state, TransactionState::Active);
-        Ok(MvccReadSnapshot {
-            tx_id,
-            begin_ts: tx.begin_ts,
-            read_mark: tx.read_mark,
-        })
+        Ok(tx)
     }
 
     /// Bump `next_table_id` below `table_id` (and below `-root_page` for a checkpointed root) so
@@ -9255,14 +9257,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         self.index_rows_epoch.fetch_add(1, Ordering::SeqCst);
         #[cfg(shuttle)]
         crate::thread::yield_now();
-    }
-
-    /// The write counter and the abort flag of transaction `tx_id`. See [`TxSharedState`].
-    pub(super) fn tx_shared_state(&self, tx_id: TxID) -> Result<Arc<TxSharedState>> {
-        self.txs
-            .get(&tx_id)
-            .map(|tx| tx.value().shared.clone())
-            .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))
     }
 
     /// Current epoch of table version changes; see the field docs.
