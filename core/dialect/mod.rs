@@ -37,7 +37,7 @@ pub use catalog::{
     NewOwner, OwnerColumn, RelationName, RenameColumn, RenameTable, RewrittenTrigger,
     RewrittenView, TableText, TempTriggerOfRenamedTable,
 };
-pub use checks::DialectChecks;
+pub use checks::{DialectChecks, TableRemoval};
 pub use typing::{DialectTyping, FunctionInfo, Untyped, Volatility};
 
 use crate::ast::{self, Cmd, CreateTableBody, Expr, IdentityKind, Privilege, QualifiedName, Stmt};
