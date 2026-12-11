@@ -580,7 +580,7 @@ fn mv_store_insert_allocation_failure_leaves_tx_state_untouched() {
     assert!(tx.write_set.lock().is_empty());
 
     let savepoints = tx.savepoint_stack.read();
-    let savepoint = savepoints.last().unwrap();
+    let savepoint = savepoints.open.last().unwrap();
     assert!(savepoint.created_table_versions.is_empty());
 }
 
@@ -604,6 +604,157 @@ impl MvccTestDb {
             conn,
         }
     }
+}
+
+#[test]
+fn interleaved_transactions_get_distinct_version_ids() {
+    let db = MvccTestDb::new();
+    let store = &db.mvcc_store;
+    let table_id = MVTableId::from(-2);
+    let txs: Vec<TxID> = (0..2)
+        .map(|_| store.begin_tx(db.conn.pager.load().clone()).unwrap())
+        .collect();
+
+    let mut ids = HashSet::default();
+    for rowid in 0..1000 {
+        let row = generate_simple_string_row(table_id, rowid, "x");
+        store.insert(txs[rowid as usize % 2], row).unwrap();
+        let row_id = RowID::new(table_id, RowKey::Int(rowid));
+        let chain = store.rows.get(&row_id).unwrap().value().clone();
+        ids.insert(chain.read()[0].id);
+    }
+
+    assert_eq!(ids.len(), 1000);
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SavepointOp {
+    BeginStatement,
+    ReleaseStatement,
+    RollbackStatement,
+    BeginNamed,
+    ReleaseNamed,
+    RollbackToNamed,
+    ChangeHeader,
+}
+
+/// Runs every sequence of six operations, and compares the header of the transaction
+/// with a model in which each savepoint copies the header when it begins.
+#[test]
+fn savepoint_rollback_restores_the_header() {
+    use SavepointOp::*;
+    const OPS: [SavepointOp; 7] = [
+        BeginStatement,
+        ReleaseStatement,
+        RollbackStatement,
+        BeginNamed,
+        ReleaseNamed,
+        RollbackToNamed,
+        ChangeHeader,
+    ];
+
+    let db = MvccTestDb::new();
+    let store = &db.mvcc_store;
+    for sequence in 0..OPS.len().pow(6) {
+        let ops: Vec<SavepointOp> = (0..6)
+            .map(|i| OPS[sequence / OPS.len().pow(i) % OPS.len()])
+            .collect();
+        let tx_id = TxID::MAX - 1;
+        store
+            .txs
+            .try_insert(tx_id, new_tx_in(tx_id, 1, TransactionState::Active))
+            .unwrap();
+
+        // The user version in the header, and whether the header is dirty.
+        let mut header = (0, false);
+        let mut savepoints = vec![];
+        for (i, op) in ops.iter().enumerate() {
+            let in_statement = matches!(savepoints.last(), Some((BeginStatement, _)));
+            let named = savepoints
+                .iter()
+                .rposition(|(kind, _)| matches!(kind, BeginNamed));
+            match op {
+                BeginStatement => {
+                    store.begin_savepoint(tx_id);
+                    savepoints.push((BeginStatement, header));
+                }
+                ReleaseStatement => {
+                    store.release_savepoint(tx_id);
+                    if in_statement {
+                        savepoints.pop();
+                    }
+                }
+                RollbackStatement => {
+                    store.rollback_first_savepoint(tx_id).unwrap();
+                    if in_statement {
+                        header = savepoints.pop().unwrap().1;
+                    }
+                }
+                BeginNamed => {
+                    store.begin_named_savepoint(tx_id, "sp".to_string(), false, 0);
+                    savepoints.push((BeginNamed, header));
+                }
+                ReleaseNamed => {
+                    store.release_named_savepoint(tx_id, "sp").unwrap();
+                    savepoints.truncate(named.unwrap_or(savepoints.len()));
+                }
+                RollbackToNamed => {
+                    store.rollback_to_named_savepoint(tx_id, "sp").unwrap();
+                    if let Some(named) = named {
+                        savepoints.truncate(named + 1);
+                        header = savepoints[named].1;
+                    }
+                }
+                ChangeHeader => {
+                    header = (i as i32 + 1, true);
+                    store
+                        .with_header_mut(|h| h.user_version = header.0.into(), Some(&tx_id))
+                        .unwrap();
+                }
+            }
+            let tx = store.txs.get(&tx_id).unwrap();
+            let tx = tx.value();
+            let actual = (
+                tx.header.read().user_version.get(),
+                tx.header_dirty.load(Ordering::Acquire),
+            );
+            assert_eq!(actual, header, "after {:?}", &ops[..=i]);
+        }
+        store.txs.remove(&tx_id);
+    }
+}
+
+#[test]
+fn statement_rollback_restores_the_header_from_before_the_upgrade_to_exclusive() {
+    let db = MvccTestDb::new();
+    let store = &db.mvcc_store;
+    let pager = db.conn.pager.load().clone();
+    let tx_id = store.begin_tx(pager.clone()).unwrap();
+    let header = || {
+        let tx = store.txs.get(&tx_id).unwrap();
+        let user_version = tx.value().header.read().user_version.get();
+        (
+            user_version,
+            tx.value().header_dirty.load(Ordering::Acquire),
+        )
+    };
+    let set_user_version = |version: i32, tx_id: Option<&TxID>| {
+        store
+            .with_header_mut(|h| h.user_version = version.into(), tx_id)
+            .unwrap()
+    };
+    set_user_version(1, None);
+
+    store.begin_savepoint(tx_id);
+    store
+        .begin_exclusive_tx(pager, Some(tx_id), &db.conn, None)
+        .unwrap();
+    assert_eq!(header(), (1, false));
+    set_user_version(2, Some(&tx_id));
+    assert_eq!(header(), (2, true));
+
+    store.rollback_first_savepoint(tx_id).unwrap();
+    assert_eq!(header(), (0, false));
 }
 
 #[test]
@@ -1372,7 +1523,8 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         write_set: Mutex::new(WriteSet::new()),
         header: RwLock::new(DatabaseHeader::default()),
         header_dirty: AtomicBool::new(false),
-        savepoint_stack: RwLock::new(Vec::new()),
+        savepoint_stack: Default::default(),
+        opened_savepoint: AtomicBool::new(false),
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
@@ -1382,6 +1534,7 @@ fn new_tx_in<A: super::RowVersionAllocator>(
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
+        version_ids: Default::default(),
     }
 }
 
@@ -2537,7 +2690,8 @@ fn transaction_display() {
         write_set,
         header: RwLock::new(DatabaseHeader::default()),
         header_dirty: AtomicBool::new(false),
-        savepoint_stack: RwLock::new(Vec::new()),
+        savepoint_stack: Default::default(),
+        opened_savepoint: AtomicBool::new(false),
         pager_commit_lock_held: AtomicBool::new(false),
         log_appended: AtomicBool::new(false),
         commit_dep_counter: AtomicU64::new(0),
@@ -2547,6 +2701,7 @@ fn transaction_display() {
         read_mark: crate::mvcc::database::WalPos::ORIGIN,
         created_table_ids: Mutex::new(Vec::new()),
         portable_logical_changes: false,
+        version_ids: Default::default(),
     };
 
     let expected = "{ state: Preparing(20250915), id: 42, begin_ts: 20250914, write_set: [RowID { table_id: MVTableId(-2), row_id: Int(11) }, RowID { table_id: MVTableId(-2), row_id: Int(13) }] }";

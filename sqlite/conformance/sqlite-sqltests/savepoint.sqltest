@@ -44,6 +44,36 @@ expect {
 }
 
 @cross-check-integrity
+test savepoint-rollback-restores-user-version {
+    PRAGMA user_version = 1;
+    BEGIN;
+    SAVEPOINT a;
+    SAVEPOINT b;
+    PRAGMA user_version = 2;
+    SAVEPOINT c;
+    PRAGMA user_version = 3;
+    ROLLBACK TO c;
+    PRAGMA user_version;
+    RELEASE c;
+    ROLLBACK TO b;
+    PRAGMA user_version;
+    PRAGMA user_version = 4;
+    RELEASE b;
+    PRAGMA user_version;
+    ROLLBACK TO a;
+    PRAGMA user_version;
+    COMMIT;
+    PRAGMA user_version;
+}
+expect {
+    2
+    1
+    4
+    1
+    1
+}
+
+@cross-check-integrity
 test savepoint-nested-release-outer {
     CREATE TABLE t(x);
     SAVEPOINT outer_sp;

@@ -28,7 +28,7 @@ use crate::storage::wal::{CheckpointMode, CheckpointResult, TursoRwLock};
 use crate::sync::atomic::{fence, AtomicBool, AtomicI64};
 use crate::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use crate::sync::Arc;
-use crate::sync::{Mutex, RwLock};
+use crate::sync::{Mutex, RwLock, RwLockWriteGuard};
 use crate::translate::collate::CollationSeq;
 use crate::translate::plan::IterationDirection;
 use crate::types::compare_immutable;
@@ -1142,13 +1142,20 @@ enum SavepointKind {
     },
 }
 
+/// The header of a transaction when a savepoint began.
+#[derive(Debug)]
+struct SavedHeader {
+    header: DatabaseHeader,
+    dirty: bool,
+}
+
 /// Tracks row/index version deltas created inside a single savepoint scope.
 #[derive(Debug, Default)]
 pub struct Savepoint {
     kind: SavepointKind,
     deferred_fk_violations: isize,
-    header: DatabaseHeader,
-    header_dirty: bool,
+    /// `None` while the transaction has not changed its header since this savepoint began.
+    saved_header: Option<SavedHeader>,
     /// Versions CREATED during this savepoint (insert operations).
     /// On rollback: these versions are removed from their chains.
     created_table_versions: Vec<(RowID, u64)>,
@@ -1164,16 +1171,23 @@ pub struct Savepoint {
 }
 
 impl Savepoint {
-    /// Creates an internal statement savepoint used for per-statement rollback.
-    fn statement(
-        header: DatabaseHeader,
-        header_dirty: bool,
-        write_set_len_at_begin: usize,
-    ) -> Self {
+    /// Returns a new statement savepoint that keeps the memory of the version lists.
+    fn into_spare(self) -> Self {
+        /// A longer list gives memory back, so that one large statement does not hold
+        /// it until the transaction ends.
+        const MAX_KEPT_VERSIONS: usize = 1024;
+
+        fn emptied<T>(mut versions: Vec<T>) -> Vec<T> {
+            versions.clear();
+            versions.shrink_to(MAX_KEPT_VERSIONS);
+            versions
+        }
+
         Self {
-            header,
-            header_dirty,
-            write_set_len_at_begin,
+            created_table_versions: emptied(self.created_table_versions),
+            created_index_versions: emptied(self.created_index_versions),
+            deleted_table_versions: emptied(self.deleted_table_versions),
+            deleted_index_versions: emptied(self.deleted_index_versions),
             ..Default::default()
         }
     }
@@ -1183,8 +1197,6 @@ impl Savepoint {
         name: String,
         starts_transaction: bool,
         deferred_fk_violations: isize,
-        header: DatabaseHeader,
-        header_dirty: bool,
         write_set_len_at_begin: usize,
     ) -> Self {
         Self {
@@ -1193,8 +1205,6 @@ impl Savepoint {
                 starts_transaction,
             },
             deferred_fk_violations,
-            header,
-            header_dirty,
             write_set_len_at_begin,
             ..Default::default()
         }
@@ -1203,7 +1213,7 @@ impl Savepoint {
     /// Merges child savepoint deltas into this savepoint.
     ///
     /// Called when releasing nested savepoints so outer rollback still has a full undo set.
-    fn merge_from(&mut self, mut other: Savepoint) {
+    fn merge_from(&mut self, other: &mut Savepoint) {
         self.created_table_versions
             .append(&mut other.created_table_versions);
         self.created_index_versions
@@ -1213,6 +1223,15 @@ impl Savepoint {
         self.deleted_index_versions
             .append(&mut other.deleted_index_versions);
     }
+}
+
+#[derive(Debug, Default)]
+struct SavepointStack {
+    open: Vec<Savepoint>,
+    /// The savepoint that the next statement uses. It is on the heap, so that it does
+    /// not make each transaction larger. The box stays until the transaction ends, so
+    /// that a statement does not allocate it again.
+    spare: Option<Box<Savepoint>>,
 }
 
 struct SavepointRollbackResult {
@@ -1286,7 +1305,10 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     header_dirty: AtomicBool,
     /// Stack of savepoints for statement-level rollback.
     /// Each savepoint tracks versions created/deleted during that statement.
-    savepoint_stack: RwLock<Vec<Savepoint>>,
+    savepoint_stack: RwLock<SavepointStack>,
+    /// True once this transaction opened a savepoint, even if none is open now. An
+    /// autocommit statement opens none, so its writes do not lock `savepoint_stack`.
+    opened_savepoint: AtomicBool,
     /// True when this transaction currently holds the serialized logical-log commit lock.
     pager_commit_lock_held: AtomicBool,
     /// True once this transaction's commit record is in the logical log.
@@ -1320,6 +1342,32 @@ pub struct Transaction<A: RowVersionAllocator = TursoAllocator> {
     portable_logical_changes: bool,
     /// The write counter and the abort flag. The cursors of the transaction keep a clone.
     shared: Arc<TxSharedState>,
+    /// IDs for the row versions that this transaction creates.
+    version_ids: VersionIdBatch,
+}
+
+/// Version IDs that a transaction took from [`MvStore::version_id_counter`] and has
+/// not used yet. Only the connection of the transaction uses them.
+#[derive(Debug, Default)]
+struct VersionIdBatch {
+    next: AtomicU64,
+    /// The first ID after the batch.
+    end: AtomicU64,
+}
+
+impl VersionIdBatch {
+    const LEN: u64 = 256;
+
+    /// Returns an unused ID. Takes a new batch from `counter` when this one is empty.
+    fn next_id(&self, counter: &AtomicU64) -> u64 {
+        let mut id = self.next.load(Ordering::Relaxed);
+        if id == self.end.load(Ordering::Relaxed) {
+            id = counter.fetch_add(Self::LEN, Ordering::SeqCst);
+            self.end.store(id + Self::LEN, Ordering::Relaxed);
+        }
+        self.next.store(id + 1, Ordering::Relaxed);
+        id
+    }
 }
 
 /// The state of a transaction that its cursors read. It is in one `Arc`, so that a cursor
@@ -1363,7 +1411,8 @@ impl<A: RowVersionAllocator> Transaction<A> {
             write_set: Mutex::new(WriteSet::new()),
             header: RwLock::new(header),
             header_dirty: AtomicBool::new(false),
-            savepoint_stack: RwLock::new(Vec::new()),
+            savepoint_stack: RwLock::new(SavepointStack::default()),
+            opened_savepoint: AtomicBool::new(false),
             pager_commit_lock_held: AtomicBool::new(false),
             log_appended: AtomicBool::new(false),
             commit_dep_counter: AtomicU64::new(0),
@@ -1371,7 +1420,22 @@ impl<A: RowVersionAllocator> Transaction<A> {
             holds_blocking_checkpoint_read: AtomicBool::new(false),
             shared: Arc::new(TxSharedState::new()),
             created_table_ids: Mutex::new(Vec::new()),
+            version_ids: VersionIdBatch::default(),
         }
+    }
+
+    /// Locks the header for a change. Each open savepoint that has no copy of the
+    /// header takes one first, so that its rollback can restore the header.
+    fn header_mut(&self) -> RwLockWriteGuard<'_, DatabaseHeader> {
+        let header = self.header.write();
+        let dirty = self.header_dirty.load(Ordering::Acquire);
+        for savepoint in self.savepoint_stack.write().open.iter_mut() {
+            savepoint.saved_header.get_or_insert(SavedHeader {
+                header: *header,
+                dirty,
+            });
+        }
+        header
     }
 
     /// Adds a chain that this transaction just wrote for the first time. The caller
@@ -1388,16 +1452,23 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Begin a new savepoint for statement-level tracking.
     fn begin_savepoint(&self) {
-        let depth = self.savepoint_stack.read().len();
-        tracing::debug!("begin_savepoint(tx_id={}, depth={})", self.tx_id, depth);
-        let header = *self.header.read();
-        let header_dirty = self.header_dirty.load(Ordering::Acquire);
-        let write_set_len = self.write_set.lock().len();
-        self.savepoint_stack.write().push(Savepoint::statement(
-            header,
-            header_dirty,
-            write_set_len,
-        ));
+        let write_set_len_at_begin = self.write_set.lock().len();
+        let mut savepoints = self.savepoint_stack.write();
+        tracing::debug!(
+            "begin_savepoint(tx_id={}, depth={})",
+            self.tx_id,
+            savepoints.open.len()
+        );
+        let spare = savepoints
+            .spare
+            .as_deref_mut()
+            .map(std::mem::take)
+            .unwrap_or_default();
+        savepoints.open.push(Savepoint {
+            write_set_len_at_begin,
+            ..spare
+        });
+        self.opened_savepoint.store(true, Ordering::Release);
     }
 
     /// Begin a new named savepoint. If `starts_transaction` is true, this savepoint represents the
@@ -1409,59 +1480,63 @@ impl<A: RowVersionAllocator> Transaction<A> {
         starts_transaction: bool,
         deferred_fk_violations: isize,
     ) {
-        let depth = self.savepoint_stack.read().len();
+        let depth = self.savepoint_stack.read().open.len();
         tracing::debug!(
             "begin_named_savepoint(tx_id={}, depth={}, name={})",
             self.tx_id,
             depth,
             name
         );
-        let header = *self.header.read();
-        let header_dirty = self.header_dirty.load(Ordering::Acquire);
         let write_set_len = self.write_set.lock().len();
-        self.savepoint_stack.write().push(Savepoint::named(
+        self.savepoint_stack.write().open.push(Savepoint::named(
             name,
             starts_transaction,
             deferred_fk_violations,
-            header,
-            header_dirty,
             write_set_len,
         ));
+        self.opened_savepoint.store(true, Ordering::Release);
     }
 
     /// Release the newest savepoint (statement completed successfully).
     fn release_savepoint(&self) {
-        let depth = self.savepoint_stack.read().len();
-        tracing::debug!("release_savepoint(tx_id={}, depth={})", self.tx_id, depth);
+        if !self.opened_savepoint.load(Ordering::Acquire) {
+            return;
+        }
         let mut savepoints = self.savepoint_stack.write();
+        tracing::debug!(
+            "release_savepoint(tx_id={}, depth={})",
+            self.tx_id,
+            savepoints.open.len()
+        );
         if !matches!(
-            savepoints.last().map(|savepoint| &savepoint.kind),
+            savepoints.open.last().map(|savepoint| &savepoint.kind),
             Some(SavepointKind::Statement)
         ) {
             return;
         }
-        let savepoint = savepoints.pop().expect("savepoint must exist");
-        if let Some(parent) = savepoints.last_mut() {
-            parent.merge_from(savepoint);
+        let mut savepoint = savepoints.open.pop().expect("savepoint must exist");
+        if let Some(parent) = savepoints.open.last_mut() {
+            parent.merge_from(&mut savepoint);
         }
+        **savepoints.spare.get_or_insert_default() = savepoint.into_spare();
     }
 
     fn pop_statement_savepoint(&self) -> Option<Savepoint> {
         let mut savepoints = self.savepoint_stack.write();
         if !matches!(
-            savepoints.last().map(|savepoint| &savepoint.kind),
+            savepoints.open.last().map(|savepoint| &savepoint.kind),
             Some(SavepointKind::Statement)
         ) {
             return None;
         }
-        savepoints.pop()
+        savepoints.open.pop()
     }
 
     /// Release a named savepoint. If this savepoint starts a transaction, returns
     /// [SavepointResult::Commit] to indicate the transaction should be committed.
     fn release_named_savepoint(&self, name: &str) -> SavepointResult {
         let mut savepoints = self.savepoint_stack.write();
-        let Some(target_idx) = savepoints.iter().rposition(|savepoint| {
+        let Some(target_idx) = savepoints.open.iter().rposition(|savepoint| {
             matches!(
                 savepoint.kind,
                 SavepointKind::Named {
@@ -1474,7 +1549,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         };
 
         let commits_transaction = if matches!(
-            savepoints[target_idx].kind,
+            savepoints.open[target_idx].kind,
             SavepointKind::Named {
                 starts_transaction: true,
                 ..
@@ -1491,10 +1566,10 @@ impl<A: RowVersionAllocator> Transaction<A> {
             return commits_transaction;
         }
 
-        let drained: Vec<Savepoint> = savepoints.drain(target_idx..).collect();
-        if let Some(parent) = savepoints.last_mut() {
-            for savepoint in drained {
-                parent.merge_from(savepoint);
+        let drained: Vec<Savepoint> = savepoints.open.drain(target_idx..).collect();
+        if let Some(parent) = savepoints.open.last_mut() {
+            for mut savepoint in drained {
+                parent.merge_from(&mut savepoint);
             }
         }
         commits_transaction
@@ -1505,7 +1580,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
     /// state.
     fn rollback_to_named_savepoint(&self, name: &str) -> Option<SavepointRollbackResult> {
         let mut savepoints = self.savepoint_stack.write();
-        let target_idx = savepoints.iter().rposition(|savepoint| {
+        let target_idx = savepoints.open.iter().rposition(|savepoint| {
             matches!(
                 savepoint.kind,
                 SavepointKind::Named {
@@ -1515,31 +1590,27 @@ impl<A: RowVersionAllocator> Transaction<A> {
             )
         })?;
 
-        let target_name = match &savepoints[target_idx].kind {
+        let target_name = match &savepoints.open[target_idx].kind {
             SavepointKind::Named { name, .. } => name.clone(),
             SavepointKind::Statement => unreachable!("target idx points to named savepoint"),
         };
         let starts_transaction = matches!(
-            savepoints[target_idx].kind,
+            savepoints.open[target_idx].kind,
             SavepointKind::Named {
                 starts_transaction: true,
                 ..
             }
         );
-        let deferred_fk_violations = savepoints[target_idx].deferred_fk_violations;
-        let header = savepoints[target_idx].header;
-        let header_dirty = savepoints[target_idx].header_dirty;
+        let deferred_fk_violations = savepoints.open[target_idx].deferred_fk_violations;
         // The rollback of the drained savepoints shortens the write set to this
         // length after this function returns.
-        let write_set_len_at_begin = savepoints[target_idx].write_set_len_at_begin;
+        let write_set_len_at_begin = savepoints.open[target_idx].write_set_len_at_begin;
 
-        let drained: Vec<Savepoint> = savepoints.drain(target_idx..).collect();
-        savepoints.push(Savepoint::named(
+        let drained: Vec<Savepoint> = savepoints.open.drain(target_idx..).collect();
+        savepoints.open.push(Savepoint::named(
             target_name,
             starts_transaction,
             deferred_fk_violations,
-            header,
-            header_dirty,
             write_set_len_at_begin,
         ));
         Some(SavepointRollbackResult {
@@ -1551,7 +1622,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
     /// Record a version that was created during the current savepoint.
     fn record_created_table_version(&self, rowid: RowID, version_id: u64) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_created_table_version(tx_id={}, table_id={}, row_id={}, version_id={})",
                 self.tx_id,
@@ -1560,7 +1631,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.created_table_versions.push((rowid, version_id));
-        }
+        });
     }
 
     /// Record an index version that was created during the current savepoint.
@@ -1570,7 +1641,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         version_id: u64,
     ) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_created_index_version(tx_id={}, table_id={}, version_id={})",
                 self.tx_id,
@@ -1578,13 +1649,13 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.created_index_versions.push((key, version_id));
-        }
+        });
     }
 
     /// Record a version that was deleted during the current savepoint.
     fn record_deleted_table_version(&self, rowid: RowID, version_id: u64) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_deleted_table_version(tx_id={}, table_id={}, row_id={}, version_id={})",
                 self.tx_id,
@@ -1593,7 +1664,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.deleted_table_versions.push((rowid, version_id));
-        }
+        });
     }
 
     /// Record an index version that was deleted during the current savepoint.
@@ -1603,7 +1674,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         version_id: u64,
     ) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_deleted_index_version(tx_id={}, table_id={}, version_id={})",
                 self.tx_id,
@@ -1611,6 +1682,15 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.deleted_index_versions.push((key, version_id));
+        });
+    }
+
+    fn change_newest_savepoint(&self, change: impl FnOnce(&mut Savepoint)) {
+        if !self.opened_savepoint.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(savepoint) = self.savepoint_stack.write().open.last_mut() {
+            change(savepoint);
         }
     }
 
@@ -3938,13 +4018,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                         .mark_durable(self.commit_coordinator.written_through());
                 }
                 let tx_header = *tx_unlocked.header.read();
+                let header_dirty = tx_unlocked.header_dirty.load(Ordering::Acquire);
                 let schema_did_change = self.did_commit_schema_change
-                    || self
-                        .header
-                        .read()
-                        .as_ref()
-                        .map(|header| header.schema_cookie.get())
-                        != Some(tx_header.schema_cookie.get());
+                    || (header_dirty
+                        && self
+                            .header
+                            .read()
+                            .as_ref()
+                            .map(|header| header.schema_cookie.get())
+                            != Some(tx_header.schema_cookie.get()));
                 self.did_commit_schema_change = schema_did_change;
                 if schema_did_change {
                     if self.db_id == crate::MAIN_DB_ID {
@@ -3962,11 +4044,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                 // older write would regress `global_header.schema_cookie`
                 // below the latest committed value. The same monotonicity
                 // applies in FinalizeCommit below.
-                let prev_hdr_ts = mvcc_store
-                    .last_global_header_ts
-                    .fetch_max(*end_ts, Ordering::AcqRel);
-                if prev_hdr_ts <= *end_ts {
-                    self.header.write().replace(tx_header);
+                if header_dirty {
+                    let prev_hdr_ts = mvcc_store
+                        .last_global_header_ts
+                        .fetch_max(*end_ts, Ordering::AcqRel);
+                    if prev_hdr_ts <= *end_ts {
+                        self.header.write().replace(tx_header);
+                    }
                 }
                 tracing::trace!("end_commit_logical_log(tx_id={})", self.tx_id);
                 self.state = CommitState::CommitEnd { end_ts: *end_ts };
@@ -5837,7 +5921,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         turso_assert_eq!(tx.state, TransactionState::Active);
 
         let id = row.id.clone();
-        let version_id = self.get_version_id();
+        let version_id = tx.version_ids.next_id(&self.version_id_counter);
         let row_version = RowVersion::new(
             version_id,
             Some(TxTimestampOrID::TxID(tx.tx_id)),
@@ -6019,8 +6103,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                         return Ok(false);
                     }
                     let id = RowID::new(id.table_id, RowKey::Record(arc_key.clone()));
-                    let version_id =
-                        self.insert_tombstone(tx_id, None, &mut locked_row_versions)?;
+                    let version_id = self.insert_tombstone(tx, None, &mut locked_row_versions)?;
                     drop(locked_row_versions);
                     self.bump_index_rows_epoch();
                     if !chain_in_write_set {
@@ -6066,8 +6149,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                     RowPayload,
                     crate::alloc::try_arc_slice_from_slice_in(payload, self.allocator())
                 )?;
-                let version_id =
-                    self.insert_tombstone(tx_id, Some(data), &mut locked_row_versions)?;
+                let version_id = self.insert_tombstone(tx, Some(data), &mut locked_row_versions)?;
                 drop(locked_row_versions);
                 self.bump_table_rows_epoch();
                 tx.record_created_table_version(id.clone(), version_id);
@@ -6134,17 +6216,17 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn insert_tombstone(
         &self,
-        tx_id: TxID,
+        tx: &Transaction<A>,
         data: Option<crate::alloc::ArcSlice<u8>>,
         versions: &mut RowVersionChain<A>,
     ) -> Result<u64, TryReserveError> {
-        let version_id = self.get_version_id();
+        let version_id = tx.version_ids.next_id(&self.version_id_counter);
         // Tombstones over B-tree-resident rows have no MVCC creator begin.
         // They invalidate B-tree visibility via end timestamp only.
         let version = RowVersion::new(
             version_id,
             None,
-            Some(TxTimestampOrID::TxID(tx_id)),
+            Some(TxTimestampOrID::TxID(tx.tx_id)),
             data,
             true,
         );
@@ -6858,7 +6940,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
             tx.value()
                 .pager_commit_lock_held
                 .store(true, Ordering::Release);
-            *tx.value().header.write() = header;
+            *tx.value().header_mut() = header;
             tracing::trace!(
                 "begin_exclusive_tx(tx_id={}, begin_ts={}) - upgraded existing transaction",
                 tx_id,
@@ -7301,8 +7383,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 .txs
                 .get(tx_id)
                 .ok_or_else(|| LimboError::NoSuchTransactionID(tx_id.to_string()))?;
-            let header = tx.value();
-            let mut header = header.header.write();
+            let mut header = tx.value().header_mut();
             tracing::debug!("with_header_mut read: header={:?}", header);
             let out = f(&mut header);
             // Commit path consults this flag to decide whether a header-only logical-log record
@@ -7591,9 +7672,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
     }
 
-    /// Raises `last_committed_tx_ts` to `end_ts` and publishes the transaction's
-    /// header as the global header, unless a newer commit already did.
+    /// Raises `last_committed_tx_ts` to `end_ts`. If the transaction changed its header,
+    /// publishes it as the global header, unless a newer commit already did.
     fn publish_committed_tx(&self, tx: &Transaction<A>, end_ts: u64) {
+        if !tx.header_dirty.load(Ordering::Acquire) {
+            self.last_committed_tx_ts
+                .fetch_max(end_ts, Ordering::AcqRel);
+            return;
+        }
         let tx_header = *tx.header.read();
         // Hold the header lock across the watermark update and header
         // publish so the guard decision and replacement are serialized.
@@ -7779,8 +7865,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     fn rollback_savepoint_changes(&self, tx_id: TxID, savepoint: Savepoint) {
         let Savepoint {
-            header,
-            header_dirty,
+            saved_header,
             created_table_versions,
             created_index_versions,
             deleted_table_versions,
@@ -7898,8 +7983,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
         }
         let tx = tx.value();
         Self::remove_rolled_back_chains_from_write_set(tx, write_set_len_at_begin);
-        *tx.header.write() = header;
-        tx.header_dirty.store(header_dirty, Ordering::Release);
+        if let Some(SavedHeader { header, dirty }) = saved_header {
+            *tx.header.write() = header;
+            tx.header_dirty.store(dirty, Ordering::Release);
+        }
     }
 
     // Rollback can make an old integer rowid visible again without going through INSERT.
