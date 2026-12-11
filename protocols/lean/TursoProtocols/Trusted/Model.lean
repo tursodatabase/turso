@@ -22,13 +22,14 @@ explains `leaf`, `(rust := ...)` and `.match`):
 
 Each name is the Aeneas translation of the Rust item in `protocols/src/`:
 - `CommitCore.step_once`, `WalCkptCore.step_once`, `PagerCkptCore.step_once`:
-  run the core until it emits an effect or ends (wal_commit.rs:220,
-  wal_checkpoint.rs:254, wal_checkpoint.rs:527). The result is `none` (no
-  effect yet), `some (.Emit e)` (the shell must do the effect `e`),
-  `some .Done` / `some (.Done o)` (the core ended), or `some (.Failed e)` (the
-  core ended with the error `e`). The step enums are `Step` (wal_commit.rs:115),
-  `WalCkptStep` (wal_checkpoint.rs:209) and `PagerCkptStep`
-  (wal_checkpoint.rs:490).
+  run the core until it emits an effect or ends
+  (protocols/src/wal_commit.rs:220, protocols/src/wal_checkpoint.rs:251,
+  protocols/src/wal_checkpoint.rs:514). The result is `none` (no effect yet),
+  `some (.Emit e)` (the shell must do the effect `e`), `some .Done` /
+  `some (.Done o)` (the core ended), or `some (.Failed e)` (the core ended with
+  the error `e`). The step enums are `Step` (protocols/src/wal_commit.rs:115),
+  `WalCkptStep` (protocols/src/wal_checkpoint.rs:208) and `PagerCkptStep`
+  (protocols/src/wal_checkpoint.rs:477).
 - A `&mut` argument of a Rust function comes back in the result of its
   translation. So `step_once c sh` gives `(step, c', sh')`: the step, the new
   core and the new shared state. In `wckStep` the shared state is `s.ck` and its
@@ -36,24 +37,28 @@ Each name is the Aeneas translation of the Rust item in `protocols/src/`:
   new value is `s'`.
 - `data_sync_retry := true` (in `commitCfg`, `appendCfg`): a failed WAL fsync
   ends the core with `Failed`. With `false` the core panics
-  (wal_commit.rs:420-427).
+  (protocols/src/wal_commit.rs:420-427).
 - `CommitCore.step` (`CommitEnv.run` uses it): run `step_once` again while it
-  gives `none`, and return the first `some` step (wal_commit.rs:204-210). The
+  gives `none`, and return the first `some` step
+  (protocols/src/wal_commit.rs:204-210). The
   system model calls `step_once` directly, so that the other connections can
   take steps between two calls.
 - `complete c r`: give the result `r` of the last effect to the core `c`
-  (wal_commit.rs:392, wal_checkpoint.rs:249, wal_checkpoint.rs:522).
+  (protocols/src/wal_commit.rs:392, protocols/src/wal_checkpoint.rs:246,
+  protocols/src/wal_checkpoint.rs:509).
 - `restart_held`: the pager checkpoint core holds read slots 1..4 exclusively,
   so the WAL can start a new generation. It takes them in phase `LockRestart`,
-  after the database file is durable (`CkptResult`, wal_checkpoint.rs:77).
+  after the database file is durable (`CkptResult`,
+  protocols/src/wal_checkpoint.rs:76-78).
 - `finish_restart`: start the new WAL generation (`apply_restart`), then unlock
-  the restart slots (`end_restart`) (wal_checkpoint.rs:418-422).
+  the restart slots (`end_restart`) (protocols/src/wal_checkpoint.rs:418-422).
 - `wal_read.claim_read_slot`: the read-slot choice of `begin_read_tx`
-  (wal_read.rs:51).
+  (protocols/src/wal_read.rs:51).
 - `wal_recovery.scan`: the WAL frame scan of recovery; it gives the number of
-  the last valid commit frame (wal_recovery.rs:94). The numbers start at 1
-  (`FrameScan::new`, wal_recovery.rs:58-63), and 0 means no commit frame, so the
-  result is also the count of WAL frames that recovery applies.
+  the last valid commit frame (protocols/src/wal_recovery.rs:94). The numbers
+  start at 1 (`FrameScan::new`, protocols/src/wal_recovery.rs:58-63), and 0
+  means no commit frame, so the result is also the count of WAL frames that
+  recovery applies.
 
 ## Not modeled
 
@@ -199,15 +204,16 @@ def frameRange (s : Sys) (mn mx : Nat) : List Frame := (s.wal.take mx).drop (mn 
 
 /-- Handles effect `e` that the WAL checkpoint core of connection `i` emitted
 (`run_checkpoint_effect`). -/
-leaf wckEffect (rust := "core/storage/wal.rs:5271-5322 run_checkpoint_effect")
+leaf wckEffect (rust := "core/storage/wal.rs:5299-5350 run_checkpoint_effect")
     (s : Sys) (i : Nat) (c : WalCkptCore) (ret : Option (Tx × CommitCore))
     (e : wal_checkpoint.WalCkptEffect) : Sys :=
   let set (s : Sys) (c : WalCkptCore) (w : Bool) := setJob s i (.wck c w ret)
   match e with
   | .PrepareBackfill mn mx =>
     -- `try_iter_latest_frames` gives the latest frame of each page in the
-    -- range, and the result is the length of that list (wal.rs:5279-5287). So
-    -- `n` is the number of different pages in the range.
+    -- range, and the result is the length of that list
+    -- (core/storage/wal.rs:5317-5325). So `n` is the number of different pages
+    -- in the range.
     let n := ((frameRange s mn.bv.toNat mx.bv.toNat).map (·.page)).eraseDups.length
     set s (completeW c (.Pages (u64 n))) false
   | .SyncWal =>
@@ -221,7 +227,7 @@ leaf wckEffect (rust := "core/storage/wal.rs:5271-5322 run_checkpoint_effect")
     set { s with dbVol := db } (completeW c .Ok) false
 
 /-- A fresh pager checkpoint core (`Pager::checkpoint_inner`). -/
-leaf newPck (rust := "core/storage/pager.rs:5060-5066 PagerCkptCore")
+leaf newPck (rust := "core/storage/pager.rs:5063-5069 PagerCkptCore")
     (m : CkptMode) (r : wal_checkpoint.CkptResult) : PagerCkptCore :=
   { phase := .Start, cfg := { mode := m, sync_off := false }, wal := r, result := none }
 
@@ -272,9 +278,10 @@ def syncDbFail (s : Sys) (m : List Bool) : Sys :=
            dbVol := s.dbVol.map fun _ => none, errs := s.errs - 1 }
 
 /-- One `step_once` of the pager checkpoint core of connection `i`, with the
-effect leaves: `checkpoint_sync_db_file` (pager.rs:5297-5325) for `SyncDb` and
-`checkpoint_truncate_wal_file` (pager.rs:5409-5426) for `TruncateWal`. -/
-leaf pckStep (rust := "core/storage/pager.rs:5071-5154 PagerCkptStep")
+effect leaves: `checkpoint_sync_db_file` (core/storage/pager.rs:5304-5332) for
+`SyncDb` and `checkpoint_truncate_wal_file` (core/storage/pager.rs:5433-5450)
+for `TruncateWal`. -/
+leaf pckStep (rust := "core/storage/pager.rs:5074-5166 PagerCkptStep")
     (s : Sys) (i : Nat) (c : PagerCkptCore) (ret : Option (Tx × CommitCore)) :
     List (Label × Sys) :=
   let set (s : Sys) (c : PagerCkptCore) := setJob s i (.pck c ret)
@@ -289,50 +296,54 @@ leaf pckStep (rust := "core/storage/pager.rs:5071-5154 PagerCkptStep")
         (boolMasks s'.dbVol.length).map fun m => (.ckDb i false, set (syncDbFail s' m) (completeP c' .Err))
        else no_step)
   | .ok (some (.Emit .TruncateWal), c', k) =>
-    -- `checkpoint_truncate_wal_file` (pager.rs:5373-5390) calls `truncate_wal`
-    -- (wal.rs:5012-5027), which calls `truncate_log` (wal.rs:5526-5574): it
-    -- truncates the WAL file to 0 and then syncs it. The model has no separate
-    -- sync step, and no error of the truncate: `truncate_log` only logs that
-    -- error.
+    -- `checkpoint_truncate_wal_file` (core/storage/pager.rs:5433-5450) calls
+    -- `truncate_wal` (core/storage/wal.rs:5020-5035), which calls
+    -- `truncate_log` (core/storage/wal.rs:5538-5586): it truncates the WAL file
+    -- to 0 and then syncs it. The model has no separate sync step, and no
+    -- error of the truncate: `truncate_log` only logs that error.
     -- `ops` stays: the property `TruncateNoFsyncInFlight` (Props.lean) proves
     -- that `ops` is empty here.
     -- The new WAL generation started before this effect: in phase
     -- `LockRestart` the pager core takes the restart slots
-    -- (wal_checkpoint.rs:565-579), and in phase `TruncateWal` it calls
-    -- `finish_restart` (wal_checkpoint.rs:618-623) through
-    -- `PagerCkptShell::finish_restart` (pager.rs:1327-1329), which releases the
-    -- slots. So `k` holds the restart, and `truncate_wal` restarts nothing,
-    -- because `restart_pending` is false (wal.rs:5020-5025).
+    -- (protocols/src/wal_checkpoint.rs:565-579), and in phase `TruncateWal` it
+    -- calls `finish_restart` (protocols/src/wal_checkpoint.rs:618-623) through
+    -- `PagerCkptShell::finish_restart` (core/storage/pager.rs:1328-1330), which
+    -- releases the slots. So `k` holds the restart, and `truncate_wal` restarts
+    -- nothing, because `restart_pending` is false
+    -- (core/storage/wal.rs:5028-5033).
     -- A failed sync of the truncate gives an error to the caller. The caller
-    -- drops the pager core without `complete` (vdbe/mod.rs:3021-3036) and calls
-    -- `cleanup_after_checkpoint_failure` (pager.rs:4995-5000), which calls
-    -- `reset_checkpoint_state` (pager.rs:4973-4977) and `abort_checkpoint`
-    -- (wal.rs:4586-4589). `reset_checkpoint_state` drops the `CheckpointResult`
-    -- (pager.rs:4981-4987), and its `Drop` (wal.rs:97-101) drops the guard
-    -- locks, which release the guard (wal.rs:3430-3441). So the checkpoint ends
-    -- as failed and releases the guard (`releaseGuard`); `unlockRestart` changes
-    -- nothing, because the restart released the slots.
+    -- drops the pager core without `complete` (core/vdbe/mod.rs:3175-3192) and
+    -- calls `cleanup_after_checkpoint_failure` (core/storage/pager.rs:4977-4982),
+    -- which calls `reset_checkpoint_state` (core/storage/pager.rs:4955-4959) and
+    -- `abort_checkpoint` (core/storage/wal.rs:4598-4601).
+    -- `reset_checkpoint_state` drops the `CheckpointResult` through
+    -- `clear_checkpoint_state` (core/storage/pager.rs:4963-4969), and its `Drop`
+    -- (core/storage/wal.rs:103-108) drops the guard locks, which release the
+    -- guard (core/storage/wal.rs:3442-3453). So the checkpoint ends as failed
+    -- and releases the guard (`releaseGuard`); `unlockRestart` changes nothing,
+    -- because the restart released the slots.
     -- The database file is durable here, and the restart needs each WAL frame
     -- below the max frame in the database file, so the old WAL and an empty WAL
     -- give the same pages to recovery.
     if s.syncFailed then
       -- After a failed WAL fsync, `truncate_log` still truncates the WAL file
-      -- (wal.rs:5507-5522), but `sync_wal_file` fails the sync of the truncate
-      -- without a sync (wal.rs:5570-5574). So the truncate is not durable: after
-      -- a crash the file can have its old length and its old frames, or be
-      -- empty. The two steps are the two cases, as for a new failure below.
+      -- (core/storage/wal.rs:5545-5560), but `sync_wal_file` fails the sync of
+      -- the truncate without a sync (core/storage/wal.rs:5608-5612). So the
+      -- truncate is not durable: after a crash the file can have its old
+      -- length and its old frames, or be empty. The two steps are the two cases, as for a new failure below.
       (.pck i "TruncateWal" ⟶
-        (rust := "core/storage/wal.rs:5608-5612 sync_failed" "core/storage/pager.rs:4974-4979 cleanup_after_checkpoint_failure"
-          "core/storage/pager.rs:4952-4956 reset_checkpoint_state" "core/storage/wal.rs:103-108 maybe_guard" "core/storage/wal.rs:3437-3448 release_checkpoint_guard")
+        (rust := "core/storage/wal.rs:5608-5612 sync_failed" "core/storage/pager.rs:4977-4982 cleanup_after_checkpoint_failure"
+          "core/storage/pager.rs:4955-4959 reset_checkpoint_state" "core/storage/wal.rs:103-108 maybe_guard" "core/storage/wal.rs:3442-3453 release_checkpoint_guard")
         ckptEnd (s.setCk (releaseGuard (unlockRestart k))) i ret false) ++
       (.pck i "TruncateWal" ⟶
         ckptEnd { s.setCk (releaseGuard (unlockRestart k)) with wal := [] } i ret false)
     else
       (.pck i "TruncateWal" ⟶ set { s.setCk k with wal := [] } (completeP c' .Ok)) ++
       -- A new failure of the fsync of the truncate (an injected I/O error).
-      -- Both completions of the fsync call `mark_sync_failed` (wal.rs:5528-5531,
-      -- wal.rs:5585-5588), so each later WAL fsync fails until the database is
-      -- opened again (wal.rs:5570-5574). The failed fsync does not make the
+      -- Both completions of the fsync call `mark_sync_failed`
+      -- (core/storage/wal.rs:5566-5569, core/storage/wal.rs:5626-5628), so each
+      -- later WAL fsync fails until the database is opened again
+      -- (core/storage/wal.rs:5605-5612). The failed fsync does not make the
       -- truncate durable: after a crash the file can have its old length and its
       -- old frames, or be empty. The two steps are the two cases. In the first
       -- case the frames keep their state, so recovery reads the durable frames
@@ -344,7 +355,7 @@ leaf pckStep (rust := "core/storage/pager.rs:5071-5154 PagerCkptStep")
       (if s.errs > 0 then
         let sf := { s with syncFailed := true, errs := s.errs - 1 }
         (.pck i "TruncateWal sync failed" ⟶
-          (rust := "core/storage/wal.rs:5510-5558 truncate_log" "core/storage/wal.rs:5566-5569 mark_sync_failed"
+          (rust := "core/storage/wal.rs:5538-5586 truncate_log" "core/storage/wal.rs:5566-5569 mark_sync_failed"
             "core/storage/wal.rs:5626-5628 mark_sync_failed")
           ckptEnd (sf.setCk (releaseGuard (unlockRestart k))) i ret false) ++
         (.pck i "TruncateWal sync failed" ⟶
@@ -370,7 +381,7 @@ def effect (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCore) (e : Effec
     let s := writeFrames s r.first.bv.toNat pages tx.id (!sp)
     -- `commit_prepared_frames` calls `complete_append_frame` for each frame,
     -- which caches the frame.
-    let s := (rust := "core/storage/wal.rs:4963-4968 commit_prepared_frames" "core/storage/wal.rs:5193-5198 complete_append_frame")
+    let s := (rust := "core/storage/wal.rs:4964-4969 commit_prepared_frames" "core/storage/wal.rs:5193-5198 complete_append_frame")
       (List.range pages.length).foldl (fun s j => cacheFrame s (pages.getD j 0) (r.first.bv.toNat + j)) s
     let s := if sp then s else { s with written := s.written ++ [tx.id] }
     let s := s.updConn i fun k => { k with dirty := true }
@@ -416,7 +427,7 @@ position: the WAL position of the connection goes back to the savepoint, and
 in the WAL. Then the transaction continues with the commit run of `pages`. The
 assertion of `rollback_to_snapshot` (the max frame did not go back behind the
 savepoint) is a panic. -/
-leaf rollbackSavepoint (rust := "core/storage/pager.rs:2931-3040 rollback_to_snapshot"
+leaf rollbackSavepoint (rust := "core/storage/pager.rs:2931-3057 rollback_to_snapshot"
     "core/storage/wal.rs:4539-4596 rollback" "core/storage/wal.rs:4590 rollback_cache")
     (s : Sys) (i : Nat) (tx : Tx) (sv : Std.U64 × Std.U32) : Label × Sys :=
   if (s.conn i).localMax.val < sv.1.val then (.panic i, s) else
@@ -444,9 +455,9 @@ def coreStep (o : Opts) (s : Sys) (i : Nat) (tx : Tx) (sp : Bool) (c : CommitCor
       (.core i "ACK", { s' with acked := s'.acked ++ [tx.id] }.updConn i fun k =>
         { k with job := .idle, script := k.script.drop 1 })
   | .ok (some (.Failed err), _, s') =>
-    -- `Failed` returns an error from the commit (core/storage/pager.rs:4794-4797).
+    -- `Failed` returns an error from the commit (core/storage/pager.rs:4775-4778).
     -- The connection then rolls back with `rollback_tx`, which also calls
-    -- `end_write_tx` and releases the write lock (core/storage/pager.rs:4009-4010).
+    -- `end_write_tx` and releases the write lock (core/storage/pager.rs:3961).
     rollbackTx s' i s!"failed {reprStr err}"
   | _ => (.panic i, s)
 
@@ -471,7 +482,7 @@ def Job.isCkpt : Job → Bool
 
 /-- The `seq` of the last committed frame, or 0 when the max frame is 0. The
 snapshot comparison uses it in place of `last_checksum` and `checkpoint_seq`
-(core/storage/wal.rs:1235-1244): the model has no checksums and no WAL header,
+(core/storage/wal.rs:1238-1247): the model has no checksums and no WAL header,
 and each frame write gets a new `seq`. When the max frame is 0 before and after
 a restart, the model sees no change and Rust sees a new `checkpoint_seq`; then
 the reader keeps a snapshot that equals the shared one. -/
@@ -488,7 +499,7 @@ connections can take steps between the load and the claim, so the snapshot can
 be stale; `snapshot_unchanged` compares it with the shared snapshot now.
 `none` is a retry (`begin_read_tx`): the reader goes back to idle and loads
 the snapshot again. -/
-leaf rbeginStep (rust := "core/storage/wal.rs:3639-3721 try_begin_read_tx" "core/storage/wal.rs:3725-3747 begin_read_tx")
+leaf rbeginStep (rust := "core/storage/wal.rs:3644-3726 try_begin_read_tx" "core/storage/wal.rs:3730-3752 begin_read_tx")
     (s : Sys) (r mf nb ls : Nat) : Label × Sys :=
   let u := s.maxFrame.val == mf && s.nbackfill == nb && lastSeq s == ls
   match (wal_read.claim_read_slot (readSlotsInst u) s.ck (u64 mf) (u64 nb)).match with
@@ -504,7 +515,7 @@ leaf rbeginStep (rust := "core/storage/wal.rs:3639-3721 try_begin_read_tx" "core
 which drops one shared holder. The `· - 1` does not stop at 0 in a reachable
 state: the reader holds the slot, and `RdP.cnt` (Proofs/System/EndToEnd/Rd.lean)
 makes the count equal to the number of readers that hold it. -/
-leaf rendStep (rust := "core/storage/wal.rs:3756-3773 end_read_tx" "core/storage/wal.rs:1390-1396 unlock_read_mark")
+leaf rendStep (rust := "core/storage/wal.rs:3761-3778 end_read_tx" "core/storage/wal.rs:1390-1396 unlock_read_mark")
     (s : Sys) (r slot : Nat) : Sys :=
   { s with slotR := s.slotR.modify slot (· - 1) }.updRdr r fun d => { left := d.left - 1, st := .idle }
 

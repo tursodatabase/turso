@@ -32,7 +32,7 @@ shell, and each failure of a core function, is a step to `Pc.panicked`.
 - One lookup reads the live map and then the finalized cache. The model reads
   both at one instant. This is the same: `remove_tx` inserts a committed state
   in the cache before it removes the entry from the map
-  (protocols/src/mvcc_txn.rs:535-575), and a rollback clears each reference to
+  (protocols/src/mvcc_txn.rs:551-608), and a rollback clears each reference to
   the transaction under the chain lock before it removes the entry.
 - The commit dependency protocol: a check that gives a dependency on `a` sets
   `deps x a`, and the commit of `x` needs each such `a` to be committed. The
@@ -44,11 +44,12 @@ shell, and each failure of a core function, is a step to `Pc.panicked`.
   write step needs a free lock of its chain.
 - The conflict check, the rewrite and the rollback go over the write set one
   key at a time, with the lock of that key only
-  (core/mvcc/database/mod.rs:2431-2440, 3332-3340). The rewrite and the
-  rollback of one chain are one step each.
+  (core/mvcc/database/mod.rs:3451-3457, core/mvcc/database/mod.rs:3367-3375,
+  core/mvcc/database/mod.rs:7555-7572). The rewrite and the rollback of one
+  chain are one step each.
 - A statement that gets a write-write conflict leaves the transaction idle. The
-  shell then rolls back (core/vdbe/execute.rs:15086); the model also lets it go
-  on.
+  shell then rolls back (core/vdbe/mod.rs:4283-4300); the model also lets it
+  go on.
 - The garbage collection is one more actor (`Sys.gc`). It samples the low-water
   mark under the clock lock, collects the chain of each key in one step under
   the write lock of that chain, and then prunes the finalized cache one entry at
@@ -57,38 +58,46 @@ shell, and each failure of a core function, is a step to `Pc.panicked`.
   that a collection visits are a free choice: rows can come and go during the
   scan of the row map. `dropped` is the ghost list of the versions that the
   collection removed from each chain.
-- `acquire_exclusive_tx` (core/mvcc/database/mod.rs:8059-8160) checks the map
+- `acquire_exclusive_tx` (core/mvcc/database/mod.rs:8197-8298) checks the map
   and `last_committed_tx_ts` before the CAS. These checks only give `Busy`
   and change no state, so the model leaves them out. The CAS is under the
   clock lock and takes a timestamp, as in the Rust code. After the CAS, the
   scan of the map looks at one entry in each step, in any order.
 - The end of a commit raises `last_committed_tx_ts` and then releases
-  `exclusive_tx` (core/mvcc/database/mod.rs:4006, 4023-4025). The rollback
-  stores `Aborted` and then releases `exclusive_tx`
-  (core/mvcc/database/mod.rs:7423-7425). The model does each pair in one
-  step. In the state between the two effects, another transaction sees
-  `exclusive_tx` held: its CAS or its prepare then fails, takes a timestamp,
-  and changes nothing else. A `skip` step has the same effect, so the model
-  has the same reachable states.
+  `exclusive_tx` (core/mvcc/database/mod.rs:4173,
+  core/mvcc/database/mod.rs:4182-4184). The rollback stores `Aborted` and then
+  releases `exclusive_tx` (core/mvcc/database/mod.rs:7545-7549). The model
+  does each pair in one step. In the state between the two effects, another
+  transaction sees `exclusive_tx` held: its CAS or its prepare then fails,
+  takes a timestamp, and changes nothing else. A `skip` step has the same
+  effect, so the model has the same reachable states.
 
 ## Not modeled
 
 - Memory orderings. The model is sequentially consistent. No tool in the
   repository checks the weak orderings of the Rust atomics. The clock is a
-  mutex (core/mvcc/clock.rs:101), so the model applies to it. A manual audit
+  mutex (core/mvcc/clock.rs:89), so the model applies to it. A manual audit
   of each atomic in core/mvcc (37 atomics) found three that the model uses and
   that had weaker orderings: the transaction state
-  (core/mvcc/database/mod.rs:1736), `commit_dep_counter` (mod.rs:1320) and
-  `abort_now` (mod.rs:1360). Now each access of these three uses SeqCst, so
-  the model applies to them. The transaction state loads and stores only in
-  `AtomicTransactionState` (mod.rs:1749, 1775, 1779). The counter changes at
-  mod.rs:7689 and 11552, and loads at mod.rs:7794 and 11518. The abort flag
-  stores at mod.rs:7669 and 11565, and loads at mod.rs:1407, 7795, 11013,
-  11515 and core/mvcc/cursor.rs:775. The audit did not check the orderings
-  in the crossbeam skip maps. Other tools cover parts of this gap:
+  (core/mvcc/database/mod.rs:1738), `commit_dep_counter`
+  (core/mvcc/database/mod.rs:1322) and `abort_now`
+  (core/mvcc/database/mod.rs:1362). Now each access of these three uses
+  SeqCst, so the model applies to them. The transaction state loads and stores
+  only in `AtomicTransactionState` (core/mvcc/database/mod.rs:1751,
+  core/mvcc/database/mod.rs:1777, core/mvcc/database/mod.rs:1781). The
+  counter changes at core/mvcc/database/mod.rs:7825 and
+  core/mvcc/database/mod.rs:11694-11696, and loads at
+  core/mvcc/database/mod.rs:7932 and core/mvcc/database/mod.rs:11662. The
+  abort flag stores at core/mvcc/database/mod.rs:7805 and
+  core/mvcc/database/mod.rs:11709, and loads at core/mvcc/database/mod.rs:1409,
+  core/mvcc/database/mod.rs:7933, core/mvcc/database/mod.rs:11157,
+  core/mvcc/database/mod.rs:11659 and core/mvcc/cursor.rs:775. The audit did
+  not check the orderings in the crossbeam skip maps. Other tools cover parts
+  of this gap:
   - Shuttle (testing/stress/tests/shuttle_mvcc.rs,
-    core/mvcc/database/tests.rs:4549) explores the thread interleavings of the
-    real code, but it runs each atomic operation as sequentially consistent.
+    core/mvcc/database/tests.rs:4553-4554) explores the thread interleavings
+    of the real code, but it runs each atomic operation as sequentially
+    consistent.
   - ThreadSanitizer (.claude/skills/debugging/SKILL.md:35) finds data races on
     non-atomic memory. It is not in CI.
   - The debug-build shadow checker (core/mvcc/database/shadow.rs) checks unique
@@ -97,7 +106,7 @@ shell, and each failure of a core function, is a step to `Pc.panicked`.
 - The B-tree, tombstones, the checkpoint and the logical log. So the garbage
   collection sees no version in the B-tree, `ckpt_max` is 0, and no root page
   is protected.
-- The fast path `is_visible_at` of the read (core/mvcc/database/mod.rs:11294).
+- The fast path `is_visible_at` of the read (core/mvcc/database/mod.rs:11557-11577).
 - Schema conflicts: the model never refuses a prepare for them. The pager
   commit lock and the checkpoint lock.
 - The abandoned commit paths and savepoints.
@@ -193,7 +202,7 @@ place of the garbage collection. `excl` is `exclusive_tx`, and
 `lastCommitted` is `last_committed_tx_ts`. `nextVid`, `deps`, `log`,
 `dropped` and `exclPrep` are ghost: `exclPrep x` is true when `x` held
 `exclusive_tx` at its prepare. -/
-@[rust "core/mvcc/clock.rs:88-90 MvccClock" "core/mvcc/database/mod.rs:4743-4849 MvStore"]
+@[rust "core/mvcc/clock.rs:88-90 MvccClock" "core/mvcc/database/mod.rs:4833-5010 MvStore"]
 structure Sys where
   clock : U64
   tx : U64 → Tx
@@ -234,7 +243,7 @@ def Sys.reader (s : Sys) (x : U64) : mvcc_visibility.Reader := ⟨x, (s.tx x).be
 
 /-- The places that hold the read lock of the chain of `k`. The conflict check
 takes the lock of a key before its newest version and gives it back after its
-oldest version (core/mvcc/database/mod.rs:2431-2440). -/
+oldest version (core/mvcc/database/mod.rs:2472-2477). -/
 def readerAt (k : Nat) : Pc → Bool
   | .read k' _ | .readEnd k' _ => k' == k
   | .chk (k' :: _) (_ + 1) | .chkBegin (k' :: _) _ => k' == k
@@ -347,7 +356,7 @@ leaf insertWalk (rust := "core/mvcc/database/mod.rs:9395-9435 insert_scan")
 
 /-- `add_to_write_set`: the key goes at the end of the write set when the
 write set does not hold it. -/
-leaf addKey (rust := "core/mvcc/database/mod.rs:1410-1417 add_to_write_set" "core/mvcc/database/mod.rs:5971-5973 chain_in_write_set")
+leaf addKey (rust := "core/mvcc/database/mod.rs:1412-1419 add_to_write_set" "core/mvcc/database/mod.rs:5971-5973 chain_in_write_set")
     (t : Tx) (k : Nat) : Tx :=
   if k ∈ t.ws then t else { t with ws := t.ws ++ [k] }
 
@@ -419,14 +428,14 @@ leaf releaseIfHolder (rust := "core/mvcc/database/mod.rs:4182-4183 is_exclusive_
 
 /-- `publish_committed_tx`: `last_committed_tx_ts` goes up to the end timestamp
 `e`. The commit of a transaction with no writes does not call it
-(protocols/src/mvcc_commit.rs:240). -/
+(protocols/src/mvcc_commit.rs:240-243). -/
 leaf publishTx (rust := "core/mvcc/database/mod.rs:7739-7755 publish_committed_tx" "core/mvcc/database/mod.rs:4173 publish_committed_tx")
     (s : Sys) (x e : U64) : Sys :=
   if (s.tx x).ws = [] ∨ e ≤ s.lastCommitted then s else { s with lastCommitted := e }
 
 /-- `remove_tx`: a committed transaction with writes puts its state in the
 cache, and then the transaction leaves the map. -/
-leaf removeTx (rust := "core/mvcc/database/mod.rs:7047-7138 remove_tx" "protocols/src/mvcc_txn.rs:517-616 InsertFinalized")
+leaf removeTx (rust := "core/mvcc/database/mod.rs:7137-7228 remove_tx" "protocols/src/mvcc_txn.rs:517-615 InsertFinalized")
     (s : Sys) (x : U64) : Sys :=
   let fin := match (s.tx x).state with
     | .Committed c =>
@@ -543,7 +552,7 @@ the begin timestamp. When another transaction holds `exclusive_tx`, the conflict
 is `Exclusive`, and a transaction with writes does not store `Preparing`. The
 wait gives `Proceed` when each dependency committed. -/
 @[rust "protocols/src/mvcc_commit.rs:76-95 MvccCommitShared"
-  "core/mvcc/database/mod.rs:3945-3951 read_only" "core/mvcc/database/mod.rs:3953-4136 prepare"
+  "core/mvcc/database/mod.rs:3945-3951 read_only" "core/mvcc/database/mod.rs:3953-4054 prepare"
   "core/mvcc/database/mod.rs:4138-4145 wait_dependencies" "core/mvcc/database/mod.rs:4147-4158 store_committed"
   "core/mvcc/database/mod.rs:4171-4179 publish_committed" "core/mvcc/database/mod.rs:4181-4185 release_exclusive_if_held"
   "core/mvcc/database/mod.rs:4187-4193 finish" "core/mvcc/database/mod.rs:4195-4197 should_checkpoint"]
@@ -633,11 +642,11 @@ noncomputable def prepareRun (s : Sys) (x next : U64) : Out Sys :=
 /-- One effect of the transaction `x` at a scan or at the end of a commit or a
 rollback. It gives the next system, waits for the lock, or panics. -/
 @[rust "core/mvcc/database/mod.rs:6197-6224 end_visible_version" "core/mvcc/database/mod.rs:6300 read_finds"
-  "core/mvcc/database/mod.rs:6335 read_finds" "core/mvcc/database/mod.rs:11515-11545 walk_step"
+  "core/mvcc/database/mod.rs:6335 read_finds" "core/mvcc/database/mod.rs:11515-11528 walk_step"
   "core/mvcc/database/mod.rs:6140-6148 chain_has_version_written_by"
-  "core/mvcc/database/mod.rs:11579-11633 register_commit_dependency" "core/mvcc/database/mod.rs:2460-2478 check_rowid_for_conflicts"
-  "core/mvcc/database/mod.rs:2555-2610 check_version_conflicts" "core/mvcc/database/mod.rs:3360-3380 rewrite_txid_to_timestamp"
-  "core/mvcc/database/mod.rs:7526-7603 rollback_version_chain" "core/mvcc/database/mod.rs:8220-8223 committed_since_begin"]
+  "core/mvcc/database/mod.rs:11669-11723 register_commit_dependency" "core/mvcc/database/mod.rs:2460-2478 check_rowid_for_conflicts"
+  "core/mvcc/database/mod.rs:2552-2607 check_version_conflicts" "core/mvcc/database/mod.rs:3366-3375 rewrite_txid_to_timestamp"
+  "core/mvcc/database/mod.rs:7526-7603 rollback_version_chain" "core/mvcc/database/mod.rs:8283-8286 committed_since_begin"]
 noncomputable def tick (s : Sys) (x : U64) : Pc → Out Sys
   | .read k 0 => .go ((s.note (.read x k none (decide (k ∈ (s.tx x).ws)))).setPc x .idle)
   | .read k (i + 1) => match (s.chain k)[i]? with
@@ -762,7 +771,7 @@ def lockOk (s : Sys) (x : U64) : Pc → Prop
 of an extracted core function. -/
 @[rust "core/mvcc/database/mod.rs:6922-6938 release_exclusive_tx" "core/mvcc/database/mod.rs:11653-11667 wait_for_commit_dependencies" "core/mvcc/database/mod.rs:3884-3886 RewriteLiveVersions"
   "core/mvcc/database/mod.rs:3451-3457 check_rowid_for_conflicts" "core/mvcc/database/mod.rs:5918-5977 insert_row_version"
-  "core/mvcc/database/mod.rs:8184-8195 blocks_acquire" "core/mvcc/database/mod.rs:7545 drain_dependents"]
+  "core/mvcc/database/mod.rs:8184-8194 blocks_acquire" "core/mvcc/database/mod.rs:7545 drain_dependents"]
 inductive Step (ids : List U64) : Sys → Sys → Prop where
   /-- A transaction with an ID of `ids` begins. -/
   | begin (s : Sys) (x next : U64) :
@@ -781,7 +790,7 @@ inductive Step (ids : List U64) : Sys → Sys → Prop where
       s.pc x = .idle → (s.tx x).state = .Active → lockFree s k →
       Step ids s (s.setPc x (.delBegin k (s.chain k).length))
   /-- A statement inserts a version of the key `k` under the write lock of its
-  chain. Before the insert, `NotExists` (core/vdbe/execute.rs:13705) refuses a
+  chain. Before the insert, `NotExists` (core/vdbe/execute.rs:13604-13632) refuses a
   key that the transaction sees, so a transaction does not insert over a
   version that it inserted and did not delete. -/
   | insert (s s' : Sys) (x : U64) (k : Nat) :

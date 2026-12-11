@@ -29,18 +29,20 @@ atomic.
   the snapshot without the lock (core/mvcc/database/checkpoint.rs:2482-2483). So
   transactions run and commit while the checkpoint runs. In the TRUNCATE mode the
   checkpoint takes the write lock after it collected the rows
-  (core/mvcc/database/checkpoint.rs:3240-3246, 3433-3438). No transaction holds
-  the read lock, so the model does not change the lock word in this mode. The
-  gate `checkpoint_in_progress` lets one checkpoint run at a time
+  (core/mvcc/database/checkpoint.rs:3240-3246,
+  core/mvcc/database/checkpoint.rs:3433-3438). No transaction holds the read
+  lock, so the model does not change the lock word in this mode. The gate
+  `checkpoint_in_progress` lets one checkpoint run at a time
   (core/mvcc/database/checkpoint.rs:2458-2479); the model has one checkpoint
   actor.
 - The checkpoint writes only the rows of `Committed` transactions at or below the
-  snapshot (core/mvcc/database/checkpoint.rs:1756-1767, 3579-3585). A version of
-  a newer commit stays in memory for the next checkpoint. The model does not
-  model the rows: `collect` takes the records of these transactions.
+  snapshot (core/mvcc/database/checkpoint.rs:1756-1767,
+  core/mvcc/database/checkpoint.rs:3579-3585). A version of a newer commit
+  stays in memory for the next checkpoint. The model does not model the rows:
+  `collect` takes the records of these transactions.
 - A begin whose `try_read` fails, because a checkpoint holds the write lock or
   the reader count is full, returns `Busy` and changes no state
-  (core/storage/wal.rs:582-606 `TursoRwLock::read`). The model has no step
+  (core/storage/wal.rs:583-607 `TursoRwLock::read`). The model has no step
   for it: the transaction stays in `init`.
 - Group commit: a leader writes the records of other transactions and does one
   sync for all of them. The model lets each transaction append its own record.
@@ -55,13 +57,14 @@ atomic.
   database file before it truncates the log. The model makes this one atomic
   step that is durable at once. The WAL model (`Trusted/Props.lean`) proves
   the durability of a WAL commit.
-- The truncate of the log is not synced (core/mvcc/persistent_storage/logical_log.rs:1096-1204).
-  After a crash the file can hold the log of before the truncate. `olds` keeps
-  each such log until the next sync, and a crash can leave any prefix of one of
-  them. A crash can also leave any prefix of the current log that holds the
-  synced part. The CRC chain and the new salt of each truncate make the
-  recovery stop at the end of one of these
-  (core/mvcc/persistent_storage/logical_log.rs:1983).
+- The truncate of the log is not synced
+  (core/mvcc/persistent_storage/logical_log.rs:1089-1114). After a crash the
+  file can hold the log of before the truncate. `olds` keeps each such log until
+  the next sync, and a crash can leave any prefix of one of them. A crash
+  can also leave any prefix of the current log that holds the synced part. The
+  CRC chain and the new salt of each truncate make the recovery stop at the end
+  of one of these
+  (core/mvcc/persistent_storage/logical_log.rs:2541-2543).
 - The B-tree holds, for each key, the value of the newest checkpointed
   transaction that wrote it. A replayed record replaces the B-tree value, and
   between two replayed records of one key the newer commit timestamp wins.
@@ -207,7 +210,7 @@ leaf unlockCommit (rust := "core/mvcc/database/mod.rs:3641-3648 unlock_commit_lo
 
 /-- The end of the commit stores `Committed` and raises
 `last_committed_tx_ts`. -/
-leaf commitEnd (rust := "core/mvcc/database/mod.rs:4155 Committed" "core/mvcc/database/mod.rs:7739-7754 fetch_max")
+leaf commitEnd (rust := "core/mvcc/database/mod.rs:4155 Committed" "core/mvcc/database/mod.rs:7739-7755 fetch_max")
     (s : Sys) (x e : U64) : Sys :=
   { s.setPc x (.committed e) with
     lastCommitted := if s.lastCommitted.val < e.val then e else s.lastCommitted }
@@ -298,7 +301,7 @@ def okTrue (r : Result Bool) : Bool :=
 
 /-- The recovery: it replays each record that the core accepts, in the order of
 the log. A replayed value replaces the value of the B-tree. -/
-leaf recovered (rust := "core/mvcc/database/mod.rs:9911-9915 maybe_recover_logical_log" "core/mvcc/database/mod.rs:10188-10196 replay_frame")
+leaf recovered (rust := "core/mvcc/database/mod.rs:9911-9915 maybe_recover_logical_log" "core/mvcc/database/mod.rs:10284-10286 replay_frame")
     (W : U64 → Nat → Option Nat) (s : Sys) (surv : List Rec) : Nat → Option Nat := fun k =>
   let replay := image W (surv.filter fun r => okTrue (mvcc_durability.replay_frame r.2 s.metaTs))
   match replay k with

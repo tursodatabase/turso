@@ -33,7 +33,7 @@ namespace TursoProtocols.System
 `wal_initialized` is always `true` because the model has no WAL header
 (Model.lean, "Not modeled"). `CommitEnv.inst` is a different model of the same
 methods, for the properties of the commit core alone. -/
-leaf inst (rust := "core/storage/pager.rs:1811-1863 PagerCommitShared") : WalCommitShared Sys where
+leaf inst (rust := "core/storage/pager.rs:1809-1866 PagerCommitShared") : WalCommitShared Sys where
   wal_initialized s := ok (true, s)
   mark_initialized s := ok s
   local_max_frame s := ok ((s.conn s.cur).localMax, s)
@@ -42,7 +42,7 @@ leaf inst (rust := "core/storage/pager.rs:1811-1863 PagerCommitShared") : WalCom
   publish_frames s r := ok (s.updConn s.cur fun c => { c with localMax := r.last })
   publish_commit s := ok { s with maxFrame := (s.conn s.cur).localMax }
   release_locks s := ok { s with writer := none }
-  should_checkpoint s t := (rust := "core/storage/wal.rs:4383-4389 should_checkpoint")
+  should_checkpoint s t := (rust := "core/storage/wal.rs:4388-4394 should_checkpoint")
     ok (t.bv.toNat > 0 && s.maxFrame.bv.toNat > t.bv.toNat + s.nbackfill, s)
   sync_failed s := ok (s.syncFailed, s)
   mark_sync_failed s := ok { s with syncFailed := true }
@@ -71,8 +71,8 @@ def unlockRestart (s : CkSh) : CkSh :=
 guard takes (`acquire_checkpoint_guard`), so `try_read_slot 0` fails under the
 guard. `snapshot_unchanged` is true here: the checkpoint cores use this instance,
 and the read start uses `readSlotsInst`. `register_reader` is true in one
-process (core/storage/wal.rs:1381). -/
-leaf slotsInst (rust := "core/storage/wal.rs:304-334 ReadLockSlots" "core/storage/wal.rs:548-724 TursoRwLock"
+process (core/storage/wal.rs:1384). -/
+leaf slotsInst (rust := "core/storage/wal.rs:308-338 ReadLockSlots" "core/storage/wal.rs:544-725 TursoRwLock"
     "core/storage/wal.rs:1406-1415 try_read_mark_exclusive" "core/storage/wal.rs:1375-1388 register_reader") :
     wal_read.ReadSlotsShared CkSh where
   try_read_slot s i :=
@@ -82,8 +82,9 @@ leaf slotsInst (rust := "core/storage/wal.rs:304-334 ReadLockSlots" "core/storag
     if s.slotW.getD i.val false || s.slotR.getD i.val 0 != 0 then ok (false, s)
     else ok (true, { s with slotW := s.slotW.set i.val true })
   -- The `· - 1` does not stop at 0: each shared unlock in `claim_read_slot`
-  -- (protocols/src/wal_read.rs:68, :117) follows a `try_read_slot` of the same
-  -- slot that succeeded in the same step, so the count is at least 1.
+  -- (protocols/src/wal_read.rs:68, protocols/src/wal_read.rs:117) follows a
+  -- `try_read_slot` of the same slot that succeeded in the same step, so the
+  -- count is at least 1.
   unlock_slot s i :=
     if s.slotW.getD i.val false then ok { s with slotW := s.slotW.set i.val false }
     else ok { s with slotR := s.slotR.modify i.val (· - 1) }
@@ -94,12 +95,12 @@ leaf slotsInst (rust := "core/storage/wal.rs:304-334 ReadLockSlots" "core/storag
 
 /-- The read slots of a read start (`InProcessWalCoordination::try_begin_read_tx`).
 The reader loaded its snapshot in an earlier step, so it can be stale.
-`snapshot_unchanged` compares it with the shared snapshot (core/storage/wal.rs:1380);
+`snapshot_unchanged` compares it with the shared snapshot (core/storage/wal.rs:1383);
 `u` is the result of that comparison. The comparison runs under `shared.read()`
-(core/storage/wal.rs:1377), and `publish_commit` takes `shared.write()`
-(core/storage/wal.rs:1297-1298), so no commit changes the snapshot during the
+(core/storage/wal.rs:1380), and `publish_commit` takes `shared.write()`
+(core/storage/wal.rs:1300-1301), so no commit changes the snapshot during the
 claim. The model runs the whole claim in one step. -/
-leaf readSlotsInst (rust := "core/storage/wal.rs:1370-1383 snapshot_unchanged") (u : Bool) :
+leaf readSlotsInst (rust := "core/storage/wal.rs:1375-1388 snapshot_unchanged") (u : Bool) :
     wal_read.ReadSlotsShared CkSh :=
   { slotsInst with snapshot_unchanged := fun s => ok (u, s) }
 
@@ -120,7 +121,7 @@ leaf walCkInst (rust := "core/storage/wal.rs:437-474 WalCkptShared") : wal_check
   nbackfills s := ok (u64 s.nbackfill, s)
   -- `acquire_checkpoint_guard`: the checkpoint lock, the exclusive lock on read
   -- slot 0, then the WAL write lock when `writer`.
-  acquire_guard s w := (rust := "core/storage/wal.rs:1401-1421 acquire_checkpoint_guard" "core/storage/wal.rs:1411 try_read_mark_exclusive")
+  acquire_guard s w := (rust := "core/storage/wal.rs:1406-1426 acquire_checkpoint_guard" "core/storage/wal.rs:1411 try_read_mark_exclusive")
     if s.ckptLock || s.slotR.getD 0 0 != 0 || (w && s.writer.isSome) then ok (false, s)
     else ok (true, { s with ckptLock := true, ckW := w })
   release_guard s := ok (releaseGuard s)
@@ -131,7 +132,7 @@ leaf walCkInst (rust := "core/storage/wal.rs:437-474 WalCkptShared") : wal_check
 The frames of the WAL file stay. The next commit writes from position 1 and
 starts a new checksum chain. The restart clears the frame cache, sets its
 high-water mark to 0 and adds 1 to the generation (`checkpoint_seq`). -/
-leaf applyRestart (rust := "core/storage/wal.rs:1470-1481 apply_restart" "core/storage/wal.rs:6293-6319 restart_wal_header"
+leaf applyRestart (rust := "core/storage/wal.rs:1475-1486 apply_restart" "core/storage/wal.rs:6293-6319 restart_wal_header"
     "core/storage/wal.rs:6293-6312 restart_wal_header" "core/storage/wal.rs:2152-2190 restart_snapshot_from_authority"
     "core/storage/wal.rs:2157 checkpoint_seq")
     (s : CkSh) : CkSh :=
@@ -152,7 +153,7 @@ leaf pagerCkInst (rust := "core/storage/pager.rs:1324-1340 PagerCkptShared") : w
   finish_restart s := wal_checkpoint.finish_restart restartInst s
   end_restart s := ok (unlockRestart s)
   -- `WalFile::publish_backfill` asserts the range.
-  publish_backfill s m := (rust := "core/storage/wal.rs:4449-4461 publish_backfill")
+  publish_backfill s m := (rust := "core/storage/wal.rs:4454-4466 publish_backfill")
     if s.nbackfill ≤ m.bv.toNat && m.bv.toNat ≤ s.maxFrame.bv.toNat then
       ok { s with nbackfill := m.bv.toNat }
     else fail .panic

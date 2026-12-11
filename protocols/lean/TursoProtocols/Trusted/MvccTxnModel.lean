@@ -25,11 +25,11 @@ shell, and each failure of a core function, is a step to `Pc.panicked`.
 - The row versions, the commit lock and the checkpoint lock. The flags that the
   shell reads from them (`holds_blocking_checkpoint_read`, the write set) are
   free choices of the step.
-- The read-only commit fast path (core/mvcc/database/mod.rs:3624-3636) and the
-  abandoned commit paths (core/mvcc/database/mod.rs:2285-2307,
-  core/mvcc/database/mod.rs:7524-7553). Each commit drains its dependents.
+- The read-only commit fast path (protocols/src/mvcc_commit.rs:230-235) and the
+  abandoned commit paths (core/mvcc/database/mod.rs:2310-2342,
+  core/mvcc/database/mod.rs:7657-7709). Each commit drains its dependents.
 - The assertion of `remove_tx` that a committed writer is in the finalized
-  cache before it leaves the map (core/mvcc/database/mod.rs:7059-7077). The
+  cache before it leaves the map (core/mvcc/database/mod.rs:7189-7196). The
   model does not hold the write set.
 - The entry reference of `remove_tx` that `LookupTx` takes: the model reads the
   map at each effect instead. Only `remove_tx` of `x` removes `x` from the map.
@@ -241,7 +241,7 @@ leaf drainEffect (rust := "core/mvcc/database/mod.rs:7765-7833 drain_dependents"
 /-- One effect of `remove_tx`. `b` is the flag that the shell reads from memory
 outside the model, and `n` is the size of the set. An effect that reads the
 entry of `x` panics when `x` is not in the map. -/
-leaf removeEffect (rust := "core/mvcc/database/mod.rs:7047-7138 remove_tx")
+leaf removeEffect (rust := "core/mvcc/database/mod.rs:7137-7228 remove_tx")
     (s : Sys) (x : U64) (b : Bool) (n : Usize) :
     mvcc_txn.RemoveEffect → Out (Sys × mvcc_txn.RemoveInput)
   | .RemoveSequenceAllocations => .go (s, .Ok)
@@ -314,7 +314,7 @@ def removeNext (c : mvcc_txn.RemoveCore) : mvcc_txn.RemoveStep → Pc
 `= ok` premise is a call of a core function, and each `Fails` premise is a call
 that fails. -/
 @[rust "core/mvcc/database/mod.rs:4144 wait_for_commit_dependencies" "core/mvcc/database/mod.rs:4164 notify_committed_dependents"
-  "core/mvcc/database/mod.rs:7344-7347 finish_committed_tx" "core/mvcc/database/mod.rs:7436-7513 rollback_tx_inner"]
+  "core/mvcc/database/mod.rs:7344-7347 finish_committed_tx" "core/mvcc/database/mod.rs:7526-7603 rollback_tx_inner"]
 inductive Step (ids : List U64) : Sys → Sys → Prop where
   /-- A transaction with an ID of `ids` begins. -/
   | begin (s : Sys) (x : U64) :
