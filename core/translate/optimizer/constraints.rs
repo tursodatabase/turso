@@ -18,7 +18,7 @@ use crate::{
         },
         expression_index::index_expression_position,
         plan::{
-            is_non_null_literal, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
+            is_non_null_literal, InSeekSource, JoinInfo, JoinOrderMember, JoinOrigin, JoinedTable,
             NonFromClauseSubquery, Plan, QueryDestination, SubqueryState, TableReferences,
             WhereTerm, WhereTermOrigin,
         },
@@ -1372,6 +1372,10 @@ pub struct SeekRangeConstraint {
     pub eq: Option<(ast::Operator, ast::Expr, Affinity)>,
     pub lower_bound: Option<(ast::Operator, ast::Expr, Affinity)>,
     pub upper_bound: Option<(ast::Operator, ast::Expr, Affinity)>,
+    /// For `x IN (...)`: the values of the IN. The search reads them in a loop
+    /// and seeks once for each value. Then `eq` holds `x = x`, and the key
+    /// gets the IN value, not the expression in `eq`.
+    pub in_values: Option<InSeekSource>,
 }
 
 impl SeekRangeConstraint {
@@ -1386,6 +1390,7 @@ impl SeekRangeConstraint {
             eq: Some(eq),
             lower_bound: None,
             upper_bound: None,
+            in_values: None,
         }
     }
     pub fn new_range(
@@ -1401,6 +1406,7 @@ impl SeekRangeConstraint {
             eq: None,
             lower_bound,
             upper_bound,
+            in_values: None,
         }
     }
 }

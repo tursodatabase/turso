@@ -4116,6 +4116,23 @@ impl SeekDef {
         }
     }
 
+    /// Whether the key component at `pos` is an IN column: the search reads
+    /// the IN values in a loop and seeks once for each value.
+    pub fn is_in_key_component(&self, pos: usize) -> bool {
+        self.prefix
+            .get(pos)
+            .is_some_and(|component| component.in_values.is_some())
+    }
+
+    /// The position and the values of the IN column of the key, if the key
+    /// has one.
+    pub fn in_key_component(&self) -> Option<(usize, &InSeekSource)> {
+        self.prefix
+            .iter()
+            .enumerate()
+            .find_map(|(pos, component)| Some((pos, component.in_values.as_ref()?)))
+    }
+
     /// Whether the key component at `pos` came from a NULL-matching equality
     /// (`x IS <expr>`) rather than `x = <expr>`.
     ///
