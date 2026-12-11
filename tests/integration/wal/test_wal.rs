@@ -681,19 +681,7 @@ fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Resu
         "the crash must keep only part of the unsynced writes"
     );
 
-    let dir = tempfile::TempDir::new()?;
-    let recovered_path = dir.path().join("recovered.db");
-    std::fs::write(&recovered_path, &snapshot.files[db_path])?;
-    std::fs::write(
-        dir.path().join("recovered.db-wal"),
-        &snapshot.files[&wal_path],
-    )?;
-    let recovered_db = Database::open_file(
-        Arc::new(turso_core::PlatformIO::new()?),
-        recovered_path.to_str().unwrap(),
-        Arc::new(SqliteDialect),
-    )?;
-    let recovered = recovered_db.connect(ConnectOpts::new(SessionRole::Superuser))?;
+    let (_dir, recovered) = UnreliableIo::recover_image(&snapshot.files, db_path)?;
     assert_eq!(
         execute_and_get_strings(&recovered, "PRAGMA integrity_check")?,
         vec!["ok"]
@@ -703,7 +691,8 @@ fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Resu
         count == 10_001 || count == 5_000,
         "recovery must give the state before or after the transaction, got {count} rows"
     );
-    let (_sqlite_dir, sqlite) = open_image_with_sqlite(&snapshot.files, db_path)?;
+    let (_sqlite_dir, sqlite) =
+        open_with_sqlite(&snapshot.files[db_path], &snapshot.files[&wal_path])?;
     let integrity: String = sqlite.query_row("PRAGMA integrity_check", (), |r| r.get(0))?;
     assert_eq!(integrity, "ok");
     let sqlite_count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
@@ -722,7 +711,8 @@ fn test_power_loss_during_commit_after_spills_overwrote_frames() -> anyhow::Resu
         vec![5_000],
         "an acknowledged commit must survive power loss"
     );
-    let (_sqlite_dir, sqlite) = open_image_with_sqlite(&io.durable_files(), db_path)?;
+    let durable = io.durable_files();
+    let (_sqlite_dir, sqlite) = open_with_sqlite(&durable[db_path], &durable[&wal_path])?;
     let integrity: String = sqlite.query_row("PRAGMA integrity_check", (), |r| r.get(0))?;
     assert_eq!(integrity, "ok");
     let sqlite_count: i64 = sqlite.query_row("SELECT count(*) FROM t", (), |r| r.get(0))?;
@@ -754,21 +744,15 @@ fn create_table_for_repeated_spills(conn: &Arc<Connection>, rows: u64) -> Result
     Ok(())
 }
 
-/// Copies the database file and the WAL of `tmp_db` into a new directory and
-/// opens the copy with SQLite, which recovers the WAL from disk: it accepts a
-/// transaction only if the checksum chain of its frames is valid.
+/// Opens a copy of the database file and the WAL of `tmp_db` with SQLite, as
+/// [open_with_sqlite] does.
 fn open_copy_with_sqlite(
     tmp_db: &TempDatabase,
 ) -> anyhow::Result<(tempfile::TempDir, rusqlite::Connection)> {
-    let dir = tempfile::TempDir::new()?;
-    let db_path = dir.path().join("copy.db");
-    std::fs::copy(&tmp_db.path, &db_path)?;
-    std::fs::copy(
-        format!("{}-wal", tmp_db.path.display()),
-        dir.path().join("copy.db-wal"),
-    )?;
-    let conn = rusqlite::Connection::open(&db_path)?;
-    Ok((dir, conn))
+    open_with_sqlite(
+        &std::fs::read(&tmp_db.path)?,
+        &std::fs::read(format!("{}-wal", tmp_db.path.display()))?,
+    )
 }
 
 /// Number of frames in the WAL file of `tmp_db`.
@@ -777,20 +761,17 @@ fn wal_frame_count(tmp_db: &TempDatabase, page_size: u64) -> anyhow::Result<u64>
     Ok(wal_len.saturating_sub(WAL_HEADER_SIZE as u64) / (page_size + WAL_FRAME_HEADER_SIZE as u64))
 }
 
-/// Writes the database file and the WAL of `db_path` from a crash image of
-/// `UnreliableIo` into a new directory, and opens them with SQLite, which
-/// recovers the WAL.
-fn open_image_with_sqlite(
-    files: &std::collections::HashMap<String, Vec<u8>>,
-    db_path: &str,
+/// Writes `db` and its WAL `wal` into a new directory and opens them with
+/// SQLite, which recovers the WAL from disk: it accepts a transaction only if
+/// the checksum chain of its frames is valid.
+fn open_with_sqlite(
+    db: &[u8],
+    wal: &[u8],
 ) -> anyhow::Result<(tempfile::TempDir, rusqlite::Connection)> {
     let dir = tempfile::TempDir::new()?;
-    let copy_path = dir.path().join("copy.db");
-    std::fs::write(&copy_path, &files[db_path])?;
-    std::fs::write(
-        dir.path().join("copy.db-wal"),
-        &files[&format!("{db_path}-wal")],
-    )?;
-    let conn = rusqlite::Connection::open(&copy_path)?;
+    let db_path = dir.path().join("copy.db");
+    std::fs::write(&db_path, db)?;
+    std::fs::write(dir.path().join("copy.db-wal"), wal)?;
+    let conn = rusqlite::Connection::open(&db_path)?;
     Ok((dir, conn))
 }
