@@ -878,7 +878,7 @@ use crate::mvcc::cursor::MvccLazyCursor;
 use crate::mvcc::database::{MvStore, Row, RowID};
 use crate::schema::IndexColumn;
 use crate::security::roles::SessionRole;
-use crate::types::Text;
+use crate::types::{SeekOp, Text};
 use crate::Database;
 use crate::MemoryIO;
 use crate::Value;
@@ -909,6 +909,97 @@ fn setup_lazy_db(initial_keys: &[i64]) -> (MvccTestDb, u64, MVTableId, i64) {
         .begin_tx(db.conn.pager.load().clone())
         .unwrap();
     (db, tx_id, table_id, btree_root_page)
+}
+
+/// A seek of one row leaves no iterator on the row. The steps after it find the rows on both
+/// sides, skip a hidden row, and see a row that the transaction writes after the seek.
+#[test]
+fn index_cursor_steps_from_the_row_that_it_sought() {
+    use crate::ast::SortOrder;
+    use crate::translate::collate::CollationSeq;
+
+    for sort_order in [SortOrder::Asc, SortOrder::Desc] {
+        let db = MvccTestDb::new();
+        let index_id = new_uncheckpointed_table_id(&db);
+        let pager = || db.conn.pager.load().clone();
+        let key_info = [sort_order, SortOrder::Asc].map(|sort_order| crate::types::KeyInfo {
+            sort_order,
+            collation: CollationSeq::BINARY,
+            nulls_order: None,
+        });
+        let index_info = Arc::new(IndexInfo::new(key_info, true, 2, true).unwrap());
+        // The row with rowid `10 * v` has the value `v`.
+        let row = |v: i64| {
+            let values = [Value::from_i64(v), Value::from_i64(10 * v)];
+            let record = ImmutableRecord::from_values(&values, 2).unwrap();
+            let key =
+                SortableIndexKey::new_from_payload_in(&record, index_info.clone(), TursoAllocator)
+                    .unwrap();
+            Row::new_index_row(RowID::new(index_id, RowKey::Record(Arc::new(key))))
+        };
+        let insert = |tx_id, v| {
+            db.mvcc_store
+                .insert_to_table_or_index(tx_id, row(v), Some(index_id))
+                .unwrap()
+        };
+
+        let tx_id = db.mvcc_store.begin_tx(pager()).unwrap();
+        for v in [1, 2, 3, 4, 6] {
+            insert(tx_id, v);
+        }
+        commit_tx(db.mvcc_store.clone(), &db.conn, tx_id).unwrap();
+        let tx_id = db.mvcc_store.begin_tx(pager()).unwrap();
+        assert!(db
+            .mvcc_store
+            .delete_from_table_or_index(tx_id, row(4).id, Some(index_id), None)
+            .unwrap());
+
+        let mut cursor = MvccLazyCursor::new(
+            db.mvcc_store.clone(),
+            &db.conn,
+            tx_id,
+            i64::from(index_id),
+            MvccCursorType::Index(index_info.clone()),
+            Box::new(BTreeCursor::new(pager(), -i64::from(index_id), 2)),
+        )
+        .unwrap();
+        fn done<T>(result: crate::types::IOResultOr<T>) -> T {
+            match result.unwrap() {
+                IOResult::Done(value) => value,
+                IOResult::IO(_) => panic!("the cursor reads only the MvStore"),
+            }
+        }
+        let seek = |cursor: &mut MvccLazyCursor<_, _>, v: i64| {
+            let registers = [crate::vdbe::Register::Value(Value::from_i64(v))];
+            let found = done(cursor.seek_unpacked(&registers, SeekOp::GE { eq_only: true }));
+            (found == SeekResult::Found, done(cursor.rowid()))
+        };
+
+        assert_eq!(seek(&mut cursor, 5), (false, None));
+        assert_eq!(seek(&mut cursor, 4), (false, None));
+        for step_to_larger in [true, false] {
+            assert_eq!(seek(&mut cursor, 3), (true, Some(30)));
+            if step_to_larger == (sort_order == SortOrder::Asc) {
+                done(cursor.next());
+            } else {
+                done(cursor.prev());
+            }
+            let expected = if step_to_larger { 60 } else { 20 };
+            assert_eq!(done(cursor.rowid()), Some(expected), "{sort_order:?}");
+        }
+
+        assert_eq!(seek(&mut cursor, 3), (true, Some(30)));
+        insert(tx_id, 5);
+        if sort_order == SortOrder::Asc {
+            done(cursor.next());
+        } else {
+            done(cursor.prev());
+        }
+        assert_eq!(done(cursor.rowid()), Some(50), "{sort_order:?}");
+
+        db.mvcc_store
+            .rollback_tx(tx_id, pager(), db.conn.as_ref(), 0);
+    }
 }
 
 #[test]

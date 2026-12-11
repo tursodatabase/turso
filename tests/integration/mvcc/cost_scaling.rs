@@ -2893,6 +2893,31 @@ fn test_unique_index_probes_in_key_order_do_not_seek_again() {
     );
 }
 
+/// The seek of IdxDelete on the row of the loop keeps the bound of the loop, so the loop does
+/// not walk the hidden rows past its key.
+#[test]
+fn test_delete_by_indexed_key_does_not_walk_hidden_rows_past_the_key() {
+    let [small, large] = [N, 4 * N].map(|n| {
+        let db = MvccTestDbNoConn::new_with_random_db();
+        let conn = db.connect();
+        run(&conn, "CREATE TABLE t(id INTEGER PRIMARY KEY, k)");
+        run(&conn, "CREATE INDEX t_k ON t(k)");
+        run(&conn, "INSERT INTO t(k) VALUES (5)");
+        let other = db.connect();
+        run(&other, "BEGIN CONCURRENT");
+        run(
+            &other,
+            &format!("INSERT INTO t(k) SELECT 6 FROM generate_series(1, {n})"),
+        );
+        let (_, work) = run_measured(&conn, "DELETE FROM t WHERE k = 5", &[]);
+        work.mvcc_entries_examined
+    });
+    assert!(
+        Class::Constant.allows(small, large),
+        "the examined entries grow with the hidden rows: {small} -> {large}"
+    );
+}
+
 /// When every row of a table is hidden, the first rowid allocation in a process reads the
 /// last row (there is none) and then steps forward. The step must not walk all the hidden
 /// rows again from the other end.

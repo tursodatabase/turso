@@ -6,8 +6,8 @@ use turso_macros::spec;
 
 use crate::mvcc::clock::LogicalClock;
 use crate::mvcc::database::{
-    create_seek_range, ChainView, IndexKeyProbe, MVTableId, MvStore, MvccReadSnapshot, Row, RowID,
-    RowKey, RowVersions, SortableIndexKey, TxSharedState,
+    create_seek_range, ChainView, IndexKeyProbe, IndexPrefixProbe, MVTableId, MvStore,
+    MvccReadSnapshot, Row, RowID, RowKey, RowVersions, SortableIndexKey, TxSharedState,
 };
 #[cfg(any(test, injected_yields))]
 use crate::mvcc::yield_hooks::{ProvidesYieldContext, YieldContext, YieldPointMarker};
@@ -17,8 +17,7 @@ use crate::sync::atomic::Ordering as AtomicOrdering;
 use crate::sync::Arc;
 use crate::translate::plan::IterationDirection;
 use crate::types::{
-    compare_immutable, IOCompletions, IOResult, ImmutableRecord, IndexInfo, InlineValues, SeekKey,
-    SeekOp, SeekResult, Value, ValueRef,
+    IOCompletions, IOResult, ImmutableRecord, IndexInfo, SeekKey, SeekOp, SeekResult, Value,
 };
 use crate::vdbe::metrics::{cursor_work, new_cursor_work_handle, CursorWorkHandle, CursorWorkRef};
 use crate::vdbe::Register;
@@ -142,28 +141,10 @@ fn current_pos_is_only_row_of_seek_key(
             *current == *target
         }
         (RowKey::Record(current), SeekKey::IndexKey(target), MvccCursorType::Index(index_info)) => {
-            // This is the check of `seek_key_names_one_row`. The seek key is decoded once
-            // for both checks, because each seek with an equality operator comes here.
-            let mut target_values = InlineValues::new();
-            target.get_values_inline(&mut target_values)?;
-            index_key_matches_at_most_one_row(
-                target_values.len(),
-                || {
-                    Ok(target_values
-                        .iter()
-                        .any(|value| matches!(value, ValueRef::Null)))
-                },
-                index_info,
-            )? && {
-                let mut current_values = InlineValues::new();
-                current.key.get_values_inline(&mut current_values)?;
-                compare_immutable(
-                    target_values.iter(),
-                    current_values.iter(),
-                    &index_info.key_info[..target.column_count()],
-                )
-                .is_eq()
-            }
+            seek_key_names_one_row(seek_key, mv_cursor_type)?
+                && IndexPrefixProbe::new(target, index_info, target.column_count())?
+                    .cmp(current)
+                    .is_eq()
         }
         _ => false,
     })
@@ -174,35 +155,21 @@ fn seek_key_names_one_row(seek_key: &SeekKey<'_>, mv_cursor_type: &MvccCursorTyp
     Ok(match (seek_key, mv_cursor_type) {
         (SeekKey::TableRowId(_), MvccCursorType::Table) => true,
         (SeekKey::IndexKey(key), MvccCursorType::Index(index_info)) => {
-            // The record header gives the number of values and the NULL values, so the
-            // values are not decoded.
-            index_key_matches_at_most_one_row(
-                key.column_count(),
-                || key.contains_null(),
-                index_info,
-            )?
+            let column_count = key.column_count();
+            let indexed_columns = index_info.num_cols - usize::from(index_info.has_rowid);
+            // num_cols counts the rowid when the index stores one. So a key this long
+            // ends with the rowid, and two rows never share a rowid. An index without
+            // a rowid (an index method's backing B-tree) stores each whole key once.
+            column_count == index_info.num_cols
+                // In a UNIQUE index, the indexed columns alone also name one row, unless a
+                // value is NULL: a UNIQUE index can hold any number of rows with NULL there.
+                || (index_info.is_unique
+                    && column_count == indexed_columns
+                    // The record header gives the NULL values, so the values are not decoded.
+                    && !key.contains_null()?)
         }
         _ => false,
     })
-}
-
-/// Whether at most one row can match an equality seek key with `column_count`
-/// values. `contains_null` tells whether a value of the key is NULL.
-fn index_key_matches_at_most_one_row(
-    column_count: usize,
-    contains_null: impl FnOnce() -> Result<bool>,
-    index_info: &IndexInfo,
-) -> Result<bool> {
-    // num_cols counts the rowid when the index stores one. So a key this long
-    // ends with the rowid, and two rows never share a rowid. An index without
-    // a rowid (an index method's backing B-tree) stores each whole key once.
-    if column_count == index_info.num_cols {
-        return Ok(true);
-    }
-    // In a UNIQUE index, the indexed columns alone also name one row, unless a
-    // value is NULL: a UNIQUE index can hold any number of rows with NULL there.
-    let indexed_columns = index_info.num_cols - usize::from(index_info.has_rowid);
-    Ok(index_info.is_unique && column_count == indexed_columns && !contains_null()?)
 }
 
 #[cfg(any(test, injected_yields))]
@@ -1820,6 +1787,79 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> MvccLazyCursor<Clock
         })
     }
 
+    /// Does all of an equality seek of an index key that names one row, when the cursor reads
+    /// only the MvStore. Else None. A seek of this kind waits on no IO and lands on one entry,
+    /// so it needs no copy of the key and no iterator.
+    fn seek_one_row_in_mvcc_index(
+        &mut self,
+        seek_key: &SeekKey<'_>,
+        op: SeekOp,
+    ) -> Result<Option<SeekResult>> {
+        let (SeekKey::IndexKey(record), MvccCursorType::Index(index_info)) =
+            (seek_key, &self.mv_cursor_type)
+        else {
+            return Ok(None);
+        };
+        let index_info = index_info.clone();
+        if op != (SeekOp::GE { eq_only: true })
+            || self.is_btree_allocated()
+            || !seek_key_names_one_row(seek_key, &self.mv_cursor_type)?
+        {
+            return Ok(None);
+        }
+        let probe = IndexPrefixProbe::new(record, &index_info, record.column_count())?;
+
+        self.reset_dual_peek();
+        self.invalidate_record();
+        self.set_null_flag(false);
+        self.note_mvcc_head_positioned();
+        let found = {
+            let work = cursor_work(&self.work);
+            work.mvcc_seek();
+            let index_rows = self.db.get_or_create_index_rows(self.table_id)?;
+            let bound = Bound::Included(&probe);
+            let mut found = None;
+            for entry in index_rows
+                .value()
+                .range::<IndexPrefixProbe<'_>, _>((bound, bound))
+            {
+                work.mvcc_entry_examined();
+                work.visibility_check();
+                let versions = entry.value();
+                if self
+                    .db
+                    .find_visible_version(self.snapshot, &versions.read())?
+                    .is_some()
+                {
+                    found = Some((RowKey::Record(entry.key().clone()), versions.clone()));
+                    break;
+                }
+            }
+            found
+        };
+        self.dual_peek.btree_peek = CursorPeek::Exhausted;
+        let dir = IterationDirection::Forwards;
+        Ok(Some(match found {
+            Some((key, versions)) => {
+                self.eq_bound = Some(EqBound {
+                    key: key.clone(),
+                    one_row: true,
+                    kept: false,
+                });
+                // No iterator is on the row, so a step positions the MvStore past it.
+                self.dual_peek.mvcc_peek = CursorPeek::SeekPast(key.clone());
+                self.land(key, false, Some(versions), dir);
+                SeekResult::Found
+            }
+            None => {
+                self.dual_peek.mvcc_peek = CursorPeek::Exhausted;
+                self.current_pos = CursorPosition::End;
+                self.heads_dir = Some(dir);
+                SeekResult::NotFound
+            }
+        }))
+    }
+
     /// Lands an equality seek on the B-tree head without a seek of either source, when the
     /// last walk ended at the bound of the last equality seek and the B-tree head that it
     /// left is the one row of `seek_key`. A loop that probes a UNIQUE index in key order
@@ -2046,6 +2086,12 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
 
         if self.state.is_none() && op.eq_only() && self.seek_parked_btree_head(&seek_key, op)? {
             return Ok(IOResult::Done(SeekResult::Found));
+        }
+
+        if self.state.is_none() {
+            if let Some(result) = self.seek_one_row_in_mvcc_index(&seek_key, op)? {
+                return Ok(IOResult::Done(result));
+            }
         }
 
         loop {
