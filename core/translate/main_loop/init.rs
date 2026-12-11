@@ -204,13 +204,16 @@ impl InitLoop {
                                 db: table.namespace.database_id,
                             });
                         }
-                        // Open for writing the other indexes that the DELETE writes.
+
+                        // Open for writing the other indexes that the DELETE
+                        // writes.
                         let indices = indexes_written_by_delete(
                             program,
                             &t_ctx.resolver,
                             table.namespace,
                             table.table.name(),
                         );
+
                         for index in &indices {
                             if table
                                 .op

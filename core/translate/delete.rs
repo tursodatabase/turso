@@ -331,6 +331,7 @@ fn dropped_table_indexes(
                     .as_ref()
                     .is_some_and(ResolvedFkRef::is_self_referencing)
             });
+
         Ok(if read_as_parent || read_as_child {
             DroppedTableIndexes::MayBeRead
         } else {

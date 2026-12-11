@@ -773,7 +773,8 @@ fn emit_delete_row_common(
             conflict_action,
         });
     } else {
-        // Delete from the indexes that the DELETE writes, before the main table.
+        // Delete from the indexes that the DELETE writes, before the main
+        // table.
         let delete_namespace = unsafe { (*table_reference).namespace };
         let all_indices =
             indexes_written_by_delete(program, &t_ctx.resolver, delete_namespace, &table_name);
@@ -1142,6 +1143,7 @@ pub fn indexes_written_by_delete(
     if program.flags.skips_indexes_of_dropped_table() {
         return Vec::new();
     }
+
     let skips_index_methods = program.flags.deletes_rows_of_dropped_table();
     resolver.with_schema(namespace.database_id, |s| {
         s.get_indices(namespace.id, table_name)

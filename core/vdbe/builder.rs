@@ -557,6 +557,7 @@ impl ProgramBuilderFlags {
     pub(crate) const fn skips_indexes_of_dropped_table(self) -> bool {
         self.get(Self::SKIPS_INDEXES_OF_DROPPED_TABLE)
     }
+
     #[inline]
     const fn set_skips_indexes_of_dropped_table(&mut self, v: bool) {
         self.set(Self::SKIPS_INDEXES_OF_DROPPED_TABLE, v)

@@ -813,6 +813,7 @@ fn drop_table_with_foreign_keys_writes_parent_indexes_only_when_read(
 ) -> anyhow::Result<()> {
     let conn = tmp_db.connect_limbo();
     conn.execute("PRAGMA foreign_keys = ON")?;
+
     for (parent, action) in [
         ("parent_no_action", "NO ACTION"),
         ("parent_cascade", "CASCADE"),
@@ -876,6 +877,7 @@ fn drop_table_with_foreign_keys_writes_parent_indexes_only_when_read(
     ))
     .named("root pages that DROP TABLE parent_cascade writes")
     .contains_all_of(index_root_pages(&conn, "parent_cascade"));
+
     Ok(())
 }
 
@@ -927,6 +929,7 @@ fn root_page(conn: &Arc<turso_core::Connection>, name: &str) -> i64 {
     let rows: Vec<(i64,)> = conn.exec_rows(&format!(
         "SELECT rootpage FROM sqlite_schema WHERE name = '{name}'"
     ));
+
     match rows[..] {
         [(root,)] => root,
         _ => panic!("expected one schema row named {name}, got {rows:?}"),
@@ -937,6 +940,7 @@ fn index_root_pages(conn: &Arc<turso_core::Connection>, table: &str) -> Vec<i64>
     let rows: Vec<(i64,)> = conn.exec_rows(&format!(
         "SELECT rootpage FROM sqlite_schema WHERE type = 'index' AND tbl_name = '{table}'"
     ));
+
     rows.into_iter().map(|(root,)| root).collect()
 }
 
