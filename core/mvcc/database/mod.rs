@@ -8092,12 +8092,12 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
 
     /// Generates next unique transaction id
     pub fn get_tx_id(&self) -> u64 {
-        self.tx_ids.fetch_add(1, Ordering::SeqCst)
+        self.tx_ids.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Generates next unique version ID for RowVersion tracking.
     pub fn get_version_id(&self) -> u64 {
-        self.version_id_counter.fetch_add(1, Ordering::SeqCst)
+        self.version_id_counter.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Generate a commit timestamp and call `f` with it while the clock
