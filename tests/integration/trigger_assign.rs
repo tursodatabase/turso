@@ -352,6 +352,49 @@ fn generated_column_reads_set_column() {
     assert_eq!(rows(&conn, "SELECT a, b, g, s FROM t"), ["1|21|42|22"]);
 }
 
+/// An assignment makes the statement that fires the trigger need a statement
+/// journal only when its value can abort, as a SELECT does. Each command of
+/// the body counts, not only the last one. `t` has no constraints, so the
+/// trigger decides.
+#[test]
+fn assignment_decides_statement_journal() {
+    for (body, can_abort) in [
+        ("SELECT test_assign('b', NEW.a * 10);", false),
+        ("SELECT test_assign('b', abs(NEW.a));", true),
+        (
+            "SELECT test_assign('b', 1); INSERT INTO log VALUES (NEW.a);",
+            false,
+        ),
+        (
+            "SELECT test_assign('b', 1); INSERT INTO strict_log VALUES (NEW.a);",
+            true,
+        ),
+        (
+            "INSERT INTO strict_log VALUES (NEW.a); SELECT test_assign('b', 1);",
+            true,
+        ),
+        (
+            "SELECT test_assign('b', abs(NEW.a)); INSERT INTO log VALUES (NEW.a);",
+            true,
+        ),
+    ] {
+        let db = open(false);
+        let conn = db.connect_limbo();
+        conn.execute(format!(
+            "CREATE TABLE t(a, b);
+             CREATE TABLE log(x);
+             CREATE TABLE strict_log(x NOT NULL);
+             CREATE TRIGGER tr BEFORE INSERT ON t BEGIN {body} END;"
+        ))
+        .unwrap();
+        assert_eq!(
+            crate::stmt_journal::needs_stmt_journal(&conn, "INSERT INTO t VALUES (1, 2), (3, 4)"),
+            can_abort,
+            "{body}"
+        );
+    }
+}
+
 /// The constraints of the table and the type of the column apply to the
 /// value that the trigger sets, as to a value that the statement gives.
 #[test]
