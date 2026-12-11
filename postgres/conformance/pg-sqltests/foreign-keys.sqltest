@@ -1077,6 +1077,21 @@ expect {
     0
 }
 
+# PostgreSQL runs no foreign key action in TRUNCATE and DROP TABLE, so a key
+# of the table on itself does not stop them, even with RESTRICT.
+test fk-self-reference-restrict-truncate-and-drop {
+    CREATE TABLE t (id int PRIMARY KEY, parent int REFERENCES t(id) ON DELETE RESTRICT);
+    INSERT INTO t VALUES (1, 1), (2, 1);
+    TRUNCATE t;
+    INSERT INTO t VALUES (1, 1), (2, 1);
+    DROP TABLE t;
+    CREATE TABLE t (id int);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
 test fk-drop-table-same-name-in-other-schema-is-not-blocked {
     DROP SCHEMA IF EXISTS fk_other CASCADE;
     CREATE SCHEMA fk_other;

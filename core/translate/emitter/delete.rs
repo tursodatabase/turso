@@ -173,6 +173,7 @@ fn emit_row_loop_delete(
             table_cursor_id,
             resolver,
             returning_buffer.as_ref(),
+            plan.checks_fks,
         )?;
 
         // Continue loop
@@ -218,6 +219,7 @@ fn emit_row_loop_delete(
             &plan.result_columns,
             resolver,
             returning_buffer.as_ref(),
+            plan.checks_fks,
         )?;
 
         // Clean up and close the main execution loop
@@ -364,7 +366,7 @@ fn emit_clear_btree_delete(
     }
     turso_assert!(
         !plan.checks_fks,
-        "ClearBtree must not erase a child or parent table: with foreign keys on and no WHERE clause, record_delete_optimizer_safety requires a RowSet"
+        "ClearBtree must not erase a table whose DELETE checks foreign keys: record_delete_optimizer_safety requires a RowSet when checks_fks is set"
     );
 
     for index in &plan.indexes {
@@ -573,6 +575,7 @@ fn emit_delete_insns<'a>(
     result_columns: &'a [ResultSetColumn],
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
+    checks_fks: bool,
 ) -> Result<()> {
     // we can either use this obviously safe raw pointer or we can clone it
     let table_reference: *const JoinedTable = table_references.joined_tables().first().unwrap();
@@ -704,6 +707,7 @@ fn emit_delete_insns<'a>(
         iteration_index,
         Some(cursor_id), // Use the cursor_id from the operation for virtual tables
         returning_buffer,
+        checks_fks,
     )?;
 
     // Delete from the iteration index after deleting from the main table,
@@ -726,6 +730,7 @@ fn emit_delete_insns<'a>(
 /// - `columns_start_reg`: Start register containing column values (already read)
 /// - `skip_iteration_index`: If Some(index), skip deleting from this index (used when iterating over an index)
 /// - `virtual_table_cursor_id`: If Some, use this cursor for virtual table deletion
+/// - `checks_fks`: [crate::translate::plan::DeletePlan::checks_fks] of the DELETE
 #[expect(clippy::too_many_arguments)]
 fn emit_delete_row_common(
     connection: &Arc<Connection>,
@@ -741,6 +746,7 @@ fn emit_delete_row_common(
     skip_iteration_index: Option<&Arc<crate::schema::Index>>,
     virtual_table_cursor_id: Option<usize>,
     returning_buffer: Option<&ReturningBufferCtx>,
+    checks_fks: bool,
 ) -> Result<()> {
     let internal_id = unsafe { (*table_reference).internal_id };
     let table_name = unsafe { &*table_reference }.table.legacy_name();
@@ -748,19 +754,18 @@ fn emit_delete_row_common(
     // Phase 1: Before Delete - cancel the violations of the row's own child
     // keys, build parent key registers and handle NoAction/Restrict.
     // CASCADE/SetNull/SetDefault actions are prepared but deferred until after Delete.
-    let prepared_fk_actions =
-        if connection.foreign_keys_enabled() && unsafe { &*table_reference }.btree().is_some() {
-            ForeignKeyActions::prepare_fk_delete_actions(
-                program,
-                &mut t_ctx.resolver,
-                &table_name,
-                main_table_cursor_id,
-                rowid_reg,
-                unsafe { (*table_reference).namespace },
-            )?
-        } else {
-            ForeignKeyActions::default()
-        };
+    let prepared_fk_actions = if checks_fks {
+        ForeignKeyActions::prepare_fk_delete_actions(
+            program,
+            &mut t_ctx.resolver,
+            &table_name,
+            main_table_cursor_id,
+            rowid_reg,
+            unsafe { (*table_reference).namespace },
+        )?
+    } else {
+        ForeignKeyActions::default()
+    };
 
     if unsafe { &*table_reference }.virtual_table().is_some() {
         let conflict_action = 0u16;
@@ -946,6 +951,7 @@ fn emit_delete_insns_when_triggers_present(
     main_table_cursor_id: usize,
     resolver: &Resolver,
     returning_buffer: Option<&ReturningBufferCtx>,
+    checks_fks: bool,
 ) -> Result<()> {
     // Seek to the rowid and delete it
     let skip_not_found_label = program.allocate_label();
@@ -1058,6 +1064,7 @@ fn emit_delete_insns_when_triggers_present(
         None, // Don't skip any indexes when deleting from RowSet
         None, // Use main_table_cursor_id for virtual tables
         returning_buffer,
+        checks_fks,
     )?;
 
     // Fire AFTER DELETE triggers

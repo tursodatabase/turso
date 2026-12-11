@@ -606,6 +606,21 @@ pub trait Dialect: Send + Sync + 'static {
     /// row still references the old key at its turn.
     fn checks_restrict_before_actions(&self) -> bool;
 
+    /// Whether `DROP TABLE` and `TRUNCATE` run the foreign key actions on the
+    /// rows that they remove, as a `DELETE` does: `CASCADE`, `SET NULL` and
+    /// `SET DEFAULT` change the child rows, and `RESTRICT` and `NO ACTION`
+    /// fail when a child row references a removed row.
+    ///
+    /// SQLite runs them: when foreign keys are on and a key references the
+    /// table, or the table has a deferred key, `DROP TABLE` first deletes
+    /// every row of the table (`sqlite3FkDropTable`). PostgreSQL runs none.
+    /// A dialect can return false only if it has no deferred keys and
+    /// [DialectChecks::check_table_removal] refuses the statement when a key
+    /// of a table that the statement does not remove references the table.
+    /// Then the statement removes every row that references a removed row,
+    /// and no deferred violation of a removed row stays counted.
+    fn table_removal_runs_foreign_key_actions(&self) -> bool;
+
     /// Whether `INSERT ... ON CONFLICT DO UPDATE` fails when the conflicting
     /// row was already inserted or updated by the same statement.
     ///

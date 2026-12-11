@@ -1162,10 +1162,12 @@ impl DeferredExecution {
 
     /// Runs one statement of a DROP or TRUNCATE that removes `relations`
     /// together. As in PostgreSQL, a foreign key between two of them does not
-    /// stop the removal, even in a cycle, so the statement runs without
-    /// foreign key enforcement. `check_table_removal` refuses foreign keys
-    /// from tables outside `relations`, and the savepoint around the
-    /// statements undoes the ones that ran before a refusal.
+    /// stop the removal, even in a cycle: `check_table_removal` ignores the
+    /// foreign keys among `relations`, and DROP TABLE and TRUNCATE run no
+    /// foreign key actions (`table_removal_runs_foreign_key_actions`).
+    /// `check_table_removal` still refuses a foreign key of a table outside
+    /// `relations`, and the savepoint around the statements undoes the ones
+    /// that ran before a refusal.
     fn run_removing_together(
         &mut self,
         inner: &mut Statement,
@@ -1174,14 +1176,7 @@ impl DeferredExecution {
         let conn = Arc::clone(&self.pg_conn.conn);
         let state = session_state(&conn)?;
         state.set_removed_together(Some(relations));
-        let foreign_keys_enabled = conn.foreign_keys_enabled();
-        if foreign_keys_enabled {
-            conn.set_foreign_keys_enabled(false);
-        }
         let result = self.run_phase_inner(inner);
-        if foreign_keys_enabled {
-            conn.set_foreign_keys_enabled(true);
-        }
         state.set_removed_together(None);
         result
     }

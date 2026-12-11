@@ -612,6 +612,10 @@ impl Dialect for PostgresDialect {
         true
     }
 
+    fn table_removal_runs_foreign_key_actions(&self) -> bool {
+        false
+    }
+
     fn ident_rules(&self) -> &'static dyn turso_core::schema::ident::IdentRules {
         crate::identifiers::PostgresIdentRules::get()
     }

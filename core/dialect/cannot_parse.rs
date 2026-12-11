@@ -307,6 +307,10 @@ impl Dialect for DialectThatCannotParse {
         false
     }
 
+    fn table_removal_runs_foreign_key_actions(&self) -> bool {
+        true
+    }
+
     fn upsert_rejects_row_written_by_same_statement(&self) -> bool {
         false
     }
