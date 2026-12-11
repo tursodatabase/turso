@@ -790,3 +790,71 @@ test operator-leaves-now-to-the-engine {
 expect {
     t
 }
+
+test percentile-disc-timestamptz {
+    CREATE TABLE t (id int, ts timestamptz);
+    INSERT INTO t VALUES (1, '2026-01-01 10:00+02'), (2, '2026-01-01 09:00Z'), (3, NULL), (4, '2026-01-02Z');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY ts) FROM t;
+}
+expect {
+    2026-01-01 09:00:00+00
+}
+
+test percentile-disc-of-timestamps {
+    CREATE TABLE t (g int, ts timestamp, tz timestamptz, d date, i interval);
+    INSERT INTO t VALUES (1, '2026-01-01 10:00', '2026-01-01 10:00+02', '2026-01-01', '1 day'),
+      (1, '2026-01-01 09:00', '2026-01-01 09:00+00', '2026-01-03', '2 days'),
+      (1, NULL, NULL, NULL, NULL),
+      (2, '2026-01-02', '2026-01-02+00', '2026-01-02', '3 days'),
+      (2, '2026-01-05', '2026-01-05+00', '2026-01-05', '25:00:00');
+    SELECT g, percentile_disc(0.5) WITHIN GROUP (ORDER BY ts), percentile_disc(0.5) WITHIN GROUP (ORDER BY tz), percentile_disc(0.5) WITHIN GROUP (ORDER BY d), percentile_disc(0.5) WITHIN GROUP (ORDER BY i) FROM t GROUP BY g ORDER BY g;
+}
+expect {
+    1|2026-01-01 09:00:00|2026-01-01 08:00:00+00|2026-01-01|1 day
+    2|2026-01-02 00:00:00|2026-01-02 00:00:00+00|2026-01-02|25:00:00
+}
+
+test percentile-disc-extremes {
+    CREATE TABLE t (tz timestamptz);
+    INSERT INTO t VALUES ('2026-01-03+00'), ('2026-01-01+00'), ('2026-01-02+00');
+    SELECT percentile_disc(0) WITHIN GROUP (ORDER BY tz), percentile_disc(1) WITHIN GROUP (ORDER BY tz), percentile_disc(0.34) WITHIN GROUP (ORDER BY tz) FROM t;
+}
+expect {
+    2026-01-01 00:00:00+00|2026-01-03 00:00:00+00|2026-01-02 00:00:00+00
+}
+
+test percentile-disc-of-no-rows {
+    CREATE TABLE t (tz timestamptz);
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY tz) IS NULL FROM t;
+}
+expect {
+    t
+}
+
+test percentile-disc-result-is-a-timestamptz {
+    CREATE TABLE t (tz timestamptz);
+    INSERT INTO t VALUES ('2026-01-03+00'), ('2026-01-01+00');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY tz) + interval '1 day' FROM t;
+}
+expect {
+    2026-01-02 00:00:00+00
+}
+
+test mode-of-timestamptz {
+    CREATE TABLE t (tz timestamptz, d date);
+    INSERT INTO t VALUES ('2026-01-03+00', '2026-01-03'), ('2026-01-01+00', '2026-01-01'), ('2026-01-03+00', '2026-01-03');
+    SELECT mode() WITHIN GROUP (ORDER BY tz), mode() WITHIN GROUP (ORDER BY d) FROM t;
+}
+expect {
+    2026-01-03 00:00:00+00|2026-01-03
+}
+
+test percentile-disc-of-a-domain-over-timestamptz {
+    CREATE DOMAIN stamp AS timestamptz;
+    CREATE TABLE t (d stamp);
+    INSERT INTO t VALUES ('2026-01-03+00'), ('2026-01-01+00'), ('2026-01-02+00');
+    SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY d), percentile_disc(0.5) WITHIN GROUP (ORDER BY d) + interval '1 day', mode() WITHIN GROUP (ORDER BY d) FROM t;
+}
+expect {
+    2026-01-02 00:00:00+00|2026-01-03 00:00:00+00|2026-01-01 00:00:00+00
+}
