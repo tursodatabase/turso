@@ -2899,6 +2899,68 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             entry_versions.clear();
             let row_versions = row_versions.read();
 
+            let log_id = canonical_log_id(id);
+
+            // Returns true if the log must hold `row_version`. Both the path for
+            // one inserted version and the general path below call it, so that
+            // they leave out the same versions.
+            let is_logged = |row_version: &RowVersion, has_tombstone_for_btree_row: bool| -> bool {
+                let our_begin = is_our_begin(row_version);
+                let our_end = is_our_end(row_version);
+                if !our_begin && !our_end {
+                    // row_version belongs to another tx
+                    return false;
+                }
+                if btree_ids_created_and_dropped_in_tx.contains(&id.table_id) {
+                    // This table or index has no sqlite_schema row before the
+                    // transaction and no sqlite_schema row after it. It was created
+                    // and dropped inside this commit, so its table/index entries do
+                    // not change durable state.
+                    return false;
+                }
+                if btree_ids_removed_from_schema_by_tx.contains(&id.table_id)
+                    && our_begin
+                    && !our_end
+                {
+                    // This transaction created or rewrote an entry for a table or
+                    // index that is gone from sqlite_schema by COMMIT. Example:
+                    // UPDATE writes a new entry into idx_old, then DROP INDEX
+                    // idx_old runs before COMMIT. Keep deletes for entries that
+                    // existed before the transaction, but do not log new entries
+                    // that cannot exist after the transaction.
+                    return false;
+                }
+                if our_begin && our_end {
+                    // A begun+ended version is purely in-memory unless it
+                    // shadows a B-tree row (insert_btree_resident_to_table_or_index
+                    // then delete). For btree_resident=true we still need to log
+                    // the delete of the durable row, UNLESS a sibling tombstone
+                    // in this same entry already covers it.
+                    if !row_version.btree_resident || has_tombstone_for_btree_row {
+                        return false;
+                    }
+                }
+                true
+            };
+
+            // The log does not hold the begin of a version, so a row whose only
+            // version this transaction inserted is logged as it is. A tombstone
+            // is a version that this transaction did not begin, so the entry
+            // has none.
+            if let [row_version] = row_versions.as_slice() {
+                if is_our_begin(row_version)
+                    && row_version.end().is_none()
+                    && is_logged(row_version, false)
+                {
+                    return mvcc_store.storage.serialize_row_version(
+                        log_record,
+                        &log_id,
+                        row_version,
+                        None,
+                    );
+                }
+            }
+
             // A tombstone over a row that was already in the B-tree before this
             // tx (begin=None, end=tx_id, btree_resident=true) is the canonical
             // log record for deleting that durable row. If the same entry also
@@ -2912,41 +2974,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
 
             // Helper that returns Some(row_version) if our tx contributed to it and if we must therefore log it.
             let our_committed_image = |row_version: &RowVersion| -> Option<RowVersion> {
+                if !is_logged(row_version, has_tombstone_for_btree_row) {
+                    return None;
+                }
                 let our_begin = is_our_begin(row_version);
                 let our_end = is_our_end(row_version);
-                if !our_begin && !our_end {
-                    // row_version belongs to another tx
-                    return None;
-                }
-                if btree_ids_created_and_dropped_in_tx.contains(&id.table_id) {
-                    // This table or index has no sqlite_schema row before the
-                    // transaction and no sqlite_schema row after it. It was created
-                    // and dropped inside this commit, so its table/index entries do
-                    // not change durable state.
-                    return None;
-                }
-                if btree_ids_removed_from_schema_by_tx.contains(&id.table_id)
-                    && our_begin
-                    && !our_end
-                {
-                    // This transaction created or rewrote an entry for a table or
-                    // index that is gone from sqlite_schema by COMMIT. Example:
-                    // UPDATE writes a new entry into idx_old, then DROP INDEX
-                    // idx_old runs before COMMIT. Keep deletes for entries that
-                    // existed before the transaction, but do not log new entries
-                    // that cannot exist after the transaction.
-                    return None;
-                }
-                if our_begin && our_end {
-                    // A begun+ended version is purely in-memory unless it
-                    // shadows a B-tree row (insert_btree_resident_to_table_or_index
-                    // then delete). For btree_resident=true we still need to log
-                    // the delete of the durable row, UNLESS a sibling tombstone
-                    // in this same entry already covers it.
-                    if !row_version.btree_resident || has_tombstone_for_btree_row {
-                        return None;
-                    }
-                }
 
                 let mut committed = row_version.clone();
                 if our_begin {
@@ -3019,7 +3051,6 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 }
                 entry_versions.push(committed_version);
             }
-            let log_id = canonical_log_id(id);
             for committed_version in &entry_versions {
                 #[cfg(feature = "conn_raw_api")]
                 let portable_extension = portable_delete_op_extension_for_row_version(
