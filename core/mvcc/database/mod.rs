@@ -2338,16 +2338,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         }
     }
 
-    fn rebuild_log_record(
-        &mut self,
-        mvcc_store: &Arc<MvStore<Clock, A>>,
-        end_ts: u64,
-    ) -> Result<()> {
-        let tx = mvcc_store
-            .txs
-            .get(&self.tx_id)
+    /// Enters [`CommitState::BuildLogRecord`] with an empty log record.
+    fn start_log_record(&mut self, mvcc_store: &Arc<MvStore<Clock, A>>, end_ts: u64) -> Result<()> {
+        let tx = self
+            .committing_tx(mvcc_store)
             .ok_or_else(|| LimboError::NoSuchTransactionID(self.tx_id.to_string()))?;
-        let tx = tx.value();
         let pending_header = if tx.header_dirty.load(Ordering::Acquire) {
             Some(*tx.header.read())
         } else {
@@ -2375,7 +2370,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
             return Ok(TransitionResult::Continue);
         }
         if self.commit_coordinator.take_retry(ticket) {
-            self.rebuild_log_record(mvcc_store, end_ts)?;
+            self.start_log_record(mvcc_store, end_ts)?;
             return Ok(TransitionResult::Continue);
         }
         if !self.commit_coordinator.pager_commit_lock.write() {
@@ -2385,7 +2380,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
         }
         if self.commit_coordinator.take_retry(ticket) {
             self.commit_coordinator.unlock_pager_commit_lock();
-            self.rebuild_log_record(mvcc_store, end_ts)?;
+            self.start_log_record(mvcc_store, end_ts)?;
             return Ok(TransitionResult::Continue);
         }
         let tx = match mvcc_store.txs.get(&self.tx_id) {
@@ -3724,24 +3719,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> StateTransition for CommitStat
                     return Ok(TransitionResult::Done(()));
                 }
 
-                // All dependencies resolved. Initialize an empty log record
-                // (`buf` is grown incrementally during BuildLogRecord) and
-                // snapshot the dirty header for the tail of the payload.
-                // Live row versions stay on TxID references until CommitEnd
-                // so rollback of an abandoned commit can still match them.
-                let pending_header = if tx.header_dirty.load(Ordering::Acquire) {
-                    Some(*tx.header.read())
-                } else {
-                    None
-                };
-                self.state = CommitState::BuildLogRecord(BuildLogRecordCtx {
-                    end_ts,
-                    log_record: LogRecord::new(end_ts, mvcc_store.logical_log_allocator())?,
-                    cursor: 0,
-                    schema_process: true,
-                    pending_header,
-                    schema_entries: None,
-                });
+                // All dependencies resolved. Live row versions stay on TxID
+                // references until CommitEnd so rollback of an abandoned
+                // commit can still match them.
+                self.start_log_record(mvcc_store, end_ts)?;
                 return Ok(TransitionResult::Continue);
             }
             // Chunked: yields every MVCC_COMMIT_BATCH_SIZE rowids. Pulled out
