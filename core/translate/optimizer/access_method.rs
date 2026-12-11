@@ -588,9 +588,11 @@ impl AccessMethodSearch<'_, '_> {
     ///
     /// `alternative_is_ordered` says that the plain btree access this one would
     /// replace returns rows in the `ORDER BY` order, which `InSeek` does not.
+    #[expect(clippy::too_many_arguments)]
     pub(super) fn choose_best_in_seek_candidate(
         &self,
         rhs_constraints: &TableConstraints,
+        rhs_table_idx: usize,
         where_clause: &[WhereTerm],
         input_cardinality: f64,
         best_cost: Cost,
@@ -602,7 +604,6 @@ impl AccessMethodSearch<'_, '_> {
             rhs_table,
             lhs_mask,
             table_rows,
-            join_order,
             ..
         } = *self;
         let JoinPlanningContext {
@@ -611,7 +612,6 @@ impl AccessMethodSearch<'_, '_> {
             params,
             ..
         } = *planning_context;
-        let rhs_table_idx = join_order.last().unwrap().original_idx;
         let Table::BTree(btree) = &rhs_table.table else {
             return Err(LimboError::InternalError(
                 "consider_in_seek_access_method called on non-BTree table".into(),
@@ -800,11 +800,13 @@ impl AccessMethodSearch<'_, '_> {
 
     fn consider_in_seek_access_method(
         &self,
+        rhs_table_idx: usize,
         best_cost: Cost,
         alternative_is_ordered: bool,
     ) -> Result<Option<(AccessMethod, Cost, bool)>> {
         self.choose_best_in_seek_candidate(
             self.rhs_constraints,
+            rhs_table_idx,
             self.planning_context.where_clause,
             self.input_cardinality,
             best_cost,
@@ -1083,8 +1085,12 @@ impl AccessMethodSearch<'_, '_> {
         // Skip alternative access methods (in-seek, multi-index) when INDEXED BY or NOT INDEXED
         // is specified — the user explicitly requested a specific index or no index.
         if rhs_table.indexed.is_none() && rhs_table.btree().is_some_and(|b| b.has_rowid) {
-            if let Some((in_seek_method, sort_penalty, without_stats)) =
-                self.consider_in_seek_access_method(best_cost_with_filters, best_is_ordered)?
+            if let Some((in_seek_method, sort_penalty, without_stats)) = self
+                .consider_in_seek_access_method(
+                    rhs_table_idx,
+                    best_cost_with_filters,
+                    best_is_ordered,
+                )?
             {
                 let mut in_seek_method = in_seek_method;
                 if let AccessMethodParams::InSeek { index, .. } = &in_seek_method.params {

@@ -454,6 +454,7 @@ impl<'p> AccessMethodSearch<'_, 'p> {
         // not take an equality prefix because the branch seeks only the IN column.
         if let Some(chosen_in_seek) = self.choose_best_in_seek_candidate(
             table_constraints,
+            rhs_idx,
             branch_terms,
             1.0,
             in_seek_threshold,
