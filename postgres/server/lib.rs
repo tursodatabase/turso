@@ -862,9 +862,29 @@ fn execute_query(
 ) -> PgWireResult<Response> {
     let mut rows: Vec<PgWireResult<DataRow>> = Vec::new();
     let header_clone = header.clone();
-    let text_types: Vec<turso_pg::TextType> = (0..stmt.num_columns())
-        .map(|i| turso_pg::TextType::of_column(stmt, i))
-        .collect();
+    let prepared_text_types = result_text_types(stmt);
+
+    // A schema change committed after prepare re-prepares the statement on
+    // its first step. If its result columns changed, the rows no longer match
+    // the description, so fail with the error that PostgreSQL gives when the
+    // result columns of a prepared statement change, before sending any of
+    // them, also when the query returns no rows. A statement that returned no
+    // row has already run to its end, so it is not stopped. Stopping one that
+    // returned a row rolls back what it wrote, as for any error.
+    let has_row = step_statement(stmt).map_err(pg_error)?;
+    if !same_result_columns(stmt, &header, &prepared_text_types) {
+        if has_row {
+            stop_statement(stmt)?;
+        }
+        return Err(wire_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "cached plan must not change result type".to_string(),
+        ));
+    }
+
+    // Write the values as the statement now reads them: ALTER TYPE ... ADD
+    // VALUE gives an enum a new output function.
+    let text_types = result_text_types(stmt);
     let connection = stmt.connection().clone();
     let mut encode_failed = false;
 
@@ -891,22 +911,7 @@ fn execute_query(
         Ok(())
     };
 
-    // A schema change committed after prepare re-prepares the statement on
-    // its first step. If its result columns changed, the rows no longer match
-    // the description, so fail as PostgreSQL does before sending any of them.
-    // PostgreSQL fails also when the query returns no rows. A statement that
-    // returned no row has already run to its end, so it is not stopped.
-    let first_row = step_statement(stmt).map_err(pg_error)?;
-    if !same_result_columns(stmt, &header, &text_types) {
-        if first_row {
-            stop_statement(stmt)?;
-        }
-        return Err(wire_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            "cached plan must not change result type".to_string(),
-        ));
-    }
-    let result = if !first_row {
+    let result = if !has_row {
         Ok(())
     } else {
         encode_row(stmt.row().expect("row should be present"))
@@ -922,7 +927,8 @@ fn execute_query(
 }
 
 /// Whether `stmt`, re-prepared or not, still has the result columns that
-/// `header` and `text_types` describe.
+/// `header` and `text_types` describe. `header` is built by
+/// `build_field_info`, so this compares what that function reads.
 fn same_result_columns(
     stmt: &turso_pg::Statement,
     header: &[FieldInfo],
@@ -931,11 +937,23 @@ fn same_result_columns(
     stmt.num_columns() == header.len()
         && (0..stmt.num_columns()).all(|i| {
             // PostgreSQL compares the column names too, so a renamed column
-            // also changes the result.
+            // also changes the result. The kind of text type changes how the
+            // values are written under the same type, such as an integer
+            // column that becomes an enum. Only the kind is compared:
+            // ALTER TYPE ... ADD VALUE or RENAME VALUE gives an enum a new
+            // output function, but its columns stay the same.
             stmt.get_column_name(i) == header[i].name()
                 && resolve_pg_type_for_column(stmt, i) == *header[i].datatype()
-                && turso_pg::TextType::of_column(stmt, i) == text_types[i]
+                && std::mem::discriminant(&turso_pg::TextType::of_column(stmt, i))
+                    == std::mem::discriminant(&text_types[i])
         })
+}
+
+/// The text type of each result column of `stmt`.
+fn result_text_types(stmt: &turso_pg::Statement) -> Vec<turso_pg::TextType> {
+    (0..stmt.num_columns())
+        .map(|i| turso_pg::TextType::of_column(stmt, i))
+        .collect()
 }
 
 /// Stops `stmt` after a row it returned could not be sent, and rolls back the
@@ -1408,7 +1426,9 @@ mod tests {
     }
 
     /// Runs `query` prepared on t(x int, y int) with one row after another
-    /// connection runs `ddl`.
+    /// connection runs `ddl`. The server prepares the SQL again for each
+    /// query, so this is the window between that prepare and the first step
+    /// that a concurrent schema change hits.
     fn query_after_schema_change(query: &str, ddl: &[&str]) -> PgWireResult<Response> {
         let (_io, db) = turso_pg::open_database(
             ":memory:",
@@ -1479,6 +1499,39 @@ mod tests {
         assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
     }
 
+    /// An autocommit `INSERT ... RETURNING` stopped by the error writes
+    /// nothing.
+    #[test]
+    fn insert_returning_stopped_by_a_column_change_writes_nothing() {
+        let (_io, db) = turso_pg::open_database(
+            ":memory:",
+            None,
+            turso_pg::OpenFlags::default(),
+            turso_pg::DatabaseOpts::new(),
+        )
+        .unwrap();
+        let a = PgConnection::connect(&db).unwrap();
+        let b = PgConnection::connect(&db).unwrap();
+        a.execute("CREATE TABLE r(x int, y int)").unwrap();
+        let mut stmt = a
+            .prepare("INSERT INTO r (x, y) VALUES (1, 2) RETURNING *")
+            .unwrap();
+        let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText).unwrap());
+        b.execute("ALTER TABLE r ADD COLUMN z int").unwrap();
+        let Err(error) = execute_query(&mut stmt, header) else {
+            panic!("rows of the old shape after ADD COLUMN");
+        };
+        assert_eq!(sqlstate(error), SQLSTATE_FEATURE_NOT_SUPPORTED);
+        drop(stmt);
+        let mut count = a.prepare("SELECT count(*) FROM r").unwrap();
+        assert!(step_statement(&mut count).unwrap());
+        let row = count.row().unwrap();
+        assert_eq!(
+            row.get_values().next().map(|v| v.to_string()),
+            Some("0".into())
+        );
+    }
+
     /// Re-preparing after a schema change that leaves the result columns
     /// alone gives the same column names, also when the names come from
     /// expressions, aliases or a join.
@@ -1494,6 +1547,56 @@ mod tests {
                 &["CREATE TABLE u(a int)", "ALTER TABLE t ADD COLUMN z int"],
             );
             assert!(result.is_ok(), "{query}: {:?}", result.err().map(sqlstate));
+        }
+    }
+
+    /// ALTER TYPE ... ADD VALUE and RENAME VALUE give an enum a new output
+    /// function but leave its columns alone, so the query still runs, and
+    /// writes the labels as they are now.
+    #[test]
+    fn enum_value_changed_between_prepare_and_run() {
+        use futures::StreamExt;
+
+        let cases: [(&[&str], &[&str]); 2] = [
+            (
+                &[
+                    "ALTER TYPE mood ADD VALUE 'happy'",
+                    "INSERT INTO e VALUES ('happy')",
+                ],
+                &["ok", "happy"],
+            ),
+            (&["ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'"], &["fine"]),
+        ];
+        for (ddl, labels) in cases {
+            let (_io, db) = turso_pg::open_database(
+                ":memory:",
+                None,
+                turso_pg::OpenFlags::default(),
+                turso_pg::DatabaseOpts::new(),
+            )
+            .unwrap();
+            let a = PgConnection::connect(&db).unwrap();
+            let b = PgConnection::connect(&db).unwrap();
+            a.execute("CREATE TYPE mood AS ENUM ('sad', 'ok')").unwrap();
+            a.execute("CREATE TABLE e(m mood)").unwrap();
+            a.execute("INSERT INTO e VALUES ('ok')").unwrap();
+            let mut stmt = a.prepare("SELECT m FROM e").unwrap();
+            let header = Arc::new(build_field_info(&stmt, &Format::UnifiedText).unwrap());
+            for sql in ddl {
+                b.execute(sql).unwrap();
+            }
+            let result = execute_query(&mut stmt, header);
+            let Ok(Response::Query(mut result)) = result else {
+                panic!("{ddl:?}: {:?}", result.err().map(sqlstate));
+            };
+            let rows = futures::executor::block_on(result.data_rows().collect::<Vec<_>>());
+            // Each row has one column: its length, then its text.
+            let texts: Vec<&[u8]> = rows
+                .iter()
+                .map(|row| &row.as_ref().unwrap().data[4..])
+                .collect();
+            let expected: Vec<&[u8]> = labels.iter().map(|label| label.as_bytes()).collect();
+            assert_eq!(texts, expected, "{ddl:?}");
         }
     }
 
