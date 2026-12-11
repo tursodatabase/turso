@@ -96,3 +96,27 @@ test index-on-non-leading-key-column-and-other-column {
 expect {
     1|0|0|SEARCH t USING INDEX t_d_x (d=? AND x=?)
 }
+
+# A constant `=` on the first column of a unique index must not beat an index
+# on the join column when that constant matches most of the table. SQLite gives
+# the first column of any index a flat 10-row estimate, so the join-column
+# index wins the cost tie through whereLoopOutputAdjust. This is the
+# File/FileHashes join used by IntScrape; without the fix the planner picks
+# idx_h (algorithm=?) and scans every SHA512 row per outer row.
+setup file_hashes {
+    CREATE TABLE File (id INTEGER PRIMARY KEY, extension TEXT, storage_id INTEGER, size_bytes INTEGER);
+    CREATE TABLE FileHashes (file_id INTEGER, algorithm TEXT, digest TEXT);
+    CREATE UNIQUE INDEX idx_h ON FileHashes (algorithm, digest);
+    CREATE INDEX idx_fh_file ON FileHashes (file_id);
+}
+
+@setup file_hashes
+@skip-if sqlite "Turso prints query plan rows in a different format"
+test join-column-index-beats-constant-unique-index-prefix {
+    EXPLAIN QUERY PLAN
+    SELECT f.id, fh.digest FROM File f LEFT JOIN FileHashes fh ON fh.file_id = f.id AND fh.algorithm = 'SHA512' WHERE f.id = 1;
+}
+expect {
+    1|0|0|SEARCH f USING INTEGER PRIMARY KEY (rowid=?)
+    2|0|0|SEARCH fh USING INDEX idx_fh_file (file_id=?) LEFT-JOIN
+}

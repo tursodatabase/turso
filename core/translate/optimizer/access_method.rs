@@ -367,6 +367,7 @@ impl AccessMethodSearch<'_, '_> {
             let index_info = match candidate.index.as_ref() {
                 Some(index) => Some(IndexInfo {
                     unique: index.unique,
+                    ephemeral: index.ephemeral,
                     covering: rhs_table.index_is_covering(index),
                     column_count: index.columns.len(),
                     rows_per_leaf_page: rows_per_leaf_page_for_index(
@@ -378,6 +379,7 @@ impl AccessMethodSearch<'_, '_> {
                 None if usable_constraint_refs.is_empty() => None,
                 None => Some(IndexInfo {
                     unique: true,
+                    ephemeral: false,
                     covering: true,
                     column_count: 1,
                     rows_per_leaf_page: params.rows_per_table_page,
@@ -620,6 +622,7 @@ impl AccessMethodSearch<'_, '_> {
             let make_index_info = || match candidate.index.as_ref() {
                 Some(index) => IndexInfo {
                     unique: index.unique,
+                    ephemeral: index.ephemeral,
                     covering: rowid_only || rhs_table.index_is_covering(index),
                     column_count: index.columns.len(),
                     rows_per_leaf_page: rows_per_leaf_page_for_index(
@@ -630,6 +633,7 @@ impl AccessMethodSearch<'_, '_> {
                 },
                 None => IndexInfo {
                     unique: true,
+                    ephemeral: false,
                     covering: false,
                     column_count: 1,
                     rows_per_leaf_page: params.rows_per_table_page,
@@ -818,6 +822,7 @@ impl AccessMethodSearch<'_, '_> {
             let index_info = match best.index.as_ref() {
                 Some(index) => IndexInfo {
                     unique: index.unique,
+                    ephemeral: index.ephemeral,
                     covering: rhs_table.index_is_covering(index),
                     column_count: index.columns.len(),
                     rows_per_leaf_page: rows_per_leaf_page_for_index(
@@ -828,6 +833,7 @@ impl AccessMethodSearch<'_, '_> {
                 },
                 None => IndexInfo {
                     unique: true,
+                    ephemeral: false,
                     covering: true,
                     column_count: 1,
                     rows_per_leaf_page: params.rows_per_table_page,
@@ -917,6 +923,7 @@ impl AccessMethodSearch<'_, '_> {
                     .count();
                 let index_info = IndexInfo {
                     unique: false,
+                    ephemeral: true,
                     column_count,
                     covering: true,
                     rows_per_leaf_page: rows_per_leaf_page_for_index(
@@ -2138,6 +2145,7 @@ impl AccessMethodSearch<'_, '_> {
                 estimate_rows_per_seek(
                     IndexInfo {
                         unique: false,
+                        ephemeral: true,
                         column_count: key_col_positions.len(),
                         covering: true,
                         rows_per_leaf_page: params.rows_per_table_page,

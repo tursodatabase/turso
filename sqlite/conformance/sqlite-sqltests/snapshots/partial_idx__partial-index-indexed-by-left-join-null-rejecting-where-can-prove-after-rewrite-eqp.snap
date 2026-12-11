@@ -16,5 +16,5 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--SCAN left_items
-`--SEARCH right_items USING COVERING INDEX right_marker_five_idx (id=?)
+|--SCAN right_items USING COVERING INDEX right_marker_five_idx
+`--SEARCH left_items USING COVERING INDEX ephemeral_left_items_t1 (id=?)

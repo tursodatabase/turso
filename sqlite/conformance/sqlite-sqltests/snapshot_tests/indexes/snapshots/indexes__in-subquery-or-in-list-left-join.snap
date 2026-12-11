@@ -20,5 +20,5 @@ info:
 QUERY PLAN
 |--LIST SUBQUERY 1
 |  `--SCAN in_or_rhs_a
-|--HASH JOIN in_or_tags
-`--SCAN in_or_values
+|--SCAN in_or_values
+`--SEARCH in_or_tags USING COVERING INDEX ephemeral_in_or_tags_t2 (c=?) LEFT-JOIN
