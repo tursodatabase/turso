@@ -2162,13 +2162,19 @@ impl<Clock: LogicalClock + 'static, A: ConcurrentAllocator> CursorTrait
 
         // Check if the cursor is currently positioned at a B-tree row that matches
         // the row we're inserting. This indicates we're updating a B-tree-resident row
-        // that doesn't yet have an MVCC version.
+        // that doesn't yet have an MVCC version. An index cursor can also be on an entry
+        // that the statement deleted before, which is not such a row.
         let was_btree_resident = match &self.current_pos {
             CursorPosition::Loaded {
                 row_id: current_row_id,
                 in_btree,
                 ..
-            } => *in_btree && *current_row_id == row.id,
+            } => {
+                *in_btree
+                    && *current_row_id == row.id
+                    && (matches!(self.mv_cursor_type, MvccCursorType::Table)
+                        || self.query_btree_version_is_valid(&row.id.row_id)?)
+            }
             _ => false,
         };
 

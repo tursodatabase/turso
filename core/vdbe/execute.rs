@@ -13054,13 +13054,20 @@ pub fn op_idx_insert(
                 panic!("IdxInsert: not a BTreeIndex cursor");
             };
 
+            // An MVCC cursor inserts by key, so it needs no position. UniqueConstraintCheck
+            // finds no conflict in an index whose keys end with a rowid, so it needs none either.
+            let cursor = get_cursor!(state, cursor_id).as_btree_mut();
+            let needs_no_position = cursor.is_mvcc() && cursor.has_rowid();
+
             // USE_SEEK: cursor was already positioned by a preceding NoConflict operation.
             // Skip the redundant seek and go directly to insert.
             // For unique indexes, this also skips UniqueConstraintCheck since NoConflict already verified uniqueness.
             //
             // HOWEVER: If the record contains NULLs, NoConflict skips the seek entirely
             // (since NULLs can't conflict), so we must fall back to seeking here.
-            if flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()? {
+            if needs_no_position
+                || (flags.has(IdxInsertFlags::USE_SEEK) && !record_to_insert.contains_null()?)
+            {
                 *state.active_op_state.idx_insert() = OpIdxInsertState::Insert;
                 return Ok(InsnFunctionStepResult::Step);
                 // Fall through to do the seek since NoConflict skipped it due to NULLs
