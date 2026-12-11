@@ -4136,7 +4136,16 @@ impl StateTransition for WriteRowStateMachine {
                     None
                 } else {
                     let row_data = self.row.data.as_ref().expect("table rows should have data");
-                    let mut record = ImmutableRecord::new(row_data.len())?;
+                    // The record takes a buffer from the record pool of the pager, and the
+                    // insert gives it back, so the checkpoint of each row needs no new buffer.
+                    let buf = self
+                        .cursor
+                        .read()
+                        .pager
+                        .cursors()
+                        .take_record_buf()
+                        .unwrap_or_else(crate::types::RecordBuf::alloc);
+                    let mut record = ImmutableRecord::from_buf(buf);
                     record.start_serialization(row_data)?;
                     Some(record)
                 };
@@ -4225,6 +4234,14 @@ impl StateTransition for WriteRowStateMachine {
                     IOResult::IO(io) => {
                         return Ok(TransitionResult::Io(io));
                     }
+                }
+                // The insert copied the record into the page.
+                if let Some(record) = self.record.take() {
+                    self.cursor
+                        .read()
+                        .pager
+                        .cursors()
+                        .recycle_record_buf(record.retire());
                 }
                 self.state = WriteRowState::Next;
                 Ok(TransitionResult::Continue)
