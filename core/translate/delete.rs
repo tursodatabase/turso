@@ -172,6 +172,12 @@ pub fn plan_delete(
                     &lowercase_name,
                 )
             })?;
+            if !connection
+                .dialect()
+                .table_removal_runs_foreign_key_actions()
+            {
+                delete_plan_inner.checks_fks = false;
+            }
         }
         roles::hide_constraint_values_from_role_without_select(
             program,
@@ -200,8 +206,11 @@ pub fn plan_delete(
 }
 
 /// Emits the DELETE of every row of `table` that DROP TABLE runs when foreign
-/// keys are on, as SQLite's `sqlite3FkDropTable` does. The statement fails if
-/// an immediate violation remains, before DROP TABLE changes the schema.
+/// keys are on, as SQLite's `sqlite3FkDropTable` does. A dialect that runs no
+/// foreign key actions on table removal gets no DELETE
+/// ([crate::dialect::Dialect::table_removal_runs_foreign_key_actions]). The
+/// statement fails if an immediate violation remains, before DROP TABLE
+/// changes the schema.
 ///
 /// The DELETE needs no privilege on the table and no row-level security
 /// policy limits it, because the rows go away with the table.
@@ -213,7 +222,11 @@ pub fn emit_delete_of_dropped_table(
     table: &Arc<Table>,
     namespace: NamespaceRef,
 ) -> Result<()> {
-    if !connection.foreign_keys_enabled() {
+    if !connection.foreign_keys_enabled()
+        || !connection
+            .dialect()
+            .table_removal_runs_foreign_key_actions()
+    {
         return Ok(());
     }
 
