@@ -3,7 +3,7 @@ use std::{sync::Arc, time::Duration};
 use turso_core::{
     busy::{BusyHandler, BusyHandlerState},
     types::WalFrameInfo,
-    LimboError,
+    LimboError, IO,
 };
 
 use crate::{
@@ -37,20 +37,11 @@ impl WalSession {
     /// the lock. After `busy_timeout` it fails with `Busy`.
     pub async fn begin<Ctx>(&mut self, coro: &Coro<Ctx>, busy_timeout: Duration) -> Result<()> {
         assert!(!self.in_txn);
-        let io = self.conn.get_pager().io.clone();
-        let handler = BusyHandler::Timeout(busy_timeout);
-        let mut busy_state = BusyHandlerState::new(io.current_time_monotonic());
+        let mut busy_wait = BusyWait::new(self.conn.get_pager().io.clone(), busy_timeout);
         loop {
             match self.conn.wal_insert_begin() {
                 Ok(()) => break,
-                Err(LimboError::Busy | LimboError::BusySnapshot) => {
-                    if !busy_state.invoke(&handler, io.current_time_monotonic()) {
-                        return Err(LimboError::Busy.into());
-                    }
-                    while io.current_time_monotonic() < busy_state.timeout() {
-                        coro.yield_(SyncEngineIoResult::IO).await?;
-                    }
-                }
+                Err(LimboError::Busy | LimboError::BusySnapshot) => busy_wait.wait(coro).await?,
                 Err(error) => return Err(error.into()),
             }
         }
@@ -88,6 +79,40 @@ impl Drop for WalSession {
                 .end(false)
                 .inspect_err(|e| tracing::error!("failed to close WAL session: {}", e));
         }
+    }
+}
+
+/// Waits between attempts of an operation that fails with `Busy` while another connection holds
+/// a lock. The delays grow like those of a statement's busy handler. While it waits, it returns
+/// to the caller, so an app on the same thread can release the lock.
+pub struct BusyWait {
+    io: Arc<dyn IO>,
+    handler: BusyHandler,
+    state: BusyHandlerState,
+}
+
+impl BusyWait {
+    pub fn new(io: Arc<dyn IO>, busy_timeout: Duration) -> Self {
+        let state = BusyHandlerState::new(io.current_time_monotonic());
+        Self {
+            io,
+            handler: BusyHandler::Timeout(busy_timeout),
+            state,
+        }
+    }
+
+    /// Waits before the next attempt. Fails with `Busy` after the busy timeout.
+    pub async fn wait<Ctx>(&mut self, coro: &Coro<Ctx>) -> Result<()> {
+        if !self
+            .state
+            .invoke(&self.handler, self.io.current_time_monotonic())
+        {
+            return Err(LimboError::Busy.into());
+        }
+        while self.io.current_time_monotonic() < self.state.timeout() {
+            coro.yield_(SyncEngineIoResult::IO).await?;
+        }
+        Ok(())
     }
 }
 

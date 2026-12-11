@@ -564,6 +564,18 @@ pub fn emit_upsert(
         },
     ];
 
+    // The conflicting row must be one the role may update, or the statement
+    // fails. The check comes before the WHERE below, as in PostgreSQL 18.7
+    // and later, so that the WHERE never reads a row the policies hide.
+    emit_row_checks(
+        program,
+        resolver,
+        &row_checks.conflicting_row,
+        table_references,
+        ctx.conflict_rowid_reg,
+        layout.row_registers(table.columns(), current_start, ctx.conflict_rowid_reg),
+    )?;
+
     // WHERE on target row
     if let Some(pred) = where_clause {
         with_rows_in_registers(
@@ -590,17 +602,6 @@ pub fn emit_upsert(
             },
         )?;
     }
-
-    // The conflicting row must be one the role may update, or the statement
-    // fails, after the WHERE above, as in PostgreSQL.
-    emit_row_checks(
-        program,
-        resolver,
-        &row_checks.conflicting_row,
-        table_references,
-        ctx.conflict_rowid_reg,
-        layout.row_registers(table.columns(), current_start, ctx.conflict_rowid_reg),
-    )?;
 
     // Apply SET; capture rowid change if any. As in UPDATE, the subqueries are
     // planned before the SET clauses are split, so that `SET (a, b) = (SELECT ...)`

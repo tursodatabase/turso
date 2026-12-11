@@ -399,7 +399,7 @@ fn try_match_index_method_pattern(
                     implicit_column_name: None,
                     written_name: None,
                     contains_aggregates: false,
-                    values_condition_type: None,
+                    values_type: None,
                 });
             }
         }
@@ -1988,7 +1988,7 @@ pub(crate) fn write_set_plan(
         implicit_column_name: None,
         written_name: None,
         contains_aggregates: false,
-        values_condition_type: None,
+        values_type: None,
     });
     let select = SelectPlan {
         join_order: default_join_order(&table_references),

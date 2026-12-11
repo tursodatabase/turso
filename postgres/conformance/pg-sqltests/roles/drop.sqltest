@@ -229,6 +229,7 @@ expect error {
     role "dr_table_owner" cannot be dropped because some objects depend on it
 }
 
+@compat-gap "syntax:create-view"
 test drop-role-of-a-view-owner-fails {
     CREATE ROLE dr_view_owner;
     CREATE VIEW dr_owned_view AS SELECT 1;
@@ -239,6 +240,8 @@ test drop-role-of-a-view-owner-fails {
 expect error {
     role "dr_view_owner" cannot be dropped because some objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-role-of-a-sequence-owner-fails {
     CREATE ROLE dr_sequence_owner;

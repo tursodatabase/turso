@@ -1163,8 +1163,14 @@ fn encode_binary(
             Err(_) => return Err(binary_value_not_supported(pg_type)),
         },
         (Int8, Value::Numeric(Integer(i))) => encoder.encode_field(i),
+        (Float8, Value::Numeric(Integer(i))) if (*i as f64) as i64 != *i => {
+            return Err(binary_value_not_supported(pg_type))
+        }
         (Float8, Value::Numeric(Integer(i))) => encoder.encode_field(&(*i as f64)),
         (Float8, Value::Numeric(Float(f))) => encoder.encode_field(&f64::from(*f)),
+        (Float4, Value::Numeric(Integer(i))) if (*i as f32) as i64 != *i => {
+            return Err(binary_value_not_supported(pg_type))
+        }
         (Float4, Value::Numeric(Integer(i))) => encoder.encode_field(&(*i as f32)),
         (Float4, Value::Numeric(Float(f))) => encoder.encode_field(&(f64::from(*f) as f32)),
         (Bytea, Value::Blob(b)) => encoder.encode_field(&b.as_slice()),
@@ -1478,9 +1484,12 @@ mod tests {
 
     #[test]
     fn copy_to_stdout_reports_errors_without_running_later_statements() {
-        let (mut client, _) = copy_test_client();
+        let (mut client, conn) = copy_test_client();
         client
-            .simple_query("CREATE TABLE items (id INT); INSERT INTO items VALUES (7); CREATE VIEW item_view AS SELECT id FROM items")
+            .simple_query("CREATE TABLE items (id INT); INSERT INTO items VALUES (7)")
+            .unwrap();
+        conn.inner()
+            .execute("CREATE VIEW item_view AS SELECT id FROM items")
             .unwrap();
         for sql in [
             "COPY items TO STDOUT (FORMAT csv); DELETE FROM items",
@@ -1526,7 +1535,9 @@ mod tests {
         assert_eq!(messages[1].1, "São Paulo\t19\n".as_bytes());
         let messages = query_messages(&mut client, "COPY public.items TO STDOUT");
         assert_eq!(messages[1].1, b"7\n");
-        conn.execute("DROP TABLE other.items; CREATE VIEW other.items AS SELECT 23 AS id")
+        conn.execute("DROP TABLE other.items").unwrap();
+        conn.inner()
+            .execute("CREATE VIEW other.items AS SELECT 23 AS id")
             .unwrap();
         let messages = query_messages(&mut client, "COPY items TO STDOUT");
         assert_eq!(messages.iter().map(|m| m.0).collect::<Vec<_>>(), b"EZ");
@@ -1735,12 +1746,29 @@ mod tests {
                 b"\0\0\0\x04\0\0\0\x17",
                 b"\0\0\0\x07integer",
             ),
-            // The column's type, not the stored value, picks the encoding.
             (
                 "SELECT count(*) FROM t",
-                Type::TEXT,
+                Type::INT8,
+                b"\0\0\0\x08\0\0\0\0\0\0\0\x01",
                 b"\0\0\0\x011",
-                b"\0\0\0\x011",
+            ),
+            (
+                "SELECT sum(i) FROM t",
+                Type::INT8,
+                b"\0\0\0\x08\0\0\0\0\0\0\0\x2a",
+                b"\0\0\0\x0242",
+            ),
+            (
+                "SELECT mod(i, 5) FROM t",
+                Type::INT4,
+                b"\0\0\0\x04\0\0\0\x02",
+                b"\0\0\0\x012",
+            ),
+            (
+                "SELECT sqrt(i) FROM t",
+                Type::FLOAT8,
+                b"\0\0\0\x08\x40\x19\xec\x47\x4a\x26\x12\x64",
+                b"\0\0\0\x106.48074069840786",
             ),
             // json_each() returns the text of a member, which is not a number.
             (
@@ -1792,6 +1820,10 @@ mod tests {
         // A value that the column's binary type cannot hold is refused.
         for (sql, expected) in [
             ("SELECT abs(i) * 100000000 FROM t", "22003"),
+            (
+                "SELECT sum(9007199254740993::int8)",
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+            ),
             (
                 "SELECT 1 UNION ALL SELECT 12.5",
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -2400,12 +2432,9 @@ mod tests {
         )
         .unwrap();
         let conn = PgConnection::connect(&db).unwrap();
-        conn.execute("SELECT set_config('request.jwt.claim.sub', '11111111-2222-3333-4444-555555555555', false)")
-            .unwrap();
         for (sql, expected_type) in [
             ("SELECT booleq(true, true)", Type::BOOL),
             ("SELECT now()", Type::TIMESTAMPTZ),
-            ("SELECT auth.uid()", Type::UUID),
             (
                 "SELECT CAST('2024-01-05 10:00:00+00' AS timestamptz)",
                 Type::TIMESTAMPTZ,

@@ -6,6 +6,7 @@ use crate::ast::{
 use crate::namespace::{NamespaceId, NamespaceRef};
 use crate::schema::ColumnLayout;
 use crate::security::permission::Object;
+use crate::translate::catalog::{AggregateClauses, WrittenCall};
 use crate::translate::collate::CollationSeq;
 use crate::translate::emitter::delete::emit_replace_delete;
 use crate::translate::emitter::gencol;
@@ -13,6 +14,7 @@ use crate::translate::emitter::new_values::{
     emit_generated_column_type_check, emit_input_conversion, emit_stored_values, StatementValues,
 };
 use crate::translate::emitter::RegisterColumn;
+use crate::translate::sequence::sequence_called_by;
 use crate::translate::{roles, row_security};
 use crate::turso_debug_assert;
 use crate::{
@@ -33,7 +35,7 @@ use crate::{
             bind_and_rewrite_expr, emit_constraint_values_output, emit_returning_results,
             emit_returning_scan_back, process_returning_clause,
             restore_returning_row_image_in_cache, seed_returning_row_image_in_cache,
-            translate_expr, translate_expr_no_constant_opt, walk_expr, BindScope,
+            translate_expr, translate_expr_no_constant_opt, walk_expr, walk_expr_mut, BindScope,
             NoConstantOptReason, ReturningBufferCtx, WalkControl,
         },
         fkeys::{
@@ -2230,17 +2232,78 @@ fn resolve_defaults_in_row(
     table: &Table,
     columns: &[ast::Name],
     resolver: &Resolver,
-) {
+) -> Result<()> {
     let is_strict = table.is_strict();
     for (i, expr) in row.iter_mut().enumerate() {
         if !matches!(expr.as_ref(), Expr::Default) {
             continue;
         }
         *expr = match insert_target_column(table, columns, i) {
-            Some(col) => written_default_expr(col, is_strict, resolver),
+            Some(col) => {
+                let mut default = written_default_expr(col, is_strict, resolver);
+                name_objects_of_definition(&mut default, resolver)?;
+                default
+            }
             None => Box::new(ast::Expr::Literal(ast::Literal::Null)),
         };
     }
+    Ok(())
+}
+
+/// Writes the names in `default`, a DEFAULT as written, so that binding it
+/// with the row of the statement does not check USAGE on the namespaces of
+/// the objects it names: a call of an SQL function becomes the body of the
+/// function, and a call of a sequence names it by the name it is stored under
+/// and is marked as the call of a column default, which needs no USAGE.
+/// PostgreSQL keeps the objects that a DEFAULT names, so a statement that
+/// writes the DEFAULT needs no USAGE on their namespaces.
+fn name_objects_of_definition(default: &mut Expr, resolver: &Resolver) -> Result<()> {
+    walk_expr_mut(default, &mut |expr| {
+        if let Some((namespace, sequence)) = sequence_called_by(expr, resolver) {
+            let stored_name = resolver.mangle_name(namespace, &sequence);
+            let text = resolver
+                .schema()
+                .ident_rules()
+                .text_of_names(&[&stored_name]);
+            if let Expr::FunctionCall {
+                args, schema_expr, ..
+            } = expr
+            {
+                args[0] = Box::new(Expr::Literal(ast::Literal::String(format!(
+                    "'{}'",
+                    text.replace('\'', "''")
+                ))));
+                *schema_expr = ast::SchemaExprCall(Some(ast::SchemaExprKind::ColumnDefault));
+            }
+            return Ok(WalkControl::Continue);
+        }
+        let Expr::FunctionCall {
+            name,
+            distinctness,
+            args,
+            order_by,
+            within_group,
+            filter_over,
+            ..
+        } = &*expr
+        else {
+            return Ok(WalkControl::Continue);
+        };
+        let clauses = AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+        let inlined = resolver.catalog.inline_function_call(
+            name.as_str(),
+            args,
+            clauses,
+            0,
+            WrittenCall::InDefinition,
+        )?;
+        if let Some(inlined) = inlined {
+            *expr = Expr::Parenthesized(vec![Box::new(inlined)]);
+            return Ok(WalkControl::SkipChildren);
+        }
+        Ok(WalkControl::Continue)
+    })?;
+    Ok(())
 }
 
 /// The column that the value at `position` of an INSERT row is written to.
@@ -2345,13 +2408,13 @@ fn bind_insert(
             // Resolve Expr::Default in all VALUES rows before any compilation.
             if let OneSelect::Values(values_expr) = &mut select.body.select {
                 for row in values_expr.iter_mut() {
-                    resolve_defaults_in_row(row, table, columns, resolver);
+                    resolve_defaults_in_row(row, table, columns, resolver)?;
                 }
             }
             for compound in select.body.compounds.iter_mut() {
                 if let OneSelect::Values(values_expr) = &mut compound.select {
                     for row in values_expr.iter_mut() {
-                        resolve_defaults_in_row(row, table, columns, resolver);
+                        resolve_defaults_in_row(row, table, columns, resolver)?;
                     }
                 }
             }

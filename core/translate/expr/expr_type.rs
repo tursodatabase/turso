@@ -129,15 +129,11 @@ impl ExprType {
         }
     }
 
-    /// The OUTPUT of the element type of a one-dimensional array. A condition
-    /// is a value of the schema's type for conditions, and a domain has the
-    /// OUTPUT of its base type.
+    /// The OUTPUT of the element type of an array. A condition is a value of
+    /// the schema's type for conditions, and a domain has the OUTPUT of its
+    /// base type.
     pub(crate) fn element_output(&self, schema: &Schema) -> Option<TextOutput> {
-        let Self::Array {
-            element,
-            dimensions: 1,
-        } = self
-        else {
+        let Self::Array { element, .. } = self else {
             return None;
         };
         element.output(schema)
@@ -377,7 +373,28 @@ impl<'a> TypeEnv<'a> {
 /// dialect.
 pub(crate) fn type_of(expr: &ast::Expr, env: &TypeEnv) -> ExprType {
     let expr = without_wrappers(expr);
+    // A call of an SQL function has the return type of the function. A
+    // dialect types a call by the built-in or extension function of that
+    // name, which an SQL function comes before.
+    if let Some(ty) = sql_function_call_type(expr, env) {
+        return ty;
+    }
     env.dialect().type_of(expr, &ExprTyper { env })
+}
+
+/// The return type of the SQL function that `expr` calls. None when `expr`
+/// is not a call of an SQL function. An expression that is read without a
+/// statement calls no SQL function: nothing says where to look one up.
+fn sql_function_call_type(expr: &ast::Expr, env: &TypeEnv) -> Option<ExprType> {
+    let ast::Expr::FunctionCall { name, args, .. } = expr else {
+        return None;
+    };
+    let function = env
+        .resolver()?
+        .catalog
+        .resolve_sql_function(name.as_str(), args.len())
+        .ok()??;
+    Some(cast_type(&function.return_type, env.schema()))
 }
 
 /// What a dialect may ask while it types an expression.
@@ -1103,6 +1120,8 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
         } => (without_domain(*element, schema), dimensions),
         scalar => (scalar, 0),
     };
+    // FIXME(pg-catalog): PostgreSQL types have no dimensions, so every array is one type, such as int4[]. An expression tree that carries PostgreSQL types replaces this clamp.
+    let dimensions = dimensions.min(1);
     let registered = |name: &str| {
         OperandType::Registered(ast::Type {
             name: name.to_string(),
@@ -1125,6 +1144,8 @@ pub(super) fn dialect_operand_type(expr: &ast::Expr, ty: ExprType, env: &TypeEnv
             // PostgreSQL resolves such an expression to text too.
             _ => engine(EngineType::Text),
         },
+        // PostgreSQL resolves a CASE, coalesce or nullif of only NULLs to text.
+        ExprType::Null => engine(EngineType::Text),
         ExprType::Builtin(BuiltinType::Any) => OperandType::Untyped,
         ExprType::Custom { type_def, .. } if type_def.enum_values().is_some() => {
             OperandType::Enum(ast::Type {
@@ -1246,7 +1267,9 @@ pub(crate) fn dialect_cast_source(ty: ExprType, schema: &Schema) -> CastSource {
             dimensions,
         } => match dialect_cast_source(*element, schema) {
             CastSource::Typed(element, _) => typed(element.identity, dimensions),
-            other => other,
+            // FIXME(pg-catalog): PostgreSQL resolves an array of untyped elements to text[]. A dialect that types the expression replaces this.
+            CastSource::Untyped => typed(TypeIdentity::Name("TEXT".to_string()), dimensions),
+            CastSource::Unnamed => typed(TypeIdentity::Name("ANY".to_string()), dimensions),
         },
         _ => CastSource::Unnamed,
     }
@@ -1279,6 +1302,29 @@ pub(crate) fn type_ref_of_name(
         array_dimensions,
         modifiers,
     }
+}
+
+/// The declared type of the table column `column`, with its modifiers, and
+/// the type of its values: the declared type without its domains, also the
+/// domain of the elements of an array. None when the column holds values of
+/// any type, as a column without a declared type does.
+pub fn column_type_refs(
+    column: &crate::schema::Column,
+    is_strict: bool,
+    schema: &Schema,
+) -> Option<(TypeRef, TypeRef)> {
+    let CastSource::Typed(base, _) =
+        dialect_cast_source(column_type(column, is_strict, schema), schema)
+    else {
+        return None;
+    };
+    let declared = type_ref_of_name(
+        &column.ty_str,
+        column.array_dimensions(),
+        column_modifiers(column),
+        schema,
+    );
+    Some((declared, base))
 }
 
 fn common_of_types(types: impl Iterator<Item = ExprType>, schema: &Schema) -> ExprType {

@@ -20,7 +20,7 @@ use turso_pg_parser::role_keyword::RoleKeyword;
 
 use crate::catalog::{pg_type_oid, regclass_text};
 use crate::functions::quote_literal;
-use crate::pg_type::regtype_text;
+use crate::pg_type::{parse_regclass, regtype_text, RegClassInput};
 use turso_pg_parser::RegKind;
 
 /// PostgreSQL's text of `condition`, a condition on the columns of `table`,
@@ -31,7 +31,7 @@ pub(crate) fn condition_text(
     table: &BTreeTable,
 ) -> Option<String> {
     let condition = name_reg_constants(conn, condition);
-    let printed = Printer { table }.expr(&condition)?;
+    let printed = Printer { conn, table }.expr(&condition)?;
     Some(printed.typed_text(None))
 }
 
@@ -57,7 +57,7 @@ pub(crate) fn default_text(
         }
     }
     let default = name_reg_constants(conn, default);
-    let printed = Printer { table }.expr(&default)?;
+    let printed = Printer { conn, table }.expr(&default)?;
     if printed.ty != PgType::UnknownLiteral {
         return Some(printed.text);
     }
@@ -107,7 +107,11 @@ impl PgType {
         ) {
             return Self::Other;
         }
-        match pg_type_oid(declared) {
+        Self::of_oid(pg_type_oid(declared).and_then(|oid| u32::try_from(oid).ok()))
+    }
+
+    fn of_oid(oid: Option<u32>) -> Self {
+        match oid {
             Some(16) => Self::Boolean,
             Some(21) => Self::Smallint,
             Some(23) => Self::Integer,
@@ -243,6 +247,91 @@ fn operands(lhs: &Printed, rhs: &Printed) -> Option<(String, String, PgType)> {
     None
 }
 
+const REGCLASS_OID: u32 = 2205;
+
+/// The row of `pg_proc` of the built-in function `name` called with
+/// `argument_count` arguments, when that is the only row and it has a regclass
+/// parameter.
+// FIXME(pg-catalog): PostgreSQL chooses the row of an overloaded function by
+// the types of the arguments. Here a function with more than one row of that
+// name and argument count is not found.
+fn regclass_function(
+    name: &str,
+    argument_count: usize,
+) -> Option<&'static turso_pg_catalog::PgProc> {
+    let mut rows = turso_pg_catalog::PG_PROC.iter().filter(|row| {
+        row.pronamespace == crate::procs::PG_CATALOG
+            && row.proargtypes.len() == argument_count
+            && row.proname.eq_ignore_ascii_case(name)
+    });
+    let row = rows.next()?;
+    (rows.next().is_none() && row.proargtypes.contains(&REGCLASS_OID)).then_some(row)
+}
+
+/// The oids of the relations that `expr` names with a regclass constant or
+/// passes to a regclass parameter, in the order of the references, as
+/// PostgreSQL records the dependencies of a stored expression.
+pub(crate) fn relations_referenced(conn: &Connection, expr: &ast::Expr) -> Vec<i64> {
+    let mut oids = Vec::new();
+    turso_core::walk_expr(expr, &mut |expr| {
+        match expr {
+            ast::Expr::FunctionCall { name, args, .. } => {
+                if let Some(row) = regclass_function(name.as_str(), args.len()) {
+                    for (arg, &parameter) in args.iter().zip(row.proargtypes) {
+                        if parameter == REGCLASS_OID {
+                            oids.extend(regclass_argument(conn, arg));
+                        }
+                    }
+                }
+            }
+            ast::Expr::Cast { .. } => oids.extend(regclass_argument(conn, expr)),
+            _ => {}
+        }
+        Ok(WalkControl::Continue)
+    })
+    .expect("collecting relations does not fail");
+    let mut seen = std::collections::HashSet::new();
+    oids.retain(|oid| seen.insert(*oid));
+    oids
+}
+
+/// The oid of the relation that `arg` names, a string literal or one that is
+/// cast to regclass.
+// FIXME(pg-catalog): The typer does not type the arguments of a call, so this
+// finds a regclass argument by its form. A typed argument that holds the
+// oid would replace it.
+fn regclass_argument(conn: &Connection, arg: &ast::Expr) -> Option<i64> {
+    let name = match arg {
+        ast::Expr::Cast {
+            expr,
+            type_name: Some(type_name),
+        } if reg_kind(&type_name.name) == Some(RegKind::Class) => expr.as_ref(),
+        ast::Expr::Cast { .. } => return None,
+        name => name,
+    };
+    let ast::Expr::Literal(ast::Literal::String(quoted)) = name else {
+        return None;
+    };
+    relation_oid(conn, &unquote(quoted)?)
+}
+
+/// The oid of the relation that the stored text `name` names: an oid, a
+/// mangled name, or a name qualified with a schema.
+fn relation_oid(conn: &Connection, name: &str) -> Option<i64> {
+    let (schema, name) = match parse_regclass(name).ok()? {
+        RegClassInput::Oid(oid) => return Some(oid),
+        RegClassInput::Name { schema, name } => (schema, name),
+    };
+    let (namespace, bare) = match schema {
+        Some(schema) => (conn.qualifier(&schema)?.target.id, name.as_str()),
+        None if turso_core::namespace::has_mangled_prefix(&name) => {
+            turso_core::namespace::demangle_name(true, &name)
+        }
+        None => return None,
+    };
+    crate::catalog::stored_relation_oid(&conn.current_schema(), namespace, bare)
+}
+
 /// The reg type that `type_name` names, when it is regclass or regtype.
 fn reg_kind(type_name: &str) -> Option<RegKind> {
     [RegKind::Class, RegKind::Type]
@@ -286,6 +375,7 @@ pub(crate) fn name_reg_constants(conn: &Connection, expr: &ast::Expr) -> ast::Ex
 }
 
 struct Printer<'a> {
+    conn: &'a Connection,
     table: &'a BTreeTable,
 }
 
@@ -628,10 +718,16 @@ impl Printer<'_> {
         ))
     }
 
-    /// One of the functions whose argument types this module knows.
-    /// PostgreSQL casts the arguments of other functions to their parameter
-    /// types, which are not known here.
+    /// A function that a user defined, or one of the functions whose
+    /// argument types this module knows. PostgreSQL casts the arguments of
+    /// other functions to their parameter types, which are not known here.
     fn function_call(&self, name: &str, args: &[Box<ast::Expr>]) -> Option<Printed> {
+        if let Some(function) = regclass_function(name, args.len()) {
+            return self.regclass_call(function, args);
+        }
+        if let Some(function) = crate::sql_functions::printed_call(self.conn, name, args.len()) {
+            return self.sql_function_call(&function, args);
+        }
         let args = args
             .iter()
             .map(|arg| self.expr(arg))
@@ -654,6 +750,76 @@ impl Printer<'_> {
             _ => return None,
         };
         Some(Printed::new(format!("{name}({arg_text})"), ty))
+    }
+
+    /// A call of a built-in function that has a regclass parameter, such as
+    /// `nextval('schema.sequence'::regclass)`: PostgreSQL prints the argument
+    /// of that parameter as the name of the relation, and an argument of
+    /// another number type cast to the type of its parameter.
+    fn regclass_call(
+        &self,
+        function: &turso_pg_catalog::PgProc,
+        args: &[Box<ast::Expr>],
+    ) -> Option<Printed> {
+        let args = args
+            .iter()
+            .zip(function.proargtypes)
+            .map(|(arg, &parameter)| {
+                if parameter == REGCLASS_OID {
+                    return match arg.as_ref() {
+                        ast::Expr::Cast { .. } => Some(self.expr(arg)?.text),
+                        _ => {
+                            let oid = regclass_argument(self.conn, arg)?;
+                            Some(format!(
+                                "{}::regclass",
+                                quote_literal(&regclass_text(self.conn, oid))
+                            ))
+                        }
+                    };
+                }
+                let arg = self.expr(arg)?;
+                let parameter = PgType::of_oid(Some(parameter));
+                match (arg.ty.number_rank(), parameter.number_rank()) {
+                    (Some(_), Some(_)) => Some(arg.cast_text(parameter)),
+                    _ if arg.ty == parameter && arg.ty != PgType::Other => Some(arg.text),
+                    _ => None,
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Printed::new(
+            format!("{}({})", function.proname, args.join(", ")),
+            PgType::of_oid(Some(function.prorettype)),
+        ))
+    }
+
+    /// A call of `function` when each argument has the type of its
+    /// parameter, or is a quoted literal for a `text` parameter.
+    // FIXME(pg-catalog): PostgreSQL prints the cast of an argument to the
+    // type of its parameter, such as `f((a)::bigint)`, from the cast that
+    // pg_cast has for the two types. A lookup there, with the oids of the
+    // types, would print the calls that this refuses.
+    fn sql_function_call(
+        &self,
+        function: &crate::sql_functions::PrintedCall,
+        args: &[Box<ast::Expr>],
+    ) -> Option<Printed> {
+        let args = args
+            .iter()
+            .zip(&function.parameter_types)
+            .map(|(arg, parameter_type)| {
+                let arg = self.expr(arg)?;
+                match (arg.ty, PgType::of_column(parameter_type)) {
+                    (PgType::UnknownLiteral, PgType::Text) => Some(arg.typed_text(None)),
+                    (PgType::UnknownLiteral | PgType::Other, _) => None,
+                    (ty, parameter) if ty == parameter => Some(arg.text),
+                    _ => None,
+                }
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Printed::new(
+            format!("{}({})", function.name, args.join(", ")),
+            PgType::of_column(&function.return_type),
+        ))
     }
 
     /// A subquery without FROM that computes one value, such as `(SELECT

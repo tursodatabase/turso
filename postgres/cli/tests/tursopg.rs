@@ -613,76 +613,11 @@ fn dv_empty_database() {
 }
 
 #[test]
-fn dv_lists_user_views_without_catalog_views() {
-    let output = run_tursopg(
-        b"CREATE VIEW pg_user_view AS SELECT 1 AS x;\nCREATE SCHEMA reporting;\nCREATE VIEW reporting.user_view AS SELECT 2 AS x;\nSET search_path = reporting, public;\n\\dv\n",
-    );
-    assert_eq!(output.status.code(), Some(0));
-    let out = stdout(&output);
-    assert!(out.contains("pg_user_view"), "{out}");
-    assert!(
-        out.lines()
-            .any(|line| line.split('|').any(|cell| cell.trim() == "user_view")),
-        "{out}"
-    );
-    for catalog in ["pg_indexes", "pg_roles", "pg_tables", "pg_settings"] {
-        assert!(!out.contains(catalog), "\\dv listed {catalog}: {out}");
-    }
-}
-
-#[test]
-fn dv_uses_the_search_path_and_postgres_columns() {
-    let output = run_tursopg(
-        b"CREATE SCHEMA first_schema;\nCREATE SCHEMA second_schema;\nCREATE SCHEMA hidden_schema;\nCREATE TABLE first_schema.shadowed (x int);\nCREATE VIEW second_schema.shadowed AS SELECT 1 AS x;\nCREATE VIEW second_schema.visible_view AS SELECT 2 AS x;\nCREATE VIEW hidden_schema.hidden_view AS SELECT 3 AS x;\nSET search_path = first_schema, second_schema;\n\\dv\n",
-    );
-    assert_eq!(output.status.code(), Some(0));
-    let out = stdout(&output);
-    for value in [
-        "Schema",
-        "Name",
-        "Type",
-        "Owner",
-        "second_schema",
-        "visible_view",
-    ] {
-        assert!(out.contains(value), "missing {value}: {out}");
-    }
-    assert!(
-        out.lines().any(|line| {
-            line.split('|')
-                .map(str::trim)
-                .filter(|cell| !cell.is_empty())
-                .collect::<Vec<_>>()
-                == ["second_schema", "visible_view", "view", "postgres"]
-        }),
-        "{out}"
-    );
-    for name in ["shadowed", "hidden_view", "pg_tables"] {
-        assert!(!out.contains(name), "\\dv listed {name}: {out}");
-    }
-}
-
-#[test]
-fn dv_qualifies_catalogs_when_a_user_relation_shadows_pg_class() {
-    let output = run_tursopg(
-        b"CREATE VIEW public.pg_class AS SELECT 1 AS x;\nSET search_path = public, pg_catalog;\n\\dv\n",
-    );
-    assert_eq!(output.status.code(), Some(0));
-    let out = stdout(&output);
-    assert!(out.contains("pg_class"), "{out}");
-    assert!(out.contains("public"), "{out}");
-    assert!(!out.contains("ERROR"), "{out}");
-}
-
-#[test]
 fn dv_with_an_empty_search_path_lists_no_views() {
-    let output = run_tursopg(
-        b"CREATE VIEW public.hidden_view AS SELECT 1 AS x;\nSET search_path = '';\n\\dv\n",
-    );
+    let output = run_tursopg(b"SET search_path = '';\n\\dv\n");
     assert_eq!(output.status.code(), Some(0));
     let out = stdout(&output);
     assert!(out.contains("No views found"), "{out}");
-    assert!(!out.contains("hidden_view"), "{out}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1048,7 +983,6 @@ fn wire_command_tag_ignores_comments_and_names_the_object() {
                 "/* a /* nested */ comment */ UPDATE t SET x = 2",
                 "UPDATE 1",
             ),
-            ("CREATE\nVIEW v AS SELECT x FROM t", "CREATE VIEW"),
             ("CREATE UNIQUE INDEX i ON t (x)", "CREATE INDEX"),
             ("DROP /* a comment */ INDEX i", "DROP INDEX"),
             (
@@ -2167,60 +2101,6 @@ fn debug_wire_pk_violation_response() {
             response.contains(&b'E'),
             "response should contain ErrorResponse ('E') tag byte, got: {:?}",
             &response[..response.len().min(20)]
-        );
-    });
-}
-
-#[test]
-fn wire_error_drop_table_that_views_read() {
-    with_pg_client(|c| {
-        c.query_command_tags("CREATE TABLE dep_t (a INT)");
-        c.query_command_tags("CREATE VIEW dep_v AS SELECT a FROM dep_t");
-        c.query_command_tags("CREATE VIEW dep_w AS SELECT a FROM dep_v");
-        let fields = c.query_error_fields("DROP TABLE dep_t");
-        assert_eq!(
-            fields.get(&b'C').map(String::as_str),
-            Some("2BP01"),
-            "{fields:?}"
-        );
-        assert_eq!(
-            fields.get(&b'M').map(String::as_str),
-            Some("cannot drop table dep_t because other objects depend on it"),
-            "{fields:?}"
-        );
-        assert_eq!(
-            fields.get(&b'D').map(String::as_str),
-            Some("view dep_v depends on table dep_t\nview dep_w depends on view dep_v"),
-            "{fields:?}"
-        );
-        assert_eq!(
-            fields.get(&b'H').map(String::as_str),
-            Some("Use DROP ... CASCADE to drop the dependent objects too."),
-            "{fields:?}"
-        );
-    });
-}
-
-#[test]
-fn wire_error_drop_column_that_a_view_reads() {
-    with_pg_client(|c| {
-        c.query_command_tags("CREATE TABLE depcol_t (a INT, b INT)");
-        c.query_command_tags("CREATE VIEW depcol_v AS SELECT b FROM depcol_t");
-        let fields = c.query_error_fields("ALTER TABLE depcol_t DROP COLUMN b");
-        assert_eq!(
-            fields.get(&b'C').map(String::as_str),
-            Some("2BP01"),
-            "{fields:?}"
-        );
-        assert_eq!(
-            fields.get(&b'M').map(String::as_str),
-            Some("cannot drop column b of table depcol_t because other objects depend on it"),
-            "{fields:?}"
-        );
-        assert_eq!(
-            fields.get(&b'D').map(String::as_str),
-            Some("view depcol_v depends on column b of table depcol_t"),
-            "{fields:?}"
         );
     });
 }

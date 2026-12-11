@@ -9,68 +9,6 @@
 
 @database :memory:
 
-# PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
-# before it resolves any foreign key target. tursopg rewrites foreign key
-# table names before core checks IF NOT EXISTS, so targets that fail name
-# resolution still return an error.
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-missing-fk-schema {
-    CREATE TABLE c (x int);
-    CREATE TABLE IF NOT EXISTS c (x int REFERENCES nosuch_schema.p (id));
-    SELECT count(*) FROM c;
-}
-expect {
-    0
-}
-@sqlstate 3F000
-expect @tursopg error {
-    schema "nosuch_schema" does not exist
-}
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-information-schema-fk {
-    CREATE TABLE c (x int);
-    CREATE TABLE IF NOT EXISTS c (x int REFERENCES information_schema.tables (table_name));
-    SELECT count(*) FROM c;
-}
-expect {
-    0
-}
-@sqlstate 42809
-expect @tursopg error {
-    referenced relation "tables" is not a table
-}
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-missing-pg-catalog-fk {
-    CREATE TABLE c (x int);
-    CREATE TABLE IF NOT EXISTS c (x int REFERENCES pg_catalog.nosuch (id));
-    SELECT count(*) FROM c;
-}
-expect {
-    0
-}
-@sqlstate 42P01
-expect @tursopg error {
-    relation "pg_catalog.nosuch" does not exist
-}
-
-@compat-gap "syntax:foreign-key"
-test create-table-if-not-exists-skips-fk-with-empty-search-path {
-    CREATE TABLE c (x int);
-    SET search_path = '';
-    CREATE TABLE IF NOT EXISTS public.c (x int REFERENCES nosuch (id));
-    SELECT count(*) FROM public.c;
-}
-expect {
-    0
-}
-@sqlstate 42P01
-expect @tursopg error {
-    relation "nosuch" does not exist
-}
-
 # tursopg refuses REFERENCES in ALTER TABLE ADD COLUMN with 0A000, as the
 # integration test gap_e_122 also records. This target's engine name is
 # longer than PostgreSQL's 63-byte identifier limit, so once ADD COLUMN
@@ -91,129 +29,6 @@ expect {
 @sqlstate 0A000
 expect @tursopg error {
     column constraint REFERENCES in ALTER TABLE is not supported
-}
-
-# Foreign key column type compatibility (PostgreSQL rejects incompatible types
-# at DDL time with 42804; tursopg does not check column types on foreign keys).
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-text-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid text REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-inet-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid inet REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-# int implicitly promotes to numeric, so int -> numeric is valid, but the
-# reverse (numeric -> int) is rejected by PostgreSQL.
-@compat-gap "syntax:foreign-key"
-test fk-rejects-numeric-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid numeric REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-# int implicitly promotes to real, so int -> real is valid, but real -> int
-# is rejected by PostgreSQL.
-@compat-gap "syntax:foreign-key"
-test fk-rejects-real-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid real REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-bool-referencing-int {
-    CREATE TABLE p (id int PRIMARY KEY);
-    CREATE TABLE c (pid bool REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-text-referencing-uuid {
-    CREATE TABLE p (id uuid PRIMARY KEY);
-    CREATE TABLE c (pid text REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-different-enum-types {
-    CREATE TYPE fk_enum_a AS ENUM ('red', 'blue');
-    CREATE TYPE fk_enum_b AS ENUM ('red', 'blue');
-    CREATE TABLE p (id fk_enum_a PRIMARY KEY);
-    CREATE TABLE c (pid fk_enum_b REFERENCES p (id));
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_pid_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-composite-swapped-column-types {
-    CREATE TABLE p (a int, b text, PRIMARY KEY (a, b));
-    CREATE TABLE c (x int, y text, FOREIGN KEY (y, x) REFERENCES p);
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "c_y_x_fkey" cannot be implemented
-}
-expect @tursopg {
-}
-
-@compat-gap "syntax:foreign-key"
-test fk-rejects-self-reference-swapped-column-types {
-    CREATE TABLE t (
-        p1 int,
-        p2 text,
-        p3 int,
-        p4 text,
-        PRIMARY KEY (p1, p2),
-        FOREIGN KEY (p4, p3) REFERENCES t
-    );
-}
-@sqlstate 42804
-expect error {
-    foreign key constraint "t_p4_p3_fkey" cannot be implemented
-}
-expect @tursopg {
 }
 
 # Schema dependency protection for objects that a foreign key depends on.
@@ -383,16 +198,19 @@ expect @tursopg error {
     domain constraint REFERENCES is not supported
 }
 
-# PostgreSQL refuses a foreign key if it cannot compare the key columns with the
-# columns that the key references. tursopg does not check the types of the key
-# columns, in CREATE TABLE or in ALTER TABLE.
-@compat-gap "syntax:foreign-key"
-test add-foreign-key-with-key-columns-of-incompatible-types {
-    CREATE TABLE owners (id int PRIMARY KEY);
-    CREATE TABLE pets (owner_email text);
-    ALTER TABLE pets ADD FOREIGN KEY (owner_email) REFERENCES owners (id);
+# In tursopg, a primary key that names a column that the table does not
+# have fails with 42601 and a message that differs from PostgreSQL's.
+# PostgreSQL checks the key before the foreign key, so the foreign key that
+# references the key must not fail first with 42804 about its column types.
+@compat-gap "syntax:primary-key"
+test fk-self-reference-to-primary-key-with-missing-column {
+    CREATE TABLE t (a int, b text REFERENCES t, PRIMARY KEY (a, zz));
 }
-@sqlstate 42804
-expect error {foreign key constraint "pets_owner_email_fkey" cannot be implemented}
-expect @tursopg {
+@sqlstate 42703
+expect error {
+    column "zz" named in key does not exist
+}
+@sqlstate 42601
+expect @tursopg error {
+    Column zz not found in table t
 }

@@ -30,6 +30,11 @@ pub struct Opts {
     #[clap(long, conflicts_with = "db_ref", help = "Run the FTS workload")]
     pub fts: bool,
 
+    /// Create a read-only AFTER trigger on each generated table. On by default;
+    /// pass `--triggers false` to turn it off.
+    #[clap(long, default_value_t = true, action = clap::ArgAction::Set)]
+    pub triggers: bool,
+
     /// Transaction mode
     #[clap(long, help = "transaction mode", default_value_t = TxMode::SQLite)]
     pub tx_mode: TxMode,

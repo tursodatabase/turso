@@ -47,13 +47,17 @@ A release build takes several times longer than a debug build and doubles the si
 - When behavior differs between the SQLite frontend and the PostgreSQL frontend, add a
   method to the `Dialect` trait in `core/dialect/`. A method that accepts or refuses a
   statement goes in the `DialectChecks` trait instead and returns `Result<()>`, not a
-  `bool`. Methods of `Dialect` and `DialectChecks` have no default implementations and
-  no fallbacks: declare a new method without a body, and implement it explicitly in
-  every dialect, so that each dialect decides it. The defaults that `Dialect` still has
-  are older; do not copy them. `scripts/lint/run.sh` refuses a default in
-  `DialectChecks` and a `Dialect` default that only returns `Ok(())`. It cannot see a
-  check written as a `bool`.
+  `bool`. Methods of `Dialect`, `DialectChecks` and `DialectTyping` have no default
+  implementations and no fallbacks: declare a new method without a body, and implement
+  it explicitly in every dialect, so that each dialect decides it. A test dialect writes
+  the methods where it differs, and forwards the others with `#[turso_macros::delegate]`.
+  `scripts/lint/run.sh` refuses a default in these traits. It cannot see a check that
+  is written as a `bool` method of `Dialect`.
+- A read-only open of a database is not relevant for the PostgreSQL frontend at this
+  time. Do not add code or tests for a case that only a read-only open shows, and do not
+  report such a case as a problem in reviews.
 - Put PostgreSQL code in `postgres/`.
+- A new PostgreSQL function needs its rows of `pg_proc` in `postgres/frontend/procs.rs`, so that the resolver chooses the row of each call. Do not add a function to `LEGACY_FUNCTIONS` or a rule for it to `function_choice.rs`.
 - If the PostgreSQL frontend cannot execute a statement exactly as PostgreSQL does,
   return an error with SQLSTATE 0A000 (feature_not_supported).
 - When code hand-codes a PostgreSQL rule because Turso lacks the PostgreSQL facility
@@ -65,6 +69,9 @@ A release build takes several times longer than a debug build and doubles the si
   new one, such as `FIXME(pg-search-path)`. Check each PostgreSQL fact in the
   comment against PostgreSQL itself, for example with a catalog query.
 - For an impossible state, use an assertion.
+- When a type implements a trait by calling the same methods on an inner value, put
+  `#[turso_macros::delegate(to = ..)]` on the impl and write only the methods that do
+  something else. The trait needs `#[turso_macros::delegatable(module = ..)]`.
 - When a function has a precondition, a postcondition or an invariant that a comment
   states, write it as a spec with `#[turso_macros::spec(requires: .., ensures: ..)]`.
   Specs run only with `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.

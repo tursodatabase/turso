@@ -14,9 +14,37 @@ pub(crate) enum SettingScope {
 pub(crate) struct PgSessionState {
     settings: Mutex<ConnectionSettings>,
     prepared: Mutex<HashMap<String, turso_pg_parser::prepared::PgPrepareStmt>>,
+    /// The text of the CREATE FUNCTION statement that the session translated
+    /// last, with what the statement defines. The engine gives only the
+    /// text back when it stores the function, and with this the frontend
+    /// does not parse the text a second time.
+    created_function: Mutex<Option<(String, crate::sql_functions::Definition)>>,
 }
 
 impl PgSessionState {
+    /// Keeps what the CREATE FUNCTION statement with the text `sql`
+    /// defines, for [`Self::take_created_function`].
+    pub(crate) fn keep_created_function(
+        &self,
+        sql: &str,
+        definition: crate::sql_functions::Definition,
+    ) {
+        *self.created_function.lock().unwrap() = Some((sql.to_string(), definition));
+    }
+
+    /// What the CREATE FUNCTION statement with the text `sql` defines, when
+    /// it is the statement that the session translated last.
+    pub(crate) fn take_created_function(
+        &self,
+        sql: &str,
+    ) -> Option<crate::sql_functions::Definition> {
+        let mut created = self.created_function.lock().unwrap();
+        match created.take() {
+            Some((kept, definition)) if kept == sql => Some(definition),
+            _ => None,
+        }
+    }
+
     /// Keeps a statement of `PREPARE`. Fails when the session has one with
     /// the name.
     pub(crate) fn prepare(

@@ -20,7 +20,7 @@ pub(crate) fn result_column_types(
     result_columns
         .iter()
         .map(|result_column| {
-            let info = if let Some(ty) = &result_column.values_condition_type {
+            let info = if let Some(ty) = &result_column.values_type {
                 expression_type(ty, resolver.schema())
             } else {
                 match &result_column.expr {

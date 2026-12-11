@@ -454,30 +454,18 @@ expect @tursopg {
     1
 }
 
-# tursopg does not read an unquoted element with a space inside, such as
-# `- 1`, of a text array literal.
-@compat-gap "type:_text"
 test jsonb-path-with-unquoted-element-with-a-space {
     SELECT coalesce('[1,2]'::jsonb #>> '{- 1}', 'none');
 }
 expect {
     none
 }
-@sqlstate 22P02
-expect @tursopg error {}
 
-# tursopg reads an array literal with two dimensions as an array with one
-# dimension, whose elements are the inner literals, such as `{a}`. PostgreSQL
-# reads each element of both dimensions as a key.
-@compat-gap "type:_text"
 test jsonb-has-any-key-of-two-dimensional-array-literal {
     SELECT '{"a":1}'::jsonb ?| '{ {a}, {b} }';
 }
 expect {
     t
-}
-expect @tursopg {
-    f
 }
 
 # #> returns text in tursopg, not jsonb, as -> does, so || joins text on its

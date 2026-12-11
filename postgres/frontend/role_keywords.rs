@@ -79,6 +79,9 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
         // keyword is not immutable. The engine keeps a policy as its
         // expressions, which the frontend reads with `restore_in_expr`.
         ast::Stmt::CreateIndex { .. } | ast::Stmt::CreatePolicy { .. } => Ok(()),
+        // The text of a function is PostgreSQL text, which the PostgreSQL
+        // parser reads.
+        ast::Stmt::CreateFunction { .. } => Ok(()),
         // These definitions have no expression.
         ast::Stmt::CreateVirtualTable { .. }
         | ast::Stmt::CreateType { .. }
@@ -96,6 +99,7 @@ pub(crate) fn restore_in_stmt(stmt: &mut ast::Stmt) -> Result<()> {
         | ast::Stmt::Delete { .. }
         | ast::Stmt::Detach { .. }
         | ast::Stmt::DropDomain { .. }
+        | ast::Stmt::DropFunction { .. }
         | ast::Stmt::DropIndex { .. }
         | ast::Stmt::DropPolicy { .. }
         | ast::Stmt::DropRole { .. }
@@ -268,7 +272,6 @@ mod tests {
                 for sql in [
                     "CREATE TABLE t (c text CHECK (c <> 'bad'), d text DEFAULT user, \
                      CHECK (c <> user))",
-                    "CREATE VIEW v AS SELECT c, d = user AS same FROM t",
                     "ALTER TABLE t RENAME COLUMN c TO \"user\"",
                     "INSERT INTO t (\"user\") VALUES ('good')",
                 ] {
@@ -282,7 +285,7 @@ mod tests {
                 .execute("INSERT INTO t (\"user\") VALUES (user)")
                 .is_err());
             let rows = conn
-                .prepare("SELECT * FROM v")
+                .prepare("SELECT \"user\", d = user AS same FROM t")
                 .unwrap()
                 .run_collect_rows()
                 .unwrap();

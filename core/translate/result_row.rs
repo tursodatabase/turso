@@ -128,17 +128,6 @@ pub fn emit_select_result(
         }
     }
 
-    // Emit ArrayDecode for result columns that produce array blobs.
-    // Array values are stored as record-format blobs internally; decode
-    // them to JSON text for user-facing display.
-    emit_array_decode_for_results(
-        program,
-        &plan.result_columns,
-        &plan.table_references,
-        start_reg,
-        resolver,
-    )?;
-
     // Handle SELECT DISTINCT deduplication
     if let Distinctness::Distinct { ctx, .. } = &plan.distinctness {
         let distinct_ctx = ctx.as_ref().expect("distinct context must exist");
@@ -583,28 +572,31 @@ pub fn emit_offset(program: &mut ProgramBuilder, jump_to: BranchOffset, reg_offs
     });
 }
 
-/// Emit ArrayDecode for result columns that produce array record blobs.
-/// Array values are stored as record-format blobs internally; this converts
-/// them to JSON text for user-facing display, just before ResultRow.
-pub(crate) fn emit_array_decode_for_results(
-    program: &mut ProgramBuilder,
-    result_columns: &[ResultSetColumn],
+/// How each result column is shown to the client when it is an array: arrays are stored as record
+/// blobs, and ResultRow writes them as text with the OUTPUT of the element type. A column that is not
+/// an array has None. The SELECTs of a compound query give one type to each column together, so a
+/// column is an array when any of them says so, as a NULL in one of them does not.
+pub(crate) fn array_decode_for_results(
+    branches: &[&[ResultSetColumn]],
     table_references: &TableReferences,
-    start_reg: usize,
     resolver: &Resolver,
-) -> Result<()> {
-    if program.flags.reads_stored_values() {
-        return Ok(());
-    }
+) -> Vec<Option<Option<crate::types::TextOutput>>> {
     let env = TypeEnv::new(Some(table_references), resolver);
-    for (i, rc) in result_columns.iter().enumerate() {
-        let ty = type_of(&rc.expr, &env);
-        if ty.is_array() {
-            program.emit_insn(Insn::ArrayDecode {
-                reg: start_reg + i,
-                element_output: ty.element_output(resolver.schema()),
-            });
-        }
+    let width = branches.first().map_or(0, |columns| columns.len());
+    let decode: Vec<_> = (0..width)
+        .map(|column| {
+            branches.iter().find_map(|columns| {
+                let rc = columns.get(column)?;
+                let ty = rc
+                    .values_type
+                    .clone()
+                    .unwrap_or_else(|| type_of(&rc.expr, &env));
+                ty.is_array().then(|| ty.element_output(resolver.schema()))
+            })
+        })
+        .collect();
+    if decode.iter().all(Option::is_none) {
+        return Vec::new();
     }
-    Ok(())
+    decode
 }

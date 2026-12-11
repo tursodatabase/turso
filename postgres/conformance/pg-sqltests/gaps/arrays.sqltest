@@ -6,11 +6,6 @@
 # gives the PostgreSQL answer, the tursopg run fails with "gap fixed": then
 # delete only `@compat-gap` and the `expect @tursopg` block, and keep the
 # test.
-#
-# While a query runs, an array is a binary record. tursopg converts it to
-# the text the client sees at the end of every SELECT, including a SELECT
-# inside a subquery or one that feeds CREATE TABLE AS, so the outer query
-# receives text and reads it as no array.
 
 @database :memory:
 
@@ -19,18 +14,13 @@ setup t_arr {
     INSERT INTO t VALUES (2, ARRAY[7]), (1, ARRAY[5,6]);
 }
 
-@compat-gap "syntax:array subscript of a subquery column"
 test array-subscript-of-subquery-literal {
     SELECT s.e[1] FROM (SELECT ARRAY[10,20,30] AS e) s;
 }
 expect {
     10
 }
-expect @tursopg {
 
-}
-
-@compat-gap "syntax:array subscript of a subquery column"
 @setup t_arr
 test array-subscript-of-ordered-subquery-column {
     SELECT x[1] FROM (SELECT a AS x FROM t ORDER BY id) s;
@@ -39,13 +29,7 @@ expect {
     5
     7
 }
-expect @tursopg {
 
-
-}
-
-# tursopg returns the bytes of the binary record as text.
-@compat-gap "cast:int[] -> text"
 @setup t_arr
 test array-column-cast-to-text {
     SELECT CASE WHEN a::text = '{5,6}' THEN '{5,6}' ELSE 'other text' END FROM t WHERE id = 1;
@@ -53,21 +37,13 @@ test array-column-cast-to-text {
 expect {
     {5,6}
 }
-expect @tursopg {
-    other text
-}
 
-@compat-gap "cast:int[] -> integer"
 test array-cast-to-int {
     SELECT CAST(ARRAY[1,2] AS int);
 }
 @sqlstate 42846
 expect error {}
-expect @tursopg {
-    0
-}
 
-@compat-gap "syntax:create table as with array column"
 @setup t_arr
 test ctas-array-column-subscript {
     CREATE TABLE c AS SELECT a FROM t;
@@ -77,15 +53,44 @@ expect {
     5
     7
 }
+
+# PostgreSQL refuses to subscript a value that is not an array: `(a[2])[1]` of a
+# column of integer arrays subscripts an integer. tursopg gives NULL.
+@compat-gap "syntax:subscript of a value that is not an array"
+test subscript-of-a-subscript-of-an-array-of-one-dimension {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES ('{{repeat:1:{}}1,2,3}');
+    SELECT (a[2])[1] FROM src;
+}
+@sqlstate 42804
+expect error {}
 expect @tursopg {
 
+}
+
+@compat-gap "syntax:subscript of a value that is not an array"
+test subscript-of-a-subscript-of-an-array-of-two-dimensions {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES ('{{repeat:1:{}}{{repeat:1:{}}1,2},{{repeat:1:{}}3,4}}');
+    SELECT (a[2])[1] FROM src;
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+
+}
+
+@compat-gap "syntax:subscript of a value that is not an array"
+test subscript-of-an-integer {
+    SELECT (1)[1];
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
 
 }
 
 # An array of more than one dimension is an array of arrays in a record.
-# tursopg accepts inner arrays of different lengths and reads the length of
-# a dimension from the first inner array.
-@compat-gap "type:_int4"
 test ragged-array-is-refused {
     SELECT array_length(ARRAY[ARRAY[1,2],ARRAY[3]], 2);
 }
@@ -93,35 +98,20 @@ test ragged-array-is-refused {
 expect error {
     multidimensional arrays must have array expressions with matching dimensions
 }
-expect @tursopg {
-    2
-}
 
-# tursopg has no text form for an array of more than one dimension. It
-# refuses the text of one, and it prints each inner array as the bytes of
-# its record. The texts below are joined from parts, because the test files
-# read two braces in a row as a macro.
-@compat-gap "type:_int4"
+# The texts below are joined from parts, because the test files read two braces in a row as a macro.
 test two-dimensional-array-text-input {
     SELECT array_length(('{' || '{1,2},{3,4}' || '}')::int[][], 1);
 }
 expect {
     2
 }
-@sqlstate 23000
-expect @tursopg error {
-    cannot cast a non-array value to an array
-}
 
-@compat-gap "type:_bool"
 test two-dimensional-boolean-array-text-output {
     SELECT ARRAY[ARRAY[true,false],ARRAY[false,true]];
 }
 expect {
     {{repeat:1:{}}{t,f},{f,t}}
-}
-expect @tursopg {
-    {"\\\\x030908","\\\\x030809"}
 }
 
 test boolean-array-prints-t-and-f {
@@ -131,15 +121,11 @@ expect {
     {t,f}|{t}
 }
 
-@compat-gap "type:_int4"
 test two-dimensional-array-text-output {
     SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]]::text = '{' || '{1,2},{3,4}' || '}';
 }
 expect {
     t
-}
-expect @tursopg {
-    f
 }
 
 @compat-gap "function:array_dims"
@@ -212,4 +198,53 @@ test equality-of-arrays-of-different-element-types {
 @sqlstate 42883
 expect error {
     operator does not exist: integer\[\] = text\[\]
+}
+
+# PostgreSQL ignores the number of `[]` of a type name, so a type can have any
+# number of them. tursopg keeps the number of dimensions of a column in three
+# bits, and refuses a type with more than 7.
+@compat-gap "type:array with more than 7 declared dimensions"
+test an-array-column-declared-with-eight-dimensions {
+    CREATE TABLE t (a int[][][][][][][][]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}1}');
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}1}
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "type:array with more than 7 declared dimensions"
+test a-cast-to-an-array-declared-with-eight-dimensions {
+    SELECT ARRAY[1]::int[][][][][][][][];
+}
+expect {
+    {{repeat:1:{}}1}
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "type:array of the elements of a FROM-clause unnest"
+test array-of-the-elements-of-a-from-clause-unnest-as-text {
+    SELECT (ARRAY(SELECT x FROM unnest(ARRAY[1.5::float8, 1e20::float8]) x))::text;
+}
+expect {
+    {1.5,1e+20}
+}
+@sqlstate 0A000
+expect @tursopg error {
+}
+
+@compat-gap "type:array of the elements of a FROM-clause unnest"
+test array-of-the-elements-of-a-from-clause-unnest-as-a-result {
+    SELECT ARRAY(SELECT x FROM unnest(ARRAY[1.5::float8, 1e20::float8]) x);
+}
+expect {
+    {1.5,1e+20}
+}
+expect @tursopg {
+    {1.5,100000000000000000000.0}
 }

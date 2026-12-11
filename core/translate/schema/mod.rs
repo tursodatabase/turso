@@ -30,10 +30,12 @@ use crate::schema::{
     RelationKind, Schema, SchemaObjectType, StructDef, Table, Type, TypeDef, TypeDefKind, UnionDef,
     SQLITE_SEQUENCE_TABLE_NAME, TURSO_TYPES_TABLE_NAME,
 };
+use crate::security::permission::Object;
 use crate::stats::STATS_TABLE;
 use crate::storage::pager::CreateBTreeFlags;
 use crate::translate::catalog::CatalogContext;
 use crate::translate::collate::CollationSeq;
+use crate::translate::delete::emit_delete_of_dropped_table;
 use crate::translate::emitter::{prepare_cdc_if_necessary, Resolver};
 use crate::translate::expr::expr_type::{
     dialect_cast_source, first_and_third_arguments, iif_values, query_column_type,
@@ -42,11 +44,11 @@ use crate::translate::expr::expr_type::{
 use crate::translate::expr::{
     bind_self_reference, takes_input_of_type, walk_expr, SelfReference, WalkControl,
 };
-use crate::translate::fkeys::{emit_fk_drop_child_table_check, emit_fk_drop_table_check};
 use crate::translate::index::check_index_key_column_type;
 use crate::translate::plan::{compound_column_affinity, Plan, QueryDestination};
 use crate::translate::select::{emit_select_plan, prepare_select_plan};
-use crate::translate::{ProgramBuilder, ProgramBuilderOpts};
+use crate::translate::stored_names::StoredNames;
+use crate::translate::{roles, ProgramBuilder, ProgramBuilderOpts};
 use crate::types::Conversion;
 use crate::util::{
     check_expr_references_column, column_declared_type, dequote, escape_sql_string_literal,
@@ -672,8 +674,9 @@ fn validate(
     table_name: &str,
     namespace: NamespaceRef,
     binder: &Resolver,
-    is_nested: bool,
+    connection: &Arc<Connection>,
 ) -> Result<()> {
+    let is_nested = connection.is_nested_stmt();
     let resolver = &binder.catalog;
     if let ast::CreateTableBody::ColumnsAndConstraints {
         options,
@@ -690,7 +693,9 @@ fn validate(
             let col_i = &columns[i];
             for constraint in &col_i.constraints {
                 match &constraint.constraint {
-                    ast::ColumnConstraint::Default(expr) => validate_default_expr(expr, col_i)?,
+                    ast::ColumnConstraint::Default(expr) => {
+                        validate_default_expr(expr, col_i)?;
+                    }
                     ast::ColumnConstraint::Collate { collation_name } => {
                         let collation = resolver.resolve_collation(collation_name.as_str())?;
                         if collation.is_custom() {
@@ -824,7 +829,7 @@ fn validate(
                     check_index_key_column_type(column, &table, resolver)?;
                 }
             }
-            check_foreign_key_targets(&table, namespace, binder)?;
+            check_foreign_key_targets(&table, namespace, binder, connection)?;
         }
         table.check_keys_are_not_lossy(resolver.schema())?;
         table.check_stored_columns_have_no_composite_types(resolver.schema())?;
@@ -833,22 +838,62 @@ fn validate(
 }
 
 /// Lets the dialect refuse a foreign key of the new table `table` that
-/// references a table or columns that cannot be its parent key.
+/// references a table or columns that cannot be its parent key, or columns
+/// whose types cannot be compared with the types of its own columns, and
+/// checks that the role may reference the parent table.
 fn check_foreign_key_targets(
     table: &BTreeTable,
     namespace: NamespaceRef,
     binder: &Resolver,
+    connection: &Arc<Connection>,
 ) -> Result<()> {
+    let checks = binder.catalog.dialect.checks();
+    let schema = binder.catalog.schema();
     for fk in &table.foreign_keys {
-        binder
-            .catalog
-            .dialect
-            .checks()
-            .check_foreign_key_target(&|| {
-                foreign_key_target_problem(fk, table, true, namespace, binder)
-            })?;
+        checks.check_foreign_key_target(&|| {
+            foreign_key_target_problem(fk, table, true, namespace, binder)
+        })?;
+        check_references_privilege(fk, namespace.database_id, binder, connection)?;
+        // PostgreSQL checks the privilege before the types. A dialect that
+        // accepts a key to a table that does not exist, as SQLite does, has no
+        // column types to check.
+        if references_new_table(fk, table, namespace) {
+            checks.check_foreign_key_column_types(schema, fk, table, table)?;
+        } else if let Some(parent) =
+            schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+        {
+            checks.check_foreign_key_column_types(schema, fk, table, &parent)?;
+        }
     }
     Ok(())
+}
+
+/// Fails when the role lacks the REFERENCES privilege on the parent table of
+/// `fk`, as in PostgreSQL: the checks of the foreign key read the parent
+/// table. A parent that the schema does not have yet is the new table itself.
+pub(crate) fn check_references_privilege(
+    fk: &ForeignKey,
+    database_id: usize,
+    resolver: &Resolver,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    let parent = resolver.with_schema(database_id, |s| {
+        s.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+    });
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    roles::check_privilege(
+        resolver,
+        connection,
+        NamespaceRef {
+            database_id,
+            id: fk.parent_namespace,
+        },
+        parent.name.as_str(),
+        ast::Privilege::References,
+        || Object::Table(parent.name.as_str().to_string()),
+    )
 }
 
 /// Fails when `columns`, the child columns of a FOREIGN KEY table
@@ -884,9 +929,7 @@ pub(crate) fn foreign_key_target_problem<'a>(
     use ForeignKeyTargetProblem::*;
     let schema = binder.catalog.schema();
     let parent_table = fk.parent_table.as_str();
-    let references_itself = table_is_new
-        && fk.parent_namespace == namespace.id
-        && fk.parent_table.is(table.name.as_str());
+    let references_itself = table_is_new && references_new_table(fk, table, namespace);
     let existing_parent;
     let parent = if references_itself {
         table
@@ -988,6 +1031,12 @@ pub(crate) fn foreign_key_target_problem<'a>(
         });
     }
     None
+}
+
+/// Whether `fk`, a foreign key of the new table `table` in `namespace`,
+/// references `table` itself.
+fn references_new_table(fk: &ForeignKey, table: &BTreeTable, namespace: NamespaceRef) -> bool {
+    fk.parent_namespace == namespace.id && fk.parent_table.is(table.name.as_str())
 }
 
 /// A unique key of a parent table that can be the parent key of a foreign
@@ -1233,6 +1282,7 @@ struct CtasInfo {
     plan: Plan,
     schema_sql: String,
     column_names: Vec<String>,
+    strict: bool,
 }
 
 /// Pre-plan the SELECT to derive the schema for a CTAS table.
@@ -1286,6 +1336,7 @@ fn derive_ctas_schema(
 
     let mut sql_parts = Vec::with_capacity(result_columns.len());
     let mut col_defs = Vec::with_capacity(result_columns.len());
+    let mut declared = Vec::with_capacity(result_columns.len());
 
     for (column_index, (col, name)) in result_columns.iter().zip(&names).enumerate() {
         // Names come from the leftmost arm, but compound affinity can weaken its type.
@@ -1294,13 +1345,28 @@ fn derive_ctas_schema(
             .map(|arms| compound_column_affinity(arms, column_index, resolver).short_type_name())
             .unwrap_or_else(|| col.declared_type(table_refs, resolver));
 
-        let ty = registered_type_to_declare(&plan, column_index, resolver, connection)
-            .unwrap_or_else(|| ty.to_string());
+        let (ty, array_dimensions) =
+            registered_type_to_declare(&plan, column_index, resolver, connection)
+                .unwrap_or_else(|| (ty.to_string(), 0));
+        declared.push((name, ty, array_dimensions));
+    }
+
+    // A STRICT table has a type for each column. A column with none keeps its values as they are.
+    let strict = declared.iter().any(|(_, _, dimensions)| *dimensions > 0);
+    for (name, ty, array_dimensions) in declared {
+        let ty = if ty.is_empty() && strict {
+            "ANY".to_string()
+        } else {
+            ty
+        };
         let quoted = quote_identifier(name);
         if ty.is_empty() {
             sql_parts.push(quoted);
         } else {
-            sql_parts.push(format!("{quoted} {ty}"));
+            sql_parts.push(format!(
+                "{quoted} {ty}{}",
+                "[]".repeat(array_dimensions as usize)
+            ));
         }
 
         let col_type = if ty.is_empty() {
@@ -1309,7 +1375,7 @@ fn derive_ctas_schema(
             Some(ast::Type {
                 name: ty,
                 size: None,
-                array_dimensions: 0,
+                array_dimensions,
             })
         };
         col_defs.push(ColumnDefinition {
@@ -1322,32 +1388,47 @@ fn derive_ctas_schema(
     let info = CtasInfo {
         plan,
         column_names: names,
-        schema_sql: format!("CREATE TABLE {table_name_in_sql}({})", sql_parts.join(",")),
+        schema_sql: format!(
+            "CREATE TABLE {table_name_in_sql}({}){}",
+            sql_parts.join(","),
+            if strict { " STRICT" } else { "" }
+        ),
+        strict,
     };
     Ok((info, col_defs))
 }
 
-/// The name of the registered type to declare for result column `column`
-/// when the dialect keeps the type of a column in CREATE TABLE AS. A type that
-/// changes the stored value is not kept: [check_ctas_column_types] asks the
-/// dialect about it.
+/// The name of the registered type to declare for result column `column`, and the dimensions of
+/// the array it declares, when the dialect keeps the type of a column in CREATE TABLE AS. A type
+/// that changes the stored value is not kept: [check_ctas_column_types] asks the dialect about it.
 fn registered_type_to_declare(
     plan: &Plan,
     column: usize,
     resolver: &Resolver,
     connection: &Arc<Connection>,
-) -> Option<String> {
+) -> Option<(String, u32)> {
     if !connection.dialect().ctas_declares_registered_types() {
         return None;
     }
-    match query_column_type(plan, column, resolver) {
+    let (element, dimensions) = match query_column_type(plan, column, resolver) {
+        ExprType::Array {
+            element,
+            dimensions,
+        } => (*element, dimensions),
+        element => (element, 0),
+    };
+    let name = match element {
         ExprType::Custom { type_def, .. }
             if type_def.is_builtin && !type_def.is_domain && !type_def.changes_stored_value() =>
         {
-            Some(type_def.stored_name().to_string())
+            type_def.stored_name().to_string()
         }
-        _ => None,
-    }
+        ExprType::Untyped | ExprType::Builtin(BuiltinType::Text) if dimensions > 0 => {
+            "text".to_string()
+        }
+        _ => return None,
+    };
+    Some((name, dimensions))
 }
 
 /// The new CTAS table types its columns with SQLite declared types, so the
@@ -1534,7 +1615,7 @@ pub fn translate_create_table(
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
-    bound_sequence_names: bool,
+    stored_names: StoredNames,
 ) -> Result<()> {
     // For CTAS, extract the SELECT, determine column info, and convert to a
     // regular ColumnsAndConstraints body + separate SELECT for data insertion.
@@ -1552,10 +1633,14 @@ pub fn translate_create_table(
                 program,
                 connection,
             )?;
+            let mut options = ast::TableOptions::empty();
+            if info.strict {
+                options.strict_text = Some("STRICT".to_string());
+            }
             let body = ast::CreateTableBody::ColumnsAndConstraints {
                 columns: col_defs,
                 constraints: vec![],
-                options: ast::TableOptions::empty(),
+                options,
             };
             (body, Some(info))
         }
@@ -1596,50 +1681,15 @@ pub fn translate_create_table(
     let opts = ProgramBuilderOpts::new(1, 30, 1);
     program.extend(&opts);
 
-    if !connection.is_mvcc_bootstrap_connection()
-        && is_reserved_object_name(
-            connection.dialect().supports_namespaces(),
-            &normalized_tbl_name,
-        )
-        && !connection.is_nested_stmt()
-    {
-        bail_parse_error!(
-            "Object name reserved for internal use: {}",
-            tbl_name.name.as_str()
-        );
-    }
-
-    if relation_name_is_taken(resolver, namespace, &normalized_tbl_name, if_not_exists)? {
+    if table_name_is_taken(
+        &tbl_name,
+        namespace,
+        &normalized_tbl_name,
+        if_not_exists,
+        resolver,
+        connection,
+    )? {
         return Ok(());
-    }
-    // Check for name conflicts with existing schema objects
-    if let Some(object_type) = resolver.with_schema(database_id, |s| {
-        s.get_object_type(namespace.id, &normalized_tbl_name)
-    }) {
-        match object_type {
-            // IF NOT EXISTS suppresses errors for table/view conflicts
-            SchemaObjectType::Table | SchemaObjectType::View if if_not_exists => {
-                return Ok(());
-            }
-            _ => {
-                // SQLite echoes the new table's name token as written
-                // (`table "t" already exists`), except when the name clashes
-                // with an index, which gets its own message shape.
-                let token = crate::util::identifier_token_for_error(&tbl_name.name);
-                match object_type {
-                    SchemaObjectType::Table => {
-                        bail_parse_error!("table {} already exists", token)
-                    }
-                    SchemaObjectType::View => {
-                        bail_parse_error!("view {} already exists", token)
-                    }
-                    SchemaObjectType::Index => bail_parse_error!(
-                        "there is already an index named {}",
-                        tbl_name.name.as_str()
-                    ),
-                }
-            }
-        }
     }
 
     // The column types are checked after the name is known to be free, so IF NOT
@@ -1650,13 +1700,7 @@ pub fn translate_create_table(
 
     // Like SQLite, the body is only checked when the table is really created,
     // so IF NOT EXISTS on an existing table succeeds whatever the body says.
-    validate(
-        &body,
-        &normalized_tbl_name,
-        namespace,
-        resolver,
-        connection.is_nested_stmt(),
-    )?;
+    validate(&body, &normalized_tbl_name, namespace, resolver, connection)?;
     let mut has_autoincrement = false;
     if let ast::CreateTableBody::ColumnsAndConstraints {
         columns,
@@ -1863,7 +1907,7 @@ pub fn translate_create_table(
         .collect();
     let text = if let Some(ref info) = ctas_info {
         TableText::FromSelect(&info.schema_sql)
-    } else if bound_sequence_names {
+    } else if stored_names == StoredNames::Bound {
         TableText::Rewritten
     } else {
         TableText::Statement(input)
@@ -1968,6 +2012,63 @@ pub fn translate_create_table(
     });
 
     Ok(())
+}
+
+/// Whether a relation of `namespace` already has `normalized_tbl_name`, the
+/// name of a new table. Ok(true) when `if_not_exists` makes the statement
+/// skip; an error when the name is reserved, or taken and IF NOT EXISTS
+/// does not cover it; Ok(false) when the name is free.
+pub(crate) fn table_name_is_taken(
+    tbl_name: &ast::QualifiedName,
+    namespace: NamespaceRef,
+    normalized_tbl_name: &str,
+    if_not_exists: bool,
+    resolver: &Resolver,
+    connection: &Connection,
+) -> Result<bool> {
+    if !connection.is_mvcc_bootstrap_connection()
+        && is_reserved_object_name(
+            connection.dialect().supports_namespaces(),
+            normalized_tbl_name,
+        )
+        && !connection.is_nested_stmt()
+    {
+        bail_parse_error!(
+            "Object name reserved for internal use: {}",
+            tbl_name.name.as_str()
+        );
+    }
+
+    if relation_name_is_taken(resolver, namespace, normalized_tbl_name, if_not_exists)? {
+        return Ok(true);
+    }
+    // Check for name conflicts with existing schema objects
+    let Some(object_type) = resolver.with_schema(namespace.database_id, |s| {
+        s.get_object_type(namespace.id, normalized_tbl_name)
+    }) else {
+        return Ok(false);
+    };
+    match object_type {
+        // IF NOT EXISTS suppresses errors for table/view conflicts
+        SchemaObjectType::Table | SchemaObjectType::View if if_not_exists => Ok(true),
+        _ => {
+            // SQLite echoes the new table's name token as written
+            // (`table "t" already exists`), except when the name clashes
+            // with an index, which gets its own message shape.
+            let token = crate::util::identifier_token_for_error(&tbl_name.name);
+            match object_type {
+                SchemaObjectType::Table => {
+                    bail_parse_error!("table {} already exists", token)
+                }
+                SchemaObjectType::View => {
+                    bail_parse_error!("view {} already exists", token)
+                }
+                SchemaObjectType::Index => {
+                    bail_parse_error!("there is already an index named {}", tbl_name.name.as_str())
+                }
+            }
+        }
+    }
 }
 
 /// Asks the dialect whether the DEFAULT of `column` can be written to it.
@@ -2398,20 +2499,7 @@ pub fn translate_drop_table(
             dependents,
         ));
     }
-    // Check if foreign keys are enabled and if this table is referenced by foreign keys
-    // Fire FK actions (CASCADE, SET NULL, SET DEFAULT) or check for violations (RESTRICT, NO ACTION)
-    if connection.foreign_keys_enabled()
-        && resolver.with_schema(database_id, |s| {
-            s.any_resolved_fks_referencing(namespace.id, name)
-        })
-    {
-        emit_fk_drop_table_check(program, resolver, name, connection, namespace)?;
-    }
-    if connection.foreign_keys_enabled()
-        && resolver.with_schema(database_id, |s| s.has_child_fks(namespace.id, name))
-    {
-        emit_fk_drop_child_table_check(program, resolver, name, namespace)?;
-    }
+    emit_delete_of_dropped_table(program, resolver, connection, &tbl_name, &table, namespace)?;
     // r1 and r2. The catalog may overwrite both while it deletes its rows.
     // r2 then gets the root page that `Destroy` moved, as in SQLite's
     // bytecode.
@@ -3004,6 +3092,14 @@ fn validate_type_expr(expr: &ast::Expr, kind: &str, resolver: &CatalogContext) -
                 if filter_over.over_clause.is_some() {
                     bail_parse_error!("window functions prohibited in {kind} expressions");
                 }
+                // An SQL function could cast to the type, and the cast would
+                // then inline the function again, without end. A domain or
+                // type also keeps values that the function computed.
+                resolver.refuse_sql_function_call(
+                    name.as_str(),
+                    args.len(),
+                    &format!("{kind} expressions"),
+                )?;
                 if let Some(func) = resolver.resolve_function(name.as_str(), args.len())? {
                     if func.is_aggregate() {
                         bail_parse_error!(

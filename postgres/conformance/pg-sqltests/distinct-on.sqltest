@@ -489,6 +489,7 @@ expect {
 }
 
 @setup rows
+@compat-gap "syntax:create-view"
 test view {
     CREATE VIEW v AS SELECT DISTINCT ON (a) a, b FROM t ORDER BY a, b;
     SELECT * FROM v WHERE b > 6 ORDER BY a;
@@ -497,6 +498,8 @@ expect {
     1|10
     3|7
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 @setup rows
 test error-order-by-does-not-start-with-the-key {

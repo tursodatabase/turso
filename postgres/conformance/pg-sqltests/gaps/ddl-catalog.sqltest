@@ -20,11 +20,6 @@ setup t_id {
     CREATE TABLE t (id int);
 }
 
-setup t_id_view_v {
-    CREATE TABLE t (id int);
-    CREATE VIEW v AS SELECT id FROM t;
-}
-
 setup type_mood {
     CREATE TYPE mood AS ENUM ('happy', 'sad');
 }
@@ -43,14 +38,12 @@ setup p_a_b_c_x_y_fkey {
     CREATE TABLE c (x int, y int, CONSTRAINT c_xy_fkey FOREIGN KEY (x, y) REFERENCES p (a, b));
 }
 
-@backend postgres
-setup auth_uid_on_postgres {
+setup auth_uid {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT nullif(current_setting('request.jwt.claim.sub', true), '')::uuid $$;
 }
 
-@backend postgres
-setup auth_uid_from_claims_on_postgres {
+setup auth_uid_from_claims {
     CREATE SCHEMA auth;
     CREATE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $$ SELECT coalesce(nullif(current_setting('request.jwt.claim.sub', true), ''), (nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> 'sub'))::uuid $$;
 }
@@ -351,35 +344,44 @@ expect {
 }
 
 # E-20: view in pg_class relkind v
-@setup t_id_view_v
+@compat-gap "syntax:create-view"
 test view-in-pg-class-relkind-v {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     SELECT relname, relkind FROM pg_class WHERE relname IN ('t', 'v') ORDER BY relname;
 }
 expect {
     t|r
     v|v
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # E-21: pg_views
-@setup t_id_view_v
 @compat-gap "syntax:catalog"
 test pg-views {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     SELECT schemaname, viewname FROM pg_views WHERE schemaname = 'public';
 }
 expect {
     public|v
 }
-@sqlstate 42P01
+@sqlstate 0A000
 expect @tursopg error {}
 
 # E-22: view columns in pg_attribute
-@setup t_id_view_v
+@compat-gap "syntax:create-view"
 test view-columns-in-pg-attribute {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     SELECT a.attname, format_type(a.atttypid, a.atttypmod) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid WHERE c.relname = 'v' AND a.attnum > 0;
 }
 expect {
     id|integer
 }
+@sqlstate 0A000
+expect @tursopg error {}
 # E-23: pg_enum
 @setup type_mood
 test pg-enum {
@@ -430,15 +432,11 @@ expect {
 
 # E-28: serial column default in pg_attrdef
 @setup t_id_serial
-@compat-gap "function:pg_get_expr"
 test serial-column-default-in-pg-attrdef {
     SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef WHERE adrelid = (SELECT oid FROM pg_class WHERE relname = 't');
 }
 expect {
     nextval('t_id_seq'::regclass)
-}
-expect @tursopg {
-    nextval ('__turso_ns1_t_id_seq')
 }
 
 # E-29: serial internal tables visible
@@ -707,14 +705,11 @@ expect {
 }
 
 # E-46: CREATE FUNCTION language sql
-@compat-gap "syntax:create-function"
 test create-function-language-sql {
     CREATE FUNCTION f() RETURNS int LANGUAGE sql AS $$ SELECT 1 $$;
 }
 expect {
 }
-@sqlstate 0A000
-expect @tursopg error {}
 
 # E-47: CREATE TRIGGER
 @setup t_id
@@ -780,6 +775,7 @@ expect {
 }
 
 # E-53: DROP TABLE CASCADE with dependent view
+@compat-gap "syntax:create-view"
 test drop-table-cascade-with-dependent-view {
     CREATE TABLE t (id int);
     CREATE VIEW v AS SELECT id FROM t;
@@ -789,14 +785,20 @@ test drop-table-cascade-with-dependent-view {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # E-54: DROP TABLE without CASCADE blocked by view
-@setup t_id_view_v
+@compat-gap "syntax:create-view"
 test drop-table-without-cascade-blocked-by-view {
+    CREATE TABLE t (id int);
+    CREATE VIEW v AS SELECT id FROM t;
     DROP TABLE t;
 }
 @sqlstate 2BP01
 expect error {}
+@sqlstate 0A000
+expect @tursopg error {}
 
 # E-55: SAVEPOINT / ROLLBACK TO
 test savepoint-rollback-to {
@@ -929,7 +931,7 @@ expect {
 }
 
 # E-67: DEFAULT auth.uid() column read back
-@setup auth_uid_on_postgres
+@setup auth_uid
 test default-auth-uid-column-read-back {
     CREATE TABLE t (id int, owner uuid DEFAULT auth.uid());
     INSERT INTO t (id, owner) VALUES (1, 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11');
@@ -1032,7 +1034,7 @@ expect {
 }
 
 # E-87: CHECK calling auth.uid()
-@setup auth_uid_from_claims_on_postgres
+@setup auth_uid_from_claims
 test check-calling-auth-uid {
     CREATE TABLE t (owner uuid CHECK (owner = auth.uid()));
 }
@@ -1133,10 +1135,7 @@ expect @tursopg {
 }
 
 # PostgreSQL skips CREATE TABLE IF NOT EXISTS when the table already exists,
-# before it resolves a regclass constant in a column default. tursopg resolves
-# regclass constants before it checks IF NOT EXISTS, so a name with no
-# relation still returns an error.
-@compat-gap "syntax:create-table"
+# before it resolves a regclass constant in a column default.
 test create-table-if-not-exists-skips-unknown-regclass-default {
     CREATE TABLE c (x int);
     CREATE TABLE IF NOT EXISTS c (x regclass DEFAULT 'nosuch'::regclass);
@@ -1145,10 +1144,17 @@ test create-table-if-not-exists-skips-unknown-regclass-default {
 expect {
     0
 }
-@sqlstate 42P01
-expect @tursopg error {
-    relation "nosuch" does not exist
+
+# PostgreSQL checks CREATE on the schema before it skips CREATE TABLE IF NOT
+# EXISTS of a table that exists.
+test create-table-if-not-exists-with-unknown-regclass-default-without-create-privilege {
+    CREATE TABLE c (x int);
+    CREATE ROLE ine_regclass_role;
+    SET ROLE ine_regclass_role;
+    CREATE TABLE IF NOT EXISTS c (x int DEFAULT 'nosuch'::regclass::int);
 }
+@sqlstate 42501
+expect error {permission denied for schema public}
 
 # E-98: pg_policies
 @setup t_id_s_policy_p
@@ -1502,4 +1508,12 @@ test a-built-in-type-is-not-a-type-of-public {
 @sqlstate 42704
 expect error {
     type "public.int4" does not exist
+}
+
+test sequence-declared-type-in-pg-sequences {
+    CREATE SEQUENCE gap_typed_seq AS integer;
+    SELECT data_type, max_value FROM pg_sequences WHERE sequencename = 'gap_typed_seq';
+}
+expect {
+    integer|2147483647
 }

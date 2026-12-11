@@ -8,6 +8,7 @@ use turso_ext::{
 };
 
 use crate::translate::collate::{CollationSeq, TextCollation};
+use crate::vdbe::array_value::MAX_DIMENSIONS;
 use crate::LimboError;
 
 pub type ContextCollationFunction = unsafe extern "C" fn(
@@ -1126,6 +1127,13 @@ pub enum ScalarFunc {
     // Sequence functions
     NextVal,
     CurrVal,
+    /// currval of a name that the statement computes when it runs. The
+    /// translator makes it from a call of currval whose argument is not a
+    /// string literal. PostgreSQL looks such a name up when the statement
+    /// runs, as the current role, so the lookup needs USAGE on the namespace
+    /// that the name gives. A string literal is looked up when the statement
+    /// is analyzed.
+    CurrValOfComputedName,
     SetVal,
 }
 
@@ -1238,7 +1246,10 @@ impl Deterministic for ScalarFunc {
             | ScalarFunc::UnionValueFunc
             | ScalarFunc::UnionTagFunc
             | ScalarFunc::UnionExtractFunc => true,
-            ScalarFunc::NextVal | ScalarFunc::CurrVal | ScalarFunc::SetVal => false,
+            ScalarFunc::NextVal
+            | ScalarFunc::CurrVal
+            | ScalarFunc::CurrValOfComputedName
+            | ScalarFunc::SetVal => false,
         }
     }
 }
@@ -1301,6 +1312,7 @@ impl ScalarFunc {
             | Self::ArrayPosition
             | Self::NextVal
             | Self::CurrVal
+            | Self::CurrValOfComputedName
             | Self::SetVal => ResultType::Declared(ReturnType::Integer),
             Self::Glob
             | Self::Like
@@ -1476,6 +1488,7 @@ impl ScalarFunc {
             | Self::UnionExtractFunc
             | Self::NextVal
             | Self::CurrVal
+            | Self::CurrValOfComputedName
             | Self::SetVal => false,
             #[cfg(feature = "fs")]
             #[cfg(not(target_family = "wasm"))]
@@ -1610,7 +1623,7 @@ impl Display for ScalarFunc {
             Self::UnionTagFunc => "union_tag",
             Self::UnionExtractFunc => "union_extract",
             Self::NextVal => "nextval",
-            Self::CurrVal => "currval",
+            Self::CurrVal | Self::CurrValOfComputedName => "currval",
             Self::SetVal => "setval",
         };
         write!(f, "{str}")
@@ -1766,7 +1779,7 @@ impl ScalarFunc {
             | Self::ArrayPosition
             | Self::ArrayOverlap
             | Self::ArrayContainsAll => &[2],
-            Self::ArraySlice => &[3],
+            Self::ArraySlice => &ARRAY_SLICE_ARITIES,
             Self::StringToArray => &[2, 3],
             Self::ArrayToString => &[2, 3],
             // Struct/Union functions
@@ -1779,7 +1792,7 @@ impl ScalarFunc {
             Self::UnionTagFunc => &[1],      // union_tag(col)
             Self::UnionExtractFunc => &[2],  // union_extract(col, 'tag')
             // Sequence functions
-            Self::NextVal | Self::CurrVal => &[1],
+            Self::NextVal | Self::CurrVal | Self::CurrValOfComputedName => &[1],
             Self::SetVal => &[2, 3],
         }
     }
@@ -2373,3 +2386,14 @@ pub struct FunctionListEntry {
     pub narg: i32,               // -1 = variable
     pub deterministic: bool,
 }
+
+/// The array and a lower and an upper bound for each of up to MAX_DIMENSIONS dimensions.
+static ARRAY_SLICE_ARITIES: [i32; MAX_DIMENSIONS as usize] = {
+    let mut arities = [0; MAX_DIMENSIONS as usize];
+    let mut dimensions = 0;
+    while dimensions < arities.len() {
+        arities[dimensions] = 1 + 2 * (dimensions as i32 + 1);
+        dimensions += 1;
+    }
+    arities
+};

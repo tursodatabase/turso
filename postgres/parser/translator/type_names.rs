@@ -209,10 +209,9 @@ fn last_first(offsets: &RefCell<BTreeMap<usize, String>>) -> Vec<(usize, String)
 
 /// Whether a CAST to `written` may write a type modifier.
 pub(super) fn takes_modifier_in_cast(written: &WrittenType) -> bool {
-    written.dimensions == 0
-        && ["varchar", "bpchar", "numeric"]
-            .iter()
-            .any(|takes| written.base.eq_ignore_ascii_case(takes))
+    ["varchar", "bpchar", "numeric"]
+        .iter()
+        .any(|takes| written.base.eq_ignore_ascii_case(takes))
 }
 
 /// FIXME(pg-catalog): This lowers PostgreSQL types to SQLite types in the parser (oid and the serial types to INTEGER; the element type of most arrays), so the PostgreSQL type is gone before the cast is checked. float4, float8, text and uuid keep their PostgreSQL name, which the cast table of the frontend reads, and the integer types keep the name they are registered with. Once every type is registered, each cast keeps the name of its type and this map goes away.
@@ -227,8 +226,8 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         // The dialect applies the casts to these types, and tells them apart
         // by their PostgreSQL names. An array keeps the SQLite name of its
         // element type, which is the name core's arrays know.
-        ("REAL" | "FLOAT4", false) => "float4",
-        ("DOUBLE PRECISION" | "FLOAT8", false) => "float8",
+        ("REAL" | "FLOAT4", _) => "float4",
+        ("DOUBLE PRECISION" | "FLOAT8", _) => "float8",
         ("TEXT", false) => "text",
         ("UUID", _) => "uuid",
         ("MACADDR", false) => "macaddr",
@@ -242,7 +241,6 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("SERIAL" | "SMALLSERIAL" | "OID" | "REGCLASS" | "REGTYPE", _) => "INTEGER",
         ("BIGSERIAL", _) => "BIGINT",
         ("NUMERIC" | "DECIMAL", _) => "numeric",
-        ("REAL" | "FLOAT4" | "DOUBLE PRECISION" | "FLOAT8", _) => "REAL",
         // The frontend registers these types, so the cast names the type
         // and converts the value as a column of the type does.
         ("SMALLINT" | "INT2", _) => "smallint",
@@ -264,8 +262,8 @@ pub(super) fn cast_target_type(written: &WrittenType) -> Result<ast::Type, Parse
         ("BPCHAR", _) => "bpchar",
         ("CHAR", false) => "char",
         ("TEXT", _) => "TEXT",
-        ("BYTEA", false) => "bytea",
-        ("BYTEA" | "BLOB", _) => "BLOB",
+        ("BYTEA", _) => "bytea",
+        ("BLOB", _) => "BLOB",
         _ => pg_type,
     };
 

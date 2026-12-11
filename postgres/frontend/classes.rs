@@ -48,6 +48,8 @@ use crate::catalog::{engine_role_by_name, role_oid, role_oid_by_name};
 use crate::catalog_writer::{CatalogWriter, Duplicates, RowRegs};
 use crate::descriptions::{emit_delete_comments, Dropped};
 use crate::error::{not_supported, sqlstate_error, sqlstate_error_with_hint};
+use crate::function_catalog;
+use crate::namespace::acl::emit_grant_schemas;
 use crate::oids::emit_allocate_oid;
 pub(crate) use crate::oids::FIRST_NORMAL_OBJECT_ID;
 use crate::policies::{self, TablePolicies};
@@ -620,7 +622,7 @@ fn public_class_row(
     vec![
         Value::from_i64(class.oid),               // oid
         Value::build_text(class.relname.clone()), // relname
-        Value::from_i64(crate::catalog::namespace_oid(schema, class.relnamespace)),
+        Value::from_i64(crate::namespace::namespace_oid(class.relnamespace)),
         Value::from_i64(0), // reltype
         Value::from_i64(0), // reloftype
         Value::from_i64(role_oid(class.relowner)),
@@ -881,19 +883,28 @@ impl Catalog for PostgresCatalog {
         ctx: &CmdContext<'_>,
         cmd: &CatalogCmd<'_>,
     ) -> turso_core::Result<()> {
-        // FIXME: These two commands return before the catalog of SQLite sees
+        // FIXME: These commands return before the catalog of SQLite sees
         // them. A schema has no row in `sqlite_schema`, and the catalog of
-        // SQLite stores no namespaces, so it refuses both commands with an
-        // error. Every other command goes to it first, for its
-        // `sqlite_schema` rows, and gets its class rows below. A catalog
+        // SQLite stores no namespaces and no functions, so it refuses these
+        // commands with an error. Every other command goes to it first, for
+        // its `sqlite_schema` rows, and gets its class rows below. A catalog
         // that says for each command whether the catalog of SQLite has a
         // part in it would replace this early return.
         match cmd {
             CatalogCmd::CreateSchema(schema) => {
-                return crate::namespaces::emit_create_schema(program, ctx, schema)
+                return crate::namespace::emit_create_schema(program, ctx, schema)
             }
             CatalogCmd::DropSchema(schema) => {
-                return crate::namespaces::emit_drop_schema(program, ctx, schema)
+                // The frontend dropped the schema's other objects with
+                // statements of their own before this one.
+                function_catalog::emit_drop_schema_functions(program, ctx, schema.id)?;
+                return crate::namespace::emit_drop_schema(program, ctx, schema);
+            }
+            CatalogCmd::CreateFunction(create) => {
+                return function_catalog::emit_create_function(program, ctx, create)
+            }
+            CatalogCmd::DropFunction(drop) => {
+                return function_catalog::emit_drop_function(program, ctx, drop)
             }
             _ => {}
         }
@@ -927,7 +938,7 @@ impl Catalog for PostgresCatalog {
             }
             CatalogCmd::CreateSequence(sequence) => {
                 if let Some(rows) = ClassRowWriter::open(program, ctx)? {
-                    rows.new_relation(
+                    let oid_reg = rows.new_relation(
                         program,
                         NewRelation::of_relation(
                             sequence.namespace,
@@ -935,6 +946,15 @@ impl Catalog for PostgresCatalog {
                             RelationKind::Sequence,
                         ),
                     )?;
+                    if let Some(oid_reg) = oid_reg {
+                        crate::sequence_rows::emit_insert_sequence_row(
+                            program,
+                            ctx.schema,
+                            oid_reg,
+                            sequence.sequence,
+                            sequence.data_type,
+                        )?;
+                    }
                 }
             }
             CatalogCmd::DropSequence(sequence) => {
@@ -1095,6 +1115,9 @@ impl Catalog for PostgresCatalog {
             | CatalogCmd::ReplaceType(_)
             | CatalogCmd::CreateSchema(_)
             | CatalogCmd::DropSchema(_) => {}
+            CatalogCmd::CreateFunction(_) | CatalogCmd::DropFunction(_) => {
+                unreachable!("functions are stored above")
+            }
         }
         Ok(())
     }
@@ -1142,6 +1165,18 @@ impl Catalog for PostgresCatalog {
                 roles,
                 grantees,
             ),
+            AccessStatement::GrantSchemas {
+                revoke,
+                schemas,
+                privileges,
+                grantees,
+            } => {
+                let grantees = grantees
+                    .iter()
+                    .map(|grantee| resolve_grantee(ctx.schema, ctx.connection, grantee))
+                    .collect::<turso_core::Result<Vec<_>>>()?;
+                emit_grant_schemas(program, ctx, *revoke, schemas, privileges, &grantees)
+            }
             // The owner column of a sequence is in the sequence's class row.
             AccessStatement::ChangeOwner {
                 owner: NewOwner::Column(_),
@@ -1554,6 +1589,9 @@ impl<'a> ClassRowWriter<'a> {
             return Ok(());
         };
         emit_delete_comments(program, self.schema, class.oid, Dropped::Relation)?;
+        if class.relkind == RelationKind::Sequence {
+            crate::sequence_rows::emit_delete_sequence_row(program, self.schema, class.oid)?;
+        }
         emit_class_row_delete(program, &self.cursors, namespace, name);
         Ok(())
     }
@@ -1812,8 +1850,7 @@ pub(crate) fn translate_access_statement(
                     // Public catalogs already grant SELECT to every role,
                     // whether their rows are stored or virtual.
                     if namespace.is_root()
-                        && (name.eq_ignore_ascii_case("pg_description")
-                            || name.eq_ignore_ascii_case("pg_enum")
+                        && (crate::catalog_table::is_catalog_table(name)
                             || name.eq_ignore_ascii_case("pg_class"))
                     {
                         if !revoke && privileges.iter().all(|p| *p == ast::Privilege::Select) {
@@ -1984,8 +2021,9 @@ pub(crate) fn translate_access_statement(
         }
         AccessStatement::CreateRole { .. }
         | AccessStatement::DropRole { .. }
-        | AccessStatement::GrantRole { .. } => {
-            unreachable!("statements about roles do not change a class row")
+        | AccessStatement::GrantRole { .. }
+        | AccessStatement::GrantSchemas { .. } => {
+            unreachable!("statements about roles and schemas do not change a class row")
         }
     }
     Ok(())

@@ -14,6 +14,7 @@
 use std::sync::Arc;
 
 use crate::ast::{self, TableInternalId};
+use crate::translate::catalog::{AggregateClauses, WrittenCall};
 
 use crate::{
     bail_parse_error,
@@ -466,7 +467,9 @@ fn combine(left: Option<ast::Expr>, operator: ast::Operator, right: ast::Expr) -
 }
 
 /// Binds a policy condition to `table`, the table it protects. The condition
-/// sees only that table, whatever the statement around it has in scope.
+/// sees only that table, whatever the statement around it has in scope. As
+/// in PostgreSQL, which keeps the objects that a policy names, the condition
+/// needs no USAGE on the namespaces of those objects.
 fn bind_policy_expr(
     expr: &ast::Expr,
     table: &JoinedTable,
@@ -474,22 +477,24 @@ fn bind_policy_expr(
     program: &mut ProgramBuilder,
 ) -> Result<ast::Expr> {
     let mut expr = expr.clone();
-    compute_scalar_selects_once(&mut expr, table, resolver, program)?;
-    bind_self_reference(
-        &mut expr,
-        &table.table,
-        table.internal_id,
-        table.namespace,
-        SelfReference::RowSecurityPolicy,
-        resolver,
-    )?;
+    resolver.catalog.without_usage_checks(|| {
+        compute_scalar_selects_once(&mut expr, table, resolver, program)?;
+        bind_self_reference(
+            &mut expr,
+            &table.table,
+            table.internal_id,
+            table.namespace,
+            SelfReference::RowSecurityPolicy,
+            resolver,
+        )
+    })?;
     Ok(expr)
 }
 
 /// Replaces each `(SELECT <expr>)` of a policy condition by the register that
 /// holds its value, computed once when the statement starts, as PostgreSQL
-/// computes such a subquery once per query. `auth.uid()` is then called once
-/// instead of for every row. A `<expr>` that reads a column of the row is
+/// computes such a subquery once per query. A function in `<expr>` is then
+/// called once instead of for every row. A `<expr>` that reads a column of the row is
 /// computed for every row, as in PostgreSQL.
 fn compute_scalar_selects_once(
     expr: &mut ast::Expr,
@@ -839,22 +844,39 @@ fn prepare_policy_expr(
             ast::Expr::FunctionCall {
                 name,
                 args,
-                distinctness: _distinctness,
+                distinctness,
                 order_by,
-                within_group: _within_group,
+                within_group,
                 filter_over,
                 schema_expr: _schema_expr,
             } => {
-                check_policy_function(name.as_str(), args.len(), resolver)?;
-                // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
-                // CREATE POLICY succeeds and every later statement on the table fails.
-                validate_function_tail(
-                    name.as_str(),
-                    args.len(),
-                    filter_over,
-                    !order_by.is_empty(),
-                    &resolver.catalog,
-                )?;
+                let clauses =
+                    AggregateClauses::new(distinctness, order_by, within_group, filter_over);
+                // The policy keeps a call of an SQL function: a statement
+                // that applies the policy inlines it with the function's
+                // definition at that time.
+                let inlines = resolver
+                    .catalog
+                    .inline_function_call(
+                        name.as_str(),
+                        args,
+                        clauses,
+                        0,
+                        WrittenCall::ByStatement,
+                    )?
+                    .is_some();
+                if !inlines {
+                    check_policy_function(name.as_str(), args.len(), resolver)?;
+                    // Reject FILTER, OVER and ORDER BY on a scalar function now. Otherwise
+                    // CREATE POLICY succeeds and every later statement on the table fails.
+                    validate_function_tail(
+                        name.as_str(),
+                        args.len(),
+                        filter_over,
+                        !order_by.is_empty(),
+                        &resolver.catalog,
+                    )?;
+                }
             }
             ast::Expr::FunctionCallStar {
                 name,
@@ -964,64 +986,10 @@ mod tests {
         }]
     });
 
+    #[turso_macros::delegate(to = DialectThatCannotParse)]
     impl Dialect for RowSecurityInSchemasWithState {
-        fn fires_triggers_in_name_order(&self) -> bool {
-            false
-        }
-
-        fn trigger_assign_function(&self) -> Option<&'static str> {
-            None
-        }
-
-        fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
-            crate::schema::ident::SqliteIdentRules::get()
-        }
-
-        fn is_value_keyword(&self, _word: &str) -> bool {
-            false
-        }
-
-        fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
-            false
-        }
-
-        fn type_of(
-            &self,
-            expr: &crate::ast::Expr,
-            typer: &crate::dialect::ExprTyper,
-        ) -> crate::dialect::ExprType {
-            crate::translate::expr::expr_type::type_of_for_tests(expr, typer)
-        }
-
         fn name(&self) -> &'static str {
             "row-security-in-schemas-with-state"
-        }
-
-        fn parse(&self, sql: &str) -> crate::Result<(Option<ast::Cmd>, usize)> {
-            DialectThatCannotParse.parse(sql)
-        }
-
-        fn parse_internal(&self, sql: &str) -> crate::Result<(Option<ast::Cmd>, usize)> {
-            DialectThatCannotParse.parse_internal(sql)
-        }
-
-        fn parse_internal_column_definition(
-            &self,
-            sql: &str,
-        ) -> crate::Result<ast::ColumnDefinition> {
-            DialectThatCannotParse.parse_internal_column_definition(sql)
-        }
-
-        fn get_internal_dialect(&self) -> Arc<dyn Dialect> {
-            Arc::new(DialectThatCannotParse)
-        }
-
-        fn checks(&self) -> &dyn crate::dialect::DialectChecks {
-            &DialectThatCannotParse
-        }
-
-        fn typing(&self) -> &dyn crate::dialect::DialectTyping {
-            &DialectThatCannotParse
         }
 
         fn table_rls_enabled(&self, schema: &Schema, _namespace: NamespaceId, _name: &str) -> bool {

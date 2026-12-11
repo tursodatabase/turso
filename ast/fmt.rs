@@ -684,6 +684,62 @@ impl WriteSql for Stmt {
                 s.comma(roles, context)
             }
             Self::Grant(grant) => grant.write_sql(s, context),
+            // The frontend's text of the statement, `sql`, is in another
+            // syntax, so the function is written as the engine has it: the
+            // parameters by their numbers, and the body that reads them.
+            Self::CreateFunction {
+                or_replace,
+                name,
+                argument_count,
+                body,
+                sql: _,
+            } => {
+                s.keyword("CREATE")?;
+                if *or_replace {
+                    s.keyword("OR")?;
+                    s.keyword("REPLACE")?;
+                }
+                s.text("FUNCTION")?;
+                name.write_sql(s, context)?;
+                s.punct("(")?;
+                for position in 1..=*argument_count {
+                    if position > 1 {
+                        s.punct(",")?;
+                    }
+                    s.text(&format!("?{position}"))?;
+                }
+                s.punct(")")?;
+                s.text("RETURN")?;
+                body.write_sql(s, context)
+            }
+            Self::DropFunction {
+                if_exists,
+                functions,
+            } => {
+                s.keyword("DROP")?;
+                s.text("FUNCTION")?;
+                if *if_exists {
+                    s.keyword("IF")?;
+                    s.keyword("EXISTS")?;
+                }
+                for (i, function) in functions.iter().enumerate() {
+                    if i > 0 {
+                        s.punct(",")?;
+                    }
+                    function.name.write_sql(s, context)?;
+                    if let Some(types) = &function.argument_types {
+                        s.punct("(")?;
+                        for (j, type_name) in types.iter().enumerate() {
+                            if j > 0 {
+                                s.punct(",")?;
+                            }
+                            s.text(type_name)?;
+                        }
+                        s.punct(")")?;
+                    }
+                }
+                Ok(())
+            }
             Self::CreateType {
                 if_not_exists,
                 type_name,
@@ -831,6 +887,7 @@ impl WriteSql for Stmt {
                 min_value,
                 max_value,
                 cycle,
+                data_type,
             } => {
                 s.keyword("CREATE")?;
                 s.text("SEQUENCE")?;
@@ -840,6 +897,10 @@ impl WriteSql for Stmt {
                     s.keyword("EXISTS")?;
                 }
                 seq_name.write_sql(s, context)?;
+                if let Some(data_type) = data_type {
+                    s.keyword("AS")?;
+                    data_type.write_sql(s, context)?;
+                }
                 if let Some(v) = start {
                     s.text("START")?;
                     s.text("WITH")?;
@@ -1717,6 +1778,15 @@ impl WriteSql for Grant {
                 }
                 s.comma(relations, context)?;
             }
+            GrantObjects::Schemas {
+                privileges,
+                schemas,
+            } => {
+                s.comma(privileges, context)?;
+                s.keyword("ON")?;
+                s.text("SCHEMA")?;
+                s.comma(schemas, context)?;
+            }
             GrantObjects::Roles(roles) => {
                 for (i, role) in roles.iter().enumerate() {
                     if i > 0 {
@@ -1748,6 +1818,7 @@ impl WriteSql for Privilege {
             Self::Trigger => s.keyword("TRIGGER"),
             Self::Maintain => s.text("MAINTAIN"),
             Self::Usage => s.text("USAGE"),
+            Self::Create => s.keyword("CREATE"),
             Self::All => s.keyword("ALL"),
         }
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::translate::alter::add_column_leaves_default_unstored;
 use crate::translate::emitter::gencol::emit_virtual_column_store;
 
 /// Read a single column from a BTreeTable cursor, transparently computing
@@ -122,7 +123,19 @@ pub fn emit_stored_column(
             let custom_type = resolver
                 .schema()
                 .resolve_type(&column.ty_str, table.is_strict)?;
-            match (column.bound_default(), custom_type) {
+            // Only a row written before ADD COLUMN lacks the column, and ADD
+            // COLUMN leaves only a constant default unstored. Every row stores
+            // a column with another default, so that default is not compiled
+            // here. Its compilation can fail when the rows are fine: a
+            // dialect can change what a function that the default calls
+            // stands for.
+            let unstored_default = column.bound_default().filter(|_| {
+                column
+                    .default
+                    .as_ref()
+                    .is_some_and(|default| add_column_leaves_default_unstored(default))
+            });
+            match (unstored_default, custom_type) {
                 (Some(default_expr), Some(_)) => Some((table, column, default_expr)),
                 (Some(default_expr), None) if column.is_array() => {
                     Some((table, column, default_expr))

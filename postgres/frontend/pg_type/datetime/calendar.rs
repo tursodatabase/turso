@@ -52,16 +52,18 @@ pub(super) fn days_in_month(year: i32, month: i32) -> i32 {
     DAYS[usize::from(is_leap(year))][(month - 1) as usize]
 }
 
+/// `date2j`. The arithmetic wraps as the C `int` arithmetic does, because the
+/// fields of an interval can hold any `int`.
 pub(super) fn date2j(year: i32, month: i32, day: i32) -> i32 {
     let (month, year) = if month > 2 {
-        (month + 1, year + 4800)
+        (month + 1, year.wrapping_add(4800))
     } else {
-        (month + 13, year + 4799)
+        (month + 13, year.wrapping_add(4799))
     };
     let century = year / 100;
-    let mut julian = year * 365 - 32167;
-    julian += year / 4 - century + century / 4;
-    julian += 7834 * month / 256 + day;
+    let mut julian = year.wrapping_mul(365).wrapping_sub(32167);
+    julian = julian.wrapping_add(year / 4 - century + century / 4);
+    julian = julian.wrapping_add((7834 * month / 256).wrapping_add(day));
     julian
 }
 

@@ -119,6 +119,25 @@ pub struct DependentObjects {
     pub dependents: Vec<String>,
 }
 
+/// A sequence that `nextval` could not move, because it reached a bound.
+#[derive(Debug, Clone)]
+pub struct SequenceExhausted {
+    pub name: String,
+    pub ascending: bool,
+    /// The bound that the sequence reached.
+    pub limit: i64,
+}
+
+impl LimboError {
+    pub fn sequence_exhausted(name: String, ascending: bool, limit: i64) -> Self {
+        Self::SequenceExhausted(Box::new(SequenceExhausted {
+            name,
+            ascending,
+            limit,
+        }))
+    }
+}
+
 /// A DROP of one kind of object that named an object of another kind.
 #[derive(Debug, Clone)]
 pub struct WrongObjectType {
@@ -134,6 +153,8 @@ pub struct WrongObjectType {
 /// takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AggregateClause {
+    Distinct,
+    WithinGroup,
     OrderBy,
     Filter,
     Over,
@@ -159,14 +180,23 @@ pub enum LimboError {
     CacheError(#[from] CacheError),
     #[error("database or disk is full")]
     DatabaseFull,
-    #[error("nextval: reached {} value of sequence \"{name}\"", sequence_bound(.ascending))]
-    SequenceExhausted { name: String, ascending: bool },
+    #[error(
+        "nextval: reached {} value of sequence \"{}\" ({})",
+        sequence_bound(&.0.ascending),
+        .0.name,
+        .0.limit
+    )]
+    SequenceExhausted(Box<SequenceExhausted>),
     #[error("{0}")]
     ParseError(String),
     /// A statement names a column that its table does not have. The message
     /// is the one that SQLite gives.
     #[error("{0}")]
     UndefinedColumn(String),
+    /// A statement uses something the engine does not support, such as a
+    /// feature in a place where the engine cannot run it.
+    #[error("{0}")]
+    NotSupported(String),
     /// A call gives function `name` a clause that a function of its type
     /// does not take, such as ORDER BY to a function that is not an
     /// aggregate. The message is the one that SQLite gives.
@@ -250,6 +280,27 @@ pub enum LimboError {
     NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
+    /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
+    #[error("{0}")]
+    ArrayShape(String),
+    /// A NULL array given to array_agg of arrays: SQLSTATE 22004 in PostgreSQL.
+    #[error("cannot accumulate null arrays")]
+    ArrayNullInput,
+    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
+    #[error("{0}")]
+    ArrayOperand(String),
+    /// A function that does not search or change an array of more than one dimension: 0A000.
+    #[error("{0}")]
+    ArrayDimensionsUnsupported(String),
+    /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
+    #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
+    ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
+    /// A text that is not the text of an array.
+    #[error("malformed array literal: \"{0}\"")]
+    MalformedArrayLiteral(String),
+    /// A dimension of an array that is longer than an array can be: SQLSTATE 54000.
+    #[error("array size exceeds the maximum allowed (134217727)")]
+    ArraySizeTooLarge,
     /// An array has a bound that does not fit its 32-bit subscripts.
     #[error("array {which} bound is too large: {bound}")]
     ArrayBoundTooLarge { which: &'static str, bound: i64 },
@@ -381,7 +432,7 @@ impl LimboError {
             Self::ReadOnly => 8,
             Self::Interrupt => 9,
             Self::Corrupt(_) => 11,
-            Self::DatabaseFull | Self::SequenceExhausted { .. } => 13,
+            Self::DatabaseFull | Self::SequenceExhausted(_) => 13,
             Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,
@@ -408,13 +459,14 @@ impl LimboError {
 }
 
 fn invalid_function_type_message(name: &str, clause: &AggregateClause) -> String {
-    match clause {
-        AggregateClause::OrderBy => {
-            format!("ORDER BY may not be used with non-aggregate {name}()")
-        }
-        AggregateClause::Filter => format!("FILTER may not be used with non-aggregate {name}()"),
-        AggregateClause::Over => format!("{name}() may not be used as a window function"),
-    }
+    let clause = match clause {
+        AggregateClause::Distinct => "DISTINCT",
+        AggregateClause::WithinGroup => "WITHIN GROUP",
+        AggregateClause::OrderBy => "ORDER BY",
+        AggregateClause::Filter => "FILTER",
+        AggregateClause::Over => return format!("{name}() may not be used as a window function"),
+    };
+    format!("{clause} may not be used with non-aggregate {name}()")
 }
 
 fn sequence_bound(ascending: &bool) -> &'static str {

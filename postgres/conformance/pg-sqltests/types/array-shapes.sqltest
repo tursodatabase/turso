@@ -38,3 +38,102 @@ test cardinality-of-an-array-column {
 expect {
     3|4
 }
+
+test a-two-dimensional-array-prints-in-braces {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test a-three-dimensional-array-prints-in-braces {
+    SELECT ARRAY[ARRAY[ARRAY[1,2],ARRAY[3,4]],ARRAY[ARRAY[5,6],ARRAY[7,8]]];
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{1,2},{3,4}},{{repeat:1:{}}{5,6},{7,8}}}
+}
+
+test a-two-dimensional-array-of-texts-quotes-its-elements {
+    SELECT ARRAY[ARRAY['a','b c'],ARRAY['"x"',NULL]];
+}
+expect {
+    {{repeat:1:{}}{a,"b c"},{"\"x\"",NULL}}
+}
+
+test a-two-dimensional-array-of-booleans-prints-t-and-f {
+    SELECT ARRAY[ARRAY[true,false]];
+}
+expect {
+    {{repeat:1:{}}{t,f}}
+}
+
+test an-array-of-bytea-is-not-a-two-dimensional-array {
+    SELECT ARRAY['\x01'::bytea, '\x0203'::bytea], ARRAY[ARRAY['\x01'::bytea],ARRAY['\x0203'::bytea]];
+}
+expect {
+    {"\\\\x01","\\\\x0203"}|{{repeat:1:{}}{"\\\\x01"},{"\\\\x0203"}}
+}
+
+test a-two-dimensional-array-is-stored-in-a-column {
+    CREATE TABLE t (m int[][]);
+    INSERT INTO t VALUES (ARRAY[ARRAY[1,2],ARRAY[3,4]]);
+    SELECT m FROM t;
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test an-array-of-one-dimension-is-stored-in-a-two-dimensional-column {
+    CREATE TABLE t (m int[][]);
+    INSERT INTO t VALUES (ARRAY[1,2]);
+    SELECT m FROM t;
+}
+expect {
+    {1,2}
+}
+
+test an-array-of-two-dimensions-is-stored-in-a-one-dimensional-column {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES (ARRAY[ARRAY[1,2],ARRAY[3,4]]);
+    SELECT a FROM t;
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test text-that-is-not-an-array-is-malformed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('abc');
+}
+@sqlstate 22P02
+expect error {}
+
+test an-array-of-empty-arrays-is-empty {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{}}');
+    SELECT cardinality(a), a IS NULL FROM t;
+}
+expect {
+    0|f
+}
+
+test an-array-of-an-empty-and-a-full-array-is-malformed {
+    CREATE TABLE t (a int[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{},{1}}');
+}
+@sqlstate 22P02
+expect error {}
+
+test an-array-of-an-empty-array-and-an-element-is-malformed {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES ('{{repeat:1:{}}{}, a}');
+}
+@sqlstate 22P02
+expect error {}
+
+test an-array-of-an-element-and-an-empty-array-is-malformed {
+    CREATE TABLE t (a text[]);
+    INSERT INTO t VALUES ('{a, {repeat:1:{}}{}}');
+}
+@sqlstate 22P02
+expect error {}

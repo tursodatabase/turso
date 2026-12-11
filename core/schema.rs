@@ -1390,20 +1390,6 @@ pub struct NamespaceSchema {
     sequences: HashMap<String, Arc<Sequence>>,
 }
 
-impl NamespaceSchema {
-    /// Whether any object is stored under the namespace.
-    fn has_objects(&self) -> bool {
-        !self.tables.is_empty()
-            || !self.views.is_empty()
-            || !self.incremental_views.is_empty()
-            || !self.triggers.is_empty()
-            || !self.indexes.by_table().is_empty()
-            || !self.sequences.is_empty()
-            || !self.incompatible_views.is_empty()
-            || !self.broken_views.is_empty()
-    }
-}
-
 impl Default for Schema {
     fn default() -> Self {
         Self::new()
@@ -1471,8 +1457,7 @@ impl SchemaBuilder {
         self
     }
 
-    /// The namespaces that every database has, with their ids. No
-    /// statement drops them.
+    /// The namespaces that a new database has, with their ids.
     pub(crate) fn default_namespaces(
         mut self,
         namespaces: &'static [(NamespaceId, &'static str)],
@@ -1675,20 +1660,6 @@ impl Schema {
         demangle_name(self.supports_namespaces, mangled)
     }
 
-    /// The id for the next namespace: one more than the largest id
-    /// that a namespace or any object stored under a namespace has,
-    /// so that an id whose objects are still stored is not given out again.
-    pub fn next_namespace_id(&self) -> NamespaceId {
-        let largest = self
-            .namespaces
-            .iter()
-            .filter(|(_, objects)| objects.name.is_some() || objects.has_objects())
-            .map(|(id, _)| id.as_u32())
-            .max()
-            .unwrap_or(0);
-        NamespaceId::new(largest + 1)
-    }
-
     /// Makes sure namespace `id` exists before an object stored under it is
     /// added, since the schema rows of a namespace's objects are read
     /// before the names of the namespaces.
@@ -1696,25 +1667,27 @@ impl Schema {
         self.namespaces.entry(id).or_default();
     }
 
-    /// Records the names of the namespaces from the `(id, name)` rows that
-    /// the catalog of the dialect stores, and builds the materialized views
-    /// that waited for them. `rows` is None for a database whose catalog
-    /// stores no namespaces: it has the default namespaces. A schema that
-    /// does not support namespaces has none.
+    /// Records the names of the default namespaces and of the namespaces
+    /// of the `(id, name)` rows that the catalog of the dialect stores, and
+    /// builds the materialized views that waited for them. `dropped` has
+    /// the ids of the default namespaces that the catalog records as
+    /// dropped: they get no name. A schema that does not support namespaces
+    /// has none.
     pub fn load_namespace_names(
         &mut self,
         dialect: &dyn crate::dialect::Dialect,
-        rows: Option<&[(i64, String)]>,
+        dropped: &[NamespaceId],
+        rows: &[(i64, String)],
     ) -> Result<()> {
         if !self.supports_namespaces {
             return Ok(());
         }
-        if rows.is_none() {
-            for (id, name) in self.default_namespaces {
+        for (id, name) in self.default_namespaces {
+            if !dropped.contains(id) {
                 self.name_namespace(*id, name);
             }
         }
-        for (id, name) in rows.unwrap_or_default() {
+        for (id, name) in rows {
             let id = u32::try_from(*id)
                 .ok()
                 .filter(|id| *id != 0)
@@ -5065,6 +5038,91 @@ impl Schema {
         namespace: NamespaceId,
         table_name: &str,
     ) -> Result<Vec<ResolvedFkRef>> {
+        self.fks_referencing(
+            namespace,
+            table_name,
+            |child_namespace, fk, child, parent| {
+                self.resolve_fk(
+                    child_namespace,
+                    fk,
+                    child,
+                    parent,
+                    /*require_unique=*/ false,
+                )
+                .map(Some)
+            },
+        )
+    }
+
+    /// The foreign keys that reference `table_name`, for the DELETE of its
+    /// rows that DROP TABLE runs. Like SQLite, that DELETE ignores a key that
+    /// has a mismatch, which is a key that does not resolve or whose parent
+    /// key has no UNIQUE index. Other statements fail on such a key.
+    pub fn resolved_fks_referencing_dropped_table(
+        &self,
+        namespace: NamespaceId,
+        table_name: &str,
+    ) -> Result<Vec<ResolvedFkRef>> {
+        self.fks_referencing(
+            namespace,
+            table_name,
+            |child_namespace, fk, child, parent| {
+                match self.resolve_fk(
+                    child_namespace,
+                    fk,
+                    child,
+                    parent,
+                    /*require_unique=*/ true,
+                ) {
+                    Ok(fk_ref) => Ok(Some(fk_ref)),
+                    Err(LimboError::ForeignKeyConstraint(_)) => Ok(None),
+                    Err(err) => Err(err),
+                }
+            },
+        )
+    }
+
+    /// The foreign keys that `child_tbl` declares, for the DELETE of its rows
+    /// that DROP TABLE runs. Like SQLite, that DELETE ignores a key that has a
+    /// mismatch (for example, a parent without a matching UNIQUE index), while
+    /// a key whose parent table does not exist returns `None` so its deferred
+    /// violations can still be cancelled.
+    pub fn resolved_fks_for_dropped_child(
+        &self,
+        namespace: NamespaceId,
+        child_tbl: &Arc<BTreeTable>,
+    ) -> Result<Vec<(Arc<ForeignKey>, Option<ResolvedFkRef>)>> {
+        let mut out = Vec::try_with_capacity_ext(child_tbl.foreign_keys.len())?;
+
+        for fk in &child_tbl.foreign_keys {
+            match self.resolve_child_fk(namespace, fk, child_tbl) {
+                Ok(resolved) => {
+                    out.push_within_capacity((Arc::clone(fk), resolved.map(|(fk_ref, _)| fk_ref)))
+                        .expect("dropped child FK vector was preallocated");
+                }
+                Err(LimboError::ForeignKeyConstraint(_)) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Collects what `resolve` returns for each foreign key whose parent is
+    /// `table_name`. `resolve` gets the namespace of the child table, the
+    /// key, the child table and the parent table, and returns `None` to leave
+    /// the key out.
+    fn fks_referencing(
+        &self,
+        namespace: NamespaceId,
+        table_name: &str,
+        mut resolve: impl FnMut(
+            NamespaceId,
+            &Arc<ForeignKey>,
+            &Arc<BTreeTable>,
+            &Arc<BTreeTable>,
+        ) -> Result<Option<ResolvedFkRef>>,
+    ) -> Result<Vec<ResolvedFkRef>> {
         let target = normalize_ident(self.ident_rules, table_name);
         let parent_tbl = self
             .get_btree_table(namespace, &target)
@@ -5082,13 +5140,9 @@ impl Schema {
                     {
                         continue;
                     }
-                    out.try_push(self.resolve_fk(
-                        *child_namespace,
-                        fk,
-                        &child,
-                        &parent_tbl,
-                        /*require_unique=*/ false,
-                    )?)?;
+                    if let Some(fk_ref) = resolve(*child_namespace, fk, &child, &parent_tbl)? {
+                        out.try_push(fk_ref)?;
+                    }
                 }
             }
         }
@@ -5341,8 +5395,10 @@ impl Schema {
 
     /// Returns true if `table_name` is the parent or the child of any FOREIGN KEY.
     pub fn has_foreign_keys(&self, namespace: NamespaceId, table_name: &str) -> bool {
-        self.any_resolved_fks_referencing(namespace, table_name)
-            || self.has_child_fks(namespace, table_name)
+        // Check has_child_fks first: it is one lookup, and
+        // any_resolved_fks_referencing can scan every table.
+        self.has_child_fks(namespace, table_name)
+            || self.any_resolved_fks_referencing(namespace, table_name)
     }
 
     /// Returns if any table declares a FOREIGN KEY whose parent is `table_name`.
@@ -7831,6 +7887,11 @@ pub fn create_table(
         } => {
             has_rowid = !options.contains_without_rowid();
             is_strict = options.contains_strict();
+            // The table keeps its columns for as long as the schema has it, and
+            // each definition makes one column. A list that grows as the columns
+            // are pushed has room for at least four, and doubles its room when
+            // it is full.
+            cols.try_reserve_exact(columns.len())?;
             let column_fk_count = columns
                 .iter()
                 .flat_map(|col| col.constraints.iter())
@@ -9150,14 +9211,20 @@ impl Column {
     }
 
     /// Binds [Column::default] for a statement that makes the column, as ALTER
-    /// TABLE ADD COLUMN does.
+    /// TABLE ADD COLUMN does. The statement checks the default as an
+    /// expression of its own, so a call of a function that does not exist is
+    /// an error. The column keeps the default as the stored schema binds it:
+    /// a call of an SQL function stays a call, so a later definition of the
+    /// function applies, as it does when the schema is read again.
     pub(crate) fn bind_default(
         &mut self,
         resolver: &crate::translate::emitter::Resolver,
     ) -> Result<()> {
         if let Some(default) = self.default.as_deref() {
+            let mut checked = default.clone();
+            crate::translate::expr::bind_column_default(&mut checked, false, resolver)?;
             let mut default = default.clone();
-            crate::translate::expr::bind_column_default(&mut default, false, resolver)?;
+            crate::translate::expr::bind_column_default(&mut default, true, resolver)?;
             self.default_bound = Some(Box::new(default));
         }
         Ok(())
@@ -10098,35 +10165,8 @@ mod tests {
         views: Vec<(String, Stmt)>,
     }
 
+    #[turso_macros::delegate(to = DialectThatCannotParse)]
     impl crate::dialect::Dialect for StoredViewsDialect {
-        fn fires_triggers_in_name_order(&self) -> bool {
-            false
-        }
-
-        fn trigger_assign_function(&self) -> Option<&'static str> {
-            None
-        }
-
-        fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
-            crate::schema::ident::SqliteIdentRules::get()
-        }
-
-        fn is_value_keyword(&self, _word: &str) -> bool {
-            false
-        }
-
-        fn is_stable_function(&self, _func: &crate::function::Func) -> bool {
-            false
-        }
-
-        fn type_of(
-            &self,
-            expr: &crate::ast::Expr,
-            typer: &crate::dialect::ExprTyper,
-        ) -> crate::dialect::ExprType {
-            crate::translate::expr::expr_type::type_of_for_tests(expr, typer)
-        }
-
         fn name(&self) -> &'static str {
             "stored-views"
         }
@@ -10140,22 +10180,6 @@ mod tests {
                 Some((_, stmt)) => Ok((Some(Cmd::Stmt(stmt.clone())), sql.len())),
                 None => DialectThatCannotParse.parse_internal(sql),
             }
-        }
-
-        fn parse_internal_column_definition(&self, sql: &str) -> Result<ColumnDefinition> {
-            DialectThatCannotParse.parse_internal_column_definition(sql)
-        }
-
-        fn get_internal_dialect(&self) -> Arc<dyn crate::dialect::Dialect> {
-            Arc::new(DialectThatCannotParse)
-        }
-
-        fn checks(&self) -> &dyn crate::dialect::DialectChecks {
-            &DialectThatCannotParse
-        }
-
-        fn typing(&self) -> &dyn crate::dialect::DialectTyping {
-            &DialectThatCannotParse
         }
     }
 

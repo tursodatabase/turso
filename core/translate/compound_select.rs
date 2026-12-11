@@ -229,6 +229,7 @@ fn finish_compound_select(
         ..
     } = *emission;
     let Plan::CompoundSelect {
+        left,
         right_most,
         limit,
         offset,
@@ -245,6 +246,14 @@ fn finish_compound_select(
     // so `column_count`/column metadata reflect the compound query, and so that the
     // ORDER BY emitter below sees the correct columns.
     program.result_columns = leftmost_result_columns;
+    if matches!(real_query_destination, QueryDestination::ResultRows) {
+        program.result_column_branches = left
+            .iter()
+            .map(|(branch, _)| branch)
+            .chain(std::iter::once(&**right_most))
+            .map(|branch| branch.result_columns.clone())
+            .collect();
+    }
 
     // When ORDER BY is present, sort the collected results and emit to the real destination.
     if let (Some(order_by), Some(collection_cursor_id), Some(collection_idx)) =

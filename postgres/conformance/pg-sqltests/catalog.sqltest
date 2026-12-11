@@ -2,6 +2,7 @@
 
 @database :memory:
 
+@compat-gap "syntax:create-view"
 test pg-attribute-index-and-view-columns-do-not-inherit-not-null {
     CREATE TABLE source (id int PRIMARY KEY, value text NOT NULL);
     CREATE INDEX source_value_idx ON source(value);
@@ -20,6 +21,8 @@ expect {
     source_view|id|f
     source_view|value|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-collation-pgdump-columns {
     SELECT tableoid, oid, collname, collnamespace, collowner, collencoding
@@ -28,6 +31,7 @@ test pg-collation-pgdump-columns {
 }
 expect {}
 
+@compat-gap "syntax:create-view"
 test pg-attribute-view-and-index-user-types {
     CREATE TYPE mood AS ENUM ('happy', 'sad');
     CREATE DOMAIN label AS text;
@@ -49,6 +53,8 @@ expect {
     typed_view|m|mood
     typed_view|l|label
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 setup indexed_tables {
     CREATE TABLE items (id int, name text, price int);
@@ -301,13 +307,25 @@ expect {
     1|updated
 }
 
-@skip-if postgres "PostgreSQL fills pg_init_privs"
+test pg-init-privs-has-the-privileges-that-initdb-granted {
+    SET search_path TO '';
+    SELECT objoid, objsubid, privtype, initprivs, tableoid::pg_catalog.regclass
+    FROM pg_init_privs
+    WHERE classoid = 'pg_catalog.pg_class'::pg_catalog.regclass
+      AND objoid = 'pg_catalog.pg_class'::pg_catalog.regclass;
+    SELECT objoid, privtype, initprivs
+    FROM pg_catalog.pg_init_privs
+    WHERE classoid = 'pg_catalog.pg_namespace'::pg_catalog.regclass AND objoid < 10000
+    ORDER BY objoid;
+}
+expect {
+    1259|0|i|{postgres=arwdDxtm/postgres,=r/postgres}|pg_init_privs
+    11|i|{postgres=UC/postgres,=U/postgres}
+    2200|i|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
+}
+
 test pg-function-support-catalogs-are-empty {
     SET search_path TO '';
-    SELECT * FROM pg_init_privs;
-    SELECT * FROM pg_catalog.pg_init_privs;
-    SELECT objoid, classoid, objsubid, privtype, initprivs, tableoid FROM pg_init_privs;
-    SELECT objoid, classoid, objsubid, privtype, initprivs, tableoid FROM pg_catalog.pg_init_privs;
     SELECT * FROM pg_transform;
     SELECT * FROM pg_catalog.pg_transform;
     SELECT oid, trftype, trflang, trffromsql, trftosql, tableoid FROM pg_transform;
@@ -1926,6 +1944,30 @@ expect {
     6171|pg_database_owner|0|1|0|0|0|0|-1|0
 }
 
+# initdb grants these privileges after the bootstrap, so postgres.bki does
+# not have them.
+test pg-namespace-has-the-privileges-that-initdb-grants {
+    SELECT nspname, nspowner, nspacl::text FROM pg_namespace
+    WHERE nspname IN ('pg_catalog', 'pg_toast', 'information_schema') ORDER BY nspname;
+}
+expect {
+    information_schema|10|{postgres=UC/postgres,=U/postgres}
+    pg_catalog|10|{postgres=UC/postgres,=U/postgres}
+    pg_toast|10|
+}
+
+# pg_dump compares the privileges of a schema with its row here. Without the
+# row of pg_catalog, it writes GRANT USAGE ON SCHEMA pg_catalog TO PUBLIC.
+test pg-init-privs-has-the-privileges-of-the-built-in-schemas {
+    SELECT i.objoid, i.objsubid, i.privtype, i.initprivs::text, i.initprivs::text = n.nspacl::text
+    FROM pg_init_privs i JOIN pg_namespace n ON n.oid = i.objoid
+    WHERE i.classoid = 'pg_namespace'::regclass ORDER BY i.objoid;
+}
+expect {
+    11|0|i|{postgres=UC/postgres,=U/postgres}|t
+    2200|0|i|{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}|t
+}
+
 test pg-description-public-schema-default {
     SELECT d.objoid, d.classoid, d.objsubid, d.description
     FROM pg_catalog.pg_description d
@@ -2219,6 +2261,7 @@ expect {
     0|mixed table
 }
 
+@compat-gap "syntax:create-view"
 test comment-on-view-is-stored-and-dropped-with-the-view {
     CREATE TABLE commented_view_base (a int);
     CREATE VIEW commented_view AS SELECT a FROM commented_view_base;
@@ -2231,6 +2274,8 @@ expect {
     0|a commented view
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test comment-is-rolled-back-with-its-transaction {
     CREATE TABLE comment_rolled_back (a int);
@@ -2380,17 +2425,6 @@ test comment-on-constraint-is-not-supported {
 @sqlstate 0A000
 expect error {
     COMMENT ON CONSTRAINT is not supported
-}
-
-@skip-if postgres "PostgreSQL stores comments on the columns of views"
-test comment-on-view-column-is-not-supported {
-    CREATE TABLE comment_view_base (a int);
-    CREATE VIEW comment_view AS SELECT a FROM comment_view_base;
-    COMMENT ON COLUMN comment_view.a IS 'x';
-}
-@sqlstate 0A000
-expect error {
-    COMMENT ON COLUMN of a view is not supported
 }
 
 @skip-if postgres "a PostgreSQL superuser may comment on a catalog relation"
@@ -2843,6 +2877,7 @@ expect error {
     relation "zz_rn_seq" already exists
 }
 
+@compat-gap "syntax:create-view"
 test rename-onto-a-views-name-is-an-error {
     CREATE TABLE zz_rn_table2 (a int);
     CREATE VIEW zz_rn_view AS SELECT 1 AS a;
@@ -2852,6 +2887,8 @@ test rename-onto-a-views-name-is-an-error {
 expect error {
     relation "zz_rn_view" already exists
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test constraint-oids-are-not-relation-oids {
     CREATE TABLE zz_con_t (a int PRIMARY KEY, b int UNIQUE);
@@ -2962,6 +2999,7 @@ expect error {
     permission denied: "pg_description" is a system catalog
 }
 
+@compat-gap "syntax:create-view"
 test pg-depend-has-the-relations-that-a-view-reads {
     CREATE TABLE dep_base (a int);
     CREATE TABLE dep_other (a int);
@@ -2979,6 +3017,8 @@ expect {
     dep_base|n
     dep_other|n
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-table-is-visible-missing-oid {
     SELECT pg_table_is_visible(0), pg_table_is_visible(NULL);
@@ -2987,6 +3027,7 @@ expect {
     |
 }
 
+@compat-gap "syntax:create-view"
 test pg-table-is-visible-search-path {
     CREATE SCHEMA visible_first;
     CREATE SCHEMA visible_second;
@@ -3014,7 +3055,10 @@ expect {
     visible_second|other_name|t
     visible_second|same_name|t
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test pg-table-is-visible-catalog-search-path {
     CREATE VIEW public.pg_class AS SELECT 1 AS x;
     SELECT n.nspname, pg_table_is_visible(c.oid)
@@ -3040,6 +3084,8 @@ expect {
     pg_catalog|t
     public|f
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-class-ctas-reads-existing-relations {
     CREATE TABLE catalog_source (x int);
@@ -3059,6 +3105,7 @@ expect {
     catalog_self|1
 }
 
+@compat-gap "syntax:create-view"
 test pg-class-initial-relation-statistics {
     CREATE TABLE stats_source (x int);
     CREATE INDEX stats_ix ON stats_source(x);
@@ -3077,6 +3124,8 @@ expect {
     stats_view|0|-1
     0|-1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test pg-class-builtin-view-statistics {
     SELECT relname, relpages, reltuples::int FROM pg_class
@@ -3179,4 +3228,37 @@ test regclass-of-integer-primary-key-index-has-no-schema {
 }
 expect {
     t_pkey
+}
+
+# The catalogs that have a stored table declare the types of PostgreSQL
+# for these columns.
+test pg-attribute-types-of-stored-catalogs {
+    SELECT c.relname, a.attname, format_type(a.atttypid, a.atttypmod)
+    FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+    JOIN pg_namespace n ON n.oid = c.relnamespace
+    WHERE n.nspname = 'pg_catalog'
+      AND c.relname IN ('pg_description', 'pg_enum', 'pg_init_privs', 'pg_namespace')
+      AND a.attname IN ('objsubid', 'description', 'enumsortorder', 'enumlabel',
+                        'privtype', 'nspname')
+    ORDER BY c.relname, a.attnum;
+}
+expect {
+    pg_description|objsubid|integer
+    pg_description|description|text
+    pg_enum|enumsortorder|real
+    pg_enum|enumlabel|name
+    pg_init_privs|objsubid|integer
+    pg_init_privs|privtype|"char"
+    pg_namespace|nspname|name
+}
+
+# A "char" column of a catalog that has a stored table compares with a
+# string literal, and prints as its character.
+test stored-catalog-char-column-compares-with-a-literal {
+    SELECT DISTINCT privtype FROM pg_init_privs WHERE privtype = 'i' AND objoid = 1259;
+    SELECT count(*) FROM pg_init_privs WHERE privtype = 'e';
+}
+expect {
+    i
+    0
 }

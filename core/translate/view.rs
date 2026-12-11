@@ -11,12 +11,14 @@ use crate::schema::{BTreeCharacteristics, BTreeTable, Schema, SchemaObjectType};
 use crate::storage::pager::CreateBTreeFlags;
 use crate::sync::Arc;
 use crate::translate::collate::CollationSeq;
+use crate::translate::expr::{check_sequence_namespace_usage, WalkControl};
 use crate::translate::{
     emitter::Resolver,
     schema::{self, emit_schema_entry, SchemaEntryType},
 };
 use crate::util::{
-    escape_sql_string_literal, normalize_ident, PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
+    escape_sql_string_literal, normalize_ident, visit_select, AstVisitor,
+    PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX,
 };
 use crate::vdbe::builder::ProgramBuilder;
 use crate::vdbe::insn::{CmpInsFlags, Cookie, Insn, RegisterOrLiteral};
@@ -101,6 +103,7 @@ pub fn translate_create_materialized_view(
 
     // Check for cross-database table references first
     crate::util::validate_select_for_views(select_stmt, resolver, database_id)?;
+    check_usage_of_view_names(select_stmt, resolver)?;
 
     let mut view_column_schema = resolver.with_schema(database_id, |s| {
         extract_view_columns(namespace.id, select_stmt, s)
@@ -452,6 +455,45 @@ pub fn translate_create_view(
     });
 
     Ok(())
+}
+
+/// Fails when the role of the statement lacks USAGE on a namespace that a
+/// qualified name in `select`, the query of a materialized view that the
+/// statement creates, names. PostgreSQL looks the names up when it creates
+/// the materialized view. The query is compiled here as a stored definition,
+/// with no USAGE checks, so the statement that creates it checks them.
+fn check_usage_of_view_names(select: &ast::Select, resolver: &Resolver) -> Result<()> {
+    visit_select(select, &mut ViewNameUsage { resolver })
+}
+
+/// Checks the USAGE that each qualified name of the query of a materialized
+/// view needs.
+struct ViewNameUsage<'r, 'a> {
+    resolver: &'r Resolver<'a>,
+}
+
+impl AstVisitor for ViewNameUsage<'_, '_> {
+    fn expr(&mut self, expr: &ast::Expr) -> Result<WalkControl> {
+        if let ast::Expr::FunctionCall { name, args, .. } = expr {
+            check_sequence_namespace_usage(expr, self.resolver)?;
+            let catalog = &self.resolver.catalog;
+            if let Some(role) = catalog.lookup_usage_role() {
+                catalog.resolve_sql_function_as(name.as_str(), args.len(), Some(role))?;
+            }
+        }
+        Ok(WalkControl::Continue)
+    }
+
+    fn table(&mut self, name: &ast::QualifiedName) -> Result<()> {
+        if name.namespace.is_some() {
+            self.resolver.resolve_namespace(name)?;
+        }
+        Ok(())
+    }
+
+    fn table_function(&mut self, name: &ast::QualifiedName) -> Result<()> {
+        self.table(name)
+    }
 }
 
 pub fn translate_drop_view(

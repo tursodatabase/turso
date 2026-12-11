@@ -1,0 +1,556 @@
+# The integer type of a sequence gives the range of its values: `AS`, the
+# type of an identity column, and the type of a serial column all set it.
+
+@database :memory:
+
+test as-smallint-ascending-bounds {
+    CREATE SEQUENCE dt_small AS smallint;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_small';
+}
+expect {
+    1|32767
+}
+
+test as-integer-ascending-bounds {
+    CREATE SEQUENCE dt_int AS integer;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_int';
+}
+expect {
+    1|2147483647
+}
+
+test as-bigint-ascending-bounds {
+    CREATE SEQUENCE dt_big AS bigint;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_big';
+}
+expect {
+    1|9223372036854775807
+}
+
+test without-as-the-bounds-are-those-of-bigint {
+    CREATE SEQUENCE dt_none;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_none';
+}
+expect {
+    1|9223372036854775807
+}
+
+test as-smallint-descending-bounds {
+    CREATE SEQUENCE dt_small_desc AS smallint INCREMENT -1;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_small_desc';
+    SELECT nextval('dt_small_desc');
+}
+expect {
+    -32768|-1
+    -1
+}
+
+test as-integer-descending-bounds {
+    CREATE SEQUENCE dt_int_desc AS integer INCREMENT -1;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_int_desc';
+}
+expect {
+    -2147483648|-1
+}
+
+test as-int2-int4-int8-and-int-are-the-same-types {
+    CREATE SEQUENCE dt_int2 AS int2;
+    CREATE SEQUENCE dt_int4 AS int4;
+    CREATE SEQUENCE dt_int8 AS int8;
+    CREATE SEQUENCE dt_int_alias AS int;
+    SELECT sequencename, max_value FROM pg_sequences
+        WHERE sequencename IN ('dt_int2', 'dt_int4', 'dt_int8', 'dt_int_alias')
+        ORDER BY sequencename;
+}
+expect {
+    dt_int2|32767
+    dt_int4|2147483647
+    dt_int8|9223372036854775807
+    dt_int_alias|2147483647
+}
+
+test as-with-the-pg-catalog-schema {
+    CREATE SEQUENCE dt_qualified AS pg_catalog.int2;
+    SELECT max_value FROM pg_sequences WHERE sequencename = 'dt_qualified';
+}
+expect {
+    32767
+}
+
+test explicit-bounds-inside-the-type-are-kept {
+    CREATE SEQUENCE dt_inside AS smallint MINVALUE 10 MAXVALUE 20;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_inside';
+}
+expect {
+    10|20
+}
+
+test explicit-bounds-at-the-edges-of-the-type-are-kept {
+    CREATE SEQUENCE dt_edges AS smallint MINVALUE -32768 MAXVALUE 32767;
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_edges';
+}
+expect {
+    -32768|32767
+}
+
+test maxvalue-above-the-type-is-refused {
+    CREATE SEQUENCE dt_over AS smallint MAXVALUE 40000;
+}
+@sqlstate 22023
+expect error {
+    MAXVALUE \(40000\) is out of range for sequence data type smallint
+}
+
+test maxvalue-one-above-the-type-is-refused {
+    CREATE SEQUENCE dt_over_one AS smallint MAXVALUE 32768;
+}
+@sqlstate 22023
+expect error {
+    MAXVALUE \(32768\) is out of range for sequence data type smallint
+}
+
+test minvalue-below-the-type-is-refused {
+    CREATE SEQUENCE dt_under AS smallint MINVALUE -40000;
+}
+@sqlstate 22023
+expect error {
+    MINVALUE \(-40000\) is out of range for sequence data type smallint
+}
+
+test minvalue-one-below-the-type-is-refused {
+    CREATE SEQUENCE dt_under_one AS integer MINVALUE -2147483649;
+}
+@sqlstate 22023
+expect error {
+    MINVALUE \(-2147483649\) is out of range for sequence data type integer
+}
+
+test start-above-the-type-is-refused {
+    CREATE SEQUENCE dt_start AS smallint START 40000;
+}
+@sqlstate 22023
+expect error {
+    START value \(40000\) cannot be greater than MAXVALUE \(32767\)
+}
+
+test a-type-that-is-not-an-integer-is-refused {
+    CREATE SEQUENCE dt_text AS text;
+}
+@sqlstate 22023
+expect error {
+    sequence type must be smallint, integer, or bigint
+}
+
+test numeric-is-not-a-sequence-type {
+    CREATE SEQUENCE dt_numeric AS numeric;
+}
+@sqlstate 22023
+expect error {
+    sequence type must be smallint, integer, or bigint
+}
+
+test nextval-stops-at-the-maximum-of-the-type {
+    CREATE SEQUENCE dt_stop AS smallint START 32766;
+    SELECT nextval('dt_stop');
+    SELECT nextval('dt_stop');
+    SELECT nextval('dt_stop');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_stop" \(32767\)
+}
+
+test nextval-stops-at-the-minimum-of-the-type {
+    CREATE SEQUENCE dt_stop_desc AS smallint INCREMENT -1 START -32767;
+    SELECT nextval('dt_stop_desc');
+    SELECT nextval('dt_stop_desc');
+    SELECT nextval('dt_stop_desc');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached minimum value of sequence "dt_stop_desc" \(-32768\)
+}
+
+test an-increment-that-passes-the-maximum-stops {
+    CREATE SEQUENCE dt_step AS integer INCREMENT 3 START 2147483646;
+    SELECT nextval('dt_step');
+    SELECT nextval('dt_step');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_step" \(2147483647\)
+}
+
+test cycle-wraps-to-the-minimum-of-the-type {
+    CREATE SEQUENCE dt_cycle AS smallint MAXVALUE 3 CYCLE;
+    SELECT nextval('dt_cycle'), nextval('dt_cycle'), nextval('dt_cycle'), nextval('dt_cycle');
+}
+expect {
+    1|2|3|1
+}
+
+test descending-cycle-wraps-to-the-maximum-of-the-type {
+    CREATE SEQUENCE dt_cycle_desc AS smallint INCREMENT -1 MINVALUE -2 CYCLE;
+    SELECT nextval('dt_cycle_desc'), nextval('dt_cycle_desc'), nextval('dt_cycle_desc'), nextval('dt_cycle_desc');
+}
+expect {
+    -1|-2|-1|-2
+}
+
+test setval-above-the-type-is-refused {
+    CREATE SEQUENCE dt_setval AS smallint;
+    SELECT setval('dt_setval', 40000);
+}
+@sqlstate 22003
+expect error {
+    setval: value 40000 is out of bounds for sequence "dt_setval" \(1..32767\)
+}
+
+test setval-at-the-maximum-then-nextval-is-refused {
+    CREATE SEQUENCE dt_setval_max AS smallint;
+    SELECT setval('dt_setval_max', 32767);
+    SELECT nextval('dt_setval_max');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_setval_max" \(32767\)
+}
+
+test bigint-start-at-the-maximum-gives-it-once {
+    CREATE SEQUENCE dt_big_edge START 9223372036854775807;
+    SELECT nextval('dt_big_edge');
+    SELECT nextval('dt_big_edge');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_big_edge" \(9223372036854775807\)
+}
+
+test serial-column-sequence-has-the-bounds-of-integer {
+    CREATE TABLE dt_serial (id serial, other integer);
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_serial_id_seq';
+}
+expect {
+    1|2147483647
+}
+
+test smallserial-column-sequence-has-the-bounds-of-smallint {
+    CREATE TABLE dt_smallserial (id smallserial);
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_smallserial_id_seq';
+}
+expect {
+    1|32767
+}
+
+test bigserial-column-sequence-has-the-bounds-of-bigint {
+    CREATE TABLE dt_bigserial (id bigserial);
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_bigserial_id_seq';
+}
+expect {
+    1|9223372036854775807
+}
+
+test serial2-serial4-and-serial8-are-the-same-as-the-long-names {
+    CREATE TABLE dt_serial_alias (a serial2, b serial4, c serial8);
+    SELECT sequencename, max_value FROM pg_sequences
+        WHERE sequencename LIKE 'dt_serial_alias_%' ORDER BY sequencename;
+}
+expect {
+    dt_serial_alias_a_seq|32767
+    dt_serial_alias_b_seq|2147483647
+    dt_serial_alias_c_seq|9223372036854775807
+}
+
+test smallserial-insert-stops-at-the-maximum {
+    CREATE TABLE dt_small_insert (id smallserial, v integer);
+    SELECT setval('dt_small_insert_id_seq', 32766);
+    INSERT INTO dt_small_insert (v) VALUES (1);
+    INSERT INTO dt_small_insert (v) VALUES (2);
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_small_insert_id_seq" \(32767\)
+}
+
+test serial-insert-takes-the-last-value-of-the-type {
+    CREATE TABLE dt_serial_last (id serial, v integer);
+    SELECT setval('dt_serial_last_id_seq', 2147483646);
+    INSERT INTO dt_serial_last (v) VALUES (1);
+    SELECT id FROM dt_serial_last;
+}
+expect {
+    2147483646
+    2147483647
+}
+
+test serial-insert-stops-after-the-last-value-of-the-type {
+    CREATE TABLE dt_serial_over (id serial, v integer);
+    SELECT setval('dt_serial_over_id_seq', 2147483647);
+    INSERT INTO dt_serial_over (v) VALUES (1);
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_serial_over_id_seq" \(2147483647\)
+}
+
+test identity-column-sequence-has-the-bounds-of-its-type {
+    CREATE TABLE dt_identity (
+        a smallint GENERATED ALWAYS AS IDENTITY,
+        b integer GENERATED ALWAYS AS IDENTITY,
+        c bigint GENERATED ALWAYS AS IDENTITY
+    );
+    SELECT sequencename, max_value FROM pg_sequences
+        WHERE sequencename LIKE 'dt_identity_%' ORDER BY sequencename;
+}
+expect {
+    dt_identity_a_seq|32767
+    dt_identity_b_seq|2147483647
+    dt_identity_c_seq|9223372036854775807
+}
+
+test identity-column-with-options-keeps-them-inside-its-type {
+    CREATE TABLE dt_identity_options (
+        a smallint GENERATED BY DEFAULT AS IDENTITY (START WITH 10 MAXVALUE 12)
+    );
+    SELECT min_value, max_value, start_value FROM pg_sequences
+        WHERE sequencename = 'dt_identity_options_a_seq';
+}
+expect {
+    1|12|10
+}
+
+test identity-column-option-above-its-type-is-refused {
+    CREATE TABLE dt_identity_over (
+        a smallint GENERATED ALWAYS AS IDENTITY (MAXVALUE 40000)
+    );
+}
+@sqlstate 22023
+expect error {
+    MAXVALUE \(40000\) is out of range for sequence data type smallint
+}
+
+test descending-identity-column-bounds {
+    CREATE TABLE dt_identity_desc (
+        a smallint GENERATED ALWAYS AS IDENTITY (INCREMENT BY -1)
+    );
+    SELECT min_value, max_value FROM pg_sequences WHERE sequencename = 'dt_identity_desc_a_seq';
+}
+expect {
+    -32768|-1
+}
+
+test pg-sequences-shows-the-type-of-each-sequence {
+    CREATE SEQUENCE ty_small AS smallint;
+    CREATE SEQUENCE ty_int AS integer;
+    CREATE SEQUENCE ty_big AS bigint;
+    CREATE SEQUENCE ty_none;
+    SELECT sequencename, data_type FROM pg_sequences WHERE sequencename LIKE 'ty\_%' ORDER BY sequencename;
+}
+expect {
+    ty_big|bigint
+    ty_int|integer
+    ty_none|bigint
+    ty_small|smallint
+}
+
+test pg-sequences-shows-the-type-of-a-serial-column {
+    CREATE TABLE ty_serial (a smallserial, b serial, c bigserial);
+    SELECT sequencename, data_type FROM pg_sequences WHERE sequencename LIKE 'ty\_serial\_%' ORDER BY sequencename;
+}
+expect {
+    ty_serial_a_seq|smallint
+    ty_serial_b_seq|integer
+    ty_serial_c_seq|bigint
+}
+
+test pg-sequences-shows-the-type-of-an-identity-column {
+    CREATE TABLE ty_identity (
+        a smallint GENERATED ALWAYS AS IDENTITY,
+        b integer GENERATED BY DEFAULT AS IDENTITY,
+        c bigint GENERATED ALWAYS AS IDENTITY
+    );
+    SELECT sequencename, data_type FROM pg_sequences WHERE sequencename LIKE 'ty\_identity\_%' ORDER BY sequencename;
+}
+expect {
+    ty_identity_a_seq|smallint
+    ty_identity_b_seq|integer
+    ty_identity_c_seq|bigint
+}
+
+test pg-sequence-has-a-row-for-each-sequence {
+    CREATE SEQUENCE row_seq AS smallint INCREMENT 2 START 4 MINVALUE 2 MAXVALUE 100 CYCLE;
+    SELECT seqtypid, seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle
+    FROM pg_sequence WHERE seqrelid = 'row_seq'::regclass;
+}
+expect {
+    21|4|2|100|2|1|t
+}
+
+test pg-sequence-row-of-a-default-sequence {
+    CREATE SEQUENCE row_default;
+    SELECT seqtypid, seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle
+    FROM pg_sequence WHERE seqrelid = 'row_default'::regclass;
+}
+expect {
+    20|1|1|9223372036854775807|1|1|f
+}
+
+test pg-sequence-row-of-a-descending-sequence {
+    CREATE SEQUENCE row_desc AS integer INCREMENT -5;
+    SELECT seqtypid, seqstart, seqincrement, seqmax, seqmin, seqcache, seqcycle
+    FROM pg_sequence WHERE seqrelid = 'row_desc'::regclass;
+}
+expect {
+    23|-1|-5|-1|-2147483648|1|f
+}
+
+test pg-sequence-row-of-a-serial-column {
+    CREATE TABLE row_serial (id serial);
+    SELECT seqtypid, seqmax, seqmin FROM pg_sequence WHERE seqrelid = 'row_serial_id_seq'::regclass;
+}
+expect {
+    23|2147483647|1
+}
+
+test every-sequence-has-one-row-in-pg-sequence {
+    CREATE SEQUENCE every_a;
+    CREATE TABLE every_t (id serial, n integer GENERATED ALWAYS AS IDENTITY);
+    CREATE SCHEMA every_ns;
+    CREATE SEQUENCE every_ns.s AS smallint;
+    SELECT count(*) FROM pg_class c
+        WHERE c.relkind = 'S' AND c.relname LIKE 'every\_%'
+        AND (SELECT count(*) FROM pg_sequence s WHERE s.seqrelid = c.oid) <> 1;
+}
+expect {
+    0
+}
+
+test create-sequence-if-not-exists-keeps-one-row {
+    CREATE SEQUENCE once_seq AS smallint;
+    CREATE SEQUENCE IF NOT EXISTS once_seq AS integer;
+    SELECT count(*), min(seqtypid) FROM pg_sequence WHERE seqrelid = 'once_seq'::regclass;
+}
+expect {
+    1|21
+}
+
+test a-failed-create-sequence-leaves-no-row {
+    CREATE SEQUENCE failed_seq;
+    CREATE SEQUENCE failed_seq;
+}
+@sqlstate 42P07
+expect error {
+    relation "failed_seq" already exists
+}
+
+test a-sequence-in-another-schema-has-its-row {
+    CREATE SCHEMA other_seq_ns;
+    CREATE SEQUENCE other_seq_ns.s AS smallint;
+    SELECT s.seqtypid FROM pg_sequence s JOIN pg_class c ON c.oid = s.seqrelid
+        JOIN pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = 'other_seq_ns' AND c.relname = 's';
+}
+expect {
+    21
+}
+
+test drop-sequence-deletes-its-row {
+    CREATE SEQUENCE drop_seq;
+    DROP SEQUENCE drop_seq;
+    SELECT count(*) FROM pg_sequence WHERE seqrelid NOT IN (SELECT oid FROM pg_class);
+}
+expect {
+    0
+}
+
+test drop-sequence-if-exists-of-a-missing-sequence-changes-nothing {
+    CREATE SEQUENCE keep_seq AS smallint;
+    DROP SEQUENCE IF EXISTS no_such_seq;
+    SELECT count(*) FROM pg_sequence WHERE seqrelid = 'keep_seq'::regclass;
+}
+expect {
+    1
+}
+
+test drop-table-deletes-the-rows-of-its-serial-sequences {
+    CREATE TABLE drop_t (a serial, b bigserial, c integer GENERATED ALWAYS AS IDENTITY);
+    DROP TABLE drop_t;
+    SELECT count(*) FROM pg_sequence WHERE seqrelid NOT IN (SELECT oid FROM pg_class);
+}
+expect {
+    0
+}
+
+test drop-column-deletes-the-row-of-its-serial-sequence {
+    CREATE TABLE dropcol_t (a serial, b integer);
+    ALTER TABLE dropcol_t DROP COLUMN a;
+    SELECT count(*) FROM pg_sequence WHERE seqrelid NOT IN (SELECT oid FROM pg_class);
+}
+expect {
+    0
+}
+
+test drop-schema-cascade-deletes-the-rows-of-its-sequences {
+    CREATE SCHEMA dropns;
+    CREATE SEQUENCE dropns.s;
+    CREATE TABLE dropns.t (id serial);
+    DROP SCHEMA dropns CASCADE;
+    SELECT count(*) FROM pg_sequence WHERE seqrelid NOT IN (SELECT oid FROM pg_class);
+}
+expect {
+    0
+}
+
+test a-rolled-back-create-sequence-leaves-no-row {
+    BEGIN;
+    CREATE SEQUENCE rb_seq AS smallint;
+    ROLLBACK;
+    SELECT count(*) FROM pg_sequence WHERE seqrelid NOT IN (SELECT oid FROM pg_class);
+}
+expect {
+    0
+}
+
+test a-rolled-back-drop-sequence-keeps-its-row {
+    CREATE SEQUENCE rbdrop_seq AS smallint;
+    BEGIN;
+    DROP SEQUENCE rbdrop_seq;
+    ROLLBACK;
+    SELECT seqtypid FROM pg_sequence WHERE seqrelid = 'rbdrop_seq'::regclass;
+}
+expect {
+    21
+}
+
+test a-failed-create-table-with-serial-leaves-no-sequence-row {
+    CREATE TABLE fail_t (id serial, other integer REFERENCES no_such_table (id));
+}
+@sqlstate 42P01
+expect error {
+    relation "no_such_table" does not exist
+}
+
+test no-orphan-row-after-the-failed-create-table {
+    SELECT count(*) FROM pg_sequence WHERE seqrelid NOT IN (SELECT oid FROM pg_class);
+}
+expect {
+    0
+}
+
+test renaming-the-table-keeps-the-row-of-its-serial-sequence {
+    CREATE TABLE ren_t (id smallserial);
+    ALTER TABLE ren_t RENAME TO ren_t2;
+    SELECT seqtypid FROM pg_sequence WHERE seqrelid = 'ren_t_id_seq'::regclass;
+}
+expect {
+    21
+}
+
+test pg-sequence-rows-of-a-sequence-read-through-pg-sequences-agree {
+    CREATE SEQUENCE agree_seq AS smallint INCREMENT 3 START 5 MINVALUE 1 MAXVALUE 50 CYCLE;
+    SELECT p.data_type, p.start_value, p.min_value, p.max_value, p.increment_by, p.cycle, p.cache_size
+    FROM pg_sequences p WHERE p.sequencename = 'agree_seq';
+}
+expect {
+    smallint|5|1|50|3|t|1
+}
