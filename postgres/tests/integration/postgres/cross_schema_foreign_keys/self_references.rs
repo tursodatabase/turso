@@ -2,7 +2,7 @@
 //! parent is the table of that schema, not a table with the same name in
 //! another schema.
 
-use super::{connect_with_foreign_keys, rows};
+use super::rows;
 use crate::common::TempDatabase;
 
 #[turso_macros::test]
@@ -11,7 +11,7 @@ fn self_reference_in_a_schema_is_not_satisfied_by_a_public_table_with_the_same_n
 ) {
     // GIVEN: `org.employees`, whose `manager_id` references `org.employees`,
     // and a table `public.employees` that has key 7.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE TABLE employees (id int PRIMARY KEY);
@@ -42,7 +42,7 @@ fn self_reference_in_a_schema_accepts_rows_of_one_statement_that_reference_each_
 ) {
     // GIVEN: an empty table `org.employees`, whose `manager_id` references
     // `org.employees`.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE TABLE org.employees (
@@ -69,7 +69,7 @@ fn self_reference_in_a_schema_accepts_rows_of_one_statement_that_reference_each_
 #[turso_macros::test]
 fn delete_of_a_row_that_its_own_table_in_a_schema_references_fails(db: TempDatabase) {
     // GIVEN: employee 1 in `org.employees`, who manages employee 2.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE TABLE org.employees (
@@ -95,7 +95,7 @@ fn on_delete_cascade_follows_a_self_reference_in_a_schema(db: TempDatabase) {
     // GIVEN: folders in `org.folders` whose `parent_id` references
     // `org.folders` with `ON DELETE CASCADE`. Folder 3 is in folder 2, which
     // is in folder 1. Folder 4 is in no folder.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE TABLE org.folders (
@@ -118,7 +118,7 @@ fn on_delete_cascade_follows_a_self_reference_in_a_schema(db: TempDatabase) {
 fn delete_of_all_rows_of_a_self_referencing_table_of_a_schema_is_accepted(db: TempDatabase) {
     // GIVEN: employee 1 in `org.employees`, who manages employee 2, who
     // manages employee 3.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE TABLE org.employees (
@@ -141,7 +141,7 @@ fn delete_of_all_rows_of_a_self_referencing_table_of_a_schema_is_accepted(db: Te
 fn update_of_all_keys_of_a_self_referencing_table_of_a_schema_is_accepted(db: TempDatabase) {
     // GIVEN: employee 1 in `org.employees`, who manages employee 2, who
     // manages employee 3.
-    let conn = connect_with_foreign_keys(&db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA org;
          CREATE TABLE org.employees (

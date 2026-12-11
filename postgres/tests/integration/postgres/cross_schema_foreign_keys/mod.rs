@@ -1,11 +1,6 @@
 //! Foreign keys between tables of different schemas of one database, for
 //! example from `public.profiles` to `auth.users`.
 //!
-//! A PostgreSQL session of tursopg does not check foreign keys yet. That is
-//! gap D-01 in `conformance/pg-sqltests/gaps/errors.sqltest`. Gap E-38 in
-//! `ddl-catalog.sqltest` is the same gap for a foreign key between schemas.
-//! Each test here turns the checks on with `connect_with_foreign_keys`.
-//!
 //! Each test has three parts. `GIVEN` is the state before the statement under
 //! test, `WHEN` is that statement, and `THEN` is its result.
 //!
@@ -39,11 +34,11 @@ use crate::common::TempDatabase;
 use turso_core::Value;
 use turso_pg::Connection;
 
-/// A connection that checks foreign keys, to a database where
-/// `public.profiles (user_id)` references `auth.users (id)`. The database has
-/// users 1 and 2, and profile 10 of user 1.
+/// A connection to a database where `public.profiles (user_id)` references
+/// `auth.users (id)`. The database has users 1 and 2, and profile 10 of
+/// user 1.
 fn connect_to_users_and_profiles(db: &TempDatabase) -> Connection {
-    let conn = connect_with_foreign_keys(db);
+    let conn = db.connect_postgres();
     conn.execute(
         "CREATE SCHEMA auth;
          CREATE TABLE auth.users (id int PRIMARY KEY, email text);
@@ -52,14 +47,6 @@ fn connect_to_users_and_profiles(db: &TempDatabase) -> Connection {
          INSERT INTO profiles VALUES (10, 1);",
     )
     .unwrap();
-    conn
-}
-
-/// A connection that checks foreign keys. Remove the call that turns the
-/// checks on when the PostgreSQL frontend checks foreign keys by default.
-pub(super) fn connect_with_foreign_keys(db: &TempDatabase) -> Connection {
-    let conn = db.connect_postgres();
-    conn.inner().set_foreign_keys_enabled(true);
     conn
 }
 
