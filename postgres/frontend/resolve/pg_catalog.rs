@@ -3,10 +3,11 @@
 
 use super::{CastMethod, CastRow, Catalog, ProcRow, TypeKind, TypeRow};
 use crate::functions::format_type;
+use crate::type_catalog::TypeCatalog;
 use std::collections::HashMap;
 use std::sync::LazyLock;
 use turso_core::dialect::CastContext;
-use turso_pg_catalog::{PgProc, PgType, PG_CAST, PG_PROC, PG_TYPE};
+use turso_pg_catalog::{PgProc, PgType, PG_CAST, PG_PROC};
 
 /// `pg_type`, `pg_cast` and `pg_proc` as `turso_pg_catalog` has them.
 pub(crate) struct PgCatalog;
@@ -17,18 +18,11 @@ struct Proc {
 }
 
 struct Tables {
-    type_oids: HashMap<&'static str, i64>,
     casts: HashMap<(i64, i64), CastRow>,
     procs: HashMap<&'static str, Vec<Proc>>,
 }
 
 static TABLES: LazyLock<Tables> = LazyLock::new(|| {
-    let mut type_oids = HashMap::new();
-    for ty in PG_TYPE.iter().filter(|ty| ty.typisdefined) {
-        type_oids
-            .entry(ty.typname)
-            .or_insert_with(|| i64::from(ty.oid));
-    }
     let casts = PG_CAST
         .iter()
         .map(|cast| {
@@ -55,11 +49,7 @@ static TABLES: LazyLock<Tables> = LazyLock::new(|| {
             arg_types: row.proargtypes.iter().map(|oid| i64::from(*oid)).collect(),
         });
     }
-    Tables {
-        type_oids,
-        casts,
-        procs,
-    }
+    Tables { casts, procs }
 });
 
 /// Whether the subscript function of the type is `array_subscript_handler`,
@@ -71,7 +61,7 @@ fn is_true_array(ty: &PgType) -> bool {
 
 impl Catalog for PgCatalog {
     fn pg_type(&self, oid: i64) -> Option<TypeRow> {
-        let ty = PgType::by_oid(u32::try_from(oid).ok()?)?;
+        let ty = TypeCatalog::by_oid(u32::try_from(oid).ok()?)?;
         Some(TypeRow {
             category: ty.typcategory,
             is_preferred: ty.typispreferred,
@@ -94,7 +84,9 @@ impl Catalog for PgCatalog {
     }
 
     fn pg_type_oid(&self, name: &str) -> Option<i64> {
-        TABLES.type_oids.get(name).copied()
+        TypeCatalog::in_builtin_schemas(name)
+            .filter(|ty| ty.typisdefined)
+            .map(|ty| i64::from(ty.oid))
     }
 
     fn pg_cast(&self, source: i64, target: i64) -> Option<CastRow> {
@@ -123,5 +115,26 @@ impl Catalog for PgCatalog {
 
     fn format_type_name(&self, oid: i64) -> String {
         format_type(oid, None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn function_style_casts_find_the_first_defined_builtin_by_name() {
+        let mut names = std::collections::HashSet::new();
+        for ty in &turso_pg_catalog::PG_TYPE {
+            if ty.typisdefined && names.insert(ty.typname) {
+                assert_eq!(
+                    PgCatalog.pg_type_oid(ty.typname),
+                    Some(i64::from(ty.oid)),
+                    "{}",
+                    ty.typname
+                );
+            }
+        }
+        assert_eq!(PgCatalog.pg_type_oid("missing_type"), None);
     }
 }
