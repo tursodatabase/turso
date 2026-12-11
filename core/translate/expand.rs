@@ -2617,8 +2617,17 @@ fn expand_result_columns(
     resolver: &Resolver,
     connection: &Arc<crate::Connection>,
 ) -> Result<Vec<ResultColumn>> {
+    // A list without a star does not change.
+    if !columns
+        .iter()
+        .any(|column| matches!(column, ResultColumn::Star | ResultColumn::TableStar(_)))
+    {
+        return Ok(columns);
+    }
     let long_names = connection.get_full_column_names() && !connection.get_short_column_names();
-    let mut expanded = Vec::with_capacity(columns.len());
+    // A star reserves the room for all of its columns, so an initial room for
+    // the list would grow again at once.
+    let mut expanded = Vec::new();
     for column in columns {
         match column {
             ResultColumn::Star => {
