@@ -31,15 +31,15 @@ pub fn expr_vector_size(expr: &Expr) -> Result<usize> {
             when_then_pairs,
             else_expr,
         } => {
-            if let Some(base) = base {
-                let evs_base = expr_vector_size(base)?;
-                if evs_base != 1 {
-                    crate::bail_parse_error!("row value misused");
-                }
-            }
+            // `CASE x WHEN y` compares x = y, so a row-valued base is fine as
+            // long as every WHEN has the same number of values, as in SQLite.
+            let evs_base = match base {
+                Some(base) => expr_vector_size(base)?,
+                None => 1,
+            };
             for (when, then) in when_then_pairs {
                 let evs_when = expr_vector_size(when)?;
-                if evs_when != 1 {
+                if evs_when != evs_base {
                     crate::bail_parse_error!("row value misused");
                 }
                 let evs_then = expr_vector_size(then)?;

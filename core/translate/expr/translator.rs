@@ -755,8 +755,13 @@ fn translate_case_expr(
     let mut next_case_label = program.allocate_label();
     // Only allocate a reg to hold the base expression if one was provided.
     // And base_reg then becomes the flag we check to see which sort of
-    // case statement we're processing.
-    let base_reg = base.as_ref().map(|_| program.alloc_register());
+    // case statement we're processing. A row-valued base such as
+    // `CASE (a, b) WHEN (1, 2)` gets one register per value.
+    let base_arity = match base {
+        Some(base_expr) => expr_vector_size(base_expr)?,
+        None => 1,
+    };
+    let base_reg = base.as_ref().map(|_| program.alloc_registers(base_arity));
     let expr_reg = program.alloc_register();
     let values_type = untyped_values_type(
         when_then_pairs
@@ -767,73 +772,98 @@ fn translate_case_expr(
         resolver,
     )?;
     if let Some(base_expr) = base {
-        translate_expr(
-            program,
-            referenced_tables,
-            base_expr,
-            base_reg.unwrap(),
-            resolver,
-        )?;
-    };
-    for (when_expr, then_expr) in when_then_pairs {
-        let when_type = match base {
-            Some(base_expr) => {
-                untyped_operand_type(when_expr, base_expr, referenced_tables, resolver)?
-            }
-            None => None,
-        };
-        // A WHEN value read as a value of the base's type gets its own
-        // register, so its conversion is computed once.
-        let when_reg = match when_type {
-            Some(resolved) => {
-                let reg = program.alloc_register();
-                translate_untyped_operand_as(
-                    program,
-                    referenced_tables,
-                    when_expr,
-                    &resolved,
-                    reg,
-                    resolver,
-                )?
-            }
-            None => translate_expr_no_constant_opt(
+        if base_arity > 1 {
+            translate_row_value(
                 program,
                 referenced_tables,
-                when_expr,
-                expr_reg,
+                base_expr,
+                base_arity,
+                base_reg.unwrap(),
                 resolver,
-                NoConstantOptReason::RegisterReuse,
+            )?;
+        } else {
+            translate_expr(
+                program,
+                referenced_tables,
+                base_expr,
+                base_reg.unwrap(),
+                resolver,
+            )?;
+        }
+    };
+    for (when_expr, then_expr) in when_then_pairs {
+        match (base, base_reg) {
+            (Some(base_expr), Some(base_reg)) if base_arity > 1 => emit_case_row_value_when(
+                program,
+                referenced_tables,
+                base_expr,
+                base_reg,
+                when_expr,
+                base_arity,
+                next_case_label,
+                resolver,
             )?,
-        };
-        match base_reg {
-            // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
-            Some(base_reg) => program.emit_insn(Insn::Ne {
-                lhs: base_reg,
-                rhs: when_reg,
-                target_pc: next_case_label,
-                // A NULL result is considered untrue when evaluating WHEN terms.
-                flags: CmpInsFlags::default()
-                    .jump_if_null()
-                    .with_affinity(comparison_affinity(
-                        base.as_deref()
-                            .expect("base_reg is set only with a base expression"),
-                        when_expr.as_ref(),
-                        &ExprContext::new(referenced_tables, resolver),
-                    )),
-                collation: comparison_collation(
-                    base.as_deref()
-                        .expect("base_reg is set only with a base expression"),
-                    when_expr,
-                    &ExprContext::new(referenced_tables, resolver),
-                )?,
-            }),
-            // CASE WHEN 0 THEN 0 ELSE 1 becomes ifnot 0 branch to next clause
-            None => program.emit_insn(Insn::IfNot {
-                reg: when_reg,
-                target_pc: next_case_label,
-                jump_if_null: true,
-            }),
-        };
+            _ => {
+                let when_type = match base {
+                    Some(base_expr) => {
+                        untyped_operand_type(when_expr, base_expr, referenced_tables, resolver)?
+                    }
+                    None => None,
+                };
+                // A WHEN value read as a value of the base's type gets its own
+                // register, so its conversion is computed once.
+                let when_reg = match when_type {
+                    Some(resolved) => {
+                        let reg = program.alloc_register();
+                        translate_untyped_operand_as(
+                            program,
+                            referenced_tables,
+                            when_expr,
+                            &resolved,
+                            reg,
+                            resolver,
+                        )?
+                    }
+                    None => translate_expr_no_constant_opt(
+                        program,
+                        referenced_tables,
+                        when_expr,
+                        expr_reg,
+                        resolver,
+                        NoConstantOptReason::RegisterReuse,
+                    )?,
+                };
+                match base_reg {
+                    // CASE 1 WHEN 0 THEN 0 ELSE 1 becomes 1==0, Ne branch to next clause
+                    Some(base_reg) => program.emit_insn(Insn::Ne {
+                        lhs: base_reg,
+                        rhs: when_reg,
+                        target_pc: next_case_label,
+                        // A NULL result is considered untrue when evaluating WHEN terms.
+                        flags: CmpInsFlags::default().jump_if_null().with_affinity(
+                            comparison_affinity(
+                                base.as_deref()
+                                    .expect("base_reg is set only with a base expression"),
+                                when_expr.as_ref(),
+                                &ExprContext::new(referenced_tables, resolver),
+                            ),
+                        ),
+                        collation: comparison_collation(
+                            base.as_deref()
+                                .expect("base_reg is set only with a base expression"),
+                            when_expr,
+                            &ExprContext::new(referenced_tables, resolver),
+                        )?,
+                    }),
+                    // CASE WHEN 0 THEN 0 ELSE 1 becomes ifnot 0 branch to next clause
+                    None => program.emit_insn(Insn::IfNot {
+                        reg: when_reg,
+                        target_pc: next_case_label,
+                        jump_if_null: true,
+                    }),
+                };
+            }
+        }
         // THEN...
         translate_returned_value(
             program,
@@ -872,6 +902,51 @@ fn translate_case_expr(
     };
     program.preassign_label_to_next_insn(return_label);
     Ok(target_register)
+}
+
+/// Jumps to `next_case_label` unless the row value `when_expr` equals the
+/// row-valued CASE base held in `base_reg..base_reg + arity`. A NULL
+/// comparison is untrue, as for a scalar base.
+#[expect(clippy::too_many_arguments)]
+#[inline(never)]
+fn emit_case_row_value_when(
+    program: &mut ProgramBuilder,
+    referenced_tables: Option<&TableReferences>,
+    base_expr: &ast::Expr,
+    base_reg: usize,
+    when_expr: &ast::Expr,
+    arity: usize,
+    next_case_label: BranchOffset,
+    resolver: &Resolver,
+) -> Result<()> {
+    let when_reg = program.alloc_registers(arity);
+    translate_compared_operand(
+        program,
+        referenced_tables,
+        when_expr,
+        base_expr,
+        when_reg,
+        resolver,
+    )?;
+    let result_reg = program.alloc_register();
+    emit_binary_expr_row_valued(
+        program,
+        &ast::Operator::Equals,
+        base_reg,
+        when_reg,
+        arity,
+        result_reg,
+        base_expr,
+        when_expr,
+        referenced_tables,
+        resolver,
+    )?;
+    program.emit_insn(Insn::IfNot {
+        reg: result_reg,
+        target_pc: next_case_label,
+        jump_if_null: true,
+    });
+    Ok(())
 }
 
 #[inline(never)]
