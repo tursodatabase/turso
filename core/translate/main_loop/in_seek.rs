@@ -19,7 +19,7 @@ pub(super) fn emit_in_seek_start(
     loop_end: BranchOffset,
 ) -> Result<InSeekMetadata> {
     let source_cursor_id =
-        open_in_seek_source_cursor(program, table_references, resolver, index, source)?;
+        open_in_seek_source_cursor(program, table_references, resolver, index, source, 0)?;
     program.emit_insn(Insn::NullRow {
         cursor_id: source_cursor_id,
     });
@@ -126,13 +126,15 @@ pub(super) fn emit_in_seek_key(
 /// before it is inserted, so two spellings of one value (`'12:00'` and
 /// `'12:00:00'` for a time) become one entry and the matching rows are read
 /// once. IN-subqueries already have an ephemeral cursor from subquery
-/// translation, so they are reused directly.
+/// translation, so they are reused directly. `key_pos` is the position of the
+/// IN column in the index key.
 pub(super) fn open_in_seek_source_cursor(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
     resolver: &Resolver<'_>,
     index: Option<&Arc<Index>>,
     source: &InSeekSource,
+    key_pos: usize,
 ) -> Result<CursorID> {
     match source {
         InSeekSource::LiteralList { values, affinity } => {
@@ -147,7 +149,7 @@ pub(super) fn open_in_seek_source_cursor(
             };
             let collation = index
                 .as_ref()
-                .and_then(|idx| idx.columns.first())
+                .and_then(|idx| idx.columns.get(key_pos))
                 .map_or(CollationSeq::BINARY, |c| c.collation.clone());
             let ephemeral_index = Arc::new(Index {
                 name: Ident::internal(String::new()),
@@ -200,7 +202,7 @@ pub(super) fn open_in_seek_source_cursor(
                         index,
                         val_reg,
                         [Some(value)],
-                        0,
+                        key_pos,
                         Some(&affinity_str),
                         resolver,
                     )?;

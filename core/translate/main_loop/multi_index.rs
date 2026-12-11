@@ -163,6 +163,7 @@ fn emit_in_seek_multi_index_branch(
         &t_ctx.resolver,
         branch.index.as_ref(),
         source,
+        0,
     )?;
 
     let branch_loop_end = program.allocate_label();
