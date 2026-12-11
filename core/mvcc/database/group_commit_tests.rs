@@ -1,5 +1,6 @@
 use crate::mvcc::database::{CommitCoordinator, GroupWork, LogRecord};
 use crate::SyncMode;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn empty_record(end_ts: u64) -> LogRecord {
     LogRecord::empty(end_ts, crate::alloc::DynAllocator::default())
@@ -185,4 +186,46 @@ fn drop_after_retry_does_not_leave_a_hole() {
         GroupWork::SyncPrefix => panic!("sync without a written record"),
         GroupWork::None => panic!("drop after retry left a hole"),
     }
+}
+
+#[test]
+fn unlock_wakes_waiter_that_parks_at_the_same_time() {
+    const ROUNDS: u64 = 50_000;
+    let coordinator = CommitCoordinator::new();
+    let started = AtomicU64::new(0);
+    let parked = AtomicU64::new(0);
+    let wait_for = |counter: &AtomicU64, round| {
+        let mut spins = 0;
+        while counter.load(Ordering::SeqCst) < round {
+            spins += 1;
+            if spins < 1_000 {
+                std::hint::spin_loop();
+            } else {
+                // The other thread may wait for this CPU.
+                std::thread::yield_now();
+            }
+        }
+    };
+    let missed = std::thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let mut missed = 0;
+            for round in 1..=ROUNDS {
+                wait_for(&started, round);
+                let completion = coordinator.park(round);
+                parked.store(round, Ordering::SeqCst);
+                wait_for(&started, round + 1);
+                missed += u64::from(!completion.finished());
+            }
+            missed
+        });
+        for round in 1..=ROUNDS {
+            started.store(round, Ordering::SeqCst);
+            assert!(coordinator.pager_commit_lock.write());
+            coordinator.unlock_pager_commit_lock();
+            wait_for(&parked, round);
+        }
+        started.store(ROUNDS + 1, Ordering::SeqCst);
+        waiter.join().unwrap()
+    });
+    assert_eq!(missed, 0, "waiters sleep on a commit lock that is free");
 }
