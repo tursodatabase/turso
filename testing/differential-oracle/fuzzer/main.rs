@@ -95,15 +95,16 @@ struct Args {
     no_integrity_check: bool,
 
     /// Foreign key mode: run with `PRAGMA foreign_keys=ON`, generate foreign
-    /// keys, upserts and values that hit parent keys, and compare the
-    /// foreign keys and `PRAGMA foreign_key_check` of both engines after
-    /// every statement. `--profile foreign-keys` turns it on by itself.
+    /// keys, upserts and values that hit parent keys, compare `PRAGMA
+    /// foreign_key_check` of both engines after every statement, and compare
+    /// the foreign keys of every table after DDL. `--profile foreign-keys`
+    /// turns it on by itself.
     #[arg(long)]
     foreign_keys: bool,
 
     /// After a run that completes, fail when no statement wrote to a table
     /// of a foreign key shape that applies to the dialect. Needs foreign key
-    /// mode.
+    /// mode and `--generator sql-gen`, which builds the shapes.
     #[arg(long)]
     require_fk_shapes: bool,
 
@@ -119,9 +120,9 @@ struct Args {
     #[arg(long)]
     pg_dsn: Option<String>,
 
-    /// Avoid no known gap: generate what each known bug needs and compare
-    /// without the normalizations that accept its differences, to see which
-    /// known bugs still reproduce. By default every known gap is avoided.
+    /// Avoid no known gap: generate what each known gap needs, and let the
+    /// comparison report its differences, to see which known gaps still
+    /// reproduce. By default every known gap is avoided.
     #[arg(long)]
     no_avoid_known_gaps: bool,
 

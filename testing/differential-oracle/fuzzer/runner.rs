@@ -77,9 +77,9 @@ fn rewrite_state_ddl(db: &str, name: &str, sql: &str, keyword: &str) -> String {
 /// Build a self-contained SQL script that reconstructs one engine's full state
 /// (main, temp, and aux tables with all rows), followed by the failing
 /// statement as a comment. `query` runs a text-only query against that engine.
-/// With `foreign_keys`, the data is inserted with foreign keys off, so that
-/// the order of the tables does not matter, and the script then turns them
-/// on: a replay of the script then has them on, as the run had.
+/// With `foreign_keys`, the script inserts the data with foreign keys off,
+/// so that the order of the tables does not matter. Then the script turns
+/// foreign keys on, so that a replay runs with them on, as the run did.
 fn build_state_dump(
     schema: &sql_gen::Schema,
     failing_sql: &str,
@@ -186,8 +186,8 @@ pub struct SimConfig {
     /// write and at the end of the run, and require "ok".
     pub integrity_check: bool,
     /// Run with `PRAGMA foreign_keys=ON`, generate foreign keys and upserts,
-    /// and compare the foreign keys and `PRAGMA foreign_key_check` of both
-    /// engines after every statement.
+    /// compare `PRAGMA foreign_key_check` of both engines after every
+    /// statement, and compare the foreign keys of every table after DDL.
     pub foreign_keys: bool,
     /// In foreign key mode, fail a completed run in which no statement wrote
     /// to a table of a foreign key shape that the run must reach.
@@ -742,8 +742,8 @@ impl Fuzzer {
         };
 
         if self.config.foreign_keys {
-            // The history doubles as a replay script, so it starts with the
-            // setting the run has.
+            // The history is also a replay script, so it starts with the
+            // foreign key setting of the run.
             executed_sql.push(FOREIGN_KEYS_ON.to_string());
             stats.fk_coverage = Some(FkCoverage::new(sql_gen::Dialect::Sqlite));
         }

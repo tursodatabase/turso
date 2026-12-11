@@ -40,12 +40,13 @@ them with foreign keys on.
 The generator also builds the foreign key shapes in `sql_gen::FkShape`
 (composite keys, composite primary key parents, cascade chains, RESTRICT and
 CASCADE siblings, self and mutual references, SET DEFAULT children,
-cross-type keys, deferred keys, cross-schema keys): while the schema lacks a
-shape that applies to the dialect, it favors CREATE TABLE and builds one. At
-the end of the run the results table shows, per shape, how many statements
-wrote to a table of it. `--require-fk-shapes` fails a run that completes
-without touching every shape that applies; a run that stops on an oracle
-failure reports that failure.
+cross-type keys, deferred keys, cross-schema keys, triggers on key tables):
+while the schema lacks a shape that applies to the dialect, it favors the
+statement that builds the shape (CREATE TABLE, or CREATE TRIGGER for a
+trigger) and builds one. At the end of the run the results table shows, per
+shape, how many statements wrote to a table of it. `--require-fk-shapes`
+fails a run that completes without a write to a table of every shape that
+applies; a run that stops on an oracle failure reports that failure.
 
 ## Output Files
 
@@ -108,9 +109,10 @@ A LIMIT without ORDER BY that returns different rows in the two engines is a war
 
 ## PostgreSQL Mode
 
-`--dialect postgres` compares Turso's PostgreSQL frontend (`turso_pg`, in
-process, foreign keys on) with a real PostgreSQL server. It needs a server URL
-in `PG_DSN` or `--pg-dsn`; `with-postgres.sh` starts one in Docker:
+`--dialect postgres` compares Turso's PostgreSQL frontend (tursopg) with a
+real PostgreSQL server. The fuzzer runs the frontend in process through the
+`turso_pg` crate, with foreign keys on. It needs a server URL in `PG_DSN` or
+`--pg-dsn`; `with-postgres.sh` starts one in Docker:
 
 ```bash
 postgres/conformance/with-postgres.sh cargo run -p differential-fuzzer --bin differential_fuzzer -- \
@@ -118,13 +120,15 @@ postgres/conformance/with-postgres.sh cargo run -p differential-fuzzer --bin dif
 ```
 
 Each run creates and drops its own database (`dfz_<seed>_<pid>`) with the
-schemas `public`, `auth` and `billing`. The oracle compares outcome kind,
-SQLSTATE (known gaps are allow-listed in `fuzzer/pg/oracle.rs`), rows as
-multisets, and transaction state; after writes and DDL it compares the
-catalogs and every table, and checks that tursopg has no orphan rows. There
-is no shrinker: on a divergence `simulator-output/test.sql` holds the full
-history, with the command that reproduces the run, the setup statements and
-the divergence, and `psql -f` replays it on an empty database.
+schemas `public`, `auth` and `billing`. The oracle compares the outcome kind
+(rows, command or error), the SQLSTATE (known gaps are allow-listed in
+`fuzzer/pg/oracle.rs`), the rows as multisets, and the transaction state.
+After writes and DDL it compares every table and checks that tursopg has no
+orphan rows; after DDL it also compares the catalogs. There is no shrinker:
+`simulator-output/test.sql` holds the full history, with the command that
+reproduces the run and the setup statements, and `psql -f` replays it on an
+empty database. After a divergence, the line after the failing statement is
+`-- FAILED: the statement above diverged.`
 
 The generator writes valid, type-correct PostgreSQL: PostgreSQL types,
 schema-qualified tables (also tables of the same name in two schemas) and
@@ -136,11 +140,13 @@ like PostgreSQL.
 
 ## Known Gaps
 
-Known Turso and tursopg bugs are listed in `sql_gen/src/known_gap.rs`
-(`KnownGap`, each with its issue). By default the generator steers around
-each one and the comparison accepts its difference, and the run stats count
-how often each avoidance changed a statement (`Avoided ...`) or accepted a
-difference (`Accepted ...`). To see whether a gap still reproduces:
+Known differences between the engines are listed in
+`sql_gen/src/known_gap.rs` (`KnownGap`). Most are Turso or tursopg bugs, and
+some are SQLite behaviors that Turso does not copy. Each entry names its
+issue when there is one. By default the generator avoids each one and the
+comparison accepts its difference, and the run stats count how often each
+avoidance changed a statement (`Avoided ...`) or accepted a difference
+(`Accepted ...`). To see whether a gap still reproduces:
 
 ```bash
 cargo run --bin differential_fuzzer -- --dialect postgres --list-known-gaps
@@ -149,9 +155,9 @@ cargo run --bin differential_fuzzer -- --profile foreign-keys --seed 1 -n 800 \
 cargo run --bin differential_fuzzer -- --profile foreign-keys --no-avoid-known-gaps
 ```
 
-The CI job `differential-fuzzer-known-gaps` does this for every gap on fixed
-seeds. When a fix lands, delete the variant; the compiler shows every place
-that used it. A new bug that stops most runs becomes a new variant.
+The CI job `differential-fuzzer-known-gaps` does this for every gap on seeds
+1 to 4. When a fix lands, delete the variant; the compiler shows every place
+that used it. When a new bug stops most runs, add a variant for it.
 
 ## Tracing
 

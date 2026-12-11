@@ -173,10 +173,10 @@ fn run_inner(
 
     for i in 0..config.num_statements {
         let schema = session.schema().clone();
-        // A rolled back or failed DDL statement leaves the generator's own
-        // record of the declared column types behind, and values that do
-        // not fit a column fail in PostgreSQL only. Take them from the
-        // catalog instead.
+        // After a rolled back or failed DDL statement, the generator's
+        // record of the declared column types is out of date, and a value
+        // that does not fit its column fails in PostgreSQL only. So read the
+        // declared types from the catalog.
         for (table, column, type_name) in session.catalog().column_type_names() {
             generator.set_column_type_name(&table, column, &type_name);
         }

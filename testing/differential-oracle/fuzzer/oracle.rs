@@ -725,12 +725,13 @@ fn check_differential_inner(
         return direct_result;
     }
 
-    // A DDL statement that changes data can change the schema too: a
-    // generated ROLLBACK or ROLLBACK TO, which can undo CREATE TABLE and DROP
-    // TABLE, and DROP TABLE in foreign key mode, whose ON DELETE actions
-    // change other tables. So can a statement that ended the transaction.
-    // Then the tables to compare are those of the current schema, not those
-    // of the schema the statement was generated for.
+    // A statement that is DDL and changes data can also change the schema.
+    // The generator marks ROLLBACK and ROLLBACK TO this way, because they
+    // can undo CREATE TABLE and DROP TABLE. In foreign key mode it also marks
+    // DROP TABLE this way, because its ON DELETE actions change other
+    // tables. A statement that ended the transaction can also change the
+    // schema. Then the tables to compare are those of the current schema,
+    // not those of the schema the statement was generated for.
     let schema_may_have_changed =
         stmt.is_ddl || transaction_ended(turso_conn, transaction_was_open);
     if schema_may_have_changed {

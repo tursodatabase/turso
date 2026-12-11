@@ -30,8 +30,8 @@ pub enum FkShape {
     /// A table with a foreign key that references the table itself.
     SelfReference,
     /// Two tables whose foreign keys reference each other. SQLite only:
-    /// PostgreSQL needs ALTER TABLE ADD CONSTRAINT for it, which tursopg
-    /// does not support.
+    /// PostgreSQL needs ALTER TABLE ADD CONSTRAINT for it, and the
+    /// PostgreSQL dialect of the generator does not write that statement.
     MutualReference,
     /// A foreign key with ON DELETE SET DEFAULT or ON UPDATE SET DEFAULT.
     SetDefaultChild,

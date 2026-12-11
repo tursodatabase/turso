@@ -219,8 +219,8 @@ impl WeightProfile {
             policy.insert_config.or_replace_probability = 0.1;
             policy.insert_config.or_ignore_probability = 0.1;
             // This profile tests what foreign keys do to rows. Keep queries
-            // and expressions small, so that runs reach deep foreign key
-            // states before an unrelated expression difference stops them.
+            // and expressions small, so that a run does many foreign key
+            // writes before an unrelated expression difference stops it.
             policy.max_expr_depth = 2;
             policy.max_subquery_depth = 1;
             policy.expr_weights.subquery = 0;
@@ -243,7 +243,7 @@ impl WeightProfile {
 /// DDL, with only literals and column references as operands and simple
 /// SELECTs. tursopg still differs from PostgreSQL in many functions,
 /// casts, arithmetic and compound SELECTs, and each of these would stop a
-/// run long before it reaches deep foreign key states.
+/// run after only a few foreign key writes.
 fn keep_to_what_tursopg_handles(policy: &mut Policy) {
     // A condition is a predicate over column references and literals.
     policy.max_expr_depth = 1;
@@ -438,10 +438,10 @@ impl SqlGenBackend {
         // in a different order. Both results are allowed, but the final tables
         // do not match.
         policy.update_config.or_ignore_probability = 0.0;
-        // Boost UPDATE FROM coverage in SQLite. In PostgreSQL, when several
-        // source rows match a target row, the row is updated from any one of
-        // them, and no NOT INDEXED fixes which (see below), so the engines
-        // may differ without a bug.
+        // Generate UPDATE ... FROM often in SQLite. In PostgreSQL, when
+        // several source rows match a target row, PostgreSQL updates the row
+        // from any one of them, and it has no NOT INDEXED to fix which one
+        // (see below), so the engines may differ without a bug.
         policy.update_config.from_probability = match dialect {
             Dialect::Sqlite => 0.4,
             Dialect::Postgres => 0.0,

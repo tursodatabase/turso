@@ -95,9 +95,9 @@ impl EnginePair {
     /// Like `build`, but a statement that errors during replay fails the
     /// build instead of being silently ignored. Use this for a script known
     /// to have run successfully when it was produced (a state dump): an
-    /// error there means replay itself is broken relative to the original
-    /// run (for example, a database option the original run had enabled
-    /// that replay does not), not an expected casualty of shrinking.
+    /// error there means that the replay differs from the original run, for
+    /// example because the original run turned on a database option that
+    /// the replay does not turn on. Shrinking does not cause such an error.
     pub fn build_strict(state_sql: &str) -> Result<Self> {
         Self::build_with(state_sql, ReplayErrors::Reject)
     }

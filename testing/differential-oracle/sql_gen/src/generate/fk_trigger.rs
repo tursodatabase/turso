@@ -57,11 +57,11 @@ struct KeyLink<'a> {
     parent_columns: Vec<&'a ColumnDef>,
 }
 
-/// In SQLite, with `ForeignKeyConfig::key_table_trigger_probability`, or
-/// always while the run must reach `FkShape::TriggerOnKeyTable` and the
-/// schema lacks it, a trigger on the parent or the child of a foreign key
-/// (`KeyTrigger`). `None` when no trigger is wanted or no foreign key can
-/// have one.
+/// A trigger on the parent or the child of a foreign key (`KeyTrigger`), in
+/// SQLite only. It is made with
+/// `ForeignKeyConfig::key_table_trigger_probability`, and always while the
+/// run must reach `FkShape::TriggerOnKeyTable` and the schema lacks it.
+/// `None` when no trigger is wanted or no foreign key can have one.
 pub(super) fn generate_key_table_trigger<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,

@@ -76,7 +76,8 @@ pub struct TursoEngine {
 impl TursoEngine {
     /// Open an empty in-memory database with the options of the tursopg
     /// server. Foreign keys are on, because PostgreSQL always enforces them
-    /// and tursopg has no SQL to turn them on (gap D-01).
+    /// and tursopg has no SQL to turn them on (gap D-01 in
+    /// `postgres/conformance/pg-sqltests/gaps/errors.sqltest`).
     pub fn open() -> Result<Self> {
         let (io, db) = turso_pg::open_database(
             ":memory:",

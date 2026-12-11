@@ -1966,7 +1966,8 @@ pub struct ForeignKeyConfig {
 
     /// Probability that a child column has another type than its parent
     /// column (TEXT or REAL against INTEGER, and the reverse). Only the
-    /// SQLite dialect uses it: PostgreSQL requires equal types.
+    /// SQLite dialect uses it: in PostgreSQL a child column keeps the type
+    /// family of its parent column.
     pub cross_type_probability: f64,
 
     /// Probability that a SET DEFAULT child column gets a DEFAULT that the

@@ -10,8 +10,9 @@ use comfy_table::{Cell, Color};
 use sql_gen::{Dialect, FkShape, Schema};
 
 /// With `require`, fail when a completed run did not touch a foreign key
-/// shape that it must reach. `coverage` is `None` outside foreign key mode,
-/// where nothing can be required.
+/// shape that applies, that is, when no statement wrote to a table of the
+/// shape. `coverage` is `None` outside foreign key mode, where nothing can be
+/// required.
 pub fn check_required_shapes(coverage: Option<&FkCoverage>, require: bool) -> Result<()> {
     match (coverage, require) {
         (Some(coverage), true) => coverage.check(),
@@ -65,7 +66,8 @@ impl FkCoverage {
         &self.touches
     }
 
-    /// Fail when a shape that applies to the dialect was never touched.
+    /// Fail when no statement wrote to a table of a shape that applies to
+    /// the dialect.
     pub fn check(&self) -> Result<()> {
         let untouched: Vec<String> = self
             .touches

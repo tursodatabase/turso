@@ -236,7 +236,8 @@ pub(super) struct NewTable<'a> {
     pub col_names: HashSet<String>,
     pub constraints: Vec<TableConstraint>,
     /// The deferral mode of the table's first foreign key, which its other
-    /// foreign keys follow while the policy avoids #13043.
+    /// foreign keys follow while the policy avoids
+    /// [`KnownGap::FailedStatementKeepsDeferredViolations`] (#13043).
     pub deferral: Option<bool>,
 }
 
@@ -516,9 +517,10 @@ fn changes_children(action: Option<FkAction>) -> bool {
 }
 
 /// The deferral mode of the next foreign key of a table, `drawn` unless the
-/// policy avoids #13043. That bug needs a statement on a table with both a
-/// deferred and an immediate foreign key, so then every foreign key takes
-/// the mode of the table's first one, `first`.
+/// policy avoids [`KnownGap::FailedStatementKeepsDeferredViolations`]
+/// (#13043). That bug needs a statement on a table with both a deferred and
+/// an immediate foreign key, so then every foreign key takes the mode of the
+/// table's first one, `first`.
 fn choose_deferral(
     ctx: &mut Context,
     policy: &Policy,
@@ -772,10 +774,10 @@ fn choose_fk_action(
 }
 
 /// The type of a child column whose parent column has type `parent_type`.
-/// PostgreSQL requires equal types. SQLite compares the values after
-/// applying the parent's affinity, so with `cross_type_probability` a TEXT or
-/// REAL child references an INTEGER parent, or an INTEGER child a TEXT or
-/// REAL parent.
+/// In PostgreSQL the child keeps the type family of its parent. SQLite
+/// compares the values after applying the parent's affinity, so with
+/// `cross_type_probability` a TEXT or REAL child references an INTEGER
+/// parent, or an INTEGER child a TEXT or REAL parent.
 fn choose_child_type(
     ctx: &mut Context,
     config: &ForeignKeyConfig,
@@ -918,8 +920,8 @@ fn generate_set_default_value(
 /// is known to hold, sometimes NULL. A key column often gets a value from the
 /// small key range, so that keys collide. A key value is sometimes written in
 /// another form of the same number (`in_number_like_form`). Without foreign
-/// key settings this is `generate_literal`, and it uses the RNG in the same
-/// way.
+/// key settings this is `generate_plain_value`, and it uses the RNG in the
+/// same way.
 pub(super) fn generate_column_value<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
@@ -1011,13 +1013,14 @@ fn generate_key_literal(ctx: &mut Context, data_type: DataType, policy: &Policy)
     }
 }
 
-/// With `ForeignKeyConfig::number_like_key_probability`, in SQLite, `lit`
-/// written in another form that the type affinity of a column of type
-/// `data_type`, or of the parent column it references, turns into the same
-/// number: '01', ' 1', '+1', '1.0' or 1.0 for 1 in a numeric column, and 1
-/// for '1' in a TEXT column. Foreign key checks compare child and parent
-/// values after the parent's affinity converts them, so these forms test
-/// that conversion. Other literals stay as they are.
+/// `lit` in another form of the same number, in SQLite, with
+/// `ForeignKeyConfig::number_like_key_probability`. The type affinity of a
+/// column of type `data_type`, or of the parent column it references, turns
+/// the new form back into the number: '01', ' 1', '+1', '1.0' or 1.0 for 1
+/// in a numeric column, and 1 for '1' in a TEXT column. Foreign key checks
+/// compare child and parent values after the parent's affinity converts
+/// them, so these forms test that conversion. Other literals stay as they
+/// are.
 fn in_number_like_form(
     ctx: &mut Context,
     policy: &Policy,

@@ -643,7 +643,8 @@ jobs:
   # investigate and does not block an unrelated pull request. A failure on main
   # is filed as an issue.
   differential-fuzzer:
-    # Without flags, keep the job names of before the foreign key entries.
+    # An entry without flags keeps the job name that it had before the
+    # foreign key entries, such as `differential-fuzzer (balanced)`.
     name: differential-fuzzer (${{ matrix.profile }}${{ matrix.flags != '' && format(', {0}', matrix.flags) || '' }})
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
@@ -653,10 +654,11 @@ jobs:
     # fails too. The entry with `waits_for_fix` does not block yet: on main,
     # its fixed seed 6 fails, because Turso accepts a DELETE that SQLite
     # refuses with "FOREIGN KEY constraint failed". On other runs (random
-    # seeds) the entries do not block and file no issue, because random seeds
-    # still reach open foreign key bugs often enough to file an issue for most
-    # pushes. Known engine gaps are avoided (sql_gen KnownGap); the
-    # differential-fuzzer-known-gaps job shows which of them still reproduce.
+    # seeds), the entries do not block and file no issue. Random seeds still
+    # reach open foreign key bugs on most pushes, so each push would file an
+    # issue. The generator avoids known engine gaps (sql_gen KnownGap). The
+    # differential-fuzzer-known-gaps job reports which of them still
+    # reproduce.
     continue-on-error: ${{ matrix.foreign_key_mode && (github.event_name != 'pull_request' || matrix.waits_for_fix == true) }}
     permissions:
       contents: read
@@ -685,7 +687,9 @@ jobs:
           - profile: ddl
             flags: --foreign-keys
             foreign_key_mode: true
-          # MVCC with foreign keys (KnownGap::MvccAssignsOtherRowids).
+          # Foreign key mode with Turso in MVCC mode. MVCC chooses other
+          # rowids than SQLite (#9029, #7474), so these runs avoid the gap
+          # KnownGap::MvccAssignsOtherRowids in sql_gen/src/known_gap.rs.
           - profile: foreign-keys
             flags: --mvcc --require-fk-shapes
             foreign_key_mode: true
@@ -808,28 +812,31 @@ jobs:
             fi
           done
 
-  # The differential fuzzer in PostgreSQL mode (--dialect postgres): Turso's
-  # PostgreSQL frontend against a PostgreSQL server that with-postgres.sh
-  # starts in Docker. Pull requests run fixed seeds, other runs random ones.
-  # The generator writes valid, type-correct PostgreSQL, so a failure is a
-  # difference between tursopg and PostgreSQL. Only the foreign-keys profile
-  # runs: its fixed seeds pass, because the generator avoids the known
-  # tursopg foreign key gaps (sql_gen KnownGap), and it requires every
-  # foreign key shape (--require-fk-shapes). It blocks pull requests; random
-  # seeds on other runs do not block, as in the SQLite foreign key entries.
-  # The other profiles (balanced, ddl, writes) stop within a few dozen
-  # statements on other tursopg differences (for example integer overflow
-  # that does not fail, and aggregates that tursopg refuses), so they would
-  # only add a failed check to every pull request. Add each one when its
-  # fixed seeds pass.
+  # This job runs the differential fuzzer in PostgreSQL mode (--dialect
+  # postgres). It compares Turso's PostgreSQL frontend with a PostgreSQL
+  # server that with-postgres.sh starts in Docker. Pull requests run fixed
+  # seeds, other runs random ones. The generator writes type-correct
+  # PostgreSQL (the sql_gen type_correct tests below check this), so a
+  # failure is usually a difference between tursopg and PostgreSQL. It can
+  # also be a bug in the generator or the oracle. Only the foreign-keys
+  # profile runs. Its fixed seeds pass, because the generator avoids the
+  # known tursopg foreign key gaps (sql_gen KnownGap). The profile also
+  # requires every foreign key shape (--require-fk-shapes). The job blocks
+  # pull requests; random seeds on other runs do not block, as in the
+  # SQLite foreign key entries. The other profiles (balanced, ddl, writes)
+  # stop within a few dozen statements on other tursopg differences (for
+  # example integer overflow that does not fail, and aggregates that
+  # tursopg refuses), so they would only add a failed check to every pull
+  # request. Add each one when its fixed seeds pass.
   differential-fuzzer-postgres:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 30
     continue-on-error: ${{ github.event_name != 'pull_request' }}
     env:
       # A foreign-keys seed runs a PostgreSQL round trip and the foreign key
-      # checks after every statement: seed 2 takes about 70 seconds on a
-      # fast laptop, so 180 seconds would leave little room on a CI runner.
+      # checks after every statement. Seed 2 takes about 70 seconds on a
+      # fast laptop, and a CI runner is slower, so this job allows 300
+      # seconds per seed, not the 180 seconds of the other fuzzer jobs.
       DIFFERENTIAL_FUZZER_TIMEOUT_SECONDS: 300
     strategy:
       fail-fast: false
@@ -903,16 +910,17 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Canary for the known gaps (sql_gen/src/known_gap.rs) that the foreign
-  # key profiles steer around. For each gap of the dialect, the fixed seeds
-  # run with only that gap not avoided, until one fails; a seed that fails
-  # there but passes with every gap avoided shows that the gap still
-  # reproduces. A gap that does not reproduce is fixed, or the seeds do not
-  # reach it. Gaps that need MVCC run in a second pass with --mvcc. The job
-  # only reports, it never fails. A PostgreSQL run takes about a minute, so
-  # a gap that does not reproduce costs several minutes and the whole
-  # PostgreSQL canary more than half an hour: it runs only outside pull
-  # requests.
+  # Check of the known gaps (sql_gen/src/known_gap.rs) that the foreign key
+  # profiles avoid. For each gap of the dialect, seeds 1 to 4 (-n 800) run
+  # with only that gap not avoided, until one fails. A seed that fails there
+  # but passes with every gap avoided suggests that the gap still
+  # reproduces. The failure can also be another bug, because the generator
+  # then writes other SQL, so the job prints the failure to check. A gap
+  # that does not reproduce is fixed, or the seeds do not reach it. Gaps
+  # that need MVCC run in a second pass with --mvcc. The job only reports;
+  # it never fails. A PostgreSQL run takes about a minute, so a gap that
+  # does not reproduce costs several minutes. The whole PostgreSQL check
+  # takes more than half an hour, so it runs only outside pull requests.
   differential-fuzzer-known-gaps:
     runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 90

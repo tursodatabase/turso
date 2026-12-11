@@ -2,9 +2,10 @@
 //!
 //! PostgreSQL is the reference. A statement matches when both engines report
 //! the same kind of outcome, the same transaction state, the same SQLSTATE
-//! for an error (or a pair in [`KNOWN_SQLSTATE_GAPS`] for a statement of the
-//! kind its gap covers, when the run avoids the gap), and the same rows,
-//! compared as multisets. Error messages are not compared.
+//! for an error, and the same rows, compared as multisets. A SQLSTATE pair in
+//! [`KNOWN_SQLSTATE_GAPS`] also matches when the run avoids its gap and the
+//! statement is of a kind that the gap covers. Error messages are not
+//! compared.
 
 use std::collections::BTreeMap;
 
@@ -415,8 +416,9 @@ mod tests {
 
     #[test]
     fn the_allow_list_is_one_way() {
-        // tursopg reporting 23001 where PostgreSQL reports 23503 is not a
-        // known gap: it would mean that tursopg applies RESTRICT wrongly.
+        // tursopg reporting 23001 (restrict_violation) where PostgreSQL
+        // reports 23503 (foreign_key_violation) is not a known gap: it would
+        // mean that tursopg applies RESTRICT wrongly.
         let verdict = compare(
             &step(error("23503"), TxState::Idle),
             &step(error("23001"), TxState::Idle),

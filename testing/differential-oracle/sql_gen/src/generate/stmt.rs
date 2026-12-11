@@ -992,8 +992,8 @@ pub(super) fn sqlite_may_keep_orphan(schema: &Schema, table: &Table) -> bool {
 }
 
 /// The tables whose rows a write to `table` can change: `table` itself, and
-/// every table with a foreign key whose action changes its rows when the
-/// parent row, in a table that the write changes, is deleted or updated.
+/// every table with a foreign key whose action changes child rows when a
+/// parent row in one of these tables is deleted or updated.
 fn tables_changed_by_write<'a>(schema: &'a Schema, table: &'a Table) -> Vec<&'a Table> {
     let mut changed = vec![table];
     let mut grew = true;
@@ -1429,8 +1429,9 @@ pub fn generate_drop_table<C: Capabilities>(
     let mut candidates = all.clone();
     if policy.avoids(KnownGap::TursopgDropsReferencedTable) {
         candidates.retain(|table| !is_referenced_by_another_table(schema, table));
-        // Only a cycle of foreign keys leaves no unreferenced table. Such a
-        // DROP diverges on the known gap, which is rare enough to accept.
+        // Only a cycle of foreign keys leaves no unreferenced table. Then any
+        // table can be dropped, and the DROP can show the gap and stop the
+        // run. Such a schema is rare, so the generator allows this.
         if candidates.is_empty() {
             candidates = all;
         } else if candidates.len() < all.len() {
