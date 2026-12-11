@@ -37,6 +37,7 @@ use crate::{
     Connection,
 };
 use tracing::{instrument, Level};
+use turso_macros::turso_assert;
 
 #[instrument(skip_all, level = Level::DEBUG)]
 pub fn emit_program_for_delete(
@@ -289,15 +290,18 @@ fn emit_delete_rowset(
             db: table_ref.namespace.database_id,
         });
 
-        // Open all indexes for writing (needed for DELETE)
+        // Open all indexes for writing. IdxDelete uses the first cursor with the
+        // key of its index, which InitLoop or the RowSet plan already opened, so
+        // reuse that cursor. OpenWrite on an open cursor with the same root page
+        // does not allocate a new cursor.
         let write_indices: Vec<_> = resolver.with_schema(table_ref.namespace.database_id, |s| {
             s.get_indices(table_ref.namespace.id, table_ref.table.name())
                 .cloned()
                 .collect()
         });
         for index in &write_indices {
-            let index_cursor_id = program.alloc_cursor_index(
-                Some(CursorKey::index(table_ref.internal_id, index.clone())),
+            let index_cursor_id = program.alloc_cursor_index_if_not_exists(
+                CursorKey::index(table_ref.internal_id, index.clone()),
                 index,
             )?;
             program.emit_insn(Insn::OpenWrite {
@@ -353,14 +357,10 @@ fn emit_clear_btree_delete(
     if has_dependent_views {
         return Ok(false);
     }
-    if connection.foreign_keys_enabled() {
-        let has_foreign_keys = resolver.with_schema(table_ref.namespace.database_id, |schema| {
-            schema.has_foreign_keys(table_ref.namespace.id, &table_name)
-        });
-        if has_foreign_keys {
-            return Ok(false);
-        }
-    }
+    turso_assert!(
+        !plan.checks_fks,
+        "ClearBtree must not erase a child or parent table: with foreign keys on and no WHERE clause, record_delete_optimizer_safety requires a RowSet"
+    );
 
     for index in &plan.indexes {
         program.emit_insn(Insn::ClearBtree {
@@ -1025,15 +1025,16 @@ fn emit_delete_insns_when_triggers_present(
                     skip_not_found_label,
                 )?;
             }
+
+            // The BEFORE DELETE triggers may have changed the table or deleted
+            // this row, so seek the row again.
+            program.emit_insn(Insn::NotExists {
+                cursor: main_table_cursor_id,
+                rowid_reg,
+                target_pc: skip_not_found_label,
+            });
         }
     }
-
-    // BEFORE DELETE Triggers may have altered the btree so we need to seek again.
-    program.emit_insn(Insn::NotExists {
-        cursor: main_table_cursor_id,
-        rowid_reg,
-        target_pc: skip_not_found_label,
-    });
 
     emit_delete_row_common(
         connection,
