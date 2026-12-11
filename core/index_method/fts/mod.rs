@@ -2695,7 +2695,11 @@ impl FtsCursor {
         self.scan_data.clear();
         self.control = None;
         self.invalidate_snapshot_view();
-        self.fts_dir_cursor = None;
+        // The pool of the pager keeps the allocation of the cursor for the
+        // next statement that opens a cursor.
+        if let Some(cursor) = self.fts_dir_cursor.take() {
+            cursor.recycle();
+        }
         self.backing = None;
         self.current_hits.clear();
         self.streaming_hits = None;
