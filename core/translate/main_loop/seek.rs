@@ -563,6 +563,10 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             SeekKeyComponent::None => {}
         }
 
+        let mut end_target = self.loop_end;
+        if let Some(skip) = self.in_values_skip.take() {
+            end_target = self.emit_in_values_skip(&skip, loop_start);
+        }
         self.program.preassign_label_to_next_insn(loop_start);
         let mut rowid_reg = None;
         let mut affinity = None;
@@ -596,25 +600,25 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
+                target_pc: end_target,
             }),
             (true, SeekOp::GT) => self.program.emit_insn(Insn::IdxGT {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
+                target_pc: end_target,
             }),
             (true, SeekOp::LE { .. }) => self.program.emit_insn(Insn::IdxLE {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
+                target_pc: end_target,
             }),
             (true, SeekOp::LT) => self.program.emit_insn(Insn::IdxLT {
                 cursor_id: self.seek_cursor_id,
                 start_reg: self.start_reg,
                 num_regs,
-                target_pc: self.loop_end,
+                target_pc: end_target,
             }),
             (false, SeekOp::GE { .. }) => self.program.emit_insn(Insn::Ge {
                 lhs: rowid_reg.unwrap(),
@@ -654,6 +658,88 @@ impl<'a, 'plan> SeekEmitter<'a, 'plan> {
             }),
         }
         Ok(())
+    }
+
+    /// Emit the code that skips the IN values that cannot match, out of the
+    /// way of the loop, and return its label. The cursor is on the row after
+    /// the key.
+    fn emit_in_values_skip(
+        &mut self,
+        skip: &InValuesSkip,
+        loop_start: BranchOffset,
+    ) -> BranchOffset {
+        let skip_label = self.program.allocate_label();
+        self.program.emit_insn(Insn::Goto {
+            target_pc: loop_start,
+        });
+        self.program.preassign_label_to_next_insn(skip_label);
+        // The row has other values in the key columns before the IN column.
+        if skip.key_pos > 0 {
+            self.program.emit_insn(Insn::IdxGT {
+                cursor_id: self.seek_cursor_id,
+                start_reg: self.start_reg,
+                num_regs: skip.key_pos,
+                target_pc: skip.values_end,
+            });
+        }
+        let row_value_reg = self.program.alloc_register();
+        self.program.emit_insn(Insn::Column {
+            cursor_id: self.seek_cursor_id,
+            column: skip.key_pos,
+            dest: row_value_reg,
+            default: None,
+        });
+        // The seek with a value comes before a NULL only when NULLs come
+        // after all values in the index.
+        self.program.emit_insn(Insn::IsNull {
+            reg: row_value_reg,
+            target_pc: skip.values_end,
+        });
+        // When the rows of the key are close together, the next value is
+        // often the one to seek. A Next and a compare cost less than a seek
+        // in the values, so try the next value first.
+        let compare_label = self.program.allocate_label();
+        self.program.emit_insn(Insn::Next {
+            cursor_id: skip.cursor_id,
+            pc_if_next: compare_label,
+            fullscan: false,
+            is_index: true,
+        });
+        self.program.emit_insn(Insn::Goto {
+            target_pc: skip.values_end,
+        });
+        self.program.preassign_label_to_next_insn(compare_label);
+        let next_value_reg = self.program.alloc_register();
+        self.program.emit_insn(Insn::Column {
+            cursor_id: skip.cursor_id,
+            column: 0,
+            dest: next_value_reg,
+            default: None,
+        });
+        let collation = self
+            .seek_index
+            .map(|index| index.columns[skip.key_pos].collation.clone())
+            .expect("an IN values skip needs an index");
+        self.program.emit_insn(Insn::Ge {
+            lhs: next_value_reg,
+            rhs: row_value_reg,
+            target_pc: skip.next_value,
+            flags: CmpInsFlags::default().with_affinity(Affinity::Blob),
+            collation,
+        });
+        self.program.emit_insn(Insn::SeekGE {
+            is_index: true,
+            cursor_id: skip.cursor_id,
+            start_reg: row_value_reg,
+            num_regs: 1,
+            target_pc: skip.values_end,
+            eq_only: false,
+            null_matching_mask: Default::default(),
+        });
+        self.program.emit_insn(Insn::Goto {
+            target_pc: skip.next_value,
+        });
+        skip_label
     }
 
     pub(super) fn emit(mut self, loop_start: BranchOffset, use_bloom_filter: bool) -> Result<()> {
