@@ -3004,6 +3004,23 @@ fn find_table_access_plan(
         params,
         resolver,
     )?;
+    for (table, constraints) in table_references
+        .joined_tables()
+        .iter()
+        .zip(constraints_per_table.iter_mut())
+    {
+        if table_references.outer_join_may_null_extend(table.internal_id) {
+            // A WHERE-clause IN term must also run on the row of NULL values
+            // of an outer join, so it stays a filter (#8753). An IN term of
+            // the ON clause only tells which rows match, so it can be a key.
+            constraints.remove_in_seek_keys_where(|constraint| {
+                where_clause[constraint.where_clause_pos.0]
+                    .origin
+                    .join_origin()
+                    != Some(JoinOrigin::Outer(table.internal_id))
+            });
+        }
+    }
 
     // Enforce INDEXED BY / NOT INDEXED after outer-join rewrites settle, because
     // a null-rejecting WHERE term can turn a LEFT JOIN into an INNER JOIN and
@@ -3186,6 +3203,7 @@ fn plan_unmatched_right_rows(
             params,
             resolver,
         )?;
+        constraints_for_unmatched_rows.remove_in_seek_keys();
         // The main plan already checked that the INDEXED BY index exists. The
         // unmatched-row read follows the same hint, as in SQLite.
         if let Some(indexed) = &table.indexed {

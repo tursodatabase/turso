@@ -1082,9 +1082,14 @@ fn index_columns_order_consumed<'a>(
         if target_col.table_id != table_ref.internal_id {
             break;
         }
-        let eq_prefix_usable = constraint_refs
-            .iter()
-            .any(|constraint| constraint.index_col_pos == idx_pos && constraint.eq.is_some());
+        // An IN column does not hold one value. The search reads the IN
+        // values in the order of the index scan, so the column gives an order
+        // like a column without a constraint.
+        let eq_prefix_usable = constraint_refs.iter().any(|constraint| {
+            constraint.index_col_pos == idx_pos
+                && constraint.eq.is_some()
+                && !constraint.is_in_key()
+        });
         if eq_prefix_usable {
             if constraint_refs.iter().any(|constraint| {
                 constraint.index_col_pos == idx_pos
