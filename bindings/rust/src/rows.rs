@@ -92,6 +92,7 @@ impl Rows {
                 Ok(None)
             }
             Err(error) => {
+                self.exhausted = !matches!(&error, Error::Busy(_));
                 self._operation_guard.take();
                 Err(error)
             }

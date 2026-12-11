@@ -2665,6 +2665,51 @@ async fn test_returning_rows_report_insert_rowid_after_completion() {
 }
 
 #[tokio::test]
+async fn test_failed_returning_cursor_stays_finished_after_statement_reuse() {
+    let conn = memory_connection().await;
+    for sql in [
+        "PRAGMA foreign_keys = ON",
+        "CREATE TABLE parent(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED)",
+        "INSERT INTO parent VALUES (2)",
+    ] {
+        conn.execute(sql, ()).await.unwrap();
+    }
+
+    let mut stmt = conn
+        .prepare("INSERT INTO child VALUES (?1, ?1) RETURNING id")
+        .await
+        .unwrap();
+    let mut failed = stmt.query([1]).await.unwrap();
+    assert_eq!(
+        failed.next().await.unwrap().unwrap().get::<i64>(0).unwrap(),
+        1
+    );
+    let error = failed.next().await.unwrap_err();
+    assert!(
+        error.to_string().contains("FOREIGN KEY constraint failed"),
+        "{error}"
+    );
+    assert_eq!(failed.last_insert_rowid(), None);
+
+    let mut inserted = stmt.query([2]).await.unwrap();
+    assert!(failed.next().await.unwrap().is_none());
+    assert_eq!(
+        inserted
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .get::<i64>(0)
+            .unwrap(),
+        2
+    );
+    assert!(inserted.next().await.unwrap().is_none());
+    assert_eq!(inserted.last_insert_rowid(), Some(2));
+    assert_eq!(failed.last_insert_rowid(), None);
+}
+
+#[tokio::test]
 async fn test_batch_accepts_strings_and_pairs() {
     let conn = memory_connection().await;
     conn.execute("CREATE TABLE t (x INTEGER)", ())

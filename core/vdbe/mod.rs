@@ -2983,9 +2983,11 @@ impl Program {
                 state.sync_step_counts();
             }
             ProgramStep::Interrupt => {
+                state.last_insert_rowid = None;
                 state.execution_state = ProgramExecutionState::Interrupted;
             }
             ProgramStep::Error(_) => {
+                state.last_insert_rowid = None;
                 state.execution_state = ProgramExecutionState::Failed;
             }
             _ => {}
