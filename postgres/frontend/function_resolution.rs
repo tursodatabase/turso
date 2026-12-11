@@ -6,7 +6,8 @@ use crate::functions::undefined_function;
 use crate::operators::{engine_type_oid, operand_type_name};
 use crate::procs::{is_resolved, PROCS, UNIMPLEMENTED_SOURCES};
 use crate::resolve::{
-    resolve_aggregate, resolve_function, ArgCoercion, ArgType, PgCatalog, Resolution, ResolveError,
+    resolve_aggregate, resolve_function, ArgCoercion, ArgType, PgCatalog, Reason, Resolution,
+    ResolveError,
 };
 use turso_core::ast;
 use turso_core::dialect::{ChosenFunction, FunctionChoice, OperandType};
@@ -38,6 +39,7 @@ pub(crate) fn choose(name: &str, arguments: &[OperandType]) -> Result<Option<Fun
     }
     let call = match resolve_function(&PgCatalog, name, &argument_types) {
         Resolution::Resolved(call) => call,
+        Resolution::Unsupported(Reason::Cast) => return coercion_call(name).map(Some),
         Resolution::Unsupported(reason) => {
             return Err(not_supported(format!(
                 "{name}() with arguments of these types ({reason:?})"
@@ -162,6 +164,21 @@ fn aggregate_choice(aggregate: &crate::proc_functions::ProcAggregate) -> Result<
         function: Some(aggregate.name.clone()),
         cast_args: vec![],
         cast_result: Some(result),
+    }))
+}
+
+/// A call of the name of a type with one argument that no function takes, as
+/// `money('5'::text)`: PostgreSQL converts the argument to the type with an
+/// explicit cast (`FuncDetailCode::Coercion`). The argument is cast to the type,
+/// the call keeps the name of the type, and its result has that type.
+fn coercion_call(name: &str) -> Result<FunctionChoice> {
+    let target = pg_type_oid(name)
+        .and_then(cast_type)
+        .ok_or_else(|| not_supported(format!("{name}() as a cast")))?;
+    Ok(FunctionChoice::Chosen(ChosenFunction {
+        function: None,
+        cast_args: vec![Some(target.clone())],
+        cast_result: Some(target),
     }))
 }
 

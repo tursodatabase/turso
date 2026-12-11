@@ -6,6 +6,7 @@
 //! `pg_operator` names the function of an operator by its oid (`oprcode`). Both
 //! reach the implementation here.
 
+use crate::casts::{convert, CastType};
 use crate::functions::StoredNumeric;
 use crate::pg_type::StoredMoney;
 use crate::procs::{Proc, PROCS};
@@ -91,11 +92,19 @@ impl Output for StoredNumeric {
     }
 }
 
-/// A row of `pg_proc` that the frontend implements: it runs the function of
-/// its `prosrc`. A strict function gives NULL for a NULL argument.
+/// What a `ProcCall` runs: a `ProcFunction`, or
+/// the conversion of the cast whose `castfunc` the row is.
+#[derive(Clone, Copy)]
+pub(crate) enum Implementation {
+    ProcFunction(ProcFunction),
+    Cast { source: CastType, target: CastType },
+}
+
+/// A row of `pg_proc` that the frontend implements. A strict function gives NULL
+/// for a NULL argument.
 struct ProcCall<O> {
     name: &'static str,
-    function: ProcFunction,
+    implementation: Implementation,
     strict: bool,
     output: PhantomData<fn() -> O>,
 }
@@ -104,7 +113,7 @@ impl<O> Clone for ProcCall<O> {
     fn clone(&self) -> Self {
         Self {
             name: self.name,
-            function: self.function,
+            implementation: self.implementation,
             strict: self.strict,
             output: PhantomData,
         }
@@ -130,53 +139,68 @@ impl<O: Output> ScalarCall for ProcCall<O> {
 
     fn step(
         &mut self,
-        _context: &ScalarFuncContext<'_>,
+        context: &ScalarFuncContext<'_>,
         args: &[Register],
     ) -> IOResultOr<Option<O>> {
         let values: Vec<Value> = args.iter().map(|arg| arg.get_value().clone()).collect();
         if self.strict && values.iter().any(|value| matches!(value, Value::Null)) {
             return Ok(IOResult::Done(None));
         }
-        Ok(IOResult::Done(Some(O::of((self.function)(&values)?))))
+        let result = match self.implementation {
+            Implementation::ProcFunction(function) => function(&values)?,
+            Implementation::Cast { source, target } => {
+                convert(context.connection, &values[0], source, target)?
+            }
+        };
+        Ok(IOResult::Done(Some(O::of(result))))
     }
 }
 
-fn proc_call<O: Output>(row: &Proc, function: ProcFunction) -> ExternalFunc {
+fn proc_call<O: Output>(row: &Proc, implementation: Implementation) -> ExternalFunc {
     ExternalFunc::new_native_scalar(
         row.source.to_string(),
         FunctionArity::Exact(row.arg_types.len()),
         row.volatility == "i",
         ProcCall::<O> {
             name: row.source,
-            function,
+            implementation,
             strict: row.strict,
             output: PhantomData,
         },
     )
-    .expect("a built-in function has a fixed number of arguments")
+    .expect("a native function has a fixed number of arguments")
+}
+
+/// The function of the engine that runs the row `row` of `pg_proc`, which gives
+/// the type of the result as the row declares it.
+pub(crate) fn register_function(
+    options: OpenOptions,
+    row: &Proc,
+    implementation: Implementation,
+) -> OpenOptions {
+    let registered = match row.result {
+        BOOL => proc_call::<bool>(row, implementation),
+        INT4 => proc_call::<i64>(row, implementation),
+        FLOAT8 => proc_call::<f64>(row, implementation),
+        TEXT => proc_call::<String>(row, implementation),
+        BYTEA => proc_call::<ValueBlob>(row, implementation),
+        MONEY => proc_call::<StoredMoney>(row, implementation),
+        NUMERIC => proc_call::<StoredNumeric>(row, implementation),
+        other => unreachable!(
+            "{} returns the type with the oid {other}, which no native function returns yet",
+            row.source
+        ),
+    };
+    options.extension_function(registered)
 }
 
 /// Registers each function of `pg_proc` whose `prosrc` is implemented here,
 /// under its `prosrc`.
 pub(crate) fn register_proc_functions(mut options: OpenOptions) -> OpenOptions {
     for row in PROCS.iter().filter(|row| row.kind == "f") {
-        let Some(function) = proc_function(row.source) else {
-            continue;
-        };
-        let registered = match row.result {
-            BOOL => proc_call::<bool>(row, function),
-            INT4 => proc_call::<i64>(row, function),
-            FLOAT8 => proc_call::<f64>(row, function),
-            TEXT => proc_call::<String>(row, function),
-            BYTEA => proc_call::<ValueBlob>(row, function),
-            MONEY => proc_call::<StoredMoney>(row, function),
-            NUMERIC => proc_call::<StoredNumeric>(row, function),
-            other => unreachable!(
-                "{} returns the type with the oid {other}, which no built-in function returns yet",
-                row.source
-            ),
-        };
-        options = options.extension_function(registered);
+        if let Some(function) = proc_function(row.source) {
+            options = register_function(options, row, Implementation::ProcFunction(function));
+        }
     }
     options
 }

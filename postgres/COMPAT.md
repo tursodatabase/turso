@@ -416,7 +416,10 @@ operator with an integer, float or numeric operand that is not in the list: `mon
 (`cash_pl`, `cashlarger`, `cashsmaller`), except as window functions, where the engine runs them and an overflow
 of `sum` fails with the engine's integer error. A call with a money argument that no row of `pg_proc` takes,
 such as `avg`, `abs` or `gcd`, fails with 42883. A function of the engine that PostgreSQL does not have, such as
-`hex`, still runs on the number of cents. The functions of the operators can be called by name (`cash_pl`). A type modifier fails with 42601, as in PostgreSQL. Gap: PostgreSQL reads and writes money by the
+`hex`, still runs on the number of cents. The cast functions of `pg_cast` named `money` and `numeric` are resolved from their rows of `pg_proc`:
+`pg_catalog.money(int4)`, `money(int8)`, `money(numeric)`, and `numeric(int2)`, `numeric(int4)`, `numeric(int8)`,
+`numeric(float4)`, `numeric(float8)`, `numeric(money)` and `numeric(jsonb)`. A call that no row takes, such as `money('5'::text)`, is a cast, as
+in PostgreSQL. The `castfunc` of those rows in `pg_cast` is the oid of the function. The functions of the operators can be called by name (`cash_pl`). A type modifier fails with 42601, as in PostgreSQL. Gap: PostgreSQL reads and writes money by the
 `lc_monetary` setting, and tursopg has no locale settings, so it uses the C locale: `$`, `.` and `,`,
 two fraction digits and `-$1.00` for a negative amount.
 

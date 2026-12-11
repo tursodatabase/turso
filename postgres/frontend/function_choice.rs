@@ -161,10 +161,6 @@ pub(crate) fn choose_function(
         return Ok(choice);
     }
     check_arguments_that_never_cast(&name, &args)?;
-    // `numeric(numeric, int4)` gives a numeric.
-    if name == "numeric" && args.len() == 2 {
-        return Ok(cast_result("numeric"));
-    }
     if args.iter().any(|arg| casts_to_text(arg).is_some()) {
         if let Some(choice) = cast_to_text(&name, &args) {
             return Ok(choice);
