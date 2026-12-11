@@ -839,3 +839,46 @@ expect {
     9
     9
 }
+
+test update-from-a-sequence-is-refused {
+    CREATE SEQUENCE wf_update_seq START 4;
+    CREATE TABLE wf_update (a bigint);
+    INSERT INTO wf_update VALUES (1), (4);
+    UPDATE wf_update SET a = 0 FROM wf_update_seq WHERE wf_update.a = wf_update_seq.last_value;
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_update_seq"
+}
+
+test update-from-a-join-with-a-sequence-is-refused {
+    CREATE SEQUENCE wf_join_seq;
+    CREATE TABLE wf_join (a bigint);
+    CREATE TABLE wf_join_other (a bigint);
+    UPDATE wf_join SET a = 0 FROM wf_join_other JOIN wf_join_seq ON true WHERE wf_join.a = wf_join_other.a;
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_join_seq"
+}
+
+test delete-using-a-sequence-is-refused {
+    CREATE SEQUENCE wf_delete_seq START 4;
+    CREATE TABLE wf_delete (a bigint);
+    DELETE FROM wf_delete USING wf_delete_seq WHERE wf_delete.a = wf_delete_seq.last_value;
+}
+@sqlstate 42809
+expect error {
+    cannot lock rows in sequence "wf_delete_seq"
+}
+
+test update-can-set-a-value-from-a-subquery-on-a-sequence {
+    CREATE SEQUENCE wf_set_seq START 4;
+    CREATE TABLE wf_set (a bigint);
+    INSERT INTO wf_set VALUES (1);
+    UPDATE wf_set SET a = (SELECT last_value FROM wf_set_seq);
+    SELECT a FROM wf_set;
+}
+expect {
+    4
+}

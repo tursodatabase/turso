@@ -512,6 +512,41 @@ pub fn positional_insert_table(parse_result: &ParseResult) -> Option<(Option<Str
     ))
 }
 
+/// The relations that the FROM list of an UPDATE, or the USING list of a
+/// DELETE, joins with the target: the schema each name has, if any, and the
+/// name itself, in the order they are written. It leaves out a relation that
+/// only a subquery or a CTE names.
+pub fn write_from_relations(parse_result: &ParseResult) -> Vec<(Option<String>, String)> {
+    use pg_query::NodeRef;
+
+    fn add(node: &pg_query::protobuf::Node, relations: &mut Vec<(Option<String>, String)>) {
+        match node.node.as_ref() {
+            Some(NodeEnum::RangeVar(relation)) => relations.push((
+                (!relation.schemaname.is_empty()).then(|| relation.schemaname.clone()),
+                relation.relname.clone(),
+            )),
+            Some(NodeEnum::JoinExpr(join)) => {
+                for side in [&join.larg, &join.rarg].into_iter().flatten() {
+                    add(side, relations);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut relations = Vec::new();
+    let nodes = parse_result.protobuf.nodes();
+    let list = match nodes.first() {
+        Some((NodeRef::UpdateStmt(update), ..)) => &update.from_clause,
+        Some((NodeRef::DeleteStmt(delete), ..)) => &delete.using_clause,
+        _ => return relations,
+    };
+    for node in list {
+        add(node, &mut relations);
+    }
+    relations
+}
+
 /// A table that a foreign key of a CREATE TABLE or ALTER TABLE statement
 /// refers to: the byte offset of its name in the statement, the schema the
 /// name has, if any, and the name itself, as PostgreSQL reads them.

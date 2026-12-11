@@ -621,6 +621,7 @@ fn translate_statement<'a>(
             )));
         }
     }
+    refuse_sequences_in_write_from(&pg_conn.conn, &parse_result)?;
     let (sql, parse_result) = resolve_reg_constants(&pg_conn.conn, sql, parse_result)?;
     // Keep this rewrite last: it writes engine names into the statement, and
     // only its own parse keeps a long engine name whole.
@@ -1818,6 +1819,37 @@ fn name_foreign_key_tables<'a>(
     // `parse` cuts a name.
     let parse_result = turso_pg_parser::parse_stored_table(&sql).map_err(sql_parse_error)?;
     Ok((Cow::Owned(sql), parse_result))
+}
+
+/// Fails when the FROM list of an UPDATE, or the USING list of a DELETE, names
+/// a sequence, because PostgreSQL cannot lock the rows of a sequence.
+fn refuse_sequences_in_write_from(
+    conn: &Arc<Connection>,
+    parse_result: &turso_pg_parser::ParseResult,
+) -> Result<()> {
+    for (schema, name) in turso_pg_parser::write_from_relations(parse_result) {
+        let is_sequence = relation_lookup_namespaces(conn, schema.as_deref())
+            .into_iter()
+            .find_map(|namespace| {
+                conn.with_schema(namespace.database_id(), |s| {
+                    let namespace = namespace.target.id;
+                    let is_relation = s.get_table(namespace, &name).is_some()
+                        || s.get_view(namespace, &name).is_some()
+                        || s.get_materialized_view(namespace, &name).is_some();
+                    let is_sequence = s.get_sequence(namespace, &name).is_some();
+                    (is_relation || is_sequence).then_some(is_sequence)
+                })
+            })
+            .unwrap_or(false);
+        if is_sequence {
+            return Err(sqlstate_error(
+                SQLSTATE_WRONG_OBJECT_TYPE,
+                format!("cannot lock rows in sequence \"{name}\""),
+                None,
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// `sql` with each regclass or regtype constant that the statement stores
