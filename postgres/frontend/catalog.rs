@@ -374,8 +374,14 @@ impl Dialect for PostgresDialect {
     }
 
     fn resolve_function(&self, name: &str, arg_count: usize) -> Result<Option<Func>> {
-        // FIXME(pg-catalog): A name that has no row in `PROCS` is not in
-        // pg_proc yet, and is left to the SQLite functions.
+        // FIXME(pg-proc-only): Do not use this. The last line of this function
+        // runs a SQLite function for any name that no row of `PROCS` has, on the
+        // stored form of the arguments, which has another meaning in
+        // PostgreSQL. Every call must be
+        // resolved through pg_proc (`resolve/`) and run the function of the
+        // `prosrc` of its row (`proc_functions.rs`). A function that is missing is
+        // translated from the C code of PostgreSQL to Rust. Do not add code
+        // that depends on this fall-through. It is to be removed.
         if crate::procs::is_native(name) {
             return Ok(None);
         }
