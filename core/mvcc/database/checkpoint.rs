@@ -109,12 +109,13 @@ impl TableWalkCursor {
     }
 }
 
-fn walk_table_keys<V, A: SkiplistAllocator>(
-    map: &SkipMap<RowID, V, BasicComparator, A>,
-    guard: &epoch::Guard,
+/// Walks `bounds` from where `cursor` stopped, table by table. `walk_range` walks the keys of
+/// a range, sets the last key that it visited, and returns true to stop the walk.
+fn walk_tables(
     cursor: &mut TableWalkCursor,
     bounds: (Bound<RowID>, Bound<RowID>),
-    mut visit: impl FnMut(&RowID, &V) -> Result<bool>,
+    last_key_of_first_table: impl Fn((Bound<RowID>, Bound<RowID>)) -> Option<RowID>,
+    mut walk_range: impl FnMut((Bound<RowID>, Bound<RowID>), &mut Option<RowID>) -> Result<bool>,
 ) -> Result<bool> {
     loop {
         let lower = match &cursor.last_visited {
@@ -126,24 +127,43 @@ fn walk_table_keys<V, A: SkiplistAllocator>(
             Some(last) => Bound::Excluded(last.clone()),
         };
         if cursor.table_end.is_none() || cursor.table_is_done() {
-            let Some(table_end) =
-                last_key_of_first_table(map, guard, (lower.clone(), bounds.1.clone()))
-            else {
+            let Some(table_end) = last_key_of_first_table((lower.clone(), bounds.1.clone())) else {
                 return Ok(false);
             };
             cursor.table_end = Some(table_end);
         }
         let table_end = cursor.table_end.clone().expect("set above");
-        let mut range = map.range((lower, Bound::Included(table_end.clone())));
-        while let Some(pinned) = range.inner.next(guard) {
-            let entry = CollectEntry::new(pinned, guard);
-            cursor.last_visited = Some(entry.key().clone());
-            if visit(entry.key(), entry.value())? {
-                return Ok(true);
-            }
+        let range = (lower, Bound::Included(table_end.clone()));
+        if walk_range(range, &mut cursor.last_visited)? {
+            return Ok(true);
         }
         cursor.last_visited = Some(table_end);
     }
+}
+
+fn walk_table_keys<V, A: SkiplistAllocator>(
+    map: &SkipMap<RowID, V, BasicComparator, A>,
+    guard: &epoch::Guard,
+    cursor: &mut TableWalkCursor,
+    bounds: (Bound<RowID>, Bound<RowID>),
+    mut visit: impl FnMut(&RowID, &V) -> Result<bool>,
+) -> Result<bool> {
+    walk_tables(
+        cursor,
+        bounds,
+        |bounds| last_key_of_first_table(map, guard, bounds),
+        |range, last_visited| {
+            let mut range = map.range(range);
+            while let Some(pinned) = range.inner.next(guard) {
+                let entry = CollectEntry::new(pinned, guard);
+                *last_visited = Some(entry.key().clone());
+                if visit(entry.key(), entry.value())? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        },
+    )
 }
 
 fn last_key_of_first_table<V, A: SkiplistAllocator>(
