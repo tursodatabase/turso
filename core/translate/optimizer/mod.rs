@@ -343,7 +343,6 @@ fn try_match_index_method_pattern(
     soft_bind_errors: bool,
     resolver: &Resolver,
 ) -> Option<IndexMethodPatternMatch> {
-    let mut pattern = pattern.clone();
     if pattern.with.is_some() || !pattern.body.compounds.is_empty() {
         return None;
     }
@@ -352,10 +351,10 @@ fn try_match_index_method_pattern(
         columns,
         from: Some(ast::FromClause { select, joins }),
         distinctness: None,
-        where_clause: ref mut pattern_where_clause,
+        where_clause,
         group_by: None,
         window_clause,
-    } = &mut pattern.body.select
+    } = &pattern.body.select
     else {
         if soft_bind_errors {
             return None;
@@ -374,7 +373,29 @@ fn try_match_index_method_pattern(
         panic!("unexpected from clause");
     };
 
-    if name.name.as_str() != table.table.legacy_name() {
+    if name.name.as_str() != table.table.legacy_name_ref() {
+        return None;
+    }
+
+    let pattern_has_order_by = !pattern.order_by.is_empty();
+    let pattern_has_limit = pattern.limit.is_some();
+    let pattern_offset = pattern.limit.as_ref().and_then(|x| x.offset.as_ref());
+
+    // The checks of ORDER BY, LIMIT and OFFSET below do not need the bound
+    // pattern, and most patterns of an index fail them. So they come before
+    // the copy and the binding of the pattern.
+
+    // If pattern has ORDER BY or LIMIT, ORDER BY must match exactly
+    if (pattern_has_order_by || pattern_has_limit) && order_by.len() != pattern.order_by.len() {
+        return None;
+    }
+
+    // A pattern with LIMIT or OFFSET needs a query with it, and a pattern
+    // with LIMIT but no OFFSET does not serve a query with OFFSET.
+    if (pattern_has_limit && limit.is_none())
+        || (pattern_offset.is_some() && offset.is_none())
+        || (pattern_has_limit && pattern_offset.is_none() && offset.is_some())
+    {
         return None;
     }
 
@@ -383,7 +404,11 @@ fn try_match_index_method_pattern(
     // A bind error means "the pattern does not match": the index method
     // wrote the pattern for its own index, so a name that does not bind
     // against this table cannot be part of the query, and the query
-    // then uses a plan with no index method.
+    // then uses a plan with no index method. Binding changes the
+    // expressions, so it binds copies of the parts that it reads.
+    let mut columns = columns.clone();
+    let mut pattern_order_by = pattern.order_by.clone();
+    let mut pattern_where_clause = where_clause.clone();
     let mut tables = TableReferences::new(vec![table.clone()], vec![]);
     let mut result_columns = Vec::new();
     for column in columns.iter_mut() {
@@ -404,7 +429,7 @@ fn try_match_index_method_pattern(
             }
         }
     }
-    for column in pattern.order_by.iter_mut() {
+    for column in pattern_order_by.iter_mut() {
         // The same rules as bind_sort_term.
         let is_name = sort_term_is_name(&column.expr, resolver);
         let names = clause_visibility(resolver, ClauseKind::OrderBy, is_name, &result_columns);
@@ -415,7 +440,7 @@ fn try_match_index_method_pattern(
         };
         bind_and_rewrite_expr(&mut column.expr, Some(&mut tables), &scope, resolver).ok()?;
     }
-    if let Some(pattern_where) = pattern_where_clause {
+    if let Some(pattern_where) = &mut pattern_where_clause {
         let names = clause_visibility(resolver, ClauseKind::Where, false, &result_columns);
         let scope = BindScope {
             aliases: names.aliases,
@@ -424,21 +449,13 @@ fn try_match_index_method_pattern(
         bind_and_rewrite_expr(pattern_where, Some(&mut tables), &scope, resolver).ok()?;
     }
 
-    let pattern_has_order_by = !pattern.order_by.is_empty();
-    let pattern_has_limit = pattern.limit.is_some();
-
-    // If pattern has ORDER BY or LIMIT, ORDER BY must match exactly
-    if (pattern_has_order_by || pattern_has_limit) && order_by.len() != pattern.order_by.len() {
-        return None;
-    }
-
     let mut where_query_covered: Option<usize> = None;
     let mut parameters = HashMap::default();
 
     // Match ORDER BY if pattern has it
     if pattern_has_order_by {
         for (pattern_column, (query_column, query_order, query_nulls)) in
-            pattern.order_by.iter().zip(order_by.iter())
+            pattern_order_by.iter().zip(order_by.iter())
         {
             if *query_order != pattern_column.order.unwrap_or(SortOrder::Asc) {
                 return None;
@@ -463,31 +480,21 @@ fn try_match_index_method_pattern(
     }
 
     // Match LIMIT if pattern has it
-    match (pattern.limit.as_ref().map(|x| &x.expr), limit) {
-        (Some(_), None) => return None,
-        (Some(pattern_limit), Some(query_limit)) => {
-            let captured = try_capture_parameters(pattern_limit, query_limit)?;
-            parameters.extend(captured);
-        }
-        (None, Some(_)) | (None, None) => {}
+    if let (Some(pattern_limit), Some(query_limit)) =
+        (pattern.limit.as_ref().map(|x| &x.expr), limit)
+    {
+        let captured = try_capture_parameters(pattern_limit, query_limit)?;
+        parameters.extend(captured);
     }
 
     // Match OFFSET if pattern has it
-    match (
-        pattern.limit.as_ref().and_then(|x| x.offset.as_ref()),
-        offset,
-    ) {
-        (Some(_), None) => return None,
-        (Some(pattern_off), Some(query_off)) => {
-            let captured = try_capture_parameters(pattern_off, query_off)?;
-            parameters.extend(captured);
-        }
-        (None, Some(_)) if pattern_has_limit => return None,
-        (None, Some(_)) | (None, None) => {}
+    if let (Some(pattern_off), Some(query_off)) = (pattern_offset, offset) {
+        let captured = try_capture_parameters(pattern_off, query_off)?;
+        parameters.extend(captured);
     }
 
     // Match WHERE clause
-    if let Some(pattern_where) = pattern_where_clause {
+    if let Some(pattern_where) = &pattern_where_clause {
         for (i, query_where) in query_where_terms.iter().enumerate() {
             let num_col_args = count_fts_column_args(pattern_where);
             let captured = if num_col_args > 0 {
@@ -535,7 +542,7 @@ fn try_match_index_method_pattern(
         where_covered: where_query_covered,
         pattern_has_order_by,
         pattern_has_limit,
-        pattern_columns: columns.clone(),
+        pattern_columns: columns,
     })
 }
 
