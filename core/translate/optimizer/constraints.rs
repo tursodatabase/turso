@@ -351,6 +351,22 @@ pub struct TableConstraints {
     pub temporary_index_terms: SmallVec<[ConstraintRef; 4]>,
 }
 
+impl TableConstraints {
+    /// Remove the index key references of IN constraints, for a read whose
+    /// loop code cannot seek once for each IN value.
+    pub fn remove_in_seek_keys(&mut self) {
+        let constraints = &self.constraints;
+        for candidate in self.candidates.iter_mut() {
+            candidate.refs.retain(|cref| {
+                !matches!(
+                    constraints[cref.constraint_vec_pos].operator,
+                    ConstraintOperator::In { .. }
+                )
+            });
+        }
+    }
+}
+
 /// Build the search terms for an automatic index.
 ///
 /// Terms for the same table column use the same index column.
