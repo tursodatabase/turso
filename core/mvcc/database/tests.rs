@@ -3640,6 +3640,21 @@ fn test_gc_incremental_keeps_held_reader_row() {
     assert_eq!(versions[0].end(), None);
 }
 
+#[test]
+fn test_removed_versions_do_not_delay_next_gc() {
+    let db = MvccTestDb::new();
+    let mv = &db.mvcc_store;
+    mv.set_gc_threshold(10);
+    mv.live_version_count_approx.store(100, Ordering::Relaxed);
+    mv.live_versions_at_last_gc.store(100, Ordering::Relaxed);
+
+    mv.dec_live_version_count_approx(90);
+    assert!(!mv.should_gc());
+    mv.live_version_count_approx
+        .fetch_add(10, Ordering::Relaxed);
+    assert!(mv.should_gc());
+}
+
 // ─── GC quickcheck property tests ────────────────────────────────────────
 
 /// Represents a version chain entry for quickcheck.

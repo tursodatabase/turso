@@ -4874,7 +4874,7 @@ pub struct MvStore<Clock: LogicalClock, A: ConcurrentAllocator = TursoAllocator>
     /// versions are left counted until GC reclaims them (they still occupy
     /// memory). See [`Self::live_version_count_approx`].
     live_version_count_approx: AtomicUsize,
-    /// Snapshot of `live_version_count_approx` taken at the end of the last
+    /// Lowest value of `live_version_count_approx` since the end of the last
     /// `gc_incremental` pass. `should_gc` fires once growth since this snapshot
     /// crosses `gc_version_threshold`, giving a roughly fixed GC cadence per N
     /// new versions regardless of how many a single pass reclaims.
@@ -8344,7 +8344,11 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> MvStore<Clock, A> {
                 Ordering::Relaxed,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => break,
+                Ok(_) => {
+                    self.live_versions_at_last_gc
+                        .fetch_min(next, Ordering::Relaxed);
+                    break;
+                }
                 Err(actual) => current = actual,
             }
         }
