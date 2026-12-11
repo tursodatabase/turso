@@ -1140,6 +1140,9 @@ pub struct TranslateCtx<'a> {
     pub meta_window: Option<Box<WindowMetadata<'a>>>,
     /// Metadata stored during `open_loop` for `Search::InSeek`, consumed by `close_loop`.
     pub meta_in_seeks: Vec<Option<InSeekMetadata>>,
+    /// The loops over the IN values of a `Search::Seek` key, one for each IN
+    /// column in key order. Set by `open_loop`, read by `close_loop`.
+    pub meta_seek_in_loops: Vec<Vec<InSeekMetadata>>,
     pub unsafe_testing: bool,
 }
 
@@ -1149,6 +1152,8 @@ pub struct InSeekMetadata {
     pub ephemeral_cursor_id: CursorID,
     pub outer_loop_start: BranchOffset,
     pub next_val_label: BranchOffset,
+    /// Whether the loop reads the IN values from the last to the first.
+    pub reverse: bool,
 }
 
 impl<'a> TranslateCtx<'a> {
@@ -1181,6 +1186,7 @@ impl<'a> TranslateCtx<'a> {
             cdc_cursor_id: None,
             meta_window: None,
             meta_in_seeks: (0..table_count).map(|_| None).collect(),
+            meta_seek_in_loops: (0..table_count).map(|_| Vec::new()).collect(),
             unsafe_testing,
         }
     }
