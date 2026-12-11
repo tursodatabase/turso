@@ -294,7 +294,9 @@ pub struct ProgramBuilder {
     /// A span of instructions from (offset_start_inclusive, offset_end_exclusive),
     /// that are deemed to be compile-time constant and can be hoisted out of loops
     /// so that they get evaluated only once at the start of the program.
-    pub constant_spans: Vec<(usize, usize)>,
+    /// The list keeps four spans inline: a statement with a few parameters or
+    /// literals, such as a one-row INSERT, then needs no allocation for it.
+    pub constant_spans: smallvec::SmallVec<[(usize, usize); 4]>,
     /// Constant expressions that `resolve_expr` moved to the init section, with
     /// the register that holds the value of each. An equal constant reads that
     /// register instead of loading the value again, as SQLite's
@@ -979,7 +981,7 @@ impl ProgramBuilder {
             next_hash_table_id: HASH_TABLE_ID_BASE,
             insns: Vec::with_capacity(opts.approx_num_insns),
             cursor_ref: Vec::with_capacity(opts.num_cursors),
-            constant_spans: Vec::new(),
+            constant_spans: smallvec::SmallVec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
             expr_depth: 0,
@@ -1408,7 +1410,7 @@ impl ProgramBuilder {
     }
 
     /// Get the index of the next constant span.
-    pub const fn constant_spans_next_idx(&self) -> usize {
+    pub fn constant_spans_next_idx(&self) -> usize {
         self.constant_spans.len()
     }
 
