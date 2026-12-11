@@ -1185,6 +1185,49 @@ expect error {
     cannot drop index p_a_uq because other objects depend on it
 }
 
+# A foreign key depends on the index that pg_constraint.conindid names: the
+# oldest unique index on the referenced columns, in any order.
+test fk-drop-oldest-unique-index-on-key-columns-in-another-order {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u1;
+}
+@sqlstate 2BP01
+expect error {
+    cannot drop index u1 because other objects depend on it
+}
+
+# The key does not depend on an index that pg_constraint.conindid does not
+# name.
+test fk-drop-unique-index-that-conindid-does-not-name {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE UNIQUE INDEX u3 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u2;
+    SELECT indexname FROM pg_indexes WHERE tablename = 'p' ORDER BY indexname;
+}
+expect {
+    u1
+    u3
+}
+
+# The key depends on the index of the primary key, which is older, and
+# Turso checks it with the rowid, so the unique index can be dropped.
+test fk-drop-unique-index-on-rowid-primary-key-column {
+    CREATE TABLE p (id int PRIMARY KEY);
+    CREATE UNIQUE INDEX u ON p (id);
+    CREATE TABLE c (x int REFERENCES p (id));
+    DROP INDEX u;
+    SELECT count(*) FROM pg_indexes WHERE indexname = 'u';
+}
+expect {
+    0
+}
+
 test fk-drop-unique-index-after-child-is-dropped {
     CREATE TABLE p (id int, code int);
     CREATE UNIQUE INDEX p_code_uq ON p (code);

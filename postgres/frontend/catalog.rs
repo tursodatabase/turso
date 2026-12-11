@@ -1094,17 +1094,17 @@ impl DialectChecks for PostgresDialect {
         let removed_together = connection
             .context::<crate::settings::PgSessionState>()
             .and_then(crate::settings::PgSessionState::removed_together);
-        let referencing =
-            foreign_keys_referencing(schema, namespace, table, |child_ns, child, _| {
-                let removed = dropped_namespace == Some(child_ns)
-                    || (child_ns == namespace && child.name.is(table))
-                    || removed_together.as_deref().is_some_and(|tables| {
-                        tables
-                            .iter()
-                            .any(|(ns, name)| *ns == child_ns && child.name.is(name))
-                    });
-                Ok(!removed)
-            })?;
+        let mut referencing = foreign_keys_referencing(schema, namespace, table);
+        referencing.retain(|key| {
+            let removed = dropped_namespace == Some(key.child_namespace)
+                || (key.child_namespace == namespace && key.child.name.is(table))
+                || removed_together.as_deref().is_some_and(|tables| {
+                    tables
+                        .iter()
+                        .any(|(ns, name)| *ns == key.child_namespace && key.child.name.is(name))
+                });
+            !removed
+        });
         if referencing.is_empty() {
             return Ok(());
         }
@@ -1114,7 +1114,12 @@ impl DialectChecks for PostgresDialect {
                     "table {}",
                     relation_name(connection, schema, namespace, table)
                 );
-                let dependents = foreign_key_dependents(connection, schema, &referencing, &target);
+                let dependents = foreign_key_detail_lines(
+                    connection,
+                    schema,
+                    &referencing,
+                    &format!("depends on {target}"),
+                );
                 Err(LimboError::dependent_objects(target, dependents))
             }
             TableRemoval::Truncate => {
@@ -1145,49 +1150,61 @@ impl DialectChecks for PostgresDialect {
         namespace: NamespaceId,
         index: &Index,
     ) -> Result<()> {
-        let referencing = foreign_keys_referencing(
-            schema,
-            namespace,
-            &index.table_name,
-            |child_ns, child, fk| {
-                let resolved = match schema.resolve_child_fk(child_ns, fk, child) {
-                    Ok(Some((resolved, _))) if !resolved.parent_uses_rowid => resolved,
-                    // A key on the rowid, or whose parent key no index
-                    // enforces, uses no index.
-                    Ok(_) | Err(LimboError::ForeignKeyConstraint(_)) => return Ok(false),
-                    Err(err) => return Err(err),
-                };
-                // FIXME(pg-catalog): PostgreSQL keeps the index that a foreign
-                // key uses in pg_constraint.conindid. When it creates the key,
-                // it takes the first index in OID order that is unique, has no
-                // WHERE clause and is on the key columns. An index made later
-                // has a higher OID, so that index is the one with the lowest
-                // OID. A conindid stored with the key would replace this.
-                let used = schema
-                    .get_indices(namespace, &index.table_name)
-                    .filter(|candidate| {
-                        schema.index_enforces_parent_key(
-                            candidate,
-                            &resolved.parent_cols,
-                            &resolved.parent_collations,
-                        )
-                    })
-                    .min_by_key(|candidate| {
-                        stored_relation_oid(schema, namespace, candidate.name.as_str())
-                            .unwrap_or(i64::MAX)
-                    });
-                Ok(used.is_some_and(|used| used.name.as_str() == index.name.as_str()))
-            },
-        )?;
+        let referencing = foreign_keys_referencing(schema, namespace, &index.table_name);
         if referencing.is_empty() {
             return Ok(());
         }
+        let parent = schema
+            .get_btree_table(namespace, &index.table_name)
+            .expect("an index belongs to a B-tree table");
+        let parent_oid =
+            stored_relation_oid(schema, namespace, parent.name.as_str()).unwrap_or(PG_INVALID_OID);
+        let parent_indexes: Vec<CatalogIndex> = crate::classes::class_catalog(schema)
+            .map(|classes| {
+                table_catalog_indexes(connection, schema, classes, namespace, &parent, parent_oid)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let index_oid = stored_relation_oid(schema, namespace, index.name.as_str());
+        let (depending, others): (Vec<_>, Vec<_>) = referencing.into_iter().partition(|key| {
+            foreign_key_index(&parent_indexes, parent_oid, key.fk, &parent)
+                .is_some_and(|used| Some(used.oid) == index_oid)
+        });
         let target = format!(
             "index {}",
             relation_name(connection, schema, namespace, index.name.as_str())
         );
-        let dependents = foreign_key_dependents(connection, schema, &referencing, &target);
-        Err(LimboError::dependent_objects(target, dependents))
+        if !depending.is_empty() {
+            let dependents = foreign_key_detail_lines(
+                connection,
+                schema,
+                &depending,
+                &format!("depends on {target}"),
+            );
+            return Err(LimboError::dependent_objects(target, dependents));
+        }
+        let mut needing = Vec::new();
+        for key in others {
+            if is_only_index_checking_key(schema, index, &key)? {
+                needing.push(key);
+            }
+        }
+        if needing.is_empty() {
+            return Ok(());
+        }
+        Err(sqlstate_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported",
+            Some(
+                foreign_key_detail_lines(
+                    connection,
+                    schema,
+                    &needing,
+                    &format!("is checked with {target}"),
+                )
+                .join("\n"),
+            ),
+        ))
     }
 
     fn check_column_removal(
@@ -1198,19 +1215,12 @@ impl DialectChecks for PostgresDialect {
         table: &BTreeTable,
         column: usize,
     ) -> Result<()> {
-        let is_dropped_column =
-            |name: &String| table.get_column(name).is_some_and(|(pos, _)| pos == column);
-        let referencing =
-            foreign_keys_referencing(schema, namespace, table.name.as_str(), |_, _, fk| {
-                Ok(if fk.parent_columns.is_empty() {
-                    table
-                        .primary_key_columns
-                        .iter()
-                        .any(|(name, _)| is_dropped_column(name))
-                } else {
-                    fk.parent_columns.iter().any(is_dropped_column)
-                })
-            })?;
+        let mut referencing = foreign_keys_referencing(schema, namespace, table.name.as_str());
+        referencing.retain(|key| {
+            referenced_columns(key.fk, Some(table))
+                .into_iter()
+                .any(|name| table.get_column(name).is_some_and(|(pos, _)| pos == column))
+        });
         if referencing.is_empty() {
             return Ok(());
         }
@@ -1222,7 +1232,12 @@ impl DialectChecks for PostgresDialect {
             "column {column_name} of table {}",
             relation_name(connection, schema, namespace, table.name.as_str())
         );
-        let dependents = foreign_key_dependents(connection, schema, &referencing, &target);
+        let dependents = foreign_key_detail_lines(
+            connection,
+            schema,
+            &referencing,
+            &format!("depends on {target}"),
+        );
         Err(LimboError::dependent_objects(target, dependents))
     }
 }
@@ -1230,20 +1245,18 @@ impl DialectChecks for PostgresDialect {
 /// A foreign key that references a table, with the table that declares it.
 struct ReferencingKey<'a> {
     child_namespace: NamespaceId,
-    child: &'a BTreeTable,
-    fk: &'a ForeignKey,
+    child: &'a Arc<BTreeTable>,
+    fk: &'a Arc<ForeignKey>,
 }
 
-/// The foreign keys that reference the table `table` of `namespace` and that
-/// `keep` selects, in the order in which PostgreSQL reports them: by the
-/// creation order of the child table (`pg_class.oid`), then by the place of
-/// the key in the child table.
+/// The foreign keys that reference the table `table` of `namespace`, in the
+/// order in which PostgreSQL reports them: by the creation order of the child
+/// table (`pg_class.oid`), then by the place of the key in the child table.
 fn foreign_keys_referencing<'a>(
     schema: &'a Schema,
     namespace: NamespaceId,
     table: &str,
-    mut keep: impl FnMut(NamespaceId, &Arc<BTreeTable>, &Arc<ForeignKey>) -> Result<bool>,
-) -> Result<Vec<ReferencingKey<'a>>> {
+) -> Vec<ReferencingKey<'a>> {
     let mut referencing = Vec::new();
     for child_namespace in schema.namespace_ids() {
         for child in schema.tables(child_namespace) {
@@ -1251,10 +1264,7 @@ fn foreign_keys_referencing<'a>(
                 continue;
             };
             for fk in &btree.foreign_keys {
-                if fk.parent_namespace == namespace
-                    && fk.parent_table.is(table)
-                    && keep(child_namespace, btree, fk)?
-                {
+                if fk.parent_namespace == namespace && fk.parent_table.is(table) {
                     referencing.push(ReferencingKey {
                         child_namespace,
                         child: btree,
@@ -1273,19 +1283,50 @@ fn foreign_keys_referencing<'a>(
             .then_with(|| a.child.name.as_str().cmp(b.child.name.as_str()))
             .then_with(|| a.fk.decl_order.cmp(&b.fk.decl_order))
     });
-    Ok(referencing)
+    referencing
 }
 
-/// The DETAIL lines of a refusal to drop `target`, such as `index p_uq`,
-/// that the foreign keys `referencing` depend on.
-fn foreign_key_dependents(
+/// Whether `index` is the only index of the parent table with which Turso can
+/// check the foreign key `key`.
+///
+/// Turso checks a foreign key only with a unique index that has the
+/// referenced columns in the order of the key (`Schema::resolve_fk`), where
+/// PostgreSQL takes any order. Without such an index, each later write to
+/// the child table fails with "foreign key mismatch".
+fn is_only_index_checking_key(
+    schema: &Schema,
+    index: &Index,
+    key: &ReferencingKey,
+) -> Result<bool> {
+    let resolved = match schema.resolve_child_fk(key.child_namespace, key.fk, key.child) {
+        Ok(Some((resolved, _))) if !resolved.parent_uses_rowid => resolved,
+        // Turso checks a key on the rowid, or a key whose parent key no index
+        // can check, with no index.
+        Ok(_) | Err(LimboError::ForeignKeyConstraint(_)) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let checks_key = |candidate: &Index| {
+        schema.index_enforces_parent_key(
+            candidate,
+            &resolved.parent_cols,
+            &resolved.parent_collations,
+        )
+    };
+    Ok(checks_key(index)
+        && !schema
+            .get_indices(key.fk.parent_namespace, &index.table_name)
+            .any(|other| other.name.as_str() != index.name.as_str() && checks_key(other)))
+}
+
+/// The DETAIL lines that name the foreign keys `keys`, each followed by
+/// `relation`, such as `depends on index p_uq`.
+fn foreign_key_detail_lines(
     connection: &Connection,
     schema: &Schema,
-    referencing: &[ReferencingKey],
-    target: &str,
+    keys: &[ReferencingKey],
+    relation: &str,
 ) -> Vec<String> {
-    referencing
-        .iter()
+    keys.iter()
         .map(|key| {
             let child_name = key.child.name.as_str();
             let constraint = key.fk.constraint_name.clone().unwrap_or_else(|| {
@@ -1295,7 +1336,7 @@ fn foreign_key_dependents(
                 )
             });
             let child = relation_name(connection, schema, key.child_namespace, child_name);
-            format!("constraint {constraint} on table {child} depends on {target}")
+            format!("constraint {constraint} on table {child} {relation}")
         })
         .collect()
 }
@@ -6513,90 +6554,106 @@ fn catalog_indexes(conn: &Connection, schema: &Schema) -> Vec<CatalogIndex> {
         return Vec::new();
     };
     let mut indexes = Vec::new();
-    for (namespace, table_name, table, table_oid) in user_tables_with_oids(schema) {
+    for (namespace, _, table, table_oid) in user_tables_with_oids(schema) {
         let Table::BTree(btree) = table.as_ref() else {
             continue;
         };
-        for class in classes.indexes_of(table_oid) {
-            let Some(engine_name) = &class.engine_name else {
-                let (position, column) = btree
-                    .get_rowid_alias_column()
-                    .expect("an index without a schema object belongs to a rowid table");
-                indexes.push(CatalogIndex {
-                    oid: class.oid,
-                    table_oid,
-                    namespace,
-                    table_name: btree.name.as_str().to_string(),
-                    name: class.relname.clone(),
-                    columns: vec![CatalogIndexColumn {
-                        name: column.name.clone().expect("primary key columns have names"),
-                        position,
-                        expression: None,
-                        order: SortOrder::Asc,
-                        nulls_order: NullsOrder::Last,
-                    }],
-                    unique: true,
-                    primary: true,
-                    for_constraint: true,
-                    where_clause: None,
-                });
-                continue;
-            };
-            let index = schema
-                .get_indices(namespace, &table_name)
-                .find(|index| index.name.is(engine_name))
-                .expect("every index class row has an index in the schema");
-            let for_constraint = index
-                .name
-                .as_str()
-                .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX);
-            let primary = btree.get_rowid_alias_column().is_none()
-                && for_constraint
-                && index
-                    .columns
-                    .iter()
-                    .map(|column| column.pos_in_table)
-                    .eq(btree.primary_key_columns.iter().map(|(name, _)| {
-                        btree.get_column(name).expect("primary key columns exist").0
-                    }));
-            indexes.push(CatalogIndex {
+        indexes.extend(table_catalog_indexes(
+            conn, schema, classes, namespace, btree, table_oid,
+        ));
+    }
+    indexes
+}
+
+/// The indexes of the table `btree` of `namespace`, whose oid is
+/// `table_oid`, from their class rows, in oid order. An index is named as
+/// its class row names it.
+fn table_catalog_indexes<'a>(
+    conn: &'a Connection,
+    schema: &'a Schema,
+    classes: &'a crate::classes::ClassCatalog,
+    namespace: NamespaceId,
+    btree: &'a Arc<BTreeTable>,
+    table_oid: i64,
+) -> impl Iterator<Item = CatalogIndex> + 'a {
+    classes.indexes_of(table_oid).map(move |class| {
+        let Some(engine_name) = &class.engine_name else {
+            let (position, column) = btree
+                .get_rowid_alias_column()
+                .expect("an index without a schema object belongs to a rowid table");
+            return CatalogIndex {
                 oid: class.oid,
                 table_oid,
                 namespace,
                 table_name: btree.name.as_str().to_string(),
                 name: class.relname.clone(),
-                columns: index
-                    .columns
+                columns: vec![CatalogIndexColumn {
+                    name: column.name.clone().expect("primary key columns have names"),
+                    position,
+                    expression: None,
+                    order: SortOrder::Asc,
+                    nulls_order: NullsOrder::Last,
+                }],
+                unique: true,
+                primary: true,
+                for_constraint: true,
+                where_clause: None,
+            };
+        };
+        let index = schema
+            .get_indices(namespace, btree.name.as_str())
+            .find(|index| index.name.is(engine_name))
+            .expect("every index class row has an index in the schema");
+        let for_constraint = index
+            .name
+            .as_str()
+            .starts_with(PRIMARY_KEY_AUTOMATIC_INDEX_NAME_PREFIX);
+        let primary = btree.get_rowid_alias_column().is_none()
+            && for_constraint
+            && index
+                .columns
+                .iter()
+                .map(|column| column.pos_in_table)
+                .eq(btree
+                    .primary_key_columns
                     .iter()
-                    .map(|column| CatalogIndexColumn {
-                        name: if column.expr.is_some() {
-                            column.name.clone()
-                        } else {
-                            btree.columns()[column.pos_in_table]
-                                .name
-                                .clone()
-                                .expect("index columns have names")
-                        },
-                        position: column.pos_in_table,
-                        expression: column
-                            .expr
-                            .as_ref()
-                            .map(|expr| crate::deparse::name_reg_constants(conn, expr).to_string()),
-                        order: column.order,
-                        nulls_order: index_columns_nulls_order(column, btree, for_constraint),
-                    })
-                    .collect(),
-                unique: index.unique,
-                primary,
-                for_constraint,
-                where_clause: index
-                    .where_clause
-                    .as_ref()
-                    .map(|expr| crate::deparse::name_reg_constants(conn, expr).to_string()),
-            });
+                    .map(|(name, _)| btree.get_column(name).expect("primary key columns exist").0));
+        CatalogIndex {
+            oid: class.oid,
+            table_oid,
+            namespace,
+            table_name: btree.name.as_str().to_string(),
+            name: class.relname.clone(),
+            columns: index
+                .columns
+                .iter()
+                .map(|column| CatalogIndexColumn {
+                    name: if column.expr.is_some() {
+                        column.name.clone()
+                    } else {
+                        btree.columns()[column.pos_in_table]
+                            .name
+                            .clone()
+                            .expect("index columns have names")
+                    },
+                    position: column.pos_in_table,
+                    expression: column
+                        .expr
+                        .as_ref()
+                        .map(|expr| crate::deparse::name_reg_constants(conn, expr).to_string()),
+                    order: column.order,
+                    nulls_order: index_columns_nulls_order(column, btree, for_constraint),
+                })
+                .collect(),
+            unique: index.unique,
+            primary,
+            for_constraint,
+            where_clause: index
+                .where_clause
+                .as_ref()
+                .map(|expr| crate::deparse::name_reg_constants(conn, expr).to_string()),
         }
-    }
-    indexes
+    })
 }
 
 /// An index column with no NULL order in its SQL keeps NULLs in SQLite's default order. A NOT NULL

@@ -3318,3 +3318,30 @@ fn index_drop_prepared_before_the_referencing_table_exists_is_rejected() {
     let e = exec_err(&conn, "INSERT INTO c VALUES (20)");
     assert_eq!(e.sqlstate, "23503", "{e:?}");
 }
+
+/// tursopg checks a foreign key only with a unique index that has the
+/// referenced columns in the order of the key. DROP INDEX of such an index
+/// succeeds while another one is left, and the key is still checked.
+#[test]
+fn index_drop_keeps_an_index_that_checks_the_foreign_key_in_key_order() {
+    let (_io, conn) = pg_connection_with_fk();
+    conn.execute("CREATE TABLE p (a INT, b INT)").unwrap();
+    conn.execute("CREATE UNIQUE INDEX u1 ON p (b, a)").unwrap();
+    conn.execute("CREATE UNIQUE INDEX u2 ON p (a, b)").unwrap();
+    conn.execute("CREATE UNIQUE INDEX u3 ON p (a, b)").unwrap();
+    conn.execute("CREATE TABLE c (x INT, y INT, FOREIGN KEY (x, y) REFERENCES p (a, b))")
+        .unwrap();
+
+    conn.execute("DROP INDEX u2").unwrap();
+    let e = exec_err(&conn, "DROP INDEX u3");
+    assert_eq!(e.sqlstate, "0A000", "{e:?}");
+    assert_eq!(
+        e.detail.as_deref(),
+        Some("constraint c_x_y_fkey on table c is checked with index u3")
+    );
+
+    conn.execute("INSERT INTO p VALUES (1, 2)").unwrap();
+    conn.execute("INSERT INTO c VALUES (1, 2)").unwrap();
+    let e = exec_err(&conn, "INSERT INTO c VALUES (2, 1)");
+    assert_eq!(e.sqlstate, "23503", "{e:?}");
+}

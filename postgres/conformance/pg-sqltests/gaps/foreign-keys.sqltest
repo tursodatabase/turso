@@ -177,6 +177,26 @@ expect error {
     cannot drop column code of table p because other objects depend on it
 }
 
+# tursopg checks a foreign key only with a unique index that has the
+# referenced columns in the order of the key. It refuses to drop the last
+# such index, also when the key depends on another index.
+@compat-gap "syntax:drop-index"
+test fk-drop-last-unique-index-on-key-columns-in-key-order {
+    CREATE TABLE p (a int, b int);
+    CREATE UNIQUE INDEX u1 ON p (b, a);
+    CREATE UNIQUE INDEX u2 ON p (a, b);
+    CREATE TABLE c (x int, y int, FOREIGN KEY (x, y) REFERENCES p (a, b));
+    DROP INDEX u2;
+    SELECT indexname FROM pg_indexes WHERE tablename = 'p';
+}
+expect {
+    u1
+}
+@sqlstate 0A000
+expect @tursopg error {
+    DROP INDEX of the only index that has the referenced columns of a foreign key in the order of the key is not supported
+}
+
 @compat-gap "syntax:truncate"
 test fk-truncate-referenced-table-cascade {
     CREATE TABLE p (id int PRIMARY KEY);
