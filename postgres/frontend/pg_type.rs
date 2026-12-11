@@ -430,6 +430,15 @@ pub(crate) enum NamedTypeKind {
 /// 42704, and a type of PostgreSQL that tursopg does not have with 0A000.
 pub(crate) fn lookup_type_name(conn: &Arc<Connection>, text: &str) -> Result<NamedType> {
     let written = turso_pg_parser::parse_type_name(text).map_err(crate::error::sql_parse_error)?;
+    lookup_written_type_name(conn, written)
+}
+
+/// The type that a name already read from a statement stands for, found as
+/// `lookup_type_name` finds the type of a name written as text.
+pub(crate) fn lookup_written_type_name(
+    conn: &Arc<Connection>,
+    written: WrittenTypeName,
+) -> Result<NamedType> {
     let written_name = written.qualified_name();
     let Some((kind, array_dimensions)) = lookup_type(conn, &written) else {
         let schema = written.schema.as_deref();
