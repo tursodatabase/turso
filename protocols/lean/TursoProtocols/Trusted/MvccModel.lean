@@ -14,7 +14,7 @@ open turso_protocols
 namespace TursoProtocols.Mvcc
 
 /-- The begin or end field of a row version when it is set. -/
-@[rust "core/mvcc/database/mod.rs:1132-1137 TxTimestampOrID"]
+@[rust "core/mvcc/database/mod.rs:1134-1139 TxTimestampOrID"]
 inductive Field where
   | ts (t : U64)
   | tx (id : U64)

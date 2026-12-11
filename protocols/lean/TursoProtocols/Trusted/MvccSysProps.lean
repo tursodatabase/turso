@@ -40,13 +40,13 @@ def lifeEnd (s : Sys) (v : Ver) : Nat :=
   | some e => e.val
   | none => U64.max
 
-/-- `version_chain_well_formed` (core/mvcc/database/mod.rs:10976-11003), with
+/-- `version_chain_well_formed` (core/mvcc/database/mod.rs:11205-11233), with
 the IDs of committed transactions read as their commit timestamps, in a form
 that compares two versions at a time: each lifetime has begin ≤ end, and two
-non-empty lifetimes do not overlap. The Rust check reads an end ID as
-`u64::MAX`; between the commit of the deleter and its rewrite, a newer version
-can commit inside that lifetime, so the Rust form does not hold in each
-state. -/
+non-empty lifetimes do not overlap. The Rust check does not know the end of a
+lifetime that ends with an ID: between the commit of the deleter and its
+rewrite, a newer version can commit inside that lifetime. So the Rust check
+only requires that such a lifetime begins after the lifetimes before it. -/
 def chainWellFormed (s : Sys) (c : List Ver) : Prop :=
   (∀ v ∈ c, ∀ b, resolve s v.begin = some b → b.val ≤ lifeEnd s v) ∧
   (∀ (i j : Nat) (vi vj : Ver) (bi bj : U64), i ≠ j → c[i]? = some vi → c[j]? = some vj →
