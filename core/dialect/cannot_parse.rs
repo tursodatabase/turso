@@ -15,7 +15,9 @@ use crate::dialect::{
 };
 use crate::function::ScalarFunc;
 use crate::namespace::NamespaceId;
-use crate::schema::{BTreeTable, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef};
+use crate::schema::{
+    BTreeTable, ForeignKey, ForeignKeyTargetProblem, Schema, SchemaBuilder, TypeDef,
+};
 use crate::security::{policy::RowPolicy, roles::RoleId};
 use crate::sync::Arc;
 use crate::vdbe::Register;
@@ -555,6 +557,16 @@ impl DialectChecks for DialectThatCannotParse {
     fn check_foreign_key_target<'a>(
         &self,
         _problem: &dyn Fn() -> Option<ForeignKeyTargetProblem<'a>>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
+    fn check_foreign_key_column_types(
+        &self,
+        _schema: &Schema,
+        _fk: &ForeignKey,
+        _child: &BTreeTable,
+        _parent: &BTreeTable,
     ) -> Result<()> {
         Ok(())
     }

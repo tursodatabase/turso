@@ -838,23 +838,32 @@ fn validate(
 }
 
 /// Lets the dialect refuse a foreign key of the new table `table` that
-/// references a table or columns that cannot be its parent key, and checks
-/// that the role may reference the parent table.
+/// references a table or columns that cannot be its parent key, or columns
+/// whose types cannot be compared with the types of its own columns, and
+/// checks that the role may reference the parent table.
 fn check_foreign_key_targets(
     table: &BTreeTable,
     namespace: NamespaceRef,
     binder: &Resolver,
     connection: &Arc<Connection>,
 ) -> Result<()> {
+    let checks = binder.catalog.dialect.checks();
+    let schema = binder.catalog.schema();
     for fk in &table.foreign_keys {
-        binder
-            .catalog
-            .dialect
-            .checks()
-            .check_foreign_key_target(&|| {
-                foreign_key_target_problem(fk, table, true, namespace, binder)
-            })?;
+        checks.check_foreign_key_target(&|| {
+            foreign_key_target_problem(fk, table, true, namespace, binder)
+        })?;
         check_references_privilege(fk, namespace.database_id, binder, connection)?;
+        // PostgreSQL checks the privilege before the types. A dialect that
+        // accepts a key to a table that does not exist, as SQLite does, has no
+        // column types to check.
+        if references_new_table(fk, table, namespace) {
+            checks.check_foreign_key_column_types(schema, fk, table, table)?;
+        } else if let Some(parent) =
+            schema.get_btree_table(fk.parent_namespace, fk.parent_table.as_str())
+        {
+            checks.check_foreign_key_column_types(schema, fk, table, &parent)?;
+        }
     }
     Ok(())
 }
@@ -920,9 +929,7 @@ pub(crate) fn foreign_key_target_problem<'a>(
     use ForeignKeyTargetProblem::*;
     let schema = binder.catalog.schema();
     let parent_table = fk.parent_table.as_str();
-    let references_itself = table_is_new
-        && fk.parent_namespace == namespace.id
-        && fk.parent_table.is(table.name.as_str());
+    let references_itself = table_is_new && references_new_table(fk, table, namespace);
     let existing_parent;
     let parent = if references_itself {
         table
@@ -1024,6 +1031,12 @@ pub(crate) fn foreign_key_target_problem<'a>(
         });
     }
     None
+}
+
+/// Whether `fk`, a foreign key of the new table `table` in `namespace`,
+/// references `table` itself.
+fn references_new_table(fk: &ForeignKey, table: &BTreeTable, namespace: NamespaceRef) -> bool {
+    fk.parent_namespace == namespace.id && fk.parent_table.is(table.name.as_str())
 }
 
 /// A unique key of a parent table that can be the parent key of a foreign

@@ -1037,6 +1037,16 @@ impl DialectChecks for PostgresDialect {
         })
     }
 
+    fn check_foreign_key_column_types(
+        &self,
+        schema: &Schema,
+        fk: &ForeignKey,
+        child: &BTreeTable,
+        parent: &BTreeTable,
+    ) -> Result<()> {
+        crate::foreign_keys::check_foreign_key_column_types(schema, fk, child, parent)
+    }
+
     fn check_condition_type(
         &self,
         construct: &str,
@@ -2377,6 +2387,19 @@ fn attribute_type_oid(
         .map(|ty| ty.array_oid)
         .filter(|array_oid| *array_oid != 0)
         .unwrap_or(element)
+}
+
+/// The oid of the type that `ty` names without its `[]`: the element type of
+/// an array, else `ty` itself. None when `ty` is a type name that tursopg
+/// does not know.
+pub(crate) fn element_type_oid(ty: &turso_core::dialect::TypeRef) -> Option<i64> {
+    match &ty.identity {
+        turso_core::dialect::TypeIdentity::Registered(td) if !td.is_builtin => {
+            Some(user_type_oid(td.stored_name()))
+        }
+        turso_core::dialect::TypeIdentity::Registered(td) => pg_type_oid(td.stored_name()),
+        turso_core::dialect::TypeIdentity::Name(name) => pg_type_oid(name),
+    }
 }
 
 pub(crate) const SUPERUSER_OID: i64 = 10;
@@ -5826,7 +5849,10 @@ fn catalog_constraints(schema: &Schema) -> impl Iterator<Item = CatalogConstrain
 /// columns its REFERENCES clause names, or the primary key of `parent` when
 /// the clause names none. With no `parent` and no named columns, the list is
 /// empty.
-fn referenced_columns<'a>(fk: &'a ForeignKey, parent: Option<&'a BTreeTable>) -> Vec<&'a str> {
+pub(crate) fn referenced_columns<'a>(
+    fk: &'a ForeignKey,
+    parent: Option<&'a BTreeTable>,
+) -> Vec<&'a str> {
     if fk.parent_columns.is_empty() {
         parent.map_or_else(Vec::new, |parent| {
             parent
