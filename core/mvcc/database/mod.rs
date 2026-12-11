@@ -2407,31 +2407,42 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CommitStateMachine<Clock, A> {
                 return Err(LimboError::NoSuchTransactionID(self.tx_id.to_string()));
             }
         };
-        match self.commit_coordinator.take_work() {
+        let work = self.commit_coordinator.take_work();
+        if matches!(work, GroupWork::None) {
+            self.commit_coordinator.unlock_pager_commit_lock();
+            return Ok(TransitionResult::Io(IOCompletions(
+                self.commit_coordinator.park(ticket),
+            )));
+        }
+        self.start_group_work(mvcc_store, tx.value(), end_ts, ticket, work);
+        Ok(TransitionResult::Continue)
+    }
+
+    /// Moves to the state that does `work`, which `tx` claimed together with the commit lock.
+    /// With no work, `tx` waits for its ticket and does not hold the lock.
+    fn start_group_work(
+        &mut self,
+        mvcc_store: &Arc<MvStore<Clock, A>>,
+        tx: &Transaction<A>,
+        end_ts: u64,
+        ticket: u64,
+        work: GroupWork,
+    ) {
+        let state = match work {
             GroupWork::Lead { writing, rest } => {
-                tx.value()
-                    .pager_commit_lock_held
-                    .store(true, Ordering::Release);
                 self.group_batch = Some(GroupBatch::from_lead(writing, rest));
                 let log_record =
                     self.take_writing_log_record(end_ts, mvcc_store.logical_log_allocator());
-                self.state = CommitState::UpgradeLogicalLogHeader { end_ts, log_record };
-                Ok(TransitionResult::Continue)
+                CommitState::UpgradeLogicalLogHeader { end_ts, log_record }
             }
-            GroupWork::SyncPrefix => {
-                tx.value()
-                    .pager_commit_lock_held
-                    .store(true, Ordering::Release);
-                self.state = CommitState::SyncGroupPrefix { end_ts, ticket };
-                Ok(TransitionResult::Continue)
-            }
+            GroupWork::SyncPrefix => CommitState::SyncGroupPrefix { end_ts, ticket },
             GroupWork::None => {
-                self.commit_coordinator.unlock_pager_commit_lock();
-                Ok(TransitionResult::Io(IOCompletions(
-                    self.commit_coordinator.park(ticket),
-                )))
+                self.state = CommitState::AwaitGroupCommit { end_ts, ticket };
+                return;
             }
-        }
+        };
+        tx.pager_commit_lock_held.store(true, Ordering::Release);
+        self.state = state;
     }
 
     /// Validates commit-time write-write conflicts for one table row key.

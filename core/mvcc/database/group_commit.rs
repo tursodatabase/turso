@@ -59,6 +59,28 @@ struct GroupState {
     parked: BTreeMap<u64, Completion>,
 }
 
+impl GroupState {
+    fn enqueue(&mut self, tx_id: TxID, log_record: LogRecord, sync_mode: SyncMode) -> u64 {
+        self.next_ticket += 1;
+        let ticket = self.next_ticket;
+        self.pending.push_back(QueuedCommit {
+            ticket,
+            tx_id,
+            log_record,
+            sync_mode,
+        });
+        ticket
+    }
+
+    fn note_written(&mut self, ticket: u64) {
+        self.dropped_claimed.remove(&ticket);
+        if self.retry.iter().any(|&hole| hole <= ticket) {
+            return;
+        }
+        self.written_through = self.written_through.max(ticket);
+    }
+}
+
 pub(crate) enum GroupWork {
     Lead {
         writing: QueuedCommit,
@@ -153,16 +175,7 @@ impl CommitCoordinator {
     }
 
     pub(crate) fn enqueue(&self, tx_id: TxID, log_record: LogRecord, sync_mode: SyncMode) -> u64 {
-        let mut group = self.lock_group();
-        group.next_ticket += 1;
-        let ticket = group.next_ticket;
-        group.pending.push_back(QueuedCommit {
-            ticket,
-            tx_id,
-            log_record,
-            sync_mode,
-        });
-        ticket
+        self.lock_group().enqueue(tx_id, log_record, sync_mode)
     }
 
     #[cfg(test)]
@@ -177,7 +190,10 @@ impl CommitCoordinator {
     }
 
     pub(crate) fn take_work(&self) -> GroupWork {
-        let mut group = self.lock_group();
+        self.claim_work(&mut self.lock_group())
+    }
+
+    fn claim_work(&self, group: &mut GroupState) -> GroupWork {
         if !group.retry.is_empty() {
             return if group.written_through > group.durable_through {
                 GroupWork::SyncPrefix
@@ -227,12 +243,7 @@ impl CommitCoordinator {
     }
 
     pub(crate) fn note_written(&self, ticket: u64) {
-        let mut group = self.lock_group();
-        group.dropped_claimed.remove(&ticket);
-        if group.retry.iter().any(|&hole| hole <= ticket) {
-            return;
-        }
-        group.written_through = group.written_through.max(ticket);
+        self.lock_group().note_written(ticket);
     }
 
     pub(crate) fn note_full_sync_written(&self, ticket: u64) {
