@@ -349,8 +349,7 @@ fn pg_proc_argument_type(arg: &ast::Expr, typer: &ExprTyper) -> Option<ArgType> 
         ExprType::Array { element, .. } => match element.as_ref() {
             ExprType::Custom { type_def, .. } => {
                 let element = crate::catalog::registered_type_oid(type_def.stored_name())?;
-                let array = crate::pg_type::built_in_type(element)?.array_oid;
-                (array != 0).then_some(ArgType::Known(array))
+                crate::pg_type::array_type_oid(element).map(ArgType::Known)
             }
             _ => None,
         },

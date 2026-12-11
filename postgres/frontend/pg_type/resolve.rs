@@ -1,10 +1,10 @@
 //! Finding the type that a name in a statement means.
 
-use super::pg_catalog_has_type;
 use crate::catalog::{builtin_schemas, namespace_exists};
 use crate::namespace::acl::has_schema_usage;
 use crate::procs::PG_CATALOG;
 use crate::session::{current_schema, current_schemas};
+use crate::type_catalog::TypeCatalog;
 use std::sync::Arc;
 use turso_core::namespace::has_mangled_prefix;
 use turso_core::schema::type_key::TypeKey;
@@ -21,9 +21,8 @@ use turso_pg_parser::ParseError;
 pub(crate) enum ResolvedType {
     /// A type of pg_catalog.
     BuiltIn(Arc<TypeDef>),
-    /// A type of a built-in schema in PostgreSQL that tursopg does not have, with
-    /// the oid of that schema.
-    OnlyInPostgres(turso_pg_catalog::Oid),
+    /// A built-in type that tursopg does not implement.
+    OnlyInPostgres { has_array: bool },
     /// A type made by CREATE TYPE or CREATE DOMAIN.
     User(Arc<TypeDef>),
     /// The row type of a table, a view or a sequence.
@@ -49,9 +48,7 @@ pub(crate) fn resolve_type(
 
 fn resolve_in_schema(conn: &Connection, schema: &str, name: &str) -> Option<ResolvedType> {
     if let Some((namespace, _)) = builtin_schemas().find(|(_, builtin)| *builtin == schema) {
-        if !pg_catalog_has_type(namespace, name) {
-            return None;
-        }
+        let row = TypeCatalog::by_name(namespace, name)?;
         if namespace == PG_CATALOG {
             let built_in =
                 conn.with_schema(MAIN_DB_ID, |s| s.type_registry().builtin_get(name).cloned());
@@ -59,7 +56,9 @@ fn resolve_in_schema(conn: &Connection, schema: &str, name: &str) -> Option<Reso
                 return Some(ResolvedType::BuiltIn(type_def));
             }
         }
-        return Some(ResolvedType::OnlyInPostgres(namespace));
+        return Some(ResolvedType::OnlyInPostgres {
+            has_array: row.typarray != 0,
+        });
     }
     // A schema of the search path without USAGE is not in current_schemas,
     // so only a schema that the name gives gets here without USAGE.
@@ -88,9 +87,7 @@ pub(crate) fn type_exists(conn: &Connection, schema: Option<&str>, name: &str) -
 pub(crate) fn type_has_array(conn: &Connection, schema: Option<&str>, name: &str) -> bool {
     match resolve_type(conn, schema, name) {
         Some(ResolvedType::BuiltIn(type_def)) => !type_def.is_pseudo,
-        Some(ResolvedType::OnlyInPostgres(namespace)) => {
-            pg_catalog_has_type(namespace, &format!("_{name}"))
-        }
+        Some(ResolvedType::OnlyInPostgres { has_array }) => has_array,
         Some(ResolvedType::User(_) | ResolvedType::RowOfRelation) => true,
         None => false,
     }
@@ -162,7 +159,7 @@ fn cast_target_key(
     };
     match resolved {
         Some(ResolvedType::User(type_def)) => Ok(Some(type_def.stored_name().to_string())),
-        Some(ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres(_)) => Ok(None),
+        Some(ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres { .. }) => Ok(None),
         Some(ResolvedType::RowOfRelation) => Err(unsupported_cast_target(&written_name)),
         None if dimensions == 0 && array_element_type(conn, schema, name).is_some() => {
             Err(unsupported_cast_target(&written_name))
@@ -187,7 +184,9 @@ pub(crate) fn is_array_of_array(
         return false;
     }
     match resolve_type(conn, schema, name) {
-        Some(ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres(_)) => name.starts_with('_'),
+        Some(ResolvedType::BuiltIn(_) | ResolvedType::OnlyInPostgres { .. }) => {
+            name.starts_with('_')
+        }
         Some(ResolvedType::User(_) | ResolvedType::RowOfRelation) => false,
         None => array_element_type(conn, schema, name).is_some(),
     }
