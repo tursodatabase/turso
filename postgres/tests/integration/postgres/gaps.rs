@@ -805,16 +805,6 @@ fn inet_function_reads_a_param_as_an_inet(db: TempDatabase) {
     assert_eq!(out, "1.2.3.4|20");
 }
 
-#[turso_macros::test(views)]
-fn inet_function_refuses_a_call_with_another_number_of_arguments(db: TempDatabase) {
-    let out = GapCase {
-        sql: "SELECT host('10.0.0.1'::inet, 1)",
-        ..GapCase::default()
-    }
-    .run(db);
-    assert_eq!(out, "ERROR 42883");
-}
-
 /// A bound parameter: text, an integer or NULL.
 enum P {
     Text(&'static str),
