@@ -311,12 +311,31 @@ fn pg_proc_type(name: &str, args: &[Box<ast::Expr>], typer: &ExprTyper) -> Optio
     typer.registered_type(row.typname)
 }
 
+/// The type of `arg`, as its base type when it is a domain: PostgreSQL
+/// resolves a domain argument as its base type.
+fn argument_without_domain(arg: &ast::Expr, typer: &ExprTyper) -> ExprType {
+    let ty = typer.type_of(arg);
+    if typer.in_statement() {
+        without_domain(ty, typer.schema())
+    } else {
+        ty
+    }
+}
+
 fn pg_proc_argument_type(arg: &ast::Expr, typer: &ExprTyper) -> Option<ArgType> {
-    match typer.type_of(arg) {
+    match argument_without_domain(arg, typer) {
         ExprType::Untyped | ExprType::Null => Some(ArgType::Unknown),
         ExprType::Custom { type_def, .. } => {
             crate::catalog::registered_type_oid(type_def.stored_name()).map(ArgType::Known)
         }
+        ExprType::Array { element, .. } => match element.as_ref() {
+            ExprType::Custom { type_def, .. } => {
+                let element = crate::catalog::registered_type_oid(type_def.stored_name())?;
+                let array = crate::pg_type::built_in_type(element)?.array_oid;
+                (array != 0).then_some(ArgType::Known(array))
+            }
+            _ => None,
+        },
         _ => None,
     }
 }
