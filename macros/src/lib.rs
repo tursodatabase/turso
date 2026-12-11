@@ -86,6 +86,7 @@ mod codspeed;
 mod delegate;
 mod ext;
 mod funnel;
+mod keep_visibility;
 mod test;
 
 // Import assertion proc macro implementations
@@ -872,6 +873,48 @@ pub fn delegate(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn __delegate_impl(input: TokenStream) -> TokenStream {
     delegate::delegate_impl(input.into()).into()
+}
+
+/// Marks an item that has more visibility than its uses need, and says why.
+/// `AGENTS.md` asks for the lowest visibility that the uses of an item need,
+/// except on items with this attribute. The attribute does not change the
+/// item. It checks the reason and the item, so that a mistake fails the build.
+///
+/// The attribute does not go on a module, because a module needs the
+/// visibility that its items need. It does not go on a `use` item or an
+/// `extern crate` item, because the visibility check does not check them. For a
+/// field, use `#[derive(KeepVisibility)]`.
+///
+/// ```ignore
+/// #[turso_macros::keep_visibility("the C API uses this")]
+/// pub(crate) fn page_count() -> u32 { ... }
+/// ```
+#[proc_macro_attribute]
+pub fn keep_visibility(attr: TokenStream, item: TokenStream) -> TokenStream {
+    keep_visibility::expand(attr.into(), item.into()).into()
+}
+
+/// Lets a field of a struct or a union have `#[keep_visibility("reason")]`.
+/// The field attribute is the same as `#[turso_macros::keep_visibility]` on an
+/// item, but Rust does not allow an attribute macro on a field.
+///
+/// The derive adds no code. It checks the field attributes, so that a mistake
+/// fails the build. If no field has the attribute, the derive also fails the
+/// build, so that the code does not keep derives that have no use.
+///
+/// ```ignore
+/// #[derive(Debug, turso_macros::KeepVisibility)]
+/// pub struct Header {
+///     #[keep_visibility("the CLI reads this field")]
+///     pub page_size: u32,
+///     #[keep_visibility("the sync engine writes this field")]
+///     pub(crate) flags: u8,
+///     reserved: u8,
+/// }
+/// ```
+#[proc_macro_derive(KeepVisibility, attributes(keep_visibility))]
+pub fn derive_keep_visibility(item: TokenStream) -> TokenStream {
+    keep_visibility::derive(item.into()).into()
 }
 
 /// Controls the `#[cfg(not(antithesis))]` fallback in "always" comparison macros.
