@@ -843,6 +843,9 @@ pub enum ParameterKind {
     /// A named marker, such as `:x`, `@x` or `$x`. The name is all of the
     /// marker, with its `:`, `@` or `$` character.
     Named(Box<str>),
+    /// A marker numbered by its index, with a declared type. A parser does not
+    /// make this kind.
+    Declared(Box<Type>),
     /// A column of the row of the caller of a subprogram: a trigger's NEW or
     /// OLD column, or a key of the parent row in a foreign key action. A
     /// parser does not make this kind.
@@ -869,6 +872,14 @@ impl Parameter {
         Self {
             index,
             kind: ParameterKind::Anonymous,
+        }
+    }
+
+    /// A marker numbered by `index` whose value has type `ty`.
+    pub fn declared(index: NonZeroU32, ty: Type) -> Self {
+        Self {
+            index,
+            kind: ParameterKind::Declared(Box::new(ty)),
         }
     }
 
@@ -906,11 +917,10 @@ impl Parameter {
         }
     }
 
-    /// True for positional parameters — a bare `?` or an explicit `?N` —
-    /// and false for the other kinds.
+    /// True for a bare `?`, an explicit `?N` and a declared marker.
     pub fn is_positional(&self) -> bool {
         match self.kind {
-            ParameterKind::Anonymous | ParameterKind::Numbered => true,
+            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Declared(_) => true,
             ParameterKind::Named(_) | ParameterKind::CallerColumn { .. } => false,
         }
     }
@@ -919,6 +929,7 @@ impl Parameter {
     pub fn custom_type(&self) -> Option<&Type> {
         match &self.kind {
             ParameterKind::CallerColumn { custom_type, .. } => custom_type.as_deref(),
+            ParameterKind::Declared(ty) => Some(ty),
             ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
         }
     }
@@ -927,7 +938,10 @@ impl Parameter {
     pub fn collation(&self) -> Option<&str> {
         match &self.kind {
             ParameterKind::CallerColumn { collation, .. } => collation.as_deref(),
-            ParameterKind::Anonymous | ParameterKind::Numbered | ParameterKind::Named(_) => None,
+            ParameterKind::Anonymous
+            | ParameterKind::Numbered
+            | ParameterKind::Named(_)
+            | ParameterKind::Declared(_) => None,
         }
     }
 }
