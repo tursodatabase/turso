@@ -11,12 +11,11 @@ use super::super::calendar::{
 };
 use super::output::Fields;
 use super::Interval;
-use crate::error::sqlstate_error;
+use crate::error::{division_by_zero, sqlstate_error};
+use crate::pg_type::fits_in_i64;
 use turso_core::Result;
 use turso_pg_parser::datetime_unit::DatetimeUnit;
-use turso_pg_parser::sqlstate::{
-    SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_FEATURE_NOT_SUPPORTED,
-};
+use turso_pg_parser::sqlstate::{SQLSTATE_DATETIME_FIELD_OVERFLOW, SQLSTATE_FEATURE_NOT_SUPPORTED};
 
 pub(super) const DAYS_PER_MONTH: i32 = 30;
 const SECS_PER_DAY: f64 = 86_400.0;
@@ -138,10 +137,6 @@ fn fits_in_i32(value: f64) -> bool {
     value >= f64::from(i32::MIN) && value < -f64::from(i32::MIN)
 }
 
-fn fits_in_i64(value: f64) -> bool {
-    value >= i64::MIN as f64 && value < -(i64::MIN as f64)
-}
-
 /// `TSROUND`: the value rounded to a microsecond.
 fn round_to_microsecond(value: f64) -> f64 {
     (value * MICROSECONDS_PER_SECOND).round_ties_even() / MICROSECONDS_PER_SECOND
@@ -180,11 +175,7 @@ pub(crate) fn interval_multiply(span: Interval, factor: f64) -> Result<Interval>
 /// `interval_div`.
 pub(crate) fn interval_divide(span: Interval, factor: f64) -> Result<Interval> {
     if factor == 0.0 {
-        return Err(sqlstate_error(
-            SQLSTATE_DIVISION_BY_ZERO,
-            "division by zero",
-            None,
-        ));
+        return Err(division_by_zero());
     }
     if factor.is_nan() {
         return Err(interval_out_of_range());
