@@ -1,0 +1,80 @@
+# The limits of a sequence that has an integer type.
+
+@database :memory:
+
+test nextval-stops-at-the-maximum-of-the-type {
+    CREATE SEQUENCE dt_stop AS smallint START 32766;
+    SELECT nextval('dt_stop');
+    SELECT nextval('dt_stop');
+    SELECT nextval('dt_stop');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_stop" \(32767\)
+}
+
+test nextval-stops-at-the-minimum-of-the-type {
+    CREATE SEQUENCE dt_stop_desc AS smallint INCREMENT -1 START -32767;
+    SELECT nextval('dt_stop_desc');
+    SELECT nextval('dt_stop_desc');
+    SELECT nextval('dt_stop_desc');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached minimum value of sequence "dt_stop_desc" \(-32768\)
+}
+
+test an-increment-that-passes-the-maximum-stops {
+    CREATE SEQUENCE dt_step AS integer INCREMENT 3 START 2147483646;
+    SELECT nextval('dt_step');
+    SELECT nextval('dt_step');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_step" \(2147483647\)
+}
+
+test cycle-wraps-to-the-minimum-of-the-type {
+    CREATE SEQUENCE dt_cycle AS smallint MAXVALUE 3 CYCLE;
+    SELECT nextval('dt_cycle'), nextval('dt_cycle'), nextval('dt_cycle'), nextval('dt_cycle');
+}
+expect {
+    1|2|3|1
+}
+
+test descending-cycle-wraps-to-the-maximum-of-the-type {
+    CREATE SEQUENCE dt_cycle_desc AS smallint INCREMENT -1 MINVALUE -2 CYCLE;
+    SELECT nextval('dt_cycle_desc'), nextval('dt_cycle_desc'), nextval('dt_cycle_desc'), nextval('dt_cycle_desc');
+}
+expect {
+    -1|-2|-1|-2
+}
+
+test setval-above-the-type-is-refused {
+    CREATE SEQUENCE dt_setval AS smallint;
+    SELECT setval('dt_setval', 40000);
+}
+@sqlstate 22003
+expect error {
+    setval: value 40000 is out of bounds for sequence "dt_setval" \(1..32767\)
+}
+
+test setval-at-the-maximum-then-nextval-is-refused {
+    CREATE SEQUENCE dt_setval_max AS smallint;
+    SELECT setval('dt_setval_max', 32767);
+    SELECT nextval('dt_setval_max');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_setval_max" \(32767\)
+}
+
+test bigint-start-at-the-maximum-gives-it-once {
+    CREATE SEQUENCE dt_big_edge START 9223372036854775807;
+    SELECT nextval('dt_big_edge');
+    SELECT nextval('dt_big_edge');
+}
+@sqlstate 2200H
+expect error {
+    nextval: reached maximum value of sequence "dt_big_edge" \(9223372036854775807\)
+}
