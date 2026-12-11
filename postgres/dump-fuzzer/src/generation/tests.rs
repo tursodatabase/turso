@@ -109,7 +109,18 @@ fn disabled_features_are_absent_from_compatible_ast(tc: TestCase) {
             NodeEnum as N,
         };
         match statement.stmt.unwrap().node.unwrap() {
+            N::CreateSeqStmt(_) => assert!(!disabled.contains(&Feature::Sequences)),
             N::CreateStmt(create) => {
+                if disabled.contains(&Feature::Serial) {
+                    for node in &create.table_elts {
+                        let Some(N::ColumnDef(column)) = &node.node else {
+                            panic!()
+                        };
+                        let names = &column.type_name.as_ref().unwrap().names;
+                        assert!(!names.iter().any(|name| matches!(&name.node,
+                            Some(N::String(s)) if s.sval.ends_with("serial"))));
+                    }
+                }
                 if disabled.contains(&Feature::MixedCaseIdentifiers) {
                     assert!(!create
                         .relation
@@ -258,7 +269,8 @@ fn workload_orders_steps_and_keeps_access_control_out_of_tables_profile(tc: Test
                 1
             }
             N::IndexStmt(_) => 2,
-            N::UpdateStmt(_) | N::DeleteStmt(_) | N::SelectStmt(_) => {
+            N::CreateSeqStmt(_) | N::SelectStmt(_) => continue,
+            N::UpdateStmt(_) | N::DeleteStmt(_) => {
                 panic!("only INSERTs may populate data")
             }
             _ => {
@@ -319,6 +331,7 @@ fn rendered_values_preserve_their_contents(tc: TestCase) {
         };
         match value {
             Value::Null => assert!(actual.isnull),
+            Value::Default => panic!("this test builds rows without DEFAULT"),
             Value::Integer(expected) => assert_eq!(integer(node), expected),
             Value::Text(expected) => {
                 assert!(!actual.isnull);
@@ -558,6 +571,8 @@ fn schema_rendering_preserves_columns_and_constraints(tc: TestCase) {
                 DataType::BigInt => "int8",
                 DataType::Text => "text",
                 DataType::Boolean => "bool",
+                DataType::Serial => "serial",
+                DataType::BigSerial => "bigserial",
             }
         );
         assert_eq!(actual.constraints.len(), column.constraints.len());
@@ -828,7 +843,7 @@ fn generated_unique_indexes_accept_inserted_rows(tc: TestCase) {
                 .iter()
                 .map(|position| row.0[*position].clone())
                 .collect();
-            if tuple.contains(&Value::Null) {
+            if tuple.contains(&Value::Null) || tuple.contains(&Value::Default) {
                 continue;
             }
             assert!(
@@ -869,7 +884,10 @@ fn policies_only_reference_compatible_generated_columns(tc: TestCase) {
                         .expect("column belongs to table");
                     assert!(matches!(
                         column.data_type,
-                        DataType::Integer | DataType::BigInt
+                        DataType::Integer
+                            | DataType::BigInt
+                            | DataType::Serial
+                            | DataType::BigSerial
                     ));
                 }
                 Predicate::IsNull { column, .. } => {
@@ -898,6 +916,14 @@ fn workload_uses_declared_tables_and_distinct_relation_names(tc: TestCase) {
     for statement in case.0 {
         let table = match statement {
             Statement::StandardConformingStrings | Statement::DefaultPrivilege { .. } => continue,
+            Statement::CreateSequence(sequence) => {
+                assert!(relations.insert(sequence.name.as_str().to_owned()));
+                continue;
+            }
+            Statement::SequenceNextval { name } | Statement::SequenceSetval { name, .. } => {
+                assert!(relations.contains(name.as_str()));
+                continue;
+            }
             Statement::CreateTable(table) => {
                 assert!(relations.insert(table.name.as_str().to_owned()));
                 assert!(tables.insert(table.name.as_str().to_owned()));
@@ -964,13 +990,134 @@ fn seeded_campaign_exercises_schema_and_index_variants() {
     assert_eq!(widths, (1..=8).collect());
     assert_eq!(
         types,
-        ["INTEGER", "BIGINT", "TEXT", "BOOLEAN"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect()
+        [
+            "INTEGER",
+            "BIGINT",
+            "TEXT",
+            "BOOLEAN",
+            "SERIAL",
+            "BIGSERIAL"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
     );
     assert!(primary_positions.len() > 1);
     assert_eq!(key_counts, (1..=3).collect());
     assert_eq!(directions, [false, true].into_iter().collect());
     assert_eq!(uniqueness, [false, true].into_iter().collect());
+}
+
+#[hegel::test(test_cases = 500)]
+fn sequence_statements_name_created_sequences_and_stay_in_range(tc: TestCase) {
+    use pg_query::NodeEnum as N;
+    let sql = tc.draw(workload(Profile::Compatible, vec![]));
+    let parsed = pg_query::parse(&sql, pg_query::ParserOptions::DEFAULT).unwrap();
+    let mut created = Vec::new();
+    for statement in parsed.protobuf.stmts {
+        match statement.stmt.unwrap().node.unwrap() {
+            N::CreateSeqStmt(create) => {
+                let name = create.sequence.unwrap().relname;
+                assert!(!created.contains(&name));
+                created.push(name);
+            }
+            N::SelectStmt(select) => {
+                assert_eq!(select.target_list.len(), 1);
+                let Some(N::ResTarget(target)) = &select.target_list[0].node else {
+                    panic!("expected a target")
+                };
+                let Some(N::FuncCall(call)) = target.val.as_ref().and_then(|v| v.node.as_ref())
+                else {
+                    panic!("a bare SELECT must call nextval or setval")
+                };
+                let function = call.funcname.last().and_then(|n| match &n.node {
+                    Some(N::String(s)) => Some(s.sval.as_str()),
+                    _ => None,
+                });
+                assert!(matches!(function, Some("nextval" | "setval")));
+                let Some(N::AConst(argument)) = call.args.first().and_then(|arg| arg.node.as_ref())
+                else {
+                    panic!("the sequence is a literal")
+                };
+                let Some(pg_query::protobuf::a_const::Val::Sval(name)) = &argument.val else {
+                    panic!("the sequence is named by text")
+                };
+                let bare = name.sval.trim_matches('"').replace("\"\"", "\"");
+                assert!(
+                    created.contains(&bare),
+                    "{} used before CREATE SEQUENCE",
+                    name.sval
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn serial_columns_render_and_use_default_for_keys() {
+    use model::{Column, Constraint, DataType, Identifier};
+    let table = Table {
+        name: Identifier::new("t"),
+        index: 0,
+        columns: vec![
+            Column {
+                name: Identifier::new("id"),
+                data_type: DataType::BigSerial,
+                constraints: vec![Constraint::PrimaryKey],
+            },
+            Column {
+                name: Identifier::new("n"),
+                data_type: DataType::Serial,
+                constraints: vec![],
+            },
+        ],
+    };
+    assert!(!table.columns[1].is_nullable());
+    let sql = Statement::CreateTable(table).to_string();
+    assert_eq!(
+        sql,
+        "CREATE TABLE \"t\" (\"id\" BIGSERIAL PRIMARY KEY, \"n\" SERIAL)"
+    );
+}
+
+#[test]
+fn sequence_statements_render() {
+    use model::{Identifier, Sequence, SequenceOptions};
+    let name = Identifier::new("a'b\"c");
+    assert_eq!(
+        Statement::CreateSequence(Sequence {
+            name: name.clone(),
+            options: None,
+        })
+        .to_string(),
+        "CREATE SEQUENCE \"a'b\"\"c\""
+    );
+    assert_eq!(
+        Statement::CreateSequence(Sequence {
+            name: name.clone(),
+            options: Some(SequenceOptions {
+                start: 5,
+                increment: -2,
+                min: -10,
+                max: 5,
+                cycle: true,
+            }),
+        })
+        .to_string(),
+        "CREATE SEQUENCE \"a'b\"\"c\" START 5 INCREMENT -2 MINVALUE -10 MAXVALUE 5 CYCLE"
+    );
+    assert_eq!(
+        Statement::SequenceSetval {
+            name: name.clone(),
+            value: 3,
+            is_called: false,
+        }
+        .to_string(),
+        "SELECT setval('\"a''b\"\"c\"', 3, false)"
+    );
+    assert_eq!(
+        Statement::SequenceNextval { name }.to_string(),
+        "SELECT nextval('\"a''b\"\"c\"')"
+    );
 }

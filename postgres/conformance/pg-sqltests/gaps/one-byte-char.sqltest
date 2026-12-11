@@ -1,0 +1,84 @@
+# Known tursopg gaps against PostgreSQL: the "char" type
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current wrong answer. When tursopg
+# gives the PostgreSQL answer, the tursopg run fails with "gap fixed": then
+# delete only `@compat-gap` and the `expect @tursopg` block, and keep the
+# test.
+
+@database :memory:
+
+test quoted-uppercase-char-is-not-a-type {
+    SELECT 'a'::"CHAR";
+}
+@sqlstate 42704
+expect error {
+    type "CHAR" does not exist
+}
+
+@compat-gap "type:char"
+test quoted-uppercase-char-is-not-a-column-type {
+    CREATE TABLE t (c "CHAR");
+    SELECT count(*) FROM t;
+}
+@sqlstate 42704
+expect error {
+    type "CHAR" does not exist
+}
+expect @tursopg {
+    0
+}
+
+@compat-gap "type:char"
+test char-regex {
+    select 'a'::"char" ~ 'a', 'a'::"char" !~ 'b', 'a'::"char" ~* 'A'
+}
+expect {
+    t|t|t
+}
+expect @tursopg {
+    f|t|f
+}
+
+@compat-gap "type:char"
+test char-similar-to {
+    select 'a'::"char" similar to 'a', 'a'::"char" not similar to 'b'
+}
+expect {
+    t|t
+}
+expect @tursopg {
+    f|t
+}
+
+@compat-gap "type:char"
+test char-column-regex {
+    create table t (c "char"); insert into t values ('r'), ('p'); select c from t where c ~ 'r'
+}
+expect {
+    r
+}
+expect @tursopg {
+}
+
+@compat-gap "type:char"
+test char-in-a-subquery {
+    create table t (c "char"); insert into t values ('r'), ('p'); select c from t where c in (select 'r') 
+}
+expect {
+    r
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+@compat-gap "type:char"
+test char-in-a-subquery-of-text {
+    create table t (c "char"); insert into t values ('r'), ('p'); select c from t where c in (select 'r'::text)
+}
+expect {
+    r
+}
+@sqlstate 0A000
+expect @tursopg error {}
+

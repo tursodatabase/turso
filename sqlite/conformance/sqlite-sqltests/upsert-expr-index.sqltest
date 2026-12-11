@@ -100,3 +100,53 @@ expect {
     1|Hello
     2|World
 }
+
+# As SQLite's sqlite3UpsertAnalyzeTarget, a conflict target matches an index
+# key only as written: `1+b` is not the key `b+1`.
+test upsert-expr-index-target-commuted-operands {
+    CREATE TABLE p_comm(a, b);
+    CREATE UNIQUE INDEX p_comm_e ON p_comm(lower(a), b+1);
+    INSERT INTO p_comm VALUES('A', 1);
+    INSERT INTO p_comm VALUES('a', 1) ON CONFLICT(1+b, lower(a)) DO UPDATE SET b = 10;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+test upsert-expr-index-target-as-written {
+    CREATE TABLE p_wr(a, b);
+    CREATE UNIQUE INDEX p_wr_e ON p_wr(lower(a), b+1);
+    INSERT INTO p_wr VALUES('A', 1);
+    INSERT INTO p_wr VALUES('a', 1) ON CONFLICT(b+1, lower(a)) DO UPDATE SET b = 10;
+    SELECT a, b FROM p_wr;
+}
+expect {
+    A|10
+}
+
+test upsert-expr-index-target-commuted-multiply {
+    CREATE TABLE q_mul(a, b);
+    CREATE UNIQUE INDEX q_mul_e ON q_mul(a*b);
+    INSERT INTO q_mul VALUES(2, 3) ON CONFLICT(b*a) DO NOTHING;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+test upsert-expr-index-target-regrouped-sum {
+    CREATE TABLE q_sum(a, b);
+    CREATE UNIQUE INDEX q_sum_e ON q_sum(a+b+1);
+    INSERT INTO q_sum VALUES(2, 3) ON CONFLICT(1+(a+b)) DO NOTHING;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}
+
+test upsert-partial-index-target-where-commuted {
+    CREATE TABLE r_wh(a, b);
+    CREATE UNIQUE INDEX r_wh_e ON r_wh(a) WHERE b > 1 AND a < 5;
+    INSERT INTO r_wh VALUES(1, 2) ON CONFLICT(a) WHERE a < 5 AND b > 1 DO NOTHING;
+}
+expect error {
+    ON CONFLICT clause does not match any PRIMARY KEY or UNIQUE constraint
+}

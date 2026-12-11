@@ -1,19 +1,11 @@
+use super::check_distance_operands;
 use crate::{
     vector::vector_types::{Vector, VectorSparse, VectorType},
-    LimboError, Result,
+    Result,
 };
 
 pub fn vector_distance_jaccard(v1: &Vector, v2: &Vector) -> Result<f64> {
-    if v1.dims != v2.dims {
-        return Err(LimboError::ConversionError(
-            "Vectors must have the same dimensions".to_string(),
-        ));
-    }
-    if v1.vector_type != v2.vector_type {
-        return Err(LimboError::ConversionError(
-            "Vectors must be of the same type".to_string(),
-        ));
-    }
+    check_distance_operands(v1, v2)?;
     match v1.vector_type {
         VectorType::Float32Dense => Ok(vector_f32_distance_jaccard(
             v1.as_f32_slice(),

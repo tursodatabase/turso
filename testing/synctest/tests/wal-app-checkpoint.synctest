@@ -1,0 +1,116 @@
+# The app runs PRAGMA wal_checkpoint on its own connection. The pull reverts local frames
+# by the WAL watermark, so a checkpoint by the app must not lose or duplicate changes.
+
+test app-checkpoint-before-pull-keeps-local-change {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a.w exec INSERT INTO t VALUES (1, 'local');
+    a.w exec PRAGMA wal_checkpoint(TRUNCATE);
+    server exec INSERT INTO t VALUES (2, 'remote');
+    a pull
+    expect {
+        true
+    }
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|remote
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|remote
+    }
+}
+
+test app-checkpoint-of-conflicting-update {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'base');
+    a init
+    a.w exec UPDATE t SET y = 'local' WHERE x = 1;
+    a.w exec PRAGMA wal_checkpoint(TRUNCATE);
+    server exec UPDATE t SET y = 'remote' WHERE x = 1;
+    server exec INSERT INTO t VALUES (2, 'remote');
+    a pull
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|remote
+    }
+    a.w exec PRAGMA integrity_check;
+    expect {
+        ok
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|local
+        2|remote
+    }
+}
+
+# The app checkpoint only copies frames that are synced with the remote, so the WAL watermark
+# of the sync engine stays inside the WAL and later pulls work.
+test app-checkpoint-after-pull-then-second-pull {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    server exec INSERT INTO t VALUES (1, 'remote1');
+    a pull
+    a.w exec INSERT INTO t VALUES (10, 'local');
+    a.w exec PRAGMA wal_checkpoint(TRUNCATE);
+    server exec INSERT INTO t VALUES (2, 'remote2');
+    a pull
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        10|local
+    }
+    a.w exec DELETE FROM t WHERE x = 10;
+    a push
+    server exec INSERT INTO t VALUES (3, 'remote3');
+    a pull
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        3|remote3
+    }
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        3|remote3
+    }
+}
+
+test app-checkpoint-passive-and-full-then-pull {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    server exec INSERT INTO t VALUES (1, 'remote1');
+    a pull
+    a.w exec INSERT INTO t VALUES (10, 'local');
+    a.w exec PRAGMA wal_checkpoint(PASSIVE);
+    a.w exec PRAGMA wal_checkpoint(FULL);
+    a.w exec PRAGMA wal_checkpoint(PASSIVE);
+    server exec INSERT INTO t VALUES (2, 'remote2');
+    a pull
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        10|local
+    }
+    a.w exec PRAGMA integrity_check;
+    expect {
+        ok
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote1
+        2|remote2
+        10|local
+    }
+}

@@ -9,9 +9,9 @@ use turso_core::functions::datetime::{
 use turso_core::functions::printf::exec_printf;
 use turso_core::io::clock::DefaultClock;
 use turso_core::json::{
-    is_json_valid, json_array, json_array_length, json_error_position, json_extract, json_insert,
-    json_object, json_patch, json_quote, json_remove, json_replace, json_set, json_type,
-    JsonCacheCell, JSON_VALID_FLAG_TEXT_STRICT,
+    is_json_valid, json_array, json_array_length, json_edit, json_error_position, json_extract,
+    json_object, json_patch, json_quote, json_remove, json_type, JsonCacheCell, OutputVariant,
+    PathOperationMode, JSON_VALID_FLAG_TEXT_STRICT,
 };
 use turso_core::vdbe::Register;
 use turso_core::MathFunc;
@@ -465,12 +465,12 @@ fn execute_scalar_func(call: ScalarFuncCall) {
         ScalarFuncCall::JsonArray(mut vals) => {
             vals.truncate(MAX_VARIADIC_ARGS);
             let vals: Vec<CoreValue> = vals.into_iter().map(|v| v.into()).collect();
-            let _ = json_array(vals.iter());
+            let _ = json_array(vals.iter(), OutputVariant::ElementType);
         }
         ScalarFuncCall::JsonObject(mut vals) => {
             vals.truncate(MAX_VARIADIC_ARGS);
             let vals: Vec<CoreValue> = vals.into_iter().map(|v| v.into()).collect();
-            let _ = json_object(vals.iter());
+            let _ = json_object(vals.iter(), OutputVariant::String);
         }
         ScalarFuncCall::JsonExtract(mut vals) => {
             if vals.len() >= 2 {
@@ -478,7 +478,7 @@ fn execute_scalar_func(call: ScalarFuncCall) {
                 let vals: Vec<CoreValue> = vals.into_iter().map(|v| v.into()).collect();
                 let cache = JsonCacheCell::new();
                 let (json_val, paths) = vals.split_first().unwrap();
-                let _ = json_extract(json_val, paths, &cache);
+                let _ = json_extract(json_val, paths, &cache, OutputVariant::ElementType);
             }
         }
         ScalarFuncCall::JsonType(val, path) => {
@@ -509,31 +509,46 @@ fn execute_scalar_func(call: ScalarFuncCall) {
             vals.truncate(MAX_VARIADIC_ARGS);
             let vals: Vec<CoreValue> = vals.into_iter().map(|v| v.into()).collect();
             let cache = JsonCacheCell::new();
-            let _ = json_set(vals.iter(), &cache);
+            let _ = json_edit(
+                vals.iter(),
+                &cache,
+                PathOperationMode::Upsert,
+                OutputVariant::String,
+            );
         }
         ScalarFuncCall::JsonInsert(mut vals) => {
             vals.truncate(MAX_VARIADIC_ARGS);
             let vals: Vec<CoreValue> = vals.into_iter().map(|v| v.into()).collect();
             let cache = JsonCacheCell::new();
-            let _ = json_insert(vals.iter(), &cache);
+            let _ = json_edit(
+                vals.iter(),
+                &cache,
+                PathOperationMode::InsertNew,
+                OutputVariant::String,
+            );
         }
         ScalarFuncCall::JsonReplace(mut vals) => {
             vals.truncate(MAX_VARIADIC_ARGS);
             let vals: Vec<CoreValue> = vals.into_iter().map(|v| v.into()).collect();
             let cache = JsonCacheCell::new();
-            let _ = json_replace(vals.iter(), &cache);
+            let _ = json_edit(
+                vals.iter(),
+                &cache,
+                PathOperationMode::ReplaceExisting,
+                OutputVariant::String,
+            );
         }
         ScalarFuncCall::JsonRemove(mut vals) => {
             vals.truncate(MAX_VARIADIC_ARGS);
             let vals: Vec<CoreValue> = vals.into_iter().map(|v| v.into()).collect();
             let cache = JsonCacheCell::new();
-            let _ = json_remove(vals.iter(), &cache);
+            let _ = json_remove(vals.iter(), &cache, OutputVariant::String);
         }
         ScalarFuncCall::JsonPatch(v1, v2) => {
             let v1: CoreValue = v1.into();
             let v2: CoreValue = v2.into();
             let cache = JsonCacheCell::new();
-            let _ = json_patch(&v1, &v2, &cache);
+            let _ = json_patch(&v1, &v2, &cache, OutputVariant::String);
         }
     }
 }

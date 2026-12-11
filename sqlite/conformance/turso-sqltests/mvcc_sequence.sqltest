@@ -523,3 +523,26 @@ expect {
     |1
     t2|2
 }
+
+setup query_only_sequence {
+    PRAGMA journal_mode = 'mvcc';
+    CREATE SEQUENCE ticket START WITH 1;
+    CREATE VIEW next_ticket AS SELECT nextval('ticket') AS value;
+    PRAGMA query_only = 1;
+}
+
+@setup query_only_sequence
+test query-only-rejects-nextval-in-view {
+    SELECT value FROM next_ticket;
+}
+expect error {
+    readonly
+}
+
+@setup query_only_sequence
+test query-only-rejects-setval {
+    SELECT setval('ticket', 50);
+}
+expect error {
+    readonly
+}

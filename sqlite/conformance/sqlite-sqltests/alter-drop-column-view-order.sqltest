@@ -1,0 +1,29 @@
+@database :memory:
+
+# ALTER TABLE DROP COLUMN tests the views in the order of their rows in
+# sqlite_schema, as SQLite does. When more than one view reads the column,
+# the error names the first one. The error text of Turso is not the text of
+# SQLite, so the pattern checks only the name of the view.
+
+@skip-if mvcc "views not supported in MVCC mode"
+test drop-column-names-the-first-view-in-row-order {
+    CREATE TABLE t(a, b);
+    CREATE VIEW v1 AS SELECT b FROM t;
+    CREATE VIEW v2 AS SELECT b FROM t;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    view v1\b.*no such column: b
+}
+
+# v2 reads v1, and v1 reads the column. The row of v1 comes first.
+@skip-if mvcc "views not supported in MVCC mode"
+test drop-column-of-view-read-by-view {
+    CREATE TABLE t(a, b, c);
+    CREATE VIEW v1 AS SELECT a, b FROM t;
+    CREATE VIEW v2 AS SELECT a FROM v1;
+    ALTER TABLE t DROP COLUMN b;
+}
+expect error {
+    view v1\b.*no such column: b
+}

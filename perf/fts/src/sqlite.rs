@@ -3,14 +3,14 @@ use memory_benchmark::fts::{Execution, FtsConfig, QueryCase, QueryState, RunResu
 use rusqlite::Connection;
 use tempfile::TempDir;
 
-pub struct SqliteWorkload {
+pub(crate) struct SqliteWorkload {
     sessions: Vec<Connection>,
     _directory: TempDir,
     config: FtsConfig,
 }
 
 impl SqliteWorkload {
-    pub async fn prepare(config: FtsConfig) -> Result<Self> {
+    pub(crate) async fn prepare(config: FtsConfig) -> Result<Self> {
         config.validate()?;
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("fts.db");
@@ -47,11 +47,11 @@ impl SqliteWorkload {
         Ok(workload)
     }
 
-    pub fn sessions(&mut self) -> &mut [Connection] {
+    pub(crate) fn sessions(&mut self) -> &mut [Connection] {
         &mut self.sessions
     }
 
-    pub async fn run(&mut self) -> Result<RunResult> {
+    pub(crate) async fn run(&mut self) -> Result<RunResult> {
         let queries = match self.config.execution {
             Execution::Queries(_) => 1,
             Execution::Transactions {

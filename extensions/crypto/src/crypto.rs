@@ -5,7 +5,7 @@ use ring::digest::{self, digest};
 use std::{borrow::Cow, error::Error as StdError};
 use turso_ext::{Value, ValueType};
 
-pub fn sha256(data: &Value) -> Result<Vec<u8>, Error> {
+pub(crate) fn sha256(data: &Value) -> Result<Vec<u8>, Error> {
     match data.value_type() {
         ValueType::Error | ValueType::Null => Err(Error::InvalidType),
         _ => {
@@ -15,7 +15,7 @@ pub fn sha256(data: &Value) -> Result<Vec<u8>, Error> {
     }
 }
 
-pub fn sha512(data: &Value) -> Result<Vec<u8>, Error> {
+pub(crate) fn sha512(data: &Value) -> Result<Vec<u8>, Error> {
     match data.value_type() {
         ValueType::Error | ValueType::Null => Err(Error::InvalidType),
         _ => {
@@ -25,7 +25,7 @@ pub fn sha512(data: &Value) -> Result<Vec<u8>, Error> {
     }
 }
 
-pub fn sha384(data: &Value) -> Result<Vec<u8>, Error> {
+pub(crate) fn sha384(data: &Value) -> Result<Vec<u8>, Error> {
     match data.value_type() {
         ValueType::Error | ValueType::Null => Err(Error::InvalidType),
         _ => {
@@ -35,7 +35,7 @@ pub fn sha384(data: &Value) -> Result<Vec<u8>, Error> {
     }
 }
 
-pub fn blake3(data: &Value) -> Result<Vec<u8>, Error> {
+pub(crate) fn blake3(data: &Value) -> Result<Vec<u8>, Error> {
     match data.value_type() {
         ValueType::Error | ValueType::Null => Err(Error::InvalidType),
         _ => {
@@ -46,7 +46,7 @@ pub fn blake3(data: &Value) -> Result<Vec<u8>, Error> {
     }
 }
 
-pub fn sha1(data: &Value) -> Result<Vec<u8>, Error> {
+pub(crate) fn sha1(data: &Value) -> Result<Vec<u8>, Error> {
     match data.value_type() {
         ValueType::Error | ValueType::Null => Err(Error::InvalidType),
         _ => {
@@ -56,7 +56,7 @@ pub fn sha1(data: &Value) -> Result<Vec<u8>, Error> {
     }
 }
 
-pub fn md5(data: &Value) -> Result<Vec<u8>, Error> {
+pub(crate) fn md5(data: &Value) -> Result<Vec<u8>, Error> {
     match data.value_type() {
         ValueType::Error | ValueType::Null => Err(Error::InvalidType),
         _ => {
@@ -67,7 +67,7 @@ pub fn md5(data: &Value) -> Result<Vec<u8>, Error> {
     }
 }
 
-pub fn encode(data: &Value, format: &Value) -> Result<Value, Error> {
+pub(crate) fn encode(data: &Value, format: &Value) -> Result<Value, Error> {
     match (data.value_type(), format.value_type()) {
         (ValueType::Error, _) | (ValueType::Null, _) => Err(Error::InvalidType),
         (_, ValueType::Text) => match format
@@ -91,7 +91,7 @@ pub fn encode(data: &Value, format: &Value) -> Result<Value, Error> {
     }
 }
 
-pub fn decode(data: &Value, format: &Value) -> Result<Value, Error> {
+pub(crate) fn decode(data: &Value, format: &Value) -> Result<Value, Error> {
     match (data.value_type(), format.value_type()) {
         (ValueType::Error, _) | (ValueType::Null, _) => Err(Error::InvalidType),
         (ValueType::Text, ValueType::Text) => {

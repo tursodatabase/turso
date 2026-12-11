@@ -1,0 +1,29 @@
+@database :memory:
+
+# An index on a VIRTUAL generated column stores the column value. That value
+# can differ from the value of the column expression, here by the TEXT
+# affinity of the column. As in SQLite, only a reference to the column reads
+# the index key. An expression that is equal to the column expression is
+# computed from the table row.
+
+test gencol-virtual-index-column-expression-reads-table {
+    CREATE TABLE t(w INT, y TEXT AS (w));
+    CREATE INDEX i ON t(y);
+    INSERT INTO t(w) VALUES (1), (2);
+    SELECT typeof(w), w FROM t WHERE y IN ('1', '2') ORDER BY w;
+}
+expect {
+    integer|1
+    integer|2
+}
+
+test gencol-virtual-index-column-expression-order-by {
+    CREATE TABLE u(w INT, y TEXT AS (w + 0));
+    CREATE INDEX ui ON u(y);
+    INSERT INTO u(w) VALUES (10), (9);
+    SELECT w + 0, typeof(w + 0) FROM u INDEXED BY ui ORDER BY w + 0;
+}
+expect {
+    9|integer
+    10|integer
+}

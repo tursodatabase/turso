@@ -1,0 +1,87 @@
+@database :memory:
+
+test char-like {
+    select 'a'::"char" like 'a%', 'a'::"char" not like 'b', 'a'::"char" ilike 'A'
+}
+expect {
+    t|t|t
+}
+
+test char-like-pattern-on-the-right {
+    select 'a' like 'a'::"char", 'a'::text like 'a'::"char"
+}
+expect {
+    t|t
+}
+
+test char-column-like {
+    create table t (c "char"); insert into t values ('r'), ('p'); select c from t where c like 'r'
+}
+expect {
+    r
+}
+
+test char-equals-any-array-of-char {
+    create table t (c "char"); insert into t values ('r'), ('p'), ('x'); select c from t where c = any (array['r'::"char", 'p']) order by c
+}
+expect {
+    p
+    r
+}
+
+test char-equals-any-array-of-text {
+    create table t (c "char"); insert into t values ('r'), ('p'), ('x'); select c from t where c = any (array['r'::text, 'p']) order by c
+}
+expect {
+    p
+    r
+}
+
+test char-in-a-subquery-of-char {
+    create table t (c "char"); insert into t values ('r'), ('p'); select c from t where c in (select 'r'::"char")
+}
+expect {
+    r
+}
+
+test char-array-constructor-of-two-chars {
+    select array['a'::"char", 'b'::"char"]
+}
+expect {
+    {a,b}
+}
+
+test char-coalesce-with-a-literal {
+    select coalesce(null::"char", 'z'), coalesce('a'::"char", 'z')
+}
+expect {
+    z|a
+}
+
+test char-case-with-a-literal {
+    select case when true then 'a'::"char" else 'b' end, case when false then 'a'::"char" else 'b' end
+}
+expect {
+    a|b
+}
+
+test char-greatest-with-a-literal {
+    select greatest('a'::"char", 'b'), least('a'::"char", 'b')
+}
+expect {
+    b|a
+}
+
+test char-in-list-with-a-literal {
+    select 'b'::"char" in ('a', 'b'), 'c'::"char" in ('a', 'b')
+}
+expect {
+    t|f
+}
+
+test char-nullif-with-a-literal {
+    select nullif('a'::"char", 'a') is null, nullif('a'::"char", 'b')
+}
+expect {
+    t|a
+}

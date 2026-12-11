@@ -41,7 +41,33 @@ pub struct ConstraintViolation {
     pub column_names: Vec<String>,
     pub values: Vec<crate::Value>,
     pub row_values: bool,
-    pub parent_table: Option<String>,
+    pub foreign_key: Option<ForeignKeyViolation>,
+    /// Whether the row that breaks the constraint was in the table before the
+    /// statement. In that case, the statement checked a new constraint or index
+    /// against the rows of the table.
+    pub existing_row: bool,
+}
+
+/// The side of a foreign key that a violation is on, with the table on the
+/// other side.
+#[derive(Debug, Clone)]
+pub enum ForeignKeyViolation {
+    /// A child row references a key that no row of `parent_table` has. The
+    /// table and columns of the violation are the child table and its
+    /// foreign key columns.
+    MissingParent { parent_table: String },
+    /// A DELETE or UPDATE of a parent row removes a key that rows of
+    /// `child_table` still reference. The table and columns of the violation
+    /// are the parent table and its key columns, and its values are the
+    /// removed key.
+    ReferencedParent {
+        child_table: String,
+        child_columns: Vec<String>,
+        /// Whether the RESTRICT setting of the key caused this violation
+        /// (SQLSTATE 23001 in PostgreSQL), rather than a counted NO ACTION
+        /// violation (SQLSTATE 23503).
+        restrict: bool,
+    },
 }
 
 impl ConstraintViolation {
@@ -55,7 +81,8 @@ impl ConstraintViolation {
             column_names: Vec::new(),
             values: Vec::new(),
             row_values: false,
-            parent_table: None,
+            foreign_key: None,
+            existing_row: false,
         }
     }
 }
@@ -74,6 +101,14 @@ pub struct DialectError {
     pub hint: Option<String>,
 }
 
+/// A text that is not a label of an enum type. `type_name` is the name of
+/// the type without quotes.
+#[derive(Debug, Clone)]
+pub struct InvalidEnumLabel {
+    pub type_name: String,
+    pub label: String,
+}
+
 /// A DROP that was refused because other objects depend on what it drops.
 #[derive(Debug, Clone)]
 pub struct DependentObjects {
@@ -82,6 +117,28 @@ pub struct DependentObjects {
     /// One description of each dependent object, such as
     /// `view v depends on table t`.
     pub dependents: Vec<String>,
+}
+
+/// A DROP of one kind of object that named an object of another kind.
+#[derive(Debug, Clone)]
+pub struct WrongObjectType {
+    /// The name of the object.
+    pub name: String,
+    /// The kind of the object, such as `type`.
+    pub kind: &'static str,
+    /// The kind of object that the DROP expects, such as `domain`.
+    pub expected: &'static str,
+}
+
+/// A clause of a function call that only an aggregate or a window function
+/// takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AggregateClause {
+    Distinct,
+    WithinGroup,
+    OrderBy,
+    Filter,
+    Over,
 }
 
 #[derive(Debug, Clone, Error, miette::Diagnostic)]
@@ -108,6 +165,22 @@ pub enum LimboError {
     SequenceExhausted { name: String, ascending: bool },
     #[error("{0}")]
     ParseError(String),
+    /// A statement names a column that its table does not have. The message
+    /// is the one that SQLite gives.
+    #[error("{0}")]
+    UndefinedColumn(String),
+    /// A statement uses something the engine does not support, such as a
+    /// feature in a place where the engine cannot run it.
+    #[error("{0}")]
+    NotSupported(String),
+    /// A call gives function `name` a clause that a function of its type
+    /// does not take, such as ORDER BY to a function that is not an
+    /// aggregate. The message is the one that SQLite gives.
+    #[error("{}", invalid_function_type_message(.name, .clause))]
+    InvalidFunctionType {
+        name: String,
+        clause: AggregateClause,
+    },
     /// Boxed: the parser error is ~96 bytes inline and would dominate
     /// `LimboError`'s size, which rides in every hot-path `Result`.
     #[error(transparent)]
@@ -149,6 +222,12 @@ pub enum LimboError {
     PermissionDenied(Box<crate::security::permission::PermissionDenied>),
     #[error("{0}")]
     Constraint(String),
+    /// A value has the wrong type for where it is used, such as a non-integer
+    /// value for an INTEGER PRIMARY KEY or a LIMIT. This is SQLITE_MISMATCH,
+    /// not a constraint violation, so a statement's conflict clause (such as
+    /// OR ROLLBACK or OR FAIL) does not apply to it.
+    #[error("datatype mismatch")]
+    DatatypeMismatch,
     #[error("{}", .0.message)]
     ConstraintViolation(Box<ConstraintViolation>),
     #[error("{0}")]
@@ -169,8 +248,38 @@ pub enum LimboError {
     DivisionByZero,
     #[error("invalid input syntax for type numeric: \"{0}\"")]
     InvalidTextRepresentation(String),
+    /// A text that is not a label of an enum type.
+    #[error("invalid input value for enum {}: \"{}\"", crate::util::quote_identifier(&.0.type_name), .0.label)]
+    InvalidEnumLabel(Box<InvalidEnumLabel>),
+    /// A number does not fit its type, such as a numeric with too many digits.
+    #[error("{0}")]
+    NumberOutOfRange(String),
     #[error("string or blob too big")]
     TooBig,
+    /// Arrays whose shapes do not fit: SQLSTATE 2202E in PostgreSQL.
+    #[error("{0}")]
+    ArrayShape(String),
+    /// A NULL array given to array_agg of arrays: SQLSTATE 22004 in PostgreSQL.
+    #[error("cannot accumulate null arrays")]
+    ArrayNullInput,
+    /// A function that takes only an array of one dimension, given another: SQLSTATE 22000.
+    #[error("{0}")]
+    ArrayOperand(String),
+    /// A function that does not search or change an array of more than one dimension: 0A000.
+    #[error("{0}")]
+    ArrayDimensionsUnsupported(String),
+    /// An array would have more dimensions than arrays can have: SQLSTATE 54000 in PostgreSQL.
+    #[error("number of array dimensions ({dimensions}) exceeds the maximum allowed ({maximum})")]
+    ArrayTooManyDimensions { dimensions: u32, maximum: u32 },
+    /// A text that is not the text of an array.
+    #[error("malformed array literal: \"{0}\"")]
+    MalformedArrayLiteral(String),
+    /// A dimension of an array that is longer than an array can be: SQLSTATE 54000.
+    #[error("array size exceeds the maximum allowed (134217727)")]
+    ArraySizeTooLarge,
+    /// An array has a bound that does not fit its 32-bit subscripts.
+    #[error("array {which} bound is too large: {bound}")]
+    ArrayBoundTooLarge { which: &'static str, bound: i64 },
     #[error("database table is locked")]
     TableLocked,
     #[error("attempt to write a readonly database")]
@@ -235,6 +344,14 @@ pub enum LimboError {
     Dialect(Box<DialectError>),
     #[error("cannot drop {} because other objects depend on it: {}", .0.dropped, .0.dependents.join(", "))]
     DependentObjects(Box<DependentObjects>),
+    /// A statement named an object that does not exist. `kind` is the kind
+    /// of object the statement expects, such as `type` or `domain`.
+    #[error("no such {kind}: {name}")]
+    UndefinedObject { kind: &'static str, name: String },
+    /// A DROP of one kind of object, such as `domain`, named an object of
+    /// another kind, such as `type`.
+    #[error("{} is a {}, not a {}. Use DROP {} instead", .0.name, .0.kind, .0.expected, .0.kind.to_ascii_uppercase())]
+    WrongObjectType(Box<WrongObjectType>),
 }
 
 impl LimboError {
@@ -284,10 +401,8 @@ impl LimboError {
     /// shell appends after a runtime error message ("... (19)").
     pub fn sqlite_result_code(&self) -> i32 {
         match self {
-            Self::Constraint(_)
-            | Self::ConstraintViolation(_)
-            | Self::ForeignKeyConstraint(_)
-            | Self::Raise(..) => 19,
+            Self::ForeignKeyConstraint(_) | Self::Raise(..) => 19,
+            error if error.is_constraint_failure() => 19,
             Self::Busy | Self::BusySnapshot | Self::StatementsInProgress(_) => 5,
             Self::TableLocked => 6,
             Self::ReadOnly => 8,
@@ -297,6 +412,7 @@ impl LimboError {
             Self::CompletionError(CompletionError::IOError(_, "open")) => 14,
             Self::SchemaUpdated | Self::SchemaConflict => 17,
             Self::TooBig => 18,
+            Self::DatatypeMismatch => 20,
             Self::PermissionDenied(_) => 23,
             Self::NotADB => 26,
             Self::BlobHandleExpired => 4,
@@ -316,6 +432,17 @@ impl LimboError {
         };
         code as i32
     }
+}
+
+fn invalid_function_type_message(name: &str, clause: &AggregateClause) -> String {
+    let clause = match clause {
+        AggregateClause::Distinct => "DISTINCT",
+        AggregateClause::WithinGroup => "WITHIN GROUP",
+        AggregateClause::OrderBy => "ORDER BY",
+        AggregateClause::Filter => "FILTER",
+        AggregateClause::Over => return format!("{name}() may not be used as a window function"),
+    };
+    format!("{clause} may not be used with non-aggregate {name}()")
 }
 
 fn sequence_bound(ascending: &bool) -> &'static str {
@@ -546,6 +673,19 @@ impl LimboError {
             )),
             error => error,
         }
+    }
+
+    /// Whether the error is a failed constraint or a value that a type
+    /// refuses, which the conflict clause of the statement handles.
+    pub fn is_constraint_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::Constraint(_)
+                | Self::ConstraintViolation(_)
+                | Self::InvalidTextRepresentation(_)
+                | Self::NumberOutOfRange(_)
+                | Self::DivisionByZero
+        )
     }
 
     pub(crate) fn is_foreign_key_constraint(&self) -> bool {

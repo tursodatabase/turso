@@ -303,7 +303,7 @@ PRAGMAs that exist only in Turso and have no SQLite equivalent. Visible via `PRA
 | PRAGMA cipher                           | Reports the immutable open-time encryption cipher. Assignments are rejected.     |
 | PRAGMA hexkey                           | Reports whether the connection has a key, without returning key material. Assignments are rejected. |
 | PRAGMA data_sync_retry                  | Retry policy for disk sync failures (boolean).                                                   |
-| PRAGMA list_types                       | Introspect Turso's type system. Returns `(type, parent, encode, decode, default, operators)`.    |
+| PRAGMA list_types                       | Introspect Turso's type system. Returns `(type, parent, encode, coerce, default, operators)`.    |
 | PRAGMA mvcc_checkpoint_threshold        | MVCC checkpoint tuning. |
 | PRAGMA require_where                    | Safety: when enabled, refuses `UPDATE`/`DELETE` without a `WHERE` clause.                        |
 | PRAGMA i_am_a_dummy                     | Alias of `require_where` (homage to MySQL).                              |
@@ -907,7 +907,7 @@ Modifiers:
 | DropTrigger    | ✅ Yes     |         |
 | EndCoroutine   | ✅ Yes    |         |
 | Eq             | ✅ Yes    |         |
-| Expire         | ❌ No     |         |
+| Expire         | ✅ Yes    |         |
 | Explain        | ❌ No     |         |
 | FkCheck        | ✅ Yes    |         |
 | FkCounter      | ✅ Yes    |         |
@@ -975,7 +975,7 @@ Modifiers:
 | OpenWrite      | ✅ Yes     |         |
 | Or             | ✅ Yes    |         |
 | Pagecount      | ✅ Yes    |         |
-| Param          | ❌ No     |         |
+| Param          | ✅ Yes    | P1 is a position in the register list of the calling Program |
 | ParseSchema    | ✅ Yes    |         |
 | Permutation    | ❌ No     |         |
 | Prev           | ✅ Yes     |         |

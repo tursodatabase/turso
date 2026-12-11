@@ -2,11 +2,11 @@
 use crate::common::*;
 
 #[derive(Debug, PartialEq)]
-pub enum EditDistanceError {
+pub(crate) enum EditDistanceError {
     NonAsciiInput,
 }
 
-pub type EditDistanceResult = Result<i32, EditDistanceError>;
+pub(crate) type EditDistanceResult = Result<i32, EditDistanceError>;
 
 fn character_class(c_prev: u8, c: u8) -> u8 {
     if c_prev == 0 {
@@ -83,7 +83,7 @@ fn substitute_cost(c_prev: u8, c_from: u8, c_to: u8) -> i32 {
 /// Returns cost where smaller numbers mean a closer match
 ///
 /// Returns Err for Non-ASCII characters on input
-pub fn edit_distance(z_a: &str, z_b: &str) -> EditDistanceResult {
+pub(crate) fn edit_distance(z_a: &str, z_b: &str) -> EditDistanceResult {
     if z_a.is_empty() && z_b.is_empty() {
         return Ok(0);
     }

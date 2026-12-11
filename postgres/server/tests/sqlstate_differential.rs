@@ -17,6 +17,9 @@
 //! Divergences are reported grouped by the pair of codes the engines chose,
 //! with example statements, so one root cause reads as one group.
 
+mod common;
+
+use common::{pick, pick_owned, pick_seed, Lcg};
 use std::collections::BTreeMap;
 
 use turso_pg_client::{BackendEvent, ConnParams, PgConn};
@@ -58,34 +61,6 @@ impl Case {
             stmt,
         }
     }
-}
-
-struct Lcg(u64);
-
-impl Lcg {
-    fn next(&mut self) -> u64 {
-        self.0 = self
-            .0
-            .wrapping_mul(6364136223846793005)
-            .wrapping_add(1442695040888963407);
-        self.0 >> 33
-    }
-
-    fn one_in(&mut self, n: u64) -> bool {
-        self.next() % n == 0
-    }
-
-    fn ident(&mut self) -> String {
-        format!("zz_{}", self.next() % 1_000_000)
-    }
-}
-
-fn pick<'a>(r: &mut Lcg, options: &[&'a str]) -> &'a str {
-    options[(r.next() as usize) % options.len()]
-}
-
-fn pick_owned(r: &mut Lcg, options: &[String]) -> String {
-    options[(r.next() as usize) % options.len()].clone()
 }
 
 const GEN_INTEGERS: &[&str] = &[
@@ -453,16 +428,6 @@ impl TursoSide {
     }
 }
 
-fn pick_seed() -> u64 {
-    match std::env::var("SEED") {
-        Ok(seed) => seed.parse().expect("SEED must be a number"),
-        Err(_) => std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos() as u64,
-    }
-}
-
 /// Divergences keyed by the pair of codes the engines chose, so one root
 /// cause reads as one group.
 #[derive(Default)]
@@ -629,12 +594,12 @@ mod raw_pg {
     use std::io::{Read, Write};
     use std::net::TcpStream;
 
-    pub struct RawPg {
+    pub(crate) struct RawPg {
         stream: TcpStream,
     }
 
     #[derive(Debug)]
-    pub enum Msg {
+    pub(crate) enum Msg {
         ParseComplete,
         BindComplete,
         DataRow,
@@ -647,7 +612,7 @@ mod raw_pg {
     }
 
     impl RawPg {
-        pub fn connect(host: &str, port: u16, user: &str, database: &str) -> Self {
+        pub(crate) fn connect(host: &str, port: u16, user: &str, database: &str) -> Self {
             let mut stream = TcpStream::connect((host, port)).unwrap();
             let mut params = Vec::new();
             params.extend_from_slice(&196608i32.to_be_bytes());
@@ -671,7 +636,7 @@ mod raw_pg {
             pg
         }
 
-        pub fn send(&mut self, tag: u8, body: &[u8]) {
+        fn send(&mut self, tag: u8, body: &[u8]) {
             self.stream.write_all(&[tag]).unwrap();
             self.stream
                 .write_all(&((body.len() + 4) as i32).to_be_bytes())
@@ -680,7 +645,7 @@ mod raw_pg {
             self.stream.flush().unwrap();
         }
 
-        pub fn parse(&mut self, name: &str, sql: &str) {
+        pub(crate) fn parse(&mut self, name: &str, sql: &str) {
             let mut b = Vec::new();
             b.extend_from_slice(name.as_bytes());
             b.push(0);
@@ -690,7 +655,7 @@ mod raw_pg {
             self.send(b'P', &b);
         }
 
-        pub fn bind(&mut self, portal: &str, stmt: &str) {
+        pub(crate) fn bind(&mut self, portal: &str, stmt: &str) {
             let mut b = Vec::new();
             b.extend_from_slice(portal.as_bytes());
             b.push(0);
@@ -702,7 +667,7 @@ mod raw_pg {
             self.send(b'B', &b);
         }
 
-        pub fn execute(&mut self, portal: &str, max_rows: i32) {
+        pub(crate) fn execute(&mut self, portal: &str, max_rows: i32) {
             let mut b = Vec::new();
             b.extend_from_slice(portal.as_bytes());
             b.push(0);
@@ -710,15 +675,15 @@ mod raw_pg {
             self.send(b'E', &b);
         }
 
-        pub fn flush(&mut self) {
+        pub(crate) fn flush(&mut self) {
             self.send(b'H', &[]);
         }
 
-        pub fn sync(&mut self) {
+        pub(crate) fn sync(&mut self) {
             self.send(b'S', &[]);
         }
 
-        pub fn read(&mut self) -> Msg {
+        pub(crate) fn read(&mut self) -> Msg {
             let mut header = [0u8; 5];
             self.stream.read_exact(&mut header).unwrap();
             let len = u32::from_be_bytes(header[1..5].try_into().unwrap()) as usize;
@@ -759,7 +724,7 @@ mod raw_pg {
         }
 
         /// Reads until the next CommandComplete, PortalSuspended, or Error.
-        pub fn read_outcome(&mut self) -> Msg {
+        pub(crate) fn read_outcome(&mut self) -> Msg {
             loop {
                 match self.read() {
                     Msg::CommandComplete(t) => return Msg::CommandComplete(t),

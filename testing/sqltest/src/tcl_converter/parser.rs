@@ -299,7 +299,7 @@ fn test_fn<'a>(keyword: &'a str, config: TestConfig) -> text_parser!('a, TclTest
 /// Parser for all test function types
 /// Order matters - longer/more specific keywords first!
 /// Note: tolerance and skip_lines tests are handled as skips in tcl_file_parser()
-pub fn test_parser<'a>() -> text_parser!('a, TclTest) {
+fn test_parser<'a>() -> text_parser!('a, TclTest) {
     choice((
         // Specific DB tests (format: db name sql expected)
         test_fn(
@@ -342,7 +342,7 @@ pub fn test_parser<'a>() -> text_parser!('a, TclTest) {
 
 /// Type of skipped content
 #[derive(Debug, Clone)]
-pub enum SkipKind {
+enum SkipKind {
     Foreach,
     If,
     Proc,
@@ -355,7 +355,7 @@ pub enum SkipKind {
 
 /// Item parsed from Tcl file
 #[derive(Debug, Clone)]
-pub enum TclItem {
+enum TclItem {
     Test(TclTest),
     /// Multiple tests extracted from a conditional block (e.g., if {![is_turso_mvcc]})
     ConditionalTests(Vec<TclTest>, TclSkipCondition),
@@ -441,7 +441,7 @@ fn mvcc_conditional_block<'a>() -> text_parser!('a, TclItem) {
 }
 
 /// Full file parser
-pub fn tcl_file_parser<'a>() -> text_parser!('a, Vec<TclItem>) {
+fn tcl_file_parser<'a>() -> text_parser!('a, Vec<TclItem>) {
     // Skip block parsers that capture the entire block content
     let foreach_block = skip_block("foreach")
         .spanned()
@@ -511,7 +511,7 @@ pub fn tcl_file_parser<'a>() -> text_parser!('a, Vec<TclItem>) {
 }
 
 /// Parse a Tcl file and extract tests with comments
-pub fn parse_tcl_file(content: &str, source_file: &str) -> ConversionResult {
+fn parse_tcl_file(content: &str, source_file: &str) -> ConversionResult {
     let (items, errors) = tcl_file_parser().parse(content).into_output_errors();
 
     let mut tests = Vec::new();

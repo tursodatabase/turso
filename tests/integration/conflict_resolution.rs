@@ -582,6 +582,326 @@ fn test_or_rollback_in_transaction(tmp_db: TempDatabase) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A "datatype mismatch" error (a non-integer value for an INTEGER PRIMARY
+/// KEY) is not a constraint violation, so the statement's conflict clause does
+/// not apply to it: under OR ROLLBACK, SQLite keeps the transaction open.
+///
+/// In the first two statements, the first row that the statement writes
+/// fails. The last two statements fail on their last row, after they wrote
+/// other rows. SQLite before 3.54 (rusqlite bundles 3.50.2) undoes those rows
+/// only if the statement opened a statement journal, which it does when the
+/// statement may abort. A trigger makes the statement may-abort only if the
+/// trigger body may abort (here, through RAISE(ABORT)). SQLite 3.54 makes
+/// every statement that checks for a datatype mismatch may-abort, and undoes
+/// the rows in all of these cases.
+#[turso_macros::test]
+fn test_datatype_mismatch_ignores_conflict_clause(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    drop(tmp_db);
+
+    let ddl = "CREATE TABLE t(id INTEGER PRIMARY KEY, v TEXT)";
+    let mut failures: Vec<String> = Vec::new();
+
+    let trigger_sets: [&[&str]; 6] = [
+        &[],
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN SELECT 1; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN SELECT 1; END",
+        ],
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+             SELECT RAISE(ABORT, 'never') WHERE new.v = 'never'; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+             SELECT RAISE(ABORT, 'never') WHERE new.v = 'never'; END",
+        ],
+        // RAISE(FAIL), RAISE(ROLLBACK) and RAISE(IGNORE) do not undo the
+        // statement, so they do not make it may-abort.
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+             SELECT RAISE(FAIL, 'never') WHERE new.v = 'never'; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+             SELECT RAISE(FAIL, 'never') WHERE new.v = 'never'; END",
+        ],
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+             SELECT RAISE(ROLLBACK, 'never') WHERE new.v = 'never'; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+             SELECT RAISE(ROLLBACK, 'never') WHERE new.v = 'never'; END",
+        ],
+        &[
+            "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+             SELECT RAISE(IGNORE) WHERE new.v = 'never'; END",
+            "CREATE TRIGGER t_ai AFTER INSERT ON t BEGIN \
+             SELECT RAISE(IGNORE) WHERE new.v = 'never'; END",
+        ],
+    ];
+
+    for triggers in trigger_sets {
+        for clause in ["ROLLBACK", "FAIL", "ABORT", "IGNORE", "REPLACE"] {
+            for failing_sql in [
+                format!("UPDATE OR {clause} t SET id = NULL"),
+                format!("INSERT OR {clause} INTO t VALUES ('abc', 'd')"),
+                format!(
+                    "UPDATE OR {clause} t SET id = CASE WHEN id = 3 THEN 'abc' ELSE id + 100 END"
+                ),
+                format!("INSERT OR {clause} INTO t VALUES (10, 'e'), (11, 'f'), ('abc', 'g')"),
+            ] {
+                let label = format!("{failing_sql} with triggers {triggers:?}");
+                let label = label.as_str();
+
+                let limbo_db = TempDatabase::builder()
+                    .with_db_name("datatype_mismatch.db")
+                    .build();
+                let limbo_conn = limbo_db.connect_limbo();
+                let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+                for sql in [ddl, "INSERT INTO t VALUES (1, 'a'), (2, 'b')"]
+                    .into_iter()
+                    .chain(triggers.iter().copied())
+                    .chain(["BEGIN", "INSERT INTO t VALUES (3, 'c')"])
+                {
+                    limbo_conn.execute(sql).unwrap();
+                    sqlite_conn.execute_batch(sql).unwrap();
+                }
+
+                let limbo_result = limbo_try_exec(&limbo_conn, &failing_sql);
+                let sqlite_result = sqlite_try_exec(&sqlite_conn, &failing_sql);
+                if limbo_result != sqlite_result {
+                    failures.push(format!(
+                        "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                    ));
+                }
+
+                let limbo_autocommit = limbo_conn.get_auto_commit();
+                let sqlite_autocommit = sqlite_conn.is_autocommit();
+                if limbo_autocommit != sqlite_autocommit {
+                    failures.push(format!(
+                        "[{label}] autocommit: sqlite={sqlite_autocommit}, limbo={limbo_autocommit}"
+                    ));
+                }
+
+                if let Some(e) = compare_tables(
+                    label,
+                    &sqlite_conn,
+                    &limbo_conn,
+                    "SELECT id, v FROM t ORDER BY id",
+                ) {
+                    failures.push(e);
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in datatype mismatch test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
+/// A trigger body that halts with an error at runtime makes the firing
+/// statement may-abort, so the statement opens a savepoint and the error
+/// undoes the rows it wrote before, whatever its conflict clause. SQLite
+/// emits these halts with OE_Abort and calls sqlite3MayAbort() for them
+/// (window.c windowCheckValue). Each statement below writes rows 1 and 2 and
+/// then fails in the trigger that fires for row 3.
+#[turso_macros::test]
+fn test_trigger_body_runtime_error_undoes_statement(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    drop(tmp_db);
+
+    let triggers = [
+        // frame starting offset must be a non-negative integer
+        "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+         SELECT sum(x) OVER (ROWS new.n PRECEDING) FROM s; END",
+        // second argument to nth_value must be a positive integer
+        "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+         SELECT nth_value(x, new.n + 1) OVER () FROM s; END",
+        // frame starting offset must be a non-negative number
+        "CREATE TRIGGER t_au AFTER UPDATE ON t BEGIN \
+         SELECT sum(x) OVER (ORDER BY x RANGE new.n PRECEDING) FROM s; END",
+    ];
+    let mut failures: Vec<String> = Vec::new();
+
+    for trigger in triggers {
+        for clause in ["ABORT", "FAIL", "ROLLBACK", "IGNORE", "REPLACE"] {
+            let failing_sql =
+                format!("UPDATE OR {clause} t SET n = CASE WHEN id = 3 THEN -1 ELSE 1 END");
+            let label = format!("{failing_sql} with {trigger}");
+            let label = label.as_str();
+
+            let limbo_db = TempDatabase::builder()
+                .with_db_name("trigger_runtime_error.db")
+                .build();
+            let limbo_conn = limbo_db.connect_limbo();
+            let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+            for sql in [
+                "CREATE TABLE t(id INTEGER PRIMARY KEY, n INT)",
+                "CREATE TABLE s(x INT)",
+                "INSERT INTO s VALUES (1), (2)",
+                "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)",
+                trigger,
+                "BEGIN",
+                "INSERT INTO s VALUES (3)",
+            ] {
+                limbo_conn.execute(sql).unwrap();
+                sqlite_conn.execute_batch(sql).unwrap();
+            }
+
+            let limbo_result = limbo_try_exec(&limbo_conn, &failing_sql);
+            let sqlite_result = sqlite_try_exec(&sqlite_conn, &failing_sql);
+            if limbo_result.is_ok() != sqlite_result.is_ok() {
+                failures.push(format!(
+                    "[{label}] result: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                ));
+            }
+
+            let limbo_autocommit = limbo_conn.get_auto_commit();
+            let sqlite_autocommit = sqlite_conn.is_autocommit();
+            if limbo_autocommit != sqlite_autocommit {
+                failures.push(format!(
+                    "[{label}] autocommit: sqlite={sqlite_autocommit}, limbo={limbo_autocommit}"
+                ));
+            }
+
+            for verify_sql in [
+                "SELECT id, n FROM t ORDER BY id",
+                "SELECT x FROM s ORDER BY x",
+            ] {
+                if let Some(e) = compare_tables(label, &sqlite_conn, &limbo_conn, verify_sql) {
+                    failures.push(e);
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in trigger runtime error test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
+/// FAIL keeps the rows that a statement wrote before the error, but not
+/// when the statement leaves a foreign key violation. As in SQLite
+/// (sqlite3VdbeHalt), a statement that leaves an immediate violation, or an
+/// autocommit statement that leaves a deferred violation, fails with the
+/// foreign key error, and its changes roll back. Inside an explicit
+/// transaction, a deferred violation waits for COMMIT, and FAIL keeps the
+/// rows. Each of the first three statements writes a row that breaks the
+/// foreign key, and then fails on its second row: with RAISE(FAIL) in a
+/// trigger, with a NOT NULL constraint that has ON CONFLICT FAIL, and with
+/// INSERT OR FAIL. In the last statement, the trigger itself writes a row
+/// that breaks a foreign key before its RAISE(FAIL).
+#[turso_macros::test(mvcc)]
+fn test_fail_does_not_keep_foreign_key_violations(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let mvcc = tmp_db.enable_mvcc;
+    drop(tmp_db);
+
+    let mut failures: Vec<String> = Vec::new();
+
+    for deferrable in ["", " DEFERRABLE INITIALLY DEFERRED"] {
+        for failing_sql in [
+            "INSERT INTO c VALUES (1, 99, 1, 1), (2, 1, -1, 2)",
+            "INSERT INTO c VALUES (1, 99, 1, 1), (2, 1, 2, NULL)",
+            "INSERT OR FAIL INTO c VALUES (1, 99, 1, 1), (2, 1, 1, 2)",
+            "INSERT INTO c VALUES (1, 1, 1, 1), (2, 1, 0, 2)",
+        ] {
+            for explicit_transaction in [false, true] {
+                let label = format!(
+                    "{failing_sql} (REFERENCES p(id){deferrable}, \
+                     explicit transaction: {explicit_transaction})"
+                );
+                let label = label.as_str();
+
+                let limbo_db = TempDatabase::builder()
+                    .with_db_name("fail_foreign_key.db")
+                    .with_mvcc(mvcc)
+                    .build();
+                let limbo_conn = limbo_db.connect_limbo();
+                let sqlite_conn = rusqlite::Connection::open_in_memory().unwrap();
+
+                let create_child = format!(
+                    "CREATE TABLE c(id INTEGER PRIMARY KEY, pid REFERENCES p(id){deferrable}, \
+                     u UNIQUE, n NOT NULL ON CONFLICT FAIL)"
+                );
+                let create_log = format!("CREATE TABLE log(pid REFERENCES p(id){deferrable})");
+                let setup = [
+                    "PRAGMA foreign_keys = ON",
+                    "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+                    "INSERT INTO p VALUES (1)",
+                    create_child.as_str(),
+                    create_log.as_str(),
+                    "CREATE TRIGGER stop BEFORE INSERT ON c WHEN new.u < 0 BEGIN \
+                     SELECT RAISE(FAIL, 'stop'); END",
+                    "CREATE TRIGGER stop_after_log BEFORE INSERT ON c WHEN new.u = 0 BEGIN \
+                     INSERT INTO log VALUES (99); SELECT RAISE(FAIL, 'stop'); END",
+                ];
+                let transaction: &[&str] = if explicit_transaction {
+                    &["BEGIN", "INSERT INTO c VALUES (10, 1, 10, 10)"]
+                } else {
+                    &[]
+                };
+                for sql in setup.into_iter().chain(transaction.iter().copied()) {
+                    limbo_conn.execute(sql).unwrap();
+                    sqlite_conn.execute_batch(sql).unwrap();
+                }
+
+                let mut statements = vec![failing_sql];
+                if explicit_transaction {
+                    statements.push("COMMIT");
+                }
+                for sql in statements {
+                    let limbo_result = limbo_try_exec(&limbo_conn, sql);
+                    let sqlite_result = sqlite_try_exec(&sqlite_conn, sql);
+                    if limbo_result != sqlite_result {
+                        failures.push(format!(
+                            "[{label}] {sql}: sqlite={sqlite_result:?}, limbo={limbo_result:?}"
+                        ));
+                    }
+
+                    let limbo_autocommit = limbo_conn.get_auto_commit();
+                    let sqlite_autocommit = sqlite_conn.is_autocommit();
+                    if limbo_autocommit != sqlite_autocommit {
+                        failures.push(format!(
+                            "[{label}] autocommit after {sql}: sqlite={sqlite_autocommit}, \
+                             limbo={limbo_autocommit}"
+                        ));
+                    }
+
+                    for verify_sql in [
+                        "SELECT id, pid FROM c ORDER BY id",
+                        "SELECT pid FROM log ORDER BY pid",
+                    ] {
+                        if let Some(e) =
+                            compare_tables(label, &sqlite_conn, &limbo_conn, verify_sql)
+                        {
+                            failures.push(format!("{e} (after {sql})"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        panic!(
+            "{} failure(s) in FAIL foreign key test:\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // UPDATE with table-level ON CONFLICT on rowid-alias PKs
 // ---------------------------------------------------------------------------
@@ -881,6 +1201,55 @@ fn test_ipk_replace_with_index_fail(tmp_db: TempDatabase) -> anyhow::Result<()> 
     ) {
         panic!("{e}");
     }
+
+    let db_path = limbo_db.path.clone();
+    drop(limbo_conn);
+    drop(limbo_db);
+    let ic = sqlite_integrity_check(&db_path);
+    assert_eq!(ic, "ok", "[{label}] integrity_check: {ic}");
+
+    Ok(())
+}
+
+/// With an UPSERT clause that does not handle rowid conflicts, the INTEGER
+/// PRIMARY KEY ON CONFLICT REPLACE check still runs after the UNIQUE ON
+/// CONFLICT FAIL check, so FAIL fires before the old row is deleted. SQLite
+/// 3.50, which rusqlite bundles, removes the old row's index entries first,
+/// so this test does not compare with it.
+#[turso_macros::test]
+fn test_ipk_replace_with_index_fail_and_upsert(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    use rusqlite::types::Value::{Integer, Text};
+    drop(tmp_db);
+
+    let label = "ipk_replace_index_fail_upsert";
+    let limbo_db = TempDatabase::builder()
+        .with_db_name(format!("{label}.db"))
+        .build();
+    let limbo_conn = limbo_db.connect_limbo();
+    limbo_conn.prepare_execute_batch(
+        "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, \
+                        b UNIQUE ON CONFLICT FAIL, c UNIQUE); \
+         INSERT INTO t VALUES (1, 'x', 1), (2, 'y', 2);",
+    )?;
+
+    // Conflicts on the rowid (2) and on b ('x'); the upsert targets c.
+    let err = limbo_try_exec(
+        &limbo_conn,
+        "INSERT INTO t VALUES (2, 'x', 3) ON CONFLICT(c) DO NOTHING",
+    )
+    .expect_err("the FAIL constraint on b must fire");
+    assert!(
+        err.contains("UNIQUE constraint failed: t.b"),
+        "[{label}] unexpected error: {err}"
+    );
+    assert_eq!(
+        limbo_exec_rows(&limbo_conn, "SELECT * FROM t ORDER BY a"),
+        vec![
+            vec![Integer(1), Text("x".into()), Integer(1)],
+            vec![Integer(2), Text("y".into()), Integer(2)],
+        ],
+        "[{label}] the old row must stay"
+    );
 
     let db_path = limbo_db.path.clone();
     drop(limbo_conn);
@@ -3976,8 +4345,13 @@ fn test_statement_or_overrides_ddl_insert_pk_replace_uq_abort_or_abort(tmp_db: T
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR ABORT overrides PK REPLACE + UQ ABORT",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR ABORT INTO t VALUES(1, 'z', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -3988,8 +4362,13 @@ fn test_statement_or_overrides_ddl_insert_pk_replace_uq_abort_or_fail(tmp_db: Te
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR FAIL overrides PK REPLACE + UQ ABORT",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR FAIL INTO t VALUES(1, 'z', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4000,8 +4379,13 @@ fn test_statement_or_overrides_ddl_insert_pk_replace_uq_abort_or_ignore(tmp_db: 
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR IGNORE overrides PK REPLACE + UQ ABORT (pk)",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR IGNORE INTO t VALUES(1, 'z', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4012,8 +4396,13 @@ fn test_statement_or_overrides_ddl_insert_pk_replace_uq_abort_or_ignore_uq(tmp_d
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR IGNORE overrides PK REPLACE + UQ ABORT (uq)",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR IGNORE INTO t VALUES(3, 'x', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4024,8 +4413,13 @@ fn test_statement_or_overrides_ddl_insert_pk_replace_uq_abort_or_replace(tmp_db:
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR REPLACE overrides UQ ABORT",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR REPLACE INTO t VALUES(3, 'x', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4036,8 +4430,13 @@ fn test_statement_or_overrides_ddl_insert_pk_abort_uq_replace_or_abort(tmp_db: T
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR ABORT overrides UQ REPLACE",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR ABORT INTO t VALUES(3, 'x', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4048,8 +4447,13 @@ fn test_statement_or_overrides_ddl_insert_pk_abort_uq_replace_or_ignore(tmp_db: 
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR IGNORE overrides UQ REPLACE",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR IGNORE INTO t VALUES(3, 'x', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4060,8 +4464,13 @@ fn test_statement_or_overrides_ddl_insert_pk_abort_uq_replace_or_replace_pk(tmp_
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR REPLACE overrides PK ABORT",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR REPLACE INTO t VALUES(1, 'z', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4072,8 +4481,14 @@ fn test_statement_or_overrides_ddl_update_pk_replace_uq_abort_or_abort(tmp_db: T
     drop(tmp_db);
     run_fk_constraint_case(
         "UPDATE OR ABORT overrides PK REPLACE",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')", "INSERT INTO t VALUES(3, 'z', 'third')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+            "INSERT INTO t VALUES(3, 'z', 'third')",
+        ],
         "UPDATE OR ABORT t SET a = 1 WHERE a = 3",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4084,8 +4499,14 @@ fn test_statement_or_overrides_ddl_update_pk_replace_uq_abort_or_ignore(tmp_db: 
     drop(tmp_db);
     run_fk_constraint_case(
         "UPDATE OR IGNORE overrides PK REPLACE (pk)",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')", "INSERT INTO t VALUES(3, 'z', 'third')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+            "INSERT INTO t VALUES(3, 'z', 'third')",
+        ],
         "UPDATE OR IGNORE t SET a = 1 WHERE a = 3",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4096,8 +4517,14 @@ fn test_statement_or_overrides_ddl_update_pk_replace_uq_abort_or_replace_uq(tmp_
     drop(tmp_db);
     run_fk_constraint_case(
         "UPDATE OR REPLACE overrides UQ ABORT (uq)",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')", "INSERT INTO t VALUES(3, 'z', 'third')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+            "INSERT INTO t VALUES(3, 'z', 'third')",
+        ],
         "UPDATE OR REPLACE t SET b = 'x' WHERE a = 3",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4108,8 +4535,14 @@ fn test_statement_or_overrides_ddl_update_pk_abort_uq_replace_or_abort(tmp_db: T
     drop(tmp_db);
     run_fk_constraint_case(
         "UPDATE OR ABORT overrides UQ REPLACE",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')", "INSERT INTO t VALUES(3, 'z', 'third')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+            "INSERT INTO t VALUES(3, 'z', 'third')",
+        ],
         "UPDATE OR ABORT t SET b = 'x' WHERE a = 3",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4120,8 +4553,14 @@ fn test_statement_or_overrides_ddl_update_pk_abort_uq_replace_or_ignore(tmp_db: 
     drop(tmp_db);
     run_fk_constraint_case(
         "UPDATE OR IGNORE overrides UQ REPLACE",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')", "INSERT INTO t VALUES(3, 'z', 'third')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+            "INSERT INTO t VALUES(3, 'z', 'third')",
+        ],
         "UPDATE OR IGNORE t SET b = 'x' WHERE a = 3",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4132,8 +4571,14 @@ fn test_statement_or_overrides_ddl_update_pk_abort_uq_replace_or_replace_pk(tmp_
     drop(tmp_db);
     run_fk_constraint_case(
         "UPDATE OR REPLACE overrides PK ABORT",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')", "INSERT INTO t VALUES(3, 'z', 'third')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+            "INSERT INTO t VALUES(3, 'z', 'third')",
+        ],
         "UPDATE OR REPLACE t SET a = 1 WHERE a = 3",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4173,8 +4618,13 @@ fn test_statement_or_overrides_ddl_mixed_pk_replace_uq_ignore_or_abort_pk(tmp_db
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR ABORT flattens PK REPLACE + UQ IGNORE (pk)",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT IGNORE, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT IGNORE, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR ABORT INTO t VALUES(1, 'z', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4185,8 +4635,13 @@ fn test_statement_or_overrides_ddl_mixed_pk_replace_uq_ignore_or_abort_uq(tmp_db
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR ABORT flattens PK REPLACE + UQ IGNORE (uq)",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT IGNORE, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT IGNORE, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR ABORT INTO t VALUES(3, 'x', 'third')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4197,8 +4652,14 @@ fn test_statement_or_overrides_ddl_insert_or_replace_dual_conflict(tmp_db: TempD
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR REPLACE with dual PK+UQ conflict",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')", "INSERT INTO t VALUES(3, 'z', 'third')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+            "INSERT INTO t VALUES(3, 'z', 'third')",
+        ],
         "INSERT OR REPLACE INTO t VALUES(1, 'y', 'replaced')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4209,8 +4670,14 @@ fn test_statement_or_overrides_ddl_update_or_replace_dual_conflict(tmp_db: TempD
     drop(tmp_db);
     run_fk_constraint_case(
         "UPDATE OR REPLACE with dual PK+UQ conflict",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')", "INSERT INTO t VALUES(3, 'z', 'third')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT ABORT, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+            "INSERT INTO t VALUES(3, 'z', 'third')",
+        ],
         "UPDATE OR REPLACE t SET a = 1, b = 'y' WHERE a = 3",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4221,8 +4688,13 @@ fn test_statement_or_overrides_ddl_insert_or_ignore_dual_conflict(tmp_db: TempDa
     drop(tmp_db);
     run_fk_constraint_case(
         "INSERT OR IGNORE overrides DDL REPLACE — silently skips",
-        &["CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)"],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT REPLACE, c TEXT)",
+        ],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "INSERT OR IGNORE INTO t VALUES(1, 'y', 'ignored')",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4261,7 +4733,10 @@ fn test_trigger_before_update_sets_null_notnull_abort(tmp_db: TempDatabase) {
             "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT NOT NULL, c TEXT)",
             "CREATE TRIGGER tr_chk BEFORE UPDATE ON t BEGIN SELECT RAISE(ABORT, 'notnull-trigger') WHERE NEW.b IS NULL; END",
         ],
-        &["INSERT INTO t VALUES(1, 'x', 'data')", "INSERT INTO t VALUES(2, 'y', 'data2')"],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'data')",
+            "INSERT INTO t VALUES(2, 'y', 'data2')",
+        ],
         "UPDATE t SET b = NULL WHERE a = 1",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4278,7 +4753,11 @@ fn test_trigger_before_update_raise_abort_multirow(tmp_db: TempDatabase) {
             "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c TEXT)",
             "CREATE TRIGGER tr_abort BEFORE UPDATE ON t BEGIN SELECT RAISE(ABORT, 'stop') WHERE NEW.a = 3; END",
         ],
-        &["INSERT INTO t VALUES(1, 'a', '1')", "INSERT INTO t VALUES(2, 'b', '2')", "INSERT INTO t VALUES(3, 'c', '3')"],
+        &[
+            "INSERT INTO t VALUES(1, 'a', '1')",
+            "INSERT INTO t VALUES(2, 'b', '2')",
+            "INSERT INTO t VALUES(3, 'c', '3')",
+        ],
         "UPDATE t SET c = 'updated'",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4294,7 +4773,11 @@ fn test_trigger_before_delete_raise_abort_multirow(tmp_db: TempDatabase) {
             "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT)",
             "CREATE TRIGGER tr_del_abort BEFORE DELETE ON t BEGIN SELECT RAISE(ABORT, 'no-delete') WHERE OLD.a = 2; END",
         ],
-        &["INSERT INTO t VALUES(1, 'a')", "INSERT INTO t VALUES(2, 'b')", "INSERT INTO t VALUES(3, 'c')"],
+        &[
+            "INSERT INTO t VALUES(1, 'a')",
+            "INSERT INTO t VALUES(2, 'b')",
+            "INSERT INTO t VALUES(3, 'c')",
+        ],
         "DELETE FROM t",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4360,7 +4843,10 @@ fn test_trigger_before_update_with_unique_replace(tmp_db: TempDatabase) {
             "CREATE TRIGGER tr_log BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES(OLD.a, NEW.b); END",
             "CREATE TABLE log(old_a INTEGER, new_b TEXT)",
         ],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "UPDATE t SET b = 'x' WHERE a = 2",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4396,7 +4882,10 @@ fn test_trigger_before_update_or_ignore_unique(tmp_db: TempDatabase) {
             "CREATE TRIGGER tr_upd BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES(OLD.a, NEW.b); END",
             "CREATE TABLE log(old_a INTEGER, new_b TEXT)",
         ],
-        &["INSERT INTO t VALUES(1, 'x', 'first')", "INSERT INTO t VALUES(2, 'y', 'second')"],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'first')",
+            "INSERT INTO t VALUES(2, 'y', 'second')",
+        ],
         "UPDATE OR IGNORE t SET b = 'x' WHERE a = 2",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4453,7 +4942,10 @@ fn test_trigger_before_update_mixed_ddl_raise_abort(tmp_db: TempDatabase) {
             "CREATE TABLE t(a INTEGER PRIMARY KEY ON CONFLICT REPLACE, b TEXT UNIQUE ON CONFLICT ABORT, c TEXT)",
             "CREATE TRIGGER tr_mixed BEFORE UPDATE ON t BEGIN SELECT RAISE(ABORT, 'trigger-blocked') WHERE NEW.c = 'blocked'; END",
         ],
-        &["INSERT INTO t VALUES(1, 'x', 'ok')", "INSERT INTO t VALUES(2, 'y', 'ok')"],
+        &[
+            "INSERT INTO t VALUES(1, 'x', 'ok')",
+            "INSERT INTO t VALUES(2, 'y', 'ok')",
+        ],
         "UPDATE t SET c = 'blocked' WHERE a = 1",
         "SELECT * FROM t ORDER BY a",
     );
@@ -4470,7 +4962,12 @@ fn test_trigger_before_delete_with_fk(tmp_db: TempDatabase) {
             "CREATE TABLE child(id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))",
             "CREATE TRIGGER tr_del_parent BEFORE DELETE ON parent BEGIN SELECT RAISE(ABORT, 'trigger-says-no') WHERE OLD.id = 1; END",
         ],
-        &["INSERT INTO parent VALUES(1, 'p1')", "INSERT INTO parent VALUES(2, 'p2')", "INSERT INTO child VALUES(1, 1)", "INSERT INTO child VALUES(2, 2)"],
+        &[
+            "INSERT INTO parent VALUES(1, 'p1')",
+            "INSERT INTO parent VALUES(2, 'p2')",
+            "INSERT INTO child VALUES(1, 1)",
+            "INSERT INTO child VALUES(2, 2)",
+        ],
         "DELETE FROM parent WHERE id = 1",
         "SELECT * FROM parent ORDER BY id",
     );
@@ -4998,4 +5495,141 @@ fn test_upsert_do_update_failure_aborts_statement(tmp_db: TempDatabase) -> anyho
     }
 
     Ok(())
+}
+
+/// OR ROLLBACK inside an explicit transaction that changed the temp schema
+/// must restore the in-memory temp schema, as an explicit ROLLBACK does, so
+/// that it matches the schema cookie of the rolled-back temp database file.
+#[test]
+fn test_or_rollback_restores_temp_schema() {
+    let cases: &[(&str, &[&str], &str)] = &[
+        (
+            "update_or_rollback_after_create_temp_table",
+            &["CREATE TEMP TABLE tt(c)"],
+            "UPDATE OR ROLLBACK t SET b = 'd'",
+        ),
+        (
+            "insert_or_rollback_after_create_temp_table",
+            &["CREATE TEMP TABLE tt(c)"],
+            "INSERT OR ROLLBACK INTO t VALUES (3, 'x')",
+        ),
+        (
+            "update_or_rollback_after_drop_temp_index",
+            &["DROP INDEX temp.ti"],
+            "UPDATE OR ROLLBACK t SET b = 'd'",
+        ),
+    ];
+
+    for (label, ddl_in_txn, conflicting_stmt) in cases {
+        let db = TempDatabase::new_empty();
+        let conn = db.connect_limbo();
+        conn.execute("CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT UNIQUE)")
+            .unwrap();
+        conn.execute("INSERT INTO t VALUES (1, 'x'), (2, 'y')")
+            .unwrap();
+        conn.execute("CREATE TEMP TABLE keep(k)").unwrap();
+        conn.execute("CREATE INDEX temp.ti ON keep(k)").unwrap();
+
+        conn.execute("BEGIN").unwrap();
+        for ddl in *ddl_in_txn {
+            conn.execute(ddl).unwrap();
+        }
+        let err = conn
+            .execute(conflicting_stmt)
+            .expect_err("conflicting statement must fail");
+        assert!(
+            err.to_string().contains("UNIQUE constraint failed"),
+            "[{label}] unexpected error: {err}"
+        );
+        assert!(
+            conn.get_auto_commit(),
+            "[{label}] OR ROLLBACK must end the transaction"
+        );
+
+        let temp_schema = limbo_exec_rows(
+            &conn,
+            "SELECT type, name FROM temp.sqlite_master ORDER BY name",
+        );
+        assert_eq!(
+            temp_schema,
+            vec![
+                vec![
+                    rusqlite::types::Value::Text("table".into()),
+                    rusqlite::types::Value::Text("keep".into()),
+                ],
+                vec![
+                    rusqlite::types::Value::Text("index".into()),
+                    rusqlite::types::Value::Text("ti".into()),
+                ],
+            ],
+            "[{label}] temp schema after OR ROLLBACK"
+        );
+        // A second read checks that the restored schema is kept.
+        let rows = limbo_exec_rows(&conn, "SELECT count(*) FROM temp.keep");
+        assert_eq!(
+            rows,
+            vec![vec![rusqlite::types::Value::Integer(0)]],
+            "[{label}] read of temp table after OR ROLLBACK"
+        );
+        let rows = limbo_exec_rows(&conn, "SELECT a, b FROM t ORDER BY a");
+        assert_eq!(rows.len(), 2, "[{label}] main table after OR ROLLBACK");
+    }
+}
+
+/// A table keeps its indexes in the order of SQLite after the database is
+/// opened again, so a conflict error names the same index as SQLite. SQLite
+/// makes the automatic indexes of a table when it reads the table row, before
+/// the CREATE INDEX rows.
+#[turso_macros::test(mvcc)]
+fn conflict_names_the_index_of_sqlite_after_reopen(tmp_db: TempDatabase) {
+    let cases: &[&[&str]] = &[
+        &[
+            "CREATE TABLE t(a UNIQUE, b UNIQUE, c)",
+            "CREATE UNIQUE INDEX ic ON t(c)",
+            "CREATE UNIQUE INDEX iab ON t(a, b)",
+        ],
+        // REPLACE indexes stay after the other indexes.
+        &[
+            "CREATE TABLE t(a UNIQUE ON CONFLICT REPLACE, b UNIQUE, c)",
+            "CREATE UNIQUE INDEX ic ON t(c)",
+        ],
+        &[
+            "CREATE TABLE t(a PRIMARY KEY, b UNIQUE ON CONFLICT REPLACE, c UNIQUE)",
+            "CREATE UNIQUE INDEX ic ON t(c)",
+            "CREATE UNIQUE INDEX iab ON t(a, b)",
+        ],
+    ];
+    let insert = "INSERT INTO t VALUES(1, 1, 1)";
+    for setup in cases {
+        let sqlite = rusqlite::Connection::open_in_memory().unwrap();
+        for sql in *setup {
+            sqlite.execute_batch(sql).unwrap();
+        }
+        sqlite.execute_batch(insert).unwrap();
+        let expected = sqlite_try_exec(&sqlite, insert);
+
+        let path = {
+            let db = TempDatabase::builder()
+                .with_mvcc(tmp_db.enable_mvcc)
+                .build();
+            let conn = db.connect_limbo();
+            for sql in *setup {
+                conn.execute(sql).unwrap();
+            }
+            conn.execute(insert).unwrap();
+            assert_eq!(limbo_try_exec(&conn, insert), expected, "{setup:?}");
+            conn.close().unwrap();
+            db.path.clone()
+        };
+        let reopened = TempDatabase::builder()
+            .with_db_path(&path)
+            .with_mvcc(tmp_db.enable_mvcc)
+            .build();
+        let conn = reopened.connect_limbo();
+        assert_eq!(
+            limbo_try_exec(&conn, insert),
+            expected,
+            "after reopen: {setup:?}"
+        );
+    }
 }

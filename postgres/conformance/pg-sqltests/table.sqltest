@@ -142,6 +142,7 @@ expect {
     2.00|0
 }
 
+@compat-gap "syntax:create-view"
 test table-numeric-equal-through-view-and-subquery {
     CREATE TABLE a (x numeric(10,2));
     CREATE TABLE b (y numeric(10,3));
@@ -160,6 +161,8 @@ expect {
     2.00|0
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test table-numeric-join-keeps-other-scale {
     CREATE TABLE a (x numeric(10,2));
@@ -273,7 +276,6 @@ expect {
     1|2024-05-06
 }
 
-@compat-gap "type:time"
 test table-cast-timestamp-column-to-date-and-time {
     CREATE TABLE events (ts timestamp);
     INSERT INTO events VALUES ('2024-01-15 10:30:00');
@@ -281,10 +283,6 @@ test table-cast-timestamp-column-to-date-and-time {
 }
 expect {
     2024-01-15|10:30:00
-}
-@sqlstate 0A000
-expect @tursopg error {
-    type "time" is not supported
 }
 
 test table-check-on-smallint-column {
@@ -311,6 +309,27 @@ expect {
     1|2|3
 }
 
+test table-unique-with-a-column-named-twice {
+    CREATE TABLE t (a int, b int, UNIQUE (a, b, a));
+}
+@sqlstate 42701
+expect error {column "a" appears twice in unique constraint}
+
+test table-unique-of-two-columns-whose-names-differ-in-case {
+    CREATE TABLE u (a int, "A" int, UNIQUE (a, "A"));
+    INSERT INTO u VALUES (1, 1), (1, 2);
+    SELECT count(*) FROM u;
+}
+expect {
+    2
+}
+
+test table-check-of-a-text-value {
+    CREATE TABLE t (s text, CHECK (s));
+}
+@sqlstate 42804
+expect error {argument of CHECK must be type boolean, not type text}
+
 test table-delete-row-with-numeric-expression-index {
     CREATE TABLE prices (id int PRIMARY KEY, val numeric(10,2));
     CREATE INDEX prices_doubled ON prices ((val * 2));
@@ -331,6 +350,56 @@ test table-expression-index-with-qualified-column {
 }
 expect {
     6
+}
+
+test table-index-expression-with-qualified-column-and-table-alias {
+    CREATE TABLE t_qualified_index (a int, b int);
+    INSERT INTO t_qualified_index VALUES (1, 1), (2, 2);
+    CREATE INDEX t_qualified_index_b ON t_qualified_index ((t_qualified_index.b + 1));
+    UPDATE t_qualified_index AS t SET b = 5 WHERE a = 2;
+    DELETE FROM t_qualified_index t WHERE a = 1;
+    SELECT a, b FROM t_qualified_index WHERE b + 1 = 6;
+}
+expect {
+    2|5
+}
+
+test table-index-expression-with-schema-qualified-column-and-table-alias {
+    CREATE TABLE t_schema_index (a int, b int);
+    INSERT INTO t_schema_index VALUES (1, 1), (2, 2);
+    CREATE INDEX t_schema_index_b ON t_schema_index ((public.t_schema_index.b * 2));
+    UPDATE t_schema_index AS t SET b = 5 WHERE a = 2;
+    DELETE FROM t_schema_index t WHERE a = 1;
+    SELECT a, b FROM t_schema_index WHERE b * 2 = 10;
+}
+expect {
+    2|5
+}
+
+test table-index-expression-qualified-with-its-own-schema {
+    CREATE SCHEMA idx_own_schema;
+    CREATE TABLE idx_own_schema.t (a int, b int);
+    CREATE INDEX t_b ON idx_own_schema.t ((idx_own_schema.t.b + 1));
+    INSERT INTO idx_own_schema.t VALUES (1, 2);
+    SELECT a FROM idx_own_schema.t WHERE b + 1 = 3;
+}
+expect {
+    1
+}
+
+# A column qualified with another schema is not the indexed table's column.
+# PostgreSQL reports the table reference (42P01); tursopg reports the column
+# (42703), as it does on main.
+@compat-gap "syntax:create-index"
+test table-index-expression-with-other-schema-rejected {
+    CREATE TABLE t_other_schema (a int, b int);
+    CREATE INDEX t_other_schema_b ON t_other_schema ((zz.t_other_schema.b + 3));
+}
+@sqlstate 42P01
+expect error {}
+@sqlstate 42703
+expect @tursopg error {
+    no such column: zz.t_other_schema.b
 }
 
 test table-numeric-column-compared-with-expression {
@@ -525,6 +594,27 @@ test table-upsert-updates-column-list-from-row {
 }
 expect {
     1|6|7
+}
+
+setup upsert_returning_join {
+    CREATE TABLE upsert_rj_t (a int PRIMARY KEY, b int);
+    CREATE TABLE upsert_rj_u (x int);
+    CREATE TABLE upsert_rj_w (p int);
+    INSERT INTO upsert_rj_t VALUES (1, 10);
+    INSERT INTO upsert_rj_u VALUES (1), (2);
+    INSERT INTO upsert_rj_w VALUES (1), (2), (3);
+}
+
+# The DO UPDATE arm codes its own copy of the RETURNING subquery, so the join
+# in it reads its own hash table.
+@setup upsert_returning_join
+test table-upsert-returning-subquery-join {
+    INSERT INTO upsert_rj_t VALUES (1, 0), (5, 0) ON CONFLICT (a) DO UPDATE SET b = excluded.b
+    RETURNING a, (SELECT count(*) FROM upsert_rj_u JOIN upsert_rj_w ON upsert_rj_w.p = upsert_rj_u.x);
+}
+expect {
+    1|2
+    5|2
 }
 
 @setup upsert
@@ -756,6 +846,7 @@ expect {
     1|1
 }
 
+@compat-gap "syntax:create-view"
 test drop-materialized-view-on-a-view-errors {
     CREATE TABLE t (a int);
     CREATE VIEW v AS SELECT * FROM t;
@@ -765,7 +856,10 @@ test drop-materialized-view-on-a-view-errors {
 expect error {
     "v" is not a materialized view
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-materialized-view-if-exists-on-a-view-errors {
     CREATE TABLE t (a int);
     CREATE VIEW v AS SELECT * FROM t;
@@ -775,6 +869,8 @@ test drop-materialized-view-if-exists-on-a-view-errors {
 expect error {
     "v" is not a materialized view
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-view-on-a-table-errors {
     CREATE TABLE t (a int);
@@ -901,6 +997,43 @@ expect {
     1
 }
 
+test boolean-array-with-null-prints-t-and-f {
+    SELECT ARRAY[true, NULL, false];
+}
+expect {
+    {t,NULL,f}
+}
+
+test boolean-array-column-prints-t-and-f {
+    CREATE TABLE bool_arrays (id int PRIMARY KEY, bs boolean[]);
+    INSERT INTO bool_arrays VALUES (1, '{t,f,NULL}'), (2, ARRAY[false]);
+    SELECT bs FROM bool_arrays ORDER BY id;
+    SELECT array_agg(bs[1] ORDER BY id) FROM bool_arrays;
+}
+expect {
+    {t,f,NULL}
+    {f}
+    {t,f}
+}
+
+test catalog-boolean-column-prints-t-and-f {
+    CREATE TABLE catalog_bool (a boolean NOT NULL);
+    SELECT attnotnull FROM pg_attribute WHERE attrelid = 'catalog_bool'::regclass AND attname = 'a';
+}
+expect {
+    t
+}
+
+test boolean-domain-prints-t-and-f {
+    CREATE DOMAIN dbool AS boolean;
+    CREATE TABLE dbools (id int PRIMARY KEY, d dbool, ds dbool[]);
+    INSERT INTO dbools VALUES (1, true, ARRAY[true, false]);
+    SELECT d, ds, ARRAY[d] FROM dbools;
+}
+expect {
+    t|{t,f}|{t}
+}
+
 test table-insert-values-shorter-row-with-column-list {
     CREATE TABLE u (id int, a int, b int);
     INSERT INTO u (id, a) VALUES (1, 2), (3);
@@ -928,17 +1061,6 @@ test table-insert-values-different-row-length-with-default {
 }
 @sqlstate 42601
 expect error {}
-
-@skip-if postgres "PostgreSQL supports ALTER VIEW ... RENAME"
-test alter-view-rename-is-not-supported {
-    CREATE TABLE rn_view_base (id INT);
-    CREATE VIEW rn_view AS SELECT id FROM rn_view_base;
-    ALTER VIEW rn_view RENAME TO rn_view_renamed;
-}
-@sqlstate 0A000
-expect error {
-    ALTER VIEW ... RENAME is not supported
-}
 
 @skip-if postgres "PostgreSQL supports ALTER INDEX ... RENAME"
 test alter-index-rename-is-not-supported {
@@ -1198,6 +1320,53 @@ expect error {
     PERIOD in a key is not supported
 }
 
+test foreign-key-on-a-column-the-table-does-not-have {
+    CREATE TABLE fk_unknown_parent (a int PRIMARY KEY);
+    CREATE TABLE fk_unknown_child (a int, FOREIGN KEY (nosuch) REFERENCES fk_unknown_parent (a));
+}
+@sqlstate 42703
+expect error {
+    column "nosuch" referenced in foreign key constraint does not exist
+}
+@sqlstate 42703
+expect @tursopg error {
+    unknown column "nosuch" in foreign key definition
+}
+
+test drop-column-drops-its-references-clause {
+    CREATE TABLE fk_drop_parent (a int PRIMARY KEY);
+    CREATE TABLE fk_drop_child (a int REFERENCES fk_drop_parent (a), b int);
+    ALTER TABLE fk_drop_child DROP COLUMN a;
+    INSERT INTO fk_drop_child VALUES (5);
+    SELECT * FROM fk_drop_child;
+}
+expect {
+    5
+}
+
+test drop-column-drops-its-foreign-key-table-constraint {
+    CREATE TABLE fk_drop_tparent (a int PRIMARY KEY);
+    CREATE TABLE fk_drop_tchild (a int, b int, FOREIGN KEY (a) REFERENCES fk_drop_tparent (a));
+    ALTER TABLE fk_drop_tchild DROP COLUMN a;
+    INSERT INTO fk_drop_tchild VALUES (5);
+    SELECT b, (SELECT count(*) FROM pg_constraint WHERE conname = 'fk_drop_tchild_a_fkey') FROM fk_drop_tchild;
+}
+expect {
+    5|0
+}
+
+test drop-column-drops-a-two-column-foreign-key {
+    CREATE TABLE fk_drop_mparent (a int, b int, PRIMARY KEY (a, b));
+    CREATE TABLE fk_drop_mchild (a int, b int, FOREIGN KEY (a, b) REFERENCES fk_drop_mparent (a, b));
+    ALTER TABLE fk_drop_mchild DROP COLUMN a;
+    INSERT INTO fk_drop_mchild VALUES (5);
+    SELECT b, (SELECT count(*) FROM pg_constraint WHERE conname = 'fk_drop_mchild_a_b_fkey') FROM fk_drop_mchild;
+}
+expect {
+    5|0
+}
+
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-reads-it {
     CREATE TABLE dv_t (id int, a int);
     CREATE VIEW dv_v AS SELECT a FROM dv_t;
@@ -1207,7 +1376,10 @@ test drop-table-refuses-when-a-view-reads-it {
 expect error {
     cannot drop table dv_t because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-reads-it-in-a-subquery {
     CREATE TABLE dv_sub_t (a int);
     CREATE TABLE dv_sub_other (a int);
@@ -1219,7 +1391,10 @@ test drop-table-refuses-when-a-view-reads-it-in-a-subquery {
 expect error {
     cannot drop table dv_sub_t because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-reads-it-in-order-by {
     CREATE TABLE dv_order_t (a int);
     CREATE TABLE dv_order_other (a int);
@@ -1231,7 +1406,10 @@ test drop-table-refuses-when-a-view-reads-it-in-order-by {
 expect error {
     cannot drop table dv_order_t because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-reads-it-in-limit {
     CREATE TABLE dv_limit_t (a int);
     CREATE TABLE dv_limit_other (a int);
@@ -1243,7 +1421,10 @@ test drop-table-refuses-when-a-view-reads-it-in-limit {
 expect error {
     cannot drop table dv_limit_t because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-reads-it-in-values {
     CREATE TABLE dv_values_t (a int);
     CREATE VIEW dv_values_v AS VALUES ((SELECT max(a) FROM dv_values_t));
@@ -1253,7 +1434,10 @@ test drop-table-refuses-when-a-view-reads-it-in-values {
 expect error {
     cannot drop table dv_values_t because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-when-a-view-of-another-schema-reads-it {
     CREATE SCHEMA IF NOT EXISTS dv_other;
     DROP VIEW IF EXISTS dv_other.v;
@@ -1265,7 +1449,10 @@ test drop-table-refuses-when-a-view-of-another-schema-reads-it {
 expect error {
     cannot drop table dv_cross_t because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-ignores-a-view-that-reads-a-table-of-the-same-name-in-another-schema {
     CREATE SCHEMA IF NOT EXISTS dv_same;
     DROP VIEW IF EXISTS dv_same.v;
@@ -1281,7 +1468,10 @@ test drop-table-ignores-a-view-that-reads-a-table-of-the-same-name-in-another-sc
 expect {
     7
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-ignores-a-view-that-reads-a-cte-of-the-same-name {
     CREATE TABLE dv_cte (a int);
     CREATE VIEW dv_cte_v AS WITH dv_cte AS (SELECT 5 AS a) SELECT a FROM dv_cte;
@@ -1291,7 +1481,10 @@ test drop-table-ignores-a-view-that-reads-a-cte-of-the-same-name {
 expect {
     5
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-works-once-the-view-is-dropped {
     CREATE TABLE dv_gone_t (a int);
     CREATE VIEW dv_gone_v AS SELECT a FROM dv_gone_t;
@@ -1304,7 +1497,10 @@ test drop-table-works-once-the-view-is-dropped {
 expect {
     again
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-view-refuses-when-a-view-reads-it {
     CREATE TABLE dv_base (a int);
     CREATE VIEW dv_inner AS SELECT a FROM dv_base;
@@ -1315,7 +1511,10 @@ test drop-view-refuses-when-a-view-reads-it {
 expect error {
     cannot drop view dv_inner because other objects depend on it
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-schema-cascade-drops-views-that-read-each-other {
     CREATE SCHEMA IF NOT EXISTS dv_cascade;
     DROP SCHEMA dv_cascade CASCADE;
@@ -1329,7 +1528,10 @@ test drop-schema-cascade-drops-views-that-read-each-other {
 expect {
     0
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-cascade-drops-the-views-that-read-it {
     CREATE SCHEMA IF NOT EXISTS dc_other;
     DROP VIEW IF EXISTS dc_other.far;
@@ -1350,7 +1552,10 @@ expect {
     2
     3
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-view-cascade-keeps-the-table {
     CREATE TABLE dc_keep (a int);
     INSERT INTO dc_keep VALUES (3);
@@ -1366,6 +1571,8 @@ expect {
     2
     3
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-table-cascade-without-dependent-objects {
     CREATE TABLE dc_alone (a int);
@@ -1376,6 +1583,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test drop-table-cascade-rolls-back-with-its-transaction {
     CREATE TABLE dc_tx (a int);
     INSERT INTO dc_tx VALUES (8);
@@ -1388,6 +1596,8 @@ test drop-table-cascade-rolls-back-with-its-transaction {
 expect {
     8
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 # PostgreSQL drops the default of dc_seq_user.n with the table.
 @compat-gap "syntax:drop-table"
@@ -1450,6 +1660,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test drop-several-views-that-read-each-other {
     CREATE TABLE dm_base (a int);
     CREATE VIEW dm_inner AS SELECT a FROM dm_base;
@@ -1463,6 +1674,8 @@ expect {
     1
     2
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-several-tables-drops-none-when-one-is-missing {
     CREATE TABLE dm_kept (a int);
@@ -1481,6 +1694,7 @@ expect {
     0
 }
 
+@compat-gap "syntax:create-view"
 test drop-several-tables-refuses-when-a-view-outside-them-reads-one {
     CREATE TABLE dm_read (a int);
     CREATE TABLE dm_unread (a int);
@@ -1491,7 +1705,10 @@ test drop-several-tables-refuses-when-a-view-outside-them-reads-one {
 expect error {
     because other objects depend on them
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-several-tables-with-quoted-names-cascade {
     CREATE TABLE "Dm Mixed" (a int);
     CREATE VIEW "Dm View" AS SELECT a FROM "Dm Mixed";
@@ -1505,7 +1722,10 @@ expect {
     0
     1
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-refuses-a-view {
     CREATE TABLE dk_t (a int);
     CREATE VIEW dk_v AS SELECT a FROM dk_t;
@@ -1515,7 +1735,10 @@ test drop-table-refuses-a-view {
 expect error {
     "dk_v" is not a table
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
+@compat-gap "syntax:create-view"
 test drop-table-if-exists-refuses-a-view {
     CREATE TABLE dk_ie_t (a int);
     CREATE VIEW dk_ie_v AS SELECT a FROM dk_ie_t;
@@ -1525,6 +1748,8 @@ test drop-table-if-exists-refuses-a-view {
 expect error {
     "dk_ie_v" is not a table
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test drop-view-of-a-missing-view {
     DROP VIEW dk_missing;

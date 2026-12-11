@@ -49,6 +49,8 @@ pub enum Origin {
     RightJoin,
     FullJoin,
     CrossJoin,
+    CommaJoin,
+    CountStar,
     NaturalJoin,
     ParenthesizedJoin,
     CompoundUnion,

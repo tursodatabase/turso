@@ -169,6 +169,72 @@ expect error {
     ORDER BY may not be used with non-aggregate abs()
 }
 
+test order-by-in-a-call-of-a-function-that-does-not-exist {
+    SELECT nosuch(1 ORDER BY 1);
+}
+expect error {
+    no such function: nosuch
+}
+
+test order-by-in-a-call-of-a-function-that-does-not-exist-in-exists {
+    SELECT EXISTS (SELECT nosuch(1 ORDER BY 1));
+}
+expect error {
+    no such function: nosuch
+}
+
+test order-by-and-over-in-a-call-of-a-function-that-does-not-exist {
+    SELECT nosuch(1 ORDER BY 1) OVER ();
+}
+expect error {
+    ORDER BY may not be used with non-aggregate nosuch()
+}
+
+# SQLite refuses ORDER BY together with OVER when it parses the call. In the
+# other calls of a function that is not an aggregate it reports OVER first,
+# then FILTER, then ORDER BY.
+test over-on-a-non-aggregate-names-the-function-with-parentheses {
+    SELECT abs(1) OVER ();
+}
+expect error {
+    abs\(\) may not be used as a window function
+}
+
+test filter-and-over-on-a-non-aggregate-reports-over {
+    SELECT abs(1) FILTER (WHERE 1) OVER ();
+}
+expect error {
+    abs\(\) may not be used as a window function
+}
+
+test order-by-and-filter-on-a-non-aggregate-reports-filter {
+    SELECT abs(1 ORDER BY 1) FILTER (WHERE 1);
+}
+expect error {
+    FILTER may not be used with non-aggregate abs\(\)
+}
+
+test order-by-filter-and-over-on-a-non-aggregate-reports-order-by {
+    SELECT abs(1 ORDER BY 1) FILTER (WHERE 1) OVER ();
+}
+expect error {
+    ORDER BY may not be used with non-aggregate abs\(\)
+}
+
+test over-on-a-non-aggregate-before-a-wrong-argument-count {
+    SELECT abs(1, 2) OVER ();
+}
+expect error {
+    abs\(\) may not be used as a window function
+}
+
+test order-by-and-over-on-a-non-aggregate-before-a-wrong-argument-count {
+    SELECT abs(1, 2 ORDER BY 1) OVER ();
+}
+expect error {
+    ORDER BY may not be used with non-aggregate abs\(\)
+}
+
 test ordered-window-error-names-function {
     SELECT group_concat(1 ORDER BY 1) OVER ();
 }

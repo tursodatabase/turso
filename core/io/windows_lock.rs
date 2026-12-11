@@ -310,7 +310,7 @@ pub(crate) fn acquire_process_file_lock(path: &str) -> Result<ProcessFileLockGua
 }
 
 #[derive(Default)]
-pub(crate) struct SharedWalLockState {
+struct SharedWalLockState {
     held: HashMap<u64, HeldSharedWalLock>,
     entry: Option<SharedWalRegistryEntry>,
 }
@@ -419,53 +419,6 @@ fn release_shared_wal_entry(entry: SharedWalRegistryEntry) {
     }
 }
 
-fn lock_shared_wal_byte(
-    path: &Path,
-    state: &Mutex<SharedWalLockState>,
-    offset: u64,
-    exclusive: bool,
-    fail_immediately: bool,
-) -> Result<bool> {
-    let mut local = state.lock();
-    let entry = acquire_shared_wal_entry(path, &mut local)?;
-    let mut entry_state = entry.entry.lock();
-    if entry_state.poisoned {
-        return Err(LimboError::LockingError(
-            "shared WAL lock state is unavailable after a failed lifetime lock restoration".into(),
-        ));
-    }
-
-    match entry_state.locks.get_mut(&offset) {
-        Some(SharedWalGlobalLock::Shared { holders }) if !exclusive => {
-            *holders += 1;
-            local.held.entry(offset).or_default().shared += 1;
-            Ok(true)
-        }
-        Some(_) => Ok(false),
-        None => match lock_range(entry_state.handle, offset, exclusive, fail_immediately) {
-            Err(err) => Err(err),
-            Ok(true) => {
-                entry_state.locks.insert(
-                    offset,
-                    if exclusive {
-                        SharedWalGlobalLock::Exclusive
-                    } else {
-                        SharedWalGlobalLock::Shared { holders: 1 }
-                    },
-                );
-                let local_lock = local.held.entry(offset).or_default();
-                if exclusive {
-                    local_lock.exclusive += 1;
-                } else {
-                    local_lock.shared += 1;
-                }
-                Ok(true)
-            }
-            Ok(false) => Ok(false),
-        },
-    }
-}
-
 fn release_shared_wal_lock(
     entry: &SharedWalRegistryEntry,
     offset: u64,
@@ -508,201 +461,231 @@ fn release_shared_wal_lock(
     Ok(())
 }
 
-pub(crate) fn shared_wal_lock_byte(
-    path: &Path,
-    state: &Mutex<SharedWalLockState>,
-    offset: u64,
-    exclusive: bool,
-) -> Result<()> {
-    if lock_shared_wal_byte(path, state, offset, exclusive, false)? {
-        Ok(())
-    } else {
-        Err(LimboError::LockingError(
-            "Failed locking shared WAL coordination file. File is locked by another process".into(),
-        ))
+/// The shared WAL byte locks of one open file. The path identifies the file in
+/// the lock registry of the process. Because one struct holds the path and the
+/// locks, the locks of a file always go to the registry entry of that file.
+pub(crate) struct SharedWalLocks {
+    path: PathBuf,
+    state: Mutex<SharedWalLockState>,
+}
+
+impl SharedWalLocks {
+    /// `path` must be stable: see `stable_lock_path`.
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            state: Mutex::new(SharedWalLockState::default()),
+        }
     }
-}
 
-pub(crate) fn shared_wal_try_lock_byte(
-    path: &Path,
-    state: &Mutex<SharedWalLockState>,
-    offset: u64,
-    exclusive: bool,
-) -> Result<bool> {
-    lock_shared_wal_byte(path, state, offset, exclusive, true)
-}
-
-pub(crate) fn shared_wal_unlock_byte(
-    path: &Path,
-    state: &Mutex<SharedWalLockState>,
-    offset: u64,
-) -> Result<()> {
-    let mut local = state.lock();
-    let (shared, exclusive) = {
-        let held = local.held.get(&offset).ok_or_else(|| {
-            LimboError::LockingError("shared WAL lock released without an acquisition".into())
-        })?;
-        if held.exclusive != 0 {
-            (0, 1)
-        } else if held.shared != 0 {
-            (1, 0)
+    pub(crate) fn lock_byte(&self, offset: u64, exclusive: bool) -> Result<()> {
+        if self.lock(offset, exclusive, false)? {
+            Ok(())
         } else {
-            unreachable!("empty shared WAL lock state was retained");
+            Err(LimboError::LockingError(
+                "Failed locking shared WAL coordination file. File is locked by another process".into(),
+            ))
         }
-    };
-
-    let entry = local.entry.as_ref().ok_or_else(|| {
-        LimboError::LockingError("shared WAL lock released without a registry entry".into())
-    })?;
-    if entry.key != path {
-        return Err(LimboError::InternalError(
-            "shared WAL lock state was used with a different coordination path".into(),
-        ));
-    }
-    release_shared_wal_lock(entry, offset, shared, exclusive)?;
-
-    let held = local
-        .held
-        .get_mut(&offset)
-        .expect("shared WAL local lock disappeared while releasing");
-    if exclusive != 0 {
-        held.exclusive -= 1;
-    } else {
-        held.shared -= 1;
-    }
-    if held.shared == 0 && held.exclusive == 0 {
-        local.held.remove(&offset);
-    }
-    Ok(())
-}
-
-/// Probe whether no other process holds `offset` without changing this
-/// process's aggregate shared-lock state.
-pub(crate) fn shared_wal_probe_exclusive_byte(
-    path: &Path,
-    state: &Mutex<SharedWalLockState>,
-    offset: u64,
-) -> Result<bool> {
-    let mut local = state.lock();
-    let entry = acquire_shared_wal_entry(path, &mut local)?;
-    let mut entry_state = entry.entry.lock();
-    if entry_state.poisoned {
-        return Err(LimboError::LockingError(
-            "shared WAL lock state is unavailable after a failed lifetime lock restoration".into(),
-        ));
     }
 
-    let had_shared_lock = matches!(
-        entry_state.locks.get(&offset),
-        Some(SharedWalGlobalLock::Shared { .. })
-    );
-    if matches!(
-        entry_state.locks.get(&offset),
-        Some(SharedWalGlobalLock::Exclusive)
-    ) {
-        return Ok(false);
+    pub(crate) fn try_lock_byte(&self, offset: u64, exclusive: bool) -> Result<bool> {
+        self.lock(offset, exclusive, true)
     }
 
-    // Use a disposable handle for the exclusive probe. If releasing that
-    // exclusive lock fails, closing the handle still guarantees it cannot
-    // survive past the probe and block restoration of the shared lock.
-    let probe_handle = open_lock_handle(&entry.key)?;
-    if had_shared_lock {
-        if let Err(err) = unlock_range(entry_state.handle, offset) {
-            if unsafe { CloseHandle(probe_handle) } == FALSE {
-                tracing::error!(
-                    path = %entry.key.display(),
-                    error = %std::io::Error::last_os_error(),
-                    "failed closing shared WAL exclusive probe handle"
-                );
+    fn lock(&self, offset: u64, exclusive: bool, fail_immediately: bool) -> Result<bool> {
+        let mut local = self.state.lock();
+        let entry = acquire_shared_wal_entry(&self.path, &mut local)?;
+        let mut entry_state = entry.entry.lock();
+        if entry_state.poisoned {
+            return Err(LimboError::LockingError(
+                "shared WAL lock state is unavailable after a failed lifetime lock restoration".into(),
+            ));
+        }
+
+        match entry_state.locks.get_mut(&offset) {
+            Some(SharedWalGlobalLock::Shared { holders }) if !exclusive => {
+                *holders += 1;
+                local.held.entry(offset).or_default().shared += 1;
+                Ok(true)
             }
-            return Err(err);
+            Some(_) => Ok(false),
+            None => match lock_range(entry_state.handle, offset, exclusive, fail_immediately) {
+                Err(err) => Err(err),
+                Ok(true) => {
+                    entry_state.locks.insert(
+                        offset,
+                        if exclusive {
+                            SharedWalGlobalLock::Exclusive
+                        } else {
+                            SharedWalGlobalLock::Shared { holders: 1 }
+                        },
+                    );
+                    let local_lock = local.held.entry(offset).or_default();
+                    if exclusive {
+                        local_lock.exclusive += 1;
+                    } else {
+                        local_lock.shared += 1;
+                    }
+                    Ok(true)
+                }
+                Ok(false) => Ok(false),
+            },
         }
     }
 
-    let probe = match lock_range(probe_handle, offset, true, true) {
-        Ok(true) => {
-            let result = unlock_range(probe_handle, offset).map(|()| true);
-            if unsafe { CloseHandle(probe_handle) } == FALSE {
-                tracing::error!(
-                    path = %entry.key.display(),
-                    error = %std::io::Error::last_os_error(),
-                    "failed closing shared WAL exclusive probe handle"
-                );
+    pub(crate) fn unlock_byte(&self, offset: u64) -> Result<()> {
+        let mut local = self.state.lock();
+        let (shared, exclusive) = {
+            let held = local.held.get(&offset).ok_or_else(|| {
+                LimboError::LockingError("shared WAL lock released without an acquisition".into())
+            })?;
+            if held.exclusive != 0 {
+                (0, 1)
+            } else if held.shared != 0 {
+                (1, 0)
+            } else {
+                unreachable!("empty shared WAL lock state was retained");
             }
-            result
-        }
-        Ok(false) => {
-            if unsafe { CloseHandle(probe_handle) } == FALSE {
-                tracing::error!(
-                    path = %entry.key.display(),
-                    error = %std::io::Error::last_os_error(),
-                    "failed closing shared WAL exclusive probe handle"
-                );
-            }
-            Ok(false)
-        }
-        Err(err) => {
-            if unsafe { CloseHandle(probe_handle) } == FALSE {
-                tracing::error!(
-                    path = %entry.key.display(),
-                    error = %std::io::Error::last_os_error(),
-                    "failed closing shared WAL exclusive probe handle"
-                );
-            }
-            Err(err)
-        }
-    };
+        };
 
-    if had_shared_lock {
-        match lock_range(entry_state.handle, offset, false, false) {
-            Ok(true) => {}
+        let entry = local.entry.as_ref().ok_or_else(|| {
+            LimboError::LockingError("shared WAL lock released without a registry entry".into())
+        })?;
+        release_shared_wal_lock(entry, offset, shared, exclusive)?;
+
+        let held = local
+            .held
+            .get_mut(&offset)
+            .expect("shared WAL local lock disappeared while releasing");
+        if exclusive != 0 {
+            held.exclusive -= 1;
+        } else {
+            held.shared -= 1;
+        }
+        if held.shared == 0 && held.exclusive == 0 {
+            local.held.remove(&offset);
+        }
+        Ok(())
+    }
+
+    /// Probe whether no other process holds `offset` without changing this
+    /// process's aggregate shared-lock state.
+    pub(crate) fn probe_exclusive_byte(&self, offset: u64) -> Result<bool> {
+        let mut local = self.state.lock();
+        let entry = acquire_shared_wal_entry(&self.path, &mut local)?;
+        let mut entry_state = entry.entry.lock();
+        if entry_state.poisoned {
+            return Err(LimboError::LockingError(
+                "shared WAL lock state is unavailable after a failed lifetime lock restoration".into(),
+            ));
+        }
+
+        let had_shared_lock = matches!(
+            entry_state.locks.get(&offset),
+            Some(SharedWalGlobalLock::Shared { .. })
+        );
+        if matches!(
+            entry_state.locks.get(&offset),
+            Some(SharedWalGlobalLock::Exclusive)
+        ) {
+            return Ok(false);
+        }
+
+        // Use a disposable handle for the exclusive probe. If releasing that
+        // exclusive lock fails, closing the handle still guarantees it cannot
+        // survive past the probe and block restoration of the shared lock.
+        let probe_handle = open_lock_handle(&entry.key)?;
+        if had_shared_lock {
+            if let Err(err) = unlock_range(entry_state.handle, offset) {
+                if unsafe { CloseHandle(probe_handle) } == FALSE {
+                    tracing::error!(
+                        path = %entry.key.display(),
+                        error = %std::io::Error::last_os_error(),
+                        "failed closing shared WAL exclusive probe handle"
+                    );
+                }
+                return Err(err);
+            }
+        }
+
+        let probe = match lock_range(probe_handle, offset, true, true) {
+            Ok(true) => {
+                let result = unlock_range(probe_handle, offset).map(|()| true);
+                if unsafe { CloseHandle(probe_handle) } == FALSE {
+                    tracing::error!(
+                        path = %entry.key.display(),
+                        error = %std::io::Error::last_os_error(),
+                        "failed closing shared WAL exclusive probe handle"
+                    );
+                }
+                result
+            }
             Ok(false) => {
-                entry_state.poisoned = true;
-                return Err(LimboError::LockingError(
-                    "shared WAL lifetime lock restoration was blocked after exclusive probe".into(),
-                ));
+                if unsafe { CloseHandle(probe_handle) } == FALSE {
+                    tracing::error!(
+                        path = %entry.key.display(),
+                        error = %std::io::Error::last_os_error(),
+                        "failed closing shared WAL exclusive probe handle"
+                    );
+                }
+                Ok(false)
             }
             Err(err) => {
-                entry_state.poisoned = true;
-                return Err(LimboError::LockingError(format!(
-                    "shared WAL lifetime lock restoration failed after exclusive probe: {err}"
-                )));
+                if unsafe { CloseHandle(probe_handle) } == FALSE {
+                    tracing::error!(
+                        path = %entry.key.display(),
+                        error = %std::io::Error::last_os_error(),
+                        "failed closing shared WAL exclusive probe handle"
+                    );
+                }
+                Err(err)
+            }
+        };
+
+        if had_shared_lock {
+            match lock_range(entry_state.handle, offset, false, false) {
+                Ok(true) => {}
+                Ok(false) => {
+                    entry_state.poisoned = true;
+                    return Err(LimboError::LockingError(
+                        "shared WAL lifetime lock restoration was blocked after exclusive probe".into(),
+                    ));
+                }
+                Err(err) => {
+                    entry_state.poisoned = true;
+                    return Err(LimboError::LockingError(format!(
+                        "shared WAL lifetime lock restoration failed after exclusive probe: {err}"
+                    )));
+                }
             }
         }
+
+        probe
     }
 
-    probe
-}
-
-pub(crate) fn release_shared_wal_locks_on_drop(path: &Path, state: &Mutex<SharedWalLockState>) {
-    let (held, entry) = {
-        let mut state = state.lock();
-        (std::mem::take(&mut state.held), state.entry.take())
-    };
-    let Some(entry) = entry else {
-        debug_assert!(held.is_empty());
-        return;
-    };
-    if entry.key != path {
-        tracing::error!(
-            path = %path.display(),
-            registry_path = %entry.key.display(),
-            "shared WAL lock state dropped with a different coordination path"
-        );
-        return;
-    }
-    for (offset, held) in held {
-        if let Err(err) = release_shared_wal_lock(&entry, offset, held.shared, held.exclusive) {
-            tracing::error!(
-                path = %path.display(),
-                offset,
-                ?err,
-                "failed releasing shared WAL lock while dropping Windows file"
-            );
+    /// Release all locks of the file and its registry entry. The Windows file
+    /// calls this when it is dropped.
+    pub(crate) fn release_all(&self) {
+        let (held, entry) = {
+            let mut state = self.state.lock();
+            (std::mem::take(&mut state.held), state.entry.take())
+        };
+        let Some(entry) = entry else {
+            debug_assert!(held.is_empty());
+            return;
+        };
+        for (offset, held) in held {
+            if let Err(err) = release_shared_wal_lock(&entry, offset, held.shared, held.exclusive) {
+                tracing::error!(
+                    path = %self.path.display(),
+                    offset,
+                    ?err,
+                    "failed releasing shared WAL lock while dropping Windows file"
+                );
+            }
         }
+        release_shared_wal_entry(entry);
     }
-    release_shared_wal_entry(entry);
 }
 
 #[cfg(test)]
@@ -718,10 +701,10 @@ mod tests {
         }
     }
 
-    fn shared_wal_test_state() -> (tempfile::NamedTempFile, PathBuf, Mutex<SharedWalLockState>) {
+    fn shared_wal_test_locks() -> (tempfile::NamedTempFile, SharedWalLocks) {
         let file = tempfile::NamedTempFile::new().expect("create coordination file");
-        let path = stable_lock_path(file.path());
-        (file, path, Mutex::new(SharedWalLockState::default()))
+        let locks = SharedWalLocks::new(stable_lock_path(file.path()));
+        (file, locks)
     }
 
     #[test]
@@ -742,59 +725,63 @@ mod tests {
             .open("coordination.tshm")
             .expect("open coordination file");
         let path = stable_lock_path_for_handle(file.as_raw_handle(), Path::new("coordination.tshm"));
-        let state = Mutex::new(SharedWalLockState::default());
-        shared_wal_lock_byte(&path, &state, 0, false).expect("acquire shared lifetime lock");
+        let locks = SharedWalLocks::new(path);
+        locks.lock_byte(0, false).expect("acquire shared lifetime lock");
 
         std::env::set_current_dir(&second_dir).expect("enter second directory");
-        shared_wal_unlock_byte(&path, &state, 0).expect("release shared lifetime lock");
-        release_shared_wal_locks_on_drop(&path, &state);
+        locks.unlock_byte(0).expect("release shared lifetime lock");
+        locks.release_all();
     }
 
     #[test]
     fn probe_unlock_failure_preserves_shared_lifetime_lock() {
-        let (_file, path, state) = shared_wal_test_state();
-        shared_wal_lock_byte(&path, &state, 0, false).expect("acquire shared lifetime lock");
+        let (_file, locks) = shared_wal_test_locks();
+        locks.lock_byte(0, false).expect("acquire shared lifetime lock");
 
         inject_lock_failures([InjectedLockFailure::Unlock { offset: 0 }]);
-        assert!(shared_wal_probe_exclusive_byte(&path, &state, 0).is_err());
+        assert!(locks.probe_exclusive_byte(0).is_err());
 
-        shared_wal_unlock_byte(&path, &state, 0).expect("release preserved shared lifetime lock");
-        release_shared_wal_locks_on_drop(&path, &state);
+        locks.unlock_byte(0).expect("release preserved shared lifetime lock");
+        locks.release_all();
     }
 
     #[test]
     fn probe_failure_restores_shared_lifetime_lock() {
-        let (_file, path, state) = shared_wal_test_state();
-        shared_wal_lock_byte(&path, &state, 0, false).expect("acquire shared lifetime lock");
+        let (_file, locks) = shared_wal_test_locks();
+        locks.lock_byte(0, false).expect("acquire shared lifetime lock");
 
         inject_lock_failures([InjectedLockFailure::Lock {
             offset: 0,
             exclusive: true,
             fail_immediately: true,
         }]);
-        assert!(shared_wal_probe_exclusive_byte(&path, &state, 0).is_err());
+        assert!(locks.probe_exclusive_byte(0).is_err());
 
-        shared_wal_unlock_byte(&path, &state, 0).expect("release restored shared lifetime lock");
-        release_shared_wal_locks_on_drop(&path, &state);
+        locks.unlock_byte(0).expect("release restored shared lifetime lock");
+        locks.release_all();
     }
 
     #[test]
     fn shared_wal_locks_for_different_files_use_independent_entries() {
-        let (_first_file, first_path, first_state) = shared_wal_test_state();
-        let (_second_file, second_path, second_state) = shared_wal_test_state();
-        shared_wal_lock_byte(&first_path, &first_state, 0, false)
+        let (_first_file, first_locks) = shared_wal_test_locks();
+        let (_second_file, second_locks) = shared_wal_test_locks();
+        first_locks
+            .lock_byte(0, false)
             .expect("acquire first shared lifetime lock");
-        shared_wal_lock_byte(&second_path, &second_state, 0, false)
+        second_locks
+            .lock_byte(0, false)
             .expect("acquire second shared lifetime lock");
 
-        let first_entry = first_state
+        let first_entry = first_locks
+            .state
             .lock()
             .entry
             .as_ref()
             .expect("first lock entry")
             .entry
             .clone();
-        let second_entry = second_state
+        let second_entry = second_locks
+            .state
             .lock()
             .entry
             .as_ref()
@@ -805,35 +792,39 @@ mod tests {
         drop(first_entry);
         drop(second_entry);
 
-        shared_wal_unlock_byte(&first_path, &first_state, 0)
+        first_locks
+            .unlock_byte(0)
             .expect("release first shared lifetime lock");
-        release_shared_wal_locks_on_drop(&first_path, &first_state);
-        shared_wal_unlock_byte(&second_path, &second_state, 0)
+        first_locks.release_all();
+        second_locks
+            .unlock_byte(0)
             .expect("release second shared lifetime lock");
-        release_shared_wal_locks_on_drop(&second_path, &second_state);
+        second_locks.release_all();
     }
 
     #[test]
     fn failed_lifetime_lock_restoration_poisoned_entry_cleans_up_on_drop() {
-        let (_file, path, state) = shared_wal_test_state();
-        shared_wal_lock_byte(&path, &state, 0, false).expect("acquire shared lifetime lock");
+        let (_file, locks) = shared_wal_test_locks();
+        locks.lock_byte(0, false).expect("acquire shared lifetime lock");
 
         inject_lock_failures([InjectedLockFailure::Lock {
             offset: 0,
             exclusive: false,
             fail_immediately: false,
         }]);
-        assert!(shared_wal_probe_exclusive_byte(&path, &state, 0).is_err());
-        assert!(shared_wal_try_lock_byte(&path, &state, 1, true).is_err());
+        assert!(locks.probe_exclusive_byte(0).is_err());
+        assert!(locks.try_lock_byte(1, true).is_err());
 
-        shared_wal_unlock_byte(&path, &state, 0).expect("release poisoned lifetime lock state");
-        release_shared_wal_locks_on_drop(&path, &state);
+        locks.unlock_byte(0).expect("release poisoned lifetime lock state");
+        locks.release_all();
 
-        let reopened_state = Mutex::new(SharedWalLockState::default());
-        shared_wal_lock_byte(&path, &reopened_state, 0, false)
+        let reopened = SharedWalLocks::new(locks.path);
+        reopened
+            .lock_byte(0, false)
             .expect("reopen clean shared lifetime lock state");
-        shared_wal_unlock_byte(&path, &reopened_state, 0)
+        reopened
+            .unlock_byte(0)
             .expect("release reopened shared lifetime lock state");
-        release_shared_wal_locks_on_drop(&path, &reopened_state);
+        reopened.release_all();
     }
 }

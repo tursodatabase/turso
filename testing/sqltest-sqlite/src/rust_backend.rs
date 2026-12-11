@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use query_result_oracle::{
-    ChosenValueCollation, ResultSet, Row as TypedRow, Value as TypedValue,
+    ChosenValue, ChosenValueCollation, ResultSet, Row as TypedRow, Value as TypedValue,
     diff_result_sets_with_chosen_values,
 };
 use sqltest::format_real::format_real;
@@ -17,14 +17,8 @@ use tempfile::NamedTempFile;
 use turso::{Builder, Connection, Database, Value};
 use turso_ast::{Cmd, Stmt};
 
-const TURSO_RUST_EXPERIMENTAL_FEATURES: &[&str] = &[
-    "attach",
-    "index_method",
-    "views",
-    "custom_types",
-    "vacuum",
-    "without_rowid",
-];
+const TURSO_RUST_EXPERIMENTAL_FEATURES: &[&str] =
+    &["attach", "index_method", "views", "vacuum", "without_rowid"];
 
 fn apply_turso_experimental_features(mut builder: Builder) -> Builder {
     for feature in TURSO_RUST_EXPERIMENTAL_FEATURES {
@@ -32,7 +26,6 @@ fn apply_turso_experimental_features(mut builder: Builder) -> Builder {
             "attach" => builder.experimental_attach(true),
             "index_method" => builder.experimental_index_method(true),
             "views" => builder.experimental_materialized_views(true),
-            "custom_types" => builder.experimental_custom_types(true),
             "vacuum" => builder.experimental_vacuum(true),
             "without_rowid" => builder.experimental_without_rowid(true),
             _ => unreachable!("unexpected sqltests Rust backend experimental feature"),
@@ -90,7 +83,6 @@ impl SqlBackend for RustBackend {
         HashSet::from_iter([
             Capability::Trigger,
             Capability::MaterializedViews,
-            Capability::CustomTypes,
             Capability::IndexMethod,
         ])
     }
@@ -182,7 +174,7 @@ struct MaterializedViewComparison {
     /// `Connection::materialized_view_chosen_value_collations`). SQL leaves
     /// that choice open, so such a column accepts any value equal under the
     /// collation; every other column compares exactly.
-    chosen: Vec<Option<ChosenValueCollation>>,
+    chosen: Vec<Option<ChosenValue>>,
 }
 
 fn materialized_view_mismatches(
@@ -338,14 +330,14 @@ impl RustDatabaseInstance {
     fn chosen_value_collations(
         &self,
         view_name: &str,
-    ) -> Result<Vec<Option<ChosenValueCollation>>, turso::Error> {
+    ) -> Result<Vec<Option<ChosenValue>>, turso::Error> {
         self.conn
             .materialized_view_chosen_value_collations(view_name)?
             .into_iter()
             .map(|collation| {
                 collation
                     .map(|name| {
-                        ChosenValueCollation::from_name(&name).ok_or_else(|| {
+                        ChosenValueCollation::from_name(&name).map(ChosenValue::from).ok_or_else(|| {
                             turso::Error::Error(format!(
                                 "materialized view {view_name} chose a value under collation {name}, which the verifier does not know"
                             ))

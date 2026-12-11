@@ -328,7 +328,7 @@ public final class JDBC4PreparedStatement extends JDBC4Statement implements Prep
     bindParams(params);
     boolean result = statement.execute();
     updateCount = statement.changes();
-    return result;
+    return result || statement.getResultSet().getColumnNames().length > 0;
   }
 
   @Override

@@ -46,7 +46,7 @@ impl SealedChanges {
     pub(crate) fn kind(&self) -> ChangeKind {
         self.identity.kind()
     }
-    pub(crate) fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.counts.records == 0
     }
 }
@@ -416,7 +416,7 @@ pub(crate) struct ChangesReader<'a> {
 }
 
 impl ChangesReader<'_> {
-    pub(crate) fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.sealed.is_empty()
     }
 

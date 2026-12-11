@@ -1,0 +1,38 @@
+# `text || anynonarray` and `anynonarray || text` cast the other operand to text.
+
+@database :memory:
+
+test concatenation-casts-a-boolean-to-true-and-false {
+    SELECT 'a' || true, true || 'a', 'a' || (1 = 1);
+}
+expect {
+    atrue|truea|atrue
+}
+
+test concatenation-casts-floats-with-their-output-function {
+    SELECT 'a' || 1.5::float4, 'a' || 1e20::float8;
+}
+expect {
+    a1.5|a1e+20
+}
+
+test concatenation-casts-integers {
+    SELECT 'a' || 5, 5 || 'a';
+}
+expect {
+    a5|5a
+}
+
+test concatenation-casts-json {
+    SELECT 'a' || '{"x":1}'::json;
+}
+expect {
+    a{"x":1}
+}
+
+test concatenation-of-bytea-reads-the-literal-as-bytea {
+    SELECT '\x01'::bytea || 'x';
+}
+expect {
+    \x0178
+}

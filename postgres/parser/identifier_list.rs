@@ -16,8 +16,7 @@
 //! separator and white space, are ASCII, so the bytes of a multibyte
 //! character are never taken for them.
 
-/// The length of the longest name plus one, in bytes (`NAMEDATALEN`).
-const NAMEDATALEN: usize = 64;
+use crate::translator::clip_to_identifier_length;
 
 /// `scanner_isspace`: whether the lexer counts `ch` as white space. `None` is
 /// the end of the string, the NUL of the C.
@@ -28,17 +27,12 @@ fn scanner_isspace(ch: Option<u8>) -> bool {
     )
 }
 
-/// `truncate_identifier`, without the warning: the name cut to
-/// `NAMEDATALEN - 1` bytes, at the end of a character (`pg_mbcliplen`).
+/// `truncate_identifier`, without the warning: the name cut to the longest
+/// identifier, at the end of a character (`pg_mbcliplen`).
 fn truncate_identifier(mut ident: Vec<u8>) -> Vec<u8> {
-    if ident.len() >= NAMEDATALEN {
-        let mut len = NAMEDATALEN - 1;
-        // A continuation byte of UTF-8 is 10xxxxxx.
-        while len > 0 && ident[len] & 0xC0 == 0x80 {
-            len -= 1;
-        }
-        ident.truncate(len);
-    }
+    let text = std::str::from_utf8(&ident).expect("the input is UTF-8 and so is a name");
+    let kept = clip_to_identifier_length(text).len();
+    ident.truncate(kept);
     ident
 }
 

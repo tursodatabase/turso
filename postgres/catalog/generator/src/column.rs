@@ -106,9 +106,9 @@ impl<'a> Field<'a> {
         self.kind.read(token).map(Some)
     }
 
-    /// The Rust expression that gives the value of this column as a
-    /// `turso_core::Value`, for a row in `self`. It calls `value` of the
-    /// module `builtin_rows` of `turso_pg_catalog`.
+    /// The Rust statement that writes the value of this column of a row in
+    /// `self` to `out`. It calls `put` of the module `builtin_rows` of
+    /// `turso_pg_catalog`.
     pub(crate) fn value_expression(&self) -> String {
         let name = self.name;
         let wrapper = match self.kind {
@@ -121,9 +121,9 @@ impl<'a> Field<'a> {
             _ => None,
         };
         match (wrapper, self.nullable) {
-            (None, _) => format!("value(self.{name})"),
-            (Some(wrapper), false) => format!("value({wrapper}(self.{name}))"),
-            (Some(wrapper), true) => format!("value(self.{name}.map({wrapper}))"),
+            (None, _) => format!("put(out, self.{name})"),
+            (Some(wrapper), false) => format!("put(out, {wrapper}(self.{name}))"),
+            (Some(wrapper), true) => format!("put(out, self.{name}.map({wrapper}))"),
         }
     }
 }
@@ -351,6 +351,7 @@ impl ColumnValue {
             Self::Int8(value) => SqlValue::Integer(*value),
             Self::Float4(value) => SqlValue::Real(float4_as_f64(*value)),
             Self::Bool(value) => SqlValue::Integer(i64::from(*value)),
+            Self::Char('\0') => SqlValue::Text(String::new()),
             Self::Char(value) => SqlValue::Text(value.to_string()),
             Self::Text(value) => SqlValue::Text(value.clone()),
             Self::Oids(values) => list(values, vector),
@@ -431,10 +432,12 @@ fn substitute_symbol(token: &Token) -> &str {
 }
 
 /// The character of a `"char"` value. PostgreSQL's `"char"` is one byte,
-/// so the character is ASCII.
+/// so the character is ASCII. PostgreSQL prints the zero byte as an empty
+/// text, such as the `attcompression` of a column that is not compressed.
 fn one_char(text: &str) -> Result<char, String> {
     let mut chars = text.chars();
     match (chars.next(), chars.next()) {
+        (None, _) => Ok('\0'),
         (Some(only), None) if only.is_ascii() && only != '\0' => Ok(only),
         _ => Err(format!("\"{text}\" is not one ASCII character")),
     }

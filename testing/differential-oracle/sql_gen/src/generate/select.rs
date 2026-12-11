@@ -1,20 +1,25 @@
 //! SELECT statement generation.
 
+use std::collections::BTreeSet;
+
 use crate::SqlGen;
 use crate::ast::{
     BinOp, CompoundOperator, CompoundSelectArm, CteDefinition, CteMaterialization, Expr,
-    FromClause, GroupByClause, JoinClause, JoinConstraint, JoinType, Literal, NullsOrder,
-    OrderByItem, OrderDirection, SelectColumn, SelectStmt, WindowFrame, WindowFrameBoundary,
-    WindowFrameExclude, WindowFrameMode, WithClause,
+    FromClause, FromSource, GroupByClause, JoinClause, JoinConstraint, JoinType, Literal,
+    NullsOrder, OrderByItem, OrderDirection, SelectColumn, SelectStmt, WindowFrame,
+    WindowFrameBoundary, WindowFrameExclude, WindowFrameMode, WithClause,
 };
 use crate::capabilities::Capabilities;
 use crate::context::{Context, ScopedTable};
 use crate::error::GenError;
-use crate::functions::aggregate_result_depends_on_input_order;
+use crate::functions::{PG_AGGREGATE_FUNCTIONS, aggregate_result_depends_on_input_order};
 use crate::generate::expr::generate_condition;
 use crate::generate::expr::generate_expr;
-use crate::generate::literal::generate_literal;
-use crate::policy::{SelectConfig, WindowFramePolicy};
+use crate::generate::literal::{PgValueLimit, generate_literal, generate_pg_literal};
+use crate::generate::typed::{
+    generate_typed_expr, is_pg_type, tables_with_column_of, typed_column_ref, typed_literal_expr,
+};
+use crate::policy::{Dialect, SelectConfig, WindowFramePolicy};
 use crate::schema::{ColumnDef, DataType, Table};
 use crate::trace::Origin;
 use sql_gen_macros::trace_gen;
@@ -24,37 +29,47 @@ pub fn generate_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<crate::ast::Stmt, GenError> {
-    if generator.schema().tables.is_empty() {
+    if generator.schema().tables.is_empty()
+        || ctx.gen_bool_with_prob(generator.policy().select_config.tableless_probability)
+    {
         let select = generate_tableless_select(generator, ctx)?;
         return Ok(crate::ast::Stmt::Select(select));
     }
 
-    let select = generate_select_impl(generator, ctx, SelectMode::Full)?;
+    let select = generate_select_impl(generator, ctx, SelectMode::Full, None)?;
     Ok(crate::ast::Stmt::Select(select))
 }
 
 /// Generate a table-less SELECT statement (e.g. `SELECT 1+2, abs(-5)`).
 ///
-/// Used when no tables exist in the schema. Only generates literal and
-/// function-call expressions (no column refs, no WHERE/ORDER BY).
+/// The columns are expressions without column references. Subqueries inside
+/// them can still read tables. A WHERE clause is added with
+/// `SelectConfig::tableless_where_probability`.
 #[trace_gen(Origin::Select)]
 pub fn generate_tableless_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<SelectStmt, GenError> {
+    assert!(ctx.tables_in_scope().is_empty());
     let num_cols = ctx.gen_range_inclusive(1, 3);
     let mut columns = Vec::with_capacity(num_cols);
-    let types = [DataType::Integer, DataType::Real, DataType::Text];
 
     for i in 0..num_cols {
-        let data_type = *ctx.choose(&types).unwrap();
-        let lit = generate_literal(ctx, data_type, generator.policy());
-        let expr = Expr::literal(ctx, lit);
+        let expr = generate_tableless_expr(generator, ctx)?;
         columns.push(SelectColumn {
             expr,
             alias: Some(format!("expr{i}")),
         });
     }
+    let where_clause =
+        if ctx.gen_bool_with_prob(generator.policy().select_config.tableless_where_probability) {
+            Some(match generator.policy().dialect {
+                Dialect::Sqlite => generate_tableless_expr(generator, ctx)?,
+                Dialect::Postgres => generate_typed_expr(generator, ctx, 0, DataType::Boolean)?,
+            })
+        } else {
+            None
+        };
 
     Ok(SelectStmt {
         with_clause: None,
@@ -62,13 +77,31 @@ pub fn generate_tableless_select<C: Capabilities>(
         columns,
         from: None,
         joins: vec![],
-        where_clause: None,
+        where_clause,
         group_by: None,
         compounds: vec![],
         order_by: vec![],
         limit: None,
         offset: None,
     })
+}
+
+/// Generate an expression for a SELECT without FROM. Falls back to a literal
+/// when the expression generator finds nothing it can build without a table,
+/// for example a subquery when the schema has no tables.
+fn generate_tableless_expr<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Result<Expr, GenError> {
+    match generate_expr(generator, ctx, 0) {
+        Ok(expr) => Ok(expr),
+        Err(_) => {
+            let types = [DataType::Integer, DataType::Real, DataType::Text];
+            let data_type = *ctx.choose(&types).unwrap();
+            let lit = generate_literal(ctx, data_type, generator.policy());
+            Ok(Expr::literal(ctx, lit))
+        }
+    }
 }
 
 /// Controls the SELECT shape required by its caller.
@@ -140,7 +173,7 @@ pub fn generate_simple_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<SelectStmt, GenError> {
-    generate_select_impl(generator, ctx, SelectMode::Scalar)
+    generate_select_impl(generator, ctx, SelectMode::Scalar, None)
 }
 
 /// Generate the SELECT inside an EXISTS expression.
@@ -149,7 +182,7 @@ pub fn generate_exists_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<SelectStmt, GenError> {
-    generate_select_impl(generator, ctx, SelectMode::Exists)
+    generate_select_impl(generator, ctx, SelectMode::Exists, None)
 }
 
 /// Generate the single-column SELECT inside an IN expression.
@@ -158,23 +191,55 @@ pub fn generate_in_select<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<SelectStmt, GenError> {
-    generate_select_impl(generator, ctx, SelectMode::In)
+    generate_select_impl(generator, ctx, SelectMode::In, None)
 }
+
+/// Generate a scalar subquery whose one column has type `want`.
+#[trace_gen(Origin::Subquery)]
+pub fn generate_typed_scalar_select<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    want: DataType,
+) -> Result<SelectStmt, GenError> {
+    generate_select_impl(generator, ctx, SelectMode::Scalar, Some(want))
+}
+
+/// Generate the SELECT inside an IN expression, with one column of type
+/// `want`.
+#[trace_gen(Origin::Subquery)]
+pub fn generate_typed_in_select<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    want: DataType,
+) -> Result<SelectStmt, GenError> {
+    generate_select_impl(generator, ctx, SelectMode::In, Some(want))
+}
+
+/// The alias of a subquery in FROM, and the name of the table that describes
+/// its result columns.
+const DERIVED_TABLE_ALIAS: &str = "derived";
 
 /// Shared implementation for both full and scalar SELECT generation.
 ///
 /// Chooses a table, optionally generates a CTE and alias, then enters
 /// a table scope with the primary table before delegating to the inner
-/// implementation.
+/// implementation. With `result_type`, a scalar or IN subquery reads a table
+/// that has a column of that type and returns a value of that type.
 fn generate_select_impl<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     mode: SelectMode,
+    result_type: Option<DataType>,
 ) -> Result<SelectStmt, GenError> {
-    let table = ctx
-        .choose(&generator.schema().tables)
-        .ok_or_else(|| GenError::schema_empty("tables"))?
-        .clone();
+    let table = match result_type {
+        None => ctx.choose(&generator.schema().tables),
+        Some(want) => {
+            let tables: Vec<&Table> = tables_with_column_of(generator.schema(), want).collect();
+            ctx.choose(&tables).copied()
+        }
+    }
+    .ok_or_else(|| GenError::schema_empty("tables"))?
+    .clone();
     let select_config = &generator.policy().select_config;
     let ident_config = &generator.policy().identifier_config;
 
@@ -187,8 +252,23 @@ fn generate_select_impl<C: Capabilities>(
             (None, vec![])
         };
 
-    // --- Choose FROM source: primary table or a CTE table ---
-    let from_table = if !cte_tables.is_empty() && ctx.gen_bool() {
+    // --- Derived table ---
+    // Only a SELECT with no enclosing tables gets one: a subquery in FROM cannot
+    // refer to the columns of an enclosing query.
+    let derived = if mode == SelectMode::Full
+        && ctx.tables_in_scope().is_empty()
+        && ctx.gen_bool_with_prob(select_config.derived_table_probability)
+    {
+        generate_derived_table(generator, ctx)?
+    } else {
+        None
+    };
+
+    // --- Choose FROM source: a derived table, the primary table or a CTE table ---
+    let (derived_select, derived_table) = derived.unzip();
+    let from_table = if let Some(derived_table) = derived_table {
+        derived_table
+    } else if !cte_tables.is_empty() && ctx.gen_bool() {
         // Use a CTE table as the FROM source
         let idx = ctx.gen_range(cte_tables.len());
         cte_tables[idx].clone()
@@ -197,7 +277,9 @@ fn generate_select_impl<C: Capabilities>(
     };
 
     // --- Alias for primary table ---
-    let from_alias = if mode != SelectMode::Full
+    let from_alias = if derived_select.is_some() {
+        None
+    } else if mode != SelectMode::Full
         && !ctx.tables_in_scope().is_empty()
         && select_config.subquery_correlation_probability > 0.0
     {
@@ -232,20 +314,28 @@ fn generate_select_impl<C: Capabilities>(
     let scope_entries: Vec<(Table, Option<String>)> = vec![(from_table, from_alias)];
 
     let mut select = ctx.with_table_scope(scope_entries, |ctx| {
-        generate_select_impl_inner(generator, ctx, mode)
+        generate_select_impl_inner(generator, ctx, mode, result_type)
     })?;
 
+    if let Some(derived_select) = derived_select {
+        select.from = Some(FromClause {
+            source: FromSource::Derived(Box::new(derived_select)),
+            alias: Some(DERIVED_TABLE_ALIAS.to_string()),
+        });
+    }
     select.with_clause = with_clause;
     Ok(select)
 }
 
 /// Inner implementation, runs inside a table scope frame.
 ///
-/// The primary table is already in scope when this is called.
+/// The primary table is already in scope when this is called. `result_type`
+/// is the type of the one column of a scalar or IN subquery.
 fn generate_select_impl_inner<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
     mode: SelectMode,
+    result_type: Option<DataType>,
 ) -> Result<SelectStmt, GenError> {
     let select_config = &generator.policy().select_config;
 
@@ -260,7 +350,10 @@ fn generate_select_impl_inner<C: Capabilities>(
         vec![]
     };
     if !joins.is_empty() && ctx.gen_bool_with_prob(join_config.parenthesized_group_probability) {
-        add_parenthesized_groups(ctx, &mut joins);
+        // An alias on a parenthesized join hides the tables inside it in
+        // PostgreSQL, so their qualified columns no longer resolve.
+        let aliases = generator.policy().dialect == Dialect::Sqlite;
+        add_parenthesized_groups(ctx, &mut joins, aliases);
     }
 
     let gb_prob = match mode {
@@ -311,23 +404,30 @@ fn generate_select_impl_inner<C: Capabilities>(
             }
         }
         SelectMode::Scalar => {
-            if group_by.is_some() || scalar_aggregate_without_group {
+            let expr = if group_by.is_some() || scalar_aggregate_without_group {
                 // Aggregate output column
-                vec![SelectColumn {
-                    expr: generate_aggregate_call(generator, ctx)?,
-                    alias: None,
-                }]
+                match result_type {
+                    None => generate_aggregate_call(generator, ctx)?,
+                    Some(want) => generate_typed_aggregate_call(generator, ctx, Some(want))?,
+                }
             } else {
-                vec![SelectColumn {
-                    expr: pick_scoped_column_ref(ctx)?,
-                    alias: None,
-                }]
-            }
+                match result_type {
+                    None => pick_scoped_column_ref(ctx)?,
+                    Some(want) => typed_column_ref(ctx, want).ok_or_else(|| {
+                        GenError::exhausted("scalar_subquery", "no column of the type")
+                    })?,
+                }
+            };
+            vec![SelectColumn { expr, alias: None }]
         }
-        SelectMode::Exists | SelectMode::In => vec![SelectColumn {
-            expr: pick_scoped_column_ref(ctx)?,
-            alias: None,
-        }],
+        SelectMode::Exists | SelectMode::In => {
+            let expr = match result_type {
+                None => pick_scoped_column_ref(ctx)?,
+                Some(want) => typed_column_ref(ctx, want)
+                    .ok_or_else(|| GenError::exhausted("in_subquery", "no column of the type"))?,
+            };
+            vec![SelectColumn { expr, alias: None }]
+        }
     };
 
     // When there is no GROUP BY and `restrict_mixed_aggregates` is enabled,
@@ -366,7 +466,7 @@ fn generate_select_impl_inner<C: Capabilities>(
     };
 
     // --- DISTINCT ---
-    let distinct = match mode {
+    let mut distinct = match mode {
         SelectMode::Full => ctx.gen_bool_with_prob(select_config.distinct_probability),
         // Scalar subqueries carry LIMIT 1, and DISTINCT makes that pick
         // undecidable: when duplicates collapse, which duplicate's ORDER BY
@@ -386,16 +486,11 @@ fn generate_select_impl_inner<C: Capabilities>(
         };
         ctx.scope(Origin::From, |_ctx| {
             Some(FromClause {
-                table: primary_qualified,
+                source: FromSource::Table(primary_qualified),
                 alias: from_alias,
             })
         })
     };
-
-    // --- Derived table (not yet implemented) ---
-    if ctx.gen_bool_with_prob(select_config.derived_table_probability) {
-        let _ = generate_derived_table(generator, ctx);
-    }
 
     // --- Compound SELECT decision ---
     // Only at top level (not inside subqueries) since Turso doesn't support
@@ -508,17 +603,49 @@ fn generate_select_impl_inner<C: Capabilities>(
                     .columns
                     .iter()
                     .find(|c| c.primary_key)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_else(|| "rowid".to_string());
-                let direction = select_order_direction(ctx, &select_config.order_direction_weights);
-                order_by.push(OrderByItem {
-                    expr: Expr::ColumnRef(crate::ast::ColumnRef {
-                        table: Some(qualifier),
-                        column: pk,
-                    }),
-                    direction,
-                    nulls: None,
-                });
+                    .map(|c| c.name.clone());
+                // PostgreSQL has no rowid. Without a primary key, ordering by
+                // every column leaves ties only between equal rows.
+                let tiebreak = match (pk, generator.policy().dialect) {
+                    (Some(pk), _) => vec![pk],
+                    (None, Dialect::Sqlite) => vec!["rowid".to_string()],
+                    (None, Dialect::Postgres) => scoped
+                        .table
+                        .columns
+                        .iter()
+                        .map(|c| c.name.clone())
+                        .collect(),
+                };
+                for column in tiebreak {
+                    let direction =
+                        select_order_direction(ctx, &select_config.order_direction_weights);
+                    order_by.push(OrderByItem {
+                        expr: Expr::ColumnRef(crate::ast::ColumnRef {
+                            table: Some(qualifier.clone()),
+                            column,
+                        }),
+                        direction,
+                        nulls: None,
+                    });
+                }
+            }
+        }
+
+        // PostgreSQL requires every ORDER BY term of a SELECT DISTINCT to be
+        // one of its result columns.
+        if distinct && !order_by.is_empty() && generator.policy().dialect == Dialect::Postgres {
+            match distinct_order_by_terms(&columns, ctx.has_multiple_tables()) {
+                Some(terms) => {
+                    for item in &mut order_by {
+                        item.expr = match &terms {
+                            DistinctOrderTerms::AnyColumn => pick_scoped_column_ref(ctx)?,
+                            DistinctOrderTerms::Columns(exprs) => {
+                                exprs[ctx.gen_range(exprs.len())].clone()
+                            }
+                        };
+                    }
+                }
+                None => distinct = false,
             }
         }
 
@@ -536,6 +663,32 @@ fn generate_select_impl_inner<C: Capabilities>(
             offset,
         })
     }
+}
+
+/// The terms that an ORDER BY of a SELECT DISTINCT with result `columns` may
+/// use in PostgreSQL.
+enum DistinctOrderTerms {
+    /// `SELECT DISTINCT *` from one table: any column in scope.
+    AnyColumn,
+    /// The result columns that read a column and are not a number, which
+    /// ORDER BY would read as a column position.
+    Columns(Vec<Expr>),
+}
+
+/// Returns the ORDER BY terms that a SELECT DISTINCT with result `columns`
+/// may use, or `None` when no result column is usable, so the SELECT must
+/// not be DISTINCT. With a join, `*` merges the columns of USING and NATURAL
+/// into one result column that a qualified column does not name.
+fn distinct_order_by_terms(columns: &[SelectColumn], join: bool) -> Option<DistinctOrderTerms> {
+    if columns.is_empty() {
+        return (!join).then_some(DistinctOrderTerms::AnyColumn);
+    }
+    let exprs: Vec<Expr> = columns
+        .iter()
+        .filter(|column| column.expr.contains_column_ref() && !looks_like_literal(&column.expr))
+        .map(|column| column.expr.clone())
+        .collect();
+    (!exprs.is_empty()).then_some(DistinctOrderTerms::Columns(exprs))
 }
 
 /// Generate a GROUP BY clause with optional HAVING.
@@ -596,7 +749,13 @@ fn generate_aggregate_call<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Expr, GenError> {
+    if generator.policy().dialect == Dialect::Postgres {
+        return generate_typed_aggregate_call(generator, ctx, None);
+    }
     let config = &generator.policy().expr_config;
+    if ctx.gen_bool_with_prob(config.count_star_probability) {
+        return generate_count_star(generator, ctx);
+    }
     let ordered = ctx.gen_bool_with_prob(config.aggregate_order_by_probability);
     let mut functions = generator.policy().function_config.clone();
     if ordered {
@@ -687,6 +846,120 @@ fn generate_aggregate_call<C: Capabilities>(
     Ok(Expr::FunctionCall(call))
 }
 
+/// Generate a PostgreSQL aggregate call over a column in scope. With `want`,
+/// the call returns a value of that type.
+///
+/// Each function gets arguments it accepts, as `PG_AGGREGATE_FUNCTIONS`
+/// lists them. An aggregate whose result depends on the input order, such
+/// as `string_agg`, only comes with an ORDER BY or when the policy allows
+/// such aggregates. An aggregate that hits an avoided known gap is not
+/// generated.
+fn generate_typed_aggregate_call<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    want: Option<DataType>,
+) -> Result<Expr, GenError> {
+    let policy = generator.policy();
+    let config = &policy.expr_config;
+    if want.is_none_or(|want| want == DataType::Integer)
+        && ctx.gen_bool_with_prob(config.count_star_probability)
+    {
+        return generate_count_star(generator, ctx);
+    }
+    let ordered = ctx.gen_bool_with_prob(config.aggregate_order_by_probability);
+    let order_dependent = ordered || policy.function_config.allow_order_dependent_aggregates;
+    let multi = ctx.has_multiple_tables();
+    let columns: Vec<(Option<String>, ColumnDef)> = ctx
+        .tables_in_scope()
+        .iter()
+        .flat_map(|scoped| {
+            let qualifier = multi.then(|| scoped.qualifier.clone());
+            scoped
+                .table
+                .columns
+                .iter()
+                .filter(|column| is_pg_type(column.data_type))
+                .map(move |column| (qualifier.clone(), column.clone()))
+        })
+        .collect();
+    let mut choices: Vec<(&'static str, usize, DataType)> = Vec::new();
+    let mut removed = BTreeSet::new();
+    for (index, (_, column)) in columns.iter().enumerate() {
+        for aggregate in PG_AGGREGATE_FUNCTIONS {
+            if !aggregate.accepts.contains(&column.data_type)
+                || (aggregate.order_dependent && !order_dependent)
+            {
+                continue;
+            }
+            if !aggregate.generated_by(policy) {
+                removed.extend(aggregate.gap);
+                continue;
+            }
+            choices.push((
+                aggregate.name,
+                index,
+                aggregate.result_type(column.data_type),
+            ));
+        }
+    }
+    for gap in removed {
+        ctx.record_avoided_gap(gap);
+    }
+    choices.retain(|(_, _, result)| want.is_none_or(|want| *result == want));
+    let (name, index, _) = *ctx
+        .choose(&choices)
+        .ok_or_else(|| GenError::exhausted("aggregate", "no column to aggregate"))?;
+    let (qualifier, column) = columns[index].clone();
+    let arg = Expr::column_ref(ctx, qualifier, column.name.clone());
+    let distinct = ctx.gen_bool_with_prob(config.aggregate_distinct_probability);
+    let mut args = vec![arg.clone()];
+    if name == "string_agg" {
+        args.push(Expr::literal(ctx, Literal::Text(",".to_string())));
+    }
+    // Ordering by the argument itself is a total order of the values that
+    // reach the aggregate, and it is the only ORDER BY that PostgreSQL allows
+    // with DISTINCT.
+    let order_by = if ordered {
+        vec![aggregate_order_item(ctx, arg)]
+    } else {
+        Vec::new()
+    };
+    let filter = if ctx.gen_bool_with_prob(config.aggregate_filter_probability) {
+        Some(Box::new(generate_aggregate_filter(generator, ctx)?))
+    } else {
+        None
+    };
+    let Expr::FunctionCall(mut call) = Expr::function_call(ctx, name.to_string(), args) else {
+        unreachable!("function_call builds a function call");
+    };
+    call.distinct = distinct;
+    call.order_by = order_by;
+    call.filter = filter;
+    let call = Expr::FunctionCall(call);
+    // The sum of a bigint is a numeric, and of a smallint or an integer a
+    // bigint. The cast gives every sum of integers one type.
+    if name == "sum" && column.data_type == DataType::Integer {
+        Ok(Expr::cast_as(ctx, call, DataType::Numeric, "numeric"))
+    } else {
+        Ok(call)
+    }
+}
+
+/// Generate `COUNT(*)`, sometimes with a FILTER clause.
+#[trace_gen(Origin::CountStar)]
+fn generate_count_star<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Result<Expr, GenError> {
+    let Expr::FunctionCall(mut call) = Expr::count_star(ctx) else {
+        unreachable!();
+    };
+    if ctx.gen_bool_with_prob(generator.policy().expr_config.aggregate_filter_probability) {
+        call.filter = Some(Box::new(generate_aggregate_filter(generator, ctx)?));
+    }
+    Ok(Expr::FunctionCall(call))
+}
+
 fn aggregate_order_item(ctx: &mut Context, expr: Expr) -> OrderByItem {
     OrderByItem {
         expr,
@@ -759,6 +1032,9 @@ fn generate_having<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Expr, GenError> {
+    if generator.policy().dialect == Dialect::Postgres {
+        return generate_typed_having(generator, ctx);
+    }
     let agg = generate_aggregate_call(generator, ctx)?;
     let ops = BinOp::comparison();
     let op = *ctx
@@ -767,6 +1043,48 @@ fn generate_having<C: Capabilities>(
     let lit = generate_literal(ctx, DataType::Integer, generator.policy());
     let right = Expr::literal(ctx, lit);
     Ok(Expr::binary_op(ctx, agg, op, right))
+}
+
+/// Generate the PostgreSQL HAVING clause: an aggregate compared with a
+/// literal of its type.
+fn generate_typed_having<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Result<Expr, GenError> {
+    // `count` gives an integer for every column, so integer is always there.
+    let mut types = vec![DataType::Integer];
+    types.extend(
+        ctx.tables_in_scope()
+            .iter()
+            .flat_map(|scoped| scoped.table.columns.iter())
+            .map(|column| column.data_type)
+            .filter(|data_type| is_pg_type(*data_type)),
+    );
+    let want = types[ctx.gen_range(types.len())];
+    let (aggregate, result_type) = match generate_typed_aggregate_call(generator, ctx, Some(want)) {
+        Ok(aggregate) => (aggregate, want),
+        Err(_) => (
+            generate_typed_aggregate_call(generator, ctx, Some(DataType::Integer))?,
+            DataType::Integer,
+        ),
+    };
+    const OPERATORS: [BinOp; 6] = [
+        BinOp::Eq,
+        BinOp::Ne,
+        BinOp::Lt,
+        BinOp::Le,
+        BinOp::Gt,
+        BinOp::Ge,
+    ];
+    let op = OPERATORS[ctx.gen_range(OPERATORS.len())];
+    let literal = generate_pg_literal(
+        ctx,
+        result_type,
+        PgValueLimit::Unlimited,
+        &generator.policy().literal_config,
+    );
+    let right = typed_literal_expr(ctx, literal, result_type);
+    Ok(Expr::binary_op(ctx, aggregate, op, right))
 }
 
 /// Generate ORDER BY clause for a grouped query.
@@ -1336,7 +1654,7 @@ fn select_nulls_order(
 /// Picks a random number of joins (1..=max_joins), selects join types by weight,
 /// and generates NATURAL, USING, or ON constraints. Each joined table is pushed
 /// into the current scope before generating its constraint.
-pub(crate) fn generate_join_clauses<C: Capabilities>(
+pub(super) fn generate_join_clauses<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Vec<JoinClause>, GenError> {
@@ -1368,6 +1686,7 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
                 type_weights.right,
                 type_weights.full,
                 type_weights.cross,
+                type_weights.comma,
             ];
             match ctx.weighted_index(&weights) {
                 Some(0) => JoinType::Inner,
@@ -1375,6 +1694,7 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
                 Some(2) => JoinType::Right,
                 Some(3) => JoinType::Full,
                 Some(4) => JoinType::Cross,
+                Some(5) => JoinType::Comma,
                 _ => JoinType::Inner,
             }
         })
@@ -1382,10 +1702,17 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
     let from_has_right_or_full = join_types
         .iter()
         .any(|join_type| matches!(join_type, JoinType::Right | JoinType::Full));
+    let postgres = generator.policy().dialect == Dialect::Postgres;
+    // PostgreSQL reports a USING or NATURAL name that several left tables
+    // share as ambiguous for every join type, where SQLite does so only with
+    // a RIGHT or FULL join in the FROM list.
+    let check_merged_names = from_has_right_or_full || postgres;
 
     for join_type in join_types {
         // Pick table (with self-join probability)
-        let is_self_join = ctx.gen_bool_with_prob(join_config.self_join_probability);
+        // A subquery in FROM has no name that a join can repeat.
+        let is_self_join = primary_table.name != DERIVED_TABLE_ALIAS
+            && ctx.gen_bool_with_prob(join_config.self_join_probability);
         let joined_table = if is_self_join {
             primary_table.clone()
         } else {
@@ -1399,7 +1726,13 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
         let needs_alias = table_name_is_already_in_scope
             || ctx.gen_bool_with_prob(generator.policy().select_config.table_alias_probability);
         let alias = if needs_alias {
-            Some(ctx.next_table_alias())
+            let mut alias = ctx.next_table_alias();
+            // The FROM table can have a random alias of the same form, and
+            // PostgreSQL rejects a name that two FROM entries share.
+            while postgres && ctx.tables_in_scope().iter().any(|t| t.qualifier == alias) {
+                alias = ctx.next_table_alias();
+            }
+            Some(alias)
         } else {
             None
         };
@@ -1407,35 +1740,42 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
         // Push joined table into scope so ON condition and subsequent clauses see it
         ctx.push_table(joined_table.clone(), alias.clone());
 
-        let natural = join_type != JoinType::Cross
+        let natural = !matches!(join_type, JoinType::Cross | JoinType::Comma)
             && ctx.gen_bool_with_prob(join_config.natural_join_probability)
-            && (!from_has_right_or_full || !natural_join_has_ambiguous_column(ctx, &joins));
+            && (!check_merged_names || !natural_join_has_ambiguous_column(ctx, &joins))
+            && (!postgres || natural_join_columns_have_one_type(ctx));
         let origin = match join_type {
             JoinType::Inner => Origin::Join,
             JoinType::Left => Origin::LeftJoin,
             JoinType::Right => Origin::RightJoin,
             JoinType::Full => Origin::FullJoin,
             JoinType::Cross => Origin::CrossJoin,
+            JoinType::Comma => Origin::CommaJoin,
         };
         let constraint = ctx.scope(origin, |ctx| -> Result<_, GenError> {
             if natural {
                 ctx.scope(Origin::NaturalJoin, |_| {});
                 return Ok(None);
             }
-            if join_type == JoinType::Cross
-                || !ctx.gen_bool_with_prob(join_config.join_constraint_probability)
+            // PostgreSQL requires ON or USING on every join but CROSS.
+            if matches!(join_type, JoinType::Cross | JoinType::Comma)
+                || (!postgres && !ctx.gen_bool_with_prob(join_config.join_constraint_probability))
             {
                 return Ok(None);
             }
             if ctx.gen_bool_with_prob(join_config.using_probability) {
-                let columns = generate_join_using_columns(ctx, &joins, from_has_right_or_full);
+                let columns =
+                    generate_join_using_columns(ctx, &joins, check_merged_names, postgres);
                 if !columns.is_empty() {
                     return Ok(Some(JoinConstraint::Using(columns)));
                 }
             }
-            Ok(Some(JoinConstraint::On(generate_join_on_condition(
-                generator, ctx,
-            )?)))
+            let condition = if postgres {
+                generate_pg_join_on_condition(generator, ctx, join_type)?
+            } else {
+                generate_join_on_condition(generator, ctx)?
+            };
+            Ok(Some(JoinConstraint::On(condition)))
         })?;
 
         joins.push(JoinClause {
@@ -1454,11 +1794,11 @@ pub(crate) fn generate_join_clauses<C: Capabilities>(
 /// Wrap the FROM table and the joins after it in one or more parenthesized
 /// groups. Every group starts at the FROM table, so an ON condition inside a
 /// group only uses tables that are also inside it.
-fn add_parenthesized_groups(ctx: &mut Context, joins: &mut [JoinClause]) {
+fn add_parenthesized_groups(ctx: &mut Context, joins: &mut [JoinClause], aliases: bool) {
     let group_count = ctx.gen_range_inclusive(1, joins.len());
     for _ in 0..group_count {
         let last_join = ctx.gen_range(joins.len());
-        let alias = ctx.gen_bool_with_prob(0.5).then(|| ctx.next_table_alias());
+        let alias = (aliases && ctx.gen_bool_with_prob(0.5)).then(|| ctx.next_table_alias());
         joins[last_join].closed_groups.push(alias);
     }
     ctx.scope(Origin::ParenthesizedJoin, |_| {});
@@ -1480,15 +1820,32 @@ fn natural_join_has_ambiguous_column(ctx: &Context, left_joins: &[JoinClause]) -
         .any(|right_column| !repeated_left_column_is_merged(ctx, left_joins, &right_column.name))
 }
 
+/// Return true if each right table column whose name a left table has has
+/// the type of the left column. PostgreSQL compares the columns of a NATURAL
+/// join, and finds no operator for columns of two type families.
+fn natural_join_columns_have_one_type(ctx: &Context) -> bool {
+    let (left_tables, right_table) = join_inputs(ctx);
+    right_table.columns.iter().all(|right_column| {
+        left_tables
+            .iter()
+            .flat_map(|scoped| scoped.table.columns.iter())
+            .filter(|left_column| left_column.name == right_column.name)
+            .all(|left_column| left_column.data_type == right_column.data_type)
+    })
+}
+
 /// Select column names for a USING clause.
 ///
-/// Each name occurs in both inputs. When the FROM list has a RIGHT or FULL join,
-/// prior USING or NATURAL joins must merge repeated left names. SQLite otherwise
-/// reports ambiguity.
+/// Each name occurs in both inputs. With `check_merged_names` (a RIGHT or
+/// FULL join in the FROM list in SQLite, every join in PostgreSQL), prior
+/// USING or NATURAL joins must merge repeated left names; otherwise the name
+/// is ambiguous. With `same_type`, the left and right columns of a name must
+/// have one type, because PostgreSQL compares them.
 fn generate_join_using_columns(
     ctx: &mut Context,
     left_joins: &[JoinClause],
-    from_has_right_or_full: bool,
+    check_merged_names: bool,
+    same_type: bool,
 ) -> Vec<String> {
     let (left_tables, right_table) = join_inputs(ctx);
     // A generated CTE can expose a name more than once. USING accepts each name once.
@@ -1501,8 +1858,14 @@ fn generate_join_using_columns(
                 && left_tables
                     .iter()
                     .any(|table| has_column(&table.table, &right_column.name))
-                && (!from_has_right_or_full
+                && (!check_merged_names
                     || repeated_left_column_is_merged(ctx, left_joins, &right_column.name))
+                && (!same_type
+                    || left_tables
+                        .iter()
+                        .flat_map(|table| table.table.columns.iter())
+                        .filter(|left_column| left_column.name == right_column.name)
+                        .all(|left_column| left_column.data_type == right_column.data_type))
         })
         .map(|column| column.name.clone())
         .collect();
@@ -1552,7 +1915,7 @@ fn has_column(table: &Table, name: &str) -> bool {
 /// With `equi_join_probability`, this generates `left.col = right.col`.
 /// Otherwise, it compares those columns with a non-equality operator. For a join
 /// chain, the left column can come from any table in the current left input.
-pub(crate) fn generate_join_on_condition<C: Capabilities>(
+fn generate_join_on_condition<C: Capabilities>(
     generator: &SqlGen<C>,
     ctx: &mut Context,
 ) -> Result<Expr, GenError> {
@@ -1597,6 +1960,63 @@ pub(crate) fn generate_join_on_condition<C: Capabilities>(
     };
     let left_expr = Expr::column_ref(ctx, Some(left_scope.qualifier), left_name);
     let right_expr = Expr::column_ref(ctx, Some(right_scope.qualifier), right_name);
+    Ok(Expr::binary_op(ctx, left_expr, op, right_expr))
+}
+
+/// Generate the ON condition of a PostgreSQL join: a comparison of a left and
+/// a right column of one type, or, when no two columns have one type, a
+/// boolean expression. A FULL JOIN gets an equality, because PostgreSQL runs
+/// a FULL JOIN only on conditions it can merge or hash, and `TRUE` when no
+/// columns compare.
+fn generate_pg_join_on_condition<C: Capabilities>(
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+    join_type: JoinType,
+) -> Result<Expr, GenError> {
+    let (left_tables, right_table) = join_inputs(ctx);
+    let right_qualifier = ctx.tables_in_scope()[left_tables.len()].qualifier.clone();
+    let pairs: Vec<(String, String, String)> = left_tables
+        .iter()
+        .flat_map(|left| {
+            left.table.columns.iter().flat_map(move |left_column| {
+                right_table
+                    .columns
+                    .iter()
+                    .filter(move |right_column| {
+                        is_pg_type(left_column.data_type)
+                            && right_column.data_type == left_column.data_type
+                    })
+                    .map(move |right_column| {
+                        (
+                            left.qualifier.clone(),
+                            left_column.name.clone(),
+                            right_column.name.clone(),
+                        )
+                    })
+            })
+        })
+        .collect();
+    let Some((left_qualifier, left_name, right_name)) = ctx.choose(&pairs).cloned() else {
+        return match join_type {
+            JoinType::Full => Ok(Expr::literal(ctx, Literal::Boolean(true))),
+            JoinType::Inner
+            | JoinType::Left
+            | JoinType::Right
+            | JoinType::Cross
+            | JoinType::Comma => generate_typed_expr(generator, ctx, 0, DataType::Boolean),
+        };
+    };
+    let join_config = &generator.policy().select_config.join_config;
+    let op = if join_type == JoinType::Full
+        || ctx.gen_bool_with_prob(join_config.equi_join_probability)
+    {
+        BinOp::Eq
+    } else {
+        let non_equality_ops = [BinOp::Ne, BinOp::Lt, BinOp::Le, BinOp::Gt, BinOp::Ge];
+        non_equality_ops[ctx.gen_range(non_equality_ops.len())]
+    };
+    let left_expr = Expr::column_ref(ctx, Some(left_qualifier), left_name);
+    let right_expr = Expr::column_ref(ctx, Some(right_qualifier), right_name);
     Ok(Expr::binary_op(ctx, left_expr, op, right_expr))
 }
 
@@ -1740,7 +2160,7 @@ fn generate_compound_arms<C: Capabilities>(
                 distinct: false,
                 columns,
                 from: Some(FromClause {
-                    table: table_name,
+                    source: FromSource::Table(table_name),
                     alias: None,
                 }),
                 where_clause,
@@ -1848,6 +2268,7 @@ pub fn generate_with_clause<C: Capabilities>(
                 .map(|(alias, orig)| ColumnDef {
                     name: alias.clone(),
                     data_type: orig.data_type,
+                    declared_type: None,
                     nullable: true,
                     primary_key: false,
                     unique: false,
@@ -1892,7 +2313,7 @@ fn generate_cte_inner_select<C: Capabilities>(
         .clone();
 
     ctx.with_table_scope([(table, None)], |ctx| {
-        generate_select_impl_inner(&inner_gen, ctx, SelectMode::Full)
+        generate_select_impl_inner(&inner_gen, ctx, SelectMode::Full, None)
     })
 }
 
@@ -1910,16 +2331,20 @@ fn derive_effective_columns<C: Capabilities>(
     let cols = if select.columns.is_empty() {
         // SELECT * — expand from the FROM table
         if let Some(from) = &select.from {
-            let table_name = &from.table;
+            // A derived table is not in the schema or CTE lists, so it gets the fallback.
+            let table_name = match &from.source {
+                FromSource::Table(name) => name.as_str(),
+                FromSource::Derived(_) => "",
+            };
             // Check schema tables
             if let Some(t) = generator
                 .schema()
                 .tables
                 .iter()
-                .find(|t| &t.name == table_name)
+                .find(|t| t.name == table_name)
             {
                 t.columns.clone()
-            } else if let Some(t) = cte_tables.iter().find(|t| &t.name == table_name) {
+            } else if let Some(t) = cte_tables.iter().find(|t| t.name == table_name) {
                 // Check CTE tables
                 t.columns.clone()
             } else {
@@ -2042,12 +2467,54 @@ fn generate_recursive_cte<C: Capabilities>(
     todo!("recursive CTE generation")
 }
 
+/// Generate a SELECT to use as a subquery in FROM, and a table that describes
+/// its result columns. The table is named `DERIVED_TABLE_ALIAS`. Returns
+/// `None` for `SELECT *` and for result columns with the same name, because
+/// the outer query cannot refer to those columns by name.
 #[trace_gen(Origin::DerivedTable)]
 fn generate_derived_table<C: Capabilities>(
-    _generator: &SqlGen<C>,
-    _ctx: &mut Context,
-) -> Result<(), GenError> {
-    todo!("derived table generation")
+    generator: &SqlGen<C>,
+    ctx: &mut Context,
+) -> Result<Option<(SelectStmt, Table)>, GenError> {
+    let mut select = generate_cte_inner_select(generator, ctx)?;
+    if select.columns.is_empty() {
+        return Ok(None);
+    }
+    let schema_names: Vec<String> = generator
+        .schema()
+        .tables
+        .iter()
+        .map(|t| t.name.clone())
+        .collect();
+    let column_types = derive_effective_columns(&select, generator, &[], &schema_names);
+    // A bare column keeps its own name so that an ORDER BY on a compound
+    // SELECT, which must name a result column, still finds it.
+    for (i, column) in select.columns.iter_mut().enumerate() {
+        if column.alias.is_none() {
+            column.alias = Some(match &column.expr {
+                Expr::ColumnRef(column_ref) => column_ref.column.clone(),
+                _ => format!("c{i}"),
+            });
+        }
+    }
+    let names: Vec<String> = select
+        .columns
+        .iter()
+        .map(|column| column.alias.clone().unwrap())
+        .collect();
+    let has_duplicate_name = names
+        .iter()
+        .enumerate()
+        .any(|(i, name)| names[..i].iter().any(|n| n.eq_ignore_ascii_case(name)));
+    if has_duplicate_name {
+        return Ok(None);
+    }
+    let columns = names
+        .into_iter()
+        .zip(column_types)
+        .map(|(name, column)| ColumnDef::new(name, column.data_type))
+        .collect();
+    Ok(Some((select, Table::new(DERIVED_TABLE_ALIAS, columns))))
 }
 
 #[trace_gen(Origin::AggregateFilter)]
@@ -2081,9 +2548,66 @@ mod tests {
     }
 
     #[test]
+    fn select_generation_includes_query_shapes() {
+        let schema = SchemaBuilder::new()
+            .table(Table::new(
+                "users",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("name", DataType::Text),
+                ],
+            ))
+            .table(Table::new(
+                "orders",
+                vec![
+                    ColumnDef::new("id", DataType::Integer).primary_key(),
+                    ColumnDef::new("amount", DataType::Real),
+                ],
+            ))
+            .build();
+        let mut policy = Policy::default();
+        policy.select_config.join_config.join_probability = 0.5;
+        let generator: SqlGen<Full> = SqlGen::new(schema, policy);
+        let mut seen = [false; 4];
+        for seed in 0..2000 {
+            let mut ctx = Context::new_with_seed(seed);
+            let Ok(stmt) = generate_select(&generator, &mut ctx) else {
+                continue;
+            };
+            let sql = stmt.to_string();
+            seen[0] |= sql.contains("COUNT(*)");
+            seen[1] |= !sql.contains(" FROM ");
+            seen[2] |= sql.contains(" FROM (SELECT ") && sql.contains(") AS derived");
+            seen[3] |= sql.contains(", users") || sql.contains(", orders");
+        }
+        assert!(seen.into_iter().all(|seen| seen), "{seen:?}");
+    }
+
+    #[test]
+    fn derived_table_names_every_result_column() {
+        let generator = test_generator();
+        let mut generated = 0;
+        for seed in 0..300 {
+            let mut ctx = Context::new_with_seed(seed);
+            let Some((select, table)) = generate_derived_table(&generator, &mut ctx).unwrap()
+            else {
+                continue;
+            };
+            generated += 1;
+            assert_eq!(table.name, DERIVED_TABLE_ALIAS);
+            assert_eq!(table.columns.len(), select.columns.len());
+            for (column, def) in select.columns.iter().zip(&table.columns) {
+                assert_eq!(column.alias.as_deref(), Some(def.name.as_str()));
+            }
+        }
+        assert!(generated > 0);
+    }
+
+    #[test]
     fn aggregate_generation_includes_ordering() {
         let mut policy = Policy::default();
         policy.expr_config.aggregate_filter_probability = 0.0;
+        policy.expr_config.count_star_probability = 0.0;
         let generator: SqlGen<Full> = SqlGen::new(test_generator().schema().clone(), policy);
         let table = generator.schema().tables[0].clone();
         let mut ordered = 0;
@@ -2202,7 +2726,8 @@ mod tests {
         let mut generated_rows_frame = false;
         for seed in 0..100 {
             let mut ctx = Context::new_with_seed(seed);
-            let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full).unwrap();
+            let select =
+                generate_select_impl(&generator, &mut ctx, SelectMode::Full, None).unwrap();
             let sql = select.to_string();
             if sql.contains(" ROWS BETWEEN ") {
                 assert!(
@@ -2261,7 +2786,8 @@ mod tests {
 
         for seed in 0..500 {
             let mut ctx = Context::new_with_seed(seed);
-            let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full).unwrap();
+            let select =
+                generate_select_impl(&generator, &mut ctx, SelectMode::Full, None).unwrap();
             let sql = select.to_string();
             let has_explicit_frame = [
                 (" ROWS BETWEEN ", &mut saw_rows),
@@ -2335,7 +2861,8 @@ mod tests {
 
         for seed in 0..500 {
             let mut ctx = Context::new_with_seed(seed);
-            let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full).unwrap();
+            let select =
+                generate_select_impl(&generator, &mut ctx, SelectMode::Full, None).unwrap();
             let sql = select.to_string();
             let is_offset_range = sql.contains(" RANGE BETWEEN ")
                 && (sql.contains(" PRECEDING") || sql.contains(" FOLLOWING"));
@@ -2399,7 +2926,8 @@ mod tests {
 
         for seed in 0..2000 {
             let mut ctx = Context::new_with_seed(seed);
-            let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full).unwrap();
+            let select =
+                generate_select_impl(&generator, &mut ctx, SelectMode::Full, None).unwrap();
             let sql = select.to_string();
 
             saw_no_others |= sql.contains(" EXCLUDE NO OTHERS");
@@ -2536,7 +3064,7 @@ mod tests {
                 .unwrap();
 
         for arm in arms {
-            assert_eq!(arm.from.unwrap().table, "mixed");
+            assert_eq!(arm.from.unwrap().source.to_string(), "mixed");
             assert_eq!(arm.columns[0].expr.to_string(), "integer_value");
             assert_eq!(arm.columns[1].expr.to_string(), "real_value");
         }
@@ -2589,7 +3117,7 @@ mod tests {
         let generator: SqlGen<Full> = SqlGen::new(schema, policy);
         let mut ctx = Context::new_with_seed(42);
 
-        let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full).unwrap();
+        let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None).unwrap();
         let sql = select.to_string();
         assert!(
             sql.contains("GROUP BY"),
@@ -2615,7 +3143,7 @@ mod tests {
         let generator: SqlGen<Full> = SqlGen::new(schema, policy);
         let mut ctx = Context::new_with_seed(42);
 
-        let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full).unwrap();
+        let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None).unwrap();
         let sql = select.to_string();
         assert!(
             sql.contains("DISTINCT"),
@@ -2647,7 +3175,7 @@ mod tests {
         let mut found_expr_order_by = false;
         for seed in 0..50 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 let sql = select.to_string();
                 if sql.contains("ORDER BY") {
                     // Expression ORDER BY will contain operators or function calls,
@@ -2698,7 +3226,7 @@ mod tests {
         let mut found_nulls = false;
         for seed in 0..30 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 let sql = select.to_string();
                 if sql.contains("NULLS FIRST") || sql.contains("NULLS LAST") {
                     found_nulls = true;
@@ -2770,7 +3298,7 @@ mod tests {
         let generator: SqlGen<Full> = SqlGen::new(schema, policy);
         let mut ctx = Context::new_with_seed(42);
 
-        let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full).unwrap();
+        let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None).unwrap();
         let sql = select.to_string();
         assert!(
             !sql.contains("HAVING"),
@@ -2823,7 +3351,7 @@ mod tests {
         let mut found_join = false;
         for seed in 0..50 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 let sql = select.to_string();
                 if sql.contains("JOIN") {
                     found_join = true;
@@ -2871,7 +3399,8 @@ mod tests {
         let mut found_aliased_group = false;
         for seed in 0..100 {
             let mut ctx = Context::new_with_seed(seed);
-            let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full).unwrap();
+            let select =
+                generate_select_impl(&generator, &mut ctx, SelectMode::Full, None).unwrap();
             let group_count: usize = select
                 .joins
                 .iter()
@@ -2903,6 +3432,7 @@ mod tests {
                     right: 1,
                     full: 1,
                     cross: 0,
+                    comma: 0,
                 },
                 natural_join_probability: 0.0,
                 join_constraint_probability: 1.0,
@@ -3024,6 +3554,7 @@ mod tests {
                     right: 1,
                     full: 1,
                     cross: 0,
+                    comma: 0,
                 },
                 natural_join_probability: 0.25,
                 join_constraint_probability: 0.75,
@@ -3095,6 +3626,7 @@ mod tests {
                     right: 0,
                     full: 0,
                     cross: 0,
+                    comma: 0,
                 },
                 natural_join_probability: 1.0,
                 self_join_probability: 0.0,
@@ -3147,6 +3679,7 @@ mod tests {
                     right: 1,
                     full: 0,
                     cross: 0,
+                    comma: 0,
                 },
                 natural_join_probability: 0.0,
                 join_constraint_probability: 1.0,
@@ -3239,7 +3772,7 @@ mod tests {
         );
 
         let columns = ctx.with_table_scope([(left, None), (right, None)], |ctx| {
-            generate_join_using_columns(ctx, &[], true)
+            generate_join_using_columns(ctx, &[], true, false)
         });
 
         assert_eq!(columns, ["x"]);
@@ -3283,7 +3816,7 @@ mod tests {
         let mut found_qualified = false;
         for seed in 0..100 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 if !select.joins.is_empty() {
                     let sql = select.to_string();
                     // With multiple tables, column refs should be qualified (contain a dot)
@@ -3333,7 +3866,7 @@ mod tests {
         let mut found_self_join = false;
         for seed in 0..50 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 if !select.joins.is_empty() {
                     let sql = select.to_string();
                     // Self-join should have aliases (AS tN)
@@ -3377,7 +3910,7 @@ mod tests {
 
         for seed in 0..200 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 if select.group_by.is_some() {
                     continue; // skip grouped (shouldn't happen with prob 0.0)
                 }
@@ -3414,7 +3947,8 @@ mod tests {
 
         for seed in 0..50 {
             let mut ctx = Context::new_with_seed(seed);
-            let select = generate_select_impl(&generator, &mut ctx, SelectMode::Full).unwrap();
+            let select =
+                generate_select_impl(&generator, &mut ctx, SelectMode::Full, None).unwrap();
             assert!(select.limit.is_some(), "Expected LIMIT to be present");
             assert!(
                 !select.order_by.is_empty(),
@@ -3445,7 +3979,7 @@ mod tests {
         let mut found_cte = false;
         for seed in 0..50 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 let sql = select.to_string();
                 if sql.contains("WITH") && sql.contains("AS") {
                     found_cte = true;
@@ -3476,7 +4010,7 @@ mod tests {
 
         for seed in 0..50 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 if let Some(with) = &select.with_clause {
                     for cte in &with.ctes {
                         // Inner CTE query should NOT have its own WITH clause
@@ -3510,7 +4044,8 @@ mod tests {
         // Scalar mode should never get CTEs
         for seed in 0..50 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Scalar) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Scalar, None)
+            {
                 assert!(
                     select.with_clause.is_none(),
                     "Scalar subquery should not have CTE"
@@ -3544,7 +4079,7 @@ mod tests {
         let mut ctx = Context::new_with_seed(7);
         let select = ctx
             .with_table_scope([(outer, Some("outer".to_string()))], |ctx| {
-                generate_select_impl(&generator, ctx, SelectMode::Scalar)
+                generate_select_impl(&generator, ctx, SelectMode::Scalar, None)
             })
             .unwrap();
         let sql = select.to_string();
@@ -3585,7 +4120,7 @@ mod tests {
             let mut ctx = Context::new_with_seed(7);
             let select = ctx
                 .with_table_scope([(outer.clone(), Some("outer".to_string()))], |ctx| {
-                    generate_select_impl(&generator, ctx, mode)
+                    generate_select_impl(&generator, ctx, mode, None)
                 })
                 .unwrap();
             let sql = select.to_string();
@@ -3667,10 +4202,10 @@ mod tests {
         let mut found_cte_from = false;
         for seed in 0..200 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 if select.with_clause.is_some() {
                     if let Some(from) = &select.from {
-                        if from.table.starts_with("cte_") {
+                        if from.source.to_string().starts_with("cte_") {
                             found_cte_from = true;
                             break;
                         }
@@ -3709,7 +4244,7 @@ mod tests {
         let mut found_cte_join = false;
         for seed in 0..200 {
             let mut ctx = Context::new_with_seed(seed);
-            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full) {
+            if let Ok(select) = generate_select_impl(&generator, &mut ctx, SelectMode::Full, None) {
                 if select.with_clause.is_some() {
                     let sql = select.to_string();
                     if sql.contains("JOIN cte_") {

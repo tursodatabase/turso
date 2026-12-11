@@ -22,6 +22,8 @@ pub(crate) enum VirtualTableType {
 pub struct VirtualTable {
     pub(crate) name: String,
     pub columns: Vec<Column>,
+    /// Whether the columns have the types that their declarations name, as the columns of a STRICT table do.
+    pub(crate) strict: bool,
     pub(crate) kind: VTabKind,
     pub(crate) vtab_type: VirtualTableType,
     // identifier to tie a cursor to a specific instantiated virtual table instance
@@ -31,6 +33,8 @@ pub struct VirtualTable {
     // Whether this virtual table is safe to use from within triggers and views.
     // Corresponds to SQLite's SQLITE_VTAB_INNOCUOUS flag.
     pub innocuous: bool,
+    /// The rules that compare the names of the columns.
+    pub(crate) ident_rules: &'static dyn crate::schema::ident::IdentRules,
 }
 
 impl VirtualTable {
@@ -48,7 +52,10 @@ impl VirtualTable {
     /// Wrap an `InternalVirtualTable` implementation so it can appear in a
     /// `Schema`'s catalog. The table's `name()` becomes the catalog name and
     /// its `columns()` give the column metadata.
-    pub(crate) fn wrap_internal_table<T>(table: T) -> crate::Result<Arc<VirtualTable>>
+    pub(crate) fn wrap_internal_table<T>(
+        table: T,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
+    ) -> crate::Result<Arc<VirtualTable>>
     where
         T: InternalVirtualTable + 'static,
     {
@@ -59,6 +66,7 @@ impl VirtualTable {
             &columns,
             VTabKind::TableValuedFunction,
             Arc::new(RwLock::new(table)),
+            ident_rules,
         )?))
     }
 
@@ -71,15 +79,18 @@ impl VirtualTable {
         columns: &[ast::ColumnDefinition],
         kind: VTabKind,
         table: Arc<RwLock<dyn InternalVirtualTable>>,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
     ) -> crate::Result<Self> {
         Ok(VirtualTable {
             name,
             columns: Self::columns_from_definitions(columns)?,
+            strict: false,
             kind,
             vtab_type: VirtualTableType::Internal(table),
             vtab_id: 0,
             is_droppable: false,
             innocuous: true,
+            ident_rules,
         })
     }
 
@@ -120,14 +131,17 @@ impl VirtualTable {
             )));
         };
 
+        let (columns, strict) = Self::resolve_columns(dialect, schema)?;
         let vtab = VirtualTable {
             name: name.to_owned(),
-            columns: Self::resolve_columns(dialect, schema)?,
+            columns,
+            strict,
             kind: VTabKind::TableValuedFunction,
             vtab_type,
             vtab_id: 0,
             is_droppable: false,
             innocuous: module.is_some_and(|module| module.implementation.innocuous()),
+            ident_rules: dialect.ident_rules(),
         };
         Ok(Arc::new(vtab))
     }
@@ -161,14 +175,17 @@ impl VirtualTable {
         let module = syms.vtab_modules.get(module_name);
         let (vtab_type, schema) =
             crate::ext::create_virtual_table(module_name, module, args, VTabKind::VirtualTable)?;
+        let (columns, strict) = Self::resolve_columns(dialect, schema)?;
         let vtab = VirtualTable {
             name: tbl_name.unwrap_or(module_name).to_owned(),
-            columns: Self::resolve_columns(dialect, schema)?,
+            columns,
+            strict,
             kind: VTabKind::VirtualTable,
             vtab_type,
             vtab_id: VTAB_ID_COUNTER.fetch_add(1, Ordering::Acquire),
             is_droppable: true,
             innocuous: module.is_some_and(|module| module.implementation.innocuous()),
+            ident_rules: dialect.ident_rules(),
         };
         Ok(Arc::new(vtab))
     }
@@ -176,14 +193,20 @@ impl VirtualTable {
     pub(crate) fn resolve_columns(
         dialect: &(impl crate::dialect::Dialect + ?Sized),
         schema: String,
-    ) -> crate::Result<Vec<Column>> {
+    ) -> crate::Result<(Vec<Column>, bool)> {
         if let ast::Cmd::Stmt(ast::Stmt::CreateTable {
-            body: ast::CreateTableBody::ColumnsAndConstraints { columns, .. },
+            body:
+                ast::CreateTableBody::ColumnsAndConstraints {
+                    columns, options, ..
+                },
             ..
         }) = crate::dialect::parse_statement(dialect, &schema)?.ok_or_else(|| {
             LimboError::ParseError("Failed to parse schema from virtual table module".to_string())
         })? {
-            Self::columns_from_definitions(&columns)
+            Ok((
+                Self::columns_from_definitions(&columns)?,
+                options.contains_strict(),
+            ))
         } else {
             Err(LimboError::ParseError(
                 "Failed to parse schema from virtual table module".to_string(),
@@ -194,10 +217,18 @@ impl VirtualTable {
     pub(crate) fn columns_from_definitions(
         definitions: &[ast::ColumnDefinition],
     ) -> crate::Result<Vec<Column>> {
-        let mut columns = definitions
-            .iter()
-            .map(|definition| Column::from_definition(definition, FromDefinitionFlags::empty()))
-            .collect::<crate::Result<Vec<Column>>>()?;
+        // A table keeps its columns for as long as the schema has it. A collect
+        // of results does not know the length: the list has room for at least
+        // four columns, and doubles its room when it is full.
+        let mut columns: Vec<Column> = Vec::new();
+        columns.try_reserve_exact(definitions.len())?;
+        for definition in definitions {
+            // The room is reserved, so the push does not allocate.
+            columns.push(Column::from_definition(
+                definition,
+                FromDefinitionFlags::empty(),
+            )?);
+        }
         // Like SQLite, HIDDEN marks the column and is not part of its declared type.
         for column in columns.iter_mut().filter(|column| column.hidden()) {
             column.ty_str = column

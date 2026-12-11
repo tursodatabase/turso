@@ -3,7 +3,7 @@
 use super::{FormatName, RegisteredType};
 use crate::error::sqlstate_error;
 use turso_core::ast;
-use turso_core::types::{StorageClass, TextInput, Type};
+use turso_core::types::{Order, TextInput, Type};
 use turso_core::{LimboError, Result, Value};
 use turso_pg_parser::sqlstate::{
     SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_INVALID_TEXT_REPRESENTATION,
@@ -34,19 +34,8 @@ impl Type for Bytea {
         Some(|_, text| bytea_input(text))
     }
 
-    fn operators(&self) -> Vec<ast::TypeOperator> {
-        vec![ast::TypeOperator {
-            op: "<".to_string(),
-            func_name: None,
-        }]
-    }
-
-    fn stored_form_sorts_in_value_order(&self) -> bool {
-        true
-    }
-
-    fn reads_as(&self) -> Option<StorageClass> {
-        Some(StorageClass::Blob)
+    fn order(&self) -> Order {
+        Order::Stored
     }
 }
 
@@ -60,7 +49,10 @@ fn bytea_input(text: &str) -> Result<Value> {
         Some(hex) => read_hex(hex)?,
         None => read_escape_format(text)?,
     };
-    Ok(Value::from_blob(bytes))
+    // A Value::Blob holds a ValueBlob, which turso_core allocates with its own
+    // allocator when it is built with --cfg nightly. Copy the bytes into one,
+    // and return an error if that allocation fails.
+    Ok(Value::from_slice(&bytes)?)
 }
 
 impl RegisteredType for Bytea {
@@ -151,7 +143,7 @@ mod tests {
 
     fn read(text: &str) -> Result<Vec<u8>, String> {
         match bytea_input(text) {
-            Ok(Value::Blob(bytes)) => Ok(bytes),
+            Ok(Value::Blob(bytes)) => Ok(bytes.to_vec()),
             Ok(other) => panic!("{other} is not a blob"),
             Err(error) => Err(error.to_string()),
         }

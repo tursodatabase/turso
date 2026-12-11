@@ -1,11 +1,12 @@
 use super::*;
+use crate::translate::alter::add_column_leaves_default_unstored;
 use crate::translate::emitter::gencol::emit_virtual_column_store;
 
 /// Read a single column from a BTreeTable cursor, transparently computing
 /// virtual generated columns inline instead of hitting `emit_column`.
 /// All bulk column-reading call sites should use this instead of
 /// `emit_column_or_rowid` directly.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn emit_table_column(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
@@ -32,7 +33,7 @@ pub fn emit_table_column(
 }
 
 #[inline(always)]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn do_emit_table_column(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
@@ -44,7 +45,10 @@ pub(super) fn do_emit_table_column(
     resolver: &Resolver,
 ) -> Result<()> {
     match column.generated_type() {
-        GeneratedType::Virtual { expr, .. } => {
+        GeneratedType::Virtual { .. } => {
+            let expr = column
+                .bound_generated_expr()
+                .expect("the column is generated");
             let end_column_emission = match self_table_context {
                 SelfTableContext::ForSelect { .. } => {
                     let end = program.allocate_label();
@@ -101,6 +105,7 @@ pub(super) fn do_emit_table_column(
     Ok(())
 }
 
+#[turso_macros::funnel(id = "table-column-read")]
 pub fn emit_stored_column(
     program: &mut ProgramBuilder,
     cursor_id: CursorID,
@@ -118,7 +123,19 @@ pub fn emit_stored_column(
             let custom_type = resolver
                 .schema()
                 .resolve_type(&column.ty_str, table.is_strict)?;
-            match (column.default.as_ref(), custom_type) {
+            // Only a row written before ADD COLUMN lacks the column, and ADD
+            // COLUMN leaves only a constant default unstored. Every row stores
+            // a column with another default, so that default is not compiled
+            // here. Its compilation can fail when the rows are fine: a
+            // dialect can change what a function that the default calls
+            // stands for.
+            let unstored_default = column.bound_default().filter(|_| {
+                column
+                    .default
+                    .as_ref()
+                    .is_some_and(|default| add_column_leaves_default_unstored(default))
+            });
+            match (unstored_default, custom_type) {
                 (Some(default_expr), Some(_)) => Some((table, column, default_expr)),
                 (Some(default_expr), None) if column.is_array() => {
                     Some((table, column, default_expr))
@@ -142,24 +159,48 @@ pub fn emit_stored_column(
         program,
         column,
         default_expr,
-        &table.name,
-        target_register,
+        &table.name.key(),
+        DefaultTarget::Register(target_register),
         resolver,
     )?;
     program.preassign_label_to_next_insn(has_field_label);
     Ok(())
 }
 
-/// Evaluates the DEFAULT of a custom-type column into `target_register` and
-/// encodes it as the type stores it.
+/// The place where emit_encoded_default writes a DEFAULT.
+pub(crate) enum DefaultTarget<'a> {
+    /// A register that holds only the DEFAULT.
+    Register(usize),
+    /// The register of column `column_index` in an INSERT row that starts at
+    /// `start_reg`. The DEFAULT replaces a NULL, so it also gets the input
+    /// type check that a value of the statement gets.
+    Row {
+        table: &'a Arc<BTreeTable>,
+        start_reg: usize,
+        column_index: usize,
+    },
+}
+
+/// Evaluates the DEFAULT of a custom-type column into `target` and encodes it
+/// as the type stores it.
 pub(crate) fn emit_encoded_default(
     program: &mut ProgramBuilder,
     column: &Column,
     default_expr: &ast::Expr,
     table_name: &str,
-    target_register: usize,
+    target: DefaultTarget,
     resolver: &Resolver,
 ) -> Result<()> {
+    let target_register = match &target {
+        DefaultTarget::Register(register) => *register,
+        DefaultTarget::Row {
+            table,
+            start_reg,
+            column_index,
+        } => table
+            .column_layout()?
+            .to_register(*start_reg, *column_index),
+    };
     translate_expr_no_constant_opt(
         program,
         None,
@@ -173,13 +214,34 @@ pub(crate) fn emit_encoded_default(
         &super::expr_type::TypeEnv::new(None, resolver),
         resolver.schema(),
     );
-    crate::translate::emitter::new_values::emit_assignment_cast(
-        program,
-        resolver,
-        column,
-        target_register,
-        &|| source.clone(),
-    )?;
+    match target {
+        DefaultTarget::Row {
+            table,
+            start_reg,
+            column_index,
+        } => {
+            let mut only_this_column = ColumnMask::default();
+            only_this_column.set(column_index)?;
+            let mut sources = vec![crate::dialect::CastSource::Unnamed; table.columns().len()];
+            sources[column_index] = source;
+            crate::translate::emitter::new_values::emit_input_conversion(
+                program,
+                resolver,
+                table,
+                start_reg,
+                &table.column_layout()?,
+                crate::translate::emitter::new_values::StatementValues::Only(&only_this_column),
+                &sources,
+            )?;
+        }
+        DefaultTarget::Register(_) => crate::translate::emitter::new_values::emit_assignment_cast(
+            program,
+            resolver,
+            column,
+            target_register,
+            &|| source.clone(),
+        )?,
+    }
     emit_custom_type_encode_columns(
         program,
         resolver,

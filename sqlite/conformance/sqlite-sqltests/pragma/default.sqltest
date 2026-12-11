@@ -272,6 +272,22 @@ expect {
     iif|-1
 }
 
+@skip-if sqlite "sqlite has no vector functions"
+test pragma-function-list-vector-concat-takes-two-args {
+    SELECT name, narg FROM pragma_function_list WHERE name = 'vector_concat';
+}
+expect {
+    vector_concat|2
+}
+
+test pragma-function-list-json-pretty-takes-one-or-two-args {
+    SELECT name, narg FROM pragma_function_list WHERE name = 'json_pretty' ORDER BY narg;
+}
+expect {
+    json_pretty|1
+    json_pretty|2
+}
+
 test pragma-function-list-scalar {
     SELECT name, builtin, type, enc, narg, flags FROM pragma_function_list WHERE name = 'upper';
 }

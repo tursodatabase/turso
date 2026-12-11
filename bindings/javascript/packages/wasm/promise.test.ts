@@ -133,7 +133,7 @@ test('implicit connect', async () => {
 })
 
 test('on-disk db large inserts', async () => {
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${crypto.randomUUID()}.db`;
     const db1 = await connect(path);
     await (await db1.prepare("CREATE TABLE t(x)")).run();
     await (await db1.prepare("INSERT INTO t VALUES (randomblob(10 * 4096 + 0))")).run();
@@ -171,7 +171,7 @@ test('on-disk db large inserts', async () => {
 // the cache can hold. While the bug is present it hangs and fails via the
 // per-test timeout; it passes once the spill write becomes non-blocking.
 test('on-disk db cache spill during large write (OPFS insert hang repro)', { timeout: 60_000 }, async () => {
-    const path = `spill-${(Math.random() * 10000) | 0}.db`;
+    const path = `spill-${crypto.randomUUID()}.db`;
     const db = await connect(path);
     await db.exec("PRAGMA cache_size=200");
     await db.exec("PRAGMA cache_spill=ON");
@@ -199,7 +199,7 @@ test('on-disk db cache spill during large write (OPFS insert hang repro)', { tim
 })
 
 test('on-disk db', async () => {
-    const path = `test-${(Math.random() * 10000) | 0}.db`;
+    const path = `test-${crypto.randomUUID()}.db`;
     const db1 = await connect(path);
     await db1.exec("CREATE TABLE t(x)");
     await db1.exec("INSERT INTO t VALUES (1), (2), (3)");

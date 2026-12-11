@@ -1,0 +1,223 @@
+# The name type holds at most 63 bytes of text. It cuts a longer text before
+# the character that would not end within 63 bytes.
+
+@database :memory:
+
+test name-is-the-type-of-a-name-column {
+    CREATE TABLE t (n name);
+    SELECT a.atttypid FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relname = 't' AND a.attname = 'n';
+}
+expect {
+    19
+}
+
+test name-cuts-a-text-of-more-than-63-bytes {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES (repeat('a', 100)), (repeat('é', 40)), ('short');
+    SELECT length(n), octet_length(n) FROM t ORDER BY 2 DESC;
+}
+expect {
+    63|63
+    31|62
+    5|5
+}
+
+test name-compares-with-text {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES ('b'), ('a');
+    SELECT n FROM t WHERE n = 'a' OR n > 'a' ORDER BY n;
+}
+expect {
+    a
+    b
+}
+
+test pg-type-describes-name {
+    SELECT typname, typlen, typcategory, typarray FROM pg_type WHERE oid = 19;
+}
+expect {
+    name|64|S|1003
+}
+
+test format-type-prints-name {
+    SELECT format_type(19, -1), format_type(1003, -1);
+}
+expect {
+    name|name[]
+}
+
+test a-subscript-of-a-name-gives-its-byte {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES ('int4');
+    SELECT n[0], n[1], n[3], n[4] = '', n[63] = '' FROM t;
+}
+expect {
+    i|n|4|t|t
+}
+
+test a-subscript-of-a-name-outside-0-to-63-is-null {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES ('int4');
+    SELECT n[-1] IS NULL, n[64] IS NULL FROM t;
+}
+expect {
+    t|t
+}
+
+test two-subscripts-of-a-name-array-are-not-a-name-subscript {
+    SELECT ('{ab,cd}'::name[])[1][1] IS NULL, (ARRAY['ab'::name])[1][0] IS NULL;
+}
+expect {
+    t|t
+}
+
+test a-subscript-of-an-array-element-is-not-a-name-subscript {
+    SELECT (ARRAY['ab', 'cd'])[1][0] IS NULL, (ARRAY['ab', 'cd'])[1][1] IS NULL;
+}
+expect {
+    t|t
+}
+
+test typname-of-pg-type-is-a-name {
+    SELECT typname[0], typname[1], typname[2], typname[3], typname[4] = ''
+    FROM pg_type WHERE oid = 23;
+}
+expect {
+    i|n|t|4|t
+}
+
+test pg-dump-tells-the-array-types-from-the-others {
+    SELECT typname, typname[0] = '_' FROM pg_type WHERE oid IN (23, 1007) ORDER BY oid;
+}
+expect {
+    int4|f
+    _int4|t
+}
+
+test a-value-casts-to-name-through-its-text {
+    SELECT true::name, 12::name, '2024-01-02'::date::name, 'a'::bytea::name, '{"a": 1}'::jsonb::name;
+}
+expect {
+    t|12|2024-01-02|\x61|{"a": 1}
+}
+
+test a-cast-to-name-cuts-the-text {
+    SELECT length(repeat('a', 100)::name), octet_length(repeat('é', 40)::name);
+}
+expect {
+    63|62
+}
+
+test name-casts-to-text-and-back {
+    SELECT 'abc'::name::text, 'abc'::text::name, 'abc'::varchar::name;
+}
+expect {
+    abc|abc|abc
+}
+
+test name-takes-the-operators-of-name-and-text {
+    SELECT typname = 'int4', typname = 'int4'::text, 'int4'::text = typname, typname < 'int5', typname ~ '^int', typname LIKE 'int%', typname NOT LIKE 'x%'
+    FROM pg_type WHERE oid = 23;
+}
+expect {
+    t|t|t|t|t|t|t
+}
+
+test pg-operator-has-the-rows-of-name {
+    SELECT count(*) FROM pg_operator WHERE oprleft = 19 OR oprright = 19;
+}
+expect {
+    26
+}
+
+@skip-if postgres "PostgreSQL also has the casts of name to and from character and character varying"
+test pg-cast-has-the-rows-of-name-and-text {
+    SELECT count(*) FROM pg_cast WHERE castsource = 19 OR casttarget = 19;
+}
+expect {
+    6
+}
+
+test a-long-text-is-cut-before-it-is-compared-with-a-name {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES (repeat('a', 70));
+    SELECT
+        count(*) FILTER (WHERE n = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+        count(*) FILTER (WHERE n >= 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'),
+        count(*) FILTER (WHERE n < 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa')
+    FROM t;
+}
+expect {
+    1|1|0
+}
+
+test a-delete-finds-a-name-by-a-long-text {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES (repeat('a', 70));
+    DELETE FROM t WHERE n = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+
+test the-names-of-the-catalogs-are-names {
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    SELECT
+        (SELECT count(*) > 0 AND count(*) = count(relname[0]) FROM pg_class),
+        (SELECT count(*) > 0 AND count(*) = count(nspname[0]) FROM pg_namespace),
+        (SELECT count(*) > 0 AND count(*) = count(attname[0]) FROM pg_attribute),
+        (SELECT count(*) > 0 AND count(*) = count(proname[0]) FROM pg_proc),
+        (SELECT count(*) > 0 AND count(*) = count(datname[0]) FROM pg_database),
+        (SELECT count(*) > 0 AND count(*) = count(amname[0]) FROM pg_am),
+        (SELECT count(*) > 0 AND count(*) = count(rolname[0]) FROM pg_roles),
+        (SELECT count(*) > 0 AND count(*) = count(oprname[0]) FROM pg_operator),
+        (SELECT count(*) > 0 AND count(*) = count(lanname[0]) FROM pg_language),
+        (SELECT count(*) > 0 AND count(*) = count(enumlabel[0]) FROM pg_enum);
+}
+expect {
+    t|t|t|t|t|t|t|t|t|t
+}
+
+test the-name-columns-of-the-system-views-are-names {
+    CREATE TABLE zz (x int);
+    CREATE INDEX zz_x ON zz (x);
+    CREATE SEQUENCE zz_seq;
+    SELECT
+        (SELECT tablename[0] FROM pg_tables WHERE tablename = 'zz'),
+        (SELECT indexname[0] FROM pg_indexes WHERE indexname = 'zz_x'),
+        (SELECT sequencename[0] FROM pg_sequences WHERE sequencename = 'zz_seq');
+}
+expect {
+    z|z|z
+}
+
+test pg-attribute-types-the-name-column-of-pg-enum-as-name {
+    SELECT atttypid FROM pg_attribute
+    WHERE attrelid = 'pg_enum'::regclass AND attname = 'enumlabel';
+}
+expect {
+    19
+}
+
+test a-name-takes-a-collation {
+    CREATE TABLE coll (n name);
+    INSERT INTO coll VALUES ('b'), ('a');
+    SELECT n FROM coll ORDER BY n COLLATE "C";
+    SELECT relname FROM pg_class WHERE relname = 'pg_class' COLLATE "C";
+}
+expect {
+    a
+    b
+    pg_class
+}
+
+test the-name-columns-of-the-catalogs-are-names-in-pg-attribute {
+    SELECT count(*) FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid
+    WHERE c.relnamespace = 11 AND c.relkind IN ('r', 'v') AND a.attname IN ('relname', 'nspname', 'attname', 'proname', 'datname', 'amname', 'rolname', 'oprname', 'lanname', 'enumlabel', 'conname', 'typname', 'tablename', 'indexname', 'sequencename', 'policyname', 'extname', 'collname')
+    AND a.atttypid <> 19;
+}
+expect {
+    0
+}

@@ -244,7 +244,10 @@ pub(crate) fn parse_condition(sql: &str) -> Option<ast::Expr> {
         return None;
     }
     match columns.remove(0) {
-        ast::ResultColumn::Expr(expr, None | Some(ast::As::ImplicitColumnName(_))) => Some(*expr),
+        ast::ResultColumn::Expr(mut expr, None | Some(ast::As::ImplicitColumnName(_))) => {
+            crate::role_keywords::restore_in_expr(&mut expr).ok()?;
+            Some(*expr)
+        }
         _ => None,
     }
 }

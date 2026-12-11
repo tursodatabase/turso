@@ -140,7 +140,7 @@ fn pull_updates_apply_mode(header: &PullUpdatesRespProtoBody) -> Result<PullUpda
 /// Servers deploy before SDK releases, so a response without the field (or
 /// with an unknown future value) comes from a page-protocol server by
 /// definition — MVCC databases only exist behind servers that advertise it.
-pub(crate) fn detect_remote_pull_protocol(header: &PullUpdatesRespProtoBody) -> RemotePullProtocol {
+fn detect_remote_pull_protocol(header: &PullUpdatesRespProtoBody) -> RemotePullProtocol {
     match PullUpdatesProtocol::try_from(header.protocol) {
         Ok(PullUpdatesProtocol::MvccLogical) => RemotePullProtocol::MvccLogical,
         Ok(PullUpdatesProtocol::Pages | PullUpdatesProtocol::Unspecified) | Err(_) => {
@@ -1598,7 +1598,7 @@ pub async fn decode_raw_mvcc_logical_log_to_file<Ctx>(
     decode_raw_mvcc_logical_log_to_staging(coro, &mut staging, body, header, source_cipher).await
 }
 
-pub(crate) async fn decode_raw_mvcc_logical_log_to_staging<Ctx>(
+async fn decode_raw_mvcc_logical_log_to_staging<Ctx>(
     coro: &Coro<Ctx>,
     txns_file: &mut ChangesFile,
     body: &[u8],
@@ -2033,44 +2033,21 @@ pub(crate) async fn pull_updates_to_staging<IO: SyncEngineIo, Ctx>(
         long_poll_timeout.map(|x| x.as_millis()).unwrap_or(0)
     );
     let mut bytes = BytesMut::new();
-
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: if logical_updates {
-            PullUpdatesStreamKind::MvccLogicalLog as i32
-        } else {
-            PullUpdatesStreamKind::Pages as i32
+    let completion = send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: if logical_updates {
+                PullUpdatesStreamKind::MvccLogicalLog as i32
+            } else {
+                PullUpdatesStreamKind::Pages as i32
+            },
+            client_revision: revision.to_string(),
+            long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
+            ..Default::default()
         },
-        server_revision: String::new(),
-        client_revision: revision.to_string(),
-        long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
-        server_pages_selector: BytesMut::new().into(),
-        server_query_selector: String::new(),
-        client_pages: BytesMut::new().into(),
-    };
-    let request = request.encode_to_vec();
-    ctx.io.network_stats.write(request.len());
-    let completion = ctx.http(
-        "POST",
-        "/pull-updates",
-        Some(request),
-        &[
-            ("content-type", "application/protobuf"),
-            ("accept-encoding", "application/protobuf"),
-        ],
     )?;
-    let Some(header) = wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
-        ctx.coro,
-        &completion,
-        &ctx.io.network_stats,
-        &mut bytes,
-    )
-    .await?
-    else {
-        return Err(Error::DatabaseSyncEngineError(
-            "no header returned in the pull-updates protobuf call".to_string(),
-        ));
-    };
+    let header = wait_pull_updates_header(ctx, &completion, &mut bytes).await?;
     tracing::info!(
         "pull_updates_v1: got header: remote_url={:?} server_revision={} stream_kind={} apply_mode={} db_size={} raw_encoding={:?} zstd_encoding={:?} mvcc_log={:?}",
         ctx.remote_url,
@@ -2091,41 +2068,7 @@ pub(crate) async fn pull_updates_to_staging<IO: SyncEngineIo, Ctx>(
     match pull_updates_stream_kind(&header)? {
         PullUpdatesStreamKind::Pages => {
             let replace_base = matches!(apply_mode, PullUpdatesApplyMode::ReplaceBase);
-            frames_file.reset(ctx.coro, ChangeKind::Pages).await?;
-
-            #[allow(clippy::arc_with_non_send_sync)]
-            let buffer = Arc::new(Buffer::new_temporary(WAL_FRAME_SIZE));
-
-            let mut page_data_opt = wait_proto_message::<Ctx, PageData>(
-                ctx.coro,
-                &completion,
-                &ctx.io.network_stats,
-                &mut bytes,
-            )
-            .await?;
-            while let Some(page_data) = page_data_opt.take() {
-                let page_id = page_data.page_id;
-                tracing::debug!("received page {}", page_id);
-                let page = decode_page(&header, page_data)?;
-                if page.len() != PAGE_SIZE {
-                    return Err(Error::DatabaseSyncEngineError(format!(
-                        "page has unexpected size: {} != {}",
-                        page.len(),
-                        PAGE_SIZE
-                    )));
-                }
-                buffer.as_mut_slice()[WAL_FRAME_HEADER..].copy_from_slice(&page);
-                page_data_opt =
-                    wait_proto_message(ctx.coro, &completion, &ctx.io.network_stats, &mut bytes)
-                        .await?;
-                let frame_info = pulled_page_frame_info(page_id, page_data_opt.is_none(), &header)?;
-                tracing::debug!("page_data_opt: {}", page_data_opt.is_some());
-                frame_info.put_to_frame_header(buffer.as_mut_slice());
-
-                frames_file.append_page(ctx.coro, buffer.clone()).await?;
-            }
-
-            frames_file.finish(ctx.coro).await?;
+            stage_pulled_page_frames(ctx, &completion, &mut bytes, &header, frames_file).await?;
 
             tracing::info!(
                 "pull_updates_v1: completed page stream: remote_url={:?} next_revision={:?} replace_base={}",
@@ -2191,7 +2134,7 @@ pub async fn wal_pull_to_file_v1<IO: SyncEngineIo, Ctx>(
     wal_pull_to_staging_v1(ctx, &mut staging, revision, long_poll_timeout).await
 }
 
-pub(crate) async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
+async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     frames_file: &mut ChangesFile,
     revision: &str,
@@ -2199,20 +2142,35 @@ pub(crate) async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
 ) -> Result<DatabasePullRevision> {
     tracing::info!("wal_pull: revision={revision}");
     let mut bytes = BytesMut::new();
+    let completion = send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            client_revision: revision.to_string(),
+            long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
+            ..Default::default()
+        },
+    )?;
+    let header = wait_pull_updates_header(ctx, &completion, &mut bytes).await?;
+    tracing::info!("wal_pull_to_file: got header={:?}", header);
+    ensure_incremental_page_stream(&header, "wal_pull_to_file_v1")?;
 
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: PullUpdatesStreamKind::Pages as i32,
-        server_revision: String::new(),
-        client_revision: revision.to_string(),
-        long_poll_timeout_ms: long_poll_timeout.map(|x| x.as_millis() as u32).unwrap_or(0),
-        server_pages_selector: BytesMut::new().into(),
-        server_query_selector: String::new(),
-        client_pages: BytesMut::new().into(),
-    };
+    stage_pulled_page_frames(ctx, &completion, &mut bytes, &header, frames_file).await?;
+
+    Ok(DatabasePullRevision::V1 {
+        revision: header.server_revision,
+    })
+}
+
+/// Sends `request` to the `/pull-updates` endpoint of the remote.
+fn send_pull_updates_request<IO: SyncEngineIo, Ctx>(
+    ctx: &SyncOperationCtx<'_, IO, Ctx>,
+    request: PullUpdatesReqProtoBody,
+) -> Result<IO::DataCompletionBytes> {
     let request = request.encode_to_vec();
     ctx.io.network_stats.write(request.len());
-    let completion = ctx.http(
+    ctx.http(
         "POST",
         "/pull-updates",
         Some(request),
@@ -2220,48 +2178,54 @@ pub(crate) async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
             ("content-type", "application/protobuf"),
             ("accept-encoding", "application/protobuf"),
         ],
-    )?;
-    let Some(header) = wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
+    )
+}
+
+/// Reads the header of a `/pull-updates` response, which is its first message.
+async fn wait_pull_updates_header<IO: SyncEngineIo, Ctx>(
+    ctx: &SyncOperationCtx<'_, IO, Ctx>,
+    completion: &IO::DataCompletionBytes,
+    bytes: &mut BytesMut,
+) -> Result<PullUpdatesRespProtoBody> {
+    wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
         ctx.coro,
-        &completion,
+        completion,
         &ctx.io.network_stats,
-        &mut bytes,
+        bytes,
     )
     .await?
-    else {
-        return Err(Error::DatabaseSyncEngineError(
+    .ok_or_else(|| {
+        Error::DatabaseSyncEngineError(
             "no header returned in the pull-updates protobuf call".to_string(),
-        ));
-    };
-    tracing::info!("wal_pull_to_file: got header={:?}", header);
-    ensure_incremental_page_stream(&header, "wal_pull_to_file_v1")?;
+        )
+    })
+}
 
+/// Reads the pages that follow `header` in a `/pull-updates` response and
+/// writes them to `frames_file` as WAL frames. The frame of the last page is
+/// the commit frame.
+async fn stage_pulled_page_frames<IO: SyncEngineIo, Ctx>(
+    ctx: &SyncOperationCtx<'_, IO, Ctx>,
+    completion: &IO::DataCompletionBytes,
+    bytes: &mut BytesMut,
+    header: &PullUpdatesRespProtoBody,
+    frames_file: &mut ChangesFile,
+) -> Result<()> {
     frames_file.reset(ctx.coro, ChangeKind::Pages).await?;
     #[allow(clippy::arc_with_non_send_sync)]
     let buffer = Arc::new(Buffer::new_temporary(WAL_FRAME_SIZE));
 
-    let mut page_data_opt = wait_proto_message::<Ctx, PageData>(
-        ctx.coro,
-        &completion,
-        &ctx.io.network_stats,
-        &mut bytes,
-    )
-    .await?;
+    let mut page_data_opt =
+        wait_proto_message::<Ctx, PageData>(ctx.coro, completion, &ctx.io.network_stats, bytes)
+            .await?;
     while let Some(page_data) = page_data_opt.take() {
         let page_id = page_data.page_id;
         tracing::debug!("received page {}", page_id);
-        let page = decode_page(&header, page_data)?;
-        if page.len() != PAGE_SIZE {
-            return Err(Error::DatabaseSyncEngineError(format!(
-                "page has unexpected size: {} != {}",
-                page.len(),
-                PAGE_SIZE
-            )));
-        }
+        let page = decode_page(header, page_data)?;
         buffer.as_mut_slice()[WAL_FRAME_HEADER..].copy_from_slice(&page);
         page_data_opt =
-            wait_proto_message(ctx.coro, &completion, &ctx.io.network_stats, &mut bytes).await?;
-        let frame_info = pulled_page_frame_info(page_id, page_data_opt.is_none(), &header)?;
+            wait_proto_message(ctx.coro, completion, &ctx.io.network_stats, bytes).await?;
+        let frame_info = pulled_page_frame_info(page_id, page_data_opt.is_none(), header)?;
         tracing::debug!("page_data_opt: {}", page_data_opt.is_some());
         frame_info.put_to_frame_header(buffer.as_mut_slice());
 
@@ -2269,10 +2233,7 @@ pub(crate) async fn wal_pull_to_staging_v1<IO: SyncEngineIo, Ctx>(
     }
 
     frames_file.finish(ctx.coro).await?;
-
-    Ok(DatabasePullRevision::V1 {
-        revision: header.server_revision,
-    })
+    Ok(())
 }
 
 /// Builds the WAL frame header for a pulled page with zero-based id `page_id`.
@@ -2333,39 +2294,17 @@ pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
         Error::DatabaseSyncEngineError(format!("unable to serialize pull page request: {e}"))
     })?;
 
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: PullUpdatesStreamKind::Pages as i32,
-        server_revision: server_revision.to_string(),
-        client_revision: String::new(),
-        long_poll_timeout_ms: 0,
-        server_pages_selector: bitmap_bytes.into(),
-        server_query_selector: String::new(),
-        client_pages: BytesMut::new().into(),
-    };
-    let request = request.encode_to_vec();
-    ctx.io.network_stats.write(request.len());
-    let completion = ctx.http(
-        "POST",
-        "/pull-updates",
-        Some(request),
-        &[
-            ("content-type", "application/protobuf"),
-            ("accept-encoding", "application/protobuf"),
-        ],
+    let completion = send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            server_revision: server_revision.to_string(),
+            server_pages_selector: bitmap_bytes.into(),
+            ..Default::default()
+        },
     )?;
-    let Some(header) = wait_proto_message::<Ctx, PullUpdatesRespProtoBody>(
-        ctx.coro,
-        &completion,
-        &ctx.io.network_stats,
-        &mut bytes,
-    )
-    .await?
-    else {
-        return Err(Error::DatabaseSyncEngineError(
-            "no header returned in the pull-updates protobuf call".to_string(),
-        ));
-    };
+    let header = wait_pull_updates_header(ctx, &completion, &mut bytes).await?;
     tracing::info!("pull_pages_v1: got header={:?}", header);
     ensure_page_stream(&header, "pull_pages_v1")?;
 
@@ -2382,13 +2321,6 @@ pub async fn pull_pages_v1<IO: SyncEngineIo, Ctx>(
         let page_id = page_data.page_id;
         tracing::debug!("received page {}", page_id);
         let page = decode_page(&header, page_data)?;
-        if page.len() != PAGE_SIZE {
-            return Err(Error::DatabaseSyncEngineError(format!(
-                "page has unexpected size: {} != {}",
-                page.len(),
-                PAGE_SIZE
-            )));
-        }
         pages.push(PulledPage { page_id, page });
         page_data_opt =
             wait_proto_message(ctx.coro, &completion, &ctx.io.network_stats, &mut bytes).await?;
@@ -2770,6 +2702,10 @@ pub async fn read_cdc_sequence_watermark<Ctx>(
     }
 }
 
+/// Writes the last synced change id. Creates the sync table if it is missing, but does not
+/// publish it to the schema cache shared by all connections: when the caller is inside a
+/// transaction, the table is not committed yet and other connections must not compile statements
+/// against it.
 pub async fn update_last_change_id<Ctx>(
     coro: &Coro<Ctx>,
     conn: &Arc<turso_core::Connection>,
@@ -2777,13 +2713,13 @@ pub async fn update_last_change_id<Ctx>(
     pull_gen: i64,
     change_id: i64,
 ) -> Result<()> {
+    if !has_table(coro, conn, TURSO_SYNC_TABLE_NAME).await? {
+        create_sync_last_change_id_table(conn)?;
+        tracing::info!("update_last_change_id(client_id={client_id}): initialized table");
+    }
     tracing::info!(
         "update_last_change_id(client_id={client_id}): pull_gen={pull_gen}, change_id={change_id}"
     );
-    if !has_table(coro, conn, TURSO_SYNC_TABLE_NAME).await? {
-        ensure_sync_last_change_id_table(coro, conn, client_id).await?;
-        tracing::info!("update_last_change_id(client_id={client_id}): initialized table");
-    }
     let mut select_stmt = conn.prepare(TURSO_SYNC_SELECT_LAST_CHANGE_ID)?;
     select_stmt.bind_at(
         1.try_into().unwrap(),
@@ -2826,72 +2762,17 @@ pub async fn update_last_change_id<Ctx>(
 }
 
 /// Ensures the local high-water mark table exists and publishes schema changes.
-pub async fn ensure_sync_last_change_id_table<Ctx>(
-    coro: &Coro<Ctx>,
-    conn: &Arc<turso_core::Connection>,
-    client_id: &str,
-) -> Result<()> {
-    for attempt in 0..=2 {
-        match conn.execute(TURSO_SYNC_CREATE_TABLE) {
-            Ok(()) => {
-                conn.publish_schema_if_newer();
-                return Ok(());
-            }
-            Err(LimboError::ParseError(err)) if err.contains("already exists") => {
-                tracing::debug!(
-                    "update_last_change_id(client_id={client_id}): sync table already exists while initializing; refreshing schema"
-                );
-                conn.publish_schema_if_newer();
-                return Ok(());
-            }
-            Err(LimboError::SchemaUpdated) => {
-                tracing::debug!(
-                    "update_last_change_id(client_id={client_id}): schema updated while initializing sync table; refreshing schema"
-                );
-                force_reparse_schema_with_retry(conn)?;
-                publish_schema_after_external_restore(
-                    conn,
-                    "sync high-water mark table initialization",
-                )?;
-                if attempt == 2 {
-                    return Ok(());
-                }
-                match has_table(coro, conn, TURSO_SYNC_TABLE_NAME).await {
-                    Ok(true) => return Ok(()),
-                    Ok(false) => continue,
-                    Err(Error::TursoError(LimboError::SchemaUpdated)) => continue,
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Err(Error::DatabaseSyncEngineError(format!(
-        "failed to initialize sync high-water mark table after schema refresh: client_id={client_id}"
-    )))
-}
-
-fn force_reparse_schema_with_retry(conn: &Arc<turso_core::Connection>) -> Result<()> {
-    for attempt in 0..=2 {
-        match conn.force_reparse_schema() {
-            Ok(()) => return Ok(()),
-            Err(LimboError::SchemaUpdated) if attempt < 2 => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
+pub fn ensure_sync_last_change_id_table(conn: &Arc<turso_core::Connection>) -> Result<()> {
+    create_sync_last_change_id_table(conn)?;
+    conn.publish_schema_if_newer();
     Ok(())
 }
 
-fn publish_schema_after_external_restore(
-    conn: &Arc<turso_core::Connection>,
-    context: &str,
-) -> Result<()> {
-    conn.publish_schema_after_external_restore()
-        .map_err(|error| {
-            Error::DatabaseSyncEngineError(format!(
-                "failed to publish schema after {context}: {error}",
-            ))
-        })
+/// Creates the local high-water mark table if it is missing. Does not publish the schema to the
+/// cache shared by all connections. A schema error is returned to the caller.
+fn create_sync_last_change_id_table(conn: &Arc<turso_core::Connection>) -> Result<()> {
+    conn.execute(TURSO_SYNC_CREATE_TABLE)?;
+    Ok(())
 }
 
 pub async fn read_last_change_id<Ctx>(
@@ -3465,7 +3346,7 @@ pub async fn checkpoint_wal_file<Ctx>(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub async fn bootstrap_db_file<IO: SyncEngineIo, Ctx>(
     ctx: &SyncOperationCtx<'_, IO, Ctx>,
     io: &Arc<dyn turso_core::IO>,
@@ -3527,26 +3408,16 @@ fn send_pull_chunk_request<IO: SyncEngineIo, Ctx>(
     server_pages_selector: Vec<u8>,
     server_query_selector: String,
 ) -> Result<IO::DataCompletionBytes> {
-    let request = PullUpdatesReqProtoBody {
-        encoding: PageUpdatesEncodingReq::Raw as i32,
-        stream_kind: PullUpdatesStreamKind::Pages as i32,
-        server_revision: server_revision.to_string(),
-        client_revision: String::new(),
-        long_poll_timeout_ms: 0,
-        server_pages_selector: server_pages_selector.into(),
-        server_query_selector,
-        client_pages: BytesMut::new().into(),
-    };
-    let request = request.encode_to_vec();
-    ctx.io.network_stats.write(request.len());
-    ctx.http(
-        "POST",
-        "/pull-updates",
-        Some(request),
-        &[
-            ("content-type", "application/protobuf"),
-            ("accept-encoding", "application/protobuf"),
-        ],
+    send_pull_updates_request(
+        ctx,
+        PullUpdatesReqProtoBody {
+            encoding: PageUpdatesEncodingReq::Raw as i32,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            server_revision: server_revision.to_string(),
+            server_pages_selector: server_pages_selector.into(),
+            server_query_selector,
+            ..Default::default()
+        },
     )
 }
 
@@ -3571,13 +3442,6 @@ async fn write_bootstrap_page<Ctx>(
         .checked_mul(PAGE_SIZE as u64)
         .ok_or_else(|| Error::DatabaseSyncEngineError("bootstrap page offset overflow".into()))?;
     let mut page = decode_page(header, page_data)?;
-    if page.len() != PAGE_SIZE {
-        return Err(Error::DatabaseSyncEngineError(format!(
-            "page has unexpected size: {} != {}",
-            page.len(),
-            PAGE_SIZE
-        )));
-    }
     if let Some(crypto) = local_crypto {
         let reserved = usize::from(crypto.required_reserved_bytes());
         if page_id == 0
@@ -3884,6 +3748,7 @@ pub async fn bootstrap_db_file_v1<IO: SyncEngineIo, Ctx>(
     ))
 }
 
+/// Returns the bytes of a pulled page, which must be `PAGE_SIZE` long.
 fn decode_page(header: &PullUpdatesRespProtoBody, page_data: PageData) -> Result<Vec<u8>> {
     if header.raw_encoding.is_some() && header.zstd_encoding.is_some() {
         return Err(Error::DatabaseSyncEngineError(
@@ -3896,12 +3761,20 @@ fn decode_page(header: &PullUpdatesRespProtoBody, page_data: PageData) -> Result
         ));
     }
 
-    if header.raw_encoding.is_some() {
-        return Ok(page_data.encoded_page.to_vec());
+    if header.zstd_encoding.is_some() {
+        return Err(Error::DatabaseSyncEngineError(
+            "zstd encoding is not supported".to_string(),
+        ));
     }
-    Err(Error::DatabaseSyncEngineError(
-        "zstd encoding is not supported".to_string(),
-    ))
+    let page = page_data.encoded_page.to_vec();
+    if page.len() != PAGE_SIZE {
+        return Err(Error::DatabaseSyncEngineError(format!(
+            "page has unexpected size: {} != {}",
+            page.len(),
+            PAGE_SIZE
+        )));
+    }
+    Ok(page)
 }
 
 pub async fn bootstrap_db_file_legacy<IO: SyncEngineIo, Ctx>(
@@ -5891,6 +5764,76 @@ mod tests {
     }
 
     #[test]
+    fn wal_pull_to_file_v1_rejects_a_page_of_the_wrong_size() {
+        let header = PullUpdatesRespProtoBody {
+            protocol: 0,
+            server_revision: "g1:o80".to_string(),
+            db_size: 1,
+            raw_encoding: Some(PageSetRawEncodingProto {}),
+            zstd_encoding: None,
+            stream_kind: PullUpdatesStreamKind::Pages as i32,
+            apply_mode: PullUpdatesApplyMode::Incremental as i32,
+            mvcc_log: None,
+        };
+        let page_data = PageData {
+            page_id: 0,
+            encoded_page: vec![11u8; super::PAGE_SIZE - 1].into(),
+        };
+        let mut response = Vec::new();
+        response.extend_from_slice(&header.encode_length_delimited_to_vec());
+        response.extend_from_slice(&page_data.encode_length_delimited_to_vec());
+
+        let io = Arc::new(TestHttpIo {
+            response,
+            chunk: 13,
+            request: Mutex::new(None),
+            headers: Mutex::new(Vec::new()),
+        });
+        let temp = NamedTempFile::new().unwrap();
+        let path = temp.path().to_owned();
+        let core_io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let file = core_io
+            .open_file(path.to_str().unwrap(), turso_core::OpenFlags::Create, false)
+            .unwrap();
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let io = io.clone();
+            let file = file.clone();
+            move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let stats = SyncEngineIoStats::new(io.clone());
+                let ctx = SyncOperationCtx::new(
+                    &coro,
+                    &stats,
+                    Some("https://example.com".to_string()),
+                    None,
+                );
+                let err = wal_pull_to_file_v1(&ctx, &file, "g1:o40", None)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains(&format!(
+                        "page has unexpected size: {} != {}",
+                        super::PAGE_SIZE - 1,
+                        super::PAGE_SIZE
+                    )),
+                    "unexpected error: {err:?}"
+                );
+                Result::Ok(())
+            }
+        });
+        loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => {}
+                genawaiter::GeneratorState::Complete(result) => {
+                    result.unwrap();
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pull_pages_v1_accepts_replace_base_page_stream_for_revision_pinned_reads() {
         let page = vec![11u8; super::PAGE_SIZE];
         let header = PullUpdatesRespProtoBody {
@@ -6506,6 +6449,66 @@ mod tests {
         assert!(cdc_rows > after_second_high_water_mark);
     }
 
+    /// `ensure_sync_last_change_id_table` runs one `CREATE TABLE IF NOT EXISTS`. When another
+    /// connection has changed the schema since this connection last read it, core reprepares the
+    /// statement itself, so the caller needs no retry.
+    #[test]
+    fn ensure_sync_table_works_on_a_connection_with_a_stale_schema() {
+        let db_temp = NamedTempFile::new().unwrap();
+        let io: Arc<dyn turso_core::IO> = Arc::new(turso_core::PlatformIO::new().unwrap());
+        let db = turso_core::Database::open_file(
+            io.clone(),
+            db_temp.path().to_str().unwrap(),
+            Arc::new(SqliteDialect),
+        )
+        .unwrap();
+        let db = Arc::new(DatabaseTape::new(db));
+
+        let mut gen = genawaiter::sync::Gen::new({
+            let db = db.clone();
+            move |coro| async move {
+                let coro: Coro<()> = coro.into();
+                let stale = db.connect(&coro).await.unwrap();
+                let other = db.connect(&coro).await.unwrap();
+
+                // The sync table is created by another connection after `stale` read its schema.
+                assert!(
+                    !super::has_table(&coro, &stale, super::TURSO_SYNC_TABLE_NAME)
+                        .await
+                        .unwrap()
+                );
+                other.execute(super::TURSO_SYNC_CREATE_TABLE).unwrap();
+                super::ensure_sync_last_change_id_table(&stale).unwrap();
+                update_last_change_id(&coro, &stale, "client-a", 1, 7)
+                    .await
+                    .unwrap();
+
+                // The sync table is dropped by another connection after `stale` read its schema.
+                stale
+                    .execute("SELECT COUNT(*) FROM turso_sync_last_change_id")
+                    .unwrap();
+                other
+                    .execute("DROP TABLE turso_sync_last_change_id")
+                    .unwrap();
+                super::ensure_sync_last_change_id_table(&stale).unwrap();
+                update_last_change_id(&coro, &stale, "client-a", 2, 9)
+                    .await
+                    .unwrap();
+
+                super::read_last_change_id(&coro, &other, "client-a")
+                    .await
+                    .unwrap()
+            }
+        });
+        let last_change_id = loop {
+            match gen.resume_with(Ok(())) {
+                genawaiter::GeneratorState::Yielded(..) => io.step().unwrap(),
+                genawaiter::GeneratorState::Complete(result) => break result,
+            }
+        };
+        assert_eq!(last_change_id, (2, Some(9)));
+    }
+
     #[test]
     fn sql_table_name_filter_agrees_with_is_logically_replayable_table() {
         let names = [
@@ -6581,6 +6584,7 @@ mod tests {
             pull_bytes_threshold: None,
             pull_parallel_requests: None,
             logical_mvcc_pull: Some(true),
+            busy_timeout: crate::database_sync_engine::DEFAULT_SYNC_BUSY_TIMEOUT,
         }
     }
 

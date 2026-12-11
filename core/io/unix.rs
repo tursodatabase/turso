@@ -395,7 +395,10 @@ impl File for UnixFile {
         }
 
         let total_size: usize = buffers.iter().map(|b| b.as_slice().len()).sum();
-        let mut iov: Vec<libc::iovec> = Vec::with_capacity(MAX_IOV);
+        // A buffer gives one iovec, unless it is longer than MAX_PWRITE_LEN.
+        // Thus the list rarely needs more room than one iovec for each buffer,
+        // and a write of a few pages does not allocate room for MAX_IOV iovecs.
+        let mut iov: Vec<libc::iovec> = Vec::with_capacity(buffers.len().min(MAX_IOV));
         let mut buf_idx = 0;
         let mut buf_offset = 0;
         let mut total_written = 0usize;

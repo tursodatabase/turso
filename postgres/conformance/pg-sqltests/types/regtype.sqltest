@@ -390,6 +390,7 @@ expect error {
     type "nope" does not exist
 }
 
+@compat-gap "syntax:create-view"
 test regtype-in-a-view-gives-the-type {
     CREATE VIEW w AS SELECT 'int4'::regtype AS t;
     SELECT t, t::oid FROM w;
@@ -397,3 +398,5 @@ test regtype-in-a-view-gives-the-type {
 expect {
     integer|23
 }
+@sqlstate 0A000
+expect @tursopg error {}

@@ -7,15 +7,55 @@
 use crate::Schema;
 use crate::context::Context;
 use crate::error::GenError;
+use crate::fk_shape::{ShapeBuilder, missing_shapes};
 use crate::functions::{
     AGGREGATE_FUNCTIONS, FunctionCategory, FunctionDef, SCALAR_FUNCTIONS,
     aggregate_result_depends_on_input_order,
 };
+use crate::known_gap::{AvoidedGaps, KnownGap};
 use crate::trace::StmtKind;
+
+/// The SQL dialect the generator writes. The dialect decides which statements,
+/// types, operators and functions the generator may produce, and how the AST
+/// prints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize))]
+pub enum Dialect {
+    /// SQLite, run against Turso's SQLite frontend.
+    #[default]
+    Sqlite,
+    /// PostgreSQL, run against Turso's PostgreSQL frontend. Every generated
+    /// statement must be valid and type-correct PostgreSQL.
+    Postgres,
+}
+
+/// Configuration that only the PostgreSQL dialect uses.
+#[derive(Debug, Clone)]
+pub struct PostgresConfig {
+    /// Probability [0.0, 1.0] that CREATE TABLE uses the name of a table in
+    /// another schema, so that two schemas have a table of the same name.
+    pub same_name_table_probability: f64,
+    /// Probability [0.0, 1.0] that a column gets a type with a range or length
+    /// limit (smallint, integer, varchar(n), numeric(p,s)) instead of bigint,
+    /// text or numeric.
+    pub limited_type_probability: f64,
+}
+
+impl Default for PostgresConfig {
+    fn default() -> Self {
+        Self {
+            same_name_table_probability: 0.3,
+            limited_type_probability: 0.5,
+        }
+    }
+}
 
 /// Runtime policy controlling generation weights and limits.
 #[derive(Debug, Clone)]
 pub struct Policy {
+    /// The SQL dialect to generate.
+    pub dialect: Dialect,
+
     /// Weights for statement types (0 = disabled).
     pub stmt_weights: StmtWeights,
 
@@ -57,6 +97,8 @@ pub struct Policy {
 
     /// Configuration for DROP TABLE statement generation.
     pub drop_table_config: DropTableConfig,
+    /// Configuration for foreign keys and the values that hit their keys.
+    pub foreign_key_config: ForeignKeyConfig,
 
     /// Configuration for CREATE INDEX statement generation.
     pub create_index_config: CreateIndexConfig,
@@ -69,6 +111,17 @@ pub struct Policy {
 
     /// Configuration for function call generation.
     pub function_config: FunctionConfig,
+
+    /// Configuration that only the PostgreSQL dialect uses.
+    pub postgres_config: PostgresConfig,
+
+    /// The known engine gaps that the generator steers around. By default
+    /// it avoids all of them.
+    pub avoided_gaps: AvoidedGaps,
+
+    /// Whether the engine under test runs in MVCC mode, where some known
+    /// gaps show (`KnownGap::needs_mvcc`).
+    pub mvcc: bool,
 
     /// Maximum recursion depth for expressions.
     pub max_expr_depth: usize,
@@ -98,6 +151,10 @@ pub struct Policy {
 impl Default for Policy {
     fn default() -> Self {
         Self {
+            dialect: Dialect::default(),
+            postgres_config: PostgresConfig::default(),
+            avoided_gaps: AvoidedGaps::default(),
+            mvcc: false,
             stmt_weights: StmtWeights::default(),
             expr_weights: ExprWeights::default(),
             binop_weights: BinOpWeights::default(),
@@ -112,6 +169,7 @@ impl Default for Policy {
             alter_table_config: AlterTableConfig::default(),
             create_table_config: CreateTableConfig::default(),
             drop_table_config: DropTableConfig::default(),
+            foreign_key_config: ForeignKeyConfig::default(),
             create_index_config: CreateIndexConfig::default(),
             drop_index_config: DropIndexConfig::default(),
             trigger_config: TriggerConfig::default(),
@@ -137,6 +195,65 @@ impl Policy {
     // =========================================================================
     // Builder methods
     // =========================================================================
+
+    /// Builder method to set the SQL dialect.
+    pub fn with_dialect(mut self, dialect: Dialect) -> Self {
+        self.dialect = dialect;
+        self
+    }
+
+    /// Turn off the features that have no type-correct form in the dialect.
+    /// `SqlGen::new` calls this, so no weight that a caller sets can bring
+    /// them back. It does nothing for SQLite.
+    ///
+    /// For PostgreSQL, these are off:
+    /// - window functions, CTEs and subqueries in FROM: the generator does not
+    ///   know the type of an expression result column, so the outer query
+    ///   cannot use it with the right type;
+    /// - array expressions and operators, COLLATE and RAISE: SQLite or Turso
+    ///   forms;
+    /// - GLOB, the comma join (a later `JOIN ... ON` cannot see the tables
+    ///   before the comma), `OR <conflict>` clauses, STRICT tables and array
+    ///   columns: PostgreSQL has no such syntax;
+    /// - generated columns: PostgreSQL requires an immutable expression that
+    ///   does not read another generated column.
+    pub fn restrict_to_dialect(mut self) -> Self {
+        match self.dialect {
+            Dialect::Sqlite => {}
+            Dialect::Postgres => {
+                let expr_weights = &mut self.expr_weights;
+                expr_weights.array_literal = 0;
+                expr_weights.array_subscript = 0;
+                expr_weights.window_function = 0;
+                expr_weights.collate = 0;
+                expr_weights.raise = 0;
+                self.binop_weights.glob = 0;
+                self.binop_weights.array_contains = 0;
+                self.binop_weights.contained_by = 0;
+                self.binop_weights.array_overlap = 0;
+                self.expr_config.binop_category_weights.array = 0;
+                let select_config = &mut self.select_config;
+                select_config.window_function_probability = 0.0;
+                select_config.cte_probability = 0.0;
+                select_config.derived_table_probability = 0.0;
+                select_config.join_config.join_type_weights.comma = 0;
+                let insert_config = &mut self.insert_config;
+                insert_config.or_replace_probability = 0.0;
+                insert_config.or_ignore_probability = 0.0;
+                insert_config.cte_probability = 0.0;
+                let update_config = &mut self.update_config;
+                update_config.or_replace_probability = 0.0;
+                update_config.or_ignore_probability = 0.0;
+                update_config.cte_probability = 0.0;
+                self.delete_config.cte_probability = 0.0;
+                let create_table_config = &mut self.create_table_config;
+                create_table_config.strict_probability = 0.0;
+                create_table_config.generated_column_probability = 0.0;
+                create_table_config.array_column_probability = 0.0;
+            }
+        }
+        self
+    }
 
     /// Builder method to set statement weights.
     pub fn with_stmt_weights(mut self, weights: StmtWeights) -> Self {
@@ -290,6 +407,21 @@ impl Policy {
         self
     }
 
+    /// Generate foreign keys, upserts, and values that hit parent keys, with
+    /// the weights that `ForeignKeyConfig::enabled` tunes for FK coverage.
+    pub fn with_foreign_keys(mut self) -> Self {
+        self.foreign_key_config = ForeignKeyConfig::enabled();
+        self.create_table_config.foreign_key_probability = 0.6;
+        self.insert_config.upsert_probability = 0.25;
+        self
+    }
+
+    /// Whether the generator steers around `gap`: the policy avoids it and
+    /// it can show in a run of the policy.
+    pub fn avoids(&self, gap: KnownGap) -> bool {
+        gap.can_show(self.dialect, self.mvcc) && self.avoided_gaps.contains(gap)
+    }
+
     // =========================================================================
     // Selection methods
     // =========================================================================
@@ -305,6 +437,18 @@ impl Policy {
         if schema.tables.is_empty() {
             // More chance to generate tables
             weights.create_table *= 100;
+        }
+        let fk_config = &self.foreign_key_config;
+        if fk_config.build_missing_shapes {
+            let missing = missing_shapes(self, schema);
+            let builds = |builder| missing.iter().any(|shape| shape.builder() == builder);
+            let factor = fk_config.missing_shape_weight_factor;
+            if builds(ShapeBuilder::CreateTable) {
+                weights.create_table *= factor;
+            }
+            if builds(ShapeBuilder::CreateTrigger) {
+                weights.create_trigger *= factor;
+            }
         }
         let weights: Vec<u32> = candidates.iter().map(|k| weights.weight_for(*k)).collect();
 
@@ -383,7 +527,10 @@ pub struct StmtWeights {
     // Transactions
     pub begin: u32,
     pub commit: u32,
+    /// Covers both ROLLBACK and ROLLBACK TO.
     pub rollback: u32,
+    pub savepoint: u32,
+    pub release: u32,
 
     // Stubs (not yet implemented, weight 0)
     pub create_view: u32,
@@ -391,8 +538,6 @@ pub struct StmtWeights {
     pub vacuum: u32,
     pub reindex: u32,
     pub analyze: u32,
-    pub savepoint: u32,
-    pub release: u32,
 }
 
 impl Default for StmtWeights {
@@ -412,18 +557,20 @@ impl Default for StmtWeights {
             pragma_foreign_key_list: 1,
             create_trigger: 1,
             drop_trigger: 1,
-            // Transactions (disabled by default)
-            begin: 0,
-            commit: 0,
-            rollback: 0,
+            // Transactions. The generator emits only the ones that are valid
+            // in the current transaction state, so these weights apply among
+            // the valid ones.
+            begin: 2,
+            commit: 1,
+            rollback: 1,
+            savepoint: 1,
+            release: 1,
             // Stubs (not yet implemented)
             create_view: 0,
             drop_view: 0,
             vacuum: 0,
             reindex: 0,
             analyze: 0,
-            savepoint: 0,
-            release: 0,
         }
     }
 }
@@ -742,11 +889,11 @@ impl Default for BinOpWeights {
             mul: 4,
             div: 3,
             modulo: 2,
-            // Bitwise (disabled by default)
-            bit_and: 0,
-            bit_or: 0,
-            left_shift: 0,
-            right_shift: 0,
+            // Bitwise
+            bit_and: 3,
+            bit_or: 3,
+            left_shift: 2,
+            right_shift: 2,
             // String
             concat: 5,
             like: 8,
@@ -870,6 +1017,10 @@ pub struct LiteralConfig {
 
     /// Maximum array size for array literal generation.
     pub array_max_size: usize,
+
+    /// Probability [0.0, 1.0] of generating a boundary value (empty string,
+    /// 1e308, -0.0, multibyte text, ...) instead of a random one.
+    pub edge_probability: f64,
 }
 
 impl Default for LiteralConfig {
@@ -888,6 +1039,7 @@ impl Default for LiteralConfig {
             type_weights: LiteralTypeWeights::default(),
             array_min_size: 0,
             array_max_size: 10,
+            edge_probability: 0.1,
         }
     }
 }
@@ -1022,6 +1174,7 @@ pub struct JoinTypeWeights {
     pub right: u32,
     pub full: u32,
     pub cross: u32,
+    pub comma: u32,
 }
 
 impl Default for JoinTypeWeights {
@@ -1032,6 +1185,7 @@ impl Default for JoinTypeWeights {
             right: 30,
             full: 30,
             cross: 15,
+            comma: 15,
         }
     }
 }
@@ -1237,8 +1391,14 @@ pub struct SelectConfig {
     /// Highest window-frame feature set the generator may use.
     pub window_frame_policy: WindowFramePolicy,
 
-    // Stubs (not yet implemented, probability 0.0)
-    /// Probability of generating a derived table (subquery in FROM).
+    /// Probability that a top-level SELECT has no FROM clause.
+    pub tableless_probability: f64,
+
+    /// Probability that a SELECT without FROM has a WHERE clause.
+    pub tableless_where_probability: f64,
+
+    /// Probability that a top-level SELECT reads from a subquery in FROM
+    /// instead of a table.
     pub derived_table_probability: f64,
 }
 
@@ -1282,8 +1442,9 @@ impl Default for SelectConfig {
             compound_limit_probability: 0.3,
             compound_where_probability: 0.5,
             compound_operator_weights: CompoundOperatorWeights::default(),
-            // Stubs
-            derived_table_probability: 0.0,
+            tableless_probability: 0.05,
+            tableless_where_probability: 0.3,
+            derived_table_probability: 0.1,
             // Off by default — the differential fuzzer's window_fuzzer
             // mode and any explicit window-function test should set
             // this themselves.
@@ -1437,6 +1598,19 @@ pub struct InsertConfig {
 
     /// Probability of RETURNING clause.
     pub returning_probability: f64,
+
+    /// Probability that an upsert is `DO NOTHING` instead of `DO UPDATE`.
+    pub upsert_do_nothing_probability: f64,
+
+    /// Probability that a `DO UPDATE` assignment takes the value from
+    /// `excluded` instead of a literal.
+    pub upsert_excluded_probability: f64,
+
+    /// Probability that a `DO UPDATE` has a WHERE clause.
+    pub upsert_where_probability: f64,
+
+    /// Maximum number of `DO UPDATE` assignments.
+    pub upsert_max_set_clauses: usize,
 }
 
 impl Default for InsertConfig {
@@ -1456,6 +1630,10 @@ impl Default for InsertConfig {
             upsert_probability: 0.0,
             default_values_probability: 0.0,
             returning_probability: 0.0,
+            upsert_do_nothing_probability: 0.3,
+            upsert_excluded_probability: 0.6,
+            upsert_where_probability: 0.3,
+            upsert_max_set_clauses: 2,
         }
     }
 }
@@ -1739,6 +1917,198 @@ impl Default for DropTableConfig {
 }
 
 // =============================================================================
+// Foreign Key Configuration
+// =============================================================================
+
+/// Configuration for foreign keys, upserts that touch keys, and the values
+/// that INSERT, UPDATE and DELETE use for key columns. The default turns all
+/// of it off, so generation without foreign keys does not change.
+/// `CreateTableConfig::foreign_key_probability` decides whether a CREATE
+/// TABLE declares foreign keys at all.
+#[derive(Debug, Clone)]
+pub struct ForeignKeyConfig {
+    /// Maximum number of foreign keys that one CREATE TABLE declares.
+    pub max_per_table: usize,
+
+    /// Probability that a single-column foreign key is a column REFERENCES
+    /// clause instead of a table FOREIGN KEY constraint.
+    pub column_constraint_probability: f64,
+
+    /// Probability that the parent is the table being created.
+    pub self_reference_probability: f64,
+
+    /// Probability that a foreign key prefers a composite parent key when
+    /// the parent has one.
+    pub composite_key_probability: f64,
+
+    /// Probability that a CREATE TABLE declares a composite UNIQUE
+    /// constraint, so that composite parent keys exist.
+    pub composite_unique_probability: f64,
+
+    /// Probability that a reference to the parent's primary key omits the
+    /// parent column list.
+    pub omit_parent_columns_probability: f64,
+
+    /// Probability that ON DELETE or ON UPDATE is omitted (NO ACTION).
+    pub omit_action_probability: f64,
+
+    /// Weights of the actions when ON DELETE or ON UPDATE is written.
+    pub action_weights: FkActionWeights,
+
+    /// Probability that a foreign key to a parent that already has a
+    /// CASCADE child gets RESTRICT, and the reverse. Both actions on one
+    /// parent test the order in which the engines apply them.
+    pub restrict_cascade_pair_probability: f64,
+
+    /// Probability of `DEFERRABLE INITIALLY DEFERRED`. Only the SQLite
+    /// dialect uses it, because the PostgreSQL frontend rejects it.
+    pub deferred_probability: f64,
+
+    /// Probability that a child column has another type than its parent
+    /// column (TEXT or REAL against INTEGER, and the reverse). Only the
+    /// SQLite dialect uses it: in PostgreSQL a child column keeps the type
+    /// family of its parent column.
+    pub cross_type_probability: f64,
+
+    /// Probability that a SET DEFAULT child column gets a DEFAULT that the
+    /// parent key holds.
+    pub set_default_parent_value_probability: f64,
+
+    /// Probability that a CREATE TABLE creates again a dropped parent that a
+    /// foreign key still references.
+    pub recreate_parent_probability: f64,
+
+    /// Probability that a value for a child column is a value the parent key
+    /// is known to hold.
+    pub parent_value_probability: f64,
+
+    /// Probability that a value for a child column is NULL.
+    pub null_value_probability: f64,
+
+    /// Probability that a value for a key column (a parent key or a child
+    /// column) comes from the small range `1..=max_key_value`, so that keys
+    /// collide and parent writes hit referenced rows.
+    pub key_value_probability: f64,
+
+    /// The largest value of the small key range.
+    pub max_key_value: i64,
+
+    /// Probability that a key value is written in another form of the same
+    /// number, such as '01', ' 1', '+1', '1.0' or 1.0 for 1, or 1 for '1' in
+    /// a TEXT column, so that the affinity conversions of foreign key
+    /// checks run. Only the SQLite dialect uses it.
+    pub number_like_key_probability: f64,
+
+    /// Probability that the WHERE clause of a DELETE or UPDATE compares a
+    /// key column with a key value.
+    pub key_where_probability: f64,
+
+    /// Probability that a CREATE TRIGGER targets the parent or the child
+    /// of a foreign key and its body writes to the other table of it (see
+    /// `FkShape::TriggerOnKeyTable`). Only the SQLite dialect generates
+    /// triggers.
+    pub key_table_trigger_probability: f64,
+
+    /// Whether CREATE TABLE and CREATE TRIGGER build a foreign key shape
+    /// (`FkShape`) that the run must reach and the schema lacks. The schema
+    /// is read again after DDL, so a shape that a DROP TABLE or ROLLBACK
+    /// removed is built again.
+    pub build_missing_shapes: bool,
+
+    /// With `build_missing_shapes`, the factor by which the weight of the
+    /// statement that builds a missing shape grows while it is missing.
+    pub missing_shape_weight_factor: u32,
+}
+
+impl Default for ForeignKeyConfig {
+    fn default() -> Self {
+        Self {
+            max_per_table: 0,
+            column_constraint_probability: 0.0,
+            self_reference_probability: 0.0,
+            composite_key_probability: 0.0,
+            composite_unique_probability: 0.0,
+            omit_parent_columns_probability: 0.0,
+            omit_action_probability: 0.0,
+            action_weights: FkActionWeights::default(),
+            restrict_cascade_pair_probability: 0.0,
+            deferred_probability: 0.0,
+            cross_type_probability: 0.0,
+            set_default_parent_value_probability: 0.0,
+            recreate_parent_probability: 0.0,
+            parent_value_probability: 0.0,
+            null_value_probability: 0.0,
+            key_value_probability: 0.0,
+            max_key_value: 0,
+            number_like_key_probability: 0.0,
+            key_where_probability: 0.0,
+            key_table_trigger_probability: 0.0,
+            build_missing_shapes: false,
+            missing_shape_weight_factor: 1,
+        }
+    }
+}
+
+impl ForeignKeyConfig {
+    /// Settings tuned for foreign key coverage: several foreign keys per
+    /// table, all actions, and key values in a small range.
+    pub fn enabled() -> Self {
+        Self {
+            max_per_table: 3,
+            column_constraint_probability: 0.5,
+            self_reference_probability: 0.15,
+            composite_key_probability: 0.5,
+            composite_unique_probability: 0.3,
+            omit_parent_columns_probability: 0.2,
+            omit_action_probability: 0.2,
+            action_weights: FkActionWeights {
+                no_action: 20,
+                restrict: 25,
+                set_null: 15,
+                set_default: 15,
+                cascade: 25,
+            },
+            restrict_cascade_pair_probability: 0.6,
+            deferred_probability: 0.2,
+            cross_type_probability: 0.15,
+            set_default_parent_value_probability: 0.7,
+            recreate_parent_probability: 0.5,
+            parent_value_probability: 0.7,
+            null_value_probability: 0.1,
+            key_value_probability: 0.8,
+            max_key_value: 8,
+            number_like_key_probability: 0.15,
+            key_where_probability: 0.6,
+            key_table_trigger_probability: 0.7,
+            build_missing_shapes: true,
+            missing_shape_weight_factor: 4,
+        }
+    }
+}
+
+/// Weights of the foreign key actions.
+#[derive(Debug, Clone)]
+pub struct FkActionWeights {
+    pub no_action: u32,
+    pub restrict: u32,
+    pub set_null: u32,
+    pub set_default: u32,
+    pub cascade: u32,
+}
+
+impl Default for FkActionWeights {
+    fn default() -> Self {
+        Self {
+            no_action: 1,
+            restrict: 1,
+            set_null: 1,
+            set_default: 1,
+            cascade: 1,
+        }
+    }
+}
+
+// =============================================================================
 // CREATE INDEX Configuration
 // =============================================================================
 
@@ -2004,9 +2374,22 @@ pub struct ExprConfig {
     /// Weights for compound condition operators (AND vs OR).
     pub compound_op_weights: CompoundOpWeights,
 
-    // Stubs (not yet implemented, probability 0.0)
-    /// Probability of LIKE ... ESCAPE.
+    /// Probability that a WHERE condition compares indexed columns with
+    /// literals (`col = lit AND col2 > lit`, BETWEEN, IN list, IS NULL)
+    /// instead of being a random expression, so that index seeks are tested.
+    pub indexed_column_condition_probability: f64,
+
+    /// Probability that a LIKE expression has an ESCAPE clause.
     pub like_escape_probability: f64,
+
+    /// Probability that a LIKE or GLOB expression compares a column in scope
+    /// with a pattern built from a value stored in that column, instead of
+    /// comparing two random expressions.
+    pub pattern_from_column_probability: f64,
+
+    /// Probability that an aggregate call is `COUNT(*)` instead of an
+    /// aggregate function over a column.
+    pub count_star_probability: f64,
 
     /// Probability of COUNT(DISTINCT ...).
     pub aggregate_distinct_probability: f64,
@@ -2029,8 +2412,10 @@ impl Default for ExprConfig {
             max_compound_condition_depth: 3,
             binop_category_weights: BinOpCategoryWeights::default(),
             compound_op_weights: CompoundOpWeights::default(),
-            // Stubs
-            like_escape_probability: 0.0,
+            indexed_column_condition_probability: 0.25,
+            like_escape_probability: 0.25,
+            pattern_from_column_probability: 0.7,
+            count_star_probability: 0.25,
             aggregate_distinct_probability: 0.2,
             aggregate_filter_probability: 0.3,
             aggregate_order_by_probability: 0.3,
@@ -2066,6 +2451,10 @@ pub struct BinOpCategoryWeights {
     pub comparison: u32,
     pub logical: u32,
     pub arithmetic: u32,
+    /// `||`, LIKE and GLOB; `BinOpWeights` picks among them.
+    pub string: u32,
+    /// `&`, `|`, `<<` and `>>`; `BinOpWeights` picks among them.
+    pub bitwise: u32,
     pub array: u32,
 }
 
@@ -2075,6 +2464,8 @@ impl Default for BinOpCategoryWeights {
             comparison: 40,
             logical: 30,
             arithmetic: 30,
+            string: 15,
+            bitwise: 6,
             array: 0,
         }
     }
@@ -2087,6 +2478,8 @@ impl BinOpCategoryWeights {
             comparison: 100,
             logical: 0,
             arithmetic: 0,
+            string: 0,
+            bitwise: 0,
             array: 0,
         }
     }

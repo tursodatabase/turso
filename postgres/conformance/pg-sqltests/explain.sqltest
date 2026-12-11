@@ -193,9 +193,42 @@ test explain-order-by-primary-key-uses-index {
     EXPLAIN SELECT code FROM k3 ORDER BY code LIMIT 3;
 }
 expect {
-    1|0|0|SCAN k USING COVERING INDEX sqlite_autoindex___turso_ns1_k_1
-    1|0|0|SCAN k2 USING COVERING INDEX sqlite_autoindex___turso_ns1_k2_1
+    1|0|0|SCAN k USING COVERING INDEX sqlite_autoindex___turso_ns2200_k_1
+    1|0|0|SCAN k2 USING COVERING INDEX sqlite_autoindex___turso_ns2200_k2_1
     1|0|0|SCAN k3 USING COVERING INDEX k3_code
+}
+
+# smallint, integer and bigint are stored as the numbers they are, so an index
+# on such a column is in the order of its values.
+test explain-index-on-integer-column-serves-order-by-and-range {
+    CREATE TABLE n (id int PRIMARY KEY, s smallint NOT NULL, i int NOT NULL, b bigint NOT NULL);
+    CREATE INDEX n_s ON n (s);
+    CREATE INDEX n_i ON n (i);
+    CREATE INDEX n_b ON n (b);
+    EXPLAIN SELECT s FROM n ORDER BY s LIMIT 3;
+    EXPLAIN SELECT i FROM n ORDER BY i DESC LIMIT 3;
+    EXPLAIN SELECT b FROM n ORDER BY b LIMIT 3;
+    EXPLAIN SELECT i FROM n WHERE i > 5;
+}
+expect {
+    1|0|0|SCAN n USING COVERING INDEX n_s
+    1|0|0|SCAN n USING COVERING INDEX n_i
+    1|0|0|SCAN n USING COVERING INDEX n_b
+    1|0|0|SEARCH n USING COVERING INDEX n_i (i>?)
+}
+
+test explain-default-order-by-uses-index-on-nullable-column {
+    CREATE TABLE t (id int PRIMARY KEY, a int);
+    CREATE INDEX t_a ON t (a);
+    EXPLAIN SELECT id, a FROM t ORDER BY a LIMIT 3;
+    EXPLAIN SELECT id, a FROM t ORDER BY a DESC LIMIT 3;
+    EXPLAIN SELECT id, a FROM t ORDER BY a NULLS FIRST LIMIT 3;
+}
+expect {
+    1|0|0|SCAN t USING COVERING INDEX t_a
+    1|0|0|SCAN t USING COVERING INDEX t_a
+    1|0|0|SCAN t
+    12|0|0|USE SORTER FOR ORDER BY
 }
 
 # The parts of a row-level security policy are conditions the optimizer can
@@ -229,4 +262,34 @@ test explain-select-seeks-index-with-subquery-of-policy {
 }
 expect {
     1|0|0|SEARCH explain_policy_subquery_docs USING COVERING INDEX explain_policy_subquery_docs_owner (owner=?)
+}
+
+# The body of an SQL function takes the place of the call, so the planner
+# seeks the index with the value that the body computes.
+test explain-select-seeks-index-with-a-call-of-a-sql-function {
+    CREATE TABLE explain_function_notes (id int primary key, tenant text, body text);
+    CREATE INDEX explain_function_notes_tenant ON explain_function_notes (tenant);
+    CREATE FUNCTION current_tenant() RETURNS text LANGUAGE sql STABLE
+        AS $$ SELECT nullif(current_setting('app.tenant', true), '') $$;
+    EXPLAIN SELECT * FROM explain_function_notes WHERE tenant = current_tenant();
+}
+expect {
+    1|0|0|SEARCH explain_function_notes USING INDEX explain_function_notes_tenant (tenant=?)
+}
+
+# A policy that calls an SQL function also lets the planner seek the index.
+test explain-select-seeks-index-of-policy-that-calls-a-sql-function {
+    CREATE ROLE explain_function_policy_role;
+    CREATE TABLE explain_function_policy_docs (id int primary key, owner text);
+    CREATE INDEX explain_function_policy_docs_owner ON explain_function_policy_docs (owner);
+    CREATE FUNCTION current_owner() RETURNS text LANGUAGE sql STABLE
+        AS $$ SELECT nullif(current_setting('app.owner', true), '') $$;
+    ALTER TABLE explain_function_policy_docs ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY own ON explain_function_policy_docs USING (owner = current_owner());
+    GRANT SELECT ON explain_function_policy_docs TO explain_function_policy_role;
+    SET ROLE explain_function_policy_role;
+    EXPLAIN SELECT id FROM explain_function_policy_docs;
+}
+expect {
+    1|0|0|SEARCH explain_function_policy_docs USING COVERING INDEX explain_function_policy_docs_owner (owner=?)
 }

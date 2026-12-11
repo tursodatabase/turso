@@ -40,6 +40,7 @@ use std::num::NonZeroU64;
 use std::ops::Bound;
 #[cfg(any(test, injected_yields))]
 use strum::EnumCount;
+use turso_macros::spec;
 
 use super::lookup_tx_state;
 /// A checkpoint step that walks rows yields after it has visited this many, so that a large
@@ -1100,12 +1101,13 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         result
     }
 
-    /// Returns all checkpointable [RowVersion]s for that `table_id`
+    /// Returns all checkpointable [RowVersion]s for that `table_id`, and whether the row is in
+    /// the database file before this checkpoint writes anything.
     fn maybe_get_checkpointable_versions(
         &self,
         versions: &[RowVersion],
         table_id: MVTableId,
-    ) -> Result<smallvec::SmallVec<[RowVersion; 1]>> {
+    ) -> Result<(smallvec::SmallVec<[RowVersion; 1]>, RowLocation)> {
         checkpointable_versions(
             versions,
             table_id,
@@ -1221,15 +1223,47 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         if self.full_scan_generation.is_none() {
             self.debug_assert_checkpointable_table_keys_are_dirty()?;
         }
-        self.write_set.sort_by_key(|(row_id, _, _)| {
-            (
-                // Sort by table_id descending (schema changes first)
-                std::cmp::Reverse(row_id.table_id),
-                // Then by row_id ascending
-                row_id.row_id.clone(),
-            )
-        });
+        Self::sort_write_set(&mut self.write_set)?;
         Ok(None)
+    }
+
+    /// Sorts the write set by table id, descending, so that the schema changes come first,
+    /// and then by row id, ascending. The sort is stable: the versions of one row keep their
+    /// order.
+    ///
+    /// A stable sort of the entries allocates scratch space for a copy of all of them, which
+    /// was the largest allocation of a checkpoint. This sorts the positions of the entries,
+    /// and then moves each entry to its place along the cycles of the permutation.
+    #[turso_macros::spec(ensures: |out| out.is_err()
+        || write_set.is_sorted_by(|a, b| Self::write_set_order(a) <= Self::write_set_order(b)))]
+    fn sort_write_set(
+        write_set: &mut [(RowID, RowVersion, Option<SpecialWrite>)],
+    ) -> std::result::Result<(), TryReserveError> {
+        let mut order: Vec<usize> = (0..write_set.len()).try_collect()?;
+        order.sort_by(|&a, &b| {
+            Self::write_set_order(&write_set[a]).cmp(&Self::write_set_order(&write_set[b]))
+        });
+        // `order[i]` is the position of the entry that goes to position `i`. Each step of a
+        // cycle moves one entry to its place, and marks the place as done.
+        for start in 0..order.len() {
+            let mut current = start;
+            while order[current] != start {
+                let next = order[current];
+                write_set.swap(current, next);
+                order[current] = current;
+                current = next;
+            }
+            order[current] = current;
+        }
+        Ok(())
+    }
+
+    /// The sort key of an entry of the write set: the table id, descending, and then the row
+    /// id.
+    fn write_set_order(
+        (row_id, _, _): &(RowID, RowVersion, Option<SpecialWrite>),
+    ) -> (std::cmp::Reverse<MVTableId>, &RowKey) {
+        (std::cmp::Reverse(row_id.table_id), &row_id.row_id)
     }
 
     fn collect_table_rows_from_store(&mut self, processed: &mut usize) -> Result<bool> {
@@ -1291,13 +1325,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             return Ok(());
         }
         let write_set_len_before = self.write_set.len();
-        for version in self.maybe_get_checkpointable_versions(row_versions, key.table_id)? {
+        // A sqlite_schema rowid can hold several objects over time, because a new object can
+        // reuse the rowid of a dropped one after a restart. The versions below can then be
+        // deletes of different objects. Only the row that is in the database file must be
+        // deleted, and only once. Thus this tracks whether the rowid has a row in the database
+        // file while the versions are added to the write set.
+        let (versions_to_checkpoint, mut row_location) =
+            self.maybe_get_checkpointable_versions(row_versions, key.table_id)?;
+        for version in versions_to_checkpoint {
             let is_delete = version.end().is_some();
 
             let mut special_write = None;
-            // Set to true for schema deletes of never-checkpointed tables/indexes.
-            // These don't need to be written to the B-tree, we just need to track them.
-            let mut skip_write = false;
+            // Set to false for deletes that have no row to remove from the B-tree, e.g. a schema
+            // delete of a rowid that has no row in the database file.
+            let mut should_write_to_btree = true;
 
             if let Some(schema_identity) = sqlite_schema_btree_identity(key.table_id, &version)? {
                 let root_page = schema_identity.root_page;
@@ -1313,7 +1354,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                                 self.destroyed_indexes.insert(index_id);
                                 self.pending_rootmap_ops
                                     .push(RootMapOp::Remove { id: index_id });
-                                skip_write = true;
+                                // The index row is not in the database file, but the row of an
+                                // older object with the same rowid can be.
+                                should_write_to_btree = row_location == RowLocation::InBtree;
                             } else if let Some(index_id) =
                                 self.resolve_dropped_binding(root_page as u64, &version)
                             {
@@ -1339,7 +1382,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                                 // No binding owned this root at the drop ts: the index was
                                 // already destroyed by an earlier checkpoint and this
                                 // schema-delete lingered in the store. Nothing to destroy.
-                                skip_write = true;
+                                should_write_to_btree = false;
                             }
                         } else if root_page < 0 {
                             // CREATE INDEX (root page is negative so the index has not been checkpointed yet).
@@ -1368,7 +1411,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                                 self.destroyed_tables.insert(table_id);
                                 self.pending_rootmap_ops
                                     .push(RootMapOp::Remove { id: table_id });
-                                skip_write = true;
+                                // The table row is not in the database file, but the row of an
+                                // older object with the same rowid can be.
+                                should_write_to_btree = row_location == RowLocation::InBtree;
                             } else if let Some(table_id) =
                                 self.resolve_dropped_binding(root_page as u64, &version)
                             {
@@ -1396,31 +1441,21 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         }
                     }
                 }
-            } else if is_delete
-                && key.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID
-                && !version.btree_resident
-            {
-                // Schema row without a B-tree identity (e.g. sequence, trigger, view).
-                // If it was never checkpointed to the B-tree, skip the delete — there
-                // is nothing to remove from the pager.
-                let begin_ts = match &version.begin() {
-                    Some(TxTimestampOrID::Timestamp(ts)) => Some(*ts),
-                    _ => None,
-                };
-                let was_checkpointed = self.durable_txid_max_old.is_some_and(|txid_max_old| {
-                    begin_ts.is_some_and(|b| b <= u64::from(txid_max_old))
-                });
-                if !was_checkpointed {
-                    skip_write = true;
-                }
-            } else if key.table_id != SQLITE_SCHEMA_MVCC_TABLE_ID
-                && is_delete
-                && !self.table_exists_for_snapshot(key.table_id)
-            {
-                // B-tree was destroyed in a prior checkpoint; late tombstones are logical-only.
-                skip_write = true;
+            } else if is_delete {
+                // this is a delete without a schema b-tree identity (sequence, trigger, view...)
+                should_write_to_btree = row_location == RowLocation::InBtree
+                    && self.table_exists_for_snapshot(key.table_id);
             }
-            if !skip_write {
+            if should_write_to_btree && key.table_id == SQLITE_SCHEMA_MVCC_TABLE_ID {
+                // record the effect of this iteration for the next iterations (later versions of
+                // the same rowid)
+                row_location = if is_delete {
+                    RowLocation::NotInBtree
+                } else {
+                    RowLocation::InBtree
+                };
+            }
+            if should_write_to_btree {
                 tracing::trace!("adding to write_set {:?}", (key, &version, &special_write));
                 with_mvcc_checkpoint_allocation_site!(CheckpointWriteSet, {
                     self.write_set
@@ -1596,10 +1631,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     .as_ref()
                     .is_none_or(|(id, _, _)| *id != index_id)
                 {
-                    current_index = mvstore.index_rows.get(&index_id).map(|index| {
-                        let keys = LockstepCursor::new(index.value(), &guard);
-                        (index_id, index, keys)
-                    });
+                    current_index = new_index_key_cursor(&mvstore, index_id, &guard);
                 }
                 if let Some((_, _, keys)) = current_index.as_mut() {
                     if let Some(chain) = keys.advance_to(index_key) {
@@ -1624,7 +1656,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         let index_destroyed = self.destroyed_indexes.contains(&index_id);
         let index_write_set_len_before = self.index_write_set.len();
         if !index_destroyed {
-            for version in self.maybe_get_checkpointable_versions(versions, index_id)? {
+            for version in self
+                .maybe_get_checkpointable_versions(versions, index_id)?
+                .0
+            {
                 let is_delete = version.end().is_some();
                 if is_delete && !self.table_exists_for_snapshot(index_id) {
                     continue;
@@ -1694,6 +1729,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             let versions = entry.value().read();
             if self
                 .maybe_get_checkpointable_versions(&versions, key.table_id)?
+                .0
                 .is_empty()
             {
                 continue;
@@ -1720,6 +1756,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 let versions = entry.value().read();
                 if self
                     .maybe_get_checkpointable_versions(&versions, index_id)?
+                    .0
                     .is_empty()
                 {
                     continue;
@@ -1946,9 +1983,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         // flushed to the physical database.
         for (sqlite_schema_rowid, created_btree) in self.created_btrees.drain() {
             let CreatedBtree {
+                table_id,
                 root_page,
                 sqlite_schema_row: row_version,
-                ..
             } = created_btree;
             let key = RowID {
                 table_id: SQLITE_SCHEMA_MVCC_TABLE_ID,
@@ -1960,7 +1997,7 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 .get(&key)
                 .expect("sqlite_schema row not found");
             let mut row_versions = sqlite_schema_row.value().write();
-            // Patch payload in place (same version id), don't append: a duplicate
+            // Patch payloads in place (same version ids), don't append: a duplicate
             // (id, begin, end) would leave a phantom current version after a later
             // DELETE (which ends only the first match), causing spurious write-write
             // conflicts at commit time.
@@ -1968,15 +2005,38 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
             // Only replace the row payload (positive rootpage). Preserve begin/end so a
             // DROP that committed after our snapshot keeps its end stamp — wholesale
             // replace of the collected clone would resurrect the table (#7956).
-            let vid = row_version.id;
-            if let Some(existing) = row_versions.iter_mut().find(|rv| rv.id == vid) {
-                existing.data = row_version.data;
-                if existing.end().is_some() {
+            //
+            // Patch every version that still has the placeholder rootpage, not only the
+            // collected one: an ALTER TABLE that wrote this row after our snapshot copied
+            // the placeholder into its version. If that version kept it, the next checkpoint
+            // would take the patched version for a DROP and the ALTER's version for a CREATE,
+            // and replace the B-tree with an empty one (#8077).
+            let mut newest_patched_ended = None;
+            for existing in row_versions.iter_mut() {
+                let refers_to_created_btree = existing.id == row_version.id
+                    || sqlite_schema_btree_identity(SQLITE_SCHEMA_MVCC_TABLE_ID, existing)
+                        .expect("sqlite_schema rows in the MVCC store are valid records")
+                        .is_some_and(|identity| identity.root_page == i64::from(table_id));
+                if !refers_to_created_btree {
+                    continue;
+                }
+                let record = SqliteSchemaRow::from_record_bytes(existing.payload(&key))
+                    .and_then(|row| row.with_root_page(root_page as i64).to_record())
+                    .expect("sqlite_schema rows in the MVCC store are valid records");
+                existing.data = Some(crate::alloc::try_arc_slice_from_slice_in(
+                    record.get_payload(),
+                    self.mvstore.allocator(),
+                )?);
+                newest_patched_ended = Some(existing.end().is_some());
+            }
+            match newest_patched_ended {
+                Some(true) => {
                     self.ended_created_roots.insert(root_page as i64);
                 }
-            } else {
-                self.mvstore
-                    .insert_version_raw(&mut row_versions, row_version)?;
+                Some(false) => {}
+                None => self
+                    .mvstore
+                    .insert_version_raw(&mut row_versions, row_version)?,
             }
         }
 
@@ -2074,6 +2134,10 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     /// Apply deferred root-map mutations, advance `durable_txid_max`, and publish the staged
     /// page-1 header + schema roots. Caller must either hold `blocking_checkpoint_lock` write
     /// (truncate / explicit passive) or run inside `MvStore::finish_passive_publish_window`.
+    #[spec(
+        requires: self.durable_txid_max_new
+            >= self.mvstore.durable_txid_max.load(Ordering::SeqCst),
+    )]
     fn apply_checkpoint_publish_window(
         &mut self,
         materialized_at: WalPos,
@@ -2186,8 +2250,14 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         };
         let mut index = next_index;
         let mut processed = 0;
-        let drop_current_if_in_btree = true;
         let total = self.write_set.len() + self.unwritten_table_rows.len();
+        // The write set has the rows of each table in key order, so a cursor
+        // that walks the rows map gets to each row in a few steps, where a
+        // lookup searches from the head of the map. `seek` also finds a row
+        // that the cursor has passed, as at the start of the next table.
+        let mvstore = self.mvstore.clone();
+        let guard = epoch::pin();
+        let mut rows = LockstepCursor::new(&mvstore.rows, &guard);
         while index < total {
             let current = index;
             index += 1;
@@ -2207,8 +2277,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     true,
                 )
             };
-            if let Some(entry) = self.mvstore.rows.get(row_id) {
-                let mut versions = entry.value().write();
+            if let Some(chain) = rows.seek(row_id) {
+                let mut versions = chain.write();
                 if stamp {
                     self.mvstore.stamp_chain_materialized(
                         &mut versions,
@@ -2216,13 +2286,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         snapshot_ts,
                     );
                 }
-                let dropped = self.mvstore.gc_chain_now(
-                    &mut versions,
-                    lwm,
-                    ckpt_max,
-                    min_reader_mark,
-                    drop_current_if_in_btree,
-                );
+                let dropped =
+                    self.mvstore
+                        .gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 self.mvstore.dec_live_version_count_approx(dropped);
             } else {
                 // The MVCC metadata table row (persistent_tx_ts_max) is staged
@@ -2262,8 +2328,20 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
         };
         let mut index = next_index;
         let mut processed = 0;
-        let drop_current_if_in_btree = true;
         let total = self.index_write_set.len() + self.unwritten_index_rows.len();
+        // See gc_checkpointed_table_versions: the write set has the keys of
+        // each index in key order, so a cursor that walks the keys of the
+        // index gets to each key in a few steps. Another index starts a new
+        // cursor. `seek` also finds a key that the cursor has passed, for
+        // example a key of `unwritten_index_rows`, which come after the write
+        // set.
+        let mvstore = self.mvstore.clone();
+        let guard = epoch::pin();
+        let mut current_index: Option<(
+            MVTableId,
+            IndexRowsEntry<'_, A>,
+            IndexKeyCursor<'_, '_, A>,
+        )> = None;
         while index < total {
             let current = index;
             index += 1;
@@ -2283,16 +2361,22 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         &self.unwritten_index_rows[current - self.index_write_set.len()];
                     (*index_id, sortable_key, true)
                 };
-                let outer_entry = self
-                    .mvstore
-                    .index_rows
-                    .get(&index_id)
-                    .expect("index_id from write set must exist in index_rows");
-                let inner_map = outer_entry.value();
-                let inner_entry = inner_map
-                    .get(sortable_key)
+                if current_index
+                    .as_ref()
+                    .is_none_or(|(id, _, _)| *id != index_id)
+                {
+                    current_index = Some(
+                        new_index_key_cursor(&mvstore, index_id, &guard)
+                            .expect("index_id from write set must exist in index_rows"),
+                    );
+                }
+                let (_, _, keys) = current_index
+                    .as_mut()
+                    .expect("the cursor of the index was set above");
+                let chain = keys
+                    .seek(sortable_key)
                     .expect("index row from write set must exist in inner map");
-                let mut versions = inner_entry.value().write();
+                let mut versions = chain.write();
                 if stamp {
                     self.mvstore.stamp_chain_materialized(
                         &mut versions,
@@ -2300,13 +2384,9 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                         snapshot_ts,
                     );
                 }
-                let dropped = self.mvstore.gc_chain_now(
-                    &mut versions,
-                    lwm,
-                    ckpt_max,
-                    min_reader_mark,
-                    drop_current_if_in_btree,
-                );
+                let dropped =
+                    self.mvstore
+                        .gc_chain_now(&mut versions, lwm, ckpt_max, min_reader_mark);
                 self.mvstore.dec_live_version_count_approx(dropped);
             }
             processed += 1;
@@ -2602,6 +2682,16 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                     }); // TODO: schema_did_change??
                 }
                 self.lock_states.pager_write_tx = true;
+                // The write sets grow by doubling while the versions are collected, and they
+                // do not change from here. The writes and the GC after them keep the write
+                // sets, so free the room that they do not use.
+                self.write_set.shrink_to_fit();
+                self.index_write_set.shrink_to_fit();
+                // Each table row that the next states write or delete adds its rowid to this
+                // set, so the set gets the room for all of them now. A set that grows keeps its
+                // old and its new table at each growth, while the write set is also live.
+                self.written_table_rowids
+                    .try_reserve(self.write_set.len())?;
                 self.state = CheckpointState::WriteRow {
                     write_set_index: 0,
                     requires_seek: true,
@@ -3468,7 +3558,8 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
                 if self.lock_states.blocking_checkpoint_lock_held {
                     // Truncate: under the blocking lock, drop last SkipMap copies and empty slots.
                     // That lock waits out open MVCC txs, so no old reader can see a later rewrite.
-                    self.mvstore.drop_unused_row_versions_and_slots();
+                    self.mvstore
+                        .drop_unused_row_versions_unlink_empty_at(WalPos::STAGED);
                 } else {
                     // Passive: drop superseded history and empty slots. Rule 3 also
                     // drops last currents when idle (`lwm == MAX`); with open
@@ -3491,7 +3582,15 @@ impl<Clock: LogicalClock, A: ConcurrentAllocator> CheckpointStateMachine<Clock, 
     }
 }
 
-/// Returns the versions of one row that a checkpoint has to write to the database file.
+/// Tells whether a row is in the B-tree of the database file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowLocation {
+    InBtree,
+    NotInBtree,
+}
+
+/// Returns the versions of one row that a checkpoint has to write to the database file, and
+/// whether the row is in the database file before this checkpoint writes anything.
 ///
 /// `versions` is the row's version chain from oldest to newest. `durable_txid_max_old` is the
 /// highest commit timestamp an earlier checkpoint already wrote, and `snapshot_ts` is the highest
@@ -3503,10 +3602,10 @@ fn checkpointable_versions(
     durable_txid_max_old: Option<NonZeroU64>,
     snapshot_ts: u64,
     committed_ts: impl Fn(Option<TxTimestampOrID>) -> Option<u64>,
-) -> Result<smallvec::SmallVec<[RowVersion; 1]>> {
+) -> Result<(smallvec::SmallVec<[RowVersion; 1]>, RowLocation)> {
     let mut versions_to_checkpoint: smallvec::SmallVec<[_; 1]> =
         smallvec::SmallVec::with_capacity(1);
-    let mut exists_in_db_file = false;
+    let mut row_location = RowLocation::NotInBtree;
     // Iterate versions from oldest-to-newest to determine if the row exists in the database file and whether the newest version should be checkpointed.
     for version in versions.iter() {
         // A row is in the database file if:
@@ -3537,21 +3636,21 @@ fn checkpointable_versions(
         // Rows marked btree_resident existed in the DB file before MVCC tracked them.
         // This also applies to synthetic tombstones that use begin=None.
         if version.btree_resident {
-            exists_in_db_file = true;
+            row_location = RowLocation::InBtree;
         }
         // A row exists in the DB file if it was checkpointed in a previous checkpoint.
-        // For btree_resident rows we seed exists_in_db_file above, regardless of begin encoding.
+        // For btree_resident rows we seed row_location above, regardless of begin encoding.
         // These timestamp-derived transitions must run after the btree_resident seed so a
         // checkpointed tombstone can clear DB-file existence on a retry checkpoint.
         if durable_txid_max_old
             .is_some_and(|txid_max_old| begin_ts.is_some_and(|b| b <= u64::from(txid_max_old)))
         {
-            exists_in_db_file = true;
+            row_location = RowLocation::InBtree;
         }
         if durable_txid_max_old
             .is_some_and(|txid_max_old| end_ts.is_some_and(|e| e <= u64::from(txid_max_old)))
         {
-            exists_in_db_file = false;
+            row_location = RowLocation::NotInBtree;
         }
         // Should checkpoint the newest version if:
         // - It is not a delete and it hasn't been checkpointed yet OR (begin_ts > max_old)
@@ -3561,7 +3660,8 @@ fn checkpointable_versions(
             && durable_txid_max_old
                 .is_none_or(|txid_max_old| begin_ts.is_some_and(|b| b > u64::from(txid_max_old)));
         // - It is a delete, AND some version of the row exists in the database file.
-        let is_delete_and_exists_in_db_file = end_ts.is_some() && exists_in_db_file;
+        let is_delete_and_exists_in_db_file =
+            end_ts.is_some() && row_location == RowLocation::InBtree;
         // - It is a delete of an uncheckpointed sqlite_schema row for a
         //   table or index. The schema row itself is not in the DB file, but
         //   checkpoint still needs it so it can remember that the table or
@@ -3570,7 +3670,7 @@ fn checkpointable_versions(
         //   deletes can be ignored here: there is no B-tree to destroy, and
         //   deleting a missing sqlite_schema row would be wrong.
         let is_schema_delete = table_id == SQLITE_SCHEMA_MVCC_TABLE_ID
-            && !exists_in_db_file
+            && row_location == RowLocation::NotInBtree
             && sqlite_schema_btree_identity(table_id, version)?.is_some()
             && durable_txid_max_old
                 .is_none_or(|txid_max_old| end_ts.is_some_and(|e| e > u64::from(txid_max_old)));
@@ -3610,7 +3710,10 @@ fn checkpointable_versions(
         }
     }
 
-    Ok(versions_to_checkpoint)
+    // A version that begins after `durable_txid_max_old` also ends after it, so it does not
+    // change `row_location`. Thus, after the walk, the value tells whether the row is in
+    // the database file as of the previous checkpoint.
+    Ok((versions_to_checkpoint, row_location))
 }
 
 struct CollectEntry<'a, 'g, K, V, C, A: SkiplistAllocator> {
@@ -3658,6 +3761,19 @@ impl<'a, 'g, K, V, C: Comparator<K>, A: SkiplistAllocator> CollectEntry<'a, 'g, 
 
 type IndexKeyCursor<'a, 'g, A> = LockstepCursor<'a, 'g, Arc<SortableIndexKey>, RowVersions<A>, A>;
 
+/// A cursor at the start of the keys of the index `index_id`, with the
+/// entry of the index in the index map, which the cursor walks. None if the
+/// index map has no entry for `index_id`.
+fn new_index_key_cursor<'a, 'g, Clock: LogicalClock, A: ConcurrentAllocator>(
+    mvstore: &'a MvStore<Clock, A>,
+    index_id: MVTableId,
+    guard: &'g epoch::Guard,
+) -> Option<(MVTableId, IndexRowsEntry<'a, A>, IndexKeyCursor<'a, 'g, A>)> {
+    let index = mvstore.index_rows.get(&index_id)?;
+    let keys = LockstepCursor::new(index.value(), guard);
+    Some((index_id, index, keys))
+}
+
 struct LockstepCursor<'a, 'g, K, V, A: SkiplistAllocator> {
     map: &'a SkipMap<K, V, BasicComparator, A>,
     current: Option<CollectEntry<'a, 'g, K, V, BasicComparator, A>>,
@@ -3673,6 +3789,19 @@ impl<'a, 'g, K: Ord + Clone, V, A: SkiplistAllocator> LockstepCursor<'a, 'g, K, 
             current: None,
             guard,
         }
+    }
+
+    /// The value of `key`, as `SkipMap::get` gives it. `advance_to` only
+    /// walks forward, so it gives None for a key that the cursor has passed.
+    /// Thus after a None from `advance_to`, this function searches again from
+    /// the head of the map.
+    fn seek(&mut self, key: &K) -> Option<&'a V> {
+        if let Some(value) = self.advance_to(key) {
+            return Some(value);
+        }
+        // Without a current entry, `advance_to` searches the map.
+        self.current = None;
+        self.advance_to(key)
     }
 
     fn advance_to(&mut self, key: &K) -> Option<&'a V> {
@@ -4038,6 +4167,66 @@ mod tests {
         }
     }
 
+    /// The write set gets the order of a stable sort, also for the versions of one row.
+    #[test]
+    fn sort_write_set_gives_the_order_of_a_stable_sort() {
+        // Rows of the schema table (-1) and of two other tables. Some rows have several
+        // versions, which must keep their order.
+        let keys = [
+            (-3, 7),
+            (-1, 2),
+            (-3, 1),
+            (-2, 5),
+            (-1, 2),
+            (-3, 7),
+            (-2, 5),
+            (-1, 1),
+            (-3, 7),
+            (-2, 4),
+            (-1, 2),
+            (-3, 1),
+        ];
+        let mut write_set: std::vec::Vec<(RowID, RowVersion, Option<SpecialWrite>)> = keys
+            .iter()
+            .enumerate()
+            .map(|(id, &(table_id, row_id))| {
+                let version = RowVersion {
+                    id: id as u64,
+                    begin: crate::mvcc::database::PackedTs::pack(Some(TxTimestampOrID::Timestamp(
+                        1,
+                    ))),
+                    end: crate::mvcc::database::PackedTs::pack(None),
+                    data: None,
+                    btree_resident: false,
+                    materialized_at: crate::mvcc::database::WalPos::ORIGIN,
+                };
+                (
+                    RowID::new(MVTableId(table_id), RowKey::Int(row_id)),
+                    version,
+                    None,
+                )
+            })
+            .collect();
+        let mut expected = write_set.clone();
+        expected.sort_by_key(|(row_id, _, _)| {
+            (std::cmp::Reverse(row_id.table_id), row_id.row_id.clone())
+        });
+
+        CheckpointStateMachine::<crate::mvcc::clock::MvccClock>::sort_write_set(&mut write_set)
+            .unwrap();
+
+        let version_ids = |set: &[(RowID, RowVersion, Option<SpecialWrite>)]| {
+            set.iter()
+                .map(|(_, version, _)| version.id)
+                .collect::<std::vec::Vec<_>>()
+        };
+        assert_eq!(version_ids(&write_set), version_ids(&expected));
+        assert_eq!(
+            version_ids(&write_set),
+            [7, 1, 4, 10, 9, 3, 6, 2, 11, 0, 5, 8]
+        );
+    }
+
     #[test]
     fn local_schema_record_shares_mvcc_payload() {
         let version = sqlite_schema_row_version(2, "table", "t", "t", -2, Some(1), None);
@@ -4318,6 +4507,7 @@ mod tests {
             },
         )
         .unwrap()
+        .0
     }
 
     fn insert_row_version(

@@ -34,3 +34,7 @@ harness = false
 name = "fts_queries"
 harness = false
 required-features = ["fts"]
+
+[[bench]]
+name = "footprint"
+harness = false

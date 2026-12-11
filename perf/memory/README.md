@@ -243,6 +243,25 @@ or transaction sequence and dropped after measurement. The same boundaries apply
 under CodSpeed instrumentation.
 Existing Criterion profiles retain their separate harness and measurement rules.
 
+# Memory of databases, connections and statements
+
+`codspeed/benches/footprint.rs` measures the memory that open databases,
+connections and prepared statements keep. A benchmark keeps 1, 8 or 32
+databases (`databases[N]`), connections (`connections[N]`) or prepared
+statements (`statements[N]`) open at the same time. Each database is a WAL
+database with one table of 100 rows, and `databases[N]` opens each one with
+one connection that reads the table. The database files are made before the
+measurement, so the peak grows with N times the memory of one database,
+connection or statement. The workloads are in `src/footprint.rs`.
+
+```bash
+cargo test -p memory-benchmark-codspeed --bench footprint -- --test
+cargo codspeed build -m memory -p memory-benchmark-codspeed --features codspeed
+cargo codspeed run -m memory -p memory-benchmark-codspeed --bench footprint
+```
+
+The `footprint` shard of the `CodSpeed Memory` workflow runs this target.
+
 # MVCC memory per row
 
 `mvcc-row-memory` measures how much heap one MVCC transaction keeps for each
@@ -269,7 +288,8 @@ The JSON report gives bytes per row at four points:
 Setup, which writes and checkpoints the rows for `update` and `delete`, is not
 measured. Before the committed measurement, the tool runs 1000 small read transactions.
 The MVCC skip maps free removed entries only after later transactions, so without
-these reads the measurement also counts the write set of the finished transaction.
+these reads the measurement also counts the entries that the finished transaction
+removed, such as the transaction itself.
 The dhat file shows the live allocations at the committed measurement as "At exit".
 The values count the bytes that the code requests, so they are the same for debug
 and optimized builds. The process RSS is higher because the allocator rounds sizes.

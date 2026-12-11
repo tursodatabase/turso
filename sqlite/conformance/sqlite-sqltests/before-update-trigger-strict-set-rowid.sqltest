@@ -1,0 +1,18 @@
+@database :memory:
+
+# An UPDATE of a STRICT table sets the rowid and a column, and a BEFORE
+# UPDATE trigger reads the new row. The table has no INTEGER PRIMARY KEY, so
+# the rowid is not a column of the table.
+test before-update-trigger-strict-table-set-rowid {
+    CREATE TABLE t(a INT PRIMARY KEY, b INT) STRICT;
+    INSERT INTO t VALUES (1, 1);
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr BEFORE UPDATE ON t BEGIN INSERT INTO log VALUES (new.b); END;
+    UPDATE t SET rowid = 5, b = 3;
+    SELECT rowid, a, b FROM t;
+    SELECT x FROM log;
+}
+expect {
+    5|1|3
+    3
+}

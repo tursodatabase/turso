@@ -1,0 +1,230 @@
+# numeric: exact digits, NaN and the infinities, and the casts that
+# PostgreSQL has between numeric and the other number types.
+
+@database :memory:
+
+test numeric-without-modifier-keeps-every-digit {
+    CREATE TABLE t (n numeric, m numeric(8, 2));
+    INSERT INTO t VALUES (1.50, 2.255), ('123456789012345678901234567890.123456789', 7);
+    SELECT n, m FROM t ORDER BY m;
+}
+expect {
+    1.50|2.26
+    123456789012345678901234567890.123456789|7.00
+}
+
+test numeric-nan-and-infinity-are-values {
+    CREATE TABLE t (n numeric);
+    INSERT INTO t VALUES ('NaN'), ('Infinity'), ('-Infinity'), (1);
+    SELECT n FROM t ORDER BY n;
+    SELECT n = 'NaN', n < 'Infinity' FROM t ORDER BY n;
+}
+expect {
+    -Infinity
+    1
+    Infinity
+    NaN
+    f|t
+    f|t
+    f|f
+    t|f
+}
+
+test numeric-arithmetic-with-nan-and-infinity {
+    SELECT 'NaN'::numeric + 1, 'Infinity'::numeric * 2, -'Infinity'::numeric, 1 - 'Infinity'::numeric;
+}
+expect {
+    NaN|Infinity|-Infinity|-Infinity
+}
+
+test numeric-with-a-modifier-refuses-infinity {
+    CREATE TABLE t (n numeric(5, 2));
+    INSERT INTO t VALUES ('Infinity');
+}
+@sqlstate 22003
+expect error {
+    numeric field overflow
+}
+
+test float-cast-to-numeric-keeps-the-digits-of-its-type {
+    SELECT 0.1::float4::numeric, 312985.12::float4::numeric, (1::float8 / 3::float8)::numeric;
+}
+expect {
+    0.1|312985|0.333333333333333
+}
+
+test numeric-has-no-negative-zero {
+    SELECT '-0.0'::numeric::float8, '-0.0'::numeric;
+}
+expect {
+    0|0.0
+}
+
+test numeric-casts-to-an-integer-half-away-from-zero {
+    SELECT 2.5::numeric::int, 3.5::numeric::int, (-2.5)::numeric::int, 2.5::float8::int;
+}
+expect {
+    3|4|-3|2
+}
+
+test nan-does-not-cast-to-an-integer {
+    SELECT 'NaN'::numeric::int;
+}
+@sqlstate 0A000
+expect error {
+    cannot convert NaN to integer
+}
+
+@compat-gap "type:numeric"
+test numeric-array-column {
+    CREATE TABLE t (n numeric[]);
+    SELECT count(*) FROM t;
+}
+expect {
+    0
+}
+@sqlstate 0A000
+expect @tursopg error {
+    numeric\[\]
+}
+
+test decimal-literal-is-a-numeric-and-keeps-its-digits {
+    SELECT 1.50, 0.1 + 0.2, 123456789012345678901234567890.5, 1e3, 5.;
+}
+expect {
+    1.50|0.3|123456789012345678901234567890.5|1000|5
+}
+
+test avg-of-an-integer-runs-as-a-window-function {
+    CREATE TABLE t (d text, v int);
+    INSERT INTO t VALUES ('a', 100), ('a', 200), ('b', 150);
+    SELECT d, avg(v) OVER (PARTITION BY d) = 150 FROM t ORDER BY v;
+}
+expect {
+    a|t
+    b|t
+    a|t
+}
+
+@compat-gap "function:sum over numeric window"
+test sum-of-a-numeric-as-a-window-function {
+    CREATE TABLE t (n numeric);
+    INSERT INTO t VALUES (1.50), (2);
+    SELECT sum(n) OVER () FROM t;
+}
+expect {
+    3.50
+    3.50
+}
+@sqlstate 0A000
+expect @tursopg error {
+    is not supported
+}
+
+test quote-literal-of-a-numeric {
+    CREATE TABLE t (n numeric(10, 2));
+    INSERT INTO t VALUES (1.50), (2.25);
+    SELECT quote_literal(n) FROM t LIMIT 1;
+}
+expect {
+    '1.50'
+}
+
+@compat-gap "function:stddev"
+test stddev-of-a-numeric {
+    CREATE TABLE t (n numeric(10, 2));
+    INSERT INTO t VALUES (1.50), (2.25);
+    SELECT stddev(n) FROM t;
+}
+expect {
+    0.53033008588991064330
+}
+@sqlstate 0A000
+expect @tursopg error {
+    not supported
+}
+
+@compat-gap "function:percentile_cont"
+test percentile-cont-of-a-numeric {
+    CREATE TABLE t (n numeric(10, 2));
+    INSERT INTO t VALUES (1.50), (2.25);
+    SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY n) FROM t;
+}
+expect {
+    1.875
+}
+@sqlstate 0A000
+expect @tursopg error {
+    not supported
+}
+
+@compat-gap "cast:numeric -> money"
+test numeric-casts-to-money {
+    CREATE TABLE t (n numeric(10, 2));
+    INSERT INTO t VALUES (1.50), (2.25);
+    SELECT n::money FROM t LIMIT 1;
+}
+expect {
+    $1.50
+}
+@sqlstate 0A000
+expect @tursopg error {
+    not supported
+}
+
+@skip-if postgres "median is not a PostgreSQL function"
+test median-of-a-numeric-is-refused {
+    CREATE TABLE t (n numeric(10, 2));
+    INSERT INTO t VALUES (1.50), (2.25);
+    SELECT median(n) FROM t;
+}
+@sqlstate 0A000
+expect error {
+    not supported
+}
+
+# trunc(numeric, integer) has a row in pg_proc that the trunc() of SQLite,
+# which takes one argument, does not have.
+test trunc-of-a-numeric-to-a-number-of-digits {
+    SELECT trunc(1.55, 1), trunc(-1.55, 1), trunc(123.456, -1), trunc(1.55), round(1.55, 1);
+}
+expect {
+    1.5|-1.5|120|1|1.6
+}
+
+test cast-to-numeric-with-a-precision-and-a-scale-rounds {
+    SELECT '1.239'::numeric(5, 2), CAST(1.5 AS numeric(3)), 2.5::numeric(2, 0), (-1.239)::numeric(5, 2), 12.34::numeric(4, 1);
+}
+expect {
+    1.24|2|3|-1.24|12.3
+}
+
+test cast-to-numeric-with-a-precision-refuses-a-number-that-is-too-large {
+    SELECT 1234.5::numeric(5, 2);
+}
+@sqlstate 22003
+expect error {
+    numeric field overflow
+}
+
+test cast-to-numeric-with-a-negative-scale-rounds-to-tens {
+    SELECT 1234::numeric(4, -2), 'NaN'::numeric(3, 1);
+}
+expect {
+    1200|NaN
+}
+
+test numeric-function-of-pg-cast-rounds-to-the-type-modifier {
+    SELECT "numeric"(1.239, 327686), "numeric"(2.5, 262148), "numeric"(1.5, -1);
+}
+expect {
+    1.24|3|1.5
+}
+
+test numeric-function-of-pg-cast-refuses-a-number-that-is-too-large {
+    SELECT "numeric"(1234.5, 327686);
+}
+@sqlstate 22003
+expect error {
+    numeric field overflow
+}

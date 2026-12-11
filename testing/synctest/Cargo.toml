@@ -1,0 +1,29 @@
+[package]
+name = "synctest"
+version = "0.1.0"
+edition = "2024"
+description = "Test runner for sync scenarios with several clients and one sync server"
+license = "MIT"
+repository = "https://github.com/tursodatabase/turso"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "synctest"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = { workspace = true }
+clap = { workspace = true, features = ["derive", "env"] }
+regex = { workspace = true }
+shuttle = { workspace = true }
+serde_json = { workspace = true }
+similar = { workspace = true }
+tempfile = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["env-filter"] }
+turso_core = { workspace = true, features = ["io_memory_yield"] }
+turso_parser = { workspace = true }
+turso_sdk_kit = { workspace = true }
+turso_sync_sdk_kit = { workspace = true }

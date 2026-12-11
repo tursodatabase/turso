@@ -117,7 +117,8 @@ async fn measure(db_path: &str, args: &Args) -> Result<Report> {
 
 /// The MVCC skip maps free removed entries only after later transactions move
 /// their epoch forward, so the committed measurement runs small transactions
-/// first. Without them, it also counts the write set of the finished transaction.
+/// first. Without them, it also counts the entries that the finished
+/// transaction removed, such as the transaction itself.
 async fn release_deferred_frees(conn: &Connection) -> Result<()> {
     for _ in 0..1000 {
         drain(conn, "SELECT count(*) FROM sqlite_schema").await?;

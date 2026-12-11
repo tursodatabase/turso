@@ -1,7 +1,7 @@
 /// Computes and returns the soundex representation of a given non NULL string.
 /// More information about the algorithm can be found here:
 ///     http://ntz-develop.blogspot.com/2011/03/phonetic-algorithms.html
-pub fn rsoundex(input: Option<&str>) -> Option<String> {
+pub(crate) fn rsoundex(input: Option<&str>) -> Option<String> {
     if let Some(s) = input {
         if s.is_empty() {
             return Some("".to_string());

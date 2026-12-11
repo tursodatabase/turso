@@ -1,0 +1,190 @@
+# CASE, COALESCE and GREATEST give one type to their inputs, as PostgreSQL's
+# select_common_type finds it: the inputs must be in one category of pg_type,
+# and the type moves to another input only when the first casts implicitly to it
+# and not back. A CASE lists its ELSE result first.
+
+@database :memory:
+
+setup strings {
+    CREATE TABLE t (c char(4), c0 char(4), v varchar(8), v0 varchar(8), s text, n name, b boolean);
+    INSERT INTO t VALUES ('ab', NULL, 'abcd', NULL, 'xy', 'nm', true), ('zz', NULL, 'abcd', NULL, 'xy', 'nm', true);
+}
+
+@setup strings
+test case-gives-the-type-of-the-else-result-first {
+    SELECT octet_length(CASE WHEN true THEN c ELSE v END),
+           octet_length(CASE WHEN false THEN v ELSE c END),
+           octet_length(CASE WHEN false THEN c ELSE v END)
+    FROM t WHERE c = 'ab';
+}
+expect {
+    2|4|4
+}
+
+@setup strings
+test case-of-a-bpchar-and-a-text-is-a-text-or-a-bpchar-by-the-order {
+    SELECT octet_length(CASE WHEN true THEN c ELSE s END),
+           octet_length(CASE WHEN false THEN s ELSE c END)
+    FROM t WHERE c = 'ab';
+}
+expect {
+    2|4
+}
+
+@setup strings
+test coalesce-gives-the-type-of-the-first-input {
+    SELECT octet_length(coalesce(v0, c)), octet_length(coalesce(c0, v)) FROM t WHERE c = 'ab';
+}
+expect {
+    2|4
+}
+
+@setup strings
+test greatest-gives-the-type-of-the-first-input {
+    SELECT octet_length(greatest(v, c)), octet_length(greatest(c, v)) FROM t ORDER BY c;
+}
+expect {
+    4|4
+    2|4
+}
+
+@setup strings
+test case-of-a-name-and-a-varchar-is-a-name {
+    SELECT CASE WHEN true THEN v ELSE n END, CASE WHEN true THEN n ELSE v END FROM t WHERE c = 'ab';
+}
+expect {
+    abcd|nm
+}
+
+@setup strings
+test case-of-a-text-and-a-boolean-is-refused {
+    SELECT CASE WHEN true THEN s ELSE b END FROM t WHERE c = 'ab';
+}
+@sqlstate 42804
+expect error {
+    CASE types boolean and text cannot be matched
+}
+
+@setup strings
+test union-gives-the-type-of-the-first-select {
+    SELECT octet_length(x) FROM (SELECT v AS x FROM t WHERE c = 'ab' UNION ALL SELECT c FROM t WHERE c = 'ab') u ORDER BY 1;
+    SELECT octet_length(x) FROM (SELECT c AS x FROM t WHERE c = 'ab' UNION ALL SELECT v FROM t WHERE c = 'ab') u ORDER BY 1;
+    SELECT octet_length(x) FROM (SELECT s AS x FROM t WHERE c = 'ab' UNION ALL SELECT c FROM t WHERE c = 'ab') u ORDER BY 1;
+    SELECT octet_length(x) FROM (SELECT c AS x FROM t WHERE c = 'ab' UNION ALL SELECT s FROM t WHERE c = 'ab') u ORDER BY 1;
+}
+expect {
+    2
+    4
+    4
+    4
+    2
+    2
+    2
+    4
+}
+
+@setup strings
+test union-folds-the-types-from-the-left {
+    SELECT octet_length(x) FROM (SELECT v AS x FROM t WHERE c = 'ab' UNION ALL SELECT c FROM t WHERE c = 'ab' UNION ALL SELECT s FROM t WHERE c = 'ab') u ORDER BY 1;
+}
+expect {
+    2
+    2
+    4
+}
+
+@setup strings
+test union-of-a-text-and-a-boolean-is-refused {
+    SELECT s FROM t UNION SELECT b FROM t;
+}
+@sqlstate 42804
+expect error {
+    UNION types text and boolean cannot be matched
+}
+
+@setup strings
+test array-gives-its-elements-the-common-type {
+    SELECT replace(array_to_string(ARRAY[v, c], ','), ' ', '_'), replace(array_to_string(ARRAY[c, v], ','), ' ', '_'),
+           replace(array_to_string(ARRAY[s, c], ','), ' ', '_'), replace(array_to_string(ARRAY[n, v], ','), ' ', '_')
+    FROM t WHERE c = 'ab';
+}
+expect {
+    abcd,ab|ab__,abcd|xy,ab|nm,abcd
+}
+
+test union-column-keeps-its-name-when-the-common-type-casts-it {
+    CREATE TABLE d (v varchar(5), t text, f4 float4, f8 float8);
+    INSERT INTO d VALUES ('ab', 'cd', 0.5, 0.25);
+    SELECT v FROM (SELECT v FROM d UNION ALL SELECT t FROM d) s ORDER BY v;
+    SELECT f4 FROM (SELECT f4 FROM d UNION ALL SELECT f8 FROM d) s ORDER BY f4;
+}
+expect {
+    ab
+    cd
+    0.25
+    0.5
+}
+
+test union-in-a-subquery-or-a-cte-has-the-common-type {
+    CREATE TABLE d (b char(4), t text, v varchar(4));
+    INSERT INTO d VALUES ('ab', 'ab', 'ab');
+    SELECT count(*) FROM (SELECT b AS x FROM d UNION ALL SELECT t FROM d) s WHERE x = 'ab';
+    SELECT '[' || x || ']' FROM (SELECT b AS x FROM d UNION ALL SELECT t FROM d) s ORDER BY 1;
+    WITH c AS (SELECT b AS x FROM d UNION ALL SELECT t FROM d) SELECT '[' || x || ']' FROM c ORDER BY 1;
+    SELECT count(*) FROM (SELECT v AS x FROM d UNION ALL SELECT b FROM d) s WHERE x = 'ab';
+}
+expect {
+    2
+    [ab]
+    [ab]
+    [ab]
+    [ab]
+    2
+}
+
+test coalesce-of-a-bpchar-and-a-text-is-a-bpchar-for-the-operators-around-it {
+    CREATE TABLE d (b char(4), t text);
+    INSERT INTO d VALUES ('ab', NULL);
+    SELECT coalesce(b, t) || '|', length(coalesce(b, t)), coalesce(b, 'zz'::text) || '|', coalesce(coalesce(b, t), t) || '|' FROM d;
+    SELECT '[' || x || ']' FROM (VALUES ('ab'::char(4)), ('cd'::text)) v(x) ORDER BY 1;
+}
+expect {
+    ab||2|ab||ab|
+    [ab]
+    [cd]
+}
+
+test values-of-a-timestamp-and-a-timestamptz-is-a-timestamptz {
+    SELECT x FROM (VALUES ('2026-01-01 10:00:00'::timestamp), ('2026-01-01 11:00:00+00'::timestamptz)) v(x) ORDER BY 1;
+    SELECT greatest('2026-01-01 10:00:00'::timestamp, '2026-01-01 11:00:00+00'::timestamptz);
+}
+expect {
+    2026-01-01 10:00:00+00
+    2026-01-01 11:00:00+00
+    2026-01-01 11:00:00+00
+}
+
+test values-with-a-leading-null-has-the-common-type-of-the-others {
+    SELECT x FROM (VALUES (NULL), ('2026-01-01 10:00:00'::timestamp), ('2026-01-01 11:00:00+00'::timestamptz)) v(x) ORDER BY 1 NULLS FIRST;
+}
+expect {
+
+    2026-01-01 10:00:00+00
+    2026-01-01 11:00:00+00
+}
+
+test coalesce-of-json-and-jsonb-has-no-common-type {
+    SELECT coalesce(NULL::json, '{}'::jsonb);
+}
+@sqlstate 42846
+expect error {
+    COALESCE could not convert type jsonb to json
+}
+
+test union-of-json-and-jsonb-has-no-common-type {
+    SELECT '{}'::json UNION SELECT '{}'::jsonb;
+}
+@sqlstate 42846
+expect error {
+    UNION could not convert type jsonb to json
+}

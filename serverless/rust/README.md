@@ -66,6 +66,19 @@ tx.commit().await?;
 # }
 ```
 
+## TLS
+
+HTTPS uses rustls. The `tls-aws-lc` feature (default) selects the aws-lc-rs
+crypto provider. To use ring instead, turn off the default features and enable
+`tls-ring`:
+
+```toml
+turso_serverless = { version = "0.1", default-features = false, features = ["tls-ring"] }
+```
+
+If the application installs a process-level rustls `CryptoProvider`, that
+provider is used instead.
+
 ## Conformance tests
 
 The [`conformance`](https://github.com/tursodatabase/turso/tree/main/serverless/rust/conformance)

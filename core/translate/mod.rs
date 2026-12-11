@@ -17,6 +17,7 @@ pub(crate) mod delete;
 pub(crate) mod display;
 pub(crate) mod emitter;
 pub mod eqp;
+pub(crate) mod expand;
 pub(crate) mod expr;
 pub(crate) mod expr_context;
 pub(crate) mod expression_index;
@@ -42,12 +43,14 @@ pub(crate) mod schema;
 pub(crate) mod select;
 pub(crate) mod sequence;
 pub(crate) mod stmt_journal;
+pub(crate) mod stored_names;
 pub(crate) mod subquery;
 pub(crate) mod transaction;
 pub(crate) mod trigger;
 pub(crate) mod trigger_exec;
 pub(crate) mod update;
 pub(crate) mod upsert;
+pub(crate) mod user_function;
 pub(crate) mod vacuum;
 mod values;
 pub(crate) mod view;
@@ -58,9 +61,11 @@ use crate::ast;
 use crate::schema::Schema;
 use crate::storage::pager::Pager;
 use crate::sync::Arc;
-use crate::translate::delete::translate_delete;
+use crate::translate::delete::plan_delete;
+use crate::translate::emitter::emit_program;
 use crate::translate::emitter::Resolver;
-use crate::translate::expr::WalkControl;
+use crate::translate::expr::{BindScope, WalkControl};
+use crate::translate::stored_names::{bind_names_in_stored_expressions, StoredNames};
 use crate::util::walk_stmt_expressions;
 use crate::vdbe::builder::{ProgramBuilder, ProgramBuilderOpts, QueryMode};
 use crate::vdbe::Program;
@@ -74,12 +79,11 @@ use schema::{translate_create_table, translate_create_virtual_table, translate_d
 use select::translate_select;
 use tracing::{instrument, Level};
 use transaction::{translate_tx_begin, translate_tx_commit};
-use update::translate_update;
+use update::plan_update;
 
 #[instrument(skip_all, level = Level::DEBUG)]
-#[allow(clippy::too_many_arguments)]
 #[turso_macros::trace_stack]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn translate(
     schema: &Schema,
     stmt: ast::Stmt,
@@ -105,9 +109,14 @@ pub fn translate(
         new_program_builder(&connection, StatementAllocationSite::ProgramBuilder, || {
             ProgramBuilder::new(
                 query_mode,
+                schema.ident_rules(),
                 capture_data_changes_info,
-                // These options will be extended whithin each translate program
-                ProgramBuilderOpts::new(1, 32, 2),
+                // The translation of each statement extends these options.
+                // Room for 16 labels, because the list of labels of a simple
+                // INSERT grew two times from room for 2. The builder drops the
+                // list when it builds the program, so the program does not keep
+                // this room.
+                ProgramBuilderOpts::new(1, 32, 16),
             )
         })?;
     program.set_mvcc_enabled(connection.mvcc_enabled());
@@ -120,6 +129,96 @@ pub fn translate(
         .set_writes_stored_values(connection.writes_stored_values());
 
     program.prologue();
+    let qualifiers = connection.qualifiers(schema);
+    let mut resolver = new_resolver(schema, &connection, &qualifiers, syms, origin);
+
+    walk_stmt_expressions(&stmt, &mut |expr| {
+        if let ast::Expr::Parameter(parameter) = expr {
+            program.register_parameter(parameter);
+        }
+        Ok(WalkControl::Continue)
+    })?;
+
+    if matches!(origin, crate::statement::StatementOrigin::Root) {
+        check_privileges(&stmt, &mut resolver, &connection)?;
+    }
+
+    match stmt {
+        // There can be no nesting with pragma, so lift it up here
+        ast::Stmt::Pragma { name, body } => {
+            pragma::translate_pragma(
+                &resolver,
+                &name,
+                body,
+                pager,
+                connection.clone(),
+                &mut program,
+            )?;
+        }
+        stmt => translate_inner(
+            Box::new(stmt),
+            &mut resolver,
+            &mut program,
+            &connection,
+            input,
+            &BindScope::default(),
+        )?,
+    };
+
+    program.epilogue(schema);
+
+    build_program(program, &connection, change_cnt_on, input)
+}
+
+/// Whether CREATE TABLE IF NOT EXISTS of `tbl_name`, a table that is not
+/// temporary, does nothing because a relation already has the name. The
+/// checks of a write statement come first, in the order of PostgreSQL, and
+/// an error is the error of the first check that fails: a read-only
+/// connection or transaction, the namespace, a read-only database, the
+/// privileges of the current role, the name. The PostgreSQL frontend asks
+/// this before it resolves the other names of the statement, because
+/// PostgreSQL skips the statement before it resolves them.
+pub(crate) fn create_table_if_not_exists_is_noop(
+    connection: &Arc<Connection>,
+    tbl_name: &ast::QualifiedName,
+) -> Result<bool> {
+    check_query_only(connection)?;
+    check_tx_read_only(connection)?;
+    let schema = connection.schema.read().clone();
+    let syms = connection.syms.read();
+    let qualifiers = connection.qualifiers(&schema);
+    let origin = crate::statement::StatementOrigin::Root;
+    let mut resolver = new_resolver(&schema, connection, &qualifiers, &syms, origin);
+    let namespace = resolver.resolve_namespace_for_create(tbl_name)?;
+    // A real CREATE TABLE gets this check in its Transaction instruction. The
+    // skip starts no transaction, so it checks here.
+    if connection.is_readonly(namespace.database_id) {
+        return Err(crate::LimboError::ReadOnly);
+    }
+    if set_role_is_not_superuser(&mut resolver, connection) {
+        roles::check_create_in_schema(&resolver, tbl_name)?;
+    }
+    let normalized_tbl_name =
+        crate::util::normalize_ident(resolver.schema().ident_rules(), tbl_name.name.as_str());
+    let if_not_exists = true;
+    schema::table_name_is_taken(
+        tbl_name,
+        namespace,
+        &normalized_tbl_name,
+        if_not_exists,
+        &resolver,
+        connection,
+    )
+}
+
+/// The resolver that compiles a statement of `origin` on `connection`.
+fn new_resolver<'a>(
+    schema: &'a Schema,
+    connection: &'a Arc<Connection>,
+    qualifiers: &'a crate::Qualifiers,
+    syms: &'a SymbolTable,
+    origin: crate::statement::StatementOrigin,
+) -> Resolver<'a> {
     // Engine-generated statements, helpers and reads of the engine's own
     // metadata, are always SQLite text and must resolve functions with
     // SQLite semantics regardless of the database's dialect — the same
@@ -132,7 +231,6 @@ pub fn translate(
     } else {
         connection.search_path()
     };
-    let qualifiers = connection.qualifiers(schema);
     // Only a statement of the connection's user is limited by row-level
     // security. The engine's own statements read every row.
     let row_security_role = if matches!(origin, crate::statement::StatementOrigin::Root) {
@@ -145,7 +243,7 @@ pub fn translate(
         connection.database_schemas(),
         &connection.temp.database,
         connection.attached_databases(),
-        &qualifiers,
+        qualifiers,
         syms,
         connection.experimental_custom_types_enabled(),
         connection.get_dqs_dml().into(),
@@ -162,43 +260,31 @@ pub fn translate(
     resolver.defer_foreign_keys = connection.defer_foreign_keys();
     #[cfg(feature = "simulator")]
     resolver.set_subquery_unnesting_mode(connection.subquery_unnesting_mode());
+    resolver
+}
 
-    walk_stmt_expressions(&stmt, &mut |expr| {
-        if let ast::Expr::Variable(variable) = expr {
-            program.register_variable(variable);
-        }
-        Ok(WalkControl::Continue)
-    })?;
-
-    let check_privileges = matches!(origin, crate::statement::StatementOrigin::Root);
-    if check_privileges
-        && !resolver
-            .catalog
-            .dialect
-            .role_is_superuser(resolver.schema(), connection.current_role())
-    {
-        resolver.role_is_not_superuser = true;
-        roles::check_statement_privileges(&stmt, &resolver, &connection)?;
+/// Checks that the current role may run `stmt`, a statement of the
+/// connection's user. A superuser may run every statement.
+fn check_privileges(
+    stmt: &ast::Stmt,
+    resolver: &mut Resolver,
+    connection: &Arc<Connection>,
+) -> Result<()> {
+    if !set_role_is_not_superuser(resolver, connection) {
+        return Ok(());
     }
+    roles::check_statement_privileges(stmt, resolver, connection)
+}
 
-    match stmt {
-        // There can be no nesting with pragma, so lift it up here
-        ast::Stmt::Pragma { name, body } => {
-            pragma::translate_pragma(
-                &resolver,
-                &name,
-                body,
-                pager,
-                connection.clone(),
-                &mut program,
-            )?;
-        }
-        stmt => translate_inner(stmt, &mut resolver, &mut program, &connection, input)?,
-    };
-
-    program.epilogue(schema);
-
-    build_program(program, &connection, change_cnt_on, input)
+/// Records in `resolver` whether the current role is not a superuser, which
+/// its privilege checks read. Returns that value.
+fn set_role_is_not_superuser(resolver: &mut Resolver, connection: &Arc<Connection>) -> bool {
+    let is_superuser = resolver
+        .catalog
+        .dialect
+        .role_is_superuser(resolver.schema(), connection.current_role());
+    resolver.role_is_not_superuser = !is_superuser;
+    !is_superuser
 }
 
 /// Makes a program builder with `new`, in memory from the statement allocator
@@ -240,24 +326,42 @@ pub(crate) fn build_program(
 // TODO: for now leaving the return value as a Program. But ideally to support nested parsing of arbitraty
 // statements, we would have to return a program builder instead
 /// Translate SQL statement into bytecode program.
+///
+/// A trigger body and a foreign key action are nested programs. Their
+/// compilation recurses through this function one time for each level of nested
+/// triggers or foreign key actions, up to the trigger depth limit, and each level
+/// uses stack. Thus, the functions on this recursive path keep their large values
+/// in a [Box], or in functions that are not inlined. The statement is in a [Box]
+/// for the same reason.
+///
+/// `root` is the scope that the statement starts from.
 #[turso_macros::trace_stack(detail = stmt_kind(&stmt))]
 pub fn translate_inner(
-    stmt: ast::Stmt,
+    stmt: Box<ast::Stmt>,
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
+    root: &BindScope,
 ) -> Result<()> {
     // Subqueries are numbered per program, and a trigger body or foreign-key
     // action is compiled into a program of its own with the resolver of the
     // statement that fires it. So the same number can name a subquery of
     // each, and the statement's row-value and IN subqueries are set aside while
-    // another statement is compiled.
-    let callers_row_value_subqueries = std::mem::take(&mut resolver.row_value_subqueries);
-    let callers_in_subquery_column_types = std::mem::take(&mut resolver.in_subquery_column_types);
-    let result = translate_statement(stmt, resolver, program, connection, input);
-    resolver.row_value_subqueries = callers_row_value_subqueries;
-    resolver.in_subquery_column_types = callers_in_subquery_column_types;
+    // another statement is compiled. Only such a subprogram has a caller. The
+    // resolver of each other statement is new and has nothing to set aside,
+    // and a set-aside for it allocates two empty maps for each prepare.
+    let callers_subqueries = program.flags.is_subprogram().then(|| {
+        (
+            std::mem::take(&mut resolver.row_value_subqueries),
+            std::mem::take(&mut resolver.in_subquery_column_types),
+        )
+    });
+    let result = translate_statement(stmt, resolver, program, connection, input, root);
+    if let Some((row_value_subqueries, in_subquery_column_types)) = callers_subqueries {
+        resolver.row_value_subqueries = row_value_subqueries;
+        resolver.in_subquery_column_types = in_subquery_column_types;
+    }
     result
 }
 
@@ -268,15 +372,17 @@ pub fn translate_inner(
 /// together were more than twice as large as the one frame.
 #[inline(always)]
 fn translate_statement(
-    mut stmt: ast::Stmt,
+    mut stmt: Box<ast::Stmt>,
     resolver: &mut Resolver,
     program: &mut ProgramBuilder,
     connection: &Arc<Connection>,
     input: &str,
+    root: &BindScope,
 ) -> Result<()> {
     let is_write = matches!(
-        stmt,
+        *stmt,
         ast::Stmt::AlterTable { .. }
+            | ast::Stmt::AlterType { .. }
             | ast::Stmt::Analyze { .. }
             | ast::Stmt::CreateIndex { .. }
             | ast::Stmt::CreateTable { .. }
@@ -289,6 +395,8 @@ fn translate_statement(
             | ast::Stmt::CreateRole { .. }
             | ast::Stmt::DropRole { .. }
             | ast::Stmt::Grant(_)
+            | ast::Stmt::CreateFunction { .. }
+            | ast::Stmt::DropFunction { .. }
             | ast::Stmt::Delete { .. }
             | ast::Stmt::DropIndex { .. }
             | ast::Stmt::DropTable { .. }
@@ -307,19 +415,19 @@ fn translate_statement(
             | ast::Stmt::CreatePolicy(_)
             | ast::Stmt::DropPolicy { .. }
     );
-    let is_vacuum = matches!(stmt, ast::Stmt::Vacuum { .. });
+    let is_vacuum = matches!(*stmt, ast::Stmt::Vacuum { .. });
 
     if is_vacuum && connection.get_query_only() {
         bail_parse_error!("Cannot execute VACUUM in query_only mode")
     }
 
-    if is_write && connection.get_query_only() {
-        bail_parse_error!("Cannot execute write statement in query_only mode")
+    if is_write {
+        check_query_only(connection)?;
     }
 
-    let is_select = matches!(stmt, ast::Stmt::Select { .. });
+    let is_select = matches!(*stmt, ast::Stmt::Select { .. });
     let is_dml = matches!(
-        stmt,
+        *stmt,
         ast::Stmt::Delete { .. } | ast::Stmt::Insert { .. } | ast::Stmt::Update { .. }
     );
 
@@ -330,27 +438,322 @@ fn translate_statement(
         && !connection.is_nested_stmt()
         && !program.flags.is_subprogram()
     {
-        match &stmt {
-            ast::Stmt::Insert { .. } => Some("rows inserted"),
-            ast::Stmt::Update { .. } => Some("rows updated"),
-            ast::Stmt::Delete { .. } => Some("rows deleted"),
+        match &*stmt {
+            ast::Stmt::Insert {
+                with: _with,
+                or_conflict: _or_conflict,
+                tbl_name: _tbl_name,
+                columns: _columns,
+                body: _body,
+                returning: _returning,
+                overriding_system_value: _overriding_system_value,
+            } => Some("rows inserted"),
+            ast::Stmt::Update(_) => Some("rows updated"),
+            ast::Stmt::Delete {
+                with: _with,
+                tbl_name: _tbl_name,
+                indexed: _indexed,
+                where_clause: _where_clause,
+                returning: _returning,
+                truncate: _truncate,
+            } => Some("rows deleted"),
             _ => None,
         }
     } else {
         None
     };
 
-    let bound_sequence_names = resolver.catalog.dialect.binds_names_at_create()
-        && sequence::bind_sequence_names_in_stored_expressions(&mut stmt, resolver)?;
+    let stored_names = bind_names_in_stored_expressions(&mut stmt, resolver)?;
     if resolver.catalog.dialect.binds_names_at_create() {
-        if let ast::Stmt::CreateView { select, .. } = &mut stmt {
+        if let ast::Stmt::CreateView { select, .. } = &mut *stmt {
             view::bind_table_names(select, resolver);
         }
     }
 
-    match stmt {
+    // The compilation of nested triggers and foreign key actions recurses
+    // through this function one time for each level, with a DELETE, INSERT,
+    // UPDATE or SELECT. Each kind of statement is translated in a function
+    // that is not inlined, so that the values of the other kinds are not in
+    // the stack frame of this function.
+    match &*stmt {
+        ast::Stmt::Delete {
+            with: _with,
+            tbl_name: _tbl_name,
+            indexed: _indexed,
+            where_clause: _where_clause,
+            returning: _returning,
+            truncate: _truncate,
+        } => translate_delete_statement(stmt, resolver, program, connection, root)?,
+        ast::Stmt::Insert {
+            with: _with,
+            or_conflict: _or_conflict,
+            tbl_name: _tbl_name,
+            columns: _columns,
+            body: _body,
+            returning: _returning,
+            overriding_system_value: _overriding_system_value,
+        } => translate_insert_statement(stmt, resolver, program, connection, root)?,
+        ast::Stmt::Update(_) => {
+            translate_update_statement(stmt, resolver, program, connection, root)?
+        }
+        ast::Stmt::Select(_) => {
+            translate_select_statement(stmt, resolver, program, connection, root)?
+        }
+        _ => translate_other_statement(stmt, resolver, program, connection, input, stored_names)?,
+    };
+
+    if is_write {
+        if is_dml {
+            // DML translators register their actual write database. Keep a
+            // main read transaction to coordinate connection-level autocommit,
+            // without upgrading an unrelated main snapshot for attached-only
+            // writes.
+            program.begin_read_operation()?;
+        } else {
+            program.begin_write_operation()?;
+        }
+    }
+
+    // Indicate read operations so that in the epilogue we can emit the correct type of transaction
+    if is_select && !program.table_references.is_empty() {
+        program.begin_read_operation()?;
+    }
+
+    // A statement with RETURNING already produces rows, so it never also returns
+    // a count row (same as SQLite).
+    if let Some(column_name) = count_changes_column {
+        if program.result_columns.is_empty() {
+            let reg = program.alloc_register();
+            program.emit_insn(crate::vdbe::insn::Insn::ChangeCount { dest: reg });
+            program.emit_result_row(reg, 1);
+            program.add_pragma_result_column(column_name.to_string());
+        }
+    }
+
+    if !program.flags.reads_stored_values() {
+        let branches: Vec<&[plan::ResultSetColumn]> = if program.result_column_branches.is_empty() {
+            vec![&program.result_columns]
+        } else {
+            program
+                .result_column_branches
+                .iter()
+                .map(Vec::as_slice)
+                .collect()
+        };
+        program.result_array_decode =
+            result_row::array_decode_for_results(&branches, &program.table_references, resolver);
+    }
+
+    if connection.experimental_custom_types_enabled() {
+        program.result_column_types = result_column_types::result_column_types(
+            &program.result_columns,
+            &program.table_references,
+            resolver,
+        );
+    }
+
+    // After translation so that name resolution errors come first, as in
+    // PostgreSQL, which rejects read-only violations when the command starts
+    // executing.
+    if is_write && matches!(program.get_query_mode(), QueryMode::Normal) {
+        check_tx_read_only(connection)?;
+    }
+
+    Ok(())
+}
+
+/// Refuses a write statement on a connection in query_only mode.
+fn check_query_only(connection: &Connection) -> Result<()> {
+    if connection.get_query_only() {
+        bail_parse_error!("Cannot execute write statement in query_only mode")
+    }
+    Ok(())
+}
+
+/// Refuses a write statement in a read-only transaction.
+fn check_tx_read_only(connection: &Connection) -> Result<()> {
+    if connection.is_tx_read_only() {
+        return Err(crate::LimboError::ReadOnly);
+    }
+    Ok(())
+}
+
+/// Translates a DELETE for [translate_statement]. This function is not
+/// inlined, so that its stack frame has only the values of a DELETE.
+#[inline(never)]
+fn translate_delete_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    root: &BindScope,
+) -> Result<()> {
+    let plan = plan_delete_statement(stmt, resolver, program, connection, root)?;
+    emit_program(connection, resolver, program, plan)
+}
+
+/// Plans a DELETE for [translate_delete_statement]. This function is not
+/// inlined, so that the values of the planning are not in the stack frame of
+/// [translate_delete_statement], which is on the recursive path of nested
+/// programs (see [translate_inner]).
+#[inline(never)]
+fn plan_delete_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    root: &BindScope,
+) -> Result<plan::Plan> {
+    let ast::Stmt::Delete {
+        tbl_name,
+        where_clause,
+        returning,
+        indexed,
+        with,
+        truncate,
+    } = *stmt
+    else {
+        unreachable!("plan_delete_statement plans a DELETE")
+    };
+    if where_clause.is_none() && connection.get_dml_require_where() {
+        bail_parse_error!(
+            "DELETE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
+        );
+    }
+    plan_delete(
+        &tbl_name,
+        resolver,
+        where_clause,
+        returning,
+        indexed,
+        with,
+        truncate,
+        program,
+        connection,
+        root,
+    )
+}
+
+/// Translates an INSERT for [translate_statement]. This function is not
+/// inlined, so that its stack frame has only the values of an INSERT.
+#[inline(never)]
+fn translate_insert_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    root: &BindScope,
+) -> Result<()> {
+    let ast::Stmt::Insert {
+        with,
+        or_conflict,
+        tbl_name,
+        columns,
+        body,
+        returning,
+        overriding_system_value,
+    } = *stmt
+    else {
+        unreachable!("translate_insert_statement translates an INSERT")
+    };
+    translate_insert(
+        resolver,
+        or_conflict,
+        tbl_name,
+        columns,
+        body,
+        returning,
+        with,
+        overriding_system_value,
+        program,
+        connection,
+        root,
+    )
+}
+
+/// Translates an UPDATE for [translate_statement]. This function is not
+/// inlined, so that its stack frame has only the values of an UPDATE.
+#[inline(never)]
+fn translate_update_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    root: &BindScope,
+) -> Result<()> {
+    let plan = plan_update_statement(stmt, resolver, program, connection, root)?;
+    emit_program(connection, resolver, program, plan)
+}
+
+/// Plans an UPDATE for [translate_update_statement]. This function is not
+/// inlined, so that the values of the planning are not in the stack frame of
+/// [translate_update_statement], which is on the recursive path of nested
+/// programs (see [translate_inner]).
+#[inline(never)]
+fn plan_update_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    root: &BindScope,
+) -> Result<plan::Plan> {
+    let ast::Stmt::Update(update) = *stmt else {
+        unreachable!("plan_update_statement plans an UPDATE")
+    };
+    if update.where_clause.is_none() && connection.get_dml_require_where() {
+        bail_parse_error!(
+            "UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
+        );
+    }
+    plan_update(update, resolver, program, connection, root)
+}
+
+/// Translates a SELECT for [translate_statement]. This function is not
+/// inlined, so that its stack frame has only the values of a SELECT.
+#[inline(never)]
+fn translate_select_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    root: &BindScope,
+) -> Result<()> {
+    let ast::Stmt::Select(select) = *stmt else {
+        unreachable!("translate_select_statement translates a SELECT")
+    };
+    translate_select(
+        select,
+        resolver,
+        program,
+        plan::QueryDestination::ResultRows,
+        connection,
+        root,
+    )?;
+    Ok(())
+}
+
+/// Translates the statements that are not a DELETE, an INSERT, an UPDATE or
+/// a SELECT, for [translate_statement]. This function is not inlined, so that
+/// the values of these statements are not in the stack frame of
+/// [translate_statement].
+#[inline(never)]
+fn translate_other_statement(
+    stmt: Box<ast::Stmt>,
+    resolver: &mut Resolver,
+    program: &mut ProgramBuilder,
+    connection: &Arc<Connection>,
+    input: &str,
+    stored_names: StoredNames,
+) -> Result<()> {
+    match *stmt {
         ast::Stmt::AlterTable(alter) => {
             translate_alter_table(alter, resolver, program, connection, input)?;
+        }
+        ast::Stmt::AlterType { type_name, body } => {
+            if !connection.experimental_custom_types_enabled() {
+                bail_parse_error!("Custom types are not supported in SQLite mode");
+            }
+            schema::translate_alter_type(&type_name, &body, resolver, connection, program)?
         }
         ast::Stmt::Analyze { name } => translate_analyze(name, resolver, program)?,
         ast::Stmt::Attach { expr, db_name, key } => {
@@ -372,7 +775,7 @@ fn translate_statement(
             translate_tx_commit(name, resolver.schema(), resolver, program)?
         }
         ast::Stmt::CreateIndex { .. } => {
-            translate_create_index(program, connection, resolver, stmt)?;
+            translate_create_index(program, connection, resolver, *stmt)?;
         }
         ast::Stmt::CreateTable {
             temporary,
@@ -388,7 +791,7 @@ fn translate_statement(
             program,
             connection,
             input,
-            bound_sequence_names,
+            stored_names,
         )?,
         ast::Stmt::CreateTrigger {
             temporary,
@@ -447,31 +850,6 @@ fn translate_statement(
         ast::Stmt::CreateVirtualTable(vtab) => {
             translate_create_virtual_table(vtab, resolver, program, connection)?
         }
-        ast::Stmt::Delete {
-            tbl_name,
-            where_clause,
-            returning,
-            indexed,
-            with,
-            truncate,
-        } => {
-            if where_clause.is_none() && connection.get_dml_require_where() {
-                bail_parse_error!(
-                    "DELETE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
-                );
-            }
-            translate_delete(
-                &tbl_name,
-                resolver,
-                where_clause,
-                returning,
-                indexed,
-                with,
-                truncate,
-                program,
-                connection,
-            )?
-        }
         ast::Stmt::Detach { name } => {
             crate::attach::translate_detach(&name, resolver, program, connection.clone())?
         }
@@ -504,13 +882,35 @@ fn translate_statement(
             roles::translate_drop_role(if_exists, roles, resolver, program, connection)?
         }
         ast::Stmt::Grant(grant) => roles::translate_grant(&grant, resolver, program, connection)?,
+        ast::Stmt::CreateFunction {
+            or_replace,
+            name,
+            argument_count,
+            body,
+            sql,
+        } => user_function::translate_create_function(
+            or_replace,
+            &name,
+            argument_count,
+            &body,
+            &sql,
+            resolver,
+            program,
+            connection,
+        )?,
+        ast::Stmt::DropFunction {
+            if_exists,
+            functions,
+        } => user_function::translate_drop_function(
+            if_exists, &functions, resolver, program, connection,
+        )?,
         ast::Stmt::CreateType {
             if_not_exists,
             type_name,
             body,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_create_type(
                 &type_name,
@@ -530,7 +930,7 @@ fn translate_statement(
             constraints,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_create_domain(
                 &domain_name,
@@ -549,7 +949,7 @@ fn translate_statement(
             type_name,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_drop_type(
                 &type_name, if_exists, false, resolver, connection, program,
@@ -560,7 +960,7 @@ fn translate_statement(
             domain_name,
         } => {
             if !connection.experimental_custom_types_enabled() {
-                bail_parse_error!("Custom types require --experimental-custom-types flag");
+                bail_parse_error!("Custom types are not supported in SQLite mode");
             }
             schema::translate_drop_type(
                 &domain_name,
@@ -584,49 +984,12 @@ fn translate_statement(
             savepoint_name,
         } => translate_rollback(program, tx_name, savepoint_name)?,
         ast::Stmt::Savepoint { name } => translate_savepoint(program, name)?,
-        ast::Stmt::Select(select) => {
-            translate_select(
-                select,
-                resolver,
-                program,
-                plan::QueryDestination::ResultRows,
-                connection,
-            )?;
-        }
-        ast::Stmt::Update(update) => {
-            if update.where_clause.is_none() && connection.get_dml_require_where() {
-                bail_parse_error!(
-                    "UPDATE without a WHERE clause is not allowed when require_where (or i_am_a_dummy) is enabled"
-                );
-            }
-            translate_update(update, resolver, program, connection)?
-        }
         ast::Stmt::Vacuum { name, into } => vacuum::translate_vacuum(
             program,
             resolver,
             name.as_ref(),
             into.as_deref(),
             connection.clone(),
-        )?,
-        ast::Stmt::Insert {
-            with,
-            or_conflict,
-            tbl_name,
-            columns,
-            body,
-            returning,
-            overriding_system_value,
-        } => translate_insert(
-            resolver,
-            or_conflict,
-            tbl_name,
-            columns,
-            body,
-            returning,
-            with,
-            overriding_system_value,
-            program,
-            connection,
         )?,
         ast::Stmt::CreateSequence {
             if_not_exists,
@@ -688,60 +1051,20 @@ fn translate_statement(
                 connection,
             )?;
         }
+        ast::Stmt::Delete { .. }
+        | ast::Stmt::Insert { .. }
+        | ast::Stmt::Update(_)
+        | ast::Stmt::Select(_) => {
+            unreachable!("translate_statement translates DELETE, INSERT, UPDATE and SELECT")
+        }
     };
-
-    if is_write {
-        if is_dml {
-            // DML translators register their actual write database. Keep a
-            // main read transaction to coordinate connection-level autocommit,
-            // without upgrading an unrelated main snapshot for attached-only
-            // writes.
-            program.begin_read_operation()?;
-        } else {
-            program.begin_write_operation()?;
-        }
-    }
-
-    // Indicate read operations so that in the epilogue we can emit the correct type of transaction
-    if is_select && !program.table_references.is_empty() {
-        program.begin_read_operation()?;
-    }
-
-    // A statement with RETURNING already produces rows, so it never also returns
-    // a count row (same as SQLite).
-    if let Some(column_name) = count_changes_column {
-        if program.result_columns.is_empty() {
-            let reg = program.alloc_register();
-            program.emit_insn(crate::vdbe::insn::Insn::ChangeCount { dest: reg });
-            program.emit_result_row(reg, 1);
-            program.add_pragma_result_column(column_name.to_string());
-        }
-    }
-
-    if connection.experimental_custom_types_enabled() {
-        program.result_column_types = result_column_types::result_column_types(
-            &program.result_columns,
-            &program.table_references,
-            resolver,
-        );
-    }
-
-    // After translation so that name resolution errors come first, as in
-    // PostgreSQL, which rejects read-only violations when the command starts
-    // executing.
-    if is_write
-        && connection.is_tx_read_only()
-        && matches!(program.get_query_mode(), QueryMode::Normal)
-    {
-        return Err(crate::LimboError::ReadOnly);
-    }
-
     Ok(())
 }
 
 fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
     match stmt {
         ast::Stmt::AlterTable(_) => "alter_table",
+        ast::Stmt::AlterType { .. } => "alter_type",
         ast::Stmt::Analyze { .. } => "analyze",
         ast::Stmt::Attach { .. } => "attach",
         ast::Stmt::Begin { .. } => "begin",
@@ -757,6 +1080,8 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::CreateRole { .. } => "create_role",
         ast::Stmt::DropRole { .. } => "drop_role",
         ast::Stmt::Grant(_) => "grant",
+        ast::Stmt::CreateFunction { .. } => "create_function",
+        ast::Stmt::DropFunction { .. } => "drop_function",
         ast::Stmt::Delete { .. } => "delete",
         ast::Stmt::Detach { .. } => "detach",
         ast::Stmt::DropIndex { .. } => "drop_index",
@@ -772,7 +1097,7 @@ fn stmt_kind(stmt: &ast::Stmt) -> &'static str {
         ast::Stmt::Rollback { .. } => "rollback",
         ast::Stmt::Savepoint { .. } => "savepoint",
         ast::Stmt::Select { .. } => "select",
-        ast::Stmt::Update { .. } => "update",
+        ast::Stmt::Update(_) => "update",
         ast::Stmt::Vacuum { .. } => "vacuum",
         ast::Stmt::Optimize { .. } => "optimize",
         ast::Stmt::CreateSequence { .. } => "create_sequence",
@@ -802,20 +1127,16 @@ mod tests {
 
     #[test]
     fn view_expansion_restores_context_after_errors() {
-        let mut program =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(0, 0, 0));
-        program.push_cte_being_defined("caller".into());
+        let mut program = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(0, 0, 0),
+        );
 
         let result = program.with_view_expansion(0, "v", |program| {
-            assert!(!program.is_cte_being_defined("caller"));
-            program.push_cte_being_defined("outer_view".into());
-
             // The same view name in another schema is not a circular reference.
-            program.with_view_expansion(1, "v", |program| {
-                assert!(!program.is_cte_being_defined("outer_view"));
-                Ok(())
-            })?;
-            assert!(program.is_cte_being_defined("outer_view"));
+            program.with_view_expansion(1, "v", |_| Ok(()))?;
 
             // An indirect circular reference must unwind both expansion scopes.
             program.with_view_expansion(0, "nested", |program| {
@@ -830,8 +1151,6 @@ mod tests {
             matches!(result, Err(crate::LimboError::ParseError(ref message))
             if message == "view v is circularly defined")
         );
-        assert!(program.is_cte_being_defined("caller"));
-        assert!(!program.is_cte_being_defined("outer_view"));
 
         // Both names can be expanded again after the failed expansion.
         program
@@ -839,7 +1158,6 @@ mod tests {
                 program.with_view_expansion(0, "nested", |_| Ok(()))
             })
             .unwrap();
-        assert!(program.is_cte_being_defined("caller"));
     }
 
     /// Verify that REGEXP produces the correct error when no regexp function is registered.
@@ -901,6 +1219,7 @@ mod tests {
             .unwrap();
         // CREATE TABLE sqlite_sequence(name)
         let malformed_seq = BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             3,
             SQLITE_SEQUENCE_TABLE_NAME.to_string(),
             crate::alloc::vec![],
@@ -1011,6 +1330,7 @@ mod tests {
         );
         let v = Column::new_default_text(Some("v".to_string()), "TEXT".to_string(), None);
         BTreeTable::new(
+            crate::schema::ident::SqliteIdentRules::get(),
             2,
             "t".to_string(),
             crate::alloc::vec![("id".to_string(), ast::SortOrder::Asc)],

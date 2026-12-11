@@ -17,9 +17,9 @@ path = "lib.rs"
 [dependencies]
 pg_query = { workspace = true }
 phf = { workspace = true }
-miette = { workspace = true }
 thiserror = { workspace = true }
 turso_ast = { workspace = true }
+turso_pg_catalog = { workspace = true }
 
 [dev-dependencies]
 criterion = { workspace = true }
@@ -28,3 +28,7 @@ criterion = { workspace = true }
 default = []
 # Enable validation against real PostgreSQL (requires psql installed)
 validate_psql = []
+# Accept CREATE TRIGGER ... EXECUTE FUNCTION test_assign(...), which the
+# conformance tests use for a trigger that assigns to NEW. Only test builds
+# enable it.
+test_assign = []

@@ -75,6 +75,7 @@ impl StmtClass {
             Stmt::Update(_) => Some(Self::Update),
             Stmt::Delete { .. } => Some(Self::Delete),
             Stmt::AlterTable(_)
+            | Stmt::AlterType { .. }
             | Stmt::CreateIndex { .. }
             | Stmt::CreateTable { .. }
             | Stmt::CreateTrigger { .. }
@@ -85,6 +86,8 @@ impl StmtClass {
             | Stmt::CreateDomain { .. }
             | Stmt::CreateRole { .. }
             | Stmt::DropRole { .. }
+            | Stmt::CreateFunction { .. }
+            | Stmt::DropFunction { .. }
             | Stmt::Grant(_)
             | Stmt::CreateSequence { .. }
             | Stmt::CreateSchema { .. }

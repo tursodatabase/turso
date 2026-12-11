@@ -429,14 +429,8 @@ struct ConnectFaultIo {
     inner: Arc<crate::queued_io::QueuedIo>,
     fail_read_offset: std::sync::atomic::AtomicU64,
 }
-impl turso_core::Clock for ConnectFaultIo {
-    fn current_time_monotonic(&self) -> turso_core::MonotonicInstant {
-        self.inner.current_time_monotonic()
-    }
-    fn current_time_wall_clock(&self) -> turso_core::WallClockInstant {
-        self.inner.current_time_wall_clock()
-    }
-}
+#[turso_macros::delegate(to = *self.inner)]
+impl turso_core::Clock for ConnectFaultIo {}
 impl IO for ConnectFaultIo {
     fn open_file(
         &self,
@@ -502,6 +496,42 @@ fn cached_open_authenticates_bootstrap_page_before_returning_database() {
     );
     let correct = Database::open(io, path.to_str().unwrap(), options(&"01".repeat(32))).unwrap();
     assert!(Arc::ptr_eq(&db, &correct));
+}
+
+/// An open with credentials of a database that this process has open as plaintext is refused
+/// because the database is plaintext, also when the open database did not opt in to encryption.
+#[test]
+fn cached_plaintext_open_with_key_reports_plaintext_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plain.db");
+    let io = Arc::new(PlatformIO::new().unwrap());
+    let plain = Database::open(
+        io.clone(),
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect)),
+    )
+    .unwrap();
+    let Err(err) = Database::open(
+        io,
+        path.to_str().unwrap(),
+        OpenOptions::new(Arc::new(SqliteDialect))
+            .db_opts(DatabaseOpts::new().with_encryption(true))
+            .encryption(EncryptionOpts {
+                cipher: "aegis256".into(),
+                hexkey: "01".repeat(32),
+            }),
+    ) else {
+        panic!("a key for a plaintext database must be refused");
+    };
+    assert!(
+        matches!(
+            err,
+            LimboError::InvalidArgument(ref message)
+                if message == "database is already open without encryption"
+        ),
+        "{err}"
+    );
+    drop(plain);
 }
 
 fn encrypted_fixture(source: &TempDatabase, size: u32) -> TempDatabase {
@@ -2691,6 +2721,33 @@ fn cached_open_with_different_io_uses_only_the_verifier() -> anyhow::Result<()> 
     assert_eq!(owner.get_page_size().get(), 8192);
     let version: Vec<(i64,)> = owner.exec_rows("PRAGMA user_version");
     assert_eq!(version, [(42,)]);
+    Ok(())
+}
+
+/// A connect to a cached encrypted database must read the database header
+/// before its pager takes the WAL read lock for page 1, as a connect to a
+/// plaintext database does. A host can suspend the connect in its first read.
+/// When the connect holds no WAL read lock there, a checkpoint that runs during
+/// the suspension does not find a reader.
+#[test]
+fn cached_encrypted_connect_reads_the_header_before_the_page_1_read_lock() -> anyhow::Result<()> {
+    let database = ReadLockDatabase::new("header-before-read-lock")?;
+    let opts = ConnectOpts::new(turso_core::SessionRole::Superuser)
+        .with_encryption_key(Some(EncryptionKey::from_hex_string(KEY_A)?));
+    let mut state = turso_core::ConnectAsyncState::new();
+    let IOResult::IO(mut pending) = database.db.connect_async(opts.clone(), &mut state)? else {
+        panic!("a connect to a cached encrypted database must wait for a read");
+    };
+    database.assert_truncate_checkpoint_succeeds("while a connect waits for its first read");
+    let reader = loop {
+        pending.wait(database.io.as_ref())?;
+        match database.db.connect_async(opts.clone(), &mut state)? {
+            IOResult::Done(reader) => break reader,
+            IOResult::IO(next) => pending = next,
+        }
+    };
+    let rows: Vec<(String,)> = reader.exec_rows("SELECT value FROM secrets");
+    assert_eq!(rows, [("protected value".into(),)]);
     Ok(())
 }
 

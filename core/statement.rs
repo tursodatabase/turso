@@ -39,6 +39,15 @@ type ProgramExecutionState = vdbe::ProgramExecutionState;
 type Row = vdbe::Row;
 type StepResult = vdbe::StepResult;
 
+/// Which parser reads the SQL text of a statement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SqlText {
+    /// The parser of the dialect of the database.
+    Dialect,
+    /// The SQLite parser: the text is the engine's own, in SQLite syntax.
+    Engine,
+}
+
 /// Classifies how a [`Statement`] participates in connection-level lifecycle
 /// and active-statement accounting.
 ///
@@ -164,6 +173,9 @@ pub struct ColumnTypeInfo {
     /// from "the user wrote `cents`, which happens to be INTEGER underneath"
     /// (base_type: `Some("INTEGER")`).
     pub base_type: Option<String>,
+    /// How the type writes a value as text (`Type::output`), followed through
+    /// a domain to the type it is based on.
+    pub output: Option<crate::types::TextOutput>,
     /// Classification of the declared type. Distinguishes `BUILTIN` (the
     /// declared name is a primitive) from the four `CREATE TYPE`/`CREATE
     /// DOMAIN` flavours.
@@ -175,6 +187,9 @@ pub struct ColumnTypeInfo {
     /// than raw bytes. The `kind` field carries that distinction directly
     /// without forcing the caller to re-query the schema.
     pub kind: ColumnTypeKind,
+    /// The type that the dialect assigned to the column, such as a pg_type
+    /// oid and type modifier. `None` when the dialect assigned none.
+    pub dialect_type: Option<crate::ast::DialectType>,
 }
 
 /// Classification of a result column's declared type.
@@ -188,11 +203,9 @@ pub enum ColumnTypeKind {
     /// A SQLite-style primitive type: `INTEGER`, `TEXT`, `REAL`, `BLOB`,
     /// `NUMERIC`, `ANY`. The declared name is itself the primitive.
     Builtin,
-    /// A user- or built-in custom type defined with
-    /// `CREATE TYPE name BASE primitive ENCODE ... DECODE ...`. Has an
-    /// underlying primitive (see `base_type`) and an encode/decode pipeline.
-    /// Built-in types like `uuid`, `boolean`, `numeric` register through
-    /// this path too.
+    /// A registered type such as `uuid`, `boolean` or `numeric`, or a type
+    /// defined with `CREATE TYPE name AS ENUM (...)`. Has an underlying
+    /// primitive (see `base_type`) and an encode pipeline.
     Custom,
     /// A domain defined with `CREATE DOMAIN name AS base [CHECK ...]`.
     /// Shares an underlying primitive with its base type but adds CHECK
@@ -267,6 +280,8 @@ pub struct Statement {
     /// Boxed because a `Cmd` is about 440 bytes, and most statements have no
     /// command here: each move of a statement copies all of its bytes.
     reprepare_cmd: Option<Box<Cmd>>,
+    /// The parser that reads the SQL text when the statement is prepared again.
+    sql_text: SqlText,
 }
 
 crate::assert::assert_send_sync!(Statement);
@@ -335,7 +350,11 @@ impl Statement {
                 format: EqpFormat::Json,
             } => (EXPLAIN_QUERY_PLAN_JSON_COLUMNS.len(), 0),
         };
-        let state = vdbe::ProgramState::new(max_registers, cursor_count);
+        let state = vdbe::ProgramState::new_with_nan_policy(
+            max_registers,
+            cursor_count,
+            connection.nan_policy(),
+        );
         let alloc = connection.db.allocators.statement.clone();
         let state =
             crate::with_statement_allocation_site!(ProgramState, DynBox::try_new_in(state, alloc))?;
@@ -357,6 +376,11 @@ impl Statement {
             nested_guard_active,
             analyze_refresh: None,
             reprepare_cmd: None,
+            sql_text: if origin.is_engine() {
+                SqlText::Engine
+            } else {
+                SqlText::Dialect
+            },
         })
     }
 
@@ -392,7 +416,7 @@ impl Statement {
     #[cfg(feature = "test_helper")]
     pub fn set_hash_build_mem_budget(&mut self, bytes: usize) -> usize {
         let mut hash_builds = 0;
-        for (insn, _) in &mut Arc::make_mut(&mut self.program.prepared).insns {
+        for insn in &mut Arc::make_mut(&mut self.program.prepared).insns {
             if let vdbe::insn::Insn::HashBuild { data } = insn {
                 data.mem_budget = bytes;
                 hash_builds += 1;
@@ -413,12 +437,12 @@ impl Statement {
         let instructions = program
             .insns
             .iter()
-            .filter(|(insn, _)| match insn {
+            .filter(|insn| match insn {
                 Insn::Function { func, .. } => func.func.needs_collation(),
                 Insn::AggStep { data } => data.func.compares_values(),
                 _ => true,
             })
-            .flat_map(|(insn, _)| {
+            .flat_map(|insn| {
                 insn.collations()
                     .into_iter()
                     .map(move |collation| (format!("{insn:?}"), collation))
@@ -433,8 +457,8 @@ impl Statement {
             .flat_map(|index| {
                 index.columns.iter().map(move |column| {
                     (
-                        format!("key {} of index {}", column.name, index.name),
-                        column.collation,
+                        format!("key {} of index {}", column.name, index.name.as_str()),
+                        column.collation.clone(),
                     )
                 })
             });
@@ -585,6 +609,21 @@ impl Statement {
     /// gated behind cheap flag tests and kept out of line. A row in the middle
     /// of a scan runs only the interpreter call and the result-row bookkeeping.
     fn _step(&mut self, waker: Option<&Waker>) -> Result<StepResult> {
+        // An MVCC commit that yielded has taken its transaction out of the
+        // `Active` state and may have built its log record. Another statement
+        // of this connection that read, wrote, rolled back or ended that
+        // transaction now would change rows the commit is publishing, so it
+        // must wait until the commit has removed the transaction. Checked on
+        // every step, since a statement started before the commit can be
+        // stepped again too.
+        if self.connection.n_active_mvcc_commits.load(Ordering::SeqCst) > 0
+            && self.origin.is_top_level()
+            && !self.state.has_active_mvcc_commit()
+        {
+            return Err(LimboError::StatementsInProgress(
+                "cannot run a statement while a commit is in progress",
+            ));
+        }
         self.stepped = true;
         // ANALYZE already ran to Done; only its stats refresh is outstanding.
         // Checked first: the root-statement count was released at Done, so
@@ -910,6 +949,28 @@ impl Statement {
             .map_err(|error| self.format_error(error))
     }
 
+    /// Runs one step of this subprogram with `caller_registers`, the registers
+    /// of the program that runs it, lent to it. The subprogram reads its
+    /// parameters in these registers through `param_registers`, so the call
+    /// copies no parameters. Moving the registers moves one boxed slice. The
+    /// registers go back to the caller after the step, whatever its result:
+    /// after an IO yield, the statement of the caller can be reset or dropped,
+    /// and it must own its registers then.
+    pub(crate) fn step_subprogram_with_caller_registers(
+        &mut self,
+        caller_registers: &mut vdbe::registers::Registers,
+        param_registers: &crate::sync::Arc<[usize]>,
+    ) -> Result<StepResult> {
+        let no_registers = vdbe::registers::Registers::new(0, caller_registers.nan_policy());
+        self.state.lend_caller_registers(
+            std::mem::replace(caller_registers, no_registers),
+            crate::sync::Arc::clone(param_registers),
+        );
+        let result = self.step_subprogram();
+        *caller_registers = self.state.take_caller_registers();
+        result
+    }
+
     /// Fast step for trigger/FK subprograms: skips reprepare checks, timeout
     /// arming, busy handler, metrics recording, and schema retry.
     /// The parent statement handles all of those concerns.
@@ -941,6 +1002,18 @@ impl Statement {
     /// transaction times of the statement that runs it.
     pub(crate) fn set_statement_times(&mut self, times: crate::dialect::StatementTimes) {
         self.state.statement_times = Some(times);
+    }
+
+    /// Moves the parent statement's immediate FK violation state into this
+    /// subprogram so parent and child share one statement counter.
+    pub(crate) fn set_fk_immediate_violations(&mut self, violations: vdbe::StmtFkViolations) {
+        self.state.set_fk_immediate_violations(violations);
+    }
+
+    /// Moves this subprogram's immediate FK violation state back to the parent
+    /// statement when the subprogram finishes.
+    pub(crate) fn take_fk_immediate_violations(&mut self) -> vdbe::StmtFkViolations {
+        self.state.take_fk_immediate_violations()
     }
 
     /// Makes a trigger or foreign key action stop at the deadline of the
@@ -1156,6 +1229,10 @@ impl Statement {
         self.reprepare_cmd = Some(Box::new(cmd));
     }
 
+    pub(crate) fn read_sql_as(&mut self, sql_text: SqlText) {
+        self.sql_text = sql_text;
+    }
+
     fn reprepare(&mut self) -> Result<()> {
         tracing::trace!("repreparing statement");
         let conn = self.connection.clone();
@@ -1171,7 +1248,7 @@ impl Statement {
             let cmd = match &self.reprepare_cmd {
                 Some(cmd) => Cmd::clone(cmd),
                 None => {
-                    let (cmd, _) = conn.parse_sql(&self.program.sql)?;
+                    let (cmd, _) = conn.parse_sql_as(&self.program.sql, self.sql_text)?;
                     cmd.expect("Same SQL string should be able to be parsed")
                 }
             };
@@ -1256,13 +1333,12 @@ impl Statement {
                 let full = self.connection.get_full_column_names();
                 let short = self.connection.get_short_column_names();
 
-                // 2. For column references, apply full/short column name logic.
-                match &column.expr {
-                    crate::ast::Expr::Column {
-                        table,
-                        column: col_idx,
-                        ..
-                    } => {
+                // 2. For column and rowid references, apply full/short column name logic.
+                let reference =
+                    crate::translate::expr::unwrap_parens(&column.expr).unwrap_or(&column.expr);
+                match reference {
+                    crate::ast::Expr::Column { table, .. }
+                    | crate::ast::Expr::RowId { table, .. } => {
                         if full {
                             // full_column_names=ON: use REAL_TABLE_NAME.COLUMN
                             if let Some((_, table_ref)) = self
@@ -1270,13 +1346,19 @@ impl Statement {
                                 .table_references
                                 .find_table_by_internal_id(*table)
                             {
-                                let col_name = table_ref
-                                    .get_column_at(*col_idx)
-                                    .and_then(|c| c.name.as_deref())
-                                    .unwrap_or("?");
+                                let col_name = match reference {
+                                    crate::ast::Expr::Column {
+                                        column: col_idx, ..
+                                    } => table_ref
+                                        .get_column_at(*col_idx)
+                                        .and_then(|c| c.name.as_deref()),
+                                    // The rowid alias column, else rowid.
+                                    _ => column.name(&self.program.table_references),
+                                }
+                                .unwrap_or("?");
                                 return Cow::Owned(format!(
                                     "{}.{}",
-                                    table_ref.get_name(),
+                                    table_ref.legacy_name(),
                                     col_name
                                 ));
                             }
@@ -1422,7 +1504,7 @@ impl Statement {
         };
         Some(ColumnOrigin {
             database: self.connection.namespace_name(database_id)?,
-            table: table.get_name().to_string(),
+            table: table.legacy_name(),
             column,
             declared_type,
         })
@@ -1439,11 +1521,8 @@ impl Statement {
     ///
     /// ### Return value
     ///
-    /// - `Err(_)` when this connection does not have the experimental
-    ///   custom-types feature enabled. This API is the public surface of the
-    ///   custom-types system; callers must opt in by enabling
-    ///   `--experimental-custom-types` (or `DatabaseOpts::with_custom_types`)
-    ///   before they can rely on it.
+    /// - `Err(_)` when the connection is in SQLite mode, which has no
+    ///   custom types.
     /// - `Ok(None)` when the statement is in EXPLAIN mode, when `idx` is out
     ///   of bounds, when the result column has no schema column behind it
     ///   and its value may be a blob or anything (including arithmetic on a
@@ -1460,7 +1539,7 @@ impl Statement {
     pub fn get_column_type_info(&self, idx: usize) -> Result<Option<ColumnTypeInfo>> {
         if !self.connection.experimental_custom_types_enabled() {
             return Err(LimboError::ParseError(
-                "get_column_type_info requires --experimental-custom-types".to_string(),
+                "get_column_type_info is not supported in SQLite mode".to_string(),
             ));
         }
         if self.query_mode != QueryMode::Normal {
@@ -1547,47 +1626,10 @@ impl Statement {
         Ok(())
     }
 
-    /// Returns the SQL text with every parameter marker replaced by the
-    /// literal of its currently bound value (NULL when unbound), following
-    /// SQLite's sqlite3_expanded_sql rendering. The dialect finds the
-    /// markers, so string literals, quoted identifiers and comments are
-    /// never mistaken for markers. Each marker resolves to its bind index
-    /// from its own text: `?N` carries the number, named markers are looked
-    /// up in the parameter table (the same marker can occur several times),
-    /// and a bare `?` takes one more than the largest number assigned so
-    /// far, which is SQLite's numbering rule.
-    pub fn expanded_sql(&self) -> String {
-        let sql = self.get_sql();
-        let Ok(markers) = self.connection.dialect().parameter_marker_ranges(sql) else {
-            // The statement already parsed once, so finding its markers
-            // cannot fail; return the unexpanded SQL if it somehow does.
-            return sql.to_string();
-        };
-        let params = &self.program.parameters;
-        let mut out = String::with_capacity(sql.len());
-        let mut max_index = 0usize;
-        let mut copied_up_to = 0;
-        for marker in markers {
-            out.push_str(&sql[copied_up_to..marker.start]);
-            copied_up_to = marker.end;
-            let text = &sql[marker];
-            let index = if let Some(digits) = text.strip_prefix('?') {
-                if digits.is_empty() {
-                    max_index + 1
-                } else {
-                    digits.parse().unwrap_or(0)
-                }
-            } else {
-                params.index(text).map_or(0, |i| i.get())
-            };
-            max_index = max_index.max(index);
-            let value = NonZero::new(index)
-                .map(|i| self.state.get_parameter(i))
-                .unwrap_or(Value::Null);
-            append_expanded_literal(&mut out, &value);
-        }
-        out.push_str(&sql[copied_up_to..]);
-        out
+    /// The value that is bound to the parameter `index`, or NULL when no
+    /// value is bound.
+    pub fn parameter_value(&self, index: NonZero<usize>) -> Value {
+        self.state.get_parameter(index)
     }
 
     pub fn clear_bindings(&mut self) {
@@ -1891,40 +1933,6 @@ impl Statement {
     /// Prefer to use helper methods instead such as [Self::run_with_row_callback]
     pub fn _io(&self) -> &dyn crate::IO {
         self.pager.io.as_ref()
-    }
-}
-
-/// Appends `value` to `out` as a SQL literal, the way SQLite renders bound
-/// parameters into expanded SQL: NULL, decimal integers, floats, single-quoted
-/// text with embedded quotes doubled, and x'..' hex blobs.
-///
-/// This deliberately does not reuse Value::exec_quote: SQLite's quote() and
-/// its expanded-SQL rendering differ (quote() emits X'..' uppercase blobs and
-/// truncates text at an embedded NUL; expanded SQL emits x'..' lowercase).
-fn append_expanded_literal(out: &mut String, value: &Value) {
-    use std::fmt::Write;
-    match value {
-        Value::Null => out.push_str("NULL"),
-        Value::Text(t) => {
-            out.push('\'');
-            for ch in t.as_str().chars() {
-                if ch == '\'' {
-                    out.push('\'');
-                }
-                out.push(ch);
-            }
-            out.push('\'');
-        }
-        Value::Blob(b) => {
-            out.push_str("x'");
-            for byte in b.iter() {
-                let _ = write!(out, "{byte:02x}");
-            }
-            out.push('\'');
-        }
-        other => {
-            let _ = write!(out, "{other}");
-        }
     }
 }
 

@@ -109,10 +109,7 @@ impl Connection {
         let guard = self.schema_reparse_guard();
         self.pager.load().set_schema_cookie(Some(cookie));
         // create fresh schema as some objects can be deleted
-        let mut fresh = self
-            .db
-            .dialect()
-            .new_schema(self.experimental_custom_types_enabled())?;
+        let mut fresh = self.db.new_schema()?;
         fresh.schema_version = cookie;
 
         fresh.copy_table_valued_functions(&self.schema.read());
@@ -252,9 +249,12 @@ mod tests {
             schema.dialect_schema = Some(Arc::new(()));
         })
         .unwrap();
-        let fresh = crate::schema::builtin::schema_builder(false)
-            .unwrap()
-            .build();
+        let fresh = crate::schema::builtin::schema_builder(
+            crate::schema::ident::SqliteIdentRules::get(),
+            false,
+        )
+        .unwrap()
+        .build();
         assert!(fresh.dialect_schema.is_none());
 
         conn.install_schema_keeping_dialect_schema(&fresh).unwrap();

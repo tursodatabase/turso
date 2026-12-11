@@ -223,15 +223,15 @@ fn check_column_writable(
     col: &Column,
     fk_enforced: bool,
 ) -> Result<()> {
-    if table.name.starts_with("sqlite_") {
+    if table.name.key().starts_with("sqlite_") {
         return Err(LimboError::InternalError(format!(
             "table {} may not be modified",
-            table.name
+            table.name.key()
         )));
     }
     let col_name = col.name.as_deref().unwrap_or("");
     let indexed = schema
-        .get_indices(NamespaceId::ROOT, &table.name)
+        .get_indices(NamespaceId::ROOT, table.name.as_str())
         .any(|index| {
             index
                 .columns
@@ -242,11 +242,11 @@ fn check_column_writable(
         || table
             .primary_key_columns
             .iter()
-            .any(|(name, _)| name.eq_ignore_ascii_case(col_name))
+            .any(|(name, _)| crate::schema::ident::same(schema.ident_rules(), name, col_name))
         || table.unique_sets.iter().any(|set| {
             set.columns
                 .iter()
-                .any(|c| c.name.eq_ignore_ascii_case(col_name))
+                .any(|c| crate::schema::ident::same(schema.ident_rules(), &c.name, col_name))
         });
     if indexed {
         return Err(LimboError::InternalError(
@@ -257,7 +257,7 @@ fn check_column_writable(
         && table.foreign_keys.iter().any(|fk| {
             fk.child_columns
                 .iter()
-                .any(|name| name.eq_ignore_ascii_case(col_name))
+                .any(|name| crate::schema::ident::same(schema.ident_rules(), name, col_name))
         })
     {
         return Err(LimboError::InternalError(
@@ -265,12 +265,12 @@ fn check_column_writable(
         ));
     }
     if !schema
-        .get_dependent_materialized_views(NamespaceId::ROOT, &table.name)
+        .get_dependent_materialized_views(NamespaceId::ROOT, table.name.as_str())
         .is_empty()
     {
         return Err(LimboError::InternalError(format!(
             "cannot open column of table {} for writing: materialized views depend on it",
-            table.name
+            table.name.key()
         )));
     }
     Ok(())
@@ -312,7 +312,7 @@ impl Connection {
             let tbl = schema
                 .get_btree_table(NamespaceId::ROOT, table)
                 .ok_or_else(|| LimboError::InternalError(format!("no such table: {table}")))?;
-            check_blob_privileges(self, schema, &tbl.name, read_write)?;
+            check_blob_privileges(self, schema, &tbl.name.key(), read_write)?;
             if !tbl.has_rowid {
                 return Err(LimboError::InternalError(format!(
                     "cannot open table without rowid: {table}"
@@ -439,7 +439,12 @@ fn build_blob_program(
     read_write: bool,
 ) -> Result<crate::vdbe::Program> {
     let mut b = new_program_builder(conn, StatementAllocationSite::ProgramBuilder, || {
-        ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(1, 64, 16))
+        ProgramBuilder::new(
+            QueryMode::Normal,
+            conn.ident_rules(),
+            None,
+            ProgramBuilderOpts::new(1, 64, 16),
+        )
     })?;
     b.prologue();
     if read_write {

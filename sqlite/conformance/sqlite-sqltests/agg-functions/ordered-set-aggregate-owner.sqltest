@@ -1,0 +1,57 @@
+@database :memory:
+@skip-file-if sqlite "SQLite has no WITHIN GROUP syntax for percentile_disc and percentile_cont"
+
+# As in PostgreSQL, an ordered-set aggregate belongs to the nearest query whose
+# column its arguments read, also the key of WITHIN GROUP. The expected results
+# are the results of PostgreSQL 18.
+
+test ordered-set-aggregate-of-outer-column {
+    CREATE TABLE t(a INT);
+    CREATE TABLE u(b INT);
+    INSERT INTO t VALUES(1), (2);
+    INSERT INTO u VALUES(10), (20), (30);
+    SELECT (SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY t.a) FROM u WHERE b = 10) FROM t;
+}
+expect {
+    1
+}
+
+test ordered-set-aggregate-of-outer-column-in-subquery-where {
+    CREATE TABLE t(a INT);
+    CREATE TABLE u(b INT);
+    INSERT INTO t VALUES(1), (2);
+    INSERT INTO u VALUES(10), (20), (30);
+    SELECT (SELECT count(*) FROM u WHERE b > percentile_disc(0.5) WITHIN GROUP (ORDER BY t.a)) FROM t;
+}
+expect {
+    3
+}
+
+test ordered-set-aggregate-of-subquery-column {
+    CREATE TABLE t(a INT);
+    CREATE TABLE u(b INT);
+    INSERT INTO t VALUES(1), (2);
+    INSERT INTO u VALUES(10), (20), (30);
+    SELECT (SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY b) FROM u) FROM t;
+}
+expect {
+    20
+    20
+}
+
+test ordered-set-aggregate-of-both-columns {
+    CREATE TABLE t(a INT);
+    CREATE TABLE u(b INT);
+    INSERT INTO t VALUES(1), (2);
+    INSERT INTO u VALUES(10), (20), (30);
+    SELECT a, (SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY t.a + b) FROM u) FROM t ORDER BY a;
+}
+expect {
+    1|21.0
+    2|22.0
+}
+# JS Number omits .0 for whole numbers
+expect @js {
+    1|21
+    2|22
+}

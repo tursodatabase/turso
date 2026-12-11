@@ -255,7 +255,12 @@ fn test_rewrite_trigger_cmd_table_refs_cte_branch() {
         panic!("expected SELECT trigger command");
     };
 
-    rewrite_select_table_refs(select, "old", "new");
+    rewrite_select_table_refs(
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        select,
+        "old",
+        "new",
+    );
 
     let Some(with_clause) = &select.with else {
         panic!("expected WITH clause");
@@ -291,7 +296,12 @@ fn test_rewrite_trigger_cmd_table_refs_expr_subquery_branch() {
         panic!("expected SELECT trigger command");
     };
 
-    rewrite_select_table_refs(select, "old", "new");
+    rewrite_select_table_refs(
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        select,
+        "old",
+        "new",
+    );
 
     let ast::OneSelect::Select { columns, .. } = &select.body.select else {
         panic!("expected SELECT core");

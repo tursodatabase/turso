@@ -7,7 +7,7 @@ use tokio::runtime::Runtime;
 
 use crate::Measurement;
 
-pub fn measure<S: Send>(
+pub(crate) fn measure<S: Send>(
     sessions: Vec<S>,
     queries: usize,
     execute: impl Fn(&mut S, &Runtime) -> Result<RunResult> + Sync,

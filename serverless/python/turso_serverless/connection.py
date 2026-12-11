@@ -135,7 +135,9 @@ def _classify_error(e: Exception) -> Exception:
     msg = str(e)
     code = getattr(e, "code", None)
     if code:
-        if code.startswith("SQLITE_CONSTRAINT"):
+        # CPython's sqlite3 raises IntegrityError for both SQLITE_CONSTRAINT
+        # and SQLITE_MISMATCH.
+        if code.startswith(("SQLITE_CONSTRAINT", "SQLITE_MISMATCH")):
             return IntegrityError(msg)
         return OperationalError(msg)
     lower = msg.lower()

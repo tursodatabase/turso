@@ -1,0 +1,149 @@
+@database :memory:
+
+test interval-truncated-to-each-unit {
+    SELECT date_trunc('millennium', interval '2345 years 5 months')::text, date_trunc('century', interval '2345 years 5 months')::text, date_trunc('decade', interval '2345 years 5 months')::text, date_trunc('year', interval '2345 years 5 months 3 days')::text;
+}
+expect {
+    2000 years|2300 years|2340 years|2345 years
+}
+
+test interval-truncated-to-quarter-and-month {
+    SELECT date_trunc('quarter', interval '1 year 5 months 3 days 04:05:06')::text, date_trunc('month', interval '1 year 5 months 3 days 04:05:06')::text;
+}
+expect {
+    1 year 3 mons|1 year 5 mons
+}
+
+test interval-truncated-to-time-units {
+    SELECT date_trunc('day', interval '1 month 3 days 04:05:06.789')::text, date_trunc('hour', interval '3 days 04:05:06.789')::text, date_trunc('minute', interval '04:05:06.789')::text, date_trunc('second', interval '04:05:06.789')::text;
+}
+expect {
+    1 mon 3 days|3 days 04:00:00|04:05:00|04:05:06
+}
+
+test interval-truncated-to-milliseconds-and-microseconds {
+    SELECT date_trunc('millisecond', interval '04:05:06.789123')::text, date_trunc('microsecond', interval '04:05:06.789123')::text;
+}
+expect {
+    04:05:06.789|04:05:06.789123
+}
+
+test interval-truncated-keeps-signs {
+    SELECT date_trunc('hour', interval '-1 day -04:05:06')::text, date_trunc('year', interval '-30 months')::text, date_trunc('decade', interval '-25 years')::text;
+}
+expect {
+    -1 days -04:00:00|-2 years|-20 years
+}
+
+test interval-truncated-unit-abbreviations {
+    SELECT date_trunc('HOUR', interval '04:05')::text, date_trunc('hrs', interval '04:05')::text, date_trunc('mon', interval '1 mon 3 days')::text;
+}
+expect {
+    04:00:00|04:00:00|1 mon
+}
+
+test interval-infinity-truncated {
+    SELECT date_trunc('day', interval 'infinity')::text, date_trunc('microsecond', interval '-infinity')::text;
+}
+expect {
+    infinity|-infinity
+}
+
+test interval-truncated-null {
+    SELECT date_trunc('day', NULL::interval) IS NULL, date_trunc(NULL, interval '1 day') IS NULL;
+}
+expect {
+    t|t
+}
+
+test interval-truncated-to-week-is-refused {
+    SELECT date_trunc('week', interval '10 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test interval-truncated-to-timezone-is-refused {
+    SELECT date_trunc('timezone', interval '10 days');
+}
+@sqlstate 0A000
+expect error {}
+
+test interval-infinity-truncated-to-week-is-refused {
+    SELECT date_trunc('week', interval 'infinity');
+}
+@sqlstate 0A000
+expect error {}
+
+test interval-truncated-to-unknown-unit {
+    SELECT date_trunc('fortnight', interval '10 days');
+}
+@sqlstate 22023
+expect error {}
+
+test date-truncated-is-a-timestamptz {
+    SELECT date_trunc('month', date '2024-03-15')::text, date_trunc('year', date '2024-03-15')::text;
+}
+expect {
+    2024-03-01 00:00:00+00|2024-01-01 00:00:00+00
+}
+
+test untyped-literal-truncated-is-ambiguous {
+    SELECT date_trunc('hour', '2024-03-15 10:30:00');
+}
+@sqlstate 42725
+expect error {}
+
+test date-column-truncated {
+    CREATE TABLE d (d date);
+    INSERT INTO d VALUES ('2024-03-15'), (NULL);
+    SELECT coalesce(date_trunc('week', d)::text, 'none') FROM d ORDER BY d NULLS LAST;
+}
+expect {
+    2024-03-11 00:00:00+00
+    none
+}
+
+test null-truncated-is-ambiguous {
+    SELECT date_trunc('day', NULL);
+}
+@sqlstate 42725
+expect error {}
+
+test null-unit-and-null-value-truncated-is-ambiguous {
+    SELECT date_trunc(NULL, NULL);
+}
+@sqlstate 42725
+expect error {}
+
+test typed-null-truncated-is-null {
+    SELECT date_trunc('day', NULL::timestamp) IS NULL, date_trunc('day', NULL::date) IS NULL, date_trunc('day', NULL::time) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test integer-truncated-is-refused {
+    SELECT date_trunc('hour', 1);
+}
+@sqlstate 42883
+expect error {}
+
+test text-truncated-is-refused {
+    SELECT date_trunc('hour', 'x'::text);
+}
+@sqlstate 42883
+expect error {}
+
+test time-truncated-is-an-interval {
+    SELECT date_trunc('hour', time '10:30:45')::text, date_trunc('minute', time '24:00')::text;
+}
+expect {
+    10:00:00|24:00:00
+}
+
+test timestamp-truncated-keeps-its-type {
+    SELECT date_trunc('day', timestamp '2024-03-15 10:30')::text, date_trunc('day', timestamptz '2024-03-15 10:30+00')::text;
+}
+expect {
+    2024-03-15 00:00:00|2024-03-15 00:00:00+00
+}

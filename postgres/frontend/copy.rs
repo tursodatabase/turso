@@ -43,7 +43,7 @@ impl CopyTextEncoder {
             if index > 0 {
                 output.push(b'\t');
             }
-            match value_text(value, *text_type, &self.connection) {
+            match value_text(value, text_type, &self.connection) {
                 None => output.extend_from_slice(b"\\N"),
                 Some(text) => escape_copy_text(text.as_bytes(), output),
             }

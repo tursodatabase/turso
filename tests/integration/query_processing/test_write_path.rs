@@ -609,17 +609,24 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
     )?;
     conn.execute("CREATE TABLE plain_parent(id INTEGER PRIMARY KEY)")?;
     conn.execute(
-        "CREATE TABLE plain_child(id INTEGER PRIMARY KEY, \
+        "CREATE TABLE plain_child(id INTEGER PRIMARY KEY, u INTEGER UNIQUE, \
          a INTEGER REFERENCES plain_parent(id) ON DELETE NO ACTION, \
          b INTEGER REFERENCES plain_parent(id) ON DELETE RESTRICT)",
     )?;
+    conn.execute("CREATE TABLE no_fks(id INTEGER PRIMARY KEY)")?;
+    // Look only at the main program, because an FK action program can have its
+    // own RowSetAdd. EXPLAIN lists the main program first, and its addresses are
+    // the row numbers. The FK action programs that follow start again at
+    // address 0.
     let delete_uses_rowset = |conn: &Arc<Connection>, table: &str, where_clause: &str| {
         limbo_exec_rows(
             conn,
             &format!("EXPLAIN DELETE FROM {table} WHERE {where_clause}"),
         )
         .iter()
-        .any(|row| row[1] == RValue::Text("RowSetAdd".to_string()))
+        .enumerate()
+        .take_while(|(addr, row)| row[0] == RValue::Integer(*addr as i64))
+        .any(|(_, row)| row[1] == RValue::Text("RowSetAdd".to_string()))
     };
 
     assert!(!delete_uses_rowset(&conn, "parent", "id > 5"));
@@ -635,7 +642,13 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
         "parent",
         "id = 1 + (random() & 1)"
     ));
-    assert!(!delete_uses_rowset(&conn, "plain_parent", "id > 5"));
+    // Like SQLite, a DELETE from any parent or child table collects the rowids
+    // first, also for NO ACTION and RESTRICT keys, unless the WHERE clause
+    // finds at most one row.
+    assert!(delete_uses_rowset(&conn, "plain_parent", "id > 5"));
+    assert!(delete_uses_rowset(&conn, "plain_child", "id > 5"));
+    assert!(!delete_uses_rowset(&conn, "plain_child", "u = 5"));
+    assert!(!delete_uses_rowset(&conn, "no_fks", "id > 5"));
 
     conn.execute("INSERT INTO parent(id) VALUES (1), (2)")?;
     conn.execute("INSERT INTO child(id, pid) VALUES (1, 1), (2, 2)")?;
@@ -646,6 +659,56 @@ fn test_delete_collects_rowids_first_only_when_foreign_keys_are_on(
 
     conn.execute("CREATE TRIGGER parent_delete AFTER DELETE ON parent BEGIN SELECT 1; END")?;
     assert!(delete_uses_rowset(&conn, "parent", "id = 1"));
+    Ok(())
+}
+
+/// The foreign keys that reference a table apply in the reverse of the order
+/// of the child tables in `sqlite_schema`, as in SQLite. The order must be the
+/// same after the schema is read from the file again. Here `c1` was created
+/// again, so it is the newest table, and the renamed `c9` keeps its place as
+/// the oldest one.
+#[turso_macros::test(mvcc)]
+fn test_fk_actions_keep_their_order_after_reopen(tmp_db: TempDatabase) -> anyhow::Result<()> {
+    let conn = tmp_db.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    for sql in [
+        "CREATE TABLE log(x)",
+        "CREATE TABLE p(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE c0(a REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE TABLE c1(a REFERENCES p(id) ON DELETE CASCADE)",
+        "CREATE TABLE c2(a REFERENCES p(id) ON DELETE CASCADE)",
+        "DROP TABLE c1",
+        "CREATE TABLE c1(a REFERENCES p(id) ON DELETE CASCADE)",
+        "ALTER TABLE c0 RENAME TO c9",
+        "CREATE TRIGGER t9 AFTER DELETE ON c9 BEGIN INSERT INTO log VALUES ('c9'); END",
+        "CREATE TRIGGER t1 AFTER DELETE ON c1 BEGIN INSERT INTO log VALUES ('c1'); END",
+        "CREATE TRIGGER t2 AFTER DELETE ON c2 BEGIN INSERT INTO log VALUES ('c2'); END",
+        "INSERT INTO p VALUES (1), (2)",
+        "INSERT INTO c9 VALUES (1), (2)",
+        "INSERT INTO c1 VALUES (1), (2)",
+        "INSERT INTO c2 VALUES (1), (2)",
+    ] {
+        conn.execute(sql)?;
+    }
+    let order_of_actions = |conn: &Arc<Connection>, parent_id: i64| -> Vec<(String,)> {
+        conn.execute("DELETE FROM log").unwrap();
+        conn.execute(format!("DELETE FROM p WHERE id = {parent_id}"))
+            .unwrap();
+        conn.exec_rows("SELECT x FROM log ORDER BY rowid")
+    };
+    let sqlite_order = vec![
+        ("c1".to_string(),),
+        ("c2".to_string(),),
+        ("c9".to_string(),),
+    ];
+
+    assert_eq!(order_of_actions(&conn, 1), sqlite_order);
+    drop(conn);
+
+    let reopened = TempDatabase::new_with_existent_with_opts(&tmp_db.path, tmp_db.db_opts);
+    let conn = reopened.connect_limbo();
+    conn.execute("PRAGMA foreign_keys = ON")?;
+    assert_eq!(order_of_actions(&conn, 2), sqlite_order);
     Ok(())
 }
 
@@ -2447,7 +2510,7 @@ fn delete_without_where_clears_table_and_index_btrees() {
     let instructions = &statement.get_program().insns;
     let clears = instructions
         .iter()
-        .filter_map(|(instruction, _)| match instruction {
+        .filter_map(|instruction| match instruction {
             Insn::ClearBtree { count, .. } => Some(*count),
             _ => None,
         })
@@ -2465,7 +2528,7 @@ fn delete_without_where_clears_table_and_index_btrees() {
     assert!(
         instructions
             .iter()
-            .all(|(instruction, _)| !matches!(instruction, Insn::Delete { .. })),
+            .all(|instruction| !matches!(instruction, Insn::Delete { .. })),
         "a whole-table delete must not emit the row-at-a-time Delete opcode"
     );
 
@@ -2531,7 +2594,7 @@ fn delete_keeps_row_loop_when_rows_need_individual_processing() {
                 .get_program()
                 .insns
                 .iter()
-                .all(|(instruction, _)| !matches!(instruction, Insn::ClearBtree { .. })),
+                .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
             "{sql} must process rows individually"
         );
     }
@@ -2548,7 +2611,7 @@ fn delete_keeps_row_loop_when_rows_need_individual_processing() {
             .get_program()
             .insns
             .iter()
-            .all(|(instruction, _)| !matches!(instruction, Insn::ClearBtree { .. })),
+            .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
         "DELETE triggers require the row loop"
     );
 
@@ -2563,7 +2626,7 @@ fn delete_keeps_row_loop_when_rows_need_individual_processing() {
             .get_program()
             .insns
             .iter()
-            .all(|(instruction, _)| !matches!(instruction, Insn::ClearBtree { .. })),
+            .all(|instruction| !matches!(instruction, Insn::ClearBtree { .. })),
         "foreign-key actions require the row loop"
     );
 }

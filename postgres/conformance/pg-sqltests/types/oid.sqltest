@@ -135,10 +135,6 @@ test oid-refuses-cast-from-double-precision {
 expect error {
     cannot cast type double precision to oid
 }
-@sqlstate 42846
-expect @tursopg error {
-    cannot cast type float8 to oid
-}
 
 test oid-casts-to-bigint {
     SELECT 4294967295::oid::int8, 5::oid::int8;
@@ -162,21 +158,13 @@ test oid-refuses-cast-to-smallint {
 expect error {
     cannot cast type oid to smallint
 }
-@sqlstate 42846
-expect @tursopg error {
-    cannot cast type oid to int2
-}
 
-@compat-gap "type:numeric"
 test oid-refuses-cast-to-numeric {
     SELECT 5::oid::numeric;
 }
 @sqlstate 42846
 expect error {
     cannot cast type oid to numeric
-}
-expect @tursopg {
-    5.0
 }
 
 test oid-casts-to-text {

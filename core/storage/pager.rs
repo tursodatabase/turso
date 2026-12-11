@@ -5,6 +5,7 @@ use crate::io::AtomicFileSyncType;
 use crate::io::FileSyncType;
 use crate::io::WriteBatch;
 use crate::storage::btree::PinGuard;
+use crate::storage::cursor_registry::CursorRegistry;
 use crate::storage::subjournal::Subjournal;
 use crate::storage::wal::{CheckpointLockSource, PreparedFrames};
 use crate::storage::{
@@ -38,7 +39,6 @@ use crate::{
 use arc_swap::ArcSwapOption;
 use roaring::RoaringBitmap;
 use std::cell::UnsafeCell;
-use std::collections::HashMap;
 use tracing::{instrument, trace, Level};
 
 use super::btree::offset::{
@@ -72,6 +72,7 @@ const PENDING_BYTE: u32 = 0x40000000;
 
 #[cfg(feature = "autovacuum")]
 use ptrmap::*;
+use turso_macros::spec;
 
 #[derive(Debug, Clone)]
 pub struct HeaderRef(PageRef);
@@ -256,6 +257,13 @@ mod page_inner {
 }
 
 impl PageInner {
+    /// Removes the overflow cells and frees their list. Without this, a page
+    /// in the cache keeps the capacity of the list after a balance, and most
+    /// pages never get an overflow cell again.
+    pub fn clear_overflow_cells(&mut self) {
+        self.overflow_cells = crate::alloc::vec![];
+    }
+
     /// Read a u8 from the page content at the given offset, taking account the possible db header on page 1.
     #[inline(always)]
     fn read_u8(&self, pos: usize) -> u8 {
@@ -794,9 +802,26 @@ impl PageInner {
         min_local: usize,
         page_type: PageType,
     ) -> crate::Result<(usize, usize, Option<u32>)> {
-        let buf = self.as_ptr();
         turso_assert_less_than!(idx, cell_count);
         let start = self.cell_get_raw_start_offset(idx);
+        self.cell_get_raw_region_at(start, usable_size, max_local, min_local, page_type)
+    }
+
+    /// The region of the cell whose cell pointer holds `start`, as
+    /// [Self::_cell_get_raw_region_faster] gives it. A loop over the cells of
+    /// a page computes the offset of the cell pointer array once and reads
+    /// each pointer itself: [Self::cell_get_raw_start_offset] reads the page
+    /// type for each cell to find the array.
+    #[inline(always)]
+    pub fn cell_get_raw_region_at(
+        &self,
+        start: usize,
+        usable_size: usize,
+        max_local: usize,
+        min_local: usize,
+        page_type: PageType,
+    ) -> crate::Result<(usize, usize, Option<u32>)> {
+        let buf = self.as_ptr();
         let mut overflows = false;
         let len = match page_type {
             PageType::IndexInterior => {
@@ -1172,7 +1197,7 @@ impl Page {
     /// Returns false if the wal_tag is TAG_UNSET (page was modified since last WAL write).
     pub fn has_wal_tag(&self) -> bool {
         let tag = self.get().wal_tag.load(Ordering::Acquire);
-        let result = tag != TAG_UNSET && tag != TAG_WRITE_PENDING;
+        let result = Self::wal_tag_holds_frame(tag);
         tracing::debug!(
             "has_wal_tag(page={}) = {} (tag={:x})",
             self.get().id(),
@@ -1180,6 +1205,48 @@ impl Page {
             tag
         );
         result
+    }
+
+    /// Returns true if a rollback must remove the page from the page cache: the
+    /// page is dirty, locked, not loaded or pinned, or it has a WAL tag of a
+    /// frame after `committed_max_frame`. This is the check of
+    /// `PageCache::discard_uncommitted_pages`, which runs it for each cached
+    /// page, so it reads each field once and does not log.
+    #[inline]
+    pub fn must_discard_on_rollback(&self, committed_max_frame: u64) -> bool {
+        let inner = self.get();
+        let flags = inner.flags.load(Ordering::Acquire);
+        if flags & (PAGE_DIRTY | PAGE_LOCKED) != 0 || flags & PAGE_LOADED == 0 {
+            return true;
+        }
+        if inner.pin_count.load(Ordering::Acquire) > 0 {
+            return true;
+        }
+        let tag = inner.wal_tag.load(Ordering::Acquire);
+        Self::wal_tag_holds_frame(tag) && unpack_tag_pair(tag).0 > committed_max_frame
+    }
+
+    /// Returns true if the page is not dirty and has a WAL tag of a frame after
+    /// `max_frame`. This is the check of
+    /// `PageCache::delete_clean_pages_after_wal_frame`, which runs it for each
+    /// cached page, so it reads each field once and does not log.
+    #[inline]
+    pub fn is_clean_with_wal_frame_after(&self, max_frame: u64) -> bool {
+        let inner = self.get();
+        if inner.flags.load(Ordering::Acquire) & PAGE_DIRTY != 0 {
+            return false;
+        }
+        let tag = inner.wal_tag.load(Ordering::Acquire);
+        Self::wal_tag_holds_frame(tag) && unpack_tag_pair(tag).0 > max_frame
+    }
+
+    /// Returns true if `tag` holds the frame of a WAL write: it is neither
+    /// [TAG_UNSET] nor [TAG_WRITE_PENDING]. [Self::has_wal_tag],
+    /// [Self::must_discard_on_rollback] and [Self::is_clean_with_wal_frame_after]
+    /// use this one rule.
+    #[inline]
+    fn wal_tag_holds_frame(tag: u64) -> bool {
+        tag != TAG_UNSET && tag != TAG_WRITE_PENDING
     }
 
     #[inline]
@@ -1343,12 +1410,18 @@ struct CommitInfo {
     /// The built `group`, cached so re-entries wait on the same completion.
     completion_group: Option<Completion>,
     /// The fsync in flight, if `WaitSync` has submitted one.
-    pending_sync: Option<Completion>,
+    pending_sync: Option<PendingSync>,
     state: CommitState,
     collected_pages: Vec<PageRef>,
     page_sources: Vec<PageSource>,
     page_source_cursor: usize,
     prepared_frames: Vec<PreparedFrames>,
+}
+
+/// A WAL fsync of a commit, with the `data_sync_retry` setting of that commit.
+struct PendingSync {
+    completion: Completion,
+    data_sync_retry: bool,
 }
 
 /// Represents a dirty page that will be committed to the log.
@@ -1363,7 +1436,18 @@ impl CommitInfo {
     fn reset(&mut self) {
         self.group = None;
         self.completion_group = None;
-        self.pending_sync = None;
+        // A commit fsync that fails after it was submitted can end the
+        // statement before the commit steps again. The statement reset waits
+        // for the fsync before it rolls back, so the reset of the commit state
+        // is the first code that checks `data_sync_retry` for the failure.
+        if let Some(pending) = self.pending_sync.take() {
+            if let Some(err) = pending.completion.get_error() {
+                assert_sync_error_may_retry(
+                    pending.data_sync_retry,
+                    &LimboError::CompletionError(err),
+                );
+            }
+        }
         self.state = CommitState::PrepareWal;
         self.collected_pages.clear();
         self.page_sources.clear();
@@ -1709,8 +1793,9 @@ pub struct Pager {
     /// `cache_insert` has not yet succeeded because the cache was full and we
     /// yielded waiting for a spill to complete. The next call to
     /// `read_page_nonblock(idx)` reuses the stored `(page, disk_read)` pair
-    /// instead of issuing a duplicate disk read.
-    pending_reads: RwLock<HashMap<i64, PendingRead>>,
+    /// instead of issuing a duplicate disk read. Each read from disk adds and
+    /// removes an entry, so the map hashes with FxHash, not SipHash.
+    pending_reads: RwLock<rustc_hash::FxHashMap<i64, PendingRead>>,
     /// True while `pending_reads` may hold an entry. Set before an entry is
     /// added and cleared after the last one is removed, both under the write
     /// lock, so a reader that sees false can skip the lock: every page read
@@ -1765,65 +1850,10 @@ pub struct Pager {
     /// Only stored on Apple platforms; on others, always returns Fsync.
     #[cfg(target_vendor = "apple")]
     sync_type: AtomicFileSyncType,
-    /// Live BTreeCursors on this pager, bucketed by btree root page.
-    /// Counterpart of SQLite's BtShared.pCursor list; bucketing per root
-    /// supplies the BTCF_Multiple fast path (btree.c:9348).
-    pub(crate) cursor_registry: Mutex<rustc_hash::FxHashMap<i64, Vec<RegisteredCursor>>>,
-    /// Record buffers retired by closed cursors, kept for the next cursor so
-    /// each statement execution does not allocate and free a page-sized
-    /// buffer per cursor.
-    record_pool: Mutex<Vec<crate::types::RecordBuf>>,
-    /// Heap allocations of closed b-tree cursors, kept for the next cursor so
-    /// each statement execution does not allocate and free one per cursor.
-    /// The boxes are the point: each one is a cursor-sized allocation.
-    #[allow(clippy::vec_box)]
-    cursor_allocations: Mutex<Vec<Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>>>,
+    /// The b-tree cursors that are open on this pager, and the allocations
+    /// that closed cursors leave for later cursors.
+    cursors: CursorRegistry,
 }
-
-/// Retired record buffers kept per pager. Each holds a page-sized allocation.
-const RECORD_POOL_SIZE: usize = 8;
-
-/// Retired cursor allocations kept per pager.
-const CURSOR_POOL_SIZE: usize = 8;
-
-/// Raw fat pointer to a registered cursor.
-///
-/// # Safety
-/// Dereferencing requires that no other reference to the referent cursor
-/// is live at the same time. The registry Mutex serializes registry
-/// mutation but not access to the cursors themselves; that exclusion comes
-/// from the execution model — a Connection runs one statement at a time,
-/// and a statement's cursors are touched only by its executor thread.
-///
-/// Identity compares the data half of the pointer only: codegen may emit
-/// multiple vtable pointers for the same trait/type pair across
-/// translation units, so vtable comparison can spuriously fail.
-#[derive(Clone, Copy)]
-pub(crate) struct RegisteredCursor(std::ptr::NonNull<dyn crate::storage::btree::CursorTrait>);
-
-impl RegisteredCursor {
-    pub(crate) fn for_cursor(cursor: &dyn crate::storage::btree::CursorTrait) -> Self {
-        Self(std::ptr::NonNull::from(cursor))
-    }
-
-    /// # Safety
-    /// See the type-level doc.
-    #[allow(clippy::mut_from_ref)]
-    pub(crate) unsafe fn as_mut(&self) -> &mut dyn crate::storage::btree::CursorTrait {
-        unsafe { self.0.as_ptr().as_mut().unwrap() }
-    }
-}
-
-impl PartialEq for RegisteredCursor {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.as_ptr() as *const () == other.0.as_ptr() as *const ()
-    }
-}
-
-impl Eq for RegisteredCursor {}
-
-unsafe impl Send for RegisteredCursor {}
-unsafe impl Sync for RegisteredCursor {}
 
 assert_send_sync!(Pager);
 
@@ -2028,7 +2058,7 @@ impl Pager {
             wal,
             page_cache: Arc::new(RwLock::new(page_cache)),
             io,
-            pending_reads: RwLock::new(HashMap::new()),
+            pending_reads: RwLock::new(rustc_hash::FxHashMap::default()),
             has_pending_reads: AtomicBool::new(false),
             #[cfg(any(test, feature = "test_helper"))]
             spill_yield: SpillYieldHook::new(),
@@ -2072,143 +2102,21 @@ impl Pager {
             shared,
             #[cfg(target_vendor = "apple")]
             sync_type: AtomicFileSyncType::new(FileSyncType::Fsync),
-            cursor_registry: Mutex::new(rustc_hash::FxHashMap::default()),
-            record_pool: Mutex::new(Vec::new()),
-            cursor_allocations: Mutex::new(Vec::new()),
+            cursors: CursorRegistry::new(),
         })
     }
 
-    /// An allocation retired by an earlier b-tree cursor on this pager, if any.
-    pub(crate) fn take_cursor_allocation(
-        &self,
-    ) -> Option<Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>> {
-        self.cursor_allocations.lock().pop()
-    }
-
-    /// Keep the allocation of a closed b-tree cursor for the next cursor on
-    /// this pager. Extra allocations beyond the pool size are freed.
-    pub(crate) fn recycle_cursor_allocation(
-        &self,
-        allocation: Box<std::mem::MaybeUninit<crate::storage::btree::BTreeCursor>>,
-    ) {
-        let mut pool = self.cursor_allocations.lock();
-        if pool.len() < CURSOR_POOL_SIZE {
-            pool.push(allocation);
-        }
-    }
-
-    /// A record buffer retired by an earlier cursor on this pager, if any.
-    pub(crate) fn take_record_buf(&self) -> Option<crate::types::RecordBuf> {
-        self.record_pool.lock().pop()
+    /// The b-tree cursors that are open on this pager, and the allocations
+    /// that closed cursors leave for later cursors.
+    pub(crate) fn cursors(&self) -> &CursorRegistry {
+        &self.cursors
     }
 
     /// Capacities of the record buffers that later cursors on this pager can
     /// reuse.
     #[cfg(feature = "test_helper")]
     pub fn record_pool_capacities(&self) -> Vec<usize> {
-        self.record_pool
-            .lock()
-            .iter()
-            .map(|buf| buf.capacity())
-            .collect()
-    }
-
-    /// Keep a retired record buffer for the next cursor on this pager. Extra
-    /// buffers beyond the pool size or larger than the largest page are freed.
-    pub(crate) fn recycle_record_buf(&self, buf: crate::types::RecordBuf) {
-        if buf.capacity() > PageSize::MAX as usize {
-            return;
-        }
-        let mut pool = self.record_pool.lock();
-        if pool.len() < RECORD_POOL_SIZE {
-            pool.push(buf);
-        }
-    }
-
-    /// Add a cursor to the registry. Called from Cursor::new_btree once the
-    /// cursor lives in its final heap location; BTreeCursor::drop unregisters.
-    pub(crate) fn register_cursor(&self, cursor: &dyn crate::storage::btree::CursorTrait) {
-        let root = cursor.root_page();
-        let mut registry = self.cursor_registry.lock();
-        let bucket = registry.entry(root).or_default();
-        bucket.push(RegisteredCursor::for_cursor(cursor));
-        // Set BTCF_Multiple on every cursor in the bucket. Idempotent for
-        // existing peers; we don't bother branching on the 1→2 transition.
-        if bucket.len() >= 2 {
-            for &peer in bucket.iter() {
-                // SAFETY: see RegisteredCursor's invariant.
-                unsafe { peer.as_mut().set_has_peers_for_external_writes(true) };
-            }
-        }
-    }
-
-    pub(crate) fn unregister_cursor(&self, cursor: &dyn crate::storage::btree::CursorTrait) {
-        let target = RegisteredCursor::for_cursor(cursor);
-        let root = cursor.root_page();
-        let mut registry = self.cursor_registry.lock();
-        if let Some(bucket) = registry.get_mut(&root) {
-            if let Some(idx) = bucket.iter().position(|c| *c == target) {
-                bucket.swap_remove(idx);
-            }
-            // 2→1: clear BTCF_Multiple on the survivor.
-            if bucket.len() == 1 {
-                let surviving = bucket[0];
-                // SAFETY: see RegisteredCursor's invariant.
-                unsafe { surviving.as_mut().set_has_peers_for_external_writes(false) };
-            }
-            // An empty bucket stays in the map with its capacity: the next
-            // cursor on this root reuses it instead of inserting a new map
-            // entry and growing a new Vec. Roots are few and bounded by the
-            // schema of the pager, so the map does not grow without limit.
-        }
-    }
-
-    /// Snapshot all peers of `except` on the same btree root. Snapshotting
-    /// under the lock lets the caller iterate (and yield IO) without
-    /// blocking concurrent cursor open/close on the registry.
-    pub(crate) fn snapshot_peers_for_root(
-        &self,
-        except: &dyn crate::storage::btree::CursorTrait,
-    ) -> smallvec::SmallVec<[RegisteredCursor; 4]> {
-        let except_handle = RegisteredCursor::for_cursor(except);
-        let except_root = except.root_page();
-        let registry = self.cursor_registry.lock();
-        let Some(bucket) = registry.get(&except_root) else {
-            return smallvec::SmallVec::new();
-        };
-        if bucket.len() <= 1 {
-            return smallvec::SmallVec::new();
-        }
-        bucket
-            .iter()
-            .copied()
-            .filter(|c| *c != except_handle)
-            .collect()
-    }
-
-    /// Invalidate every cursor's page stack. Called from rollback — pinned
-    /// pages may now hold pre-rollback bytes (cf. saveAllCursors in
-    /// sqlite3BtreeRollback, btree.c:4485).
-    pub(crate) fn invalidate_all_cursors(&self) {
-        let snapshot: smallvec::SmallVec<[RegisteredCursor; 8]> = {
-            let registry = self.cursor_registry.lock();
-            registry.values().flat_map(|b| b.iter().copied()).collect()
-        };
-        for peer in snapshot {
-            // SAFETY: see RegisteredCursor's invariant.
-            unsafe { peer.as_mut().invalidate_btree_cache() };
-        }
-    }
-
-    /// Invalidate the page stacks of every peer on `except`'s btree. Used
-    /// by clear_btree / btree_destroy where every page is freed; saving
-    /// positions would just stash keys that no longer exist.
-    pub(crate) fn invalidate_peer_cursors(&self, except: &dyn crate::storage::btree::CursorTrait) {
-        let peers = self.snapshot_peers_for_root(except);
-        for peer in peers {
-            // SAFETY: see RegisteredCursor's invariant.
-            unsafe { peer.as_mut().invalidate_btree_cache() };
-        }
+        self.cursors.record_pool_capacities()
     }
 
     /// Get the sync type setting.
@@ -2344,17 +2252,20 @@ impl Pager {
         let buffer = {
             let page_id = page.get().id() as u32;
             let contents = page.get_contents();
-            let buffer = self.buffer_pool.allocate(page_size + 4);
             let contents_buffer = contents.as_ptr();
             turso_assert!(
                 contents_buffer.len() == page_size,
                 "contents buffer length should be equal to page size"
             );
 
-            buffer.as_mut_slice()[0..4].copy_from_slice(&page_id.to_be_bytes());
-            buffer.as_mut_slice()[4..4 + page_size].copy_from_slice(contents_buffer);
-
-            Arc::new(buffer)
+            // The record is larger than a slot of the buffer pool, so
+            // `BufferPool::allocate` gave a heap buffer of zeros, and the two
+            // copies then wrote over all of it. The record is built from the
+            // copies instead.
+            let mut record = Vec::with_capacity(page_size + 4);
+            record.extend_from_slice(&page_id.to_be_bytes());
+            record.extend_from_slice(contents_buffer);
+            Arc::new(Buffer::new(record))
         };
 
         let savepoints = self.savepoints.clone();
@@ -2638,6 +2549,26 @@ impl Pager {
         verify = "neural",
         id = "savepoint_rollback_shape_and_bytes_consistent"
     )]
+    // The `ensures` checks only pages tagged in the current checkpoint epoch,
+    // which is part of the current WAL generation. A WAL restart does not
+    // clear the cache, so a page can keep a tag of an older epoch with a
+    // frame number above the new savepoint position. Such a page holds
+    // committed data. A checkpoint also starts a new epoch, so the `ensures`
+    // also skips pages tagged before a checkpoint that another connection ran
+    // during this transaction.
+    #[spec(
+        requires: [self.no_wal_spill_write_in_flight()],
+        ensures: |out| out.is_err() || match (&self.wal, savepoint.wal_pos) {
+            (Some(wal), Some(wal_pos)) => {
+                let epoch = wal.checkpoint_epoch() & EPOCH_MAX;
+                self.page_cache
+                    .read()
+                    .clean_pages_after_wal_frame(wal_pos.max_frame)
+                    .all(|(_, page)| page.wal_tag_pair().1 != epoch)
+            }
+            _ => true,
+        },
+    )]
     fn rollback_to_snapshot(
         &self,
         savepoint: &SavepointSnapshot,
@@ -2701,7 +2632,7 @@ impl Pager {
         );
 
         // saveAllCursors at sqlite3BtreeSavepoint (btree.c:4580).
-        self.invalidate_all_cursors();
+        self.cursors.invalidate_all();
 
         // Discard all dirty pages allocated after the savepoint. These pages
         // are never subjournaled (see subjournal_page_if_required), so the loop
@@ -2709,32 +2640,58 @@ impl Pager {
         // truncating the cache, or phantom dirty entries survive into commit.
         {
             let mut cache = self.page_cache.write();
-            for page_id in dirty_pages.iter().filter(|&id| id > db_size) {
-                if let Some(page) = cache.get(&PageCacheKey::new(page_id as usize))? {
-                    page.clear_dirty();
-                    page.try_unpin();
+            if let Some(max) = dirty_pages.max().filter(|&max| max > db_size) {
+                // End the range at `max`: with an open end, roaring reads a
+                // bitmap container to its last word.
+                let beyond = (db_size + 1)..=max;
+                for page_id in dirty_pages.range(beyond.clone()) {
+                    if let Some(page) = cache.get(&PageCacheKey::new(page_id as usize))? {
+                        page.clear_dirty();
+                        page.try_unpin();
+                    }
                 }
+                dirty_pages.remove_range(beyond);
             }
-            dirty_pages.remove_range((db_size + 1)..);
             cache.truncate(db_size as usize)?;
         }
 
         // No WAL position: the transaction never upgraded to a write
         // transaction, so there are no frames to rewind.
         if let (Some(wal), Some(wal_pos)) = (&self.wal, savepoint.wal_pos) {
+            let max_frame_before = wal.get_max_frame();
+            // Call `rollback` even when the WAL did not grow, because it
+            // asserts that the savepoint position is from the current WAL
+            // generation. Without that check, a savepoint left over from an
+            // older generation restores stale pages that a later commit writes.
             wal.rollback(Some(RollbackTo {
                 frame: wal_pos.max_frame,
                 checksum: wal_pos.checksum,
                 checkpoint_seq: wal_pos.checkpoint_seq,
             }));
-            self.page_cache
-                .write()
-                .delete_clean_pages_after_wal_frame(wal_pos.max_frame)
-                .map_err(|e| {
-                    LimboError::InternalError(format!(
-                        "failed to invalidate rolled-back WAL pages: {e:?}"
-                    ))
-                })?;
+            turso_assert!(
+                max_frame_before >= wal_pos.max_frame,
+                "WAL max_frame regressed behind active savepoint position",
+                {
+                    "max_frame_before": max_frame_before,
+                    "savepoint_max_frame": wal_pos.max_frame
+                }
+            );
+            // If the WAL did not grow past the savepoint position, no clean
+            // cached page holds a frame of this WAL generation above it: an
+            // append moves `max_frame` forward before it returns, no spill
+            // write is in flight, and a rewind already removed the pages that
+            // hold frames above its target. A page that holds a frame of an
+            // older generation has committed data, so it can stay.
+            if max_frame_before > wal_pos.max_frame {
+                self.page_cache
+                    .write()
+                    .delete_clean_pages_after_wal_frame(wal_pos.max_frame)
+                    .map_err(|e| {
+                        LimboError::InternalError(format!(
+                            "failed to invalidate rolled-back WAL pages: {e:?}"
+                        ))
+                    })?;
+            }
         }
 
         Ok(())
@@ -3138,7 +3095,9 @@ impl Pager {
     /// writes every byte of the page.
     // FIXME: handle no room in page cache
     pub fn allocate_overflow_page(&self) -> IOResultOr<PageRef> {
-        let page = return_if_io!(self.allocate_page());
+        // The caller writes every byte, so the page is not set to zero first.
+        // A memset of the page costs about as much as the copy of its payload.
+        let page = return_if_io!(self.allocate_page_with(false));
         tracing::debug!("Pager::allocate_overflow_page(id={})", page.get().id());
         Ok(IOResult::Done(page))
     }
@@ -4681,6 +4640,19 @@ impl Pager {
 
     #[instrument(skip_all, level = Level::DEBUG)]
     #[aristo::intent("A commit frame must reach stable storage via fsync before the transaction is reported as durable\n", id = "aristos:wal_commit_requires_fsync", verify = "full", parent = "wal_protocol_correctness")]
+    #[aristo::intent(
+        "With data_sync_retry off, a failed WAL fsync of a commit panics before the \
+         commit reports success. The check runs where Wal::sync returns the error, \
+         where WaitSync reads the finished completion, and in CommitInfo::reset when \
+         the rollback runs after the commit yielded. A failed fsync can make the \
+         kernel drop dirty WAL pages, so a later fsync that succeeds does not make the \
+         earlier frames durable. An aborted completion comes from IO::cancel, not \
+         from the kernel, so it is not a failure. The WAL header fsync, the \
+         checkpoint fsyncs and wal_insert_end do not follow this rule yet.",
+        verify = "neural",
+        id = "wal_commit_fsync_failure_is_fatal",
+        parent = "wal_protocol_correctness"
+    )]
     fn commit_wal_inner(
         &self,
         allowed_auto_actions: WalAutoActions,
@@ -4890,14 +4862,26 @@ impl Pager {
                     // A pending fsync means a previous entry into this state
                     // already submitted it; wait on it instead of submitting
                     // a second one.
-                    let pending = self.commit_info.read().pending_sync.clone();
+                    let pending = self
+                        .commit_info
+                        .read()
+                        .pending_sync
+                        .as_ref()
+                        .map(|pending| pending.completion.clone());
                     let need_fsync =
                         !self.commit_info.read().prepared_frames.is_empty() || wal.is_dirty();
                     let sync_c = match pending {
                         Some(c) => Some(c),
                         None if sync_mode == SyncMode::Full && need_fsync => {
-                            let sync_c = wal.sync(self.get_sync_type())?;
-                            self.commit_info.write().pending_sync = Some(sync_c.clone());
+                            // UnixIO, WindowsIO and GenericIO return a failed fsync
+                            // here instead of failing the completion.
+                            let sync_c = wal.sync(self.get_sync_type()).inspect_err(|err| {
+                                assert_sync_error_may_retry(data_sync_retry, err)
+                            })?;
+                            self.commit_info.write().pending_sync = Some(PendingSync {
+                                completion: sync_c.clone(),
+                                data_sync_retry,
+                            });
                             Some(sync_c)
                         }
                         None => None,
@@ -4909,16 +4893,14 @@ impl Pager {
                         }
                         // Check for fsync error as we might need to panic on data_sync_retry=off
                         let mut commit_info = self.commit_info.write();
-                        if !sync_c.succeeded() {
+                        if let Some(err) = sync_c.get_error() {
                             commit_info.pending_sync = None;
                             commit_info.prepared_frames.clear();
 
-                            if !data_sync_retry {
-                                panic!(
-                                    "fsync error (data_sync_retry=off): {:?}",
-                                    sync_c.get_error()
-                                );
-                            }
+                            assert_sync_error_may_retry(
+                                data_sync_retry,
+                                &LimboError::CompletionError(err),
+                            );
                             return Err(LimboError::CompletionError(CompletionError::IOError(
                                 std::io::ErrorKind::Other,
                                 "sync",
@@ -5603,7 +5585,7 @@ impl Pager {
 
                     // Clear page cache only if requested (explicit checkpoints do this, auto-checkpoint does not)
                     if clear_page_cache {
-                        self.invalidate_all_cursors();
+                        self.cursors.invalidate_all();
                         self.page_cache.write().clear(false).map_err(|e| {
                             res.release_guard();
                             LimboError::InternalError(format!("Failed to clear page cache: {e:?}"))
@@ -5660,7 +5642,7 @@ impl Pager {
     }
 
     pub fn clear_page_cache(&self, clear_dirty: bool) {
-        self.invalidate_all_cursors();
+        self.cursors.invalidate_all();
         let dirty_pages = self.dirty_pages.write();
         let mut cache = self.page_cache.write();
         for page_id in dirty_pages.iter() {
@@ -5798,7 +5780,7 @@ impl Pager {
                         }
                         None => return_if_io!(self.read_page(page_id as i64)),
                     };
-                    page.get().overflow_cells.clear();
+                    page.get().clear_overflow_cells();
                     header.freelist_pages = (header.freelist_pages.get() + 1).into();
 
                     let trunk_page_id = header.freelist_trunk_page.get();
@@ -6015,14 +5997,22 @@ impl Pager {
 
     /// Tries to reuse a page from the freelist if available.
     /// If not, allocates a new page which increases the database size.
+    /// All bytes of the page are zero.
     ///
     /// FIXME: implement sqlite's 'nearby' parameter and use AllocMode.
     ///        SQLite's allocate_page() equivalent has a parameter 'nearby' which is a hint about the page number we want to have for the allocated page.
     ///        We should use this parameter to allocate the page in the same way as SQLite does; instead now we just either take the first available freelist page
     ///        or allocate a new page.
+    pub fn allocate_page(&self) -> IOResultOr<PageRef> {
+        self.allocate_page_with(true)
+    }
+
+    /// Allocates a page as [Pager::allocate_page] does. When `zero_page` is
+    /// false, the bytes of the page are not set to zero: they can be the bytes
+    /// of an earlier page, or of an earlier use of its buffer.
     #[allow(clippy::readonly_write_lock)]
     #[instrument(skip_all, level = Level::DEBUG)]
-    pub fn allocate_page(&self) -> IOResultOr<PageRef> {
+    fn allocate_page_with(&self, zero_page: bool) -> IOResultOr<PageRef> {
         // Ensure cache has room before allocating (we may spill dirty pages first)
         return_if_io!(self.ensure_cache_space());
 
@@ -6113,7 +6103,9 @@ impl Pager {
                             trunk_page.get().id()
                         );
                     }
-                    trunk_page.get_contents().as_ptr().fill(0);
+                    if zero_page {
+                        trunk_page.get_contents().as_ptr().fill(0);
+                    }
                     let page_key = PageCacheKey::new(trunk_page.get().id());
                     {
                         let page_cache = self.page_cache.read();
@@ -6147,7 +6139,9 @@ impl Pager {
                             leaf_page.get().id()
                         );
                     }
-                    leaf_page.get_contents().as_ptr().fill(0);
+                    if zero_page {
+                        leaf_page.get_contents().as_ptr().fill(0);
+                    }
                     let page_key = PageCacheKey::new(leaf_page.get().id());
                     {
                         let page_cache = self.page_cache.read();
@@ -6240,7 +6234,11 @@ impl Pager {
                     }
 
                     // FIXME: should reserve page cache entry before modifying the database
-                    let page = allocate_new_page(new_db_size as i64, &self.buffer_pool);
+                    let page = if zero_page {
+                        allocate_new_page(new_db_size as i64, &self.buffer_pool)
+                    } else {
+                        new_loaded_page(new_db_size as i64, self.buffer_pool.get_page())
+                    };
                     {
                         // setup page and add to cache
                         self.add_dirty(&page)?;
@@ -6307,6 +6305,9 @@ impl Pager {
     }
 
     #[instrument(skip_all, level = Level::DEBUG)]
+    #[spec(
+        requires: [self.no_wal_spill_write_in_flight()],
+    )]
     pub fn rollback(&self, schema_did_change: bool, connection: &Connection, is_write: bool) {
         tracing::debug!(schema_did_change);
         if is_write {
@@ -6332,6 +6333,18 @@ impl Pager {
         }
     }
 
+    /// Returns true if no spill write to the WAL is in flight. A rollback
+    /// drops the spill state without waiting for its writes, and then rewinds
+    /// the WAL. A write that finishes after that writes a frame above the new
+    /// `max_frame` and tags its page with that frame. A completion that
+    /// finished cannot become unfinished again, so a true result stays true
+    /// even when another thread finishes completions.
+    #[cfg(anodized_panic)]
+    fn no_wal_spill_write_in_flight(&self) -> bool {
+        !matches!(&*self.spill_state.read(), SpillState::WritingToWal { completions, .. }
+            if completions.iter().any(|c| !c.finished()))
+    }
+
     /// pagerRollbackWal (pager.c): drop only the pages the transaction
     /// changed and keep the rest of the cache. Must run after the WAL is
     /// rolled back, so that its max frame is the last committed frame.
@@ -6348,7 +6361,7 @@ impl Pager {
             self.wal.as_ref().is_none_or(|wal| wal.holds_write_lock()),
             "rollback must discard pages while holding the WAL write lock"
         );
-        self.invalidate_all_cursors();
+        self.cursors.invalidate_all();
         let committed_max_frame = self.wal.as_ref().map_or(0, |wal| wal.get_max_frame());
         let mut dirty_pages = self.dirty_pages.write();
         self.page_cache
@@ -6468,10 +6481,15 @@ impl Pager {
     }
 }
 
+/// Makes a new page `page_id` whose bytes are all zero.
 pub fn allocate_new_page(page_id: i64, buffer_pool: &Arc<BufferPool>) -> PageRef {
+    new_loaded_page(page_id, buffer_pool.get_zeroed_page())
+}
+
+/// Makes a new page `page_id` that holds the bytes of `buffer`.
+fn new_loaded_page(page_id: i64, buffer: Buffer) -> PageRef {
     let page = Arc::new(Page::new(page_id));
     {
-        let buffer = buffer_pool.get_page();
         let inner = page.get();
         inner.set_buffer(Arc::new(buffer));
         page.set_loaded();
@@ -6722,6 +6740,17 @@ pub(crate) mod ptrmap {
     }
 }
 
+/// With `data_sync_retry` off, a failed fsync stops the process. After a
+/// failed fsync the kernel can drop the dirty pages that it did not write, so
+/// a later fsync that succeeds does not make them durable. An aborted fsync
+/// comes from `IO::cancel`, not from the kernel, so it does not stop the process.
+pub(crate) fn assert_sync_error_may_retry(data_sync_retry: bool, err: &LimboError) {
+    assert!(
+        data_sync_retry || matches!(err, LimboError::CompletionError(CompletionError::Aborted)),
+        "fsync error (data_sync_retry=off): {err:?}"
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use crate::sync::Arc;
@@ -6739,6 +6768,56 @@ mod tests {
         default_page1, CacheFlushState, CollectingState, Page, PageRef, Pager, SharedPagerState,
     };
     use crate::{Buffer, Completion, CompletionError, LimboError};
+
+    /// `must_discard_on_rollback` and `is_clean_with_wal_frame_after` read each
+    /// field once. Their results must be the results of the separate checks
+    /// that the rollback scans of the page cache used before.
+    #[test]
+    fn rollback_page_checks_match_the_separate_page_checks() {
+        let committed_max_frame = 10;
+        for state in 0..(1u32 << 4) * 5 {
+            let page = Page::new(2);
+            let (flag_bits, tag_kind) = (state % 16, state / 16);
+            if flag_bits & 1 != 0 {
+                page.set_dirty();
+            }
+            if flag_bits & 2 != 0 {
+                page.set_locked();
+            }
+            if flag_bits & 4 != 0 {
+                page.set_loaded();
+            }
+            if flag_bits & 8 != 0 {
+                page.pin();
+            }
+            // set_dirty clears the WAL tag, so the tag is set after the flags.
+            match tag_kind {
+                0 => page.clear_wal_tag(),
+                1 => page.set_write_pending(),
+                2 => page.set_wal_tag(committed_max_frame - 1, 3),
+                3 => page.set_wal_tag(committed_max_frame, 3),
+                _ => page.set_wal_tag(committed_max_frame + 1, 3),
+            }
+            let expected = page.is_dirty()
+                || page.is_locked()
+                || !page.is_loaded()
+                || page.is_pinned()
+                || (page.has_wal_tag() && page.wal_tag_pair().0 > committed_max_frame);
+            assert_eq!(
+                page.must_discard_on_rollback(committed_max_frame),
+                expected,
+                "flag bits {flag_bits:#b}, tag kind {tag_kind}"
+            );
+            let expected_clean_after = !page.is_dirty()
+                && page.has_wal_tag()
+                && page.wal_tag_pair().0 > committed_max_frame;
+            assert_eq!(
+                page.is_clean_with_wal_frame_after(committed_max_frame),
+                expected_clean_after,
+                "flag bits {flag_bits:#b}, tag kind {tag_kind}"
+            );
+        }
+    }
 
     #[test]
     fn checkpoint_reset_does_not_reuse_failed_header_read() {
@@ -6913,6 +6992,27 @@ mod tests {
             *pager.cacheflush_state.read(),
             CacheFlushState::Init
         ));
+    }
+
+    #[test]
+    fn allocate_new_page_zeros_buffer() {
+        let io: Arc<dyn IO> = Arc::new(MemoryIO::new());
+        let pool = BufferPool::begin_init(&io, 65536);
+        // Allocate and poison a page to dirty a pool slot
+        {
+            let page = super::allocate_new_page(2, &pool);
+            let inner = page.get();
+            let buf = inner.as_ptr();
+            buf.fill(0xAB);
+        }
+        // Allocate a new page and verify it is completely zeroed
+        let page = super::allocate_new_page(3, &pool);
+        let inner = page.get();
+        let buf = inner.as_ptr();
+        assert!(
+            buf.iter().all(|&b| b == 0),
+            "allocated new page buffer must be zeroed"
+        );
     }
 
     #[test]

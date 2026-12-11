@@ -75,36 +75,33 @@ expect {
 }
 
 # creating index on rowid (pseudo-column) should fail
-# SQLite: "no such column: rowid", Limbo: "invalid expression in CREATE INDEX: rowid"
 @cross-check-integrity
 test create-index-on-rowid {
     CREATE TABLE t6(x);
     CREATE INDEX idx6 ON t6(rowid);
 }
 expect error {
-    rowid
+    no such column: rowid
 }
 
 # creating index on _rowid_ (pseudo-column alias) should fail
-# SQLite: "no such column: _rowid_", Limbo: "invalid expression in CREATE INDEX: _rowid_"
 @cross-check-integrity
 test create-index-on-rowid-alias-1 {
     CREATE TABLE t7(x);
     CREATE INDEX idx7 ON t7(_rowid_);
 }
 expect error {
-    _rowid_
+    no such column: _rowid_
 }
 
 # creating index on oid (pseudo-column alias) should fail
-# SQLite: "no such column: oid", Limbo: "invalid expression in CREATE INDEX: oid"
 @cross-check-integrity
 test create-index-on-rowid-alias-2 {
     CREATE TABLE t8(x);
     CREATE INDEX idx8 ON t8(oid);
 }
 expect error {
-    oid
+    no such column: oid
 }
 
 # creating index on shadowed rowid column should succeed
@@ -301,4 +298,31 @@ test create-index-sqlite-source-id {
     CREATE INDEX i3 ON t3(sqlite_source_id());
 }
 expect error {
+}
+
+# A qualified column in an indexed term: one naming the table is refused with
+# SQLite's "." error, and one naming another database is no such column.
+test create-index-expression-qualified-with-own-database {
+    CREATE TABLE tq (a, b);
+    CREATE INDEX tq_b ON tq ((main.tq.b + 1));
+}
+expect error {
+    the "\." operator prohibited in index expressions
+}
+
+test create-index-expression-qualified-with-other-database {
+    CREATE TABLE tz (a, b);
+    CREATE INDEX tz_b ON tz ((zz.tz.b + 1));
+}
+expect error {
+    no such column: zz\.tz\.b
+}
+
+test create-index-expression-qualified-with-another-attached-database {
+    ATTACH ':memory:' AS aux;
+    CREATE TABLE aux.t2 (a, b);
+    CREATE INDEX aux.i2 ON t2 ((main.t2.b + 1));
+}
+expect error {
+    no such column: main\.t2\.b
 }

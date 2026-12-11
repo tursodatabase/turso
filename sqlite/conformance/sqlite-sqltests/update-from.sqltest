@@ -3146,3 +3146,290 @@ expect {
     1|1|10
     2|2|0
 }
+
+# SQLite codes UPDATE FROM as a SELECT over the target and the FROM tables
+# (update.c updateFromSelect), with the SET values as its result columns. That
+# SELECT computes the aggregates of SET. So an aggregate there, also one in a
+# subquery that names only outer columns, makes the SELECT an aggregate query:
+# it gives one row, and that row updates one target row. The target rowid is a
+# bare column, so with max() or min() it comes from the row of the max or min.
+# The tests use max(), min(), or a join that has one target row, so that the
+# updated row does not depend on the join order.
+
+setup update-from-aggregate {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(k, v);
+    INSERT INTO t VALUES (1, 2), (2, 3);
+    INSERT INTO u VALUES (1, 10), (1, 20), (2, 30);
+}
+
+# The review input: one target row joins two rows of u.
+@cross-check-integrity
+test update-from-subquery-aggregate-of-from-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(k, v);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO u VALUES (1, 10), (1, 20);
+    UPDATE t SET b = (SELECT max(u.v)) FROM u WHERE u.k = t.a;
+    SELECT * FROM t;
+}
+expect {
+    1|20
+}
+
+# sum(t.b) adds the target column over the two joined rows.
+@cross-check-integrity
+test update-from-subquery-aggregate-of-target-column {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(k, v);
+    INSERT INTO t VALUES (1, 2);
+    INSERT INTO u VALUES (1, 10), (1, 20);
+    UPDATE t SET b = (SELECT sum(t.b)) FROM u WHERE u.k = t.a;
+    SELECT * FROM t;
+}
+expect {
+    1|4
+}
+
+# The max is over all three joined rows, so only the target row of the max
+# changes.
+@setup update-from-aggregate
+@cross-check-integrity
+test update-from-subquery-aggregate-updates-one-row {
+    UPDATE t SET b = (SELECT max(u.v)) FROM u WHERE u.k = t.a;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|2
+    2|30
+}
+
+@setup update-from-aggregate
+@cross-check-integrity
+test update-from-direct-aggregate {
+    UPDATE t SET b = max(u.v) FROM u WHERE u.k = t.a;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|2
+    2|30
+}
+
+# The FROM of the subquery names u as w, so u.v is the outer u.
+@setup update-from-aggregate
+@cross-check-integrity
+test update-from-aggregate-in-subquery-with-from {
+    UPDATE t SET b = (SELECT max(u.v) FROM u AS w) FROM u WHERE u.k = t.a;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|2
+    2|30
+}
+
+# A correlated subquery next to the aggregate reads the row of the min, as a
+# bare column does.
+@setup update-from-aggregate
+@cross-check-integrity
+test update-from-aggregate-with-correlated-subquery {
+    UPDATE t SET b = min(u.v) + (SELECT count(*) FROM u AS x WHERE x.k = t.a)
+    FROM u WHERE u.k = t.a;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|12
+    2|3
+}
+
+# An aggregate query with no input row still gives one row, with a NULL
+# rowid. It updates no row.
+@cross-check-integrity
+test update-from-aggregate-over-no-rows {
+    CREATE TABLE t(a, b);
+    CREATE TABLE u(k, v);
+    INSERT INTO t VALUES (1, 2);
+    UPDATE t SET b = (SELECT max(u.v)) FROM u WHERE u.k = t.a;
+    SELECT * FROM t;
+    SELECT changes();
+}
+expect {
+    1|2
+    0
+}
+
+@setup update-from-aggregate
+@cross-check-integrity
+test update-from-aggregate-in-trigger {
+    CREATE TABLE log(x);
+    CREATE TRIGGER tr AFTER INSERT ON log BEGIN
+        UPDATE t SET b = (SELECT max(u.v)) + new.x FROM u WHERE u.k = t.a;
+    END;
+    INSERT INTO log VALUES (5);
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|2
+    2|35
+}
+
+# WHERE is not in the result columns, so that SELECT does not compute its
+# aggregates.
+@setup update-from-aggregate
+test update-from-subquery-aggregate-in-where-is-a-misuse {
+    UPDATE t SET b = 7 FROM u WHERE u.k = t.a AND (SELECT max(u.v)) = 30;
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+# A correlated subquery in SET is a result-column subquery of the write-set
+# SELECT, as in SQLite's updateFromSelect. It is planned once. A second plan
+# could reuse an ORDER BY that the first plan removed for an index.
+setup update-from-ordered-subquery {
+    CREATE TABLE t (a, b);
+    CREATE TABLE u (k, v, w);
+    CREATE INDEX ukv ON u (k, v);
+    INSERT INTO u VALUES (1, 5, 100), (1, 9, 200), (2, 3, 300);
+    INSERT INTO t VALUES (1, 0), (2, 0);
+}
+
+@setup update-from-ordered-subquery
+test update-from-correlated-ordered-subquery {
+    UPDATE t SET b = (SELECT w FROM u AS x WHERE x.k = t.a ORDER BY x.v DESC LIMIT 1)
+    FROM (SELECT 1) AS s;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|200
+    2|300
+}
+
+@setup update-from-ordered-subquery
+test update-from-correlated-ordered-subquery-with-false-where {
+    UPDATE t SET b = (SELECT w FROM u AS x WHERE x.k = t.a ORDER BY x.v DESC LIMIT 1)
+    FROM (SELECT 1) AS s WHERE 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|0
+    2|0
+}
+
+@setup update-from-ordered-subquery
+test update-from-aggregate-and-correlated-ordered-subquery {
+    UPDATE t SET b = (SELECT max(u.w)) + (SELECT w FROM u AS x WHERE x.k = t.a ORDER BY x.v DESC LIMIT 1)
+    FROM u WHERE u.k = t.a;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|0
+    2|600
+}
+
+# The same subqueries with ANALYZE statistics, which change the plans.
+setup update-from-analyzed {
+    CREATE TABLE t (a, b);
+    CREATE TABLE u (k, v, w);
+    CREATE INDEX uk ON u (k);
+    CREATE INDEX uv ON u (v);
+    CREATE INDEX ukv ON u (k, v);
+    WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 300)
+    INSERT INTO u SELECT x % 7, (x * 37) % 101, x FROM c;
+    WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 50)
+    INSERT INTO t SELECT x % 7, 0 FROM c;
+    ANALYZE;
+}
+
+@setup update-from-analyzed
+test update-from-analyzed-correlated-ordered-subquery {
+    UPDATE t SET b = (SELECT w FROM u AS x WHERE x.k = t.a ORDER BY x.v DESC LIMIT 1)
+    FROM (SELECT 1) AS s;
+    SELECT DISTINCT a, b FROM t ORDER BY a, b;
+}
+expect {
+    0|161
+    1|232
+    2|30
+    3|262
+    4|60
+    5|131
+    6|90
+}
+
+@setup update-from-analyzed
+test update-from-analyzed-ordered-subquery-in-from-of-subquery {
+    UPDATE t SET b = (SELECT group_concat(w) FROM (SELECT w FROM u AS x WHERE x.k = t.a ORDER BY x.v DESC LIMIT 3))
+    FROM (SELECT 1) AS s;
+    SELECT DISTINCT a, b FROM t ORDER BY a, b;
+}
+expect {
+    0|161,49,210
+    1|232,120,281
+    2|30,191,79
+    3|262,150,38
+    4|60,221,109
+    5|131,292,19
+    6|90,251,139
+}
+
+@setup update-from-analyzed
+test update-from-analyzed-correlated-exists {
+    UPDATE t SET b = EXISTS (SELECT 1 FROM u AS x WHERE x.k = t.a AND x.v = t.a * 3)
+    FROM (SELECT 1) AS s;
+    SELECT DISTINCT a, b FROM t ORDER BY a, b;
+}
+expect {
+    0|0
+    1|0
+    2|0
+    3|0
+    4|0
+    5|1
+    6|1
+}
+
+@setup update-from-analyzed
+test update-from-analyzed-ordered-subquery-with-join {
+    UPDATE t SET b = (SELECT w FROM u AS x WHERE x.k = t.a ORDER BY x.v DESC LIMIT 1)
+    FROM u WHERE u.k = t.a;
+    SELECT DISTINCT a, b FROM t ORDER BY a, b;
+}
+expect {
+    0|161
+    1|232
+    2|30
+    3|262
+    4|60
+    5|131
+    6|90
+}
+
+@setup update-from-analyzed
+test update-from-analyzed-subquery-reads-from-table {
+    UPDATE t SET b = (SELECT w FROM u AS x WHERE x.k = s.k ORDER BY x.v DESC LIMIT 1)
+    FROM (SELECT DISTINCT k FROM u) AS s WHERE s.k = t.a;
+    SELECT DISTINCT a, b FROM t ORDER BY a, b;
+}
+expect {
+    0|161
+    1|232
+    2|30
+    3|262
+    4|60
+    5|131
+    6|90
+}
+
+# A column that only a RETURNING subquery reads is not a column of the write-set
+# SELECT, so the SELECT can read the target through index t_a alone.
+setup update-from-returning-subquery-schema {
+    CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b INT, c TEXT);
+    CREATE INDEX t_a ON t(a);
+    CREATE TABLE s(id INTEGER PRIMARY KEY, x INT, y INT);
+}
+
+@skip-if mvcc "MVCC uses negative root page numbers, so the bytecode snapshot differs"
+@setup update-from-returning-subquery-schema
+snapshot update-from-returning-subquery-column-not-in-select {
+    UPDATE t SET b = 1 FROM s WHERE t.a > 0 RETURNING (SELECT t.c || 'z');
+}

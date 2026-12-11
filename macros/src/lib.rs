@@ -83,7 +83,9 @@
 extern crate proc_macro;
 mod atomic_enum;
 mod codspeed;
+mod delegate;
 mod ext;
+mod funnel;
 mod test;
 
 // Import assertion proc macro implementations
@@ -737,6 +739,139 @@ pub fn allocation_site(attr: TokenStream, input: TokenStream) -> TokenStream {
         #body
     }));
     TokenStream::from(quote!(#function))
+}
+
+/// Marks a funnel: the one function that does a job, which other code must
+/// call instead of doing the job by hand. The attribute does not change the
+/// function. `scripts/lint/gen-funnel-rules.sh` makes the ast-grep rule
+/// `scripts/lint/rules/funnel-<id>.yml` from it. The rule bans the `bans`
+/// patterns in the `scope` files, outside of the functions that have
+/// `#[funnel(id = ...)]` with the same `id` and outside of `funnel_bypass!`.
+/// After you change a mark, run the script again. CI fails if the rule files
+/// are not up to date.
+///
+/// ```ignore
+/// #[turso_macros::funnel(
+///     id = "table-column-read",
+///     bans = ["Insn::Column { $$$ }"],          // ast-grep patterns
+///     scope = ["core/translate/emitter/**/*.rs"], // globs from the repo root
+///     ignores = [],                             // optional globs
+/// )]
+/// fn emit_columns_and_dependencies(...) { ... }
+///
+/// // An other entry point of the same funnel gives only the `id`.
+/// #[turso_macros::funnel(id = "table-column-read")]
+/// fn emit_stored_column(...) { ... }
+/// ```
+#[proc_macro_attribute]
+pub fn funnel(attr: TokenStream, item: TokenStream) -> TokenStream {
+    funnel::passthrough::<funnel::FunnelArgs>(attr.into(), item.into()).into()
+}
+
+/// Adds an anodized spec (`requires`, `maintains`, `captures`, `ensures`) to a
+/// function. It expands to `#[cfg_attr(anodized_panic, ::anodized::spec(..))]`,
+/// so a normal build does not compile the spec and does not run it.
+///
+/// Run the checks with
+/// `RUSTFLAGS="--cfg anodized_panic --cfg anodized_discard_specs"`.
+/// anodized 0.5.1 also adds hidden items next to the function. They do not
+/// compile in a trait `impl`, and `anodized_discard_specs` removes them.
+///
+/// ```ignore
+/// use turso_macros::spec;
+///
+/// #[spec(requires: self.holds_read_lock())]
+/// fn find_frame(&self, page_id: u64) -> Result<Option<u64>> { ... }
+/// ```
+#[proc_macro_attribute]
+pub fn spec(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let attr = proc_macro2::TokenStream::from(attr);
+    let item = proc_macro2::TokenStream::from(item);
+    TokenStream::from(quote! {
+        #[cfg_attr(anodized_panic, ::anodized::spec(#attr))]
+        #item
+    })
+}
+
+/// Lets one expression do what a funnel bans, and says why in `reason`. It
+/// expands to the expression. Use it only when the code cannot call the
+/// funnel. ast-grep does not parse the arguments of a macro call, so no rule
+/// sees the expression. Rust does not allow an attribute macro on an
+/// expression or a statement, so this is a function-like macro.
+///
+/// ```ignore
+/// turso_macros::funnel_bypass!(
+///     id = "table-column-read",
+///     reason = "reads an ephemeral cursor",
+///     program.emit_insn(Insn::Column { .. })
+/// );
+/// ```
+#[proc_macro]
+pub fn funnel_bypass(input: TokenStream) -> TokenStream {
+    let funnel::BypassExpr { expr } = parse_macro_input!(input as funnel::BypassExpr);
+    TokenStream::from(quote!(#expr))
+}
+
+/// Lets `#[delegate]` implement this trait for a decorator. A decorator holds
+/// an inner value that implements the trait, and forwards most calls to it.
+///
+/// `module` is the path of the module of the trait, from the root of the
+/// crate. A macro cannot find the module of an item, so it must get the path.
+///
+/// The attribute keeps the trait. It adds a hidden macro with the name of the
+/// trait, so a `use` of the trait also imports the macro. It also adds a
+/// hidden module next to the trait, with an alias for each type in the method
+/// signatures. Thus the impl does not import the types of the trait.
+///
+/// The attribute does not support a generic trait or `cfg` on a method.
+///
+/// ```ignore
+/// #[turso_macros::delegatable(module = crate::io::clock)]
+/// pub trait Clock {
+///     fn current_time_monotonic(&self) -> MonotonicInstant;
+///     fn current_time_wall_clock(&self) -> WallClockInstant;
+/// }
+/// ```
+#[proc_macro_attribute]
+pub fn delegatable(attr: TokenStream, item: TokenStream) -> TokenStream {
+    delegate::delegatable(attr.into(), item.into()).into()
+}
+
+/// Adds to an impl of a trait each method that the impl does not write. An
+/// added method calls the same method of the trait on `to`, the place of the
+/// inner value. The trait must have `#[delegatable]`.
+///
+/// An added method borrows `to` as `&to` or `&mut to`, or moves it if the
+/// method takes `self`. For an inner value behind a pointer, write
+/// `to = *self.inner`.
+///
+/// The macro also forwards a method that has a default body in the trait.
+/// Thus the inner value runs the default body, and a call in it to an other
+/// method goes to the inner value, not to the impl. If the impl must change
+/// the result of such a method, write the method in the impl.
+///
+/// The impl must write each method without `self`, each `async` method, and
+/// each method that uses `Self` in its signature.
+///
+/// ```ignore
+/// struct TestIo {
+///     io: Arc<dyn IO>,
+/// }
+///
+/// #[turso_macros::delegate(to = *self.io)]
+/// impl Clock for TestIo {}
+/// ```
+#[proc_macro_attribute]
+pub fn delegate(attr: TokenStream, item: TokenStream) -> TokenStream {
+    delegate::delegate(attr.into(), item.into()).into()
+}
+
+/// Adds the forwarding methods for `#[delegate]`. Only the macros that
+/// `#[delegatable]` adds call it.
+#[doc(hidden)]
+#[proc_macro]
+pub fn __delegate_impl(input: TokenStream) -> TokenStream {
+    delegate::delegate_impl(input.into()).into()
 }
 
 /// Controls the `#[cfg(not(antithesis))]` fallback in "always" comparison macros.

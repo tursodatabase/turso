@@ -944,8 +944,6 @@ public class SqliteCommand : DbCommand
             message = message[preparePrefix.Length..];
         if (message.StartsWith("Extension error: ", StringComparison.OrdinalIgnoreCase))
             message = message["Extension error: ".Length..];
-        if (message.StartsWith("Error: cannot use aggregate, window functions or reference other tables in WHERE clause of CREATE INDEX", StringComparison.Ordinal))
-            message = "non-deterministic functions prohibited in partial index WHERE clauses";
         const string sqliteErrorPrefix = "__turso_sqlite_error__:";
         if (message.StartsWith(sqliteErrorPrefix, StringComparison.Ordinal))
         {

@@ -1,0 +1,401 @@
+@database :memory:
+
+# A window query computes its aggregates in the inner layer of the window
+# rewrite. A subquery in its result columns or ORDER BY stays in the outer
+# layer (SQLite's selectWindowRewriteExprCb leaves it alone), so an aggregate
+# of the query that the subquery calls has no value there. SQLite reports
+# "misuse of aggregate" when it generates code for that call.
+
+setup t {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2);
+}
+
+@setup t
+test window-result-subquery-reads-aggregate {
+    SELECT a, row_number() OVER (), (SELECT sum(t.a)) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup t
+test window-aggregate-query-result-subquery-reads-aggregate {
+    SELECT sum(a), row_number() OVER (), (SELECT sum(t.a)) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup t
+test window-aggregate-result-subquery-reads-aggregate {
+    SELECT sum(a) OVER (), (SELECT count(t.a)) FROM t;
+}
+expect error {
+    misuse of aggregate: count()
+}
+
+@setup t
+test window-nested-subquery-reads-aggregate {
+    SELECT max(a) OVER (), (SELECT (SELECT sum(t.a))) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup t
+test window-subquery-with-from-reads-aggregate {
+    SELECT row_number() OVER (), (SELECT sum(t.a) FROM t AS u) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup t
+test window-subquery-where-reads-aggregate {
+    SELECT row_number() OVER (), (SELECT count(*) FROM t AS u WHERE u.a > (SELECT sum(t.a))) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup t
+test window-order-by-subquery-reads-aggregate-alias {
+    SELECT sum(a) AS s, row_number() OVER () FROM t ORDER BY (SELECT s);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup t
+test window-group-by-order-by-subquery-reads-aggregate {
+    SELECT a, row_number() OVER () FROM t GROUP BY a ORDER BY (SELECT sum(t.a));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup t
+test window-aggregate-order-by-subquery-reads-aggregate {
+    SELECT count(*), row_number() OVER () FROM t ORDER BY (SELECT sum(t.a));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# The window rewrite runs before the ORDER BY terms after a rowid are cut.
+@setup t
+test window-order-by-after-rowid-subquery-reads-aggregate {
+    SELECT a, row_number() OVER () FROM t ORDER BY rowid, (SELECT sum(t.a));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# The equal subquery in the window's ORDER BY is in the inner layer. The one
+# in the result columns is not.
+@setup t
+test window-order-by-and-result-subquery-read-aggregate {
+    SELECT sum(a) OVER (ORDER BY (SELECT sum(t.a))), (SELECT sum(t.a)) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup t
+test named-window-result-subquery-reads-aggregate {
+    SELECT sum(a) OVER w, (SELECT sum(t.a)) FROM t WINDOW w AS ();
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# A subquery inside a window function is in the inner layer, which computes
+# the aggregate.
+@setup t
+test window-order-by-subquery-reads-aggregate {
+    SELECT row_number() OVER (ORDER BY (SELECT sum(t.a))) FROM t;
+}
+expect {
+    1
+}
+
+@setup t
+test window-partition-by-subquery-reads-aggregate {
+    SELECT row_number() OVER (PARTITION BY (SELECT sum(t.a))) FROM t;
+}
+expect {
+    1
+}
+
+@setup t
+test named-window-order-by-subquery-reads-aggregate {
+    SELECT row_number() OVER w FROM t WINDOW w AS (ORDER BY (SELECT sum(t.a)));
+}
+expect {
+    1
+}
+
+@setup t
+test window-argument-subquery-reads-aggregate {
+    SELECT sum((SELECT sum(t.a))) OVER () FROM t;
+}
+expect {
+    3
+}
+
+@setup t
+test window-filter-subquery-reads-aggregate {
+    SELECT count(*) FILTER (WHERE (SELECT sum(t.a)) > 0) OVER () FROM t;
+}
+expect {
+    1
+}
+
+@setup t
+test window-having-subquery-reads-aggregate {
+    SELECT a, row_number() OVER () FROM t GROUP BY a HAVING (SELECT sum(t.a)) > 0;
+}
+expect {
+    1|1
+    2|2
+}
+
+# An EXISTS subquery never evaluates its result columns.
+@setup t
+test window-exists-subquery-reads-aggregate {
+    SELECT row_number() OVER (), (SELECT 1 WHERE EXISTS (SELECT sum(t.a))) FROM t;
+}
+expect {
+    1|1
+}
+
+@setup t
+test window-subquery-computes-own-window {
+    SELECT a, row_number() OVER (), (SELECT sum(t.a) OVER ()) FROM t;
+}
+expect {
+    1|1|1
+    2|2|2
+}
+
+# An alias of a window function cannot be read from a subquery, or from a
+# clause that cannot call a window function (SQLite's lookupName).
+@setup t
+test window-alias-in-order-by-subquery {
+    SELECT row_number() OVER () AS r FROM t ORDER BY (SELECT r);
+}
+expect error {
+    misuse of aliased window function r
+}
+
+@setup t
+test window-alias-in-nested-order-by-subquery {
+    SELECT row_number() OVER () AS r FROM t ORDER BY (SELECT (SELECT r));
+}
+expect error {
+    misuse of aliased window function r
+}
+
+@setup t
+test window-alias-in-subquery-with-from {
+    SELECT row_number() OVER () AS r FROM t ORDER BY (SELECT r FROM t AS u);
+}
+expect error {
+    misuse of aliased window function r
+}
+
+@setup t
+test window-alias-in-where-subquery {
+    SELECT row_number() OVER () AS r FROM t WHERE (SELECT r) > 0;
+}
+expect error {
+    misuse of aliased window function r
+}
+
+@setup t
+test window-alias-in-group-by-subquery {
+    SELECT row_number() OVER () AS r FROM t GROUP BY (SELECT r);
+}
+expect error {
+    misuse of aliased window function r
+}
+
+@setup t
+test window-alias-in-having-subquery {
+    SELECT row_number() OVER () AS r FROM t GROUP BY a HAVING (SELECT r) > 0;
+}
+expect error {
+    misuse of aliased window function r
+}
+
+@setup t
+test window-alias-in-where {
+    SELECT row_number() OVER () AS r FROM t WHERE r > 0;
+}
+expect error {
+    misuse of aliased window function r
+}
+
+@setup t
+test window-alias-with-aggregate-in-where {
+    SELECT row_number() OVER (ORDER BY sum(a)) AS r FROM t WHERE r > 0;
+}
+expect error {
+    misuse of aliased window function r
+}
+
+@setup t
+test window-alias-in-order-by {
+    SELECT row_number() OVER () AS r FROM t ORDER BY r;
+}
+expect {
+    1
+    2
+}
+
+# Only the result columns and ORDER BY can call a window function.
+@setup t
+test window-function-in-where {
+    SELECT a FROM t WHERE row_number() OVER () > 0;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+@setup t
+test window-function-in-group-by {
+    SELECT a FROM t GROUP BY row_number() OVER ();
+}
+expect error {
+    misuse of window function row_number()
+}
+
+@setup t
+test window-function-in-having {
+    SELECT a FROM t GROUP BY a HAVING row_number() OVER () > 0;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+@setup t
+test window-function-in-aggregate-argument {
+    SELECT sum(row_number() OVER ()) FROM t;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+@setup t
+test window-function-in-partition-by {
+    SELECT row_number() OVER (PARTITION BY row_number() OVER ()) FROM t;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+@setup t
+test window-function-in-limit {
+    SELECT a FROM t LIMIT row_number() OVER ();
+}
+expect error {
+    misuse of window function row_number()
+}
+
+@setup t
+test window-function-without-over {
+    SELECT row_number() FROM t;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+# An aggregate in the ORDER BY of a window query that is not an aggregate
+# query is computed by no query, also after a rowid.
+@setup t
+test window-order-by-aggregate-after-rowid {
+    SELECT a, row_number() OVER () FROM t ORDER BY rowid, sum(a);
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup t
+test order-by-window-after-rowid {
+    SELECT a FROM t ORDER BY rowid, row_number() OVER ();
+}
+expect {
+    1
+    2
+}
+
+@setup t
+test order-by-aggregate-after-rowid {
+    SELECT a FROM t ORDER BY rowid, sum(a);
+}
+expect {
+    1
+    2
+}
+
+# SQLite reports the last aggregate of the ORDER BY terms.
+@setup t
+test order-by-aggregates-report-last {
+    SELECT a FROM t ORDER BY min(a), max(a);
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+@setup t
+test order-by-aggregate-after-window-aggregate {
+    SELECT a FROM t ORDER BY row_number() OVER (ORDER BY sum(a)), max(a);
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+# mode() is only an ordered-set aggregate, with WITHIN GROUP.
+@setup t
+test mode-without-within-group {
+    SELECT mode(a) FROM t;
+}
+expect error {
+    no such function: mode
+}
+
+# SQLite drops the result columns and ORDER BY of an EXISTS operand before it
+# checks the window query, so a subquery there that reads an aggregate of the
+# window query is never coded and gives no error.
+@setup t
+test window-exists-operand-subquery-reads-aggregate {
+    SELECT EXISTS (SELECT sum(a) OVER (), (SELECT sum(t.a)) FROM t);
+    SELECT EXISTS (SELECT a FROM t ORDER BY row_number() OVER (), (SELECT count(t.a)));
+    SELECT EXISTS (SELECT a, row_number() OVER () FROM t ORDER BY (SELECT count(t.a)));
+    SELECT EXISTS (SELECT (SELECT sum(t.a)), row_number() OVER () FROM t);
+}
+expect {
+    1
+    1
+    1
+    1
+}
+
+# In a clause that cannot call a window function, the misuse error comes
+# before the FILTER error.
+@setup t
+test window-function-with-filter-in-where {
+    SELECT a FROM t WHERE row_number() FILTER (WHERE 1) OVER () > 0;
+}
+expect error {
+    misuse of window function row_number()
+}
+
+@setup t
+test window-function-with-filter-in-having {
+    SELECT a FROM t GROUP BY a HAVING row_number() FILTER (WHERE 1) OVER () > 0;
+}
+expect error {
+    misuse of window function row_number()
+}

@@ -10,8 +10,21 @@ use turso_ext::ValueDestructor;
 
 impl OpenOptions {
     pub fn extension_function(mut self, mut function: ExternalFunc) -> Self {
-        function.name = crate::util::normalize_ident(&function.name);
+        function.name = crate::util::fold_ascii_case(&function.name);
         self.native_extensions.functions.push(Arc::new(function));
+        self
+    }
+
+    /// Registers `function` under the dialect's function id `id`, for the
+    /// typed calls of that id. A call by name does not find it.
+    pub fn extension_function_by_id(
+        mut self,
+        id: crate::ast::FunctionId,
+        function: ExternalFunc,
+    ) -> Self {
+        self.native_extensions
+            .functions_by_id
+            .push((id, Arc::new(function)));
         self
     }
 }
@@ -31,7 +44,7 @@ impl ExternalFunc {
                 deterministic,
                 return_type: <<F::Call as ScalarCall>::Output as ScalarReturn>::TYPE,
                 receives_argument_types: false,
-                check_argument_types: None,
+                takes_records: false,
                 returns_argument_type: None,
                 function: Arc::new(function),
             },
@@ -54,35 +67,29 @@ impl ExternalFunc {
         self
     }
 
-    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval and date_trunc in
-    /// postgres/frontend/functions.rs. It stands in for PostgreSQL choosing an
-    /// operator or function by its argument types from pg_operator or pg_proc
-    /// when it plans the statement, which tursopg cannot do yet. A pg_proc and
-    /// pg_operator lookup replaces it; remove it then.
-    ///
-    /// Sets a function that is called at compile time with the type name of
-    /// each argument, with a domain replaced by its base type, the same names
-    /// `receiving_argument_types` passes; an error refuses the statement. Needs
-    /// `receiving_argument_types`.
-    pub fn checking_argument_types(mut self, check: crate::function::ArgumentTypeCheck) -> Self {
+    /// Makes an argument of a call that names the row of a table of the
+    /// query, as `t` or `t.*`, a record of the columns of the row. Needs
+    /// `receiving_argument_types`: a record value does not say what its
+    /// fields are, and the type of the argument does.
+    pub fn taking_records(mut self) -> Self {
         let ExtFunc::NativeScalar {
             receives_argument_types,
-            check_argument_types,
+            takes_records,
             ..
         } = &mut self.func
         else {
-            panic!("only a native scalar function can check its argument types");
+            panic!("only a native scalar function can take records");
         };
         assert!(
             *receives_argument_types,
-            "checking argument types needs receiving_argument_types"
+            "a function that takes records needs receiving_argument_types"
         );
-        *check_argument_types = Some(check);
+        *takes_records = true;
         self
     }
 
-    /// FIXME(pg-catalog): HACK. Its only callers are pg_timestamp_plus_interval (index 0) and
-    /// date_trunc (index 1) in postgres/frontend/functions.rs. PostgreSQL takes
+    /// FIXME(pg-catalog): HACK. Its only callers are date_trunc (index 1), and jsonb_field, jsonb_extract_path and
+    /// jsonb_extract_path_op (index 0) in postgres/frontend/functions.rs. PostgreSQL takes
     /// a result type from prorettype in pg_proc or oprresult in pg_operator,
     /// not from an argument. A pg_proc and pg_operator lookup replaces it;
     /// remove it then.
@@ -165,7 +172,7 @@ impl ExtFunc {
 
     pub(crate) fn step_aggregate(
         &self,
-        registers: &mut [Register],
+        registers: &mut crate::vdbe::registers::Registers,
         acc_reg: usize,
         start_reg: usize,
     ) -> IOResultOr<()> {
@@ -175,10 +182,14 @@ impl ExtFunc {
                     .iter()
                     .map(|arg| arg.get_value().try_clone())
                     .collect::<Result<Vec<_>, _>>()?;
-                crate::native_ext::step_aggregate(&mut registers[acc_reg], function.as_ref(), &args)
+                crate::native_ext::step_aggregate(
+                    &mut registers.write(acc_reg),
+                    function.as_ref(),
+                    &args,
+                )
             }
             Self::Aggregate { .. } => {
-                let aggregate = self.c_aggregate(&mut registers[acc_reg]).clone();
+                let aggregate = self.c_aggregate(&mut registers.write(acc_reg)).clone();
                 let args: Vec<_> = registers[start_reg..start_reg + aggregate.argc]
                     .iter()
                     .map(|arg| arg.get_value().to_ffi())
@@ -200,7 +211,7 @@ impl ExtFunc {
                     if let Some(destructor) = aggregate.aggregate_destructor {
                         unsafe { destructor(aggregate.state as usize) };
                     }
-                    registers[acc_reg].set_null();
+                    registers.set_null(acc_reg);
                     return Err(err.into());
                 }
                 Ok(IOResult::Done(()))
@@ -243,7 +254,7 @@ impl ExtFunc {
             else {
                 unreachable!("C aggregate requires C callbacks");
             };
-            *accumulator = Register::Aggregate(AggContext::External(ExternalAggState {
+            *accumulator = Register::Aggregate(AggContext::External(Box::new(ExternalAggState {
                 context: *context,
                 state: unsafe { init(*context) },
                 argc: (*argc).max(0) as usize,
@@ -251,7 +262,7 @@ impl ExtFunc {
                 finalize_fn: *finalize,
                 aggregate_destructor: *aggregate_destructor,
                 value_destructor: *value_destructor,
-            }));
+            })));
         }
         let Register::Aggregate(AggContext::External(aggregate)) = accumulator else {
             unreachable!("C aggregate requires C accumulator state");

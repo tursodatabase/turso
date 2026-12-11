@@ -363,6 +363,7 @@ expect error {
     ALTER POLICY is not supported
 }
 
+@compat-gap "syntax:create-view"
 test policy-on-a-view-is-rejected {
     CREATE TABLE rp_docs_21 (id INT PRIMARY KEY);
     CREATE VIEW rp_view_21 AS SELECT id FROM rp_docs_21;
@@ -372,6 +373,8 @@ test policy-on-a-view-is-rejected {
 expect error {
     "rp_view_21" is not a table
 }
+@sqlstate 0A000
+expect @tursopg error {}
 
 test policy-with-aggregate-is-rejected {
     CREATE TABLE rp_docs_24 (id INT PRIMARY KEY);
@@ -380,6 +383,33 @@ test policy-with-aggregate-is-rejected {
 @sqlstate 42803
 expect error {
     aggregate functions are not allowed in policy expressions
+}
+
+@skip-if postgres "PostgreSQL says FILTER specified, but lower is not an aggregate function"
+test policy-with-filter-on-scalar-function-is-rejected {
+    CREATE TABLE rp_docs_tail_1 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY p ON rp_docs_tail_1 USING (lower(owner) FILTER (WHERE true) = 'bob');
+}
+expect error {
+    FILTER may not be used with non-aggregate lower\(\)
+}
+
+@skip-if postgres "PostgreSQL says OVER specified, but lower is not a window function nor an aggregate function"
+test policy-with-over-on-scalar-function-is-rejected {
+    CREATE TABLE rp_docs_tail_2 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY p ON rp_docs_tail_2 USING (lower(owner) OVER () = 'bob');
+}
+expect error {
+    lower\(\) may not be used as a window function
+}
+
+@skip-if postgres "PostgreSQL says ORDER BY specified, but lower is not an aggregate function"
+test policy-with-order-by-on-scalar-function-is-rejected {
+    CREATE TABLE rp_docs_tail_3 (id INT PRIMARY KEY, owner TEXT);
+    CREATE POLICY p ON rp_docs_tail_3 USING (lower(owner ORDER BY owner) = 'bob');
+}
+expect error {
+    ORDER BY may not be used with non-aggregate lower\(\)
 }
 
 test policy-with-unknown-column-is-rejected {

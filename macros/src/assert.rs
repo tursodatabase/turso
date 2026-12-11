@@ -13,20 +13,20 @@ use syn::{
 };
 
 /// A single key-value pair from a details block: `"key": expr`
-pub struct DetailPair {
+pub(crate) struct DetailPair {
     pub key: LitStr,
     pub value: Expr,
 }
 
 /// Parsed details block: `{ "key1": expr1, "key2": expr2 }`
-pub struct DetailsList {
+pub(crate) struct DetailsList {
     pub pairs: Vec<DetailPair>,
 }
 
 impl DetailsList {
     /// Parse the contents of a braced details block from a ParseStream.
     /// Expects the braces to already be consumed (i.e., receives the inner content).
-    pub fn parse_inner(content: ParseStream) -> syn::Result<Self> {
+    fn parse_inner(content: ParseStream) -> syn::Result<Self> {
         let mut pairs = Vec::new();
         while !content.is_empty() {
             let key: LitStr = content.parse()?;
@@ -47,7 +47,7 @@ impl DetailsList {
 /// - `(cond)`
 /// - `(cond, "msg")`
 /// - `(cond, "msg", { ... })` - Antithesis details
-pub struct ConditionAssertInput {
+pub(crate) struct ConditionAssertInput {
     pub condition: Expr,
     pub message: Option<LitStr>,
     pub details: Option<DetailsList>,
@@ -111,7 +111,7 @@ impl Parse for ConditionAssertInput {
 /// Supports:
 /// - `("msg")`
 /// - `("msg", { ... })`
-pub struct MessageAssertInput {
+pub(crate) struct MessageAssertInput {
     pub message: LitStr,
     pub details: Option<DetailsList>,
 }
@@ -142,7 +142,7 @@ impl Parse for MessageAssertInput {
 /// - `(left, right)`
 /// - `(left, right, "msg")`
 /// - `(left, right, "msg", { ... })`
-pub struct ComparisonAssertInput {
+pub(crate) struct ComparisonAssertInput {
     pub left: Expr,
     pub right: Expr,
     pub message: Option<LitStr>,
@@ -200,7 +200,7 @@ impl Parse for ComparisonAssertInput {
 
 /// Generate an auto-message for comparison assertions from the left/right expressions and operator.
 /// Braces are escaped so the message is safe to use as a format string in `assert!`.
-pub fn comparison_auto_message(left: &Expr, right: &Expr, op: &str) -> LitStr {
+pub(crate) fn comparison_auto_message(left: &Expr, right: &Expr, op: &str) -> LitStr {
     let left_str = left.to_token_stream().to_string();
     let right_str = right.to_token_stream().to_string();
     let msg = format!("{left_str} {op} {right_str}");
@@ -210,14 +210,14 @@ pub fn comparison_auto_message(left: &Expr, right: &Expr, op: &str) -> LitStr {
 
 /// Convert an expression to a string literal token.
 /// Braces are escaped so the message is safe to use as a format string in `assert!`.
-pub fn expr_to_lit_str(expr: &Expr) -> LitStr {
+pub(crate) fn expr_to_lit_str(expr: &Expr) -> LitStr {
     let expr_str = expr.to_token_stream().to_string();
     let expr_str = expr_str.replace('{', "{{").replace('}', "}}");
     LitStr::new(&expr_str, Span::call_site())
 }
 
 /// Generate the details JSON expression from structured pairs.
-pub fn details_json(details: &Option<DetailsList>) -> TokenStream2 {
+pub(crate) fn details_json(details: &Option<DetailsList>) -> TokenStream2 {
     match details {
         Some(list) if !list.pairs.is_empty() => {
             let keys: Vec<_> = list.pairs.iter().map(|p| &p.key).collect();
@@ -229,7 +229,7 @@ pub fn details_json(details: &Option<DetailsList>) -> TokenStream2 {
 }
 
 /// Generate a compile-time `Debug` check for detail values.
-pub fn details_debug_check(details: &Option<DetailsList>) -> TokenStream2 {
+pub(crate) fn details_debug_check(details: &Option<DetailsList>) -> TokenStream2 {
     match details {
         Some(list) if !list.pairs.is_empty() => {
             let vals: Vec<_> = list.pairs.iter().map(|p| &p.value).collect();
@@ -250,7 +250,7 @@ pub fn details_debug_check(details: &Option<DetailsList>) -> TokenStream2 {
 ///
 /// Uses `{:?}` (Debug) rather than `{}` (Display) because detail values may be
 /// types like `&[u8]` that implement Debug but not Display.
-pub fn details_format_args(msg: &LitStr, details: &Option<DetailsList>) -> TokenStream2 {
+pub(crate) fn details_format_args(msg: &LitStr, details: &Option<DetailsList>) -> TokenStream2 {
     match details {
         Some(list) if !list.pairs.is_empty() => {
             let fmt_parts: Vec<String> = list
@@ -268,7 +268,7 @@ pub fn details_format_args(msg: &LitStr, details: &Option<DetailsList>) -> Token
 }
 
 /// A named condition: `field_name: condition_expr`
-pub struct NamedCondition {
+pub(crate) struct NamedCondition {
     pub condition: Expr,
 }
 
@@ -276,7 +276,7 @@ pub struct NamedCondition {
 /// Syntax:
 /// - `({field1: cond1, field2: cond2}, "message")`
 /// - `({field1: cond1, field2: cond2}, "message", { ... })`
-pub struct BooleanGuidanceInput {
+pub(crate) struct BooleanGuidanceInput {
     pub conditions: Vec<NamedCondition>,
     pub message: LitStr,
     pub details: Option<DetailsList>,

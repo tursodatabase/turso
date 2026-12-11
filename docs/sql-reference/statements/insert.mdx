@@ -169,6 +169,8 @@ The `OR` clause specifies what happens when an INSERT violates a uniqueness or N
 | `IGNORE` | Skip the row that caused the violation and continue with the next row |
 | `REPLACE` | Delete the conflicting row and insert the new row in its place |
 
+Conflict actions do not apply to foreign key violations. If a statement leaves a violation of an immediate foreign key, it fails with `FOREIGN KEY constraint failed` and its changes are undone. In autocommit mode, a violation of a deferred foreign key has the same result. Thus `FAIL` does not keep the rows of a statement that leaves one of these violations.
+
 ```sql
 -- Skip rows that violate a UNIQUE constraint
 INSERT OR IGNORE INTO employees (id, name, department, salary)

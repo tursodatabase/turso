@@ -1,0 +1,125 @@
+@database :memory:
+
+test catalog-char-columns-are-char {
+    select a.attrelid::regclass::text, a.attname, a.atttypid::regtype from pg_attribute a where a.attrelid in ('pg_class'::regclass, 'pg_type'::regclass, 'pg_constraint'::regclass, 'pg_proc'::regclass, 'pg_attribute'::regclass, 'pg_operator'::regclass, 'pg_cast'::regclass, 'pg_depend'::regclass, 'pg_am'::regclass) and a.atttypid = '"char"'::regtype order by 1, 2
+}
+expect {
+    pg_am|amtype|"char"
+    pg_attribute|attalign|"char"
+    pg_attribute|attcompression|"char"
+    pg_attribute|attgenerated|"char"
+    pg_attribute|attidentity|"char"
+    pg_attribute|attstorage|"char"
+    pg_cast|castcontext|"char"
+    pg_cast|castmethod|"char"
+    pg_class|relkind|"char"
+    pg_class|relpersistence|"char"
+    pg_class|relreplident|"char"
+    pg_constraint|confdeltype|"char"
+    pg_constraint|confmatchtype|"char"
+    pg_constraint|confupdtype|"char"
+    pg_constraint|contype|"char"
+    pg_depend|deptype|"char"
+    pg_operator|oprkind|"char"
+    pg_proc|prokind|"char"
+    pg_proc|proparallel|"char"
+    pg_proc|provolatile|"char"
+    pg_type|typalign|"char"
+    pg_type|typcategory|"char"
+    pg_type|typdelim|"char"
+    pg_type|typstorage|"char"
+    pg_type|typtype|"char"
+}
+
+test catalog-char-compares-with-a-literal {
+    create table t (a int); select count(*) from pg_class where relkind = 'r' and relname = 't'
+}
+expect {
+    1
+}
+
+test catalog-char-in-a-case-with-a-char {
+    select case when relkind = 'r' then 's'::"char" else relkind end from pg_class where relname = 'pg_class'
+}
+expect {
+    s
+}
+
+test catalog-char-casts-to-text {
+    select relkind::text, typtype::text from pg_class, pg_type where relname = 'pg_class' and typname = 'int4'
+}
+expect {
+    r|b
+}
+
+test catalog-char-in-a-union-with-a-char {
+    select relkind from pg_class where relname = 'pg_class' union select 'x'::"char" order by 1
+}
+expect {
+    r
+    x
+}
+
+test catalog-char-casts-to-int {
+    select relkind::int, typtype::int from pg_class, pg_type where relname = 'pg_class' and typname = 'int4'
+}
+expect {
+    114|98
+}
+
+test catalog-char-takes-a-text-function {
+    select upper(relkind), length(relkind) from pg_class where relname = 'pg_class'
+}
+expect {
+    R|1
+}
+
+test catalog-char-is-not-text {
+    select relkind = 'r'::text, relkind = 'r'::varchar from pg_class where relname = 'pg_class'
+}
+expect {
+    t|t
+}
+
+test catalog-char-in-a-list {
+    select relkind in ('r', 'v'), relkind = any (array['r', 'v']) from pg_class where relname = 'pg_class'
+}
+expect {
+    t|t
+}
+
+test catalog-char-with-no-value {
+    select attidentity = '' , attgenerated = '', attidentity::text = '' from pg_attribute where attrelid = 'pg_class'::regclass and attname = 'oid'
+}
+expect {
+    t|t|t
+}
+
+test catalog-char-groups {
+    select typtype, count(*) > 0 from pg_type where typtype in ('b', 'p') group by typtype order by 1
+}
+expect {
+    b|t
+    p|t
+}
+
+test catalog-char-of-a-user-table {
+    create table t (a int primary key); select relkind, relpersistence, relreplident from pg_class where relname = 't'
+}
+expect {
+    r|p|d
+}
+
+test catalog-char-of-a-constraint {
+    create table t0 (a int primary key); create table t (a int references t0 on delete cascade); select contype, confdeltype, confupdtype, confmatchtype from pg_constraint where conrelid = 't'::regclass
+}
+expect {
+    f|c|a|s
+}
+
+test catalog-char-of-a-function {
+    select prokind, provolatile, proparallel from pg_proc where proname = 'now' limit 1
+}
+expect {
+    f|s|s
+}

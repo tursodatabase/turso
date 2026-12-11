@@ -1,0 +1,908 @@
+@database :memory:
+
+setup iv {
+    CREATE TABLE t (id int, i interval, d date, ts timestamp, tz timestamptz);
+    INSERT INTO t VALUES (1, '1 day 02:03:04', '2024-01-31', '2024-01-31 10:00:00', '2024-01-31 10:00:00+00');
+    INSERT INTO t VALUES (2, '-3 months', '2024-03-31', '2024-03-31 23:59:59.5', '2024-03-31 23:59:59.5+00');
+    INSERT INTO t VALUES (3, NULL, NULL, NULL, NULL);
+}
+
+test input-postgres-units {
+    SELECT '1 year 2 months 3 days 04:05:06.789'::interval::text;
+}
+expect {
+    1 year 2 mons 3 days 04:05:06.789
+}
+
+test input-abbreviations {
+    SELECT '1 yr 2 mon 3 d 4 hrs 5 min 6 sec'::interval::text;
+}
+expect {
+    1 year 2 mons 3 days 04:05:06
+}
+
+test input-plural-and-singular {
+    SELECT '2 weeks'::interval::text, '1 week'::interval::text, '3 decades'::interval::text, '1 century'::interval::text, '2 millennia'::interval::text;
+}
+expect {
+    14 days|7 days|30 years|100 years|2000 years
+}
+
+test input-sub-second-units {
+    SELECT '5 ms'::interval::text, '7 us'::interval::text, '1500 milliseconds'::interval::text, '3 microseconds'::interval::text;
+}
+expect {
+    00:00:00.005|00:00:00.000007|00:00:01.5|00:00:00.000003
+}
+
+test input-usecond-and-msecond {
+    SELECT '3 usecond'::interval::text, '3 msecond'::interval::text, '2 mseconds'::interval::text, '2 useconds'::interval::text;
+}
+expect {
+    00:00:00.000003|00:00:00.003|00:00:00.002|00:00:00.000002
+}
+
+test input-ago {
+    SELECT '1 day 2 hours ago'::interval::text, '@ 3 mons ago'::interval::text;
+}
+expect {
+    -1 days -02:00:00|-3 mons
+}
+
+test input-at-prefix {
+    SELECT '@ 1 minute'::interval::text, '@ 5 hours 30 mins'::interval::text;
+}
+expect {
+    00:01:00|05:30:00
+}
+
+test input-sql-year-month {
+    SELECT '1-2'::interval::text, '-1-2'::interval::text;
+}
+expect {
+    1 year 2 mons|-1 years -2 mons
+}
+
+test input-sql-day-time {
+    SELECT '3 4:05:06'::interval::text, '-3 4:05:06'::interval::text, '4:05'::interval::text, '4:05:06.5'::interval::text;
+}
+expect {
+    3 days 04:05:06|-3 days +04:05:06|04:05:00|04:05:06.5
+}
+
+test input-signed-time {
+    SELECT '1 day +02:03:04'::interval::text, '1 day -02:03:04'::interval::text;
+}
+expect {
+    1 day 02:03:04|1 day -02:03:04
+}
+
+test input-minutes-seconds {
+    SELECT '05:06.789'::interval::text;
+}
+expect {
+    00:05:06.789
+}
+
+test input-bare-number-is-seconds {
+    SELECT '90'::interval::text, '1.5'::interval::text, '-30'::interval::text;
+}
+expect {
+    00:01:30|00:00:01.5|-00:00:30
+}
+
+test input-fractions-cascade {
+    SELECT '1.5 months'::interval::text, '1.5 days'::interval::text, '1.5 years'::interval::text, '0.5 weeks'::interval::text, '1.25 hours'::interval::text;
+}
+expect {
+    1 mon 15 days|1 day 12:00:00|1 year 6 mons|3 days 12:00:00|01:15:00
+}
+
+test input-iso8601-designators {
+    SELECT 'P1Y2M3DT4H5M6S'::interval::text, 'PT1H'::interval::text, 'P1W'::interval::text, 'P1.5Y'::interval::text, 'PT0.5S'::interval::text;
+}
+expect {
+    1 year 2 mons 3 days 04:05:06|01:00:00|7 days|1 year 6 mons|00:00:00.5
+}
+
+test input-iso8601-alternative {
+    SELECT 'P0001-02-03T04:05:06'::interval::text, 'P00010203T040506'::interval::text, 'P0001-02-03'::interval::text;
+}
+expect {
+    1 year 2 mons 3 days 04:05:06|1 year 2 mons 3 days 04:05:06|1 year 2 mons 3 days
+}
+
+test input-infinity {
+    SELECT 'infinity'::interval::text, '-infinity'::interval::text, '+infinity'::interval::text;
+}
+expect {
+    infinity|-infinity|infinity
+}
+
+test input-negative-zero-fields {
+    SELECT '0 days'::interval::text, '-0'::interval::text, ''::text;
+}
+expect {
+    00:00:00|00:00:00|
+}
+
+test input-large-fields {
+    SELECT '2147483647 days'::interval::text, '-2147483648 days'::interval::text, '2147483647 months'::interval::text;
+}
+expect {
+    2147483647 days|-2147483648 days|178956970 years 7 mons
+}
+
+test input-case-and-spaces {
+    SELECT '  1   DAY  '::interval::text, '1 Day 2 HOURS'::interval::text;
+}
+expect {
+    1 day|1 day 02:00:00
+}
+
+test input-mixed-signs {
+    SELECT '1 year -2 months +3 days -4 hours'::interval::text;
+}
+expect {
+    10 mons 3 days -04:00:00
+}
+
+test input-bare-number-and-unit-share-a-field {
+    SELECT '1 2 days'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-bad-unit {
+    SELECT '1 foo'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-empty {
+    SELECT ''::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-only-unit {
+    SELECT 'day'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-two-units {
+    SELECT '1 day day'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-same-unit-twice {
+    SELECT '1 day 2 days'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-ago-in-the-middle {
+    SELECT '1 ago day'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-quarter-is-no-unit {
+    SELECT '1 quarter'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-timezone-is-no-unit {
+    SELECT '1 timezone'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-date-is-no-interval {
+    SELECT '2024-01-05'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-month-field-overflow {
+    SELECT '1-12'::interval;
+}
+@sqlstate 22015
+expect error {}
+
+test input-days-overflow {
+    SELECT '2147483648 days'::interval;
+}
+@sqlstate 22015
+expect error {}
+
+test input-months-overflow {
+    SELECT '2147483648 months'::interval;
+}
+@sqlstate 22015
+expect error {}
+
+test input-years-overflow {
+    SELECT '178956971 years'::interval;
+}
+@sqlstate 22008
+expect error {}
+
+test input-seconds-overflow {
+    SELECT '9223372036855 s'::interval;
+}
+@sqlstate 22015
+expect error {}
+
+test input-iso8601-bad-unit {
+    SELECT 'P1X'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-iso8601-bare-p {
+    SELECT 'P'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test input-infinity-with-more {
+    SELECT 'infinity 1 day'::interval;
+}
+@sqlstate 22007
+expect error {}
+
+test output-negative-fields {
+    SELECT '-1 years -2 mons +3 days -04:05:06'::interval::text;
+}
+expect {
+    -1 years -2 mons +3 days -04:05:06
+}
+
+test output-mixed-sign-time {
+    SELECT (interval '1 day' - interval '2 hours')::text, (interval '-1 day' + interval '2 hours')::text;
+}
+expect {
+    1 day -02:00:00|-1 days +02:00:00
+}
+
+test output-zero {
+    SELECT '0'::interval::text, interval '1 day' - interval '1 day';
+}
+expect {
+    00:00:00|00:00:00
+}
+
+test output-fraction-trailing-zeros {
+    SELECT '1.100000 s'::interval::text, '0.000001 s'::interval::text, '-0.5 s'::interval::text;
+}
+expect {
+    00:00:01.1|00:00:00.000001|-00:00:00.5
+}
+
+@setup iv
+test cast-from-text-column {
+    SELECT id, i::text FROM t ORDER BY id;
+}
+expect {
+    1|1 day 02:03:04
+    2|-3 mons
+    3|
+}
+
+test cast-to-varchar-and-name {
+    SELECT '1 day'::interval::varchar, '1 day'::interval::name;
+}
+expect {
+    1 day|1 day
+}
+
+test cast-interval-to-integer-is-refused {
+    SELECT '1 day'::interval::int;
+}
+@sqlstate 42846
+expect error {}
+
+test cast-integer-to-interval-is-refused {
+    SELECT 1::interval;
+}
+@sqlstate 42846
+expect error {}
+
+test cast-date-to-interval-is-refused {
+    SELECT date '2024-01-05'::interval;
+}
+@sqlstate 42846
+expect error {}
+
+test cast-interval-to-timestamp-is-refused {
+    SELECT '1 day'::interval::timestamp;
+}
+@sqlstate 42846
+expect error {}
+
+test compare-equal-across-forms {
+    SELECT interval '1 day' = interval '24:00:00', interval '1 month' = interval '30 days', interval '1 month' = interval '720 hours';
+}
+expect {
+    t|t|t
+}
+
+test compare-order {
+    SELECT interval '1 day' < interval '25 hours', interval '1 month' > interval '29 days', interval '-1 day' < interval '0', interval '1 day' <> interval '1 day';
+}
+expect {
+    t|t|t|f
+}
+
+@setup iv
+test compare-with-string-literal {
+    SELECT id FROM t WHERE i > '1 day' ORDER BY id;
+}
+expect {
+    1
+}
+
+@setup iv
+test compare-between {
+    SELECT id FROM t WHERE i BETWEEN '-1 year' AND '2 days' ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+test compare-infinity {
+    SELECT interval 'infinity' > interval '2147483647 months', interval '-infinity' < interval '-2147483648 months';
+}
+expect {
+    t|t
+}
+
+@setup iv
+test compare-in-list {
+    SELECT id FROM t WHERE i IN ('1 day 02:03:04', '1 mon') ORDER BY id;
+}
+expect {
+    1
+}
+
+test compare-with-integer-is-refused {
+    SELECT interval '1 day' = 1;
+}
+@sqlstate 42883
+expect error {}
+
+test compare-with-timestamp-is-refused {
+    SELECT interval '1 day' < timestamp '2024-01-01';
+}
+@sqlstate 42883
+expect error {}
+
+test order-by-sorts-by-span {
+    SELECT i::text AS shown FROM (VALUES ('1 month'::interval), ('29 days'::interval), ('721 hours'::interval), ('-1 day'::interval), ('2 days'::interval)) AS v(i) ORDER BY i;
+}
+expect {
+    -1 days
+    2 days
+    29 days
+    1 mon
+    721:00:00
+}
+
+test order-by-desc {
+    SELECT i::text AS shown FROM (VALUES ('1 month'::interval), ('29 days'::interval), ('721 hours'::interval), ('-1 day'::interval), ('2 days'::interval)) AS v(i) ORDER BY i DESC;
+}
+expect {
+    721:00:00
+    1 mon
+    29 days
+    2 days
+    -1 days
+}
+
+test distinct-merges-equal-spans {
+    SELECT count(DISTINCT i) FROM (VALUES ('1 day'::interval), ('24 hours'::interval), ('1 day'::interval), ('1 month'::interval), ('30 days'::interval)) AS v(i);
+}
+expect {
+    2
+}
+
+test group-by-equal-spans {
+    SELECT count(*) FROM (VALUES ('1 day'::interval), ('24 hours'::interval), ('1 month'::interval), ('30 days'::interval), ('2 days'::interval)) AS v(i) GROUP BY i ORDER BY 1;
+}
+expect {
+    1
+    2
+    2
+}
+
+@setup iv
+test min-max {
+    SELECT min(i)::text, max(i)::text FROM t;
+}
+expect {
+    -3 mons|1 day 02:03:04
+}
+
+test unique-index-uses-span {
+    CREATE TABLE u (i interval UNIQUE);
+    INSERT INTO u VALUES ('1 day');
+    INSERT INTO u VALUES ('24 hours');
+}
+@sqlstate 23505
+expect error {}
+
+test primary-key-and-lookup {
+    CREATE TABLE k (i interval PRIMARY KEY, n int);
+    INSERT INTO k VALUES ('1 day', 1), ('1 month', 2), ('1 hour', 3);
+    SELECT n FROM k WHERE i = '30 days';
+}
+expect {
+    2
+}
+
+test index-range-scan {
+    CREATE TABLE r (i interval, n int);
+    CREATE INDEX r_i ON r (i);
+    INSERT INTO r VALUES ('1 day', 1), ('2 days', 2), ('1 month', 3), ('-1 day', 4);
+    SELECT n FROM r WHERE i >= '2 days' ORDER BY i;
+}
+expect {
+    2
+    3
+}
+
+test plus {
+    SELECT (interval '1 day 02:00' + interval '2 days 03:00')::text, (interval '1 month' + interval '1 month')::text;
+}
+expect {
+    3 days 05:00:00|2 mons
+}
+
+test minus {
+    SELECT (interval '1 day' - interval '2 days 03:00')::text;
+}
+expect {
+    -1 days -03:00:00
+}
+
+test negate {
+    SELECT (-interval '1 day 02:00')::text, (-interval '-1 mon')::text;
+}
+expect {
+    -1 days -02:00:00|1 mon
+}
+
+test times-integer-and-float {
+    SELECT (interval '1 day' * 2)::text, (2 * interval '1 day')::text, (interval '1 day' * 1.5)::text, (interval '1 month' * 1.5)::text;
+}
+expect {
+    2 days|2 days|1 day 12:00:00|1 mon 15 days
+}
+
+test times-float-cascades-fractions {
+    SELECT (interval '1 month' * 0.3)::text, (interval '1 day' * 0.3)::text, (interval '3 days' * 0.333)::text;
+}
+expect {
+    9 days|07:12:00|23:58:33.6
+}
+
+test divide {
+    SELECT (interval '1 day' / 2)::text, (interval '1 month' / 2)::text, (interval '1 month' / 3)::text, (interval '7 days' / 2.5)::text;
+}
+expect {
+    12:00:00|15 days|10 days|2 days 19:12:00
+}
+
+test divide-by-zero {
+    SELECT interval '1 day' / 0;
+}
+@sqlstate 22012
+expect error {}
+
+test times-overflow {
+    SELECT interval '2147483647 months' * 2;
+}
+@sqlstate 22008
+expect error {}
+
+test plus-overflow {
+    SELECT interval '2147483647 months' + interval '1 month';
+}
+@sqlstate 22008
+expect error {}
+
+test minus-overflow {
+    SELECT interval '-2147483647 months' - interval '2 months';
+}
+@sqlstate 22008
+expect error {}
+
+test negate-overflow {
+    SELECT -interval '-2147483648 days';
+}
+@sqlstate 22008
+expect error {}
+
+test infinity-arithmetic {
+    SELECT (interval 'infinity' + interval '1 day')::text, (interval '1 day' - interval 'infinity')::text, (-interval 'infinity')::text, (interval 'infinity' * -1)::text, (interval '-infinity' / 2)::text;
+}
+expect {
+    infinity|-infinity|-infinity|-infinity|-infinity
+}
+
+test infinity-minus-infinity {
+    SELECT interval 'infinity' - interval 'infinity';
+}
+@sqlstate 22008
+expect error {}
+
+test infinity-times-zero {
+    SELECT interval 'infinity' * 0;
+}
+@sqlstate 22008
+expect error {}
+
+test unknown-literal-next-to-interval {
+    SELECT (interval '1 day' + '2 days')::text, ('2 days' + interval '1 day')::text, (interval '1 day' * '2')::text, (interval '1 day' - '1 hour')::text;
+}
+expect {
+    3 days|3 days|2 days|1 day -01:00:00
+}
+
+test unknown-literal-next-to-timestamp {
+    SELECT (timestamp '2024-01-31' + '1 month')::text, ('1 day' + timestamp '2024-01-31')::text;
+}
+expect {
+    2024-02-29 00:00:00|2024-02-01 00:00:00
+}
+
+test timestamp-minus-unknown-literal-is-a-timestamp {
+    SELECT timestamp '2024-01-31' - '1 day';
+}
+@sqlstate 22007
+expect error {}
+
+test date-plus-unknown-literal-is-ambiguous {
+    SELECT date '2024-01-31' + '1 day';
+}
+@sqlstate 42725
+expect error {}
+
+@setup iv
+test timestamp-plus-interval {
+    SELECT id, (ts + interval '1 month')::text, (ts - interval '1 month')::text FROM t WHERE id < 3 ORDER BY id;
+}
+expect {
+    1|2024-02-29 10:00:00|2023-12-31 10:00:00
+    2|2024-04-30 23:59:59.5|2024-02-29 23:59:59.5
+}
+
+@setup iv
+test timestamp-plus-interval-column {
+    SELECT id, (ts + i)::text, (i + ts)::text, (ts - i)::text FROM t WHERE id < 3 ORDER BY id;
+}
+expect {
+    1|2024-02-01 12:03:04|2024-02-01 12:03:04|2024-01-30 07:56:56
+    2|2023-12-31 23:59:59.5|2023-12-31 23:59:59.5|2024-06-30 23:59:59.5
+}
+
+@setup iv
+test timestamptz-plus-interval-column {
+    SELECT id, (tz + i)::text, (i + tz)::text, (tz - i)::text FROM t WHERE id < 3 ORDER BY id;
+}
+expect {
+    1|2024-02-01 12:03:04+00|2024-02-01 12:03:04+00|2024-01-30 07:56:56+00
+    2|2023-12-31 23:59:59.5+00|2023-12-31 23:59:59.5+00|2024-06-30 23:59:59.5+00
+}
+
+@setup iv
+test date-plus-interval {
+    SELECT id, (d + i)::text, (i + d)::text, (d - i)::text FROM t WHERE id < 3 ORDER BY id;
+}
+expect {
+    1|2024-02-01 02:03:04|2024-02-01 02:03:04|2024-01-29 21:56:56
+    2|2023-12-31 00:00:00|2023-12-31 00:00:00|2024-06-30 00:00:00
+}
+
+test date-plus-interval-literal {
+    SELECT (date '2024-01-31' + interval '1 month')::text, (date '2024-01-31' - interval '1 day')::text, (date '2024-01-31' + interval '12 hours')::text;
+}
+expect {
+    2024-02-29 00:00:00|2024-01-30 00:00:00|2024-01-31 12:00:00
+}
+
+test month-end-clamps {
+    SELECT (timestamp '2024-01-31 10:00' + interval '1 month')::text, (timestamp '2024-03-31' - interval '1 month')::text, (timestamp '2023-12-31' + interval '2 months')::text;
+}
+expect {
+    2024-02-29 10:00:00|2024-02-29 00:00:00|2024-02-29 00:00:00
+}
+
+test months-then-days-then-time {
+    SELECT (timestamp '2024-01-31' + interval '1 month 1 day 1 hour')::text;
+}
+expect {
+    2024-03-01 01:00:00
+}
+
+test timestamp-plus-infinity-interval {
+    SELECT (timestamp '2024-01-31' + interval 'infinity')::text, (timestamp '2024-01-31' - interval 'infinity')::text, (timestamp 'infinity' + interval '1 day')::text;
+}
+expect {
+    infinity|-infinity|infinity
+}
+
+test timestamp-infinity-plus-opposite-infinity {
+    SELECT timestamp 'infinity' + interval '-infinity';
+}
+@sqlstate 22008
+expect error {}
+
+test timestamp-out-of-range {
+    SELECT timestamp '294276-12-31' + interval '1 year';
+}
+@sqlstate 22008
+expect error {}
+
+test timestamp-minus-timestamp {
+    SELECT (timestamp '2024-03-01' - timestamp '2024-01-01')::text, (timestamp '2024-01-01 10:00' - timestamp '2024-01-01 12:30')::text, (timestamp '2024-01-02 01:00' - timestamp '2024-01-01')::text;
+}
+expect {
+    60 days|-02:30:00|1 day 01:00:00
+}
+
+test timestamptz-minus-timestamptz {
+    SELECT (timestamptz '2024-01-02 03:00+00' - timestamptz '2024-01-01 00:00+00')::text;
+}
+expect {
+    1 day 03:00:00
+}
+
+test timestamp-minus-timestamptz {
+    SELECT (timestamp '2024-01-02' - timestamptz '2024-01-01')::text, (timestamptz '2024-01-02' - timestamp '2024-01-01')::text;
+}
+expect {
+    1 day|1 day
+}
+
+test date-minus-timestamp {
+    SELECT (date '2024-01-02' - timestamp '2024-01-01')::text, (timestamp '2024-01-02' - date '2024-01-01')::text;
+}
+expect {
+    1 day|1 day
+}
+
+test timestamp-minus-infinity {
+    SELECT (timestamp 'infinity' - timestamp '2024-01-01')::text, (timestamp '2024-01-01' - timestamp 'infinity')::text;
+}
+expect {
+    infinity|-infinity
+}
+
+test timestamp-infinity-minus-itself {
+    SELECT timestamp 'infinity' - timestamp 'infinity';
+}
+@sqlstate 22008
+expect error {}
+
+test date-minus-date-stays-integer {
+    SELECT date '2024-01-31' - date '2024-01-01';
+}
+expect {
+    30
+}
+
+test timestamp-plus-integer-is-refused {
+    SELECT timestamp '2024-01-31' + 1;
+}
+@sqlstate 42883
+expect error {}
+
+test interval-times-interval-is-refused {
+    SELECT interval '1 day' * interval '1 day';
+}
+@sqlstate 42883
+expect error {}
+
+test interval-plus-integer-is-refused {
+    SELECT interval '1 day' + 1;
+}
+@sqlstate 42883
+expect error {}
+
+test interval-minus-date-is-refused {
+    SELECT interval '1 day' - date '2024-01-01';
+}
+@sqlstate 42883
+expect error {}
+
+test concat-with-text {
+    SELECT 'x' || interval '1 day', interval '1 day' || 'x', concat(interval '1 day', 'x');
+}
+expect {
+    x1 day|1 dayx|1 dayx
+}
+
+test format-and-to-string {
+    SELECT format('%s', interval '1 day 2 hours'), array_to_string(ARRAY[interval '1 day'::text], ',');
+}
+expect {
+    1 day 02:00:00|1 day
+}
+
+@setup iv
+test json-of-interval {
+    SELECT to_json(i)::text, to_jsonb(i)::text FROM t WHERE id = 1;
+}
+expect {
+    "1 day 02:03:04"|"1 day 02:03:04"
+}
+
+test insert-text-literal-into-column {
+    CREATE TABLE w (i interval);
+    INSERT INTO w VALUES ('2 weeks'), ('3 mons'), (NULL);
+    SELECT coalesce(i::text, 'none') FROM w ORDER BY i NULLS LAST;
+}
+expect {
+    14 days
+    3 mons
+    none
+}
+
+test insert-bad-text-into-column {
+    CREATE TABLE w (i interval);
+    INSERT INTO w VALUES ('nonsense');
+}
+@sqlstate 22007
+expect error {}
+
+test column-default {
+    CREATE TABLE w (id int, i interval DEFAULT '1 day');
+    INSERT INTO w (id) VALUES (1);
+    SELECT i::text FROM w;
+}
+expect {
+    1 day
+}
+
+@setup iv
+test update-with-arithmetic {
+    UPDATE t SET i = i * 2 WHERE id = 1;
+    SELECT i::text FROM t WHERE id = 1;
+}
+expect {
+    2 days 04:06:08
+}
+
+@setup iv
+test coalesce-and-nullif {
+    SELECT id, coalesce(i, interval '0')::text, nullif(i, interval '-3 months')::text FROM t ORDER BY id;
+}
+expect {
+    1|1 day 02:03:04|1 day 02:03:04
+    2|-3 mons|
+    3|00:00:00|
+}
+
+@setup iv
+test case-expression {
+    SELECT id, CASE WHEN i > interval '0' THEN 'pos' WHEN i < interval '0' THEN 'neg' ELSE 'none' END FROM t ORDER BY id;
+}
+expect {
+    1|pos
+    2|neg
+    3|none
+}
+
+test greatest-and-least {
+    SELECT greatest(interval '1 day', interval '25 hours')::text, least(interval '1 month', interval '29 days')::text;
+}
+expect {
+    25:00:00|29 days
+}
+
+@setup iv
+test window-and-lag {
+    SELECT id, lag(i) OVER (ORDER BY id)::text FROM t ORDER BY id;
+}
+expect {
+    1|
+    2|1 day 02:03:04
+    3|-3 mons
+}
+
+@setup iv
+test subquery-and-cte {
+    WITH c AS (SELECT i FROM t WHERE i IS NOT NULL) SELECT i::text AS shown FROM c ORDER BY i;
+}
+expect {
+    -3 mons
+    1 day 02:03:04
+}
+
+test format-type {
+    SELECT format_type(1186, -1), 'interval'::regtype::text;
+}
+expect {
+    interval|interval
+}
+
+@setup iv
+test information-schema-column {
+    SELECT data_type, datetime_precision, interval_type FROM information_schema.columns WHERE table_name = 't' AND column_name = 'i';
+}
+expect {
+    interval|6|
+}
+
+test pg-type-row {
+    SELECT typname, typlen, typbyval, typcategory, typalign, typstorage FROM pg_type WHERE oid = 1186;
+}
+expect {
+    interval|16|f|T|d|p
+}
+
+test justify-days {
+    SELECT justify_days(interval '35 days')::text, justify_days(interval '-35 days')::text, justify_days(interval '1 month -5 days')::text;
+}
+expect {
+    1 mon 5 days|-1 mons -5 days|25 days
+}
+
+test justify-hours {
+    SELECT justify_hours(interval '27 hours')::text, justify_hours(interval '-27 hours')::text, justify_hours(interval '1 day -2 hours')::text;
+}
+expect {
+    1 day 03:00:00|-1 days -03:00:00|22:00:00
+}
+
+test justify-interval {
+    SELECT justify_interval(interval '1 month -1 hour')::text, justify_interval(interval '35 days 27 hours')::text, justify_interval(interval '-1 month 1 day')::text;
+}
+expect {
+    29 days 23:00:00|1 mon 6 days 03:00:00|-29 days
+}
+
+test justify-infinity {
+    SELECT justify_interval(interval 'infinity')::text, justify_days(interval '-infinity')::text;
+}
+expect {
+    infinity|-infinity
+}
+
+test justify-literal-argument {
+    SELECT justify_hours('27 hours')::text;
+}
+expect {
+    1 day 03:00:00
+}
+
+test make-interval {
+    SELECT make_interval(1, 2, 3, 4, 5, 6, 7.5)::text, make_interval(0, 0, 0, 10)::text, make_interval(0, 0, 0, 0, 0, 0, 0.000001)::text, make_interval(0, 0, 0, 0, 25)::text, make_interval()::text;
+}
+expect {
+    1 year 2 mons 25 days 05:06:07.5|10 days|00:00:00.000001|25:00:00|00:00:00
+}
+
+test make-interval-overflow {
+    SELECT make_interval(2147483647);
+}
+@sqlstate 22008
+expect error {}
+
+test make-interval-infinite-seconds {
+    SELECT make_interval(0, 0, 0, 0, 0, 0, 'infinity'::float8);
+}
+@sqlstate 22008
+expect error {}
+
+test abs-of-interval-is-refused {
+    SELECT abs(interval '1 day');
+}
+@sqlstate 42883
+expect error {}

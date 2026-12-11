@@ -266,3 +266,37 @@ test grant-usage-on-all-sequences-in-schema-includes-the-sequences-of-serial-col
 expect {
     1|a
 }
+
+test grant-select-lets-a-role-read-a-sequence-in-from {
+    CREATE ROLE gq_from_select;
+    CREATE SEQUENCE gq_from_select_s;
+    GRANT SELECT ON SEQUENCE gq_from_select_s TO gq_from_select;
+    SET ROLE gq_from_select;
+    SELECT * FROM gq_from_select_s;
+}
+expect {
+    1|0|f
+}
+
+test role-without-privileges-cannot-read-a-sequence-in-from {
+    CREATE ROLE gq_from_none;
+    CREATE SEQUENCE gq_from_none_s;
+    SET ROLE gq_from_none;
+    SELECT * FROM gq_from_none_s;
+}
+@sqlstate 42501
+expect error {
+    permission denied for sequence gq_from_none_s
+}
+
+test usage-alone-does-not-let-a-role-read-a-sequence-in-from {
+    CREATE ROLE gq_from_usage;
+    CREATE SEQUENCE gq_from_usage_s;
+    GRANT USAGE ON SEQUENCE gq_from_usage_s TO gq_from_usage;
+    SET ROLE gq_from_usage;
+    SELECT * FROM gq_from_usage_s;
+}
+@sqlstate 42501
+expect error {
+    permission denied for sequence gq_from_usage_s
+}

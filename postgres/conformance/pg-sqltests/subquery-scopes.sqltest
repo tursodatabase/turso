@@ -1,0 +1,151 @@
+# Which names a subquery can read from the queries around it. SQLite and
+# PostgreSQL differ here; each test is the PostgreSQL rule.
+
+@database :memory:
+
+setup outer_and_inner {
+    CREATE TABLE t (a int);
+    INSERT INTO t VALUES (1), (2), (3);
+    CREATE TABLE u (c int);
+    INSERT INTO u VALUES (10), (20);
+}
+
+# SQLite binds a subquery's ORDER BY without the enclosing queries.
+@setup outer_and_inner
+test subquery-order-by-reads-an-outer-column {
+    SELECT (SELECT c FROM u ORDER BY t.a, c LIMIT 1) FROM t ORDER BY a;
+}
+expect {
+    10
+    10
+    10
+}
+
+# SQLite binds a CTE body where a FROM clause names the CTE. PostgreSQL binds
+# it where the WITH clause is, so it cannot read the queries in between.
+@setup outer_and_inner
+test cte-body-cannot-read-the-query-around-its-use {
+    WITH c AS (SELECT a) SELECT (SELECT a FROM c) FROM t;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test cte-body-reads-the-query-around-its-with-clause {
+    SELECT (WITH c AS (SELECT a) SELECT a FROM c) FROM t ORDER BY a;
+}
+expect {
+    1
+    2
+    3
+}
+
+@setup outer_and_inner
+test cte-body-cannot-read-a-query-between-its-with-clause-and-its-use {
+    SELECT (WITH c AS (SELECT c) SELECT (SELECT c FROM c) FROM u LIMIT 1) FROM t;
+}
+@sqlstate 42703
+expect error {
+}
+
+# SQLite lets WHERE and HAVING name a result alias. PostgreSQL finds one only
+# in ORDER BY and GROUP BY.
+@setup outer_and_inner
+test where-subquery-cannot-read-a-result-alias {
+    SELECT a AS k FROM t WHERE a IN (SELECT k);
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test where-cannot-read-a-result-alias {
+    SELECT a AS k FROM t WHERE k > 0;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test having-cannot-read-a-result-alias {
+    SELECT a AS k, count(*) FROM t GROUP BY a HAVING k > 0;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test group-by-and-order-by-read-a-result-alias {
+    SELECT a AS k, count(*) FROM t GROUP BY k ORDER BY k;
+}
+expect {
+    1|1
+    2|1
+    3|1
+}
+
+# SQLite does not check an aggregate that EXISTS never evaluates. PostgreSQL
+# checks every aggregate.
+@setup outer_and_inner
+test exists-result-column-aggregate-of-the-outer-query-in-where {
+    SELECT a FROM t WHERE EXISTS (SELECT sum(t.a));
+}
+@sqlstate 42803
+expect error {
+}
+
+@setup outer_and_inner
+test exists-order-by-aggregate-of-the-outer-query-in-where {
+    SELECT a FROM t WHERE EXISTS (SELECT c FROM u ORDER BY sum(t.a));
+}
+@sqlstate 42803
+expect error {
+}
+
+@setup outer_and_inner
+test exists-result-column-aggregate-of-the-outer-query-in-result-columns {
+    SELECT EXISTS (SELECT sum(t.a)) FROM t;
+}
+expect {
+    t
+}
+
+# SQLite binds a subquery's GROUP BY without the enclosing queries.
+@setup outer_and_inner
+test subquery-group-by-reads-an-outer-column {
+    SELECT (SELECT count(*) FROM u GROUP BY t.a) FROM t ORDER BY a;
+}
+expect {
+    2
+    2
+    2
+}
+
+@setup outer_and_inner
+test subquery-group-by-alias-of-an-outer-column {
+    SELECT (SELECT t.a AS x FROM u GROUP BY x) FROM t ORDER BY 1;
+}
+expect {
+    1
+    2
+    3
+}
+
+# PostgreSQL finds a result alias in GROUP BY only in a term that is only a
+# name. SQLite finds it anywhere in the term.
+@setup outer_and_inner
+test group-by-alias-in-an-expression-is-an-error {
+    SELECT a AS k, count(*) FROM t GROUP BY k + 1;
+}
+@sqlstate 42703
+expect error {
+}
+
+@setup outer_and_inner
+test group-by-subquery-cannot-read-a-result-alias {
+    SELECT a AS k, count(*) FROM t GROUP BY (SELECT k);
+}
+@sqlstate 42703
+expect error {
+}

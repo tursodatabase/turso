@@ -1,5 +1,6 @@
 use crate::alloc::TursoVecExt;
 use crate::ast::{NullsOrder, SortOrder};
+use crate::schema::ident::Ident;
 use crate::schema::{BTreeCharacteristics, BTreeTable, Index, IndexColumn, PseudoCursorType};
 use crate::sync::Arc;
 use crate::translate::collate::{first_collation, CollationSeq};
@@ -76,7 +77,7 @@ pub(crate) fn emit_recursive_cte(
             });
             program.emit_insn(Insn::Delete {
                 cursor_id: queue_cursor_id,
-                table_name: table.name.clone(),
+                table_name: table.name.key(),
                 is_part_of_update: false,
             });
             for result_column_index in 0..num_result_columns {
@@ -202,6 +203,7 @@ fn open_recursive_cte_cursors(
     let (queue_cursor_id, queue) = match &recursive_cte.queue_order {
         None => {
             let table = Arc::new(BTreeTable::new(
+                resolver.schema().ident_rules(),
                 0,
                 queue_name,
                 crate::alloc::vec![],
@@ -241,8 +243,8 @@ fn open_recursive_cte_cursors(
                     })?;
                 }
                 let collation = match explicit_collation {
-                    Some(collation) => *collation,
-                    None => collations[*result_column_index],
+                    Some(collation) => collation.clone(),
+                    None => collations[*result_column_index].clone(),
                 };
                 queue_index_columns.try_push(IndexColumn {
                     name: format!("priority-{}", queue_sort_keys.len()),
@@ -272,7 +274,7 @@ fn open_recursive_cte_cursors(
                 ))?;
             }
             let index = Arc::new(Index {
-                name: queue_name,
+                name: Ident::internal(queue_name),
                 table_name: String::new(),
                 root_page: 0,
                 columns: queue_index_columns,
@@ -280,9 +282,11 @@ fn open_recursive_cte_cursors(
                 ephemeral: true,
                 has_rowid: false,
                 where_clause: None,
+                prefilter: None,
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             });
             let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(index.clone()));
             program.emit_insn(Insn::OpenEphemeral {
@@ -308,14 +312,14 @@ fn open_recursive_cte_cursors(
                 order: SortOrder::Asc,
                 nulls_order: None,
                 pos_in_table: result_column_index,
-                collation: *collation,
+                collation: collation.clone(),
                 explicit_collation: None,
                 default: None,
                 expr: None,
             })?;
         }
         let seen_row_index = Arc::new(Index {
-            name: format!("recursive-distinct-{}", recursive_cte.name),
+            name: Ident::internal(format!("recursive-distinct-{}", recursive_cte.name)),
             table_name: String::new(),
             root_page: 0,
             columns: seen_row_index_columns,
@@ -323,9 +327,11 @@ fn open_recursive_cte_cursors(
             ephemeral: true,
             has_rowid: false,
             where_clause: None,
+            prefilter: None,
             index_method: None,
             on_conflict: None,
             constraint_name: None,
+            bound: None,
         });
         let cursor_id = program.alloc_cursor_id(CursorType::BTreeIndex(seen_row_index.clone()));
         program.emit_insn(Insn::OpenEphemeral {

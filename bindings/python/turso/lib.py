@@ -17,6 +17,7 @@ from ._turso import (
     DatabaseFull,
     Interrupt,
     IoError,
+    Mismatch,
     Misuse,
     NotAdb,
     PyTursoConnection,
@@ -120,7 +121,9 @@ def _map_turso_exception(exc: Exception) -> Exception:
         return OperationalError(str(exc))
     if isinstance(exc, Misuse):
         return InterfaceError(str(exc))
-    if isinstance(exc, Constraint):
+    # CPython's sqlite3 raises IntegrityError for both SQLITE_CONSTRAINT and
+    # SQLITE_MISMATCH.
+    if isinstance(exc, (Constraint, Mismatch)):
         return IntegrityError(str(exc))
     if isinstance(exc, TursoError):
         # SQLITE_ERROR -> OperationalError, as in CPython's sqlite3

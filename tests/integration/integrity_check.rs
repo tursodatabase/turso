@@ -9,13 +9,209 @@
 #[cfg(not(feature = "checksum"))]
 use asserting::prelude::*;
 
-use crate::common::{ExecRows, TempDatabase};
+#[cfg(not(feature = "checksum"))]
+use crate::common::ExecRows;
+use crate::common::TempDatabase;
 #[cfg(not(feature = "checksum"))]
 use std::fs::OpenOptions;
 #[cfg(not(feature = "checksum"))]
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use turso_core::{Numeric, Value};
+
+// SQLite treats every NaN encoding in a REAL field as NULL, including index keys.
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn indexed_real_nan_is_null_for_reads_integrity_and_delete() {
+    check_indexed_real_nan(false);
+}
+
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn indexed_real_nan_is_null_in_mvcc() {
+    check_indexed_real_nan(true);
+}
+
+#[cfg(not(feature = "checksum"))]
+fn check_indexed_real_nan(mvcc: bool) {
+    for bits in [
+        0x7ff8_0000_0000_0000u64,
+        0xfff8_0000_0000_0001,
+        0x7ff0_0000_0000_0001,
+    ] {
+        for padding in [0, 10000] {
+            for update in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("nan.db");
+                {
+                    let conn = rusqlite::Connection::open(&path).unwrap();
+                    conn.execute_batch("CREATE TABLE t(c TEXT, a REAL, b INTEGER); CREATE INDEX t_a ON t(a); CREATE INDEX t_ba ON t(b, a); CREATE INDEX t_ca ON t(c, a);").unwrap();
+                    conn.execute("INSERT INTO t VALUES (?1, 1.25, 1)", ["x".repeat(padding)])
+                        .unwrap();
+                }
+                let mut bytes = std::fs::read(&path).unwrap();
+                let positions: Vec<_> = bytes
+                    .windows(8)
+                    .enumerate()
+                    .filter_map(|(i, b)| (b == 1.25f64.to_be_bytes()).then_some(i))
+                    .collect();
+                assert_eq!(positions.len(), 4, "one table field and three index fields");
+                for position in positions {
+                    bytes[position..position + 8].copy_from_slice(&bits.to_be_bytes());
+                }
+                std::fs::write(&path, bytes).unwrap();
+                let mut db = TempDatabase::new_with_existent(&path);
+                let mut conn = db.connect_limbo();
+                if mvcc {
+                    conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+                }
+                assert_eq!(run_integrity_check(&conn), "ok");
+                for access in [
+                    "NOT INDEXED",
+                    "INDEXED BY t_a",
+                    "INDEXED BY t_ba",
+                    "INDEXED BY t_ca",
+                ] {
+                    let rows = crate::common::limbo_exec_rows(
+                        &conn,
+                        &format!("SELECT b FROM t {access} WHERE a IS NULL AND b = 1"),
+                    );
+                    assert_eq!(rows, vec![vec![rusqlite::types::Value::Integer(1)]]);
+                }
+                if update {
+                    conn.execute("UPDATE t SET b = 2 WHERE b = 1").unwrap();
+                    assert_indexed_nan_row(&conn, 2);
+                    // Reopen before checkpointing to exercise MVCC log replay.
+                    drop(conn);
+                    drop(db);
+                    db = TempDatabase::new_with_existent(&path);
+                    conn = db.connect_limbo();
+                    assert_indexed_nan_row(&conn, 2);
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+                    drop(conn);
+                    drop(db);
+                    db = TempDatabase::new_with_existent(&path);
+                    conn = db.connect_limbo();
+                    assert_indexed_nan_row(&conn, 2);
+                }
+                conn.execute(if update {
+                    "DELETE FROM t WHERE b = 2"
+                } else {
+                    "DELETE FROM t WHERE b = 1"
+                })
+                .unwrap();
+                assert_eq!(run_integrity_check(&conn), "ok");
+                assert_eq!(
+                    crate::common::limbo_exec_rows(&conn, "SELECT count(*) FROM t"),
+                    vec![vec![rusqlite::types::Value::Integer(0)]]
+                );
+            }
+        }
+    }
+}
+
+#[cfg(not(feature = "checksum"))]
+fn assert_indexed_nan_row(conn: &Arc<turso_core::Connection>, b: i64) {
+    assert_eq!(run_integrity_check(conn), "ok");
+    for access in [
+        "NOT INDEXED",
+        "INDEXED BY t_a",
+        "INDEXED BY t_ba",
+        "INDEXED BY t_ca",
+    ] {
+        assert_eq!(
+            crate::common::limbo_exec_rows(
+                conn,
+                &format!("SELECT b FROM t {access} WHERE a IS NULL AND b = {b}")
+            ),
+            vec![vec![rusqlite::types::Value::Integer(b)]]
+        );
+    }
+}
+
+// A NaN REAL reads as NULL, but its serial type is still REAL, so SQLite
+// reports it in a STRICT column of another type.
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn strict_non_real_column_with_nan_fails_integrity_check() {
+    check_strict_nan(false);
+}
+
+#[test]
+#[cfg(not(feature = "checksum"))]
+fn strict_non_real_column_with_nan_fails_integrity_check_in_mvcc() {
+    check_strict_nan(true);
+}
+
+#[cfg(not(feature = "checksum"))]
+fn check_strict_nan(mvcc: bool) {
+    // A NOT NULL column reports only the NULL, not also the REAL serial type.
+    let expected = "non-INT value in t.i\nnon-TEXT value in t.t\nnon-BLOB value in t.b\n\
+                    NULL value in t.ni\nNULL value in t.nt\nNULL value in t.nb\n\
+                    NULL value in t.nr";
+    for bits in [
+        0x7ff8_0000_0000_0000u64,
+        0xfff8_0000_0000_0001,
+        0x7ff8_0054_5552_534f,
+    ] {
+        for padding in [0, 10000] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("nan.db");
+            {
+                let conn = rusqlite::Connection::open(&path).unwrap();
+                conn.execute_batch(
+                    "CREATE TABLE t(i REAL, t REAL, b REAL, r REAL, ni REAL NOT NULL,
+                     nt REAL NOT NULL, nb REAL NOT NULL, nr REAL NOT NULL, pad TEXT) STRICT;",
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO t VALUES (1.25, 1.25, 1.25, 1.25, 1.25, 1.25, 1.25, 1.25, ?1)",
+                    ["x".repeat(padding)],
+                )
+                .unwrap();
+                conn.execute_batch(
+                    "PRAGMA writable_schema = ON;
+                     UPDATE sqlite_schema
+                     SET sql = 'CREATE TABLE t(i INT, t TEXT, b BLOB, r REAL, ni INT NOT NULL,
+                     nt TEXT NOT NULL, nb BLOB NOT NULL, nr REAL NOT NULL, pad TEXT) STRICT'
+                     WHERE name = 't';",
+                )
+                .unwrap();
+            }
+            let mut bytes = std::fs::read(&path).unwrap();
+            let positions: Vec<_> = bytes
+                .windows(8)
+                .enumerate()
+                .filter_map(|(i, b)| (b == 1.25f64.to_be_bytes()).then_some(i))
+                .collect();
+            assert_eq!(positions.len(), 8);
+            for position in positions {
+                bytes[position..position + 8].copy_from_slice(&bits.to_be_bytes());
+            }
+            std::fs::write(&path, bytes).unwrap();
+
+            let sqlite_conn = rusqlite::Connection::open(&path).unwrap();
+            for pragma in ["integrity_check", "quick_check"] {
+                let mut stmt = sqlite_conn.prepare(&format!("PRAGMA {pragma}")).unwrap();
+                let rows: Vec<String> = stmt
+                    .query_map([], |row| row.get(0))
+                    .unwrap()
+                    .map(Result::unwrap)
+                    .collect();
+                assert_eq!(rows.join("\n"), expected, "sqlite3 {pragma}");
+            }
+            drop(sqlite_conn);
+
+            let db = TempDatabase::new_with_existent(&path);
+            let conn = db.connect_limbo();
+            if mvcc {
+                conn.execute("PRAGMA journal_mode = mvcc").unwrap();
+            }
+            assert_eq!(run_integrity_check(&conn), expected);
+            assert_eq!(run_quick_check(&conn), expected);
+        }
+    }
+}
 
 #[test]
 fn test_integrity_check_strict_stored_types() {
@@ -63,41 +259,6 @@ fn test_integrity_check_healthy_strict_table() {
     )
     .unwrap();
     assert_eq!(run_integrity_check(&conn), "ok");
-}
-
-#[test]
-fn test_integrity_check_strict_custom_types() {
-    let db = TempDatabase::builder()
-        .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100 DEFAULT 0")
-        .unwrap();
-    conn.execute("CREATE TABLE t(amount cents) STRICT").unwrap();
-    conn.execute("INSERT INTO t VALUES (5)").unwrap();
-    let rows: Vec<(i64,)> = conn.exec_rows("SELECT amount FROM t");
-    assert_eq!(rows, vec![(5,)]);
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(run_quick_check(&conn), "ok");
-}
-
-#[test]
-fn test_integrity_check_strict_custom_type_arrays() {
-    let db = TempDatabase::builder()
-        .with_opts(turso_core::DatabaseOpts::new().with_custom_types(true))
-        .build();
-    let conn = db.connect_limbo();
-    conn.execute("CREATE TYPE cents BASE integer ENCODE value * 100 DECODE value / 100 DEFAULT 0")
-        .unwrap();
-    conn.execute("CREATE TABLE t(amounts cents[], numbers INTEGER[]) STRICT")
-        .unwrap();
-    conn.execute("INSERT INTO t VALUES (ARRAY[5, 7], ARRAY[1, 2])")
-        .unwrap();
-    let rows: Vec<(String, String)> =
-        conn.exec_rows("SELECT typeof(amounts), typeof(numbers) FROM t");
-    assert_eq!(rows, vec![("blob".to_string(), "blob".to_string())]);
-    assert_eq!(run_integrity_check(&conn), "ok");
-    assert_eq!(run_quick_check(&conn), "ok");
 }
 
 #[test]

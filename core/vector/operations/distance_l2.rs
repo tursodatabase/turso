@@ -1,27 +1,11 @@
+use super::{check_distance_operands, simsimd_or_rust};
 use crate::{
     vector::vector_types::{Vector, VectorSparse, VectorType},
     LimboError, Result,
 };
-#[cfg(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
-use simsimd::SpatialSimilarity;
 
 pub fn vector_distance_l2(v1: &Vector, v2: &Vector) -> Result<f64> {
-    if v1.dims != v2.dims {
-        return Err(LimboError::ConversionError(
-            "Vectors must have the same dimensions".to_string(),
-        ));
-    }
-    if v1.vector_type != v2.vector_type {
-        return Err(LimboError::ConversionError(
-            "Vectors must be of the same type".to_string(),
-        ));
-    }
+    check_distance_operands(v1, v2)?;
     match v1.vector_type {
         VectorType::Float32Dense => Ok(vector_f32_distance_l2_simsimd(
             v1.as_f32_slice(),
@@ -55,19 +39,13 @@ fn vector_f8_distance_l2(v1: &Vector, v2: &Vector) -> f64 {
     sum.sqrt()
 }
 
-#[allow(dead_code)]
-#[cfg(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
 fn vector_f32_distance_l2_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
-    f32::euclidean(v1, v2).unwrap_or(f64::NAN)
+    simsimd_or_rust!(
+        <f32 as simsimd::SpatialSimilarity>::euclidean(v1, v2).unwrap_or(f64::NAN),
+        vector_f32_distance_l2_rust(v1, v2)
+    )
 }
 
-// SimSIMD does not support WASM, and Windows AArch64 has linker issues with simsimd.lib.
 #[allow(dead_code)]
 fn vector_f32_distance_l2_rust(v1: &[f32], v2: &[f32]) -> f64 {
     let sum = v1
@@ -78,31 +56,13 @@ fn vector_f32_distance_l2_rust(v1: &[f32], v2: &[f32]) -> f64 {
     sum.sqrt()
 }
 
-#[allow(dead_code)]
-#[cfg(not(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-)))]
-fn vector_f32_distance_l2_simsimd(v1: &[f32], v2: &[f32]) -> f64 {
-    vector_f32_distance_l2_rust(v1, v2)
-}
-
-#[allow(dead_code)]
-#[cfg(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-))]
 fn vector_f64_distance_l2_simsimd(v1: &[f64], v2: &[f64]) -> f64 {
-    f64::euclidean(v1, v2).unwrap_or(f64::NAN)
+    simsimd_or_rust!(
+        <f64 as simsimd::SpatialSimilarity>::euclidean(v1, v2).unwrap_or(f64::NAN),
+        vector_f64_distance_l2_rust(v1, v2)
+    )
 }
 
-// SimSIMD does not support WASM, and Windows AArch64 has linker issues with simsimd.lib.
 #[allow(dead_code)]
 fn vector_f64_distance_l2_rust(v1: &[f64], v2: &[f64]) -> f64 {
     let sum = v1
@@ -111,18 +71,6 @@ fn vector_f64_distance_l2_rust(v1: &[f64], v2: &[f64]) -> f64 {
         .map(|(a, b)| (a - b).powi(2))
         .sum::<f64>();
     sum.sqrt()
-}
-
-#[allow(dead_code)]
-#[cfg(not(all(
-    feature = "simd",
-    not(any(
-        target_family = "wasm",
-        all(target_os = "windows", target_arch = "aarch64")
-    ))
-)))]
-fn vector_f64_distance_l2_simsimd(v1: &[f64], v2: &[f64]) -> f64 {
-    vector_f64_distance_l2_rust(v1, v2)
 }
 
 fn vector_f32_sparse_distance_l2(v1: VectorSparse<f32>, v2: VectorSparse<f32>) -> f64 {

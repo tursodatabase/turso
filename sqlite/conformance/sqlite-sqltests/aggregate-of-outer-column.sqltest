@@ -116,6 +116,54 @@ expect error {
     misuse of aggregate: max()
 }
 
+# UPDATE and DELETE are not aggregate queries, so they cannot compute an
+# aggregate of their own table for a subquery.
+test outer-aggregate-in-an-update-set-subquery-is-an-error {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    UPDATE t SET a = (SELECT sum(t.a));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test outer-aggregate-in-an-update-where-subquery-is-an-error {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    UPDATE t SET a = 0 WHERE (SELECT sum(t.a)) > 1;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test outer-aggregate-in-a-delete-where-subquery-is-an-error {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    DELETE FROM t WHERE (SELECT sum(t.a)) > 1;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# A query without aggregates cannot compute one for a subquery in its ORDER BY.
+test outer-aggregate-in-an-order-by-subquery-of-a-query-without-aggregates-is-an-error {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT a FROM t ORDER BY (SELECT sum(t.a));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+test outer-aggregate-in-a-group-by-subquery-is-an-error {
+    CREATE TABLE t(a);
+    INSERT INTO t VALUES (1), (2), (3);
+    SELECT count(*) FROM t GROUP BY (SELECT sum(t.a));
+}
+expect error {
+    aggregate functions are not allowed in the GROUP BY clause
+}
+
 # The arguments of a table-valued function in FROM are also part of the outer
 # query's WHERE clause.
 test outer-aggregate-in-a-table-function-argument-is-an-error {
@@ -205,4 +253,756 @@ test outer-aggregate-in-an-exists-result-column-in-an-aggregate-argument {
 expect {
     1|0
     3|1
+}
+
+# An aggregate can be written more than one level below the query that owns
+# it: it belongs to the nearest query whose columns it reads, at any depth.
+# The queries in between read the value the owner computes.
+setup two-levels {
+    CREATE TABLE t(a INT, b INT);
+    INSERT INTO t VALUES (1, 1), (2, 1), (3, 2), (4, 2), (5, 3);
+    CREATE TABLE u(a INT);
+    INSERT INTO u VALUES (10), (20);
+    CREATE TABLE v(a INT);
+    INSERT INTO v VALUES (100);
+}
+
+# sum(t.a) reads only t, two levels out, so the outermost query is an
+# aggregate query and returns one row.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-its-query {
+    SELECT (SELECT (SELECT sum(t.a))) FROM t;
+}
+expect {
+    15
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-three-levels-below-its-query {
+    SELECT (SELECT (SELECT (SELECT sum(t.a)))) FROM t;
+}
+expect {
+    15
+}
+
+# The queries in between have FROM clauses of their own.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-its-query-through-queries-with-tables {
+    SELECT (SELECT (SELECT sum(t.a) FROM v) FROM u) FROM t;
+}
+expect {
+    15
+}
+
+# sum(t.a + u.a) reads t two levels out and u one level out. The nearest is u,
+# so the middle query computes it, once per row of t.
+@setup two-levels
+@cross-check-integrity
+test aggregate-reading-two-levels-belongs-to-the-nearer-one {
+    SELECT (SELECT (SELECT sum(t.a + u.a)) FROM u) FROM t;
+}
+expect {
+    32
+    34
+    36
+    38
+    40
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-is-computed-per-group {
+    SELECT b, (SELECT (SELECT sum(t.a))) FROM t GROUP BY b;
+}
+expect {
+    1|3
+    2|7
+    3|5
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-next-to-the-queries-own-aggregates {
+    SELECT count(*), max(a), (SELECT (SELECT sum(t.a))) FROM t;
+}
+expect {
+    5|5|15
+}
+
+# The middle query computes sum(u.a) itself and reads sum(t.a) from the outer
+# query.
+@setup two-levels
+@cross-check-integrity
+test middle-query-with-its-own-aggregate-reads-an-outer-aggregate {
+    SELECT (SELECT sum(u.a) + (SELECT sum(t.a)) FROM u) FROM t;
+}
+expect {
+    45
+}
+
+# count(*) reads no column, so it stays in the innermost query; sum(t.a)
+# belongs to the outermost one.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-next-to-an-aggregate-of-the-subquery {
+    SELECT (SELECT (SELECT sum(t.a) + count(*))) FROM t;
+}
+expect {
+    16
+}
+
+@setup two-levels
+@cross-check-integrity
+test outer-aggregate-next-to-an-aggregate-of-the-subquery {
+    SELECT (SELECT sum(t.a) + count(*)) FROM t;
+}
+expect {
+    16
+}
+
+# The aggregate is in the WHERE clause of the middle query, not of the query
+# that computes it, so it is allowed.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-a-where-clause-of-the-middle-query {
+    SELECT (SELECT 1 FROM u WHERE (SELECT sum(t.a)) > 0) FROM t;
+}
+expect {
+    1
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-having {
+    SELECT b FROM t GROUP BY b HAVING (SELECT (SELECT sum(t.a))) > 3;
+}
+expect {
+    2
+    3
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-order-by {
+    SELECT b FROM t GROUP BY b ORDER BY (SELECT (SELECT sum(t.a))) DESC;
+}
+expect {
+    2
+    3
+    1
+}
+
+# FILTER and ORDER BY inside the call count as columns the aggregate reads.
+@setup two-levels
+@cross-check-integrity
+test aggregate-filter-reading-the-middle-query {
+    SELECT (SELECT (SELECT sum(t.a) FILTER (WHERE u.a > 10)) FROM u) FROM t;
+}
+expect {
+    1
+    2
+    3
+    4
+    5
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-filter-reading-the-outer-query {
+    SELECT (SELECT (SELECT sum(t.a) FILTER (WHERE t.b > 1))) FROM t;
+}
+expect {
+    12
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-order-by-reading-the-middle-query {
+    SELECT (SELECT (SELECT group_concat(t.a ORDER BY u.a DESC)) FROM u) FROM t;
+}
+expect {
+    1,1
+    2,2
+    3,3
+    4,4
+    5,5
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-order-by-reading-the-outer-query {
+    SELECT (SELECT (SELECT group_concat(t.a, '-' ORDER BY t.a DESC))) FROM t;
+}
+expect {
+    5-4-3-2-1
+}
+
+@setup two-levels
+@cross-check-integrity
+test distinct-aggregate-two-levels-below-its-query {
+    SELECT (SELECT (SELECT sum(DISTINCT t.b) FROM v) FROM u) FROM t;
+}
+expect {
+    6
+}
+
+# The aggregate can also be inside a FROM-clause subquery, a CTE, an arm of a
+# compound SELECT or a VALUES clause of the middle query.
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-a-from-clause-subquery {
+    SELECT (SELECT x FROM (SELECT (SELECT sum(t.a)) AS x)) FROM t;
+}
+expect {
+    15
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-a-cte {
+    SELECT (WITH c AS (SELECT (SELECT sum(t.a)) AS x) SELECT x FROM c) FROM t;
+}
+expect {
+    15
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-a-compound-select {
+    SELECT (SELECT (SELECT sum(t.a)) UNION ALL SELECT 0) FROM t;
+}
+expect {
+    15
+}
+
+@setup two-levels
+@cross-check-integrity
+test aggregate-two-levels-below-in-values {
+    SELECT (VALUES((SELECT sum(t.a)))) FROM t;
+}
+expect {
+    15
+}
+
+# A row of VALUES is bound like the result columns of a SELECT.
+@setup two-levels
+test outer-aggregate-in-values {
+    SELECT (VALUES(sum(t.a))) FROM t;
+}
+expect {
+    15
+}
+
+@setup two-levels
+test outer-aggregate-in-a-later-row-of-values-is-computed-per-group {
+    SELECT b, 4 IN (VALUES(0), (sum(t.a) + 1)) FROM t GROUP BY b ORDER BY b;
+}
+expect {
+    1|1
+    2|0
+    3|0
+}
+
+@setup two-levels
+test outer-aggregate-in-values-in-a-where-clause-is-an-error {
+    SELECT a FROM t WHERE a IN (VALUES(sum(t.a)));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# The middle query's aggregate reads u, and its argument reads the outer
+# aggregate, which the outer query has computed before the middle query runs.
+@setup two-levels
+@cross-check-integrity
+test outer-aggregate-in-the-argument-of-a-middle-query-aggregate {
+    SELECT (SELECT max(u.a + (SELECT sum(t.a))) FROM u) FROM t;
+}
+expect {
+    35
+}
+
+@setup two-levels
+test aggregate-two-levels-below-in-a-where-clause-is-an-error {
+    SELECT a FROM t WHERE (SELECT (SELECT sum(t.a))) > 0;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup two-levels
+test aggregate-two-levels-below-in-an-on-clause-is-an-error {
+    SELECT * FROM t JOIN u ON (SELECT (SELECT sum(t.a))) > 0;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup two-levels
+test aggregate-two-levels-below-in-an-aggregate-argument-is-an-error {
+    SELECT sum((SELECT (SELECT sum(t.a)))) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup two-levels
+test aggregate-of-an-aggregate-two-levels-below-is-an-error {
+    SELECT (SELECT (SELECT sum(sum(t.a)))) FROM t;
+}
+expect error {
+    misuse of aggregate function sum()
+}
+
+# Each aggregate has one owner: the nearest query whose columns its
+# arguments read, also inside subqueries of the arguments (SQLite
+# sqlite3ReferencesSrcList). Each result was checked with sqlite3.
+setup one-row-in-u {
+    CREATE TABLE t(a, b);
+    INSERT INTO t VALUES (1, 10), (2, 20);
+    CREATE TABLE u(x);
+    INSERT INTO u VALUES (5);
+}
+
+@setup one-row-in-u
+test having-subquery-where-reads-an-outer-aggregate {
+    SELECT sum(a) FROM t HAVING (SELECT count(*) FROM u WHERE x > max(t.a)) > 0;
+}
+expect {
+    3
+}
+
+@setup one-row-in-u
+test having-subquery-where-reading-an-outer-aggregate-for-a-result-column-is-an-error {
+    SELECT sum(a) FROM t HAVING (SELECT x FROM u WHERE x > max(t.a)) > 0;
+}
+expect error {
+    misuse of aggregate function max\(\)
+}
+
+@setup one-row-in-u
+test subquery-where-of-an-aggregate-subquery-reads-an-outer-aggregate {
+    SELECT (SELECT count(*) FROM u WHERE x > sum(t.a)) FROM t;
+}
+expect {
+    1
+}
+
+@setup one-row-in-u
+test subquery-where-of-a-subquery-without-aggregates-reading-an-outer-aggregate-is-an-error {
+    SELECT (SELECT x FROM u WHERE x > sum(t.a)) FROM t;
+}
+expect error {
+    misuse of aggregate function sum\(\)
+}
+
+@setup one-row-in-u
+test subquery-in-the-arguments-of-an-outer-aggregate-moves-with-it {
+    SELECT (SELECT group_concat(t.a,(SELECT ','))) FROM t;
+}
+expect {
+    1,2
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-the-arguments-of-an-outer-aggregate-is-an-error {
+    SELECT (SELECT max((SELECT sum(t.a)))) FROM t;
+}
+expect error {
+    misuse of aggregate: sum\(\)
+}
+
+@setup one-row-in-u
+test column-read-by-a-subquery-in-the-arguments-decides-the-owner {
+    SELECT (SELECT sum((SELECT t.a))) FROM t;
+}
+expect {
+    3
+}
+
+@setup one-row-in-u
+test correlated-subquery-in-the-arguments-of-an-outer-aggregate {
+    SELECT (SELECT sum(t.a + (SELECT count(*) FROM u WHERE x>t.b))) FROM t;
+}
+expect {
+    3
+}
+
+@setup one-row-in-u
+test correlated-subquery-is-the-argument-of-an-outer-aggregate {
+    SELECT (SELECT max((SELECT count(*) FROM u WHERE x>t.a))) FROM t;
+}
+expect {
+    1
+}
+
+@setup one-row-in-u
+test aggregate-subquery-in-the-arguments-of-an-outer-aggregate {
+    SELECT (SELECT sum(t.a + (SELECT sum(x) FROM u))) FROM t;
+}
+expect {
+    13
+}
+
+@setup one-row-in-u
+test aggregate-in-where-of-an-aggregate-query-is-an-error {
+    SELECT sum(a) FROM t WHERE max(a)>1;
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+@setup one-row-in-u
+test aggregate-in-where-of-a-query-without-aggregates-is-an-error {
+    SELECT a FROM t WHERE max(a)>1;
+}
+expect error {
+    misuse of aggregate function max\(\)
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-a-scalar-where-subquery-is-an-error {
+    SELECT a FROM t WHERE (SELECT max(t.a))>1;
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-a-where-subquery-with-a-from-clause-is-an-error {
+    SELECT a FROM t WHERE (SELECT sum(t.a) FROM u)>2;
+}
+expect error {
+    misuse of aggregate: sum\(\)
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-a-join-on-subquery-is-an-error {
+    SELECT a FROM t JOIN u ON (SELECT max(t.a))>1;
+}
+expect error {
+    misuse of aggregate: max\(\)
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-a-having-subquery-of-a-grouped-query {
+    SELECT sum(a) FROM t GROUP BY b HAVING (SELECT max(t.a))>1;
+}
+expect {
+    2
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-a-result-subquery-of-a-grouped-query {
+    SELECT b, (SELECT sum(t.a)) FROM t GROUP BY b;
+}
+expect {
+    10|1
+    20|2
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-having-of-a-subquery {
+    SELECT (SELECT x FROM u GROUP BY x HAVING sum(t.a)>2) FROM t;
+}
+expect {
+    5
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-a-subquery-with-group-by-a-column-number {
+    SELECT (SELECT sum(t.a) GROUP BY 1) FROM t;
+}
+expect {
+    3
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-a-subquery-with-order-by-a-column-number {
+    SELECT (SELECT sum(t.a) FROM u ORDER BY 1) FROM t;
+}
+expect {
+    3
+}
+
+@setup one-row-in-u
+test outer-aggregate-in-a-subquery-with-order-by-its-alias {
+    SELECT (SELECT sum(t.a) AS s FROM u ORDER BY s) FROM t;
+}
+expect {
+    3
+}
+
+@setup one-row-in-u
+test subquery-in-the-filter-of-an-outer-aggregate {
+    SELECT (SELECT sum(t.a) FILTER (WHERE (SELECT 1))) FROM t;
+}
+expect {
+    3
+}
+
+@setup one-row-in-u
+test correlated-subquery-in-the-order-by-of-an-outer-aggregate {
+    SELECT (SELECT group_concat(t.a ORDER BY (SELECT t.b))) FROM t;
+}
+expect {
+    1,2
+}
+
+# EXISTS never evaluates its result columns (SQLite's selectInnerLoop with
+# SRT_Exists), so an aggregate there is computed by its query but not read
+# inside the arguments of an aggregate of the same query.
+@setup one-row-in-u
+test exists-columns-aggregate-in-the-argument-of-an-aggregate {
+    SELECT count(EXISTS(SELECT sum(t.a))) FROM t;
+}
+expect {
+    2
+}
+
+@setup one-row-in-u
+test exists-columns-aggregate-in-a-subquery-in-the-argument-of-an-aggregate {
+    SELECT count((SELECT 1 FROM u WHERE EXISTS(SELECT sum(t.a)))) FROM t;
+}
+expect {
+    2
+}
+
+@setup one-row-in-u
+test exists-columns-aggregate-makes-its-query-an-aggregate-query {
+    SELECT (SELECT EXISTS(SELECT sum(t.a)) FROM u) FROM t;
+}
+expect {
+    1
+}
+
+# EXISTS evaluates its HAVING, so the aggregate there is read.
+@setup one-row-in-u
+test exists-having-aggregate-in-the-argument-of-an-aggregate-is-an-error {
+    SELECT count((SELECT 1 FROM u WHERE EXISTS(SELECT 1 FROM u GROUP BY x HAVING sum(t.a) > 0))) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# A subquery's ORDER BY cannot name a column of an enclosing query.
+@setup one-row-in-u
+test exists-order-by-aggregate-of-an-outer-column-is-an-error {
+    SELECT count(EXISTS(SELECT 1 FROM u ORDER BY sum(t.a))) FROM t;
+}
+expect error {
+    no such column: t.a
+}
+
+# Only an aggregate query computes the aggregates of its ORDER BY.
+@setup one-row-in-u
+test order-by-subquery-aggregate-of-a-non-aggregate-query-is-an-error {
+    SELECT a FROM t ORDER BY (SELECT sum(t.a));
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# EXISTS never evaluates its ORDER BY, so an aggregate there in a query that
+# is not an aggregate query is not an error.
+@setup one-row-in-u
+test exists-order-by-aggregate-of-a-non-aggregate-query {
+    SELECT EXISTS (SELECT a FROM t ORDER BY count(a));
+}
+expect {
+    1
+}
+
+# A query without FROM makes one row, so its ORDER BY is never evaluated.
+test order-by-aggregate-of-a-query-without-from-and-without-rows {
+    SELECT 1 WHERE 0 ORDER BY sum(1);
+}
+expect {
+}
+
+# EXISTS never evaluates the subqueries of its result columns.
+@setup one-row-in-u
+test exists-columns-subquery-aggregate-in-the-argument-of-an-aggregate {
+    SELECT count(EXISTS(SELECT (SELECT sum(t.a)) FROM u)) FROM t;
+}
+expect {
+    2
+}
+
+# SQLite codes each arm of a UNION ALL as an EXISTS query (multiSelect).
+@setup one-row-in-u
+test exists-union-all-arm-aggregate-in-the-argument-of-an-aggregate {
+    SELECT count(EXISTS(SELECT sum(t.a) UNION ALL SELECT 2)) FROM t;
+}
+expect {
+    2
+}
+
+# UNION needs the values of its arms, so the aggregate there is read. Without
+# the LIMIT, SQLite versions after 3.50 code a UNION in EXISTS as UNION ALL.
+@setup one-row-in-u
+test exists-union-arm-aggregate-in-the-argument-of-an-aggregate-is-an-error {
+    SELECT count(EXISTS(SELECT sum(t.a) UNION SELECT 2 LIMIT 5)) FROM t;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+# SQLite reports an aggregate in WHERE only when it codes the aggregate.
+@setup one-row-in-u
+test where-exists-columns-aggregate-of-the-enclosing-query {
+    SELECT sum(t.a) FROM t WHERE EXISTS(SELECT sum(t.a));
+}
+expect {
+    3
+}
+
+# A LIMIT cannot name the tables of the queries around it. SQLite reports
+# the error in the arguments of an aggregate last.
+@setup one-row-in-u
+test exists-limit-aggregate-of-an-outer-column-is-an-error {
+    SELECT count(EXISTS(SELECT 1 FROM u LIMIT sum(t.a))) FROM t;
+}
+expect error {
+    no such column: t.a
+}
+
+# The query that reads a moved aggregate still reads the outer tables of the
+# subqueries in its arguments, so it runs again for each row of t.
+@setup one-row-in-u
+test subquery-in-the-argument-of-an-aggregate-of-the-enclosing-query {
+    SELECT (SELECT (SELECT sum((SELECT t.a + u.x))) FROM u) FROM t;
+}
+expect {
+    6
+    7
+}
+
+# The tables of the query that the aggregate leaves are not read.
+@setup one-row-in-u
+test subquery-in-the-argument-of-an-aggregate-that-leaves-a-query-with-a-table {
+    SELECT (SELECT (SELECT sum((SELECT t.a WHERE u.x > 0)) FROM u AS w) FROM u) FROM t;
+}
+expect {
+    1
+    2
+}
+
+# An alias copies its value. When the value is a subquery that reads an
+# aggregate of the query, the copy reads it in the clause that names the alias,
+# as if the subquery were written there.
+setup alias-of-outer-aggregate {
+    CREATE TABLE t(a, g);
+    INSERT INTO t VALUES (1, 1), (2, 1), (3, 2);
+    CREATE TABLE u(x, c);
+    INSERT INTO u VALUES (10, 1), (20, 2);
+}
+
+@setup alias-of-outer-aggregate
+test alias-of-outer-aggregate-subquery-in-where-is-an-error {
+    SELECT a, (SELECT sum(t.a)) AS c FROM t WHERE c > 0;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup alias-of-outer-aggregate
+test alias-of-outer-aggregate-subquery-with-from-in-where-is-an-error {
+    SELECT (SELECT count(t.a) FROM u) AS c FROM t WHERE c = 3;
+}
+expect error {
+    misuse of aggregate: count()
+}
+
+@setup alias-of-outer-aggregate
+test alias-of-outer-aggregate-subquery-in-on-is-an-error {
+    SELECT a, (SELECT sum(t.a)) AS d FROM t JOIN u ON d > 0;
+}
+expect error {
+    misuse of aggregate: sum()
+}
+
+@setup alias-of-outer-aggregate
+test alias-of-outer-aggregate-subquery-in-group-by-is-an-error {
+    SELECT g, (SELECT sum(t.a)) AS c FROM t GROUP BY g, c;
+}
+expect error {
+    aggregate functions are not allowed in the GROUP BY clause
+}
+
+@setup alias-of-outer-aggregate
+test alias-of-outer-aggregate-subquery-with-from-in-group-by-is-an-error {
+    SELECT (SELECT sum(t.a) FROM u) x FROM t GROUP BY x;
+}
+expect error {
+    aggregate functions are not allowed in the GROUP BY clause
+}
+
+@setup alias-of-outer-aggregate
+test column-number-of-outer-aggregate-subquery-in-group-by-is-an-error {
+    SELECT (SELECT sum(t.a) FROM u), count(*) FROM t GROUP BY 1;
+}
+expect error {
+    aggregate functions are not allowed in the GROUP BY clause
+}
+
+# max(a IN (SELECT ...)) reads the outer column a, so it is an aggregate of
+# the outer query, also when the argument has an IN subquery. In ORDER BY or
+# WHERE of a query that is not an aggregate query, it is a misuse. In the
+# result columns, it makes the outer query an aggregate query.
+@cross-check-integrity
+test aggregate-of-outer-column-with-in-subquery-in-order-by-misuse {
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(b);
+    SELECT a FROM t1 ORDER BY (SELECT max(a IN (SELECT a FROM t1)) FROM t2);
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+@cross-check-integrity
+test aggregate-of-outer-column-with-not-in-subquery-in-order-by-misuse {
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(b);
+    SELECT a FROM t1 ORDER BY (SELECT count(a NOT IN (SELECT b FROM t2 WHERE b = a)) FROM t2);
+}
+expect error {
+    misuse of aggregate: count()
+}
+
+@cross-check-integrity
+test aggregate-of-outer-column-with-in-subquery-in-where-misuse {
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(b);
+    SELECT a FROM t1 WHERE (SELECT max(a IN (SELECT a FROM t1)) FROM t2);
+}
+expect error {
+    misuse of aggregate: max()
+}
+
+@cross-check-integrity
+test aggregate-of-outer-column-with-in-subquery-in-result-column {
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(b);
+    INSERT INTO t1 VALUES (1), (2);
+    INSERT INTO t2 VALUES (1);
+    SELECT (SELECT max(a IN (SELECT a FROM t1)) FROM t2) FROM t1;
+}
+expect {
+    1
+}
+
+@cross-check-integrity
+test aggregate-of-outer-column-with-in-subquery-in-having {
+    CREATE TABLE t1(a);
+    CREATE TABLE t2(b);
+    INSERT INTO t1 VALUES (1), (2);
+    INSERT INTO t2 VALUES (1);
+    SELECT a FROM t1 GROUP BY a HAVING (SELECT max(a IN (SELECT b FROM t2)) FROM t2) ORDER BY a;
+}
+expect {
+    1
 }

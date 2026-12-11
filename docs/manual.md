@@ -117,6 +117,7 @@ MVCC is a supported journal mode. It has the following limitations:
 * Indexes on `WITHOUT ROWID` tables are not supported.
 * Incremental blob I/O (`blob_open`, `sqlite3_blob_open`) is not supported.
 * If a database is written to using MVCC and then opened again without MVCC, the changes are not visible unless first checkpointed
+* With `PRAGMA foreign_keys = ON`, foreign key checks read only the snapshot of their transaction and do not conflict with other writes. So when `BEGIN CONCURRENT` is used, a transaction that deletes a parent row and another transaction that adds a child row of it can both commit. The child row then has no parent. `PRAGMA foreign_key_check` finds such rows. To prevent this, write the parent row in each transaction that writes a child row, for example with `UPDATE parent SET id = id WHERE id = ?`. See [BEGIN CONCURRENT](sql-reference/statements/transactions.mdx#begin-concurrent).
 
 ## The SQL shell
 
@@ -652,7 +653,7 @@ This URI can expose the key through process arguments, shell history, and comman
 
 Encryption cannot be enabled or changed after open. Assignments to `PRAGMA cipher` and `PRAGMA hexkey` are rejected during preparation. The encrypted page size is selected in core `OpenOptions::page_size` (4096 by default for new databases); page size and reserved bytes cannot change after open. Every open, connection, and attachment must authenticate its own credentials, including cached opens and empty databases before their first write. Existing encrypted files remain readable with their original cipher and key.
 
-Use an attachment's own `cipher` and `hexkey` URI parameters. `ATTACH ... KEY` rejects non-NULL values before opening a target; use URI credentials instead. `KEY NULL` is accepted. Serialize concurrent opens of a fresh target until ATTACH completes. In-place VACUUM supports an encrypted main database, but rejects encrypted attached databases. VACUUM INTO produces plaintext. External restore hooks reject built-in encrypted databases. Sync encryption is not supported.
+Use an attachment's own `cipher` and `hexkey` URI parameters. `ATTACH ... KEY` rejects non-NULL values before opening a target; use URI credentials instead. `KEY NULL` is accepted. Serialize concurrent opens of a fresh target until ATTACH completes. In-place VACUUM supports an encrypted main database, but rejects encrypted attached databases. VACUUM INTO produces plaintext unless its destination URI supplies `cipher` and `hexkey`. The encryption feature must be enabled to create an encrypted destination. Without it, only an attached database that was opened with its own `cipher` and `hexkey` can be copied to an encrypted destination. External restore hooks reject built-in encrypted databases. Sync encryption is not supported.
 
 Database storage, WAL, and encrypted MVCC logical logs are protected. Raw opens, custom storage, and separate processes must serialize first initialization of a zero-byte encrypted database.
 

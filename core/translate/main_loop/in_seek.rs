@@ -1,4 +1,5 @@
 use super::*;
+use crate::schema::ident::Ident;
 use crate::translate::plan::InSeekPrefix;
 
 /// Emit the start of the two-level loop for an `IN` search.
@@ -11,7 +12,7 @@ use crate::translate::plan::InSeekPrefix;
 /// leading columns of `index`. Each seek key is the prefix values followed by
 /// one `IN` value. The prefix is evaluated once, before the outer loop, and a
 /// NULL prefix value ends the loop at once because `=` never matches NULL.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_start(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
@@ -236,9 +237,9 @@ pub(super) fn open_in_seek_source_cursor(
             let collation = index
                 .as_ref()
                 .and_then(|idx| idx.columns.get(prefix_len))
-                .map_or(CollationSeq::BINARY, |c| c.collation);
+                .map_or(CollationSeq::BINARY, |c| c.collation.clone());
             let ephemeral_index = Arc::new(Index {
-                name: String::new(),
+                name: Ident::internal(String::new()),
                 table_name: String::new(),
                 root_page: 0,
                 columns: crate::alloc::try_vec![IndexColumn {
@@ -255,9 +256,11 @@ pub(super) fn open_in_seek_source_cursor(
                 ephemeral: true,
                 has_rowid: false,
                 where_clause: None,
+                prefilter: None,
                 index_method: None,
                 on_conflict: None,
                 constraint_name: None,
+                bound: None,
             });
             let eph_cursor = program.alloc_cursor_id(CursorType::BTreeIndex(ephemeral_index));
             program.emit_insn(Insn::OpenEphemeral {

@@ -805,6 +805,90 @@ test insert-or-rollback-fk-still-fails {
 expect error {
 }
 
+# FAIL keeps the rows written before the error, but not when the statement
+# leaves a foreign key violation. Then the statement fails with the foreign
+# key error, as with ABORT. In each INSERT, the first row breaks the foreign
+# key and the second row fails with FAIL.
+
+@cross-check-integrity
+test raise-fail-with-fk-violation-fails-with-fk-error {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id));
+    CREATE TRIGGER stop BEFORE INSERT ON child WHEN new.id = 2 BEGIN
+        SELECT RAISE(FAIL, 'stop');
+    END;
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1, 999), (2, 1);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test on-conflict-fail-with-fk-violation-fails-with-fk-error {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), n NOT NULL ON CONFLICT FAIL);
+    INSERT INTO parent VALUES (1);
+    INSERT INTO child VALUES (1, 999, 1), (2, 1, NULL);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+@cross-check-integrity
+test unique-on-conflict-fail-with-fk-violation-fails-with-fk-error {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(parent_id REFERENCES parent, u UNIQUE ON CONFLICT FAIL);
+    INSERT INTO child VALUES (99, 1), (0, 1);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# In an explicit transaction, an immediate violation also replaces the FAIL error.
+@cross-check-integrity
+test insert-or-fail-with-fk-violation-in-transaction-fails-with-fk-error {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id), u UNIQUE);
+    INSERT INTO parent VALUES (1);
+    BEGIN;
+    INSERT OR FAIL INTO child VALUES (1, 999, 1), (2, 1, 1);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# An autocommit statement also commits, so a deferred violation replaces the FAIL error.
+@cross-check-integrity
+test insert-or-fail-with-deferred-fk-violation-fails-with-fk-error {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED, u UNIQUE);
+    INSERT INTO parent VALUES (1);
+    INSERT OR FAIL INTO child VALUES (1, 999, 1), (2, 1, 1);
+}
+expect error {
+    FOREIGN KEY constraint failed
+}
+
+# In an explicit transaction, COMMIT checks a deferred violation, so FAIL keeps the rows.
+@cross-check-integrity
+test insert-or-fail-with-deferred-fk-violation-in-transaction-fails-with-fail-error {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TABLE child(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED, u UNIQUE);
+    INSERT INTO parent VALUES (1);
+    BEGIN;
+    INSERT OR FAIL INTO child VALUES (1, 999, 1), (2, 1, 1);
+}
+expect error {
+    UNIQUE constraint failed: child.u
+}
+
 # =============================================================================
 # Edge cases and complex scenarios
 # =============================================================================

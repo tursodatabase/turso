@@ -52,6 +52,7 @@ turso_parser = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 tracing = { workspace = true }
 turso-dbhash.workspace = true
+turso_macros.workspace = true
 
 [dev-dependencies]
 branches = { version = "0.4.3", default-features = false }
@@ -59,7 +60,6 @@ similar-asserts.workspace = true
 asserting.workspace = true
 serial_test = { version = "3", features = ["file_locks"] }
 test-log = { version = "0.2.17", features = ["trace"] }
-turso_macros.workspace = true
 crossbeam-epoch = "0.9.18"
 rustc-hash = "2.0"
 sorted-vec = "0.8.6"

@@ -90,14 +90,16 @@ fn policy(tc: TestCase, table: Table) -> Policy {
 fn predicate(tc: TestCase, table: Table) -> Predicate {
     let column = tc.draw(gs::sampled_from(&table.columns));
     match column.data_type {
-        DataType::Integer | DataType::BigInt => Predicate::Compare {
-            column: column.name,
-            comparison: tc.draw(gs::sampled_from(&[
-                Comparison::GreaterOrEqual,
-                Comparison::NotEqual,
-            ])),
-            value: tc.draw(gs::integers::<i32>()),
-        },
+        DataType::Integer | DataType::BigInt | DataType::Serial | DataType::BigSerial => {
+            Predicate::Compare {
+                column: column.name,
+                comparison: tc.draw(gs::sampled_from(&[
+                    Comparison::GreaterOrEqual,
+                    Comparison::NotEqual,
+                ])),
+                value: tc.draw(gs::integers::<i32>()),
+            }
+        }
         DataType::Text | DataType::Boolean => Predicate::IsNull {
             column: column.name,
             negated: tc.draw(gs::booleans()),

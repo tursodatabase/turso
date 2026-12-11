@@ -1,0 +1,897 @@
+# Input and output of date, timestamp and timestamptz. The expected text of each
+# case is what PostgreSQL 18 answers; a bad text is checked by its SQLSTATE.
+
+@database :memory:
+
+test date-input-1-2024-01-05 {
+    SELECT '2024-01-05'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-2-2024-1-5 {
+    SELECT '2024-1-5'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-3-20240105 {
+    SELECT '20240105'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-4-240105 {
+    SELECT '240105'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-5-2024-060 {
+    SELECT '2024.060'::date::text;
+}
+expect {
+    2024-02-29
+}
+
+test date-input-6-2024-366 {
+    SELECT '2024.366'::date::text;
+}
+expect {
+    2024-12-31
+}
+
+test date-input-7-j2451545 {
+    SELECT 'j2451545'::date::text;
+}
+expect {
+    2000-01-01
+}
+
+test date-input-8-jan-5-2024 {
+    SELECT 'jan 5 2024'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-9-5-jan-2024 {
+    SELECT '5 jan 2024'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-10-january-5-2024 {
+    SELECT 'january 5, 2024'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-11-1-2-03 {
+    SELECT '1/2/03'::date::text;
+}
+expect {
+    2003-01-02
+}
+
+test date-input-12-jan-05-99 {
+    SELECT 'jan-05-99'::date::text;
+}
+expect {
+    1999-01-05
+}
+
+test date-input-13-2024-jan-05 {
+    SELECT '2024-jan-05'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-14-0044-03-15-bc {
+    SELECT '0044-03-15 BC'::date::text;
+}
+expect {
+    0044-03-15 BC
+}
+
+test date-input-15-0001-01-01-bc {
+    SELECT '0001-01-01 BC'::date::text;
+}
+expect {
+    0001-01-01 BC
+}
+
+test date-input-16-4713-11-24-bc {
+    SELECT '4713-11-24 BC'::date::text;
+}
+expect {
+    4713-11-24 BC
+}
+
+test date-input-17-5874897-12-31 {
+    SELECT '5874897-12-31'::date::text;
+}
+expect {
+    5874897-12-31
+}
+
+test date-input-18-epoch {
+    SELECT 'epoch'::date::text;
+}
+expect {
+    1970-01-01
+}
+
+test date-input-19-infinity {
+    SELECT 'infinity'::date::text;
+}
+expect {
+    infinity
+}
+
+test date-input-20-infinity {
+    SELECT '-infinity'::date::text;
+}
+expect {
+    -infinity
+}
+
+test date-input-21-2024-01-05-10-00-00 {
+    SELECT '2024-01-05 10:00:00'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-22-2024-01-05-23-59-60 {
+    SELECT '2024-01-05 23:59:60'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-23-2024-01-05 {
+    SELECT '  2024-01-05  '::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-24-2024-02-29 {
+    SELECT '2024-02-29'::date::text;
+}
+expect {
+    2024-02-29
+}
+
+test date-input-25-mon-jan-5-2024 {
+    SELECT 'mon jan 5 2024'::date::text;
+}
+expect {
+    2024-01-05
+}
+
+test date-input-26-2023-02-29 {
+    SELECT '2023-02-29'::date::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-input-27-2024-13-01 {
+    SELECT '2024-13-01'::date::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-input-28-2024-02-30 {
+    SELECT '2024-02-30'::date::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-input-29-99-01-05 {
+    SELECT '99-01-05'::date::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-input-30-5874898-01-01 {
+    SELECT '5874898-01-01'::date::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-input-31-4714-11-23-bc {
+    SELECT '4714-11-23 BC'::date::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-input-32-garbage {
+    SELECT 'garbage'::date::text;
+}
+@sqlstate 22007
+expect error {}
+
+test date-input-33-empty {
+    SELECT ''::date::text;
+}
+@sqlstate 22007
+expect error {}
+
+test date-input-34-2024-01-05-25-00 {
+    SELECT '2024-01-05 25:00'::date::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-input-35-2024-01-05-garbage {
+    SELECT '2024-01-05 garbage'::date::text;
+}
+@sqlstate 22007
+expect error {}
+
+test date-input-36-0000-01-01 {
+    SELECT '0000-01-01'::date::text;
+}
+@sqlstate 22008
+expect error {}
+
+test date-input-37-2024-367 {
+    SELECT '2024.367'::date::text;
+}
+@sqlstate 22007
+expect error {}
+
+test date-input-38-2024-01 {
+    SELECT '2024-01'::date::text;
+}
+@sqlstate 22007
+expect error {}
+
+test timestamp-input-39-2024-01-05-10-00-00 {
+    SELECT '2024-01-05 10:00:00'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00
+}
+
+test timestamp-input-40-2024-01-05-10-00-00-5 {
+    SELECT '2024-01-05 10:00:00.5'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00.5
+}
+
+test timestamp-input-41-2024-01-05-10-00-00-123456789 {
+    SELECT '2024-01-05 10:00:00.123456789'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00.123457
+}
+
+test timestamp-input-42-2024-01-05t10-00 {
+    SELECT '2024-01-05T10:00'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00
+}
+
+test timestamp-input-43-2024-01-05-10-00-05-30 {
+    SELECT '2024-01-05 10:00 +05:30'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00
+}
+
+test timestamp-input-44-2024-01-05-10-00-pm {
+    SELECT '2024-01-05 10:00 pm'::timestamp::text;
+}
+expect {
+    2024-01-05 22:00:00
+}
+
+test timestamp-input-45-2024-01-05-12-00-am {
+    SELECT '2024-01-05 12:00 am'::timestamp::text;
+}
+expect {
+    2024-01-05 00:00:00
+}
+
+test timestamp-input-46-20240105t040506 {
+    SELECT '20240105T040506'::timestamp::text;
+}
+expect {
+    2024-01-05 04:05:06
+}
+
+test timestamp-input-47-20240105-040506-789 {
+    SELECT '20240105 040506.789'::timestamp::text;
+}
+expect {
+    2024-01-05 04:05:06.789
+}
+
+test timestamp-input-48-240105-1-2-3 {
+    SELECT '240105 1:2:3'::timestamp::text;
+}
+expect {
+    2024-01-05 01:02:03
+}
+
+test timestamp-input-49-jan-5-2024-10-00 {
+    SELECT 'jan 5 2024 10:00'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00
+}
+
+test timestamp-input-50-2024-01-05-24-00 {
+    SELECT '2024-01-05 24:00'::timestamp::text;
+}
+expect {
+    2024-01-06 00:00:00
+}
+
+test timestamp-input-51-2024-01-05-11-59-60 {
+    SELECT '2024-01-05 11:59:60'::timestamp::text;
+}
+expect {
+    2024-01-05 12:00:00
+}
+
+test timestamp-input-52-0044-03-15-12-00-00-bc {
+    SELECT '0044-03-15 12:00:00 BC'::timestamp::text;
+}
+expect {
+    0044-03-15 12:00:00 BC
+}
+
+test timestamp-input-53-294276-12-31-23-59-59-999999 {
+    SELECT '294276-12-31 23:59:59.999999'::timestamp::text;
+}
+expect {
+    294276-12-31 23:59:59.999999
+}
+
+test timestamp-input-54-infinity {
+    SELECT 'infinity'::timestamp::text;
+}
+expect {
+    infinity
+}
+
+test timestamp-input-55-infinity {
+    SELECT '-infinity'::timestamp::text;
+}
+expect {
+    -infinity
+}
+
+test timestamp-input-56-epoch {
+    SELECT 'epoch'::timestamp::text;
+}
+expect {
+    1970-01-01 00:00:00
+}
+
+test timestamp-input-57-allballs {
+    SELECT 'allballs'::timestamp::text;
+}
+@sqlstate 22007
+expect error {}
+
+test timestamp-input-58-2024-01-05-10-00-z10-00 {
+    SELECT '2024-01-05 10:00 z10:00'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00
+}
+
+test timestamp-input-59-2024-01-05-10-00-utc-3 {
+    SELECT '2024-01-05 10:00 utc+3'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00
+}
+
+test timestamp-input-60-2024-01-05-10-00-pst {
+    SELECT '2024-01-05 10:00 pst'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00
+}
+
+test timestamp-input-61-2024-01-05-10-00-est {
+    SELECT '2024-01-05 10:00 est'::timestamp::text;
+}
+expect {
+    2024-01-05 10:00:00
+}
+
+test timestamp-input-62-294277-01-01 {
+    SELECT '294277-01-01'::timestamp::text;
+}
+@sqlstate 22008
+expect error {}
+
+test timestamp-input-63-2024-01-05-24-00-01 {
+    SELECT '2024-01-05 24:00:01'::timestamp::text;
+}
+@sqlstate 22008
+expect error {}
+
+test timestamp-input-64-2024-01-05-10-00-16 {
+    SELECT '2024-01-05 10:00 +16'::timestamp::text;
+}
+@sqlstate 22009
+expect error {}
+
+test timestamp-input-65-2024-01-05-10-00-amutc {
+    SELECT '2024-01-05 10:00 amutc+'::timestamp::text;
+}
+@sqlstate 22023
+expect error {}
+
+test timestamp-input-66-2024-01-05-10-61 {
+    SELECT '2024-01-05 10:61'::timestamp::text;
+}
+@sqlstate 22008
+expect error {}
+
+test timestamp-input-67-2024-01-05-10 {
+    SELECT '2024-01-05 10'::timestamp::text;
+}
+@sqlstate 22007
+expect error {}
+
+test timestamp-input-68-x {
+    SELECT 'x'::timestamp::text;
+}
+@sqlstate 22007
+expect error {}
+
+test timestamptz-input-69-2024-01-05-10-00-00 {
+    SELECT '2024-01-05 10:00:00'::timestamptz::text;
+}
+expect {
+    2024-01-05 10:00:00+00
+}
+
+test timestamptz-input-70-2024-01-05-10-00-00-02 {
+    SELECT '2024-01-05 10:00:00+02'::timestamptz::text;
+}
+expect {
+    2024-01-05 08:00:00+00
+}
+
+test timestamptz-input-71-2024-01-05-10-00-00-05-30 {
+    SELECT '2024-01-05 10:00:00-05:30'::timestamptz::text;
+}
+expect {
+    2024-01-05 15:30:00+00
+}
+
+test timestamptz-input-72-2024-01-05-10-00-0530 {
+    SELECT '2024-01-05 10:00 +0530'::timestamptz::text;
+}
+expect {
+    2024-01-05 04:30:00+00
+}
+
+test timestamptz-input-73-2024-01-05-10-00-00-123456z {
+    SELECT '2024-01-05 10:00:00.123456Z'::timestamptz::text;
+}
+expect {
+    2024-01-05 10:00:00.123456+00
+}
+
+test timestamptz-input-74-2024-01-05-10-00-utc {
+    SELECT '2024-01-05 10:00 utc'::timestamptz::text;
+}
+expect {
+    2024-01-05 10:00:00+00
+}
+
+test timestamptz-input-75-2024-01-05-10-00-gmt {
+    SELECT '2024-01-05 10:00 gmt'::timestamptz::text;
+}
+expect {
+    2024-01-05 10:00:00+00
+}
+
+test timestamptz-input-76-2024-01-05-10-00-cest {
+    SELECT '2024-01-05 10:00 cest'::timestamptz::text;
+}
+expect {
+    2024-01-05 08:00:00+00
+}
+
+test timestamptz-input-77-2024-01-05-10-00-edt {
+    SELECT '2024-01-05 10:00 edt'::timestamptz::text;
+}
+expect {
+    2024-01-05 14:00:00+00
+}
+
+test timestamptz-input-78-2024-01-05-10-00-jst {
+    SELECT '2024-01-05 10:00 jst'::timestamptz::text;
+}
+expect {
+    2024-01-05 01:00:00+00
+}
+
+test timestamptz-input-79-2024-01-05-10-00-utc-3 {
+    SELECT '2024-01-05 10:00 utc+3'::timestamptz::text;
+}
+expect {
+    2024-01-05 13:00:00+00
+}
+
+test timestamptz-input-80-2024-01-05-10-00-pm-05-30 {
+    SELECT '2024-01-05 10:00 pm-05:30'::timestamptz::text;
+}
+expect {
+    2024-01-05 04:30:00+00
+}
+
+test timestamptz-input-81-0044-03-15-12-00-00-00-bc {
+    SELECT '0044-03-15 12:00:00+00 BC'::timestamptz::text;
+}
+expect {
+    0044-03-15 12:00:00+00 BC
+}
+
+test timestamptz-input-82-0001-01-01-00-00-00-01 {
+    SELECT '0001-01-01 00:00:00+01'::timestamptz::text;
+}
+expect {
+    0001-12-31 23:00:00+00 BC
+}
+
+test timestamptz-input-83-294276-12-31-23-59-59-999999-00 {
+    SELECT '294276-12-31 23:59:59.999999+00'::timestamptz::text;
+}
+expect {
+    294276-12-31 23:59:59.999999+00
+}
+
+test timestamptz-input-84-infinity {
+    SELECT 'infinity'::timestamptz::text;
+}
+expect {
+    infinity
+}
+
+test timestamptz-input-85-infinity {
+    SELECT '-infinity'::timestamptz::text;
+}
+expect {
+    -infinity
+}
+
+test timestamptz-input-86-epoch {
+    SELECT 'epoch'::timestamptz::text;
+}
+expect {
+    1970-01-01 00:00:00+00
+}
+
+test timestamptz-input-87-2024-01-05-10-00-00-25 {
+    SELECT '2024-01-05 10:00:00+25'::timestamptz::text;
+}
+@sqlstate 22009
+expect error {}
+
+test timestamptz-input-88-2024-01-05-10-00-00-15-59 {
+    SELECT '2024-01-05 10:00:00+15:59'::timestamptz::text;
+}
+expect {
+    2024-01-04 18:01:00+00
+}
+
+test timestamptz-input-89-2024-01-05-10-00-00-16 {
+    SELECT '2024-01-05 10:00:00+16'::timestamptz::text;
+}
+@sqlstate 22009
+expect error {}
+
+test timestamptz-input-90-2024-01-05-10-00-amutc {
+    SELECT '2024-01-05 10:00 amutc+'::timestamptz::text;
+}
+@sqlstate 22023
+expect error {}
+
+# The OUTPUT of the types, in every place that writes a value as text.
+
+test output-in-result-copy-json-and-text {
+    CREATE TABLE o (d date, ts timestamp, tz timestamptz);
+    INSERT INTO o VALUES ('0044-03-15 BC', '2024-01-05 10:00:00.5', '2024-01-05 10:00:00+02');
+    SELECT d::text, ts::text, tz::text, to_json(d)::text, to_json(ts)::text, to_json(tz)::text FROM o;
+}
+expect {
+    0044-03-15 BC|2024-01-05 10:00:00.5|2024-01-05 08:00:00+00|"0044-03-15 BC"|"2024-01-05T10:00:00.5"|"2024-01-05T08:00:00+00:00"
+}
+
+test output-in-concatenation {
+    SELECT 'at ' || '2024-01-05'::date, '2024-01-05 10:00'::timestamp || ' end', concat('x', '2024-01-05'::date), format('%s', '2024-01-05 10:00+01'::timestamptz);
+}
+expect {
+    at 2024-01-05|2024-01-05 10:00:00 end|x2024-01-05|2024-01-05 09:00:00+00
+}
+
+# Values sort, group and compare as the dates and times they are.
+
+setup events {
+    CREATE TABLE e (ts timestamptz);
+    INSERT INTO e VALUES ('2024-01-05 10:00+00'), ('2024-01-05 10:00+00'), ('0044-03-15 12:00+00 BC'), ('infinity'), ('-infinity'), (NULL);
+}
+
+@setup events
+test order-by-puts-bc-and-infinity-in-order {
+    SELECT ts::text AS shown FROM e WHERE ts IS NOT NULL ORDER BY ts;
+}
+expect {
+    -infinity
+    0044-03-15 12:00:00+00 BC
+    2024-01-05 10:00:00+00
+    2024-01-05 10:00:00+00
+    infinity
+}
+
+@setup events
+test group-by-and-count {
+    SELECT ts::text, count(*) FROM e WHERE ts > '2000-01-01' GROUP BY ts ORDER BY ts;
+}
+expect {
+    2024-01-05 10:00:00+00|2
+    infinity|1
+}
+
+@setup events
+test min-and-max {
+    SELECT min(ts)::text, max(ts)::text FROM e;
+}
+expect {
+    -infinity|infinity
+}
+
+# A string literal is read as the type, in any of its input forms.
+
+setup days {
+    CREATE TABLE a (id int, d date);
+    CREATE INDEX a_d ON a (d);
+    INSERT INTO a VALUES (1, '2024-01-05'), (2, '2024-01-06'), (3, '2024-02-01');
+}
+
+@setup days
+test literal-compared-with-a-date {
+    SELECT id FROM a WHERE d >= 'jan 6 2024' ORDER BY id;
+}
+expect {
+    2
+    3
+}
+
+@setup days
+test between-uses-the-type-of-the-column {
+    SELECT id FROM a WHERE d BETWEEN '20240105' AND '2024-01-06' ORDER BY id;
+}
+expect {
+    1
+    2
+}
+
+@setup days
+test in-list-of-literals {
+    SELECT id FROM a WHERE d IN ('2024-1-5', '2024-02-01') ORDER BY id;
+}
+expect {
+    1
+    3
+}
+
+@setup days
+test a-literal-that-is-not-a-date-fails {
+    SELECT id FROM a WHERE d = 'tomorrow-ish';
+}
+@sqlstate 22007
+expect error {}
+
+# A date is compared with a timestamp as the timestamp at midnight of the date.
+
+test date-with-timestamp {
+    SELECT '2024-01-05'::date = '2024-01-05 00:00:00'::timestamp, '2024-01-05'::date < '2024-01-05 00:00:01'::timestamp, '2024-01-05'::date > '2024-01-04 23:59:59'::timestamptz;
+}
+expect {
+    t|t|t
+}
+
+test date-with-an-integer-has-no-operator {
+    SELECT '2024-01-05'::date = 5;
+}
+@sqlstate 42883
+expect error {}
+
+test date-with-text-has-no-operator {
+    SELECT '2024-01-05'::date = 'x'::text;
+}
+@sqlstate 42883
+expect error {}
+
+# Date arithmetic.
+
+test date-plus-and-minus-days {
+    SELECT ('2024-02-28'::date + 2)::text, (3 + '2024-12-30'::date)::text, ('2024-03-01'::date - 1)::text, ('2024-03-01'::date - '2024-02-01'::date)::text;
+}
+expect {
+    2024-03-01|2025-01-02|2024-02-29|29
+}
+
+test date-arithmetic-keeps-infinity {
+    SELECT ('infinity'::date + 1)::text, ('-infinity'::date - 1)::text;
+}
+expect {
+    infinity|-infinity
+}
+
+test date-difference-of-infinity-fails {
+    SELECT 'infinity'::date - '2024-01-05'::date;
+}
+@sqlstate 22008
+expect error {
+    cannot subtract infinite dates
+}
+
+test date-plus-days-out-of-range-fails {
+    SELECT '5874897-12-31'::date + 1;
+}
+@sqlstate 22008
+expect error {
+    date out of range
+}
+
+test date-times-an-integer-has-no-operator {
+    SELECT '2024-01-05'::date * 2;
+}
+@sqlstate 42883
+expect error {}
+
+test date-plus-date-has-no-operator {
+    SELECT '2024-01-05'::date + '2024-01-05'::date;
+}
+@sqlstate 42883
+expect error {}
+
+# Casts between the three types and text.
+
+test casts-between-the-types {
+    SELECT '2024-01-05'::date::timestamp::text, '2024-01-05'::date::timestamptz::text, '2024-01-05 23:59:59.5'::timestamp::date::text, '2024-01-05 23:59:59.5+00'::timestamptz::date::text, '2024-01-05 10:00'::timestamp::timestamptz::text, '2024-01-05 10:00+00'::timestamptz::timestamp::text;
+}
+expect {
+    2024-01-05 00:00:00|2024-01-05 00:00:00+00|2024-01-05|2024-01-05|2024-01-05 10:00:00+00|2024-01-05 10:00:00
+}
+
+test casts-keep-infinity {
+    SELECT 'infinity'::date::timestamp::text, '-infinity'::timestamp::date::text;
+}
+expect {
+    infinity|-infinity
+}
+
+test casts-from-text-read-the-input {
+    SELECT 'Jan 5 2024'::text::date, '2024-01-05 10:00'::text::timestamp;
+}
+expect {
+    2024-01-05|2024-01-05 10:00:00
+}
+
+test no-cast-from-an-integer {
+    SELECT 5::date;
+}
+@sqlstate 42846
+expect error {}
+
+test no-cast-from-a-date-to-an-integer {
+    SELECT '2024-01-05'::date::int;
+}
+@sqlstate 42846
+expect error {}
+
+test no-cast-from-a-timestamp-to-numeric {
+    SELECT '2024-01-05 10:00'::timestamp::numeric;
+}
+@sqlstate 42846
+expect error {}
+
+test an-integer-is-not-assigned-to-a-date-column {
+    CREATE TABLE t (d date);
+    INSERT INTO t VALUES (20240105);
+}
+@sqlstate 42804
+expect error {}
+
+# Functions of the types.
+
+test date-trunc-before-year-1-and-after-9999 {
+    SELECT date_trunc('decade', '0003-05-05 BC'::timestamp)::text, date_trunc('year', '10000-06-07 08:09:10'::timestamp)::text, date_trunc('week', '2024-01-05 10:00'::timestamptz)::text;
+}
+expect {
+    0011-01-01 00:00:00 BC|10000-01-01 00:00:00|2024-01-01 00:00:00+00
+}
+
+test timestamp-plus-interval-past-9999 {
+    SELECT ('9999-12-31 23:00'::timestamp + interval '1 day 2 hours')::text, ('2024-01-31'::timestamp + interval '1 month')::text, ('2024-03-31'::timestamptz - interval '1 month')::text;
+}
+expect {
+    10000-01-02 01:00:00|2024-02-29 00:00:00|2024-02-29 00:00:00+00
+}
+
+test timestamp-plus-interval-out-of-range {
+    SELECT '294276-12-31'::timestamp + interval '2 years';
+}
+@sqlstate 22008
+expect error {
+    timestamp out of range
+}
+
+test sum-and-avg-of-dates-have-no-function {
+    SELECT sum('2024-01-05'::date);
+}
+@sqlstate 42883
+expect error {}
+
+test generated-column-of-date {
+    CREATE TABLE g (d date, next date GENERATED ALWAYS AS (d + 1) STORED);
+    INSERT INTO g (d) VALUES ('2024-02-28'), ('2024-02-29');
+    SELECT d::text, next::text FROM g ORDER BY d;
+}
+expect {
+    2024-02-28|2024-02-29
+    2024-02-29|2024-03-01
+}
+
+test check-constraint-of-a-date {
+    CREATE TABLE c (d date CHECK (d > '2020-01-01'));
+    INSERT INTO c VALUES ('2019-12-31');
+}
+@sqlstate 23514
+expect error {}
+
+test default-now-and-current-date {
+    CREATE TABLE t (id int, d date DEFAULT CURRENT_DATE, tz timestamptz DEFAULT now(), s timestamptz DEFAULT 'now');
+    INSERT INTO t (id) VALUES (1);
+    SELECT d = CURRENT_DATE, tz <= now(), s <= now() + interval '1 minute', s >= now() - interval '1 minute' FROM t;
+}
+expect {
+    t|t|t|t
+}
+
+@compat-gap "type:date[]"
+test dates-have-an-array-type {
+    CREATE TABLE t (d date[]);
+    INSERT INTO t VALUES (ARRAY['2024-01-05'::date]);
+    SELECT d::text FROM t;
+}
+expect {
+    {2024-01-05}
+}
+@sqlstate 0A000
+expect @tursopg error {}
+
+test copy-to-stdout-writes-the-output {
+    CREATE TABLE c (d date, ts timestamp, tz timestamptz);
+    INSERT INTO c VALUES ('0044-03-15 BC', '2024-01-05 10:00:00.5', '2024-01-05 10:00+02'), (NULL, 'infinity', '-infinity');
+    COPY c TO STDOUT;
+}
+expect unordered {
+    0044-03-15 BC|2024-01-05 10:00:00.5|2024-01-05 08:00:00+00
+    \N|infinity|-infinity
+}

@@ -3033,3 +3033,20 @@ async fn test_constraint_failure_with_its_own_conflict_resolution_is_constraint_
         }
     }
 }
+
+/// SQLite reports a non-integer value written to an INTEGER PRIMARY KEY as
+/// SQLITE_MISMATCH, so the caller gets
+/// `Error::Mismatch`.
+#[tokio::test]
+async fn test_datatype_mismatch_is_mismatch_error() {
+    let conn = memory_connection().await;
+    conn.execute_batch(
+        "CREATE TABLE t(id INTEGER PRIMARY KEY, v INT); INSERT INTO t VALUES (1, 1);",
+    )
+    .await
+    .unwrap();
+    match conn.execute("UPDATE t SET id = NULL", ()).await {
+        Err(Error::Mismatch(message)) => assert_eq!(message, "datatype mismatch"),
+        other => panic!("expected a datatype mismatch error, got {other:?}"),
+    }
+}

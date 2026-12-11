@@ -4,16 +4,13 @@
 use crate::connection::Connection;
 use crate::namespace::NamespaceId;
 use crate::schema::{
-    Schema, Sequence, SequencesByNamespace, StoredView, TURSO_NAMESPACES_TABLE_NAME,
-    TURSO_TYPES_TABLE_NAME,
+    Schema, Sequence, SequencesByNamespace, UnbuiltViewsAndIndexes, TURSO_TYPES_TABLE_NAME,
 };
 use crate::statement::StatementOrigin;
 use crate::sync::Arc;
 use crate::types::{IOResult, IOResultOr};
-use crate::util::UnparsedFromSqlIndex;
 use crate::vdbe::Row;
 use crate::{turso_assert, LimboError, Result, Statement};
-use rustc_hash::FxHashMap as HashMap;
 use std::collections::VecDeque;
 
 /// One part of reading a schema from the database file. A step runs
@@ -97,19 +94,11 @@ pub struct SchemaLoad {
     type_sqls: Vec<String>,
 }
 
-struct UnbuiltViewsAndIndexes {
-    from_sql_indexes: crate::alloc::Vec<UnparsedFromSqlIndex>,
-    automatic_indices: HashMap<String, crate::alloc::Vec<(String, i64)>>,
-    dbsp_state_roots: HashMap<String, i64>,
-    dbsp_state_index_roots: HashMap<String, i64>,
-    materialized_view_info: HashMap<String, StoredView>,
-}
-
 impl SchemaLoad {
     pub(crate) fn new(schema: Arc<Schema>) -> Self {
         Self {
             schema,
-            unbuilt: Some(UnbuiltViewsAndIndexes::new()),
+            unbuilt: Some(UnbuiltViewsAndIndexes::default()),
             type_sqls: Vec::new(),
         }
     }
@@ -120,20 +109,6 @@ impl SchemaLoad {
 
     pub fn schema_mut(&mut self) -> Result<&mut Schema> {
         Ok(Schema::try_make_mut(&mut self.schema)?)
-    }
-}
-
-impl UnbuiltViewsAndIndexes {
-    fn new() -> Self {
-        Self {
-            from_sql_indexes:
-                <crate::alloc::Vec<_> as crate::alloc::TursoTryWithCapacityExt>::try_with_capacity_ext(10)
-                    .expect(crate::alloc::ALLOC_ERR_MSG),
-            automatic_indices: HashMap::with_capacity_and_hasher(10, Default::default()),
-            dbsp_state_roots: HashMap::default(),
-            dbsp_state_index_roots: HashMap::default(),
-            materialized_view_info: HashMap::default(),
-        }
     }
 }
 
@@ -279,12 +254,13 @@ pub(crate) fn load_steps(conn: &Arc<Connection>, steps_for: StepsFor) -> Vec<Box
     if reads_schema_rows {
         steps.push(Box::new(SchemaRows::new(conn.clone())));
     }
-    steps.push(Box::new(NamespaceNames::new(conn.clone())));
     if reads_schema_rows {
         steps.push(Box::new(Sequences::new(conn.clone(), preserved_sequences)));
         steps.push(Box::new(CustomTypes::new(conn.clone())));
         steps.push(Box::new(ViewsAndIndexes::new(conn.clone())));
     }
+    // The views of the schema rows wait for the names of the namespaces,
+    // which a step of the catalog reads.
     steps.extend(conn.db.dialect().catalog().load_steps());
     steps
 }
@@ -324,7 +300,7 @@ impl LoadStep for SchemaRows {
         let attached_database_id = |name: &str| -> Option<usize> {
             self.conn
                 .qualifiers
-                .database_id(&crate::util::normalize_ident(name))
+                .database_id(&crate::util::normalize_ident(self.conn.ident_rules(), name))
         };
         let ty = row.get::<&str>(0)?;
         let name = row.get::<&str>(1)?;
@@ -338,67 +314,10 @@ impl LoadStep for SchemaRows {
             root_page,
             sql,
             &self.conn.syms.read(),
-            &mut unbuilt.from_sql_indexes,
-            &mut unbuilt.automatic_indices,
-            &mut unbuilt.dbsp_state_roots,
-            &mut unbuilt.dbsp_state_index_roots,
-            &mut unbuilt.materialized_view_info,
+            unbuilt,
             &attached_database_id,
             self.conn.db.dialect().as_ref(),
         )
-    }
-}
-
-/// Reads the names of the namespaces from the namespaces table.
-pub(crate) struct NamespaceNames {
-    conn: Arc<Connection>,
-    queried: bool,
-    rows: Vec<(i64, String)>,
-}
-
-impl NamespaceNames {
-    pub(crate) fn new(conn: Arc<Connection>) -> Self {
-        Self {
-            conn,
-            queried: false,
-            rows: Vec::new(),
-        }
-    }
-}
-
-impl LoadStep for NamespaceNames {
-    fn next_query(&mut self, load: &mut SchemaLoad) -> Result<Option<LoadQuery>> {
-        // The names are loaded already in a schema without namespaces, and
-        // in one that the MVCC bootstrap read while the database was opened.
-        if self.queried || load.schema().namespace_names_loaded() {
-            return Ok(None);
-        }
-        self.queried = true;
-        // Under a dialect without namespaces, a table of that name is an
-        // ordinary table.
-        if load.schema().supports_namespaces()
-            && load
-                .schema()
-                .has_table(NamespaceId::ROOT, TURSO_NAMESPACES_TABLE_NAME)
-        {
-            return Ok(Some(LoadQuery::internal_helper(format!(
-                "SELECT id, name FROM {TURSO_NAMESPACES_TABLE_NAME}"
-            ))));
-        }
-        load.schema_mut()?
-            .load_namespace_names(self.conn.db.dialect().as_ref(), &[])?;
-        Ok(None)
-    }
-
-    fn row(&mut self, _load: &mut SchemaLoad, row: &Row) -> Result<()> {
-        self.rows
-            .push((row.get::<i64>(0)?, row.get::<&str>(1)?.to_string()));
-        Ok(())
-    }
-
-    fn end_of_rows(&mut self, load: &mut SchemaLoad) -> Result<()> {
-        load.schema_mut()?
-            .load_namespace_names(self.conn.db.dialect().as_ref(), &self.rows)
     }
 }
 
@@ -485,7 +404,8 @@ impl LoadStep for Sequences {
             "the statement before must be read to its end"
         );
         while let Some((backing_table_name, mangled_name)) = backing_tables.get(self.current) {
-            let normalized = crate::util::normalize_ident(mangled_name);
+            let normalized =
+                crate::util::normalize_ident(load.schema().ident_rules(), mangled_name);
             let (namespace, sequence_name) = load.schema().demangle_name(&normalized);
             if load.schema().has_sequence(namespace, sequence_name) {
                 self.current += 1;
@@ -520,7 +440,7 @@ impl LoadStep for Sequences {
             .as_ref()
             .expect("set by the first call of next_query");
         let (backing_table_name, mangled_name) = &backing_tables[self.current];
-        let normalized = crate::util::normalize_ident(mangled_name);
+        let normalized = crate::util::normalize_ident(load.schema().ident_rules(), mangled_name);
         match std::mem::replace(&mut self.read, SequenceRead::NotStarted) {
             SequenceRead::Descriptor { row } => {
                 let (_, sequence_name) = load.schema().demangle_name(&normalized);
@@ -535,7 +455,11 @@ impl LoadStep for Sequences {
                 let watermark =
                     Connection::sequence_watermark_from_row(backing_table_name, &sequence, row)?;
                 if let Some(mv_store) = self.conn.db.get_mv_store().as_ref() {
-                    mv_store.set_sequence_watermark(&normalized, watermark);
+                    mv_store.set_sequence_watermark(
+                        self.conn.ident_rules(),
+                        &normalized,
+                        watermark,
+                    );
                 }
                 load.schema_mut()?
                     .insert_sequence_under_mangled_name(&normalized, Arc::new(sequence));
@@ -650,14 +574,10 @@ impl LoadStep for ViewsAndIndexes {
             .take()
             .expect("views and indexes are built once");
         Schema::try_make_mut(&mut load.schema)?.populate_types_views_then_indices(
-            self.conn.db.dialect().as_ref(),
+            &self.conn.db.dialect(),
             &self.conn.syms.read(),
             &load.type_sqls,
-            unbuilt.materialized_view_info,
-            unbuilt.dbsp_state_roots,
-            unbuilt.dbsp_state_index_roots,
-            unbuilt.from_sql_indexes,
-            unbuilt.automatic_indices,
+            unbuilt,
             self.conn.mv_store().is_some(),
         )?;
         Ok(None)
@@ -865,9 +785,12 @@ mod tests {
             schema.dialect_schema = Some(Arc::new("loaded before the reload"));
         })
         .unwrap();
-        let mut fresh = crate::schema::builtin::schema_builder(false)
-            .unwrap()
-            .build();
+        let mut fresh = crate::schema::builtin::schema_builder(
+            crate::schema::ident::SqliteIdentRules::get(),
+            false,
+        )
+        .unwrap()
+        .build();
         fresh.schema_version = conn.schema.read().schema_version;
         let seen = Arc::new(Mutex::new(None));
         let mut loader = SchemaLoader::new(

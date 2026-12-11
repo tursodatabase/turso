@@ -11,7 +11,7 @@ use crate::{
     schema::{BTreeTable, Column, ColumnLayout, Index, PseudoCursorType, Schema, Table, Trigger},
     translate::{
         collate::CollationSeq,
-        emitter::{MaterializedColumnRef, TransactionMode},
+        emitter::{MaterializedColumnRef, Resolver, TransactionMode},
         plan::{ColumnMask, ResultSetColumn, TableReferences},
     },
     Arc, CaptureDataChangesInfo, Connection, VirtualTable,
@@ -101,7 +101,7 @@ impl CursorKey {
             return false;
         }
         match (self.index.as_ref(), other.index.as_ref()) {
-            (Some(self_index), Some(other_index)) => self_index.name == other_index.name,
+            (Some(self_index), Some(other_index)) => self_index.name.is(other_index.name.as_str()),
             (None, None) => true,
             _ => false,
         }
@@ -131,13 +131,12 @@ enum DmlColumnRegisters {
     },
     Indexed {
         column_regs: Vec<usize>,
+        rowid_reg: Option<usize>,
     },
 }
 
 /// Which form the registers of a row being written hold. A custom-type column
-/// holds either the value the user sees or the value ENCODE produced, and an
-/// expression that reads the column, such as a generated column `val * 2`,
-/// must see the user's value. Reading a stored value therefore runs DECODE.
+/// holds either the value the user wrote or the value ENCODE produced.
 #[derive(Clone, Debug)]
 pub enum DmlRowForm {
     /// Every column holds the user's value, as before ENCODE in INSERT.
@@ -192,6 +191,7 @@ impl DmlColumnContext {
 
     pub fn from_column_reg_mapping<'a>(
         pairs: impl Iterator<Item = (&'a Column, usize)>,
+        rowid_reg: Option<usize>,
         form: DmlRowForm,
     ) -> Self {
         let mut rowid_alias_col = None;
@@ -203,7 +203,10 @@ impl DmlColumnContext {
             }
         }
         Self {
-            registers: DmlColumnRegisters::Indexed { column_regs },
+            registers: DmlColumnRegisters::Indexed {
+                column_regs,
+                rowid_reg,
+            },
             rowid_alias_col,
             form,
         }
@@ -238,7 +241,15 @@ impl DmlColumnContext {
                     layout.to_register(*base_reg, col_idx)
                 }
             }
-            DmlColumnRegisters::Indexed { column_regs } => column_regs[col_idx],
+            DmlColumnRegisters::Indexed { column_regs, .. } => column_regs[col_idx],
+        }
+    }
+
+    /// The register of the row's rowid, when the statement gave one.
+    pub fn rowid_reg(&self) -> Option<usize> {
+        match &self.registers {
+            DmlColumnRegisters::Layout { rowid_reg, .. } => Some(*rowid_reg),
+            DmlColumnRegisters::Indexed { rowid_reg, .. } => *rowid_reg,
         }
     }
 }
@@ -294,6 +305,9 @@ pub struct ProgramBuilder {
     /// zero, a constant stays where it is emitted, so its register cannot be
     /// reused.
     constants_in_place_depth: usize,
+    /// How many expressions hold the expression that is compiled now, in
+    /// the expression that it is a part of. See [Self::compile_nested_expr].
+    expr_depth: usize,
     /// Cursors that are referenced by the program. Indexed by [CursorKey].
     /// Certain types of cursors do not need a [CursorKey] (e.g. temp tables, sorter),
     /// because they never need to use [ProgramBuilder::resolve_cursor_id] to find it
@@ -319,15 +333,17 @@ pub struct ProgramBuilder {
     /// What `Statement::get_column_type_info` reports for each result column. Only
     /// filled in when custom types are enabled.
     pub result_column_types: Vec<Option<crate::statement::ColumnTypeInfo>>,
-    /// Instruction, the function to execute it with, and its original index in the vector.
-    pub insns: Vec<(Insn, usize)>,
+    /// The result columns of each SELECT of a compound query, which give the type of each column
+    /// together. Empty for a query that is not compound.
+    pub result_column_branches: Vec<Vec<ResultSetColumn>>,
+    /// For each result column that is an array, how ResultRow writes it as text. Empty when no
+    /// column is an array.
+    pub result_array_decode: Vec<Option<Option<crate::types::TextOutput>>>,
+    /// Bytecode instructions emitted so far.
+    pub insns: Vec<Insn>,
     /// Registry of materialized CTEs, keyed by cte_id.
     /// Used to share materialized data across multiple CTE references via OpenDup.
     materialized_ctes: HashMap<usize, MaterializedCteInfo>,
-    /// Stack of CTE names currently being planned. Used to detect circular
-    /// references in non-recursive CTEs and to prevent fallthrough to schema
-    /// resolution for same-named tables/views.
-    ctes_being_defined: Vec<String>,
     /// Stack of views currently being expanded, keyed by `(database_id, name)`
     /// so a view is distinguished from a same-named view in another attached or
     /// temp schema. Used to detect self-referential views.
@@ -338,6 +354,8 @@ pub struct ProgramBuilder {
     capture_data_changes_info: Option<CaptureDataChangesInfo>,
     /// Whether the main database uses MVCC journal mode, set once at translation time from the connection.
     mvcc_enabled: bool,
+    /// The rules that compare the names of schema objects, columns and scopes in the statement.
+    ident_rules: &'static dyn crate::schema::ident::IdentRules,
     // TODO: when we support multiple dbs, this should be a write mask to track which DBs need to be written
     txn_mode: TransactionMode,
     /// Set of database IDs that need write transactions (for attached databases).
@@ -351,7 +369,7 @@ pub struct ProgramBuilder {
     /// Temporary cursor mappings for code that reads a source through a second cursor.
     /// A later mapping takes priority, which permits nested translation scopes.
     cursor_overrides: Vec<(CursorKey, CursorID)>,
-    /// Maps identifier names to registers for custom type encode/decode expressions.
+    /// Maps identifier names to registers for custom type encode expressions.
     /// When set, `Expr::Id("value")` resolves to the register holding the input value,
     /// and type parameter names resolve to registers holding their concrete values.
     pub id_register_overrides: HashMap<String, usize>,
@@ -368,6 +386,9 @@ pub struct ProgramBuilder {
     /// True once any `Insn::Function` or `Insn::TypeConversion` has been
     /// emitted. See [`Self::may_abort`].
     emitted_function_call: bool,
+    /// True once code that may raise an ABORT was emitted. See
+    /// [`Self::mark_may_abort`].
+    emitted_abort: bool,
     next_free_register: usize,
     free_register_ranges: Vec<Range<usize>>,
     next_free_cursor_id: usize,
@@ -397,13 +418,8 @@ pub struct ProgramBuilder {
     /// `union_value()` constructs a *new* value — the SQL syntax doesn't reference
     /// the target column, so the type must come from the INSERT/UPDATE/UPSERT context.
     ///
-    /// This follows the same save/restore pattern as `id_register_overrides`
-    /// (ENCODE/DECODE context).
-    /// Callers must save with `.take()`, set the new value, translate the expression,
-    /// then restore the saved value. For nested unions (union-in-union), the
-    /// `UnionValueFunc` handler in expr.rs saves/restores this to the inner union
-    /// type before translating the value argument.
-    pub(crate) target_union_type: Option<Arc<crate::schema::TypeDef>>,
+    /// Only [Self::with_target_union_type] changes it.
+    target_union_type: Option<Arc<crate::schema::TypeDef>>,
     /// Whether the schema this program was translated against has any
     /// materialized views at all, set once by `epilogue()`. A schema change
     /// bumps the schema cookie, which forces a reprepare (see
@@ -427,13 +443,14 @@ impl ProgramBuilderFlags {
     const READONLY: u16 = 1 << 3;
     const IS_SUBPROGRAM: u16 = 1 << 4;
     const HAS_STATEMENT_CONFLICT: u16 = 1 << 5;
-    const SUPPRESS_CUSTOM_TYPE_DECODE: u16 = 1 << 6;
     const SUPPRESS_COLUMN_DEFAULT: u16 = 1 << 7;
     const SKIP_EXPRESSION_INDEX_VALUES: u16 = 1 << 8;
     const READS_STORED_VALUES: u16 = 1 << 9;
     const WRITES_STORED_VALUES: u16 = 1 << 10;
     const HIDES_CONSTRAINT_VALUES: u16 = 1 << 11;
     const READS_DATABASE_FILE: u16 = 1 << 12;
+    const CHECKS_EXISTING_ROWS: u16 = 1 << 13;
+    const DELETES_ROWS_OF_DROPPED_TABLE: u16 = 1 << 14;
 
     const fn new(is_subprogram: bool) -> Self {
         let mut new = Self(0);
@@ -519,6 +536,19 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
+    /// Whether the builder is emitting the DELETE of the rows of a table that
+    /// DROP TABLE runs when foreign keys are on, like SQLite's
+    /// `Parse.disableTriggers`. Trigger and foreign key action programs have
+    /// their own builders, so their statements do not see the flag.
+    pub(crate) const fn deletes_rows_of_dropped_table(self) -> bool {
+        self.get(Self::DELETES_ROWS_OF_DROPPED_TABLE)
+    }
+    #[inline]
+    const fn set_deletes_rows_of_dropped_table(&mut self, v: bool) {
+        self.set(Self::DELETES_ROWS_OF_DROPPED_TABLE, v)
+    }
+
+    #[inline]
     /// Whether this is a subprogram (trigger or FK action). Subprograms skip Transaction instructions.
     pub const fn is_subprogram(self) -> bool {
         self.get(Self::IS_SUBPROGRAM)
@@ -540,20 +570,7 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// When set, a custom-type column is read in its stored form, without
-    /// DECODE. Set when an ORDER BY key is such a column, so the sorter
-    /// compares stored values.
-    pub const fn suppress_custom_type_decode(self) -> bool {
-        self.get(Self::SUPPRESS_CUSTOM_TYPE_DECODE)
-    }
-    #[inline]
-    pub const fn set_suppress_custom_type_decode(&mut self, v: bool) {
-        self.set(Self::SUPPRESS_CUSTOM_TYPE_DECODE, v)
-    }
-
-    #[inline]
-    /// When set, a custom-type column is read as its stored value, without
-    /// DECODE, and an array result stays a record blob instead of becoming
+    /// When set, an array result stays a record blob instead of becoming
     /// display text. Engine-internal statements (e.g. VACUUM's table copy)
     /// write these values back to storage as they are.
     pub const fn reads_stored_values(self) -> bool {
@@ -577,9 +594,16 @@ impl ProgramBuilderFlags {
     }
 
     #[inline]
-    /// Whether reading a custom-type column runs its DECODE.
-    pub const fn decodes_custom_type_columns(self) -> bool {
-        !self.suppress_custom_type_decode() && !self.reads_stored_values()
+    /// If this flag is true, the statement checks constraints against the rows
+    /// that a table already has. ALTER TABLE ADD CONSTRAINT, CREATE INDEX and
+    /// REINDEX do this. Such a statement writes no new row, so a row that
+    /// breaks a constraint was in the table before the statement.
+    pub const fn checks_existing_rows(self) -> bool {
+        self.get(Self::CHECKS_EXISTING_ROWS)
+    }
+    #[inline]
+    pub const fn set_checks_existing_rows(&mut self, v: bool) {
+        self.set(Self::CHECKS_EXISTING_ROWS, v)
     }
 
     #[inline]
@@ -721,9 +745,10 @@ impl CursorType {
                                 SortOrder::Asc => "",
                                 SortOrder::Desc => "-",
                             };
-                            match col.collation {
-                                CollationSeq::BINARY => format!("{sign}B"),
-                                coll => format!("{sign}{coll}"),
+                            if col.collation == CollationSeq::BINARY {
+                                format!("{sign}B")
+                            } else {
+                                format!("{sign}{}", col.collation)
                             }
                         })
                         .collect::<Vec<_>>()
@@ -791,22 +816,31 @@ macro_rules! emit_explain {
 }
 
 impl ProgramBuilder {
-    /// Register an `ast::Variable` in the parameter list. Returns the
+    /// Register an `ast::Parameter` in the parameter list. Returns the
     /// `NonZeroUsize` index for use in `Insn::Variable`.
-    // Translation registers each variable of a statement two times, and a
-    // multirow INSERT can have thousands of variables.
+    // Translation registers each parameter of a statement two times, and a
+    // multirow INSERT can have thousands of parameters.
     #[inline]
-    pub fn register_variable(&mut self, variable: &ast::Variable) -> NonZeroUsize {
-        let index = usize::try_from(variable.index.get())
-            .expect("u32 variable index must fit into usize")
+    pub fn register_parameter(&mut self, parameter: &ast::Parameter) -> NonZeroUsize {
+        let index = usize::try_from(parameter.index.get())
+            .expect("u32 parameter index must fit into usize")
             .try_into()
-            .expect("variable index must be non-zero");
-        if let Some(name) = variable.name.as_deref() {
-            self.parameters.push_named_at(name, index);
-        } else if variable.numbered {
-            self.parameters.push_numbered(index);
-        } else {
-            self.parameters.push_index(index);
+            .expect("parameter index must be non-zero");
+        match &parameter.kind {
+            ast::ParameterKind::Named(name) => {
+                self.parameters.push_named_at(name.as_ref(), index);
+            }
+            ast::ParameterKind::Numbered => {
+                self.parameters.push_numbered(index);
+            }
+            ast::ParameterKind::Anonymous => {
+                self.parameters.push_index(index);
+            }
+            ast::ParameterKind::CallerColumn { .. } => {
+                unreachable!(
+                    "a statement does not bind a column of its caller: the Param opcode reads it"
+                )
+            }
         }
         index
     }
@@ -825,11 +859,13 @@ impl ProgramBuilder {
 
     pub fn new(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             None,
@@ -847,6 +883,7 @@ impl ProgramBuilder {
     /// than the level of the program that fires the trigger.
     pub fn new_for_trigger(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         trigger: Arc<Trigger>,
@@ -855,6 +892,7 @@ impl ProgramBuilder {
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             Some(trigger),
@@ -876,6 +914,7 @@ impl ProgramBuilder {
     /// program executes.
     pub fn new_for_subprogram(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         mvcc_enabled: bool,
@@ -883,6 +922,7 @@ impl ProgramBuilder {
     ) -> Self {
         ProgramBuilder::_new(
             query_mode,
+            ident_rules,
             capture_data_changes_info,
             opts,
             None,
@@ -893,9 +933,10 @@ impl ProgramBuilder {
     }
 
     #[turso_macros::trace_stack]
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn _new(
         query_mode: QueryMode,
+        ident_rules: &'static dyn crate::schema::ident::IdentRules,
         capture_data_changes_info: Option<CaptureDataChangesInfo>,
         opts: ProgramBuilderOpts,
         trigger: Option<Arc<Trigger>>,
@@ -915,12 +956,15 @@ impl ProgramBuilder {
             constant_spans: Vec::new(),
             reusable_constants: Vec::new(),
             constants_in_place_depth: 0,
+            expr_depth: 0,
             label_to_resolved_offset: Vec::with_capacity(opts.approx_num_labels),
             max_label_anchor: None,
             explain: ExplainInfo::default(),
             parameters: Parameters::new(),
             result_columns: Vec::new(),
             result_column_types: Vec::new(),
+            result_array_decode: Vec::new(),
+            result_column_branches: Vec::new(),
             table_references: TableReferences::new(vec![], vec![]),
             nested_level: 0,
             // These labels will be filled when `prologue()` is called
@@ -928,6 +972,7 @@ impl ProgramBuilder {
             start_offset: BranchOffset::Placeholder,
             capture_data_changes_info,
             mvcc_enabled,
+            ident_rules,
             txn_mode: TransactionMode::None,
             write_databases: BitSet::default(),
             read_databases: BitSet::default(),
@@ -937,6 +982,7 @@ impl ProgramBuilder {
             reg_result_cols_start: None,
             flags: ProgramBuilderFlags::new(is_subprogram),
             emitted_function_call: false,
+            emitted_abort: false,
             trigger,
             resolve_type: ResolveType::Abort,
             trigger_conflict_override: None,
@@ -947,7 +993,6 @@ impl ProgramBuilder {
             subquery_result_regs: HashMap::default(),
             next_cte_id: 0,
             materialized_ctes: HashMap::default(),
-            ctes_being_defined: Vec::new(),
             views_being_expanded: Vec::new(),
             next_subquery_eqp_id: 1,
             target_union_type: None,
@@ -990,49 +1035,8 @@ impl ProgramBuilder {
         self.materialized_ctes.insert(cte_id, info);
     }
 
-    /// Mark a CTE name as currently being planned. While on the stack,
-    /// `parse_table` will reject references to this name with "circular
-    /// reference" instead of falling through to schema resolution.
-    pub fn push_cte_being_defined(&mut self, name: String) {
-        self.ctes_being_defined.push(name);
-    }
-
-    /// Remove the most recently pushed CTE name after planning completes.
-    pub fn pop_cte_being_defined(&mut self) {
-        self.ctes_being_defined.pop();
-    }
-
-    /// Check whether a name refers to a CTE currently being planned.
-    pub fn is_cte_being_defined(&self, name: &str) -> bool {
-        self.ctes_being_defined.iter().any(|n| n == name)
-    }
-
-    /// Hide CTEs being defined whose names an inner WITH clause redefines:
-    /// the inner definitions shadow the outer names for that lexical scope,
-    /// so references to them are not circular. Returns the hidden names for
-    /// [Self::unmask_shadowed_ctes_being_defined].
-    pub fn mask_shadowed_ctes_being_defined(&mut self, shadowing_names: &[String]) -> Vec<String> {
-        let mut masked = Vec::new();
-        self.ctes_being_defined.retain(|name| {
-            if shadowing_names.contains(name) {
-                masked.push(name.clone());
-                false
-            } else {
-                true
-            }
-        });
-        masked
-    }
-
-    /// Restore names hidden by [Self::mask_shadowed_ctes_being_defined] when
-    /// their shadowing scope ends. Membership is all that matters for the
-    /// circular-reference check, so restore order is irrelevant.
-    pub fn unmask_shadowed_ctes_being_defined(&mut self, masked: Vec<String>) {
-        self.ctes_being_defined.extend(masked);
-    }
-
-    /// Expand a view with circular-reference tracking and without the caller's
-    /// CTE context. Restore both stacks even when expansion returns an error.
+    /// Expand a view with circular-reference tracking. Restore the stack even
+    /// when expansion returns an error.
     pub fn with_view_expansion<T>(
         &mut self,
         database_id: usize,
@@ -1051,15 +1055,39 @@ impl ProgramBuilder {
         // push
         self.views_being_expanded
             .push((database_id, name.to_owned()));
-        let saved_ctes = std::mem::take(&mut self.ctes_being_defined);
 
         // expand
         let result = expand(self);
 
         // pop
-        self.ctes_being_defined = saved_ctes;
         self.views_being_expanded.pop();
 
+        result
+    }
+
+    /// The union type that `union_value()` resolves its tags against.
+    pub(crate) fn target_union_type(&self) -> Option<&Arc<crate::schema::TypeDef>> {
+        self.target_union_type.as_ref()
+    }
+
+    /// Runs `f` while `union_value()` resolves its tags against the type named
+    /// `type_name` in `schema`. If that type is not a union type, `union_value()`
+    /// fails in `f`. After `f`, also when `f` fails, the earlier type applies
+    /// again, because a nested `union_value()` is in an expression that can
+    /// still use the outer type.
+    pub(crate) fn with_target_union_type<T>(
+        &mut self,
+        schema: &Schema,
+        type_name: &str,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let union_type = schema
+            .get_type_def_unchecked(type_name)
+            .filter(|td| td.is_union())
+            .cloned();
+        let earlier = std::mem::replace(&mut self.target_union_type, union_type);
+        let result = f(self);
+        self.target_union_type = earlier;
         result
     }
 
@@ -1165,11 +1193,21 @@ impl ProgramBuilder {
     /// True if this statement may throw an ABORT exception. Combines the
     /// translate paths' constraint analysis with emission taint: any emitted
     /// function call can raise at runtime, like SQLite's
-    /// sqlite3VdbeAddFunctionCall() → sqlite3MayAbort(). The taint is a
-    /// separate monotonic bit (not folded into the flag) because the analysis
-    /// assigns the flag mid-translation and would clobber it.
+    /// sqlite3VdbeAddFunctionCall() → sqlite3MayAbort(), and so can the code
+    /// that [`Self::mark_may_abort`] records. The taint is a separate
+    /// monotonic bit (not folded into the flag) because the analysis assigns
+    /// the flag mid-translation and would clobber it.
     pub const fn may_abort(&self) -> bool {
-        self.flags.may_abort() || self.emitted_function_call
+        self.flags.may_abort() || self.emitted_function_call || self.emitted_abort
+    }
+
+    /// Record that code emitted into this program may raise an ABORT: a call
+    /// to a trigger subprogram whose body may abort. `emit_insn` records the
+    /// halts that raise an error by itself (see [`Self::halt_may_abort`]).
+    /// Mirrors the sqlite3MayAbort() calls that SQLite makes while it codes
+    /// these, which set the flag on the top-level statement.
+    pub const fn mark_may_abort(&mut self) {
+        self.emitted_abort = true;
     }
 
     pub const fn capture_data_changes_info(&self) -> &Option<CaptureDataChangesInfo> {
@@ -1206,6 +1244,10 @@ impl ProgramBuilder {
         self.mvcc_enabled
     }
 
+    pub fn ident_rules(&self) -> &'static dyn crate::schema::ident::IdentRules {
+        self.ident_rules
+    }
+
     pub fn set_mvcc_enabled(&mut self, enabled: bool) {
         self.mvcc_enabled = enabled;
     }
@@ -1217,14 +1259,17 @@ impl ProgramBuilder {
     pub fn has_emitted_program_call(&self) -> bool {
         self.insns
             .iter()
-            .any(|(insn, _)| matches!(insn, Insn::Program { .. }))
+            .any(|insn| matches!(insn, Insn::Program { .. }))
     }
 
     pub fn extend(&mut self, opts: &ProgramBuilderOpts) {
         let needed = self.insns.len() + opts.approx_num_insns;
         if needed > self.insns.capacity() {
-            // At least double the capacity, as `Vec::reserve` does.
-            self.move_insns_to_capacity(needed.max(2 * self.insns.capacity()));
+            // At least double the capacity, as `Vec::reserve` does. Round up
+            // to a power of two, as `reserve_insns` does, so that an estimate
+            // that is a little too small often needs no doubling. Each
+            // doubling copies all the instructions.
+            self.move_insns_to_capacity(needed.next_power_of_two().max(2 * self.insns.capacity()));
         }
         self.cursor_ref.reserve(opts.num_cursors);
         self.label_to_resolved_offset
@@ -1311,6 +1356,24 @@ impl ProgramBuilder {
         Ok(result)
     }
 
+    /// Runs `compile`, which compiles one expression, one level deeper in
+    /// the expression that is compiled now.
+    pub(crate) fn compile_nested_expr<T>(
+        &mut self,
+        compile: impl FnOnce(&mut Self) -> Result<T>,
+    ) -> Result<T> {
+        self.expr_depth += 1;
+        let result = compile(self);
+        self.expr_depth -= 1;
+        result
+    }
+
+    /// How many expressions hold the expression that is compiled now, in
+    /// the expression that it is a part of. The top of an expression has 0.
+    pub(crate) fn depth_of_compiled_expr(&self) -> usize {
+        self.expr_depth.saturating_sub(1)
+    }
+
     /// Check if there is a constant span that is currently open.
     pub fn constant_span_is_open(&self) -> bool {
         self.constant_spans
@@ -1337,6 +1400,12 @@ impl ProgramBuilder {
     pub fn constant_spans_invalidate_after(&mut self, idx: usize) {
         self.constants_in_place_depth -= 1;
         self.constant_spans.truncate(idx);
+    }
+
+    /// Whether constant expressions stay where they are emitted, see
+    /// [Self::constants_in_place_start].
+    pub const fn constants_in_place(&self) -> bool {
+        self.constants_in_place_depth > 0
     }
 
     /// Whether the register of a constant can be given to an equal constant.
@@ -1555,8 +1624,9 @@ impl ProgramBuilder {
             expr,
             alias: Some(col_name),
             implicit_column_name: None,
+            written_name: None,
             contains_aggregates: false,
-            values_condition_type: None,
+            values_type: None,
         });
     }
 
@@ -1573,6 +1643,19 @@ impl ProgramBuilder {
         if matches!(insn, Insn::Function { .. } | Insn::TypeConversion { .. }) {
             self.emitted_function_call = true;
         }
+        if let Insn::Halt {
+            err_code, on_error, ..
+        }
+        | Insn::HaltIfNull {
+            err_code, on_error, ..
+        } = &insn
+        {
+            if self.halt_may_abort(*err_code, *on_error) {
+                self.emitted_abort = true;
+            }
+        } else if matches!(insn, Insn::FkRestrict { .. }) {
+            self.emitted_abort = true;
+        }
         if let Insn::Column {
             cursor_id,
             column,
@@ -1583,7 +1666,34 @@ impl ProgramBuilder {
             self.emit_column_maybe_fused(cursor_id, column, dest, default);
             return;
         }
-        self.insns.push((insn, self.insns.len()));
+        self.insns.push(insn);
+    }
+
+    /// Whether a Halt or HaltIfNull with these operands raises an error that
+    /// undoes the statement (ABORT), so the statement needs a savepoint.
+    /// SQLite calls sqlite3MayAbort() for each halt it codes with OE_Abort:
+    /// constraint halts (sqlite3HaltConstraint), window frame and nth_value
+    /// argument checks (window.c windowCheckValue), and RAISE(ABORT). Turso
+    /// halts that carry no resolve type use the program's: a constraint
+    /// error takes the statement's OR clause, and any other error (or a
+    /// foreign key violation) ignores it and undoes the statement.
+    /// SQLITE_FULL (AUTOINCREMENT out of rowids) is left out: SQLite raises
+    /// it from OP_NewRowid without sqlite3MayAbort(), and without a statement
+    /// journal it rolls back the transaction.
+    fn halt_may_abort(&self, err_code: usize, on_error: Option<ResolveType>) -> bool {
+        use crate::error::{SQLITE_CONSTRAINT, SQLITE_CONSTRAINT_FOREIGNKEY, SQLITE_FULL};
+        if err_code == 0 || err_code == SQLITE_FULL {
+            return false;
+        }
+        match on_error {
+            Some(resolve_type) => resolve_type == ResolveType::Abort,
+            None if err_code & 0xff == SQLITE_CONSTRAINT
+                && err_code != SQLITE_CONSTRAINT_FOREIGNKEY =>
+            {
+                self.resolve_type == ResolveType::Abort
+            }
+            None => true,
+        }
     }
 
     /// Emit a deferred table seek when the index can identify a table row.
@@ -1618,7 +1728,7 @@ impl ProgramBuilder {
         default: Option<Value>,
     ) {
         if self.column_run_fusable(cursor_id) && !self.label_targets_next_insn() {
-            if let Some((prev_insn, _)) = self.insns.last_mut() {
+            if let Some(prev_insn) = self.insns.last_mut() {
                 match prev_insn {
                     Insn::Column {
                         cursor_id: prev_cursor,
@@ -1655,15 +1765,12 @@ impl ProgramBuilder {
             }
         }
 
-        self.insns.push((
-            Insn::Column {
-                cursor_id,
-                column,
-                dest,
-                default,
-            },
-            self.insns.len(),
-        ));
+        self.insns.push(Insn::Column {
+            cursor_id,
+            column,
+            dest,
+            default,
+        });
     }
 
     fn column_run_fusable(&self, cursor_id: CursorID) -> bool {
@@ -1809,7 +1916,7 @@ impl ProgramBuilder {
         self.pop_current_parent_explain();
         if let (Some(cte_id), true) = (cte_id, self.mode.is_explain_query_plan()) {
             let node_ids: Vec<usize> = (insns_start..self.insns.len())
-                .filter(|&i| matches!(self.insns[i].0, Insn::Explain { .. }))
+                .filter(|&i| matches!(self.insns[i], Insn::Explain { .. }))
                 .collect();
             if !node_ids.is_empty() {
                 self.explain
@@ -1832,7 +1939,7 @@ impl ProgramBuilder {
         else {
             return;
         };
-        let (Insn::Explain { p2, .. }, _) = &self.insns[current] else {
+        let Insn::Explain { p2, .. } = &self.insns[current] else {
             unreachable!("current_parent_idx must point to an Explain insn");
         };
         let grandparent = *p2;
@@ -1870,42 +1977,45 @@ impl ProgramBuilder {
         // instructions back in the same buffer, so the instructions before the
         // first constant one stay where they are, and no second buffer for
         // the whole program is necessary.
-        // Since spans are sorted and non-overlapping, we track our position
-        // in the span list and never look back - O(n + m) total, where
-        // n = number of instructions, m = number of constant spans.
+        // Each walk over the spans is O(n + m), where n = number of
+        // instructions and m = number of constant spans.
         let len = self.insns.len();
-        // The spans are inclusive, so their lengths add up to the number of
-        // constant instructions. A `Vec` that starts empty copies all of its
-        // instructions each time it doubles.
-        let num_constant = self
-            .constant_spans
-            .iter()
-            .map(|&(start, end)| end.saturating_add(1).min(len).saturating_sub(start))
-            .sum::<usize>()
-            .min(len);
-        let mut constant = Vec::with_capacity(num_constant);
         let spans = &self.constant_spans;
+        // Spans can overlap, so their lengths do not give the number of
+        // constant instructions. The first walk counts them, so that the
+        // second walk knows the final position of each constant instruction.
         let mut span_idx = 0;
-        constant.extend(self.insns.extract_if(.., |&mut (_, idx)| {
-            // Advance past spans we've completely passed
-            while span_idx < spans.len() && spans[span_idx].1 < idx {
-                span_idx += 1;
-            }
-
-            // Check if current span contains this index
-            span_idx < spans.len() && spans[span_idx].0 <= idx
+        let num_non_constant = (0..len)
+            .filter(|&idx| !Self::insn_is_constant(spans, &mut span_idx, idx))
+            .count();
+        let mut constant = Vec::with_capacity(len - num_non_constant);
+        let mut old_to_new = vec![0usize; len];
+        let mut span_idx = 0;
+        let mut old_idx = 0;
+        let mut non_const_pos = 0;
+        let mut const_pos = num_non_constant;
+        constant.extend(self.insns.extract_if(.., |_| {
+            let idx = old_idx;
+            old_idx += 1;
+            let is_constant = Self::insn_is_constant(spans, &mut span_idx, idx);
+            let new_pos = if is_constant {
+                &mut const_pos
+            } else {
+                &mut non_const_pos
+            };
+            old_to_new[idx] = *new_pos;
+            *new_pos += 1;
+            is_constant
         }));
+        crate::turso_debug_assert!(
+            non_const_pos == num_non_constant && const_pos == len,
+            "both walks over the constant spans must classify each instruction the same way"
+        );
 
         // One more slot for the `Goto` that `epilogue` emits after the constant
         // instructions. Without it, a full buffer doubles for that push.
         self.insns.reserve_exact(constant.len() + 1);
         self.insns.extend(constant);
-
-        // Build old index -> new position mapping
-        let mut old_to_new = vec![0usize; self.insns.len()];
-        for (new_pos, (_, old_idx)) in self.insns.iter().enumerate() {
-            old_to_new[*old_idx] = new_pos;
-        }
 
         // A remapped anchor can be smaller than before, so the largest anchor
         // is found again.
@@ -1921,13 +2031,13 @@ impl ProgramBuilder {
 
         if self.mode.is_explain_query_plan() {
             for i in 0..self.insns.len() {
-                let (Insn::Explain { p2, .. }, _) = &self.insns[i] else {
+                let Insn::Explain { p2, .. } = &self.insns[i] else {
                     continue;
                 };
 
                 let new_p2 = p2.map(|old| old_to_new[old]);
 
-                let (Insn::Explain { p1, p2, .. }, _) = &mut self.insns[i] else {
+                let Insn::Explain { p1, p2, .. } = &mut self.insns[i] else {
                     unreachable!();
                 };
 
@@ -1938,6 +2048,16 @@ impl ProgramBuilder {
             let current_parent_idx = self.current_parent_idx_mut();
             *current_parent_idx = current_parent_idx.map(|old| old_to_new[old]);
         }
+    }
+
+    /// Tells if the instruction at `idx` is in a constant span. `span_idx` is
+    /// a cursor into the sorted `spans` that only moves forward, so the calls
+    /// must give each `idx` in increasing order, starting with `span_idx` at 0.
+    fn insn_is_constant(spans: &[(usize, usize)], span_idx: &mut usize, idx: usize) -> bool {
+        while *span_idx < spans.len() && spans[*span_idx].1 < idx {
+            *span_idx += 1;
+        }
+        *span_idx < spans.len() && spans[*span_idx].0 <= idx
     }
 
     pub const fn offset(&self) -> BranchOffset {
@@ -2019,7 +2139,7 @@ impl ProgramBuilder {
             }
             Ok(())
         };
-        for (insn, _) in self.insns.iter_mut() {
+        for insn in self.insns.iter_mut() {
             match insn {
                 Insn::Init { target_pc } => {
                     resolve(target_pc, "Init")?;
@@ -2372,6 +2492,19 @@ impl ProgramBuilder {
         res
     }
 
+    /// Runs `body` with [ProgramBuilderFlags::deletes_rows_of_dropped_table]
+    /// set, restoring its previous value afterward.
+    pub fn with_deletes_rows_of_dropped_table<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prev = self.flags.deletes_rows_of_dropped_table();
+        self.flags.set_deletes_rows_of_dropped_table(true);
+        let res = body(self);
+        self.flags.set_deletes_rows_of_dropped_table(prev);
+        res
+    }
+
     #[inline]
     const fn incr_nesting(&mut self) {
         self.nested_level += 1;
@@ -2417,17 +2550,20 @@ impl ProgramBuilder {
         self.write_databases.set(crate::MAIN_DB_ID)
     }
 
-    /// Begin a write operation on a specific database (for attached databases).
+    /// Starts a write on `database_id`. Returns the schema cookie of the database
+    /// at prepare time. The `Transaction` instruction of the epilogue compares
+    /// this cookie with the cookie in the database file.
     pub fn begin_write_on_database(
         &mut self,
         database_id: usize,
-        schema_cookie: u32,
-    ) -> Result<(), alloc::TryReserveError> {
+        resolver: &Resolver,
+    ) -> Result<u32, alloc::TryReserveError> {
+        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         self.txn_mode = TransactionMode::Write;
         self.write_databases.set(database_id)?;
         self.write_database_cookies
             .insert(database_id, schema_cookie);
-        Ok(())
+        Ok(schema_cookie)
     }
 
     pub fn begin_read_operation(&mut self) -> Result<(), alloc::TryReserveError> {
@@ -2438,21 +2574,23 @@ impl ProgramBuilder {
         self.read_databases.set(crate::MAIN_DB_ID)
     }
 
-    /// Begin a read operation on a specific attached database.
-    /// This ensures a Transaction instruction is emitted for the attached pager
-    /// so that a WAL read lock is acquired.
+    /// Starts a read on `database_id`. The epilogue then emits a `Transaction`
+    /// instruction for the pager of this database, so that the read gets a WAL
+    /// read lock. Returns the schema cookie of the database at prepare time,
+    /// which that instruction compares with the cookie in the database file.
     pub fn begin_read_on_database(
         &mut self,
         database_id: usize,
-        schema_cookie: u32,
-    ) -> Result<(), alloc::TryReserveError> {
+        resolver: &Resolver,
+    ) -> Result<u32, alloc::TryReserveError> {
+        let schema_cookie = resolver.with_schema(database_id, |s| s.schema_version);
         if matches!(self.txn_mode, TransactionMode::None) {
             self.txn_mode = TransactionMode::Read;
         }
         self.read_databases.set(database_id)?;
         self.read_database_cookies
             .insert(database_id, schema_cookie);
-        Ok(())
+        Ok(schema_cookie)
     }
 
     pub const fn begin_concurrent_operation(&mut self) {
@@ -2752,7 +2890,7 @@ impl ProgramBuilder {
         self.resolve_labels()?;
 
         // Fill in the is_index field on Next and Prev, now that we know all cursor types
-        for (insn, _) in self.insns.iter_mut() {
+        for insn in self.insns.iter_mut() {
             if let Insn::Next {
                 cursor_id,
                 is_index,
@@ -2773,10 +2911,27 @@ impl ProgramBuilder {
 
         self.parameters.list.dedup();
 
+        // The estimates of the translation reserve room for more instructions
+        // than most programs have. A prepared program can stay in a statement
+        // cache for a long time, so free the room that it does not use. A
+        // shrink is a `realloc`. glibc shrinks the block in place. mimalloc
+        // keeps the block when the list uses at least half of it, and else
+        // copies the list into a smaller block. Thus a list of more than 128
+        // instructions (8 KiB) that uses less than half of its block does not
+        // shrink: the copy of such a list made the prepare of large queries
+        // 5% slower.
+        let insns_len = self.insns.len();
+        if self.insns.capacity() > insns_len
+            && (insns_len <= 128 || self.insns.capacity() <= 2 * insns_len)
+        {
+            self.insns.shrink_to_fit();
+        }
+
         self.explain.build_ephemeral_cursors(&self.insns);
-        let destroys_btree = self.insns.iter().any(|(insn, _)| {
-            matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. })
-        });
+        let destroys_btree = self
+            .insns
+            .iter()
+            .any(|insn| matches!(insn, Insn::Destroy { .. } | Insn::IndexMethodDestroy { .. }));
 
         // Mirrors SQLite's: usesStmtJournal = isMultiWrite && mayAbort
         // Statement journals are only needed when a statement writes multiple rows AND could
@@ -2798,6 +2953,7 @@ impl ProgramBuilder {
             reads_database_file: self.flags.reads_database_file(),
             result_columns: self.result_columns,
             result_column_types: self.result_column_types,
+            result_array_decode: self.result_array_decode,
             table_references: self.table_references,
             sql: sql.to_string(),
             refreshes_analyze_stats: sql
@@ -2810,6 +2966,7 @@ impl ProgramBuilder {
             )),
             is_multi_write: self.flags.is_multi_write(),
             hides_constraint_values: self.flags.hides_constraint_values(),
+            checks_existing_rows: self.flags.checks_existing_rows(),
             trigger: self.trigger.take(),
             is_subprogram: self.flags.is_subprogram(),
             has_materialized_views: self.has_materialized_views,
@@ -2863,8 +3020,12 @@ mod tests {
 
     #[test]
     fn cursor_override_scope_restores_prior_mapping_after_error() {
-        let mut builder =
-            ProgramBuilder::new(QueryMode::Normal, None, ProgramBuilderOpts::new(3, 0, 0));
+        let mut builder = ProgramBuilder::new(
+            QueryMode::Normal,
+            crate::schema::ident::SqliteIdentRules::get(),
+            None,
+            ProgramBuilderOpts::new(3, 0, 0),
+        );
         let table_id = TableInternalId::default();
         let table_key = CursorKey::table(table_id);
         let main_cursor = builder.alloc_cursor_id_keyed(table_key.clone(), CursorType::Sorter);

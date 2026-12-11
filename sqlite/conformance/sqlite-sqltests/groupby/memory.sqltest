@@ -586,3 +586,43 @@ expect {
     xy
     y
 }
+
+# A name in HAVING is a column of a FROM table when one has it, and a result
+# alias only when none does. Here b is the column p.b, not the alias of a.
+setup column_and_alias_same_name {
+    CREATE TABLE p(a, b);
+    INSERT INTO p VALUES (1, 10), (5, 2);
+}
+
+@setup column_and_alias_same_name
+test having-name-is-column-before-alias {
+    SELECT a AS b FROM p GROUP BY a HAVING b > 3;
+}
+expect {
+    1
+}
+
+@setup column_and_alias_same_name
+test having-name-is-alias-when-no-column-has-it {
+    SELECT a AS x FROM p GROUP BY a HAVING x > 3;
+}
+expect {
+    5
+}
+
+# sum(b) reads the column p.b, so the aggregate alias b is not misused.
+@setup column_and_alias_same_name
+test having-aggregate-of-column-named-like-aggregate-alias {
+    SELECT count(*) AS b FROM p GROUP BY a HAVING sum(b) > 3;
+}
+expect {
+    1
+}
+
+@setup column_and_alias_same_name
+test having-aggregate-of-aggregate-alias-is-misuse {
+    SELECT a, count(*) AS n FROM p GROUP BY a HAVING sum(n) > 0;
+}
+expect error {
+    misuse of aliased aggregate n
+}

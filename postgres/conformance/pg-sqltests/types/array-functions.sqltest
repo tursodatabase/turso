@@ -1,0 +1,519 @@
+@database :memory:
+
+test an-array-constructor-of-uneven-arrays-is-refused {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3]];
+}
+@sqlstate 2202E
+expect error {}
+
+test an-array-constructor-of-arrays-of-different-lengths-in-a-column-is-refused {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3,4,5]];
+}
+@sqlstate 2202E
+expect error {}
+
+test an-array-constructor-of-empty-arrays-is-empty {
+    SELECT cardinality(ARRAY['{}'::int[], '{}'::int[]]);
+}
+expect {
+    0
+}
+
+test array-append-to-an-array-of-two-dimensions-is-refused {
+    SELECT array_append(ARRAY[ARRAY[1,2]], 3);
+}
+@sqlstate 22000
+expect error {}
+
+test array-prepend-to-an-array-of-two-dimensions-is-refused {
+    SELECT array_prepend(3, ARRAY[ARRAY[1,2]]);
+}
+@sqlstate 22000
+expect error {}
+
+test concatenation-of-a-row-to-an-array-of-two-dimensions {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[3,4];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test concatenation-of-an-array-of-two-dimensions-to-a-row {
+    SELECT ARRAY[3,4] || ARRAY[ARRAY[1,2]];
+}
+expect {
+    {{repeat:1:{}}{3,4},{1,2}}
+}
+
+test concatenation-of-arrays-of-two-dimensions {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[ARRAY[3,4]];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test concatenation-of-arrays-of-different-rows-is-refused {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[ARRAY[3,4,5]];
+}
+@sqlstate 2202E
+expect error {}
+
+test concatenation-of-a-row-of-another-length-is-refused {
+    SELECT ARRAY[ARRAY[1,2]] || ARRAY[3,4,5];
+}
+@sqlstate 2202E
+expect error {}
+
+test concatenation-of-null-and-an-array {
+    SELECT NULL::int[] || ARRAY[1], ARRAY[1] || NULL::int[], array_cat(NULL::int[], ARRAY[1]);
+}
+expect {
+    {1}|{1}|{1}
+}
+
+test appending-null-to-an-array-keeps-it {
+    SELECT ARRAY[1] || NULL::int, NULL::int || ARRAY[1], array_append(ARRAY[1], NULL::int);
+}
+expect {
+    {1,NULL}|{NULL,1}|{1,NULL}
+}
+
+test appending-an-element-to-a-null-array-makes-one {
+    SELECT NULL::int[] || 1, 0 || NULL::int[], array_append(NULL::int[], 1);
+}
+expect {
+    {1}|{0}|{1}
+}
+
+test any-reads-every-element-of-an-array-of-two-dimensions {
+    SELECT 3 = ANY(ARRAY[ARRAY[1,2],ARRAY[3,4]]), 3 = ANY('{{repeat:1:{}}{1,2},{3,4}}'::int[]), 9 = ANY('{{repeat:1:{}}{1,2},{3,4}}'::int[]);
+}
+expect {
+    t|t|f
+}
+
+test any-of-a-null-value-is-null-unless-the-array-is-empty {
+    SELECT NULL::int = ANY(ARRAY[1,2]), NULL::int = ANY('{}'::int[]);
+}
+expect {
+    |f
+}
+
+test any-with-a-null-element-and-no-match-is-null {
+    SELECT 3 = ANY(ARRAY[1,NULL]), 1 = ANY(ARRAY[1,NULL]);
+}
+expect {
+    |t
+}
+
+test contains-reads-every-element-of-an-array-of-two-dimensions {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]] @> ARRAY[4,1], ARRAY[1,4] <@ ARRAY[ARRAY[1,2],ARRAY[3,4]], ARRAY[ARRAY[1,2]] && ARRAY[2,9];
+}
+expect {
+    t|t|t
+}
+
+test contains-and-overlap-never-match-a-null {
+    SELECT ARRAY['a',NULL] @> ARRAY['a',NULL], ARRAY[NULL::int] && ARRAY[NULL::int];
+}
+expect {
+    f|f
+}
+
+test array-position-in-an-array-of-two-dimensions-is-refused {
+    SELECT array_position(ARRAY[ARRAY[1,2],ARRAY[3,4]], 2);
+}
+@sqlstate 0A000
+expect error {}
+
+test array-remove-from-an-array-of-two-dimensions-is-refused {
+    SELECT array_remove(ARRAY[ARRAY[1,2],ARRAY[3,4]], 2);
+}
+@sqlstate 0A000
+expect error {}
+
+test cardinality-of-the-text-of-an-array-of-two-dimensions {
+    SELECT cardinality('{{repeat:1:{}}{1,2},{3,4}}'::int[]);
+}
+expect {
+    4
+}
+
+test arrays-compare-their-elements-in-every-dimension {
+    SELECT ARRAY[ARRAY[1],ARRAY[2],ARRAY[3]] < ARRAY[1,NULL,3], ARRAY[3] < ARRAY[ARRAY[1,2]];
+}
+expect {
+    t|f
+}
+
+test arrays-with-the-same-elements-and-other-shapes-differ {
+    SELECT ARRAY[ARRAY[1,2],ARRAY[3,4]] = ARRAY[ARRAY[1,2],ARRAY[3,4]], '{{repeat:1:{}}{1,2,3,4}}'::int[] = '{{repeat:1:{}}{1,2},{3,4}}'::int[];
+}
+expect {
+    t|f
+}
+
+test a-slice-of-an-array-of-two-dimensions-has-the-bounds-one {
+    SELECT ('[1:2][0:1]={{repeat:1:{}}{1,2},{3,4}}'::int[])[1:2];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test a-slice-of-each-dimension {
+    SELECT (ARRAY[ARRAY[1,2,3],ARRAY[4,5,6]])[1:2][2:3], (ARRAY[ARRAY[1,2,3],ARRAY[4,5,6]])[2:2][1:2];
+}
+expect {
+    {{repeat:1:{}}{2,3},{5,6}}|{{repeat:1:{}}{4,5}}
+}
+
+test a-slice-of-a-dimension-the-array-does-not-have-is-empty {
+    SELECT (ARRAY[1,2,3])[1:2][1:2];
+}
+expect {
+    {}
+}
+
+test a-subscript-before-a-slice-is-a-slice-from-one {
+    SELECT ('{{repeat:1:{}}{1,2},{3,4}}'::int[])[2][2:2];
+}
+expect {
+    {{repeat:1:{}}{2},{4}}
+}
+
+test a-subscript-after-a-slice-is-a-slice-from-one {
+    SELECT ('{{repeat:1:{}}{1,2},{3,4}}'::int[])[1:2][2];
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test a-bytea-element-that-looks-like-an-array-is-not-a-dimension {
+    SELECT array_length(ARRAY['\x0209'::bytea], 2) IS NULL,
+           array_lower(ARRAY['\x0209'::bytea], 2) IS NULL,
+           array_upper(ARRAY['\x0209'::bytea], 2) IS NULL;
+}
+expect {
+    t|t|t
+}
+
+test a-second-subscript-of-an-array-of-one-dimension-is-null {
+    SELECT (ARRAY['\x0209'::bytea])[1][1] IS NULL, (ARRAY[1,2])[1][1] IS NULL;
+}
+expect {
+    t|t
+}
+
+test a-parenthesized-chain-is-one-subscript {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES ('{{repeat:1:{}}{{repeat:1:{}}1,2},{{repeat:1:{}}3,4}}');
+    SELECT (a[2][1]), (a)[2][1], a[2][1] FROM src;
+}
+expect {
+    3|3|3
+}
+
+test a-chain-in-a-constructor-is-one-subscript {
+    SELECT (ARRAY[ARRAY[1,2],ARRAY[3,4]])[2][1], (ARRAY[ARRAY[1,2],ARRAY[3,4]])[2][2];
+}
+expect {
+    3|4
+}
+
+test an-array-of-a-subquery-column-has-one-more-dimension {
+    SELECT ARRAY[x] FROM (SELECT ARRAY[1,2] x) s;
+}
+expect {
+    {{repeat:1:{}}{1,2}}
+}
+
+test an-array-of-a-values-column-has-one-more-dimension {
+    SELECT ARRAY[x, x] FROM (VALUES (ARRAY[1,2])) v(x);
+}
+expect {
+    {{repeat:1:{}}{1,2},{1,2}}
+}
+
+test an-array-of-a-cte-column-has-one-more-dimension {
+    WITH c(x) AS (SELECT ARRAY[1,2]) SELECT ARRAY[x] FROM c;
+}
+expect {
+    {{repeat:1:{}}{1,2}}
+}
+
+test an-array-of-an-aggregate-of-arrays-has-one-more-dimension {
+    SELECT ARRAY[max(a)] FROM (SELECT ARRAY[1,2] a) s;
+}
+expect {
+    {{repeat:1:{}}{1,2}}
+}
+
+test an-array-of-a-null-array-is-empty {
+    SELECT ARRAY[NULL::int[]];
+}
+expect {
+    {}
+}
+
+test an-array-of-an-empty-and-a-full-array-is-refused {
+    SELECT ARRAY[ARRAY[1,2], NULL::int[]];
+}
+@sqlstate 2202E
+expect error {}
+
+test an-array-of-seven-dimensions-is-refused {
+    SELECT ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[ARRAY[1]]]]]]];
+}
+@sqlstate 54000
+expect error {}
+
+test a-values-column-of-arrays-prints-as-an-array {
+    SELECT x FROM (VALUES (ARRAY[1,2])) v(x);
+}
+expect {
+    {1,2}
+}
+
+test a-subquery-column-of-text-arrays-keeps-its-elements {
+    SELECT x[1], array_append(x, '03') FROM (SELECT ARRAY['01','2'] x) s;
+}
+expect {
+    01|{01,2,03}
+}
+
+test a-values-column-of-arrays-takes-a-subscript {
+    SELECT x[1] + 1 FROM (VALUES (ARRAY[10,20])) v(x);
+}
+expect {
+    11
+}
+
+test a-subscript-of-a-column-declared-with-more-dimensions-is-an-element {
+    CREATE TABLE t (a int[][]);
+    INSERT INTO t VALUES ('{1,2}');
+    SELECT a[1] + 1, coalesce(a[1], 0) FROM t;
+}
+expect {
+    2|1
+}
+
+test a-text-subscript-of-a-column-declared-with-more-dimensions-is-text {
+    CREATE TABLE t (a text[][]);
+    INSERT INTO t VALUES ('{a,b}');
+    SELECT a[1] || 'x' FROM t;
+}
+expect {
+    ax
+}
+
+test a-bytea-element-of-a-column-declared-with-more-dimensions-is-not-an-array {
+    CREATE TABLE t (a bytea[][]);
+    INSERT INTO t VALUES (ARRAY['\x0209'::bytea]);
+    SELECT a[1] FROM t;
+}
+expect {
+    \\x0209
+}
+
+test create-table-as-keeps-the-array-type-of-a-column {
+    CREATE TABLE t AS SELECT ARRAY['01','2'] a;
+    SELECT a, a[1], ARRAY[a], array_append(a, '03') FROM t;
+}
+expect {
+    {01,2}|01|{{repeat:1:{}}{01,2}}|{01,2,03}
+}
+
+test create-table-as-with-an-array-column-and-a-null-column {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES (ARRAY[1,2]);
+    CREATE TABLE dst AS SELECT a, NULL AS n FROM src;
+    SELECT a, n IS NULL FROM dst;
+}
+expect {
+    {{repeat:1:{}}1,2}|t
+}
+
+test create-table-as-with-an-array-column-and-a-string-literal {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES (ARRAY[1,2]);
+    CREATE TABLE dst AS SELECT a, 'x' AS t FROM src;
+    SELECT a, t FROM dst;
+}
+expect {
+    {{repeat:1:{}}1,2}|x
+}
+
+test create-table-as-with-an-array-column-and-computed-columns {
+    CREATE TABLE src (a int[]);
+    INSERT INTO src VALUES (ARRAY[1,2]);
+    CREATE TABLE dst AS SELECT a, 1 + 1 AS e, 2.5 AS r, 'x' || 'y' AS t FROM src;
+    SELECT a, e, r, t FROM dst;
+}
+expect {
+    {{repeat:1:{}}1,2}|2|2.5|xy
+}
+
+test create-table-as-with-an-array-from-an-expression-and-a-literal {
+    CREATE TABLE dst AS SELECT ARRAY[1,2] AS a, 'x' AS t;
+    SELECT a[2], t FROM dst;
+}
+expect {
+    2|x
+}
+
+test array-agg-of-arrays-adds-a-dimension {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[1,2]), (ARRAY[3,4])) v(a);
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test array-agg-of-arrays-of-two-dimensions {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[ARRAY[1,2]]), (ARRAY[ARRAY[3,4]])) v(a);
+}
+expect {
+    {{repeat:1:{}}{{repeat:1:{}}{{repeat:1:{}}1,2}},{{repeat:1:{}}{{repeat:1:{}}3,4}}}
+}
+
+test array-of-a-subquery-of-arrays-adds-a-dimension {
+    SELECT ARRAY(SELECT a FROM (VALUES (ARRAY[1,2]), (ARRAY[3,4])) v(a));
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test array-agg-of-arrays-of-different-lengths-is-refused {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[1,2]), (ARRAY[3])) v(a);
+}
+@sqlstate 2202E
+expect error {}
+
+test array-agg-of-arrays-of-different-dimensions-is-refused {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[1,2]), (ARRAY[ARRAY[3,4]])) v(a);
+}
+@sqlstate 2202E
+expect error {}
+
+test array-agg-of-a-null-array-is-refused {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[1,2]), (NULL::int[])) v(a);
+}
+@sqlstate 22004
+expect error {}
+
+test array-agg-of-empty-arrays-is-refused {
+    SELECT array_agg(a) FROM (VALUES ('{}'::int[]), ('{}'::int[])) v(a);
+}
+@sqlstate 2202E
+expect error {}
+
+test array-agg-of-arrays-of-six-dimensions-is-refused {
+    SELECT array_agg(a) FROM (VALUES (ARRAY[[[[[[1]]]]]]), (ARRAY[[[[[[2]]]]]])) v(a);
+}
+@sqlstate 54000
+expect error {}
+
+@skip-if postgres "array_set_element is a Turso function that PostgreSQL does not have"
+test array-set-element-of-an-array-of-two-dimensions-is-refused {
+    SELECT array_set_element(ARRAY[ARRAY[1,2],ARRAY[3,4]], 1, 9);
+}
+@sqlstate 2202E
+expect error {}
+
+test union-of-arrays-prints-arrays {
+    SELECT ARRAY[1,2] UNION SELECT ARRAY[3] ORDER BY 1;
+}
+expect {
+    {1,2}
+    {3}
+}
+
+test union-all-of-arrays-with-order-by-prints-arrays {
+    SELECT ARRAY[3] UNION ALL SELECT ARRAY[1,2] ORDER BY 1;
+}
+expect {
+    {1,2}
+    {3}
+}
+
+test intersect-of-arrays-prints-arrays {
+    SELECT ARRAY[1,2] INTERSECT SELECT ARRAY[1,2];
+}
+expect {
+    {1,2}
+}
+
+test except-of-arrays-prints-arrays {
+    SELECT ARRAY[1,2] EXCEPT SELECT ARRAY[3];
+}
+expect {
+    {1,2}
+}
+
+test union-of-float8-arrays-prints-the-output-of-the-element {
+    SELECT ARRAY[1.5::float8, 1e20::float8] UNION SELECT ARRAY[2::float8] ORDER BY 1;
+}
+expect {
+    {1.5,1e+20}
+    {2}
+}
+
+test values-of-arrays-prints-arrays {
+    VALUES (ARRAY[1,2]), (ARRAY[3]);
+}
+expect {
+    {1,2}
+    {3}
+}
+
+test values-of-one-array-prints-the-array {
+    VALUES (ARRAY[ARRAY[1,2],ARRAY[3,4]]);
+}
+expect {
+    {{repeat:1:{}}{1,2},{3,4}}
+}
+
+test select-distinct-of-an-array-prints-the-array {
+    SELECT DISTINCT ARRAY[1,2];
+}
+expect {
+    {1,2}
+}
+
+test cte-union-of-arrays-prints-arrays {
+    WITH c AS (SELECT ARRAY[1,2] AS a) SELECT a FROM c UNION SELECT ARRAY[3] ORDER BY 1;
+}
+expect {
+    {1,2}
+    {3}
+}
+
+test union-all-of-null-then-an-array-prints-the-array {
+    SELECT NULL UNION ALL SELECT ARRAY[1] ORDER BY 1;
+}
+expect {
+    {1}
+    
+}
+
+test union-all-of-an-array-then-null-prints-the-array {
+    SELECT ARRAY[1,2] UNION ALL SELECT NULL ORDER BY 1;
+}
+expect {
+    {1,2}
+    
+}
+
+test union-all-of-null-then-a-float8-array-prints-the-output-of-the-element {
+    SELECT NULL UNION ALL SELECT ARRAY[1e20::float8] ORDER BY 1;
+}
+expect {
+    {1e+20}
+    
+}
+
+test cast-of-a-compound-subquery-column-types-the-result-by-the-cast {
+    SELECT (s.x)::float8[] FROM (SELECT ARRAY[3] AS x UNION ALL SELECT ARRAY[3]) s LIMIT 1;
+}
+expect {
+    {3}
+}

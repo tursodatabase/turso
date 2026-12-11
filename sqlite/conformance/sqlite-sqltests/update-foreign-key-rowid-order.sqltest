@@ -1,0 +1,69 @@
+@database :memory:
+
+# When foreign key constraints are on and an UPDATE changes a child key or a
+# parent key, also of a NO ACTION constraint, SQLite collects the rowids first and
+# then updates the rows in rowid order, not in the order of the index that the
+# WHERE clause uses. The order decides which row OR IGNORE keeps.
+
+test update-or-ignore-child-key-updates-lowest-rowid-first {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    INSERT INTO p VALUES (1), (2);
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL, pid REFERENCES p(id));
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5, 1), (2, 20, 1.25, 1);
+    UPDATE OR IGNORE t SET u = 30, pid = 2 WHERE m > 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|30|2.5|2
+    2|20|1.25|1
+}
+
+test update-or-ignore-no-action-parent-key-updates-lowest-rowid-first {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL, k INTEGER UNIQUE);
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5, 100), (2, 20, 1.25, 200);
+    CREATE TABLE c(x REFERENCES t(k));
+    UPDATE OR IGNORE t SET u = 30, k = k + 1 WHERE m > 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|30|2.5|101
+    2|20|1.25|200
+}
+
+# The UPDATE changes no key column, so SQLite updates the rows in index order
+# while it scans the index, and OR IGNORE keeps the row with the lowest m.
+test update-or-ignore-without-key-change-updates-in-index-order {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    INSERT INTO p VALUES (1);
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL, pid REFERENCES p(id));
+    CREATE INDEX i ON t(m);
+    INSERT INTO t VALUES (1, 10, 2.5, 1), (2, 20, 1.25, 1);
+    UPDATE OR IGNORE t SET u = 30 WHERE m > 0;
+    SELECT * FROM t ORDER BY a;
+}
+expect {
+    1|10|2.5|1
+    2|30|1.25|1
+}
+
+# A STORED generated column that is a foreign key child key changes when the column
+# it depends on changes, so the UPDATE checks the foreign key.
+test update-or-ignore-generated-child-key-updates-lowest-rowid-first {
+    PRAGMA foreign_keys = ON;
+    CREATE TABLE p(id INTEGER PRIMARY KEY);
+    INSERT INTO p VALUES (11), (21), (31);
+    CREATE TABLE t(a INTEGER PRIMARY KEY, u INTEGER UNIQUE, m REAL, g INT AS (u + 1) STORED REFERENCES p(id));
+    CREATE INDEX i ON t(m);
+    INSERT INTO t(a, u, m) VALUES (1, 10, 2.5), (2, 20, 1.25);
+    UPDATE OR IGNORE t SET u = 30 WHERE m > 0;
+    SELECT a, u, m, g FROM t ORDER BY a;
+}
+expect {
+    1|30|2.5|31
+    2|20|1.25|21
+}

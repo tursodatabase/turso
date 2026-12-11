@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub struct Progress {
+pub(crate) struct Progress {
     bar: ProgressBar,
     enabled: bool,
     terminal: bool,
@@ -15,7 +15,7 @@ pub struct Progress {
 }
 
 impl Progress {
-    pub fn new(enabled: bool) -> Self {
+    pub(crate) fn new(enabled: bool) -> Self {
         let terminal = io::stderr().is_terminal();
         let bar = if enabled && terminal {
             let bar = ProgressBar::new_spinner();
@@ -39,7 +39,7 @@ impl Progress {
         }
     }
 
-    pub fn begin(&mut self, operation: &str) {
+    pub(crate) fn begin(&mut self, operation: &str) {
         self.attempts += 1;
         self.bar.set_prefix(format!(
             "attempt {} | {} passed, {} failed{} |",
@@ -59,7 +59,7 @@ impl Progress {
         });
     }
 
-    pub fn stage(&self, message: &str) {
+    pub(crate) fn stage(&self, message: &str) {
         if !self.enabled {
             return;
         }
@@ -76,7 +76,7 @@ impl Progress {
         }
     }
 
-    pub fn complete(&mut self, error: Option<&anyhow::Error>) {
+    pub(crate) fn complete(&mut self, error: Option<&anyhow::Error>) {
         if let Some(error) = error {
             self.failed += 1;
             if self.enabled {
@@ -89,7 +89,7 @@ impl Progress {
         }
     }
 
-    pub fn finish(&self) {
+    pub(crate) fn finish(&self) {
         self.bar.finish_and_clear();
         if self.enabled {
             eprintln!(

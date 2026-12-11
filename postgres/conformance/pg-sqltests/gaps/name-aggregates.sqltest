@@ -1,0 +1,26 @@
+# Known tursopg gaps against PostgreSQL: min and max of a name
+#
+# PostgreSQL has min and max for text, not for name. A name argument takes the
+# implicit cast name to text, so the result is text and has no subscript.
+# tursopg casts the name too, but does not refuse the subscript of a text:
+# `(text)[0]` gives an empty string.
+#
+# Each test with a `@compat-gap "<kind>:<object>"` label records a known
+# difference: its default `expect` block is PostgreSQL 18's answer and its
+# `expect @tursopg` block is tursopg's current answer. When tursopg gives the
+# PostgreSQL answer, the tursopg run fails with "gap fixed": then delete only
+# `@compat-gap` and the `expect @tursopg` block, and keep the test.
+
+@database :memory:
+
+@compat-gap "function:min and max of a name"
+test max-of-a-name-is-text {
+    CREATE TABLE t (n name);
+    INSERT INTO t VALUES ('abc');
+    SELECT (max(n))[0] FROM t;
+}
+@sqlstate 42804
+expect error {}
+expect @tursopg {
+
+}

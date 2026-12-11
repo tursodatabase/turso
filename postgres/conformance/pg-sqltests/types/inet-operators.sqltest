@@ -1,0 +1,262 @@
+# The operators of inet and cidr that PostgreSQL has in
+# src/backend/utils/adt/network.c, with the answers of PostgreSQL 18.
+
+@database :memory:
+
+test inet-subnet-of-1 {
+    SELECT '10.1.2.3/8'::inet << '10.0.0.0/8'::inet;
+}
+expect {
+    f
+}
+
+test inet-subnet-of-2 {
+    SELECT '10.0.0.0/8'::inet << '10.0.0.0/8'::inet;
+}
+expect {
+    f
+}
+
+test inet-supernet-of-1 {
+    SELECT '10.0.0.0/8'::inet >> '10.1.0.0/16'::inet;
+}
+expect {
+    t
+}
+
+test inet-overlap-1 {
+    SELECT '10.0.0.1'::inet && '10.0.0.0/8'::inet;
+}
+expect {
+    t
+}
+
+test inet-overlap-2 {
+    SELECT '10.0.0.1'::inet && '11.0.0.0/8'::inet;
+}
+expect {
+    f
+}
+
+test inet-overlap-3 {
+    SELECT '::1'::inet && '10.0.0.0/8'::inet;
+}
+expect {
+    f
+}
+
+test inet-subnet-of-3 {
+    SELECT '10.1.2.3'::inet << '10.0.0.0/8';
+}
+expect {
+    t
+}
+
+test inet-subnet-of-4 {
+    SELECT '10.1.2.3'::cidr << '10.0.0.0/8'::cidr;
+}
+expect {
+    t
+}
+
+test inet-bitwise-not-1 {
+    SELECT ~ '10.0.0.1'::inet;
+}
+expect {
+    245.255.255.254
+}
+
+test inet-bitwise-not-2 {
+    SELECT ~ '::1'::inet;
+}
+expect {
+    ffff:ffff:ffff:ffff:ffff:ffff:ffff:fffe
+}
+
+test inet-bitwise-and-1 {
+    SELECT '10.0.0.1'::inet & '0.0.0.255'::inet;
+}
+expect {
+    0.0.0.1
+}
+
+test inet-bitwise-or-1 {
+    SELECT '10.0.0.1'::inet | '0.0.0.255'::inet;
+}
+expect {
+    10.0.0.255
+}
+
+test inet-bitwise-and-2 {
+    SELECT '10.0.0.1/24'::inet & '0.0.0.255/16'::inet;
+}
+expect {
+    0.0.0.1/24
+}
+
+test inet-bitwise-and-3 {
+    SELECT '10.0.0.1'::inet & '::1'::inet;
+}
+@sqlstate 22023
+expect error {
+    cannot AND inet values of different sizes
+}
+
+test inet-bitwise-or-2 {
+    SELECT '10.0.0.1'::inet | '::1'::inet;
+}
+@sqlstate 22023
+expect error {
+    cannot OR inet values of different sizes
+}
+
+test inet-plus-1 {
+    SELECT '10.0.0.1'::inet + 5;
+}
+expect {
+    10.0.0.6
+}
+
+test inet-plus-2 {
+    SELECT 5 + '10.0.0.1'::inet;
+}
+expect {
+    10.0.0.6
+}
+
+test inet-plus-3 {
+    SELECT '10.0.0.255'::inet + 1;
+}
+expect {
+    10.0.1.0
+}
+
+test inet-minus-1 {
+    SELECT '10.0.0.1'::inet - 1;
+}
+expect {
+    10.0.0.0
+}
+
+test inet-minus-2 {
+    SELECT '10.0.0.1'::inet - 5;
+}
+expect {
+    9.255.255.252
+}
+
+test inet-plus-4 {
+    SELECT '255.255.255.255'::inet + 1;
+}
+@sqlstate 22003
+expect error {
+    result is out of range
+}
+
+test inet-plus-5 {
+    SELECT '10.0.0.1'::inet + 9223372036854775807;
+}
+@sqlstate 22003
+expect error {
+    result is out of range
+}
+
+test inet-plus-6 {
+    SELECT '::1'::inet + 100000000000000;
+}
+expect {
+    ::5af3:107a:4001
+}
+
+test inet-minus-3 {
+    SELECT '10.0.0.5'::inet - '10.0.0.1'::inet;
+}
+expect {
+    4
+}
+
+test inet-minus-4 {
+    SELECT '10.0.0.1'::inet - '10.0.0.5'::inet;
+}
+expect {
+    -4
+}
+
+test inet-minus-5 {
+    SELECT '::1'::inet - '10.0.0.1'::inet;
+}
+@sqlstate 22023
+expect error {
+    cannot subtract inet values of different sizes
+}
+
+test inet-minus-6 {
+    SELECT '::ffff:ffff:ffff:ffff:ffff'::inet - '::'::inet;
+}
+@sqlstate 22003
+expect error {
+    result is out of range
+}
+
+test inet-plus-7 {
+    SELECT '10.0.0.1'::inet + '5';
+}
+expect {
+    10.0.0.6
+}
+
+test inet-times-1 {
+    SELECT '10.0.0.1'::inet * 2;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: inet \* integer
+}
+
+test inet-plus-8 {
+    SELECT '10.0.0.1'::inet + 'x'::text;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: inet \+ text
+}
+
+test inet-plus-9 {
+    SELECT '10.0.0.1'::inet + '10.0.0.2'::inet;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: inet \+ inet
+}
+
+@compat-gap "operator:inet <<= inet"
+test inet-subnet-or-equal-operator {
+    SELECT '10.0.0.0/8'::inet <<= '10.0.0.0/8'::inet;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    Unsupported operator: <<=
+}
+
+@compat-gap "operator:inet >>= inet"
+test inet-supernet-or-equal-operator {
+    SELECT '10.0.0.0/8'::inet >>= '10.0.0.0/8'::inet;
+}
+expect {
+    t
+}
+@sqlstate 0A000
+expect @tursopg error {
+    Unsupported operator: >>=
+}
+
+test inet-plus-a-decimal {
+    SELECT '10.0.0.1'::inet + 1.5;
+}
+@sqlstate 42883
+expect error {
+    operator does not exist: inet \+ numeric
+}

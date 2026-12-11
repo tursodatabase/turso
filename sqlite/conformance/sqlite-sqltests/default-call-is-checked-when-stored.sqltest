@@ -1,0 +1,31 @@
+@database :memory:
+
+test create-table-accepts-default-with-unknown-function {
+    CREATE TABLE t(x DEFAULT (nosuch()), y);
+    INSERT INTO t(y) VALUES (1);
+}
+expect error {
+    nosuch
+}
+
+test default-with-bad-call-does-not-stop-other-statements {
+    CREATE TABLE t(x DEFAULT (abs(1,2)), y);
+    CREATE TABLE u(x DEFAULT (count(*)), y);
+    INSERT INTO t(x, y) VALUES (1, 2);
+    INSERT INTO u(x, y) VALUES (3, 4);
+    SELECT x, y FROM t UNION ALL SELECT x, y FROM u;
+}
+expect {
+    1|2
+    3|4
+}
+
+test add-column-accepts-default-with-unknown-function {
+    CREATE TABLE t(y);
+    ALTER TABLE t ADD COLUMN x DEFAULT (nosuch());
+    INSERT INTO t(x, y) VALUES (1, 2);
+    SELECT x, y FROM t;
+}
+expect {
+    1|2
+}

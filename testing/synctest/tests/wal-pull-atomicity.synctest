@@ -1,0 +1,452 @@
+# Atomicity of WAL pulls, pushes and checkpoints while the app uses other connections of
+# the same client (tursodatabase/turso#11984). `init ungated` makes connections that do not
+# check the sync busy gate of the SDK, as in the JavaScript binding.
+#
+# In every order of the tasks: no local change is lost, pushed twice or overwritten by a
+# pull, and a transaction never sees a part of a pull.
+
+# A local update of a row that the pull also changes stays after the pull and is pushed.
+test local-update-of-pulled-row-wins {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'base');
+    a init ungated
+    a.w exec INSERT INTO t VALUES (0, 'pushed');
+    a push
+    server exec UPDATE t SET y = 'remote' WHERE x = 1;
+    interleave {
+        a pull &pull
+        a.w exec UPDATE t SET y = 'local' WHERE x = 1; &upd
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait upd
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    a pull
+    a.w exec UPDATE t SET y = 'local' WHERE x = 1;
+    a push
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed
+        1|local
+    }
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed
+        1|local
+    }
+}
+
+# A local delete during a pull stays deleted.
+test local-delete-during-pull-stays {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'a');
+    server exec INSERT INTO t VALUES (2, 'b');
+    a init ungated
+    a.w exec INSERT INTO t VALUES (0, 'pushed');
+    a push
+    server exec INSERT INTO t VALUES (3, 'remote');
+    interleave {
+        a pull &pull
+        a.w exec DELETE FROM t WHERE x = 1; &del
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait del
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    a pull
+    a.w exec DELETE FROM t WHERE x = 1;
+    a push
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed
+        2|b
+        3|remote
+    }
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed
+        2|b
+        3|remote
+    }
+}
+
+# The app's connection uses the new schema after a pull of a remote ALTER TABLE.
+test remote-alter-during-app-statements {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    server exec INSERT INTO t VALUES (1, 'a');
+    a init ungated
+    a.w exec INSERT INTO t VALUES (0, 'pushed');
+    a push
+    server exec ALTER TABLE t ADD COLUMN z TEXT DEFAULT 'zz';
+    server exec INSERT INTO t VALUES (2, 'b', 'remote');
+    interleave {
+        a pull &pull
+        a.w exec INSERT INTO t(x, y) VALUES (3, 'local');
+            SELECT count(*) FROM t; &app
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait app
+    expect {
+        3
+    }
+    or {
+        4
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    a pull
+    a.w exec INSERT OR IGNORE INTO t(x, y) VALUES (3, 'local');
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed|zz
+        1|a|zz
+        2|b|remote
+        3|local|zz
+    }
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed|zz
+        1|a|zz
+        2|b|remote
+        3|local|zz
+    }
+}
+
+# A table that the pull creates is usable on the app's connection right after the pull.
+test remote-create-table-during-app-insert {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init ungated
+    a.w exec INSERT INTO t VALUES (0, 'pushed');
+    a push
+    server exec CREATE TABLE r(x INTEGER PRIMARY KEY);
+    server exec INSERT INTO r VALUES (1);
+    interleave {
+        a pull &pull
+        a.w exec INSERT INTO t VALUES (1, 'local'); &app
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait app
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    a pull
+    a.w exec INSERT OR IGNORE INTO t VALUES (1, 'local');
+    a.w exec INSERT INTO r VALUES (2);
+    a push
+    server exec SELECT * FROM r ORDER BY x;
+    expect {
+        1
+        2
+    }
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|pushed
+        1|local
+    }
+}
+
+# A sync (push, then pull) and a local transaction lose and duplicate nothing.
+test sync-and-local-transaction {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init ungated
+    a.w exec INSERT INTO t VALUES (0, 'first');
+    server exec INSERT INTO t VALUES (1, 'remote');
+    interleave {
+        a sync &sync
+        a.w exec BEGIN;
+            INSERT INTO t VALUES (2, 'local');
+            UPDATE t SET y = 'changed' WHERE x = 0;
+            COMMIT; &tx
+    }
+    wait sync
+    expect {
+        true
+    }
+    or {
+        false
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait tx
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    a.w close
+    a sync
+    a.w exec INSERT OR IGNORE INTO t VALUES (2, 'local');
+    a.w exec UPDATE t SET y = 'changed' WHERE x = 0;
+    a sync
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|changed
+        1|remote
+        2|local
+    }
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|changed
+        1|remote
+        2|local
+    }
+}
+
+# A checkpoint and a local insert lose nothing.
+test checkpoint-and-ungated-insert {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init ungated
+    a.w exec INSERT INTO t VALUES (0, 'first');
+    a push
+    server exec INSERT INTO t VALUES (1, 'remote');
+    a pull
+    interleave {
+        a checkpoint &cp
+        a.w exec INSERT INTO t VALUES (2, 'local'); &ins
+    }
+    wait cp
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait ins
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    a.w exec INSERT OR IGNORE INTO t VALUES (2, 'local');
+    a push
+    server exec INSERT INTO t VALUES (3, 'remote');
+    a pull
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|first
+        1|remote
+        2|local
+        3|remote
+    }
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|first
+        1|remote
+        2|local
+        3|remote
+    }
+}
+
+# Pull, push and a local insert at the same time. The local change is pushed once.
+test pull-push-and-local-insert {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y INTEGER);
+    server exec CREATE TABLE log(v TEXT PRIMARY KEY);
+    a init ungated
+    a.w exec INSERT INTO log(v) VALUES ('first');
+    a push
+    server exec INSERT INTO log(v) VALUES ('remote');
+    interleave {
+        a pull &pull
+        a push &push
+        a.w exec INSERT INTO log(v) VALUES ('local'); &ins
+    }
+    wait pull
+    expect {
+        true
+    }
+    or {
+        false
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait push
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait ins
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    a.w exec INSERT OR IGNORE INTO log(v) VALUES ('local');
+    a sync
+    a sync
+    server exec SELECT v, count(*) FROM log GROUP BY v ORDER BY v;
+    expect {
+        first|1
+        local|1
+        remote|1
+    }
+    a.w exec SELECT v, count(*) FROM log GROUP BY v ORDER BY v;
+    expect {
+        first|1
+        local|1
+        remote|1
+    }
+}
+
+# A counter that the app increments during a pull keeps every increment.
+test counter-increments-during-pull {
+    server exec CREATE TABLE c(id INTEGER PRIMARY KEY, n INTEGER);
+    server exec INSERT INTO c VALUES (1, 0);
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY);
+    a init ungated
+    a.w exec UPDATE c SET n = n + 1 WHERE id = 1;
+    a push
+    server exec INSERT INTO t VALUES (1);
+    interleave {
+        a pull &pull
+        a.w exec BEGIN;
+            UPDATE c SET n = n + 1 WHERE id = 1;
+            UPDATE c SET n = n + 1 WHERE id = 1;
+            COMMIT; &inc
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait inc
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    a.w close
+    a pull
+    a push
+    # n is 1 plus the increments that committed: 0 or 2 of them, never 1.
+    a.w exec SELECT n IN (1, 3) FROM c;
+    expect {
+        1
+    }
+    server exec SELECT n IN (1, 3) FROM c;
+    expect {
+        1
+    }
+    a.w exec SELECT n FROM c;
+    server exec SELECT n FROM c;
+}
+
+# Gated: a pull that waits for the app's write transaction does not push its rolled-back rows.
+test pull-waits-for-app-transaction-that-rolls-back {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a.w exec BEGIN IMMEDIATE;
+    a.w exec INSERT INTO t VALUES (2, 'rolled-back');
+    server exec INSERT INTO t VALUES (1, 'remote');
+    a pull &pull
+    step pull 50
+    a.w exec ROLLBACK;
+    wait pull
+    expect {
+        true
+    }
+    a.w exec INSERT INTO t VALUES (3, 'local');
+    a push
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        3|local
+    }
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        1|remote
+        3|local
+    }
+}
+
+# Gated: app writes, a pull and a checkpoint at the same time.
+test gated-pull-checkpoint-and-local-insert {
+    server exec CREATE TABLE t(x INTEGER PRIMARY KEY, y TEXT);
+    a init
+    a.w exec INSERT INTO t VALUES (0, 'first');
+    a push
+    server exec INSERT INTO t VALUES (1, 'remote');
+    interleave {
+        a pull &pull
+        a.w exec INSERT INTO t VALUES (2, 'local'); &ins
+        a.r exec SELECT count(*) FROM t; &read
+    }
+    wait pull
+    expect {
+        true
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait ins
+    expect {
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    wait read
+    expect {
+        1
+    }
+    or {
+        2
+    }
+    or {
+        3
+    }
+    or error {
+        busy|locked|another sync operation
+    }
+    a.w exec INSERT OR IGNORE INTO t VALUES (2, 'local');
+    a checkpoint
+    a sync
+    server exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|first
+        1|remote
+        2|local
+    }
+    a.w exec SELECT * FROM t ORDER BY x;
+    expect {
+        0|first
+        1|remote
+        2|local
+    }
+}

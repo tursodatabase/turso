@@ -731,33 +731,61 @@ fn test_sequence_watermark_tracks_lowest_active_allocation() {
     let mv_store = db.get_mvcc_store();
     let pager = conn.get_pager();
 
-    mv_store.set_sequence_watermark("turso_cdc_pk_autoincrement", 13);
+    mv_store.set_sequence_watermark(
+        turso_core::schema::ident::SqliteIdentRules::get(),
+        "turso_cdc_pk_autoincrement",
+        13,
+    );
     let tx1 = mv_store.begin_tx(pager.clone()).unwrap();
     let tx2 = mv_store.begin_tx(pager.clone()).unwrap();
     mv_store
-        .register_sequence_allocation(tx1, "turso_cdc_pk_autoincrement", 10)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx1,
+            "turso_cdc_pk_autoincrement",
+            10,
+        )
         .unwrap();
     mv_store
-        .register_sequence_allocation(tx2, "turso_cdc_pk_autoincrement", 12)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx2,
+            "turso_cdc_pk_autoincrement",
+            12,
+        )
         .unwrap();
     mv_store
-        .register_sequence_allocation(tx1, "turso_cdc_pk_autoincrement", 11)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx1,
+            "turso_cdc_pk_autoincrement",
+            11,
+        )
         .unwrap();
 
     assert_eq!(
-        mv_store.sequence_watermark("turso_cdc_pk_autoincrement"),
+        mv_store.sequence_watermark(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            "turso_cdc_pk_autoincrement"
+        ),
         Some(10)
     );
 
     commit_tx(mv_store.clone(), &conn, tx1).unwrap();
     assert_eq!(
-        mv_store.sequence_watermark("turso_cdc_pk_autoincrement"),
+        mv_store.sequence_watermark(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            "turso_cdc_pk_autoincrement"
+        ),
         Some(12)
     );
 
     mv_store.rollback_tx(tx2, pager, conn.as_ref(), turso_core::MAIN_DB_ID);
     assert_eq!(
-        mv_store.sequence_watermark("turso_cdc_pk_autoincrement"),
+        mv_store.sequence_watermark(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            "turso_cdc_pk_autoincrement"
+        ),
         Some(13)
     );
 }
@@ -770,7 +798,7 @@ fn test_sequence_watermark_function_returns_current_watermark_without_active_all
     let pager = conn.get_pager();
 
     conn.execute("CREATE SEQUENCE s").unwrap();
-    mv_store.set_sequence_watermark("s", 42);
+    mv_store.set_sequence_watermark(turso_core::schema::ident::SqliteIdentRules::get(), "s", 42);
     let rows = get_rows(&conn, "SELECT sequence_watermark_experimental('s')");
 
     assert_eq!(rows.len(), 1);
@@ -778,7 +806,12 @@ fn test_sequence_watermark_function_returns_current_watermark_without_active_all
 
     let tx_id = mv_store.begin_tx(pager.clone()).unwrap();
     mv_store
-        .register_sequence_allocation(tx_id, "s", 10)
+        .register_sequence_allocation(
+            turso_core::schema::ident::SqliteIdentRules::get(),
+            tx_id,
+            "s",
+            10,
+        )
         .unwrap();
     let rows = get_rows(&conn, "SELECT sequence_watermark_experimental('s')");
 
@@ -979,7 +1012,7 @@ fn test_short_version_chain_has_no_unused_capacity() {
     }
 }
 
-/// `drop_unused_row_versions_and_slots` removes emptied SkipMap entries.
+/// `drop_unused_row_versions_unlink_empty_at` removes emptied SkipMap entries.
 #[test]
 fn test_gc_with_slot_removal_drops_empty_skipmap_entries() {
     let db = MvccTestDb::new();
@@ -998,7 +1031,9 @@ fn test_gc_with_slot_removal_drops_empty_skipmap_entries() {
 
     // The slot-removing GC variant collects the garbage AND drops the slot.
     // No concurrent writers exist in this test, satisfying the caller contract.
-    let dropped = db.mvcc_store.drop_unused_row_versions_and_slots();
+    let dropped = db
+        .mvcc_store
+        .drop_unused_row_versions_unlink_empty_at(WalPos::STAGED);
     assert_eq!(dropped, 1);
     assert!(
         db.mvcc_store.rows.get(&row_id).is_none(),

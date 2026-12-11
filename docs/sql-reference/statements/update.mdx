@@ -34,6 +34,8 @@ The optional `OR` clause specifies how to handle constraint violations during th
 | `IGNORE` | Skip the row that caused the constraint violation and continue processing remaining rows. |
 | `REPLACE` | Delete the conflicting row before updating the current row. If a NOT NULL constraint fails and there is no DEFAULT value, the statement behaves as `ABORT`. |
 
+Conflict algorithms do not apply to foreign key violations. If a statement leaves a violation of an immediate foreign key, it fails with `FOREIGN KEY constraint failed` and its changes are undone. In autocommit mode, a violation of a deferred foreign key has the same result. Thus `FAIL` does not keep the changes of a statement that leaves one of these violations.
+
 ```sql
 UPDATE OR IGNORE employees
 SET department = 'Engineering'
@@ -93,6 +95,8 @@ WHERE inventory.product_id = order_items.product_id
 
 When the target table also appears in the `FROM` clause, it refers to a second instance of that table that can be used for self-joins.
 
+As in SQLite, an aggregate function in a `SET` expression of an `UPDATE ... FROM` aggregates over all the joined rows. This includes an aggregate in a subquery that names only columns of the target or of the `FROM` tables, such as `(SELECT max(u.v))`. The join then gives one row, so the statement updates at most one target row. Without `FROM`, such an aggregate is an error. The PostgreSQL frontend refuses an aggregate in `SET` also with `FROM`, as PostgreSQL does.
+
 ### WHERE Clause
 
 The `WHERE` clause restricts which rows are updated. Only rows where the expression evaluates to true are modified. If the `WHERE` clause is omitted, every row in the table is updated.
@@ -100,6 +104,8 @@ The `WHERE` clause restricts which rows are updated. Only rows where the express
 ### RETURNING Clause
 
 The `RETURNING` clause causes the `UPDATE` statement to return the new values of each modified row. The result columns can be expressions referencing the updated column values.
+
+If the table has an alias, `RETURNING` names the table by its table name, as in SQLite: after `UPDATE t AS x SET ...`, `RETURNING t.a` works and `RETURNING x.a` fails. The PostgreSQL frontend names the table by its alias, as PostgreSQL does: `RETURNING x.a` works and `RETURNING t.a` fails.
 
 ```sql
 UPDATE accounts

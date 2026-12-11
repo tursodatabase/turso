@@ -189,6 +189,6 @@ fn caverphone(src: &str) -> String {
     res
 }
 
-pub fn caver_str(input: Option<&str>) -> Option<String> {
+pub(crate) fn caver_str(input: Option<&str>) -> Option<String> {
     input.map(caverphone)
 }

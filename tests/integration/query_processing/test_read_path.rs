@@ -1577,20 +1577,20 @@ fn nth_value_reads_from_saved_rows_without_an_accumulator() {
 
     let missing_row_target = instructions
         .iter()
-        .find_map(|(instruction, _)| match instruction {
+        .find_map(|instruction| match instruction {
             Insn::SeekRowid { target_pc, .. } => Some(target_pc.as_offset_int() as usize),
             _ => None,
         })
         .expect("nth_value must read its answer from the saved window rows");
     assert!(
         matches!(
-            &instructions[missing_row_target].0,
+            &instructions[missing_row_target],
             Insn::Halt { on_error: None, .. }
         ),
         "a missing saved row must stop execution instead of returning NULL"
     );
     assert!(
-        instructions.iter().all(|(instruction, _)| !matches!(
+        instructions.iter().all(|instruction| !matches!(
             instruction,
             Insn::AggStep { .. } | Insn::AggValue { .. }
         )),

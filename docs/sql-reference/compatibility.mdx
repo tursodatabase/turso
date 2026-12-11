@@ -16,7 +16,6 @@ These features extend Turso beyond SQLite compatibility:
 
 | Feature | Description |
 |---------|-------------|
-| [CREATE TYPE](/docs/sql-reference/statements/create-type) | User-defined types for STRICT tables |
 | [CREATE MATERIALIZED VIEW](/docs/sql-reference/statements/create-materialized-view) | Live materialized views with incremental maintenance |
 | [BEGIN CONCURRENT](/docs/sql-reference/statements/transactions#begin-concurrent) | Optimistic concurrent write transactions (MVCC) |
 | [Vector functions](/docs/sql-reference/functions/vector) | Vector storage, distance calculations, similarity search |
@@ -72,19 +71,22 @@ persisted OIDs when created, and column `attrelid` values identify those relatio
 which come from the running binary and are not stored in the database file,
 and the comments that statements wrote, which are stored in the file. `COMMENT ON`
 stores the comment of a table, view, materialized view, index, sequence, table
-column or schema, in the transaction of the statement, and `COMMENT ON
-... IS NULL` removes it. `COMMENT ON` a built-in object, such as the schema
-`public`, fails with SQLSTATE 0A000, so its built-in comment stays. Dropping the relation, the column or the schema
+column, schema or function, in the transaction of the statement, and `COMMENT ON
+... IS NULL` removes it. `COMMENT ON SCHEMA public` replaces or removes the
+built-in comment of `public`. `COMMENT ON` any other built-in object, such as the
+schema `pg_catalog` or the schema `information_schema`, fails with SQLSTATE
+0A000, so its built-in comment stays. PostgreSQL stores the comment. Dropping the relation, the column,
+the function or the schema
 deletes its comments. `obj_description(oid, 'pg_class')`,
-`obj_description(oid, 'pg_namespace')` and `col_description(table_oid,
-column_number)` read them. `COMMENT ON` any other kind of object, such as a
-type, a function or a constraint, on a column of a view, and on a catalog
+`obj_description(oid, 'pg_namespace')`, `obj_description(oid, 'pg_proc')` and
+`col_description(table_oid, column_number)` read them. `COMMENT ON` any other kind of object, such as a
+type or a constraint, on a column of a view, and on a catalog
 relation such as `pg_class`, fails with SQLSTATE 0A000. So does `COMMENT ON
 INDEX` for the index of a `PRIMARY KEY` or `UNIQUE` constraint, such as
 `t_pkey`. A call of `obj_description` or `col_description` fails with SQLSTATE
 0A000 in a column `DEFAULT`, in a `CHECK` constraint, in an index, and with an
 aggregate or window function in an argument, such as `obj_description(max(oid),
-'pg_class')`; an aggregate inside a subquery in the argument works. Only the owner of a relation or a superuser comments on it,
+'pg_class')`; an aggregate inside a subquery in the argument works. Only the owner of a relation or a function, or a superuser, comments on it,
 and only a superuser comments on a schema. A new database has the built-in
 `standard public schema` comment of `public`, so `pg_dump` does not emit an
 empty `COMMENT ON SCHEMA` statement for it. Every role reads `pg_description`,
@@ -94,6 +96,11 @@ The public schema reports `pg_database_owner` as its owner, with `CREATE` and
 `USAGE` for that role and `USAGE` for `PUBLIC`, matching PostgreSQL's defaults.
 The catalogs and role-name lookup expose this built-in role alongside `turso`.
 This metadata does not implement role management or permission enforcement.
+
+In PostgreSQL mode, a name in double quotes keeps its case, and two names that
+differ only in case are two names. The parser puts an unquoted name in lower
+case, and after that the names of schemas, tables, columns, indexes and
+sequences are compared exactly, so `"Api"` and `api` are two schemas.
 
 PostgreSQL schema catalogs preserve mixed-case table and column names, including
 declared primary-key, unique, and foreign-key constraint names, in dumps.
@@ -105,6 +112,14 @@ The PostgreSQL frontend executes each `CREATE SCHEMA` or `DROP SCHEMA` statement
 as one operation, including its schema elements or cascading drops.
 An error or cancellation before commit rolls back the whole operation.
 Cancellation after commit does not undo the changes.
+
+A schema is a row of `pg_namespace`, and the oid of the row identifies the schema.
+A new database has `public` with oid 2200. `DROP SCHEMA public` drops it like any
+other schema, and `CREATE SCHEMA public` then creates a schema with a new oid, as
+in PostgreSQL. `CREATE SCHEMA` with the name of a built-in schema fails with
+SQLSTATE 42P06. `DROP SCHEMA pg_catalog` and `DROP SCHEMA pg_toast` fail with
+SQLSTATE 2BP01, as in PostgreSQL. `DROP SCHEMA information_schema` fails with
+SQLSTATE 0A000, where PostgreSQL drops the schema.
 
 ## See Also
 

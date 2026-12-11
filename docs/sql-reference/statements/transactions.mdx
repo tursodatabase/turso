@@ -66,6 +66,10 @@ UPDATE accounts SET balance = balance - 100 WHERE name = 'Alice';
 END;
 ```
 
+<Info>
+In MVCC mode a commit can return to the caller before it finishes, for example while it waits for I/O. Until the transaction is committed, every other statement on the same connection returns `SQLITE_BUSY`, including a statement that started before the commit. Other connections are not affected.
+</Info>
+
 ## ROLLBACK
 
 The ROLLBACK statement aborts the current transaction and reverts all changes made since BEGIN. The database is left in the state it was in before the transaction started.
@@ -183,6 +187,25 @@ When COMMIT is issued, Turso checks whether any other transaction has modified t
 - If a write-write conflict is detected, the COMMIT fails and the transaction must be rolled back and retried.
 
 This provides **snapshot isolation**: each transaction sees a consistent view of the database as of its first statement, without blocking other writers.
+
+Snapshot isolation does not stop write skew: two transactions that each read a row that the other one changes, and write different rows, can both commit. Foreign key checks only read, so this applies to them when `PRAGMA foreign_keys = ON`:
+
+- Transaction A deletes a parent row, or changes its key.
+- Transaction B inserts a child row of it, or changes a child row to point to it.
+- Both pass their foreign key checks and commit.
+
+Only one of the two must use `BEGIN CONCURRENT`. The other can be a `BEGIN` transaction or a single statement. The child row then references a parent key that does not exist. `ON DELETE CASCADE`, `ON UPDATE CASCADE` and `SET NULL` actions have the same problem. `PRAGMA foreign_key_check` reports such rows.
+
+To make the two transactions conflict, write the parent row in each transaction that writes a child row. A single `INSERT` or `UPDATE` on the child table must also go in a transaction with this parent write:
+
+```sql
+BEGIN CONCURRENT;
+UPDATE parent SET id = id WHERE id = 2;  -- puts the parent row in the write set of this transaction
+INSERT INTO child VALUES (1, 2);
+COMMIT;
+```
+
+If a statement fails with a write-write conflict, the transaction is rolled back. Do not run the next statements. Each one would run and commit as a separate transaction, and it can add the orphan row. Retry the whole transaction. Two transactions that write the same parent row this way also conflict with each other.
 
 ### Example
 

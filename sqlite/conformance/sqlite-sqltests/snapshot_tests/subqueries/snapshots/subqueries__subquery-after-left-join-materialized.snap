@@ -19,131 +19,106 @@ info:
   database: ':memory:'
 ---
 QUERY PLAN
-|--HASH JOIN history_txt AS t
-|--MATERIALIZE h
+|--SCAN h
 |  |--SCAN history_txt
 |  `--USE SORTER FOR GROUP BY
-|--SCAN h
-`--SCAN watchlist AS w
+|--SEARCH w USING COVERING INDEX ephemeral_watchlist_t1 (name>?)
+`--SEARCH t USING COVERING INDEX ephemeral_history_txt_t2 (price=?) LEFT-JOIN
 
 BYTECODE
-addr  opcode              p1   p2   p3  p4                                          p5  comment
-   0  Init                 0  116    0                                               0  Start at 116
-   1  Gosub                3    3    0                                               0
-   2  Goto                 0   50    0                                               0
-   3  Once                49    0    0                                               0  goto 49
-   4  OpenEphemeral        0    1    0                                               0  cursor=0 is_table=true
-   5  Null                 0   11    0                                               0  r[11]=NULL
-   6  SorterOpen           1    2    0  k(1,B)                                       0  cursor=1
-   7  Integer              0    8    0                                               0  r[8]=0; clear group by abort flag
-   8  Null                 0    9    0                                               0  r[9]=NULL; initialize group by comparison registers to NULL
-   9  Gosub               15   46    0                                               0  ; go to clear accumulator subroutine
-  10  OpenRead             3    3    0  k(3,B,B)                                     0  table=history_txt, root=3, iDb=0
-  11  Rewind               3   17    0                                               0  Rewind table history_txt
-  12    ColumnRange        3    0   13  2                                            0  r[13..14]=history_txt.type_id..price
-  13    RealAffinity      14    0    0                                               0
-  14    MakeRecord        13    2   12                                               0  r[12]=mkrec(r[13..14])
-  15    SorterInsert       1   12    0  0                                            0  key=r[12]
-  16  Next                 3   12    0                                               1
-  17  OpenPseudo           2   12    2                                               0  2 columns in r[12]
-  18  SorterSort           1   33    0                                               0
-  19    SorterData         1   12    2                                               0  r[12]=data
-  20    Column             2    0   16                                               0  r[16]=pseudo.column 0
-  21    Compare            9   16    1  k(1, Binary)                                 0  r[9..9]==r[16..16]
-  22    Jump              23   27   23                                               0  ; start new group if comparison is not equal
-  23    Gosub              6   37    0                                               0  ; check if ended group had data, and output if so
-  24    Move              16    9    1                                               0  r[9..9]=r[16..16]
-  25    IfPos              8   49    0                                               0  r[8]>0 -> r[8]-=0, goto 49; check abort flag
-  26    Gosub             15   46    0                                               0  ; goto clear accumulator subroutine
-  27    Column             2    1   17                                               0  r[17]=pseudo.column 1
-  28    AggStep            0   17   11  avg                                          0  accum=r[11] step(r[17])
-  29    If                 7   31    0                                               0  if r[7] goto 31; don't emit group columns if continuing existing group
-  30    Column             2    0   10                                               0  r[10]=pseudo.column 0
-  31    Integer            1    7    0                                               0  r[7]=1; indicate data in accumulator
-  32  SorterNext           1   19    0                                               0
-  33  Gosub                6   37    0                                               0  ; emit row for final group
-  34  Goto                 0   49    0                                               0  ; group by finished
-  35  Integer              1    8    0                                               0  r[8]=1
-  36  Return               6    0    0                                               0
-  37  IfPos                7   39    0                                               0  r[7]>0 -> r[7]-=0, goto 39; output group by row subroutine start
-  38  Return               6    0    0                                               0
-  39  AggFinal             0   11    0  avg                                          0  accum=r[11]
-  40  Copy                10    4    0                                               0  r[4]=r[10]
-  41  Copy                11    5    0                                               0  r[5]=r[11]
-  42  MakeRecord           4    2   18                                               0  r[18]=mkrec(r[4..5]); for
-  43  NewRowid             0   19    0                                               0  r[19]=rowid
-  44  Insert               0   18   19                                               4  intkey=r[19] data=r[18]
-  45  Return               6    0    0                                               0
-  46  Null                 0   10   11                                               0  r[10..11]=NULL; clear accumulator subroutine start
-  47  Integer              0    7    0                                               0  r[7]=0
-  48  Return              15    0    0                                               0
-  49  Return               3    0    0                                               0
-  50  Null                 0   21    0                                               0  r[21]=NULL
-  51  OpenRead             4    2    0  k(2,B,B)                                     0  table=watchlist, root=2, iDb=0
-  52  OpenRead             5    3    0  k(3,B,B)                                     0  table=history_txt, root=3, iDb=0
-  53  Integer              0   22    0                                               0  r[22]=0
-  54  Once                64    0    0                                               0  goto 64
-  55  OpenRead             6    2    0  k(2,B,B)                                     0  table=watchlist, root=2, iDb=0
-  56  Rewind               6   63    0                                               0  Rewind table watchlist
-  57    RowId              6   23    0                                               0  r[23]=watchlist.rowid
-  58    Affinity          23    1    0                                               0  r[23..24] = C
-  59    RowId              6   24    0                                               0  r[24]=watchlist.rowid
-  60    Column             6    1   25                                               0  r[25]=watchlist.name
-  61    HashBuild          6   23    1  r=[1] budget=67108864 payload=r[24]..r[25]   0
-  62  Next                 6   57    0                                               0
-  63  HashBuildFinalize    1    0    0                                               0
-  64  HashProbeInit        1    0    0                                               0
-  65  Rewind               5   87    0                                               0  Rewind table history_txt
-  66    Column             5    1   26                                               0  r[26]=history_txt.price
-  67    RealAffinity      26    0    0                                               0
-  68    Affinity          26    1    0                                               0  r[26..27] = C
-  69    RowId              5   29    0                                               0  r[29]=history_txt.rowid
-  70    Integer            0   30    0                                               0  r[30]=0
-  71    HashProbe          1   26    1  r[31]=86 payload=r[27]..r[28]                0
-  72    HashMarkMatched    1    0    0                                               0
-  73    Gosub             32   75    0                                               0
-  74    Goto               0   83    0                                               0
-  75    Rewind             0   82    0                                               0  Rewind  ephemeral()
-  76      Column           0    1    2                                               0  r[2]=ephemeral().avgp
-  77      Copy            28   34    0                                               0  r[34]=r[28]
-  78      Copy             2   35    0                                               0  r[35]=r[2]
-  79      Le              34   35   81  Binary                                       0  if r[34]<=r[35] goto 81
-  80      AggStep          0   36   21  count                                        0  accum=r[21] step(r[36])
-  81    Next               0   76    0                                               0
-  82    Return            32    0    0                                               0
-  83    IfPos             30  100    0                                               0  r[30]>0 -> r[30]-=0, goto 100
-  84    HashNext           1   31   86   payload=r[27]..r[28]                        0
-  85    Goto               0   72    0                                               0
-  86  Next                 5   66    0                                               0
-  87  NullRow              5    0    0                                               0  Set cursor 5 to a (pseudo) NULL row
-  88  HashScanUnmatched    1   31   93                                               0  hash_table_id=1 payload=r[27]..r[28]
-  89  SeekRowid            4   31   93                                               0  if (r[31]!=cursor 4 for table watchlist.rowid) goto 93
-  90  Gosub               32   75    0                                               0
-  91  HashNextUnmatched    1   31   93                                               0  hash_table_id=1 payload=r[27]..r[28]
-  92  Goto                 0   89    0                                               0
-  93  HashGraceInit        1    0  111                                               0  hash_table_id=1
-  94  Integer              1   30    0                                               0  r[30]=1
-  95  HashGraceLoadPart    1    0  110                                               0  hash_table_id=1
-  96  HashGraceNextProbe   1   26  102                                               0  hash_table_id=1 keys=r[26]..r[26] probe_rowid_dest=r[29]
-  97  SeekRowid            5   29   96                                               0  if (r[29]!=cursor 5 for table history_txt.rowid) goto 96
-  98  HashProbe            1   26    1  r[31]=96 payload=r[27]..r[28]                0
-  99  Goto                 0   72    0                                               0
- 100  HashNext             1   31   96   payload=r[27]..r[28]                        0
- 101  Goto                 0   72    0                                               0
- 102  NullRow              5    0    0                                               0  Set cursor 5 to a (pseudo) NULL row
- 103  HashScanUnmatched    1   31  108                                               0  hash_table_id=1 payload=r[27]..r[28]
- 104  SeekRowid            4   31  108                                               0  if (r[31]!=cursor 4 for table watchlist.rowid) goto 108
- 105  Gosub               32   75    0                                               0
- 106  HashNextUnmatched    1   31  108                                               0  hash_table_id=1 payload=r[27]..r[28]
- 107  Goto                 0  104    0                                               0
- 108  HashGraceAdvPart     1    0  110                                               0  hash_table_id=1
- 109  Goto                 0   95    0                                               0
- 110  Integer              0   30    0                                               0  r[30]=0
- 111  HashClose            1    0    0                                               0
- 112  AggFinal             0   21    0  count                                        0  accum=r[21]
- 113  Copy                21   20    0                                               0  r[20]=r[21]
- 114  ResultRow           20    1    0                                               0  output=r[20]
- 115  Halt                 0    0    0                                               0
- 116  Transaction          0    1    2                                               0  iDb=0 tx_mode=Read
- 117  Integer              1   36    0                                               0  r[36]=1
- 118  Goto                 0    1    0                                               0
+addr  opcode              p1  p2  p3  p4            p5  comment
+   0  Init                 0  92   0                 0  Start at 92
+   1  InitCoroutine        1  45   2                 0
+   2  Null                 0   9   0                 0  r[9]=NULL
+   3  SorterOpen           0   2   0  k(1,B)         0  cursor=0
+   4  Integer              0   6   0                 0  r[6]=0; clear group by abort flag
+   5  Null                 0   7   0                 0  r[7]=NULL; initialize group by comparison registers to NULL
+   6  Gosub               13  41   0                 0  ; go to clear accumulator subroutine
+   7  OpenRead             2   3   0  k(3,B,B)       0  table=history_txt, root=3, iDb=0
+   8  Rewind               2  14   0                 0  Rewind table history_txt
+   9    ColumnRange        2   0  11  2              0  r[11..12]=history_txt.type_id..price
+  10    RealAffinity      12   0   0                 0
+  11    MakeRecord        11   2  10                 0  r[10]=mkrec(r[11..12])
+  12    SorterInsert       0  10   0  0              0  key=r[10]
+  13  Next                 2   9   0                 1
+  14  OpenPseudo           1  10   2                 0  2 columns in r[10]
+  15  SorterSort           0  30   0                 0
+  16    SorterData         0  10   1                 0  r[10]=data
+  17    Column             1   0  14                 0  r[14]=pseudo.column 0
+  18    Compare            7  14   1  k(1, Binary)   0  r[7..7]==r[14..14]
+  19    Jump              20  24  20                 0  ; start new group if comparison is not equal
+  20    Gosub              4  34   0                 0  ; check if ended group had data, and output if so
+  21    Move              14   7   1                 0  r[7..7]=r[14..14]
+  22    IfPos              6  44   0                 0  r[6]>0 -> r[6]-=0, goto 44; check abort flag
+  23    Gosub             13  41   0                 0  ; goto clear accumulator subroutine
+  24    Column             1   1  15                 0  r[15]=pseudo.column 1
+  25    AggStep            0  15   9  avg            0  accum=r[9] step(r[15])
+  26    If                 5  28   0                 0  if r[5] goto 28; don't emit group columns if continuing existing group
+  27    Column             1   0   8                 0  r[8]=pseudo.column 0
+  28    Integer            1   5   0                 0  r[5]=1; indicate data in accumulator
+  29  SorterNext           0  16   0                 0
+  30  Gosub                4  34   0                 0  ; emit row for final group
+  31  Goto                 0  44   0                 0  ; group by finished
+  32  Integer              1   6   0                 0  r[6]=1
+  33  Return               4   0   0                 0
+  34  IfPos                5  36   0                 0  r[5]>0 -> r[5]-=0, goto 36; output group by row subroutine start
+  35  Return               4   0   0                 0
+  36  AggFinal             0   9   0  avg            0  accum=r[9]
+  37  Copy                 8   2   0                 0  r[2]=r[8]
+  38  Copy                 9   3   0                 0  r[3]=r[9]
+  39  Yield                1   0   0                 0
+  40  Return               4   0   0                 0
+  41  Null                 0   8   9                 0  r[8..9]=NULL; clear accumulator subroutine start
+  42  Integer              0   5   0                 0  r[5]=0
+  43  Return              13   0   0                 0
+  44  EndCoroutine         1   0   0                 0
+  45  Null                 0  17   0                 0  r[17]=NULL
+  46  OpenRead             3   2   0  k(2,B,B)       0  table=watchlist, root=2, iDb=0
+  47  OpenRead             5   3   0  k(3,B,B)       0  table=history_txt, root=3, iDb=0
+  48  InitCoroutine        1   0   2                 0
+  49    Yield              1  88   0                 0
+  50    Once              59   0   0                 0  goto 59
+  51    OpenAutoindex      4   0   0                 0  cursor=4
+  52    Rewind             3  59   0                 0  Rewind table watchlist
+  53      Column           3   1  19                 0  r[19]=watchlist.name
+  54      RowId            3  20   0                 0  r[20]=watchlist.rowid
+  55      RowId            3  21   0                 0  r[21]=watchlist.rowid
+  56      MakeRecord      19   3  22                 0  r[22]=mkrec(r[19..21]); for ephemeral_watchlist_t1
+  57      IdxInsert        4  22  19                 0  key=r[22]
+  58    Next               3  53   0                 0
+  59    Copy               3  23   0                 0  r[23]=r[3]
+  60    IsNull            23  87   0                 0  if (r[23]==NULL) goto 87
+  61    Affinity          23   1   0                 0  r[23..24] = B
+  62    SeekGT             4  87  23                 0  key=[23..23]
+  63      DeferredSeek     4   3   0                 0
+  64      Integer          0  18   0                 0  r[18]=0
+  65      Once            74   0   0                 0  goto 74
+  66      OpenAutoindex    6   0   0                 0  cursor=6
+  67      Rewind           5  74   0                 0  Rewind table history_txt
+  68        Column         5   1  24                 0  r[24]=history_txt.price
+  69        RowId          5  25   0                 0  r[25]=history_txt.rowid
+  70        MakeRecord    24   2  26                 0  r[26]=mkrec(r[24..25]); for ephemeral_history_txt_t2
+  71        FilterAdd      6  24   1                 0  bloom_filter_add(r[24..25])
+  72        IdxInsert      6  26  24                 0  key=r[26]
+  73      Next             5  68   0                 0
+  74      IdxRowId         4  27   0                 0  r[27]=cursor 4 for index ephemeral(ephemeral_watchlist_t1).rowid
+  75      Filter           6  82  27                 1  if !bloom_filter(r[27..28]) goto 82
+  76      SeekGE           6  82  27                 0  key=[27..27]
+  77        IdxGT          6  82  27                 0  key=[27..27]
+  78        DeferredSeek   6   5   0                 0
+  79        Integer        1  18   0                 0  r[18]=1
+  80        AggStep        0  28  17  count          0  accum=r[17] step(r[28])
+  81      Next             6  77   0                 0
+  82      IfPos           18  86   0                 0  r[18]>0 -> r[18]-=0, goto 86
+  83      NullRow          5   0   0                 0  Set cursor 5 to a (pseudo) NULL row
+  84      NullRow          6   0   0                 0  Set cursor 6 to a (pseudo) NULL row
+  85      Goto             0  79   0                 0
+  86    Next               4  63   0                 0
+  87  Goto                 0  49   0                 0
+  88  AggFinal             0  17   0  count          0  accum=r[17]
+  89  Copy                17  16   0                 0  r[16]=r[17]
+  90  ResultRow           16   1   0                 0  output=r[16]
+  91  Halt                 0   0   0                 0
+  92  Transaction          0   1   2                 0  iDb=0 tx_mode=Read
+  93  Integer              1  28   0                 0  r[28]=1
+  94  Goto                 0   1   0                 0

@@ -27,7 +27,7 @@ impl TableSql {
         for field in fields {
             let column_type = column_type(field.bki_type).ok_or_else(|| {
                 format!(
-                    "column {} has type {}, which has no SQLite column type",
+                    "column {} has type {}, which has no column type",
                     field.name, field.bki_type
                 )
             })?;
@@ -41,7 +41,13 @@ impl TableSql {
                 format!("{} {column_type} NOT NULL", field.name)
             });
         }
-        let create_sql = format!("CREATE TABLE {}({})", catalog.name, columns.join(", "));
+        // The table is STRICT, so that each column has the type that it
+        // names and holds the values that the type stores.
+        let create_sql = format!(
+            "CREATE TABLE {}({}) STRICT",
+            catalog.name,
+            columns.join(", ")
+        );
 
         let mut index_sql = Vec::with_capacity(catalog.indexes.len());
         for index in &catalog.indexes {
@@ -72,18 +78,43 @@ impl TableSql {
     }
 }
 
-/// The SQLite column type of a bki type. These are the types that the
-/// PostgreSQL frontend gives its catalog tables. An array is TEXT, because
-/// SQLite has no array type and core decodes arrays only in STRICT tables,
-/// which a built-in catalog cannot be.
-pub(crate) fn column_type(bki_type: &str) -> Option<&'static str> {
+/// The column type of a bki type. A type that the PostgreSQL frontend
+/// registers, and whose values it can give in the form of the type, has its
+/// name in PostgreSQL. Any other type has a SQLite type that holds the
+/// value as the built-in rows write it.
+///
+/// An array has the column type of its element and `[]`.
+fn column_type(bki_type: &str) -> Option<&'static str> {
     Some(match bki_type {
-        "oid" | "regproc" | "xid" | "int2" | "int4" | "int8" => "INTEGER",
-        "bool" => "BOOLEAN",
-        "float4" => "REAL",
-        "char" | "name" | "text" | "pg_node_tree" => "TEXT",
-        "oidvector" | "int2vector" | "_oid" | "_int2" | "_float4" | "_char" | "_text"
-        | "_aclitem" => "TEXT",
+        // FIXME(registered-types): The frontend registers `oid`, but a
+        // column of that type has only the operators that PostgreSQL has
+        // for an oid, and statements of the frontend and its tests still
+        // use an oid as an integer (`objoid - 100000`). An INTEGER column
+        // takes them. This is `oid` once those statements are changed.
+        "oid" => "INTEGER",
+        "bool" => "bool",
+        // Without the quotes, `char` is the type `character(1)`.
+        "char" => "\"char\"",
+        "name" => "name",
+        "text" => "text",
+        "int2" => "int2",
+        "int4" => "int4",
+        "int8" => "int8",
+        "float4" => "float4",
+        "int2vector" => "int2vector",
+        "oidvector" => "oidvector",
+        // FIXME(registered-types): The frontend does not register these
+        // types. Each one gets its name here when the frontend has it.
+        "regproc" | "xid" => "INTEGER",
+        "pg_node_tree" => "TEXT",
+        // An oid is an INTEGER, as above.
+        "_oid" => "INTEGER[]",
+        "_int2" => "int2[]",
+        "_float4" => "float4[]",
+        "_char" => "\"char\"[]",
+        "_text" => "text[]",
+        // An array of a type that the frontend does not register.
+        "_aclitem" => "TEXT",
         "timestamptz" | "pg_lsn" | "anyarray" | "_pg_statistic" | "pg_ndistinct"
         | "pg_dependencies" | "pg_mcv_list" => "TEXT",
         "bytea" => "BLOB",
@@ -126,8 +157,8 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
         assert_eq!(
             sql.create_sql,
             "CREATE TABLE pg_cast(oid INTEGER PRIMARY KEY, castsource INTEGER NOT NULL, \
-             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, castcontext TEXT NOT NULL, \
-             castmethod TEXT NOT NULL)"
+             casttarget INTEGER NOT NULL, castfunc INTEGER NOT NULL, castcontext \"char\" NOT NULL, \
+             castmethod \"char\" NOT NULL) STRICT"
         );
         assert_eq!(
             sql.index_sql,
@@ -160,9 +191,9 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
         let sql = table_sql(bki, None).unwrap();
         assert_eq!(
             sql.create_sql,
-            "CREATE TABLE pg_proc(oid INTEGER NOT NULL, proname TEXT NOT NULL, \
-             procost REAL NOT NULL, prosecdef BOOLEAN NOT NULL, proargtypes TEXT NOT NULL, \
-             proargnames TEXT, proargdefaults TEXT, probin TEXT)"
+            "CREATE TABLE pg_proc(oid INTEGER NOT NULL, proname name NOT NULL, \
+             procost float4 NOT NULL, prosecdef bool NOT NULL, proargtypes oidvector NOT NULL, \
+             proargnames text[], proargdefaults TEXT, probin text) STRICT"
         );
         assert!(sql.index_sql.is_empty());
     }
@@ -178,30 +209,30 @@ declare index pg_cast_func_index 9999 on pg_cast using btree(castfunc oid_ops)
         );
     }
 
-    /// Each bki type that the generator gives a Rust type also has a SQLite
-    /// column type.
+    /// Each bki type that the generator gives a Rust type also has a column
+    /// type.
     #[test]
     fn each_known_type_has_a_column_type() {
         let types = [
             ("oid", "INTEGER"),
             ("regproc", "INTEGER"),
             ("xid", "INTEGER"),
-            ("int2", "INTEGER"),
-            ("int4", "INTEGER"),
-            ("int8", "INTEGER"),
-            ("bool", "BOOLEAN"),
-            ("float4", "REAL"),
-            ("char", "TEXT"),
-            ("name", "TEXT"),
-            ("text", "TEXT"),
+            ("int2", "int2"),
+            ("int4", "int4"),
+            ("int8", "int8"),
+            ("bool", "bool"),
+            ("float4", "float4"),
+            ("char", "\"char\""),
+            ("name", "name"),
+            ("text", "text"),
             ("pg_node_tree", "TEXT"),
-            ("oidvector", "TEXT"),
-            ("int2vector", "TEXT"),
-            ("_oid", "TEXT"),
-            ("_int2", "TEXT"),
-            ("_float4", "TEXT"),
-            ("_char", "TEXT"),
-            ("_text", "TEXT"),
+            ("oidvector", "oidvector"),
+            ("int2vector", "int2vector"),
+            ("_oid", "INTEGER[]"),
+            ("_int2", "int2[]"),
+            ("_float4", "float4[]"),
+            ("_char", "\"char\"[]"),
+            ("_text", "text[]"),
             ("_aclitem", "TEXT"),
             ("timestamptz", "TEXT"),
             ("pg_lsn", "TEXT"),

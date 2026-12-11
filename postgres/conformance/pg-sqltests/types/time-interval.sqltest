@@ -1,0 +1,561 @@
+@database :memory:
+
+setup tv {
+    CREATE TABLE t (id int, t time, i interval, d date, ts timestamp);
+    INSERT INTO t VALUES (1, '10:30:00', '1 day 02:00:00', '2024-01-31', '2024-01-31 10:00:00');
+    INSERT INTO t VALUES (2, '23:59:59.5', '-3 hours', '2024-03-31', '2024-03-31 23:59:59.5');
+    INSERT INTO t VALUES (3, NULL, NULL, NULL, NULL);
+}
+
+test time-plus-interval {
+    SELECT (time '23:00' + interval '2 hours')::text, (time '01:00' + interval '-2 hours')::text, (time '10:00' + interval '1 day')::text, (time '10:00' + interval '1 month 36 hours')::text;
+}
+expect {
+    01:00:00|23:00:00|10:00:00|22:00:00
+}
+
+test time-minus-interval {
+    SELECT (time '01:00' - interval '2 hours')::text, (time '10:00' - interval '36 hours')::text, (time '10:00' - interval '1 day 1 hour')::text;
+}
+expect {
+    23:00:00|22:00:00|09:00:00
+}
+
+test interval-plus-time {
+    SELECT (interval '1 hour' + time '23:30')::text, (interval '-1 day' + time '00:30')::text;
+}
+expect {
+    00:30:00|00:30:00
+}
+
+test time-24-plus-zero {
+    SELECT (time '24:00' + interval '0')::text, (time '24:00' + interval '1 second')::text;
+}
+expect {
+    00:00:00|00:00:01
+}
+
+test time-plus-fraction {
+    SELECT (time '10:00:00.5' + interval '0.75 s')::text, (time '00:00' - interval '0.000001 s')::text;
+}
+expect {
+    10:00:01.25|23:59:59.999999
+}
+
+test time-plus-infinite-interval {
+    SELECT time '01:00' + interval 'infinity';
+}
+@sqlstate 22008
+expect error {}
+
+test time-minus-infinite-interval {
+    SELECT time '01:00' - interval '-infinity';
+}
+@sqlstate 22008
+expect error {}
+
+test time-minus-time {
+    SELECT (time '10:00' - time '08:30:30')::text, (time '08:30' - time '10:00')::text, (time '24:00' - time '00:00')::text, (time '10:00' - time '10:00')::text;
+}
+expect {
+    01:29:30|-01:30:00|24:00:00|00:00:00
+}
+
+test time-minus-time-fraction {
+    SELECT (time '00:00:00.000002' - time '00:00:00.000001')::text;
+}
+expect {
+    00:00:00.000001
+}
+
+test date-plus-time {
+    SELECT (date '2024-01-01' + time '10:30')::text, (time '10:30' + date '2024-01-01')::text, (date '2024-01-01' + time '24:00')::text;
+}
+expect {
+    2024-01-01 10:30:00|2024-01-01 10:30:00|2024-01-02 00:00:00
+}
+
+test date-infinity-plus-time {
+    SELECT (date 'infinity' + time '01:00')::text, (time '01:00' + date '-infinity')::text;
+}
+expect {
+    infinity|-infinity
+}
+
+test date-plus-time-out-of-range {
+    SELECT date '5874897-12-31' + time '24:00';
+}
+@sqlstate 22008
+expect error {}
+
+test timestamp-plus-time-through-interval {
+    SELECT (timestamp '2024-01-01' + time '10:30')::text, (time '10:30' + timestamp '2024-01-01')::text, (timestamp '2024-01-31 12:00' - time '10:30')::text;
+}
+expect {
+    2024-01-01 10:30:00|2024-01-01 10:30:00|2024-01-31 01:30:00
+}
+
+test timestamptz-plus-time-through-interval {
+    SELECT (timestamptz '2024-01-01 00:00+00' + time '10:30')::text;
+}
+expect {
+    2024-01-01 10:30:00+00
+}
+
+test date-minus-time-through-interval {
+    SELECT (date '2024-01-01' - time '10:00')::text;
+}
+expect {
+    2023-12-31 14:00:00
+}
+
+test time-plus-time-is-ambiguous {
+    SELECT time '01:00' + time '02:00';
+}
+@sqlstate 42725
+expect error {}
+
+test time-times-number {
+    SELECT (time '01:00' * 2)::text, (2 * time '01:30')::text, (time '01:00' * 1.5)::text, (time '03:00' / 2)::text;
+}
+expect {
+    02:00:00|03:00:00|01:30:00|01:30:00
+}
+
+test negated-time {
+    SELECT (-time '01:00')::text, (-time '24:00')::text;
+}
+expect {
+    -01:00:00|-24:00:00
+}
+
+test time-plus-integer-is-refused {
+    SELECT time '01:00' + 1;
+}
+@sqlstate 42883
+expect error {}
+
+test time-times-time-is-ambiguous-or-missing {
+    SELECT time '01:00' * time '01:00';
+}
+@sqlstate 42883
+expect error {}
+
+test time-plus-untyped-literal-is-an-interval {
+    SELECT (time '01:00' + '1 hour')::text, ('1 hour' + time '01:00')::text;
+}
+expect {
+    02:00:00|02:00:00
+}
+
+test time-minus-untyped-literal-is-a-time {
+    SELECT time '01:00' - '1 hour';
+}
+@sqlstate 22007
+expect error {}
+
+test time-minus-untyped-time-literal {
+    SELECT (time '03:00' - '01:30')::text;
+}
+expect {
+    01:30:00
+}
+
+test time-compares-with-interval {
+    SELECT time '01:00' = interval '1 hour', time '01:00' < interval '2 hours', interval '1 hour' = time '01:00', interval '2 hours' >= time '01:00', time '01:00' <> interval '1 day 1 hour';
+}
+expect {
+    t|t|t|t|t
+}
+
+test time-24-compares-with-day-interval {
+    SELECT time '24:00' = interval '1 day', time '24:00' = interval '24:00:00';
+}
+expect {
+    t|t
+}
+
+test time-between-intervals {
+    SELECT time '10:00' BETWEEN interval '1 hour' AND interval '20 hours', time '10:00' NOT BETWEEN interval '11 hours' AND interval '20 hours';
+}
+expect {
+    t|t
+}
+
+@setup tv
+test time-in-list-of-intervals {
+    SELECT id FROM t WHERE t IN (interval '10:30:00', interval '1 hour') ORDER BY id;
+}
+expect {
+    1
+}
+
+@setup tv
+test time-column-compared-with-interval-column {
+    SELECT id FROM t WHERE t > i ORDER BY id;
+}
+expect {
+    2
+}
+
+@setup tv
+test time-column-compared-with-literal-interval {
+    SELECT id FROM t WHERE t < interval '12 hours' ORDER BY id;
+}
+expect {
+    1
+}
+
+test interval-to-time-cast {
+    SELECT (interval '1 day 2 hours')::time::text, (interval '-2 hours')::time::text, (interval '25 hours 30 minutes')::time::text, (interval '1 month')::time::text, (interval '0.000001 s')::time::text;
+}
+expect {
+    02:00:00|22:00:00|01:30:00|00:00:00|00:00:00.000001
+}
+
+test interval-to-time-cast-infinity {
+    SELECT interval 'infinity'::time;
+}
+@sqlstate 22008
+expect error {}
+
+test time-to-interval-cast {
+    SELECT time '10:30'::interval::text, time '24:00'::interval::text, time '00:00:00.000001'::interval::text;
+}
+expect {
+    10:30:00|24:00:00|00:00:00.000001
+}
+
+@setup tv
+test time-and-interval-cast-roundtrip {
+    SELECT id, (t::interval)::time::text, (i::time)::text FROM t ORDER BY id;
+}
+expect {
+    1|10:30:00|02:00:00
+    2|23:59:59.5|21:00:00
+    3||
+}
+
+@setup tv
+test time-to-interval-cast-null {
+    SELECT t::interval FROM t WHERE id = 3;
+}
+expect {
+    
+}
+
+test integer-to-time-is-refused {
+    SELECT 1::time;
+}
+@sqlstate 42846
+expect error {}
+
+test interval-to-timestamp-is-refused {
+    SELECT (time '01:00')::timestamp;
+}
+@sqlstate 42846
+expect error {}
+
+test time-to-date-is-refused {
+    SELECT (time '01:00')::date;
+}
+@sqlstate 42846
+expect error {}
+
+@setup tv
+test timestamp-to-time-then-interval {
+    SELECT id, ts::time::interval::text FROM t ORDER BY id;
+}
+expect {
+    1|10:00:00
+    2|23:59:59.5
+    3|
+}
+
+@setup tv
+test sum-of-time {
+    SELECT sum(t)::text FROM t;
+}
+expect {
+    34:29:59.5
+}
+
+@setup tv
+test avg-of-time {
+    SELECT avg(t)::text FROM t;
+}
+expect {
+    17:14:59.75
+}
+
+@setup tv
+test sum-of-interval {
+    SELECT sum(i)::text FROM t;
+}
+expect {
+    1 day -01:00:00
+}
+
+@setup tv
+test avg-of-interval {
+    SELECT avg(i)::text FROM t;
+}
+expect {
+    11:30:00
+}
+
+@setup tv
+test sum-of-nothing-is-null {
+    SELECT sum(i) IS NULL, avg(t) IS NULL FROM t WHERE id = 3;
+}
+expect {
+    t|t
+}
+
+test sum-of-intervals-adds-the-fields {
+    SELECT sum(i)::text FROM (VALUES (interval '1 month 1 day'), (interval '1 month 25 hours'), (interval '-1 day')) v(i);
+}
+expect {
+    2 mons 25:00:00
+}
+
+test avg-of-intervals-divides-the-fields {
+    SELECT avg(i)::text FROM (VALUES (interval '1 month'), (interval '2 months 1 day'), (interval '3 hours')) v(i);
+}
+expect {
+    1 mon 09:00:00
+}
+
+test sum-of-infinite-intervals {
+    SELECT sum(i)::text FROM (VALUES (interval 'infinity'), (interval '1 day')) v(i);
+}
+expect {
+    infinity
+}
+
+test sum-of-opposite-infinities {
+    SELECT sum(i) FROM (VALUES (interval 'infinity'), (interval '-infinity')) v(i);
+}
+@sqlstate 22008
+expect error {}
+
+test avg-of-infinite-intervals {
+    SELECT avg(i)::text FROM (VALUES (interval '-infinity'), (interval '1 day')) v(i);
+}
+expect {
+    -infinity
+}
+
+test sum-of-intervals-overflow {
+    SELECT sum(i) FROM (VALUES (interval '2147483647 months'), (interval '1 month')) v(i);
+}
+@sqlstate 22008
+expect error {}
+
+@setup tv
+test sum-of-interval-grouped {
+    SELECT id % 2, sum(i)::text FROM t GROUP BY id % 2 ORDER BY 1;
+}
+expect {
+    0|-03:00:00
+    1|1 day 02:00:00
+}
+
+test sum-of-interval-distinct {
+    SELECT sum(DISTINCT i)::text FROM (VALUES (interval '1 day'), (interval '24 hours'), (interval '2 days')) v(i);
+}
+expect {
+    3 days
+}
+
+@compat-gap "function:sum"
+@setup tv
+test sum-of-interval-window {
+    SELECT id, sum(i) OVER (ORDER BY id)::text FROM t ORDER BY id;
+}
+expect {
+    1|1 day 02:00:00
+    2|1 day -01:00:00
+    3|1 day -01:00:00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    sum of an interval as a window function is not supported
+}
+
+@compat-gap "function:avg"
+@setup tv
+test avg-of-interval-window {
+    SELECT id, avg(i) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)::text FROM t ORDER BY id;
+}
+expect {
+    1|1 day 02:00:00
+    2|11:30:00
+    3|-03:00:00
+}
+@sqlstate 0A000
+expect @tursopg error {
+    avg of an interval as a window function is not supported
+}
+
+@setup tv
+test sum-of-date-is-refused {
+    SELECT sum(d) FROM t;
+}
+@sqlstate 42883
+expect error {}
+
+@setup tv
+test min-max-of-time {
+    SELECT min(t)::text, max(t)::text FROM t;
+}
+expect {
+    10:30:00|23:59:59.5
+}
+
+@setup tv
+test order-by-time-and-interval {
+    SELECT id FROM t ORDER BY t DESC NULLS LAST, id;
+}
+expect {
+    2
+    1
+    3
+}
+
+@setup tv
+test pg-typeof-free-result-types {
+    SELECT (t + i)::text, (t - i)::text FROM t WHERE id = 1;
+}
+expect {
+    12:30:00|08:30:00
+}
+
+@setup tv
+test column-time-plus-column-interval {
+    SELECT id, (t + i)::text, (t - i)::text, (i + t)::text FROM t ORDER BY id;
+}
+expect {
+    1|12:30:00|08:30:00|12:30:00
+    2|20:59:59.5|02:59:59.5|20:59:59.5
+    3|||
+}
+
+@setup tv
+test column-date-plus-column-time {
+    SELECT id, (d + t)::text, (t + d)::text FROM t ORDER BY id;
+}
+expect {
+    1|2024-01-31 10:30:00|2024-01-31 10:30:00
+    2|2024-03-31 23:59:59.5|2024-03-31 23:59:59.5
+    3||
+}
+
+@setup tv
+test column-time-minus-time {
+    SELECT id, (t - time '10:00')::text FROM t ORDER BY id;
+}
+expect {
+    1|00:30:00
+    2|13:59:59.5
+    3|
+}
+
+@setup tv
+test update-time-with-interval {
+    UPDATE t SET t = t + interval '90 minutes' WHERE id = 1;
+    SELECT t::text FROM t WHERE id = 1;
+}
+expect {
+    12:00:00
+}
+
+@setup tv
+test update-interval-with-time {
+    UPDATE t SET i = t::interval WHERE id = 1;
+    SELECT i::text FROM t WHERE id = 1;
+}
+expect {
+    10:30:00
+}
+
+test insert-time-into-interval-column-is-an-assignment-cast {
+    CREATE TABLE w (i interval);
+    INSERT INTO w SELECT time '10:30';
+    SELECT i::text FROM w;
+}
+expect {
+    10:30:00
+}
+
+test insert-interval-into-time-column-is-an-assignment-cast {
+    CREATE TABLE w (t time);
+    INSERT INTO w SELECT interval '1 day 02:00';
+    SELECT t::text FROM w;
+}
+expect {
+    02:00:00
+}
+
+test insert-timestamp-into-time-column {
+    CREATE TABLE w (t time);
+    INSERT INTO w SELECT timestamp '2024-01-01 10:30';
+    SELECT t::text FROM w;
+}
+expect {
+    10:30:00
+}
+
+@setup tv
+test coalesce-time-and-interval {
+    SELECT id, coalesce(t, i::time)::text FROM t ORDER BY id;
+}
+expect {
+    1|10:30:00
+    2|23:59:59.5
+    3|
+}
+
+@setup tv
+test case-time-and-interval {
+    SELECT id, (CASE WHEN id = 1 THEN t + i ELSE t END)::text FROM t ORDER BY id;
+}
+expect {
+    1|12:30:00
+    2|23:59:59.5
+    3|
+}
+
+@setup tv
+test time-concat-interval {
+    SELECT t || ' / ' || i FROM t WHERE id = 1;
+}
+expect {
+    10:30:00 / 1 day 02:00:00
+}
+
+test generated-column-time-plus-interval {
+    CREATE TABLE w (t time, g time GENERATED ALWAYS AS (t + interval '1 hour') STORED);
+    INSERT INTO w (t) VALUES ('23:30');
+    SELECT g::text FROM w;
+}
+expect {
+    00:30:00
+}
+
+@setup tv
+test index-on-time-plus-interval {
+    CREATE INDEX t_plus ON t ((t + interval '1 hour'));
+    SELECT id FROM t WHERE t + interval '1 hour' > time '12:00' ORDER BY id;
+}
+expect {
+    
+}
+
+@setup tv
+test time-and-interval-in-json {
+    SELECT to_json(t)::text, to_json(i)::text FROM t WHERE id = 1;
+}
+expect {
+    "10:30:00"|"1 day 02:00:00"
+}

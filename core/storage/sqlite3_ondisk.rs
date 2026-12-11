@@ -1105,7 +1105,7 @@ pub fn read_value<'a>(buf: &'a [u8], serial_type: SerialType) -> Result<(ValueRe
                 .get(..8)
                 .and_then(|s| s.try_into().ok())
                 .ok_or_else(|| LimboError::Corrupt("Invalid BEFloat64 value".into()))?;
-            Ok((ValueRef::from_f64(f64::from_be_bytes(*bytes)), 8))
+            Ok((ValueRef::from_record_real(*bytes), 8))
         }
         SerialTypeKind::ConstInt0 => Ok((ValueRef::Numeric(Numeric::Integer(0)), 0)),
         SerialTypeKind::ConstInt1 => Ok((ValueRef::Numeric(Numeric::Integer(1)), 0)),
@@ -1225,9 +1225,9 @@ pub fn read_value_serial_type<'a>(
                 crate::bail_corrupt_error!("Invalid 8-byte float");
             }
             Ok((
-                ValueRef::from_f64(f64::from_be_bytes([
+                ValueRef::from_record_real([
                     buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-                ])),
+                ]),
                 8,
             ))
         }
@@ -1575,6 +1575,7 @@ impl BuildSharedWal {
                 overflow_fallback_coverage: Arc::new(SpinLock::new(
                     OverflowFallbackCoverage::default(),
                 )),
+                checkpoint_frame_cap: SpinLock::new(None),
                 #[cfg(test)]
                 frames_compared: AtomicU64::new(0),
             },
@@ -2183,13 +2184,25 @@ pub fn prepare_wal_frame(
 ) -> ((u32, u32), Arc<Buffer>) {
     tracing::trace!(page_number);
 
-    let buffer = prepare_wal_frame_header(buffer_pool, wal_header, page_number, db_size);
-    let frame = buffer.as_mut_slice();
-    frame[WAL_FRAME_HEADER_SIZE..].copy_from_slice(page);
-
-    let final_checksum = recompute_wal_frame_checksum(frame, wal_header, prev_checksums);
+    let buffer = prepare_wal_frame_with_page(buffer_pool, wal_header, page_number, db_size, page);
+    let final_checksum =
+        recompute_wal_frame_checksum(buffer.as_mut_slice(), wal_header, prev_checksums);
 
     (final_checksum, buffer)
+}
+
+/// Prepares a WAL frame with a copy of `page` as its body. The checksum in the
+/// header is not set. The caller can change the body, and then must compute the
+/// frame checksum before it submits the frame to storage.
+pub(crate) fn prepare_wal_frame_with_page(
+    buffer_pool: &Arc<BufferPool>,
+    wal_header: &WalHeader,
+    page_number: u32,
+    db_size: u32,
+    page: &[u8],
+) -> Arc<Buffer> {
+    let header = wal_frame_header(wal_header, page_number, db_size);
+    Arc::new(buffer_pool.get_wal_frame_from(&header, page))
 }
 
 /// Prepares a WAL frame header while leaving the page body for a transform to fill.
@@ -2202,13 +2215,24 @@ pub(crate) fn prepare_wal_frame_header(
     page_number: u32,
     db_size: u32,
 ) -> Arc<Buffer> {
+    let header = wal_frame_header(wal_header, page_number, db_size);
     let buffer = Arc::new(buffer_pool.get_wal_frame());
-    let frame = buffer.as_mut_slice();
-    frame[0..4].copy_from_slice(&page_number.to_be_bytes());
-    frame[4..8].copy_from_slice(&db_size.to_be_bytes());
-    frame[8..12].copy_from_slice(&wal_header.salt_1.to_be_bytes());
-    frame[12..16].copy_from_slice(&wal_header.salt_2.to_be_bytes());
+    buffer.as_mut_slice()[..WAL_FRAME_HEADER_SIZE].copy_from_slice(&header);
     buffer
+}
+
+/// The header of a WAL frame, with zeros in place of the checksum.
+fn wal_frame_header(
+    wal_header: &WalHeader,
+    page_number: u32,
+    db_size: u32,
+) -> [u8; WAL_FRAME_HEADER_SIZE] {
+    let mut header = [0; WAL_FRAME_HEADER_SIZE];
+    header[0..4].copy_from_slice(&page_number.to_be_bytes());
+    header[4..8].copy_from_slice(&db_size.to_be_bytes());
+    header[8..12].copy_from_slice(&wal_header.salt_1.to_be_bytes());
+    header[12..16].copy_from_slice(&wal_header.salt_2.to_be_bytes());
+    header
 }
 
 /// Recompute a frame checksum after transforming its page body in place.

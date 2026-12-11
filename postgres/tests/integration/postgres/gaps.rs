@@ -86,30 +86,39 @@ fn gap_a_18_invalid_uuid_param_cast(db: TempDatabase) {
     assert_eq!(out, "ERROR 22P02");
 }
 
-// A-29 (S2): numeric $n param
-// tursopg: a numeric(p,s) cast of a param is not supported.
-// PostgreSQL: 12.35
+// A-29: numeric $n param
 #[turso_macros::test(views)]
-fn gap_a_29_tursopg_returns_wrong_result_numeric_n_param(db: TempDatabase) {
+fn gap_a_29_numeric_n_param(db: TempDatabase) {
     let out = GapCase {
-        sql: "SELECT $1::numeric(10,2)",
+        sql: "SELECT ($1::numeric(10,2))::text",
         params: &[P::Text("12.345")],
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, "ERROR 0A000");
+    assert_eq!(out, "12.35");
+}
+
+#[turso_macros::test(views)]
+fn numeric_n_param_without_a_precision(db: TempDatabase) {
+    let out = GapCase {
+        sql: "SELECT ($1::numeric)::text",
+        params: &[P::Text("12.345")],
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "12.345");
 }
 
 // A-33: timestamptz $n param with offset
 #[turso_macros::test(views)]
 fn gap_a_33_timestamptz_n_param_with_offset(db: TempDatabase) {
     let out = GapCase {
-        sql: "SELECT $1::timestamptz",
+        sql: "SELECT $1::timestamptz::text",
         params: &[P::Text("2026-10-08T14:00:00+02:00")],
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, "2026-10-08 12:00:00");
+    assert_eq!(out, "2026-10-08 12:00:00+00");
 }
 
 // A timestamptz or timestamp $n param plus an interval literal. The
@@ -118,19 +127,19 @@ fn gap_a_33_timestamptz_n_param_with_offset(db: TempDatabase) {
 #[turso_macros::test(views)]
 fn timestamp_n_param_plus_interval(db: TempDatabase) {
     let out = GapCase {
-        sql: "SELECT $1::timestamptz + interval '1 day', $2::timestamp + interval '1 day'",
+        sql: "SELECT ($1::timestamptz + interval '1 day')::text, ($2::timestamp + interval '1 day')::text",
         params: &[P::Text("2026-01-01 10:00+05"), P::Text("2026-01-01T10:00")],
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, "2026-01-02 05:00:00|2026-01-02 10:00:00");
+    assert_eq!(out, "2026-01-02 05:00:00+00|2026-01-02 10:00:00");
 }
 
 // A-41: date $n param
 #[turso_macros::test(views)]
 fn gap_a_41_date_n_param(db: TempDatabase) {
     let out = GapCase {
-        sql: "SELECT $1::date",
+        sql: "SELECT $1::date::text",
         params: &[P::Text("2026-10-08")],
         ..GapCase::default()
     }
@@ -139,17 +148,15 @@ fn gap_a_41_date_n_param(db: TempDatabase) {
 }
 
 // A-49 (S1): invalid jsonb param
-// tursopg: an invalid jsonb param is accepted.
-// PostgreSQL: ERROR 22P02
 #[turso_macros::test(views)]
-fn gap_a_49_tursopg_returns_wrong_result_invalid_jsonb_param(db: TempDatabase) {
+fn gap_a_49_invalid_jsonb_param(db: TempDatabase) {
     let out = GapCase {
         sql: "SELECT $1::jsonb",
         params: &[P::Text("{bad")],
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, "{bad");
+    assert_eq!(out, "ERROR 22P02");
 }
 
 // A-53: = ANY($1::bigint[]) text param
@@ -258,21 +265,17 @@ fn gap_a_68_untyped_1_text_true_into_bool_column(db: TempDatabase) {
 fn gap_a_69_untyped_1_2026_10_08_14_00_02_into_timestamptz_c(db: TempDatabase) {
     let out = GapCase {
         setup: &["CREATE TABLE t (ts timestamptz)"],
-        sql: "INSERT INTO t VALUES ($1) RETURNING ts",
+        sql: "INSERT INTO t VALUES ($1) RETURNING ts::text",
         params: &[P::Text("2026-10-08 14:00:00+02")],
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, "2026-10-08 12:00:00");
+    assert_eq!(out, "2026-10-08 12:00:00+00");
 }
 
 // A-70 (S1): insert jsonb text param into jsonb column
-// tursopg: a jsonb param is not normalized.
-// PostgreSQL: {"a": 2, "b": 1}
 #[turso_macros::test(views)]
-fn gap_a_70_tursopg_returns_wrong_result_insert_jsonb_text_param_into_jsonb_column(
-    db: TempDatabase,
-) {
+fn gap_a_70_insert_jsonb_text_param_into_jsonb_column(db: TempDatabase) {
     let out = GapCase {
         setup: &["CREATE TABLE t (j jsonb)"],
         sql: "INSERT INTO t VALUES ($1) RETURNING j",
@@ -280,7 +283,7 @@ fn gap_a_70_tursopg_returns_wrong_result_insert_jsonb_text_param_into_jsonb_colu
         ..GapCase::default()
     }
     .run(db);
-    assert_eq!(out, r#"{"b":1,"a":2}"#);
+    assert_eq!(out, r#"{"a": 2, "b": 1}"#);
 }
 
 // A-71: where bool col = $1 text 'true'
@@ -336,7 +339,7 @@ fn gap_a_74_where_uuid_col_1_uppercase(db: TempDatabase) {
             "CREATE TABLE t (u uuid)",
             "INSERT INTO t VALUES ('a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11')",
         ],
-        sql: "SELECT u FROM t WHERE u = $1",
+        sql: "SELECT u::text FROM t WHERE u = $1",
         params: &[P::Text("A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11")],
         ..GapCase::default()
     }
@@ -746,7 +749,7 @@ fn gap_e_88_default_auth_uid_auth_email_fill_the_claims_afte(db: TempDatabase) {
         setup: &[
             "CREATE TABLE t (id int, owner uuid DEFAULT auth.uid(), email text DEFAULT auth.email())",
         ],
-        sql: "INSERT INTO t (id) VALUES (1) RETURNING owner, email",
+        sql: "INSERT INTO t (id) VALUES (1) RETURNING owner::text, email",
         reopen: true,
         reopen_setup: &[
             r#"SELECT set_config('request.jwt.claims', '{"sub":"a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11","email":"a@b.co","role":"authenticated"}', false)"#,
@@ -755,6 +758,61 @@ fn gap_e_88_default_auth_uid_auth_email_fill_the_claims_afte(db: TempDatabase) {
     }
     .run(db);
     assert_eq!(out, "a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11|a@b.co");
+}
+
+// A parameter of unknown type next to an inet is read as an inet, as in
+// PostgreSQL.
+#[turso_macros::test(views)]
+fn inet_param_next_to_an_inet_operand(db: TempDatabase) {
+    let out = GapCase {
+        setup: &[
+            "CREATE TABLE t (a inet)",
+            "INSERT INTO t VALUES ('10.0.0.10'), ('9.0.0.1')",
+        ],
+        sql: "SELECT count(*) FROM t WHERE a << $1",
+        params: &[P::Text("10.0.0.0/8")],
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "1");
+}
+
+#[turso_macros::test(views)]
+fn inet_param_as_the_integer_of_an_inet_sum(db: TempDatabase) {
+    let out = GapCase {
+        setup: &[
+            "CREATE TABLE t (a inet)",
+            "INSERT INTO t VALUES ('10.0.0.10')",
+        ],
+        sql: "SELECT host(a + $1) FROM t",
+        params: &[P::Int(1)],
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "10.0.0.11");
+}
+
+// The only function that has the name host takes an inet, so PostgreSQL
+// reads a parameter or a literal as one.
+#[turso_macros::test(views)]
+fn inet_function_reads_a_param_as_an_inet(db: TempDatabase) {
+    let out = GapCase {
+        sql: "SELECT host($1), masklen('10.1.2.3/20')",
+        params: &[P::Text("1.2.3.4/8")],
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "1.2.3.4|20");
+}
+
+#[turso_macros::test(views)]
+fn inet_function_refuses_a_call_with_another_number_of_arguments(db: TempDatabase) {
+    let out = GapCase {
+        sql: "SELECT host('10.0.0.1'::inet, 1)",
+        ..GapCase::default()
+    }
+    .run(db);
+    assert_eq!(out, "ERROR 42883");
 }
 
 /// A bound parameter: text, an integer or NULL.

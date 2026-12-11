@@ -205,7 +205,7 @@ fn cmd_describe_table(conn: &Connection, table_name: &str, w: &mut dyn Write) ->
          JOIN pg_class c ON a.attrelid = c.oid \
          JOIN pg_type t ON a.atttypid = t.oid \
          LEFT JOIN pg_attrdef d ON a.attrelid = d.adrelid AND a.attnum = d.adnum \
-         WHERE c.relname = '{safe_name}' AND a.attnum > 0 AND a.attisdropped = 0 \
+         WHERE c.relname = '{safe_name}' AND a.attnum > 0 AND NOT a.attisdropped \
          ORDER BY a.attnum"
     );
     match conn.query(&sql) {
@@ -436,7 +436,7 @@ fn cmd_list_types(conn: &Connection, w: &mut dyn Write) -> bool {
 }
 
 fn cmd_list_roles(conn: &Connection, w: &mut dyn Write) -> bool {
-    let sql = "SELECT rolname, CASE WHEN rolsuper = 1 THEN 'Superuser' ELSE '' END \
+    let sql = "SELECT rolname, CASE WHEN rolsuper THEN 'Superuser' ELSE '' END \
                FROM pg_roles ORDER BY rolname";
     match conn.query(sql) {
         Ok(Some(mut rows)) => {
@@ -781,15 +781,16 @@ fn print_result_set(
         .collect();
     table.set_header(header);
 
+    let text_types = column_text_types(stmt);
+    let connection = stmt.connection().clone();
     stmt.run_with_row_callback(|row| {
         let mut table_row = Row::new();
         table_row.max_height(1);
         for (idx, value) in row.get_values().enumerate() {
-            let (content, alignment) = match value {
-                Value::Null => ("NULL".to_string(), CellAlignment::Left),
-                Value::Numeric(_) => (format!("{value}"), CellAlignment::Right),
-                Value::Text(_) => (format!("{value}"), CellAlignment::Left),
-                Value::Blob(_) => (format!("{value}"), CellAlignment::Left),
+            let content = value_content(value, &text_types[idx], &connection);
+            let alignment = match value {
+                Value::Numeric(_) => CellAlignment::Right,
+                _ => CellAlignment::Left,
             };
             table_row.add_cell(
                 Cell::new(content)
@@ -807,6 +808,25 @@ fn print_result_set(
     Ok(())
 }
 
+fn column_text_types(stmt: &Statement) -> Vec<turso_pg::TextType> {
+    (0..stmt.num_columns())
+        .map(|index| turso_pg::TextType::of_column(stmt, index))
+        .collect()
+}
+
+/// The text of a result value, as the server sends it.
+fn value_content(
+    value: &Value,
+    text_type: &turso_pg::TextType,
+    connection: &Arc<turso_core::Connection>,
+) -> String {
+    match value {
+        Value::Null => "NULL".to_string(),
+        _ => turso_pg::value_text(value, text_type, connection)
+            .map_or_else(|| format!("{value}"), |text| text.into_owned()),
+    }
+}
+
 fn print_result_set_expanded(stmt: &mut Statement, w: &mut dyn Write) -> Result<(), Error> {
     let num_columns = stmt.num_columns();
     if num_columns == 0 {
@@ -821,6 +841,8 @@ fn print_result_set_expanded(stmt: &mut Statement, w: &mut dyn Write) -> Result<
     let max_col_width = column_names.iter().map(|n| n.len()).max().unwrap_or(0);
     let mut record_num = 0u64;
 
+    let text_types = column_text_types(stmt);
+    let connection = stmt.connection().clone();
     stmt.run_with_row_callback(|row| {
         record_num += 1;
         let separator = "-".repeat(max_col_width + 3);
@@ -828,10 +850,7 @@ fn print_result_set_expanded(stmt: &mut Statement, w: &mut dyn Write) -> Result<
             .map_err(|e| turso_core::io_error(e, "write"))?;
         for (idx, value) in row.get_values().enumerate() {
             let col = &column_names[idx];
-            let val_str = match value {
-                Value::Null => "NULL".to_string(),
-                _ => format!("{value}"),
-            };
+            let val_str = value_content(value, &text_types[idx], &connection);
             writeln!(w, "{col:<max_col_width$} | {val_str}")
                 .map_err(|e| turso_core::io_error(e, "write"))?;
         }

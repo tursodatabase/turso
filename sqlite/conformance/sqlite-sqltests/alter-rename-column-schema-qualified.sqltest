@@ -1,0 +1,69 @@
+@database :memory:
+
+# ALTER TABLE RENAME COLUMN renames the column in references like
+# `main.t.b` in a CHECK constraint, a generated column and the WHERE of a
+# partial index, as SQLite does. SQLite takes any schema name there, so
+# `temp.t.b` in a table of the main schema gets the new name too. Turso and
+# SQLite format the stored SQL differently, so the tests look only for the
+# renamed reference in it. Turso also quotes the schema name "temp".
+
+@cross-check-integrity
+test rename-column-rewrites-schema-qualified-check {
+    CREATE TABLE t(a, b, CHECK(main.t.b > 0));
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    INSERT INTO t VALUES(1, 1);
+    SELECT instr(sql, 'main.t.bb > 0') > 0, instr(sql, 't.b ') FROM sqlite_schema;
+    SELECT * FROM t;
+}
+expect {
+    1|0
+    1|1
+}
+
+@cross-check-integrity
+test rename-column-keeps-schema-qualified-check-enforced {
+    CREATE TABLE t(a, b, CHECK(main.t.b > 0));
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    INSERT INTO t VALUES(1, 0);
+}
+expect error {
+    CHECK constraint failed
+}
+
+@cross-check-integrity
+test rename-column-rewrites-schema-qualified-check-on-generated-column {
+    CREATE TABLE t(a, b, c AS (b + 1), CHECK(main.t.c > 0));
+    ALTER TABLE t RENAME COLUMN c TO cc;
+    INSERT INTO t VALUES(1, 1);
+    SELECT instr(sql, 'main.t.cc > 0') > 0, instr(sql, 't.c ') FROM sqlite_schema;
+    SELECT * FROM t;
+}
+expect {
+    1|0
+    1|1|2
+}
+
+@cross-check-integrity
+test rename-column-rewrites-schema-qualified-partial-index-where {
+    CREATE TABLE t(a, b);
+    CREATE INDEX i ON t(a) WHERE main.t.b > 0;
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    INSERT INTO t VALUES(1, 1), (2, 0);
+    SELECT instr(sql, 'main.t.bb > 0') > 0, instr(sql, 't.b ') FROM sqlite_schema WHERE type = 'index';
+    SELECT a FROM t INDEXED BY i WHERE bb > 0;
+}
+expect {
+    1|0
+    1
+}
+
+@cross-check-integrity
+test rename-column-rewrites-other-schema-name-in-check {
+    CREATE TABLE t(a, b, CHECK(temp.t.b > 0));
+    ALTER TABLE t RENAME COLUMN b TO bb;
+    INSERT INTO t VALUES(1, 1);
+    SELECT instr(sql, '.t.bb > 0') > 0, instr(sql, 't.b ') FROM sqlite_schema;
+}
+expect {
+    1|0
+}
