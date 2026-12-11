@@ -1248,12 +1248,16 @@ use savepoints::Savepoints;
 /// open a savepoint only with `Savepoints::push`.
 mod savepoints {
     use super::Savepoint;
+    use crate::sync::atomic::{AtomicBool, Ordering};
     use crate::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
     /// The savepoints of a transaction.
     #[derive(Debug, Default)]
     pub(super) struct Savepoints {
         stack: RwLock<SavepointStack>,
+        /// True once the transaction opened a savepoint, even if none is open now. An
+        /// autocommit statement opens none, so its writes do not lock `stack`.
+        opened: AtomicBool,
     }
 
     #[derive(Debug, Default)]
@@ -1277,6 +1281,11 @@ mod savepoints {
         /// Opens `savepoint` as the newest savepoint.
         pub(super) fn push(&self, savepoint: Savepoint) {
             self.stack.write().open.push(savepoint);
+            self.opened.store(true, Ordering::Release);
+        }
+
+        pub(super) fn opened(&self) -> bool {
+            self.opened.load(Ordering::Acquire)
         }
     }
 
@@ -1557,6 +1566,9 @@ impl<A: RowVersionAllocator> Transaction<A> {
 
     /// Release the newest savepoint (statement completed successfully).
     fn release_savepoint(&self) {
+        if !self.savepoint_stack.opened() {
+            return;
+        }
         let mut savepoints = self.savepoint_stack.write();
         tracing::debug!(
             "release_savepoint(tx_id={}, depth={})",
@@ -1683,7 +1695,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
     /// Record a version that was created during the current savepoint.
     fn record_created_table_version(&self, rowid: RowID, version_id: u64) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().open_mut().last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_created_table_version(tx_id={}, table_id={}, row_id={}, version_id={})",
                 self.tx_id,
@@ -1692,7 +1704,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.created_table_versions.push((rowid, version_id));
-        }
+        });
     }
 
     /// Record an index version that was created during the current savepoint.
@@ -1702,7 +1714,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         version_id: u64,
     ) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().open_mut().last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_created_index_version(tx_id={}, table_id={}, version_id={})",
                 self.tx_id,
@@ -1710,13 +1722,13 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.created_index_versions.push((key, version_id));
-        }
+        });
     }
 
     /// Record a version that was deleted during the current savepoint.
     fn record_deleted_table_version(&self, rowid: RowID, version_id: u64) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().open_mut().last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_deleted_table_version(tx_id={}, table_id={}, row_id={}, version_id={})",
                 self.tx_id,
@@ -1725,7 +1737,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.deleted_table_versions.push((rowid, version_id));
-        }
+        });
     }
 
     /// Record an index version that was deleted during the current savepoint.
@@ -1735,7 +1747,7 @@ impl<A: RowVersionAllocator> Transaction<A> {
         version_id: u64,
     ) {
         self.note_write();
-        if let Some(savepoint) = self.savepoint_stack.write().open_mut().last_mut() {
+        self.change_newest_savepoint(|savepoint| {
             tracing::debug!(
                 "record_deleted_index_version(tx_id={}, table_id={}, version_id={})",
                 self.tx_id,
@@ -1743,6 +1755,15 @@ impl<A: RowVersionAllocator> Transaction<A> {
                 version_id
             );
             savepoint.deleted_index_versions.push((key, version_id));
+        });
+    }
+
+    fn change_newest_savepoint(&self, change: impl FnOnce(&mut Savepoint)) {
+        if !self.savepoint_stack.opened() {
+            return;
+        }
+        if let Some(savepoint) = self.savepoint_stack.write().open_mut().last_mut() {
+            change(savepoint);
         }
     }
 
