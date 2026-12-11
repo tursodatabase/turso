@@ -210,8 +210,10 @@ exposes it for policy discovery. `pg_publication`, `pg_publication_rel`, and
 PostgreSQL triggers are not supported and `pg_trigger` is empty.
 Catalog introspection functions: `format_type`,
 `pg_get_constraintdef`, `pg_get_indexdef`, `pg_get_expr` (`pg_get_expr` and
-`pg_get_constraintdef` print `CHECK` constraints, and `pg_get_expr` prints
-column defaults in `pg_attrdef.adbin`, as PostgreSQL does for the forms the
+`pg_get_constraintdef` print `CHECK` constraints, `pg_get_expr` prints
+column defaults in `pg_attrdef.adbin`, and `pg_get_indexdef`, `pg_indexes` and
+`pg_get_expr` of `pg_index.indexprs` and `pg_index.indpred` print the
+expressions and the predicate of an index, as PostgreSQL does for the forms the
 manual lists under `CREATE POLICY`, and return TursoPG's stored SQL for
 other forms; relation oid and pretty printing do not change the output),
 `pg_get_userbyid`, `pg_*_is_visible`, `pg_encoding_to_char`,

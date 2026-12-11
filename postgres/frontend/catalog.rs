@@ -3539,6 +3539,8 @@ impl SnapshotRows for PgIndexTable {
                 .map(|position| position.map_or(0, |position| position as i64 + 1))
                 .collect();
 
+            // pg_get_expr prints the text that the row holds, so the row
+            // holds the text that pg_get_expr prints in PostgreSQL.
             let indpred = index
                 .where_clause
                 .as_deref()
@@ -6227,7 +6229,15 @@ fn index_definition(conn: &Connection, schema: &Schema, index: &CatalogIndex) ->
         .iter()
         .map(|column| {
             let key = match column.expression.as_deref() {
-                Some(expression) => index.expression_text(conn, expression),
+                // FIXME(pg-catalog): PostgreSQL decides this on the node of
+                // the key (looks_like_function in ruleutils.c): a function
+                // call is printed as it is, and any other expression in
+                // parentheses. An expression tree with PostgreSQL's nodes
+                // would replace this test on the engine's syntax tree.
+                Some(expression) if is_function_call(expression) => {
+                    index.expression_text(conn, expression)
+                }
+                Some(expression) => format!("({})", index.expression_text(conn, expression)),
                 None => quote_identifier(&column.name),
             };
             (key, column.order, column.nulls_order)
@@ -6245,6 +6255,15 @@ fn index_definition(conn: &Connection, schema: &Schema, index: &CatalogIndex) ->
             .map(|predicate| index.expression_text(conn, predicate)),
     }
     .to_string()
+}
+
+/// Whether `expression` is a call of a function, in parentheses or not.
+fn is_function_call(expression: &ast::Expr) -> bool {
+    match expression {
+        ast::Expr::FunctionCall { .. } | ast::Expr::FunctionCallStar { .. } => true,
+        ast::Expr::Parenthesized(inner) if inner.len() == 1 => is_function_call(&inner[0]),
+        _ => false,
+    }
 }
 
 struct IndexDefinition<'a> {
@@ -6319,10 +6338,12 @@ impl CatalogIndex {
             .map(|column| column.expression.is_none().then_some(column.position))
     }
 
-    /// The text of `expression`, an expression or the predicate of this
-    /// index, as the engine prints it.
+    /// PostgreSQL's text of `expression`, an expression or the predicate of
+    /// this index, as pg_get_expr prints it. An expression that the printer
+    /// cannot print in that form is shown as the engine prints it.
     fn expression_text(&self, conn: &Connection, expression: &ast::Expr) -> String {
-        crate::deparse::name_reg_constants(conn, expression).to_string()
+        crate::deparse::condition_text(conn, expression, &self.table)
+            .unwrap_or_else(|| crate::deparse::name_reg_constants(conn, expression).to_string())
     }
 }
 
