@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 use std::ops::{Bound, Deref, RangeBounds};
 use std::sync::OnceLock;
 
+#[cfg(not(nightly))]
 use allocator_api2::vec::Vec as AllocVec;
+#[cfg(nightly)]
+use std::vec::Vec as AllocVec;
 use arc_swap::{ArcSwap, ArcSwapOption};
 use parking_lot::{
     MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,

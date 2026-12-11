@@ -3,7 +3,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use std::ops::{Bound, ControlFlow, Deref};
 
+#[cfg(not(nightly))]
 use allocator_api2::vec::Vec as AllocVec;
+#[cfg(nightly)]
+use std::vec::Vec as AllocVec;
 use arc_swap::ArcSwap;
 use parking_lot::{
     MappedRwLockReadGuard, MappedRwLockWriteGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
