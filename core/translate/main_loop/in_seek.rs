@@ -167,7 +167,7 @@ fn emit_in_seek_prefix(
 /// `next_value`. An index holds encoded values, so the key is encoded as for
 /// any other index seek. Values of a literal list are encoded when they are
 /// inserted into the ephemeral index, so they are not encoded again here.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn emit_in_seek_key(
     program: &mut ProgramBuilder,
     table_references: &TableReferences,
